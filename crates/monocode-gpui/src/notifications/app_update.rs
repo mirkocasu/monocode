@@ -5,7 +5,10 @@ use crate::{
     markdown::{self, MarkdownRow},
     theme::*,
 };
-use gpui::{Context, EventEmitter, FontWeight, Render, Role, Window, div, img, prelude::*, px};
+use gpui::{
+    AnyElement, App, ClickEvent, Context, EventEmitter, FontWeight, Render, Role, Window, div, img,
+    prelude::*, px,
+};
 use monocode_core::{
     app_update::{INSTALLED_UPDATE_KEY as MARKER, RELEASE_NOTES_KEY as NOTES},
     store::Store,
@@ -63,115 +66,90 @@ pub(crate) fn consume_installed_update(store: &Store) -> Result<Option<String>, 
     clear_install_marker(store)?;
     Ok(version)
 }
-pub(crate) enum AppUpdateEvent {
-    Open(String),
-    Dismiss,
-}
-pub(crate) struct InstalledUpdateNotice {
-    version: Option<String>,
-}
-impl EventEmitter<AppUpdateEvent> for InstalledUpdateNotice {}
-impl InstalledUpdateNotice {
-    pub(crate) fn new(version: Option<String>) -> Self {
-        Self { version }
-    }
-    pub(crate) fn set_version(&mut self, version: Option<String>, cx: &mut Context<Self>) {
-        if self.version != version {
-            self.version = version;
-            cx.notify();
-        }
-    }
-    pub(crate) fn is_visible(&self) -> bool {
-        self.version.is_some()
-    }
-}
-impl Render for InstalledUpdateNotice {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(version) = self.version.clone() else {
-            return div().into_any_element();
-        };
-        let label = format!("Updated to {version}");
-        div()
-            .id("installed-update-notice")
-            .role(Role::Status)
-            .relative()
-            .overflow_hidden()
-            .rounded(px(8.))
-            .bg(content(0.12))
-            .child(
-                div()
-                    .id("open-installed-update")
-                    .role(Role::Button)
-                    .aria_label(label.clone())
-                    .cursor_pointer()
-                    .flex()
-                    .w_full()
-                    .items_start()
-                    .gap(px(8.))
-                    .rounded(px(8.))
-                    .p(px(8.))
-                    .pr(px(32.))
-                    .hover(|s| {
-                        let mut accent = accent_color();
-                        accent.a = 0.1;
-                        s.bg(accent)
-                    })
-                    .on_click(cx.listener(move |_, _, _, cx| {
-                        cx.emit(AppUpdateEvent::Open(version.clone()))
-                    }))
-                    .child(
-                        div()
-                            .mt(px(2.))
-                            .size(px(18.))
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(img("monocode.png").size(px(16.))),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex_1()
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child(label),
-                            )
-                            .child(
-                                div()
-                                    .mt(px(2.))
-                                    .text_size(px(11.))
-                                    .text_color(content(0.5))
-                                    .child("What's new"),
-                            ),
-                    ),
-            )
-            .child(
-                div()
-                    .id("dismiss-installed-update")
-                    .role(Role::Button)
-                    .aria_label("Dismiss update notification")
-                    .debug_selector(|| "dismiss-installed-update".into())
-                    // The X sits over the clickable card; keep its click from opening What's new.
-                    .block_mouse_except_scroll()
-                    .absolute()
-                    .right(px(4.))
-                    .top(px(4.))
-                    .size(px(24.))
-                    .rounded(px(6.))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_color(content(0.45))
-                    .hover(|s| s.bg(content(0.08)).text_color(content(1.)))
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(AppUpdateEvent::Dismiss)))
-                    .child(icon("x", 14.)),
-            )
-            .into_any_element()
-    }
+pub(crate) fn installed_notice(
+    version: &str,
+    on_open: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    on_dismiss: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let label = format!("Updated to {version}");
+    div()
+        .id("installed-update-notice")
+        .role(Role::Status)
+        .relative()
+        .overflow_hidden()
+        .rounded(px(8.))
+        .bg(content(0.12))
+        .child(
+            div()
+                .id("open-installed-update")
+                .role(Role::Button)
+                .aria_label(label.clone())
+                .cursor_pointer()
+                .flex()
+                .w_full()
+                .items_start()
+                .gap(px(8.))
+                .rounded(px(8.))
+                .p(px(8.))
+                .pr(px(32.))
+                .hover(|s| {
+                    let mut accent = accent_color();
+                    accent.a = 0.1;
+                    s.bg(accent)
+                })
+                .on_click(on_open)
+                .child(
+                    div()
+                        .mt(px(2.))
+                        .size(px(18.))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(img("monocode.png").size(px(16.))),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(label),
+                        )
+                        .child(
+                            div()
+                                .mt(px(2.))
+                                .text_size(px(11.))
+                                .text_color(content(0.5))
+                                .child("What's new"),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .id("dismiss-installed-update")
+                .role(Role::Button)
+                .aria_label("Dismiss update notification")
+                .debug_selector(|| "dismiss-installed-update".into())
+                // The X sits over the clickable card; keep its click from opening What's new.
+                .block_mouse_except_scroll()
+                .absolute()
+                .right(px(4.))
+                .top(px(4.))
+                .size(px(24.))
+                .rounded(px(6.))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(content(0.45))
+                .hover(|s| s.bg(content(0.08)).text_color(content(1.)))
+                .on_click(on_dismiss)
+                .child(icon("x", 14.)),
+        )
+        .into_any_element()
 }
 struct ReleaseNotes {
     date: Option<String>,

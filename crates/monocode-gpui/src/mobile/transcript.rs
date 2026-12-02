@@ -9,6 +9,7 @@
 //! prompts or background-task labels; and assignment wrappers stay in user
 //! text, as the desktop shows them.
 use crate::activity::Kind;
+pub(crate) use crate::notifications::approvals::PendingInput as Pending;
 use crate::transcript::{self as desk, Presented, attachments, dates, phases, projection};
 use monocode_core::{
     agent::TurnInfo,
@@ -47,14 +48,6 @@ pub(crate) struct Source<'a> {
     /// The sessions a Mono started, as the phone's cards show them, by
     /// session: where each runs and how it stands. Only these get cards.
     pub launches: &'a HashMap<i64, Value>,
-}
-
-/// An approval waiting on the desktop. The phone shows a waiting question as
-/// a card of its own, so questions never come here.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Pending {
-    pub id: String,
-    pub label: String,
 }
 
 /// One prompt block and the response under it.
@@ -177,7 +170,7 @@ pub(crate) fn build(source: &Source, range: std::ops::Range<usize>) -> Vec<Value
                 items.extend(source.pending.iter().map(|pending| {
                     json!({
                         "type": "notice",
-                        "id": format!("input:{}", pending.id),
+                        "id": format!("input:{}", pending.request_id),
                         "text": format!("Waiting for approval on desktop: {}", pending.label),
                     })
                 }));
@@ -860,6 +853,7 @@ fn duration_or_zero(source: &Source, run: Run) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::notifications::approvals::InputKind;
 
     #[test]
     fn waiting_approvals_end_the_latest_turn() {
@@ -867,11 +861,13 @@ mod tests {
         let turns = HashMap::new();
         let pending = [
             Pending {
-                id: "a1".into(),
+                request_id: "a1".into(),
+                kind: InputKind::Approval,
                 label: "Run npm test".into(),
             },
             Pending {
-                id: "a2".into(),
+                request_id: "a2".into(),
+                kind: InputKind::Approval,
                 label: "Delete build".into(),
             },
         ];

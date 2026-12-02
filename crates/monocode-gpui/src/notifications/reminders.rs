@@ -80,7 +80,6 @@ impl View {
         });
         self.error = error;
         self.desktop_alerts = desktop_alerts;
-        // Shell syncs on every render; only a change may redraw.
         if !unchanged {
             cx.notify();
         }

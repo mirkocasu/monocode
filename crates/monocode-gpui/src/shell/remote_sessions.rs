@@ -95,10 +95,17 @@ impl Shell {
                             if this.workspace.tab_of(id).is_none() {
                                 this.session_summaries.remove(&id);
                                 this.sessions.remove(&id);
+                                this.notification_state
+                                    .github
+                                    .update(cx, |feed, cx| feed.remove_session(id, cx));
+                                this.forget_notification_session(id, cx);
                             }
                         }
+                        let mut has_linked = false;
                         for (summary, running, waiting, draft) in summaries {
                             let id = summary.id;
+                            has_linked |=
+                                crate::notifications::github_activity::has_linked_item(&summary);
                             changed |= this.remote_marks.insert(id, (running, waiting))
                                 != Some((running, waiting));
                             changed |= if draft {
@@ -128,6 +135,10 @@ impl Shell {
                                 this.session_summaries.insert(id, summary.clone()) != Some(summary);
                         }
                         if changed {
+                            this.sync_reminder_notices(cx);
+                            if has_linked {
+                                this.ensure_linked_polling(cx);
+                            }
                             if this.workspace.project == project {
                                 this.refresh_sidebar_structure(cx);
                                 this.invalidate_chrome(cx);

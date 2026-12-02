@@ -212,14 +212,13 @@ impl Conversation {
     /// The approvals waiting on the desktop, for the phone's transcript;
     /// saved rows never record them. Questions are left out: the phone shows
     /// the waiting one as a card of its own (see `mobile_question`).
-    pub(crate) fn mobile_pending(&self, cx: &gpui::App) -> Vec<crate::mobile::transcript::Pending> {
+    pub(crate) fn mobile_pending(
+        &self,
+        cx: &gpui::App,
+    ) -> Vec<crate::notifications::approvals::PendingInput> {
         self.pending_notification_inputs(cx)
             .into_iter()
             .filter(|input| input.kind != InputKind::Question)
-            .map(|input| crate::mobile::transcript::Pending {
-                id: input.request_id,
-                label: input.label,
-            })
             .collect()
     }
 

@@ -378,11 +378,12 @@ impl Shell {
     pub(super) fn project_notification_menu(&self, cwd: &str) -> MenuAction {
         let now = monocode_core::time::now_ms();
         let prefs = &self.workspace.preferences;
-        let muted = prefs.known_notification_project_id(cwd).is_some_and(|id| {
-            let preference = &prefs.project_notifications[id];
-            preference.get("mutedUntil") == Some(&serde_json::Value::Null)
-                || preference["mutedUntil"].as_u64().is_some_and(|at| at > now)
-        });
+        let muted = crate::notifications::delivery::is_path_muted(
+            &prefs.project_notifications,
+            &prefs.notification_projects,
+            cwd,
+            now,
+        );
         if muted {
             MenuAction::new("mute:resume", "Resume notifications").icon("bell")
         } else {
@@ -409,8 +410,16 @@ impl Shell {
             self.open_settings(crate::settings::Section::Inbox, window, cx);
             return;
         }
+        let now = monocode_core::time::now_ms();
+        let prefs = &mut *self.workspace.preferences;
         if action == "mute:resume" {
-            self.workspace.preferences.resume_notification_project(cwd);
+            crate::notifications::delivery::mute_path(
+                &mut prefs.project_notifications,
+                &prefs.notification_projects,
+                cwd,
+                None,
+                now,
+            );
         } else {
             let hours = match action {
                 "mute:1h" => Some(1),
@@ -419,10 +428,16 @@ impl Shell {
                 "mute:forever" => None,
                 _ => return,
             };
-            let until = hours.map(|hours| monocode_core::time::now_ms() + hours * 3_600_000);
-            self.workspace
-                .preferences
-                .mute_notification_project(cwd, until);
+            let mute = hours.map_or(crate::notifications::delivery::Mute::Indefinite, |hours| {
+                crate::notifications::delivery::Mute::Until(now + hours * 3_600_000)
+            });
+            crate::notifications::delivery::mute_path(
+                &mut prefs.project_notifications,
+                &prefs.notification_projects,
+                cwd,
+                Some(mute),
+                now,
+            );
         }
         self.apply_preferences(cx);
         self.sync_settings(cx);

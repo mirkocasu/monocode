@@ -1,36 +1,45 @@
 //! Hosts the same notification stack as App.tsx, and routes native clicks.
 use super::*;
-use crate::notifications::{
-    app_update::{self, AppUpdateEvent, InstalledUpdateNotice, WhatsNew, WhatsNewEvent},
-    approvals::{self, ApprovalNotices, SessionInputs},
-    delivery::{self, Permission, Target},
-    errors,
-    file_error::{FileErrorNotice, FileErrorNoticeEvent},
-    github_activity::{self, GithubActivity, GithubActivityEvent},
-    harness_updates::{HarnessUpdates, HarnessUpdatesEvent},
-    layout_notice::{LayoutNotice, LayoutNoticeEvent},
-    linked_activity::{Cleanup, LinkedActivity, LinkedActivityEvent},
-    platform, reminders,
-    updater::{self, Event as UpdaterEvent, Updater},
+use crate::{
+    notifications::{
+        app_update::{self, WhatsNew, WhatsNewEvent},
+        approvals::{self, ApprovalNotices, SessionInputs},
+        delivery::{self, Permission, Target},
+        errors, file_error,
+        github_activity::{self, GithubActivity, GithubActivityEvent},
+        harness_updates::{HarnessUpdates, HarnessUpdatesEvent},
+        layout_notice,
+        linked_activity::{LinkedActivity, LinkedActivityEvent},
+        platform, reminders,
+        updater::{self, Event as UpdaterEvent, Updater},
+    },
+    schedule::{self, Next, Rule},
+    ui::icon_button,
 };
-use crate::ui::icon_button;
-use std::time::Duration;
+use std::{collections::BTreeMap, time::Duration};
+
+#[cfg(test)]
+#[derive(Default)]
+pub(super) struct NoticeProbe {
+    pub(super) chats_inspected: usize,
+    pub(super) deadline_ticks: usize,
+    pub(super) linked_polls: usize,
+    pub(super) delivered: Vec<(i64, String, String)>,
+}
 
 pub(super) struct State {
     pub region: AnchorSlot,
     pub harness: Entity<HarnessUpdates>,
     pub approvals: Entity<ApprovalNotices>,
     pub reminders: Entity<reminders::View>,
-    pub layout: Entity<LayoutNotice>,
-    pub installed: Entity<InstalledUpdateNotice>,
     pub updater: Entity<Updater>,
-    pub file_error: Entity<FileErrorNotice>,
+    pub file_error: Option<String>,
+    pub installed: Option<String>,
     pub reminder_error: Option<String>,
     pub github: Entity<GithubActivity>,
-    linked: HashMap<i64, Entity<LinkedActivity>>,
-    linked_cleanup: HashMap<i64, Cleanup>,
+    linked: HashMap<i64, (Entity<LinkedActivity>, Subscription)>,
     linked_seen_ready: bool,
-    linked_last_poll: Option<std::time::Instant>,
+    linked_poll_active: bool,
     linked_revisions: HashMap<String, i64>,
     linked_primed: bool,
     linked_started_at: u64,
@@ -40,13 +49,18 @@ pub(super) struct State {
     permission_probe: Option<gpui::Task<()>>,
     clicks: Option<gpui::Task<()>>,
     announcements: approvals::InputAnnouncements,
+    chats: BTreeMap<i64, SessionInputs>,
+    mono_chat_ids: HashSet<i64>,
+    focus_subscriptions: HashMap<i64, [Subscription; 2]>,
     responding: HashSet<i64>,
     sequence: u64,
     badge: usize,
     sounds_enabled: bool,
     sounds_enabled_at: u64,
-    /// How many notification mute and resume times had passed at the last poll.
-    rule_times_passed: usize,
+    deadline_job: Option<schedule::JobId>,
+    github_job: Option<schedule::JobId>,
+    #[cfg(test)]
+    pub(super) probe: NoticeProbe,
 }
 
 impl State {
@@ -57,21 +71,14 @@ impl State {
                 .new(|cx| HarnessUpdates::new(workspace.preferences.hidden_providers.clone(), cx)),
             approvals: cx.new(|_| ApprovalNotices::default()),
             reminders: cx.new(|_| reminders::View::default()),
-            layout: cx.new(|_| {
-                LayoutNotice::new(
-                    !workspace.classic_layout,
-                    workspace.new_layout_prompt_dismissed,
-                )
-            }),
-            installed: cx.new(|_| InstalledUpdateNotice::new(None)),
             updater: updater::shared(store, cx),
-            file_error: cx.new(|_| FileErrorNotice::new()),
+            file_error: None,
+            installed: None,
             reminder_error: None,
             github: cx.new(|_| GithubActivity::new(HashMap::new())),
             linked: HashMap::new(),
-            linked_cleanup: HashMap::new(),
             linked_seen_ready: false,
-            linked_last_poll: None,
+            linked_poll_active: false,
             linked_revisions: HashMap::new(),
             linked_primed: false,
             linked_started_at: monocode_core::time::now_ms(),
@@ -81,34 +88,42 @@ impl State {
             permission_probe: None,
             clicks: None,
             announcements: Default::default(),
+            chats: BTreeMap::new(),
+            mono_chat_ids: HashSet::new(),
+            focus_subscriptions: HashMap::new(),
             responding: HashSet::new(),
             sequence: 0,
             badge: 0,
             sounds_enabled: workspace.preferences.sounds,
             sounds_enabled_at: 0,
-            rule_times_passed: 0,
+            deadline_job: None,
+            github_job: None,
+            #[cfg(test)]
+            probe: NoticeProbe::default(),
         }
     }
 }
 
-/// How long a hidden app waits to look at reminders again: until the next
-/// one is due, but never long.
-fn reminder_wait(due: impl Iterator<Item = u64>, now: u64) -> Duration {
-    const HIDDEN: Duration = Duration::from_secs(10);
-    due.map(|at| Duration::from_millis(at.saturating_sub(now)))
-        .min()
-        .map_or(HIDDEN, |wait| wait.clamp(Duration::from_secs(1), HIDDEN))
-}
-
 impl Shell {
-    pub(super) fn app_update_footer(&self, cx: &App) -> AnyElement {
+    pub(super) fn app_update_footer(&self, cx: &mut Context<Self>) -> AnyElement {
         let state = &self.notification_state;
         div()
             .flex()
             .flex_col()
             .gap_1p5()
-            .when(state.installed.read(cx).is_visible(), |d| {
-                d.child(div().mx_2().mt_2().child(state.installed.clone()))
+            .when_some(state.installed.as_deref(), |d, version| {
+                let open_version = version.to_owned();
+                d.child(div().mx_2().mt_2().child(app_update::installed_notice(
+                    version,
+                    cx.listener(move |this, _, _, cx| {
+                        this.open_whats_new(open_version.clone(), cx);
+                    }),
+                    cx.listener(|this, _, _, cx| {
+                        this.notification_state.installed = None;
+                        this.invalidate_chrome(cx);
+                        cx.notify();
+                    }),
+                )))
             })
             .when(state.updater.read(cx).actionable(), |d| {
                 d.child(
@@ -132,42 +147,83 @@ impl Shell {
         }));
     }
 
-    /// Call from SessionChanged, so a turn beginning and ending between render
-    /// frames still produces exactly one completion. Render sync shares the set.
+    pub(super) fn sync_notification_preferences(&mut self, cx: &mut Context<Self>) {
+        self.refresh_notification_permission(cx);
+        let sounds = self.workspace.preferences.sounds;
+        if self.notification_state.sounds_enabled != sounds {
+            self.notification_state.sounds_enabled = sounds;
+            if sounds {
+                self.notification_state.sounds_enabled_at = monocode_core::time::now_ms();
+            }
+        }
+        self.sync_approval_notices(cx);
+        self.sync_reminder_notices(cx);
+        self.sync_linked_activity(cx);
+        self.reschedule_notification_deadlines(cx);
+    }
+
     pub(super) fn notification_session_changed(&mut self, id: i64, cx: &mut Context<Self>) {
-        self.process_notification_inputs(cx);
-        let Some(view) = self.sessions.get(&id) else {
+        let Some(view) = self.notification_chat(id, cx) else {
+            self.forget_notification_session(id, cx);
             return;
         };
+        if github_activity::has_linked_item(&view.read(cx).summary) {
+            self.ensure_linked_polling(cx);
+        }
+        self.update_chat_inputs(&view, cx);
         let chat = view.read(cx);
         if chat.responding() {
             self.notification_state.responding.insert(id);
+            self.sync_approval_notices(cx);
             return;
         }
         let ended = self.notification_state.responding.remove(&id) && !chat.busy;
-        if !ended
-            || chat.notification_was_cancelled()
-            || chat.summary.archived
-            || self
-                .monos
-                .as_ref()
-                .is_some_and(|monos| monos.read(cx).is_mono_session(id))
-        {
-            // Ended with no finish to send, as when stopped.
-            if ended {
+        if ended {
+            if chat.notification_was_cancelled()
+                || chat.summary.archived
+                || !self.sessions.contains_key(&id)
+                || self
+                    .monos
+                    .as_ref()
+                    .is_some_and(|monos| monos.read(cx).is_mono_session(id))
+            {
+                // Ended with no finish to send, as when stopped.
                 self.mobile_turn_ended(id);
+            } else {
+                let summary = chat.summary.clone();
+                let body = chat.notification_reply_body(cx);
+                self.deliver_session_notice(
+                    &summary,
+                    "agentFinished",
+                    &body,
+                    Some(crate::sound::Cue::Finished),
+                    cx,
+                );
             }
-            return;
         }
-        let summary = chat.summary.clone();
-        let body = chat.notification_reply_body(cx);
-        self.deliver_session_notice(
-            &summary,
-            "agentFinished",
-            &body,
-            Some(crate::sound::Cue::Finished),
-            cx,
-        );
+        self.sync_approval_notices(cx);
+    }
+
+    pub(super) fn forget_notification_session(&mut self, id: i64, cx: &mut Context<Self>) {
+        self.notification_state.responding.remove(&id);
+        self.notification_state.chats.remove(&id);
+        self.notification_state.mono_chat_ids.remove(&id);
+        self.notification_state.focus_subscriptions.remove(&id);
+        self.notification_state.announcements.remove_session(id);
+        self.notification_state
+            .approvals
+            .update(cx, |notices, _| notices.remove_session(id));
+        if !self.session_summaries.contains_key(&id) && self.notification_chat(id, cx).is_none() {
+            let prefix = format!("{id}:");
+            self.notification_state
+                .linked_revisions
+                .retain(|key, _| !key.starts_with(&prefix));
+        }
+        self.sync_dock_badge();
+        self.sync_approval_notices(cx);
+        self.sync_linked_activity(cx);
+        self.sync_reminder_notices(cx);
+        self.reschedule_notification_deadlines(cx);
     }
 
     pub(super) fn bind_notices(&mut self, cx: &mut Context<Self>) {
@@ -205,35 +261,18 @@ impl Shell {
             &self.notification_state.approvals,
             |this, _, event, cx| match event {
                 approvals::Action::OpenSession { session_id } => {
-                    if let Ok(id) = session_id.parse() {
-                        this.open_notice_target(Target::Session(id), cx);
-                    }
+                    this.open_notice_target(Target::Session(*session_id), cx);
                 }
                 approvals::Action::Decide {
                     session_id,
                     request_id,
                     decision,
                 } => {
-                    if let Ok(id) = session_id.parse()
-                        && let Some(view) = this.notification_chat(id, cx)
-                    {
+                    if let Some(view) = this.notification_chat(*session_id, cx) {
                         view.update(cx, |view, cx| {
                             view.decide_notification_request(request_id, decision.clone(), cx);
                         });
                     }
-                    cx.notify();
-                }
-            },
-        ));
-        self.observations.push(cx.subscribe(
-            &self.notification_state.layout,
-            |this, _, event, cx| {
-                if matches!(event, LayoutNoticeEvent::Try) && this.workspace.classic_layout {
-                    // Dismisses the notice and picks the default frame.
-                    this.toggle_layout(cx);
-                } else {
-                    this.workspace.new_layout_prompt_dismissed = true;
-                    this.persist(cx);
                     cx.notify();
                 }
             },
@@ -267,33 +306,11 @@ impl Shell {
                 }
             },
         ));
-        self.observations.push(cx.subscribe(
-            &self.notification_state.installed,
-            |this, _, event, cx| match event {
-                AppUpdateEvent::Open(version) => this.open_whats_new(version.clone(), cx),
-                AppUpdateEvent::Dismiss => {
-                    this.notification_state
-                        .installed
-                        .update(cx, |notice, cx| notice.set_version(None, cx));
-                    this.invalidate_chrome(cx);
-                    cx.notify();
-                }
-            },
-        ));
-        self.observations.push(cx.subscribe(
-            &self.notification_state.file_error,
-            |this, _, _: &FileErrorNoticeEvent, cx| {
-                this.notification_state
-                    .file_error
-                    .update(cx, |notice, cx| notice.set_message(None, cx));
-                cx.notify();
-            },
-        ));
         if let Some(monos) = self.monos.clone() {
             self.observations.push(cx.subscribe(
                 &monos,
                 |this, _, _: &crate::monos::NotificationChanged, cx| {
-                    this.process_notification_inputs(cx);
+                    this.sync_mono_notification_inputs(cx);
                     cx.notify()
                 },
             ));
@@ -325,9 +342,7 @@ impl Shell {
         cx.spawn(async move |this, cx| {
             if let Ok(Some(version)) = work.await {
                 let _ = this.update(cx, |this, cx| {
-                    this.notification_state
-                        .installed
-                        .update(cx, |notice, cx| notice.set_version(Some(version), cx));
+                    this.notification_state.installed = Some(version);
                     this.invalidate_chrome(cx);
                     cx.notify();
                 });
@@ -343,7 +358,8 @@ impl Shell {
             self.refresh_notification_permission(cx);
         }
         self.notification_state.badge = 0;
-        self.process_notification_inputs(cx);
+        self.sync_all_notification_inputs(cx);
+        self.sync_reminder_notices(cx);
         let clicks = platform::clicks_received();
         self.notification_state.clicks = Some(cx.spawn(async move |this, cx| {
             while let Ok(target) = clicks.recv().await {
@@ -355,50 +371,80 @@ impl Shell {
                 }
             }
         }));
-        // Reminders and linked activity are checked every second while the
-        // app is in view; hidden, no later than every few seconds, and
-        // sooner for a reminder that falls due.
-        schedule::every(
+        let deadline_job = schedule::every(
             cx,
             Duration::from_secs(1),
             Rule::Always,
-            |this: &mut Self, tick, cx| {
+            |this: &mut Self, _, cx| {
+                #[cfg(test)]
+                {
+                    this.notification_state.probe.deadline_ticks += 1;
+                }
                 this.poll_reminders(cx);
-                this.poll_linked_activity(cx);
-                // Scheduled mutes expire without a preference change;
-                // redraw when one does, not on every tick.
-                let passed = this
-                    .workspace
-                    .preferences
-                    .notification_times_passed(monocode_core::time::now_ms());
-                if passed != this.notification_state.rule_times_passed {
-                    this.notification_state.rule_times_passed = passed;
-                    if !this.notification_state.approvals.read(cx).is_empty()
-                        || this
-                            .notification_chats(cx)
-                            .iter()
-                            .any(|v| v.read(cx).needs_approval())
-                    {
-                        cx.notify();
-                    }
-                }
-                if tick.visibility.is_visible() {
-                    Next::Every
-                } else {
-                    Next::After(this.hidden_notification_wait())
-                }
+                this.sync_approval_notices(cx);
+                this.sync_reminder_notices(cx);
+                this.next_notification_wait(monocode_core::time::now_ms())
             },
         );
+        self.notification_state.deadline_job = Some(deadline_job);
+        schedule::wake(deadline_job, cx);
+        let github_job = schedule::every(
+            cx,
+            Duration::from_secs(60),
+            Rule::Visible,
+            |this: &mut Self, _, cx| {
+                this.poll_linked_activity(cx);
+                let active = this.has_linked_sessions(cx);
+                this.notification_state.linked_poll_active = active;
+                if active { Next::Every } else { Next::Idle }
+            },
+        );
+        self.notification_state.github_job = Some(github_job);
     }
 
-    fn hidden_notification_wait(&self) -> Duration {
-        reminder_wait(
-            self.reminders
-                .iter()
-                .filter(|reminder| reminder.fired_at.is_none())
-                .map(|reminder| reminder.due_at),
-            monocode_core::time::now_ms(),
-        )
+    pub(super) fn reschedule_notification_deadlines(&mut self, cx: &mut Context<Self>) {
+        if let Some(job) = self.notification_state.deadline_job {
+            schedule::wake(job, cx);
+        }
+    }
+
+    pub(super) fn wake_linked_activity(&mut self, cx: &mut Context<Self>) {
+        if let Some(job) = self.notification_state.github_job {
+            schedule::wake(job, cx);
+        }
+    }
+
+    pub(super) fn ensure_linked_polling(&mut self, cx: &mut Context<Self>) {
+        if self.notification_state.linked_seen_ready && !self.notification_state.linked_poll_active
+        {
+            self.notification_state.linked_poll_active = true;
+            self.wake_linked_activity(cx);
+        }
+    }
+
+    fn next_notification_deadline(&self, now: u64) -> Option<u64> {
+        let reminder = self
+            .notification_state
+            .reminder_error
+            .is_none()
+            .then(|| {
+                self.reminders
+                    .iter()
+                    .filter(|reminder| reminder.fired_at.is_none())
+                    .map(|reminder| reminder.due_at)
+                    .min()
+            })
+            .flatten();
+        let rule =
+            delivery::next_rule_deadline(&self.workspace.preferences.project_notifications, now);
+        [reminder, rule].into_iter().flatten().min()
+    }
+
+    fn next_notification_wait(&self, now: u64) -> Next {
+        match self.next_notification_deadline(now) {
+            Some(at) => Next::After(Duration::from_millis(at.saturating_sub(now).max(1))),
+            None => Next::Idle,
+        }
     }
 
     fn notification_chats(&self, cx: &App) -> Vec<Entity<Conversation>> {
@@ -419,56 +465,233 @@ impl Shell {
             .or_else(|| self.monos.as_ref()?.read(cx).notification_entity(id, cx))
     }
 
-    /// Advance banners and the Dock badge while an occluded window skips render.
-    fn process_notification_inputs(&mut self, cx: &mut Context<Self>) {
-        let snapshots: Vec<_> = self
-            .notification_chats(cx)
-            .iter()
-            .map(|view| {
-                let chat = view.read(cx);
-                SessionInputs {
-                    session_id: chat.summary.id.to_string(),
-                    title: chat.display_title().to_owned(),
-                    provider: chat.summary.provider.clone(),
-                    harness: Kind::from_id(&chat.summary.provider).label().to_owned(),
-                    pending: chat.pending_notification_inputs(cx),
-                    inbox_ask: false,
-                    orchestration_worker: self.orchestration_worker(chat.summary.id),
-                    conversation_focused: false,
-                }
-            })
-            .collect();
-        self.notification_state.approvals.update(cx, |notices, _| {
-            notices.track_pending(&snapshots);
-        });
+    fn build_chat_inputs(&self, chat: &Conversation, cx: &App) -> SessionInputs {
+        let id = chat.summary.id;
+        let conversation_focused = self
+            .notification_state
+            .chats
+            .get(&id)
+            .is_some_and(|prev| prev.conversation_focused);
+        SessionInputs {
+            session_id: id,
+            title: chat.display_title().to_owned(),
+            provider: chat.summary.provider.clone(),
+            harness: Kind::from_id(&chat.summary.provider).label().to_owned(),
+            cwd: chat.summary.cwd.clone(),
+            pending: chat.pending_notification_inputs(cx),
+            inbox_ask: false,
+            orchestration_worker: self.orchestration_worker(id),
+            conversation_focused,
+        }
+    }
+
+    fn update_chat_inputs(&mut self, view: &Entity<Conversation>, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        {
+            self.notification_state.probe.chats_inspected += 1;
+        }
+        let inputs = self.build_chat_inputs(view.read(cx), cx);
+        let id = inputs.session_id;
+        self.notification_state
+            .approvals
+            .update(cx, |notices, _| notices.track_session(&inputs));
+        let announced = self
+            .notification_state
+            .announcements
+            .reconcile_session(&inputs);
+        self.notification_state.chats.insert(id, inputs);
+        self.sync_dock_badge();
+        if let Some(input) = announced {
+            let summary = view.read(cx).summary.clone();
+            let body = approvals::notice_body(&input);
+            self.deliver_session_notice(
+                &summary,
+                "agentInput",
+                &body,
+                Some(crate::sound::Cue::Input),
+                cx,
+            );
+        }
+    }
+
+    fn sync_dock_badge(&mut self) {
         let badge = delivery::dock_badge_count(
-            snapshots
-                .iter()
-                .filter_map(|s| Some((s.session_id.parse().ok()?, !s.pending.is_empty()))),
+            self.notification_state
+                .chats
+                .values()
+                .map(|s| (s.session_id, !s.pending.is_empty())),
         );
         if badge != self.notification_state.badge {
             self.notification_state.badge = badge;
             platform::set_dock_badge(badge);
         }
-        for (session, input) in self.notification_state.announcements.reconcile(&snapshots) {
-            if let Ok(id) = session.session_id.parse()
+    }
+
+    fn sync_all_notification_inputs(&mut self, cx: &mut Context<Self>) {
+        for view in self.notification_chats(cx) {
+            self.update_chat_inputs(&view, cx);
+        }
+        self.sync_approval_notices(cx);
+    }
+
+    fn sync_mono_notification_inputs(&mut self, cx: &mut Context<Self>) {
+        let views = self
+            .monos
+            .as_ref()
+            .map(|m| m.read(cx).all_notification_chats(cx))
+            .unwrap_or_default();
+        let next_ids: HashSet<i64> = views.iter().map(|v| v.read(cx).summary.id).collect();
+        let stale: Vec<i64> = self
+            .notification_state
+            .mono_chat_ids
+            .iter()
+            .copied()
+            .filter(|id| !next_ids.contains(id) && !self.sessions.contains_key(id))
+            .collect();
+        self.notification_state.mono_chat_ids = next_ids;
+        for id in stale {
+            self.notification_state.chats.remove(&id);
+            self.notification_state.focus_subscriptions.remove(&id);
+            self.notification_state.announcements.remove_session(id);
+            self.notification_state
+                .approvals
+                .update(cx, |notices, _| notices.remove_session(id));
+        }
+        for view in views {
+            if github_activity::has_linked_item(&view.read(cx).summary) {
+                self.ensure_linked_polling(cx);
+            }
+            self.update_chat_inputs(&view, cx);
+        }
+        self.sync_dock_badge();
+        self.sync_approval_notices(cx);
+    }
+
+    fn chat_composer_focused(&self, id: i64, window: &Window, cx: &App) -> bool {
+        let visible = self.notice_session_visible(id, cx);
+        let mono_visible = self.mono_active(cx) && visible;
+        self.window_active
+            && (self.workspace.active == Some(id) || mono_visible)
+            && visible
+            && self
+                .notification_chat(id, cx)
+                .is_some_and(|view| view.read(cx).composer_focused(window, cx))
+    }
+
+    fn update_chat_focus(&mut self, id: i64, window: &Window, cx: &mut Context<Self>) {
+        let focused = self.chat_composer_focused(id, window, cx);
+        if let Some(entry) = self.notification_state.chats.get_mut(&id)
+            && entry.conversation_focused != focused
+        {
+            entry.conversation_focused = focused;
+            self.sync_approval_notices(cx);
+        }
+    }
+
+    pub(super) fn sync_notice_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let pending_ids: Vec<i64> = self
+            .notification_state
+            .chats
+            .values()
+            .filter(|s| !s.pending.is_empty())
+            .map(|s| s.session_id)
+            .collect();
+        if pending_ids.is_empty() {
+            self.notification_state.focus_subscriptions.clear();
+            return;
+        }
+        self.notification_state
+            .focus_subscriptions
+            .retain(|id, _| pending_ids.contains(id));
+        let mut changed = false;
+        for id in pending_ids {
+            if !self
+                .notification_state
+                .focus_subscriptions
+                .contains_key(&id)
                 && let Some(view) = self.notification_chat(id, cx)
             {
-                let summary = view.read(cx).summary.clone();
-                let body = if input.kind == approvals::InputKind::Approval {
-                    format!("Approve: {}", input.label)
-                } else {
-                    input.label
-                };
-                self.deliver_session_notice(
-                    &summary,
-                    "agentInput",
-                    &body,
-                    Some(crate::sound::Cue::Input),
-                    cx,
-                );
+                let handle = view.read(cx).input.focus_handle(cx);
+                let focus_in = cx.on_focus_in(&handle, window, move |this, window, cx| {
+                    this.update_chat_focus(id, window, cx);
+                });
+                let blur = cx.on_blur(&handle, window, move |this, window, cx| {
+                    this.update_chat_focus(id, window, cx);
+                });
+                self.notification_state
+                    .focus_subscriptions
+                    .insert(id, [focus_in, blur]);
+            }
+            let focused = self.chat_composer_focused(id, window, cx);
+            if let Some(entry) = self.notification_state.chats.get_mut(&id)
+                && entry.conversation_focused != focused
+            {
+                entry.conversation_focused = focused;
+                changed = true;
             }
         }
+        if changed {
+            self.sync_approval_notices(cx);
+        }
+    }
+
+    pub(super) fn sync_approval_notices(&mut self, cx: &mut Context<Self>) {
+        let now = monocode_core::time::now_ms();
+        let prefs = &self.workspace.preferences;
+        let chats = &self.notification_state.chats;
+        self.notification_state.approvals.update(cx, |notices, cx| {
+            notices.sync_sessions(
+                chats.values(),
+                |session, at| {
+                    let occurred = at
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis()
+                        .min(u64::MAX as u128) as u64;
+                    delivery::allows_path(
+                        &prefs.project_notifications,
+                        &prefs.notification_projects,
+                        &session.cwd,
+                        "agentInput",
+                        Some(occurred),
+                        now,
+                    )
+                },
+                cx,
+            );
+        });
+    }
+
+    pub(super) fn sync_reminder_notices(&mut self, cx: &mut Context<Self>) {
+        let now = monocode_core::time::now_ms();
+        let prefs = &self.workspace.preferences;
+        let due = self
+            .reminders
+            .iter()
+            .filter(|r| r.due_at <= now)
+            .filter_map(|r| {
+                let summary = self.session_summaries.get(&r.session_id)?;
+                delivery::allows_path(
+                    &prefs.project_notifications,
+                    &prefs.notification_projects,
+                    &summary.cwd,
+                    "reminders",
+                    Some(r.due_at),
+                    now,
+                )
+                .then(|| reminders::Snapshot {
+                    session_id: r.session_id,
+                    due_at: r.due_at,
+                    title: summary.title.clone(),
+                    project: basename(&summary.cwd),
+                    time_label: local_reminder_label(r.due_at),
+                })
+            })
+            .collect();
+        let error = self.notification_state.reminder_error.clone();
+        self.notification_state.reminders.update(cx, |notices, cx| {
+            notices.sync(due, error, prefs.notifications, cx)
+        });
     }
 
     pub(super) fn notice_session_visible(&self, id: i64, cx: &App) -> bool {
@@ -494,146 +717,6 @@ impl Shell {
         })
     }
 
-    pub(super) fn sync_notices(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let now = monocode_core::time::now_ms();
-        // This runs on every Shell frame; borrow the preferences below instead
-        // of cloning their JSON maps each time.
-        let sounds = self.workspace.preferences.sounds;
-        if self.notification_state.sounds_enabled != sounds {
-            self.notification_state.sounds_enabled = sounds;
-            if sounds {
-                self.notification_state.sounds_enabled_at = now;
-            }
-        }
-        let views = self.notification_chats(cx);
-        let mut snapshots = Vec::new();
-        let mut directories = HashMap::new();
-        let mut completed = Vec::new();
-        let mut quiet = Vec::new();
-        let mut live_ids = HashSet::new();
-        for view in views {
-            let chat = view.read(cx);
-            let id = chat.summary.id;
-            live_ids.insert(id);
-            if chat.responding() {
-                self.notification_state.responding.insert(id);
-            } else if self.notification_state.responding.remove(&id) && !chat.busy {
-                if !chat.notification_was_cancelled()
-                    && !chat.summary.archived
-                    && self.sessions.contains_key(&id)
-                    && !self
-                        .monos
-                        .as_ref()
-                        .is_some_and(|monos| monos.read(cx).is_mono_session(id))
-                {
-                    completed.push((chat.summary.clone(), chat.notification_reply_body(cx)));
-                } else {
-                    // Ended with no finish to send, as when stopped.
-                    quiet.push(id);
-                }
-            }
-            directories.insert(id.to_string(), chat.summary.cwd.clone());
-            let mono_visible = self.mono_active(cx) && self.notice_session_visible(id, cx);
-            snapshots.push(SessionInputs {
-                session_id: id.to_string(),
-                title: chat.display_title().to_owned(),
-                provider: chat.summary.provider.clone(),
-                harness: Kind::from_id(&chat.summary.provider).label().to_owned(),
-                pending: chat.pending_notification_inputs(cx),
-                inbox_ask: false,
-                orchestration_worker: self.orchestration_worker(id),
-                conversation_focused: self.window_active
-                    && (self.workspace.active == Some(id) || mono_visible)
-                    && self.notice_session_visible(id, cx)
-                    && chat.composer_focused(window, cx),
-            });
-        }
-        self.notification_state
-            .responding
-            .retain(|id| live_ids.contains(id));
-        for id in quiet {
-            self.mobile_turn_ended(id);
-        }
-        let badge = delivery::dock_badge_count(
-            snapshots
-                .iter()
-                .filter_map(|s| Some((s.session_id.parse().ok()?, !s.pending.is_empty()))),
-        );
-        if self.notification_state.badge != badge {
-            self.notification_state.badge = badge;
-            platform::set_dock_badge(badge);
-        }
-        let announcements = self.notification_state.announcements.reconcile(&snapshots);
-        for (session, input) in announcements {
-            if let Ok(id) = session.session_id.parse()
-                && let Some(view) = self.notification_chat(id, cx)
-            {
-                let summary = view.read(cx).summary.clone();
-                self.deliver_session_notice(
-                    &summary,
-                    "agentInput",
-                    &input.label,
-                    Some(crate::sound::Cue::Input),
-                    cx,
-                );
-            }
-        }
-        for (summary, body) in completed {
-            self.deliver_session_notice(
-                &summary,
-                "agentFinished",
-                &body,
-                Some(crate::sound::Cue::Finished),
-                cx,
-            );
-        }
-        let prefs = &self.workspace.preferences;
-        self.notification_state.approvals.update(cx, |notices, cx| {
-            notices.sync(
-                &snapshots,
-                |session, at| {
-                    let occurred = at
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_millis()
-                        .min(u64::MAX as u128) as u64;
-                    directories.get(&session.session_id).is_some_and(|cwd| {
-                        prefs.allows_project_notification(cwd, "agentInput", Some(occurred), now)
-                    })
-                },
-                cx,
-            )
-        });
-        let due = self
-            .reminders
-            .iter()
-            .filter(|r| r.due_at <= now)
-            .filter_map(|r| {
-                let summary = self.session_summaries.get(&r.session_id)?;
-                prefs
-                    .allows_project_notification(&summary.cwd, "reminders", Some(r.due_at), now)
-                    .then(|| reminders::Snapshot {
-                        session_id: r.session_id,
-                        due_at: r.due_at,
-                        title: summary.title.clone(),
-                        project: basename(&summary.cwd),
-                        time_label: local_reminder_label(r.due_at),
-                    })
-            })
-            .collect();
-        let error = self.notification_state.reminder_error.clone();
-        self.notification_state.reminders.update(cx, |notices, cx| {
-            notices.sync(due, error, prefs.notifications, cx)
-        });
-        self.notification_state.layout.update(cx, |notice, cx| {
-            notice.set_snapshot(
-                !self.workspace.classic_layout,
-                self.workspace.new_layout_prompt_dismissed,
-                cx,
-            )
-        });
-    }
-
     pub(super) fn deliver_session_notice(
         &mut self,
         summary: &Session,
@@ -642,6 +725,12 @@ impl Shell {
         cue: Option<crate::sound::Cue>,
         cx: &mut Context<Self>,
     ) {
+        #[cfg(test)]
+        self.notification_state.probe.delivered.push((
+            summary.id,
+            category.to_owned(),
+            body.to_owned(),
+        ));
         self.notify_mobile(summary, category, body, cx);
         self.dispatch_notice(
             summary,
@@ -684,7 +773,14 @@ impl Shell {
             Target::Reminder { due_at, .. } => due_at,
         };
         let prefs = &self.workspace.preferences;
-        if !prefs.allows_project_notification(&summary.cwd, category, Some(occurred), now) {
+        if !delivery::allows_path(
+            &prefs.project_notifications,
+            &prefs.notification_projects,
+            &summary.cwd,
+            category,
+            Some(occurred),
+            now,
+        ) {
             return;
         }
         let notify = delivery::should_notify(
@@ -734,7 +830,14 @@ impl Shell {
                 if !accepted
                     && prefs.sounds
                     && occurred >= this.notification_state.sounds_enabled_at
-                    && prefs.allows_project_notification(&directory, &category, Some(occurred), now)
+                    && delivery::allows_path(
+                        &prefs.project_notifications,
+                        &prefs.notification_projects,
+                        &directory,
+                        &category,
+                        Some(occurred),
+                        now,
+                    )
                     && let Some(cue) = cue
                 {
                     crate::sound::play(cue, &crate::services::data_dir(cx));
@@ -858,9 +961,13 @@ impl Shell {
                     Ok(()) => this.notification_state.reminder_error = None,
                 }
                 this.invalidate_chrome(cx);
+                this.sync_reminder_notices(cx);
+                this.reschedule_notification_deadlines(cx);
                 cx.notify();
             });
         }));
+        self.sync_reminder_notices(cx);
+        self.reschedule_notification_deadlines(cx);
         self.invalidate_chrome(cx);
         cx.notify();
     }
@@ -903,6 +1010,7 @@ impl Shell {
                 }
                 Err(error) => {
                     this.notification_state.reminder_error = Some(error);
+                    this.sync_reminder_notices(cx);
                     cx.notify();
                 }
             });
@@ -934,6 +1042,8 @@ impl Shell {
                     }
                     Err(error) => this.notification_state.reminder_error = Some(error),
                 }
+                this.sync_reminder_notices(cx);
+                this.reschedule_notification_deadlines(cx);
                 this.invalidate_chrome(cx);
                 cx.notify();
             });
@@ -1005,8 +1115,14 @@ impl Shell {
                         })),
                 ))
             })
-            .when(state.file_error.read(cx).is_visible(), |stack| {
-                stack.child(state.file_error.clone())
+            .when_some(state.file_error.clone(), |stack, message| {
+                stack.child(file_error::render(
+                    message,
+                    cx.listener(|this, _, _, cx| {
+                        this.notification_state.file_error = None;
+                        cx.notify();
+                    }),
+                ))
             })
             .when(!state.reminders.read(cx).is_empty(), |d| {
                 d.child(
@@ -1019,9 +1135,28 @@ impl Shell {
             .when(state.harness.read(cx).is_visible(), |d| {
                 d.child(div().w(px(340.)).max_w_full().child(state.harness.clone()))
             })
-            .when(state.layout.read(cx).is_visible(), |d| {
-                d.child(div().w(px(340.)).max_w_full().child(state.layout.clone()))
-            })
+            .when(
+                self.workspace.classic_layout && !self.workspace.new_layout_prompt_dismissed,
+                |d| {
+                    d.child(div().w(px(340.)).max_w_full().child(layout_notice::render(
+                        cx.listener(|this, _, _, cx| {
+                            this.workspace.new_layout_prompt_dismissed = true;
+                            this.persist(cx);
+                            cx.notify();
+                        }),
+                        cx.listener(|this, _, _, cx| {
+                            if this.workspace.classic_layout {
+                                // Dismisses the notice and picks the default frame.
+                                this.toggle_layout(cx);
+                            } else {
+                                this.workspace.new_layout_prompt_dismissed = true;
+                                this.persist(cx);
+                                cx.notify();
+                            }
+                        }),
+                    )))
+                },
+            )
             .when(!state.approvals.read(cx).is_empty(), |d| {
                 d.child(
                     div()
@@ -1122,66 +1257,82 @@ impl Shell {
             let _ = this.update(cx, |this, cx| {
                 this.notification_state
                     .github
-                    .update(cx, |feed, _| feed.restore_seen(seen));
+                    .update(cx, |feed, cx| feed.restore_seen(seen, cx));
                 this.notification_state.linked_seen_ready = true;
-                this.poll_linked_activity(cx);
+                this.wake_linked_activity(cx);
             });
         })
         .detach();
     }
 
+    fn has_linked_sessions(&self, cx: &App) -> bool {
+        self.session_summaries
+            .values()
+            .any(github_activity::has_linked_item)
+            || self
+                .notification_chats(cx)
+                .into_iter()
+                .any(|view| github_activity::has_linked_item(&view.read(cx).summary))
+    }
+
     fn poll_linked_activity(&mut self, cx: &mut Context<Self>) {
-        if self.notification_state.linked_seen_ready
-            && self
-                .notification_state
-                .linked_last_poll
-                .is_none_or(|at| at.elapsed() >= Duration::from_secs(60))
-            && self.notification_state.github.read(cx).ready_to_poll()
+        if !self.notification_state.linked_seen_ready || !self.has_linked_sessions(cx) {
+            return;
+        }
+        let mut sessions: HashMap<i64, Session> = self
+            .session_summaries
+            .iter()
+            .filter(|(_, s)| github_activity::has_linked_item(s))
+            .map(|(&id, s)| (id, s.clone()))
+            .collect();
+        for view in self.notification_chats(cx) {
+            let summary = &view.read(cx).summary;
+            if github_activity::has_linked_item(summary) {
+                sessions.insert(summary.id, summary.clone());
+            }
+        }
+        if sessions.is_empty() {
+            return;
+        }
+        #[cfg(test)]
         {
-            self.notification_state.linked_last_poll = Some(std::time::Instant::now());
-            let mut sessions = self.session_summaries.clone();
-            for view in self.notification_chats(cx) {
-                let summary = view.read(cx).summary.clone();
-                sessions.insert(summary.id, summary);
-            }
-            self.notification_state.github.update(cx, |feed, cx| {
-                feed.poll(sessions.into_values().collect(), cx)
-            });
+            self.notification_state.probe.linked_polls += 1;
         }
-        let pending = self.notification_state.linked_cleanup.clone();
-        for (id, action) in pending {
-            if self.archiving.contains(&id) || self.deleting.contains(&id) {
-                continue;
-            }
-            let success = match action {
-                Cleanup::Archive => self.session_summaries.get(&id).is_some_and(|s| s.archived),
-                Cleanup::Delete => !self.session_summaries.contains_key(&id),
-            };
-            self.notification_state.linked_cleanup.remove(&id);
-            if let Some(notice) = self.notification_state.linked.get(&id).cloned() {
-                notice.update(cx, |notice, cx| notice.finish_cleanup(success, cx));
-            }
-            if success {
-                self.notification_state
-                    .github
-                    .update(cx, |feed, cx| feed.acknowledge(id, cx));
-            }
+        self.notification_state.github.update(cx, |feed, cx| {
+            feed.poll(sessions.into_values().collect(), cx)
+        });
+    }
+
+    pub(super) fn finish_linked_cleanup(
+        &mut self,
+        id: i64,
+        succeeded: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(notice) = self
+            .notification_state
+            .linked
+            .get(&id)
+            .map(|(notice, _)| notice.clone())
+        else {
+            return;
+        };
+        notice.update(cx, |notice, cx| notice.finish_cleanup(succeeded, cx));
+        if succeeded {
+            self.notification_state
+                .github
+                .update(cx, |feed, cx| feed.acknowledge(id, cx));
         }
+        self.sync_linked_activity(cx);
     }
 
     fn linked_activity_allowed(&self, card: &github_activity::Card) -> bool {
-        let project = format!(
-            "repository:github.com/{}",
-            card.item.repo.trim().to_lowercase()
-        );
-        let category = if card.item.kind == "pr" {
-            "pullRequests"
-        } else {
-            "issues"
-        };
+        let project = card.notification_project();
+        let category = card.item_kind().category();
         let occurred = u64::try_from(card.updated_at).ok();
         occurred.is_some()
-            && self.workspace.preferences.allows_notification_project(
+            && delivery::allows_project(
+                &self.workspace.preferences.project_notifications,
                 &project,
                 category,
                 occurred,
@@ -1190,105 +1341,93 @@ impl Shell {
     }
 
     fn observe_linked_activity(&mut self, cx: &mut Context<Self>) {
-        let cards: Vec<_> = self
-            .notification_state
-            .github
-            .read(cx)
-            .cards
-            .values()
-            .cloned()
-            .collect();
-        for card in cards {
-            let key = format!(
-                "{}:{}:{}:{}",
-                card.session,
-                card.item.repo.to_lowercase(),
-                card.item.kind,
-                card.item.number
-            );
-            let previous = self.notification_state.linked_revisions.get(&key).copied();
-            self.notification_state
-                .linked_revisions
-                .insert(key, previous.unwrap_or(0).max(card.updated_at));
-            // The first successful feed is a baseline, never a new-activity
-            // announcement. Acknowledgment and local-turn cutoffs are applied
-            // by the feed before a card enters this collection.
-            let newly_changed = self.notification_state.linked_primed
-                && previous.is_none_or(|at| card.updated_at > at);
-            let occurred = u64::try_from(card.updated_at).unwrap_or(0);
-            if newly_changed
-                && !card.details_error
-                && self.linked_activity_allowed(&card)
-                && self.workspace.preferences.sounds
-                && occurred >= self.notification_state.sounds_enabled_at
-                && occurred >= self.notification_state.linked_started_at
-            {
-                // React uses a deduplicated chime, without an OS/banner here.
-                crate::sound::play(
-                    crate::sound::Cue::LinkedActivity,
-                    &crate::services::data_dir(cx),
+        let now_sounds_at = self.notification_state.sounds_enabled_at;
+        let started_at = self.notification_state.linked_started_at;
+        let primed = self.notification_state.linked_primed;
+        let sounds = self.workspace.preferences.sounds;
+        let play_chime = {
+            let github = self.notification_state.github.read(cx);
+            let mut chime = false;
+            for card in github.cards().values() {
+                let key = format!(
+                    "{}:{}:{:?}:{}",
+                    card.session,
+                    card.item.repo.to_lowercase(),
+                    card.item_kind(),
+                    card.item.number
                 );
+                let previous = self.notification_state.linked_revisions.get(&key).copied();
+                self.notification_state
+                    .linked_revisions
+                    .insert(key, previous.unwrap_or(0).max(card.updated_at));
+                // The first successful feed is a baseline, never a new-activity
+                // announcement. Acknowledgment and local-turn cutoffs are applied
+                // by the feed before a card enters this collection.
+                let newly_changed = primed && previous.is_none_or(|at| card.updated_at > at);
+                let occurred = u64::try_from(card.updated_at).unwrap_or(0);
+                if newly_changed
+                    && !card.details_error
+                    && self.linked_activity_allowed(card)
+                    && sounds
+                    && occurred >= now_sounds_at
+                    && occurred >= started_at
+                {
+                    chime = true;
+                }
             }
+            chime
+        };
+        if play_chime {
+            // React uses a deduplicated chime, without an OS/banner here.
+            crate::sound::play(
+                crate::sound::Cue::LinkedActivity,
+                &crate::services::data_dir(cx),
+            );
         }
         self.notification_state.linked_primed = true;
     }
 
     fn sync_linked_activity(&mut self, cx: &mut Context<Self>) {
-        let ids: Vec<_> = self.notification_state.linked.keys().copied().collect();
-        for id in ids {
-            let card = self
-                .notification_state
-                .github
-                .read(cx)
-                .cards
-                .get(&id)
-                .filter(|card| self.linked_activity_allowed(card))
-                .cloned();
-            let can_cleanup = self.session_summaries.get(&id).is_some_and(|s| !s.archived);
-            if let Some(notice) = self.notification_state.linked.get(&id) {
+        let allowed_cards: Vec<(i64, bool)> = self
+            .notification_state
+            .github
+            .read(cx)
+            .cards()
+            .iter()
+            .filter(|(_, card)| self.linked_activity_allowed(card))
+            .map(|(&id, _)| {
+                let can_cleanup = self.session_summaries.get(&id).is_some_and(|s| !s.archived);
+                (id, can_cleanup)
+            })
+            .collect();
+        self.notification_state
+            .linked
+            .retain(|id, _| allowed_cards.iter().any(|(allowed, _)| allowed == id));
+        let github = self.notification_state.github.clone();
+        for (id, can_cleanup) in allowed_cards {
+            if let Some((notice, _)) = self.notification_state.linked.get(&id) {
                 notice.update(cx, |notice, cx| {
-                    notice.set_snapshot(card, can_cleanup, can_cleanup, cx)
+                    notice.set_cleanup_allowed(can_cleanup, can_cleanup, cx)
                 });
+            } else {
+                let notice = cx.new(|cx| {
+                    LinkedActivity::new(id, github.clone(), can_cleanup, can_cleanup, cx)
+                });
+                let sub = cx.subscribe(&notice, |this, _, event, cx| {
+                    this.handle_linked_activity(event.clone(), cx)
+                });
+                self.notification_state.linked.insert(id, (notice, sub));
             }
         }
     }
 
     /// The pane host positions the returned card at top/right 12px, clipped to
     /// the exact session surface, so split chats and Mono sessions stay scoped.
-    pub(super) fn linked_notice(
-        &mut self,
-        id: i64,
-        cx: &mut Context<Self>,
-    ) -> Option<Entity<LinkedActivity>> {
-        let card = self
-            .notification_state
-            .github
-            .read(cx)
-            .cards
+    pub(super) fn linked_notice(&self, id: i64, _cx: &App) -> Option<Entity<LinkedActivity>> {
+        self.notification_state
+            .linked
             .get(&id)
-            .filter(|card| self.linked_activity_allowed(card))?;
-        let can_cleanup = self.session_summaries.get(&id).is_some_and(|s| !s.archived);
-        if let Some(notice) = self.notification_state.linked.get(&id) {
-            if !notice.read(cx).shows(card, can_cleanup, can_cleanup) {
-                let card = card.clone();
-                notice.update(cx, |notice, cx| {
-                    notice.set_snapshot(Some(card), can_cleanup, can_cleanup, cx)
-                });
-            }
-            return Some(notice.clone());
-        }
-        let card = card.clone();
-        let notice = cx.new(|cx| {
-            let mut notice = LinkedActivity::new();
-            notice.set_snapshot(Some(card), can_cleanup, can_cleanup, cx);
-            notice
-        });
-        self.observations
-            .push(cx.subscribe(&notice, |this, _, event, cx| {
-                this.handle_linked_activity(event.clone(), cx)
-            }));
-        self.notification_state.linked.insert(id, notice.clone());
-        Some(notice)
+            .map(|(notice, _)| notice.clone())
     }
 
     fn handle_linked_activity(&mut self, event: LinkedActivityEvent, cx: &mut Context<Self>) {
@@ -1347,11 +1486,9 @@ impl Shell {
             }
             LinkedActivityEvent::Archive(id) => {
                 self.toggle_archive(id, cx);
-                if self.archiving.contains(&id) {
-                    self.notification_state
-                        .linked_cleanup
-                        .insert(id, Cleanup::Archive);
-                } else if let Some(notice) = self.notification_state.linked.get(&id) {
+                if !self.archiving.contains(&id)
+                    && let Some((notice, _)) = self.notification_state.linked.get(&id)
+                {
                     notice.update(cx, |notice, cx| notice.finish_cleanup(false, cx));
                 }
             }
@@ -1374,11 +1511,9 @@ impl Shell {
                         if confirmed {
                             this.delete_session(id, window, cx);
                         }
-                        if this.deleting.contains(&id) {
-                            this.notification_state
-                                .linked_cleanup
-                                .insert(id, Cleanup::Delete);
-                        } else if let Some(notice) = this.notification_state.linked.get(&id) {
+                        if !this.deleting.contains(&id)
+                            && let Some((notice, _)) = this.notification_state.linked.get(&id)
+                        {
                             notice.update(cx, |notice, cx| notice.finish_cleanup(false, cx));
                         }
                     });
@@ -1396,20 +1531,20 @@ mod tests {
     use gpui::{TestAppContext, VisualTestContext};
 
     #[test]
-    fn a_hidden_app_looks_at_reminders_when_one_falls_due_and_never_later_than_ten_seconds() {
+    fn deadline_scheduling_parks_when_empty_and_wakes_at_nearest_deadline() {
         let now = 1_000_000;
-        let wait = |due: Vec<u64>| reminder_wait(due.into_iter(), now);
-        assert_eq!(wait(vec![]), Duration::from_secs(10));
-        assert_eq!(
-            wait(vec![now + 3_000, now + 60_000]),
-            Duration::from_secs(3)
+        let mut rules = serde_json::json!({});
+        delivery::mute_projects(
+            &mut rules,
+            &["local:/work/repo".into()],
+            Some(delivery::Mute::Until(now + 60_000)),
+            now,
         );
-        assert_eq!(wait(vec![now + 600_000]), Duration::from_secs(10));
         assert_eq!(
-            wait(vec![now - 5_000]),
-            Duration::from_secs(1),
-            "a reminder already due is not retried in a tight loop"
+            delivery::next_rule_deadline(&rules, now),
+            Some(now + 60_000)
         );
+        assert_eq!(delivery::next_rule_deadline(&rules, now + 60_000), None);
     }
 
     #[gpui::test]
@@ -1420,12 +1555,7 @@ mod tests {
         window
             .update(visual, |shell, _, cx| {
                 shell.error = Some("Could not save workspace".into());
-                shell
-                    .notification_state
-                    .file_error
-                    .update(cx, |notice, cx| {
-                        notice.set_message(Some("Could not rename file".into()), cx);
-                    });
+                shell.notification_state.file_error = Some("Could not rename file".into());
                 cx.notify();
             })
             .unwrap();
@@ -1464,9 +1594,9 @@ mod tests {
         visual.refresh().unwrap();
         assert!(visual.debug_bounds("file-action-error").is_none());
         window
-            .update(visual, |shell, _, cx| {
+            .update(visual, |shell, _, _| {
                 assert!(shell.error.is_none());
-                assert!(!shell.notification_state.file_error.read(cx).is_visible());
+                assert!(shell.notification_state.file_error.is_none());
             })
             .unwrap();
     }
@@ -1477,9 +1607,7 @@ mod tests {
         let visual = &mut VisualTestContext::from_window(window.into(), cx);
         window
             .update(visual, |shell, _, cx| {
-                shell.notification_state.installed.update(cx, |notice, cx| {
-                    notice.set_version(Some("1.2.3".into()), cx)
-                });
+                shell.notification_state.installed = Some("1.2.3".into());
                 shell.invalidate_chrome(cx);
                 cx.notify();
             })
@@ -1490,9 +1618,275 @@ mod tests {
         visual.simulate_click(close.center(), Default::default());
         visual.run_until_parked();
         window
-            .update(visual, |shell, _, cx| {
-                assert!(!shell.notification_state.installed.read(cx).is_visible());
+            .update(visual, |shell, _, _| {
+                assert!(shell.notification_state.installed.is_none());
                 assert!(shell.notification_state.whats_new.is_none());
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn one_approval_produces_consistent_body_updates_hidden_and_skips_render_work(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, a, b) = crate::shell::tests::window(cx);
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        window
+            .update(visual, |shell, _, cx| {
+                shell.ensure_session(b, cx);
+                shell.window_active = false;
+                shell.notification_state.probe.chats_inspected = 0;
+                shell.notification_state.probe.delivered.clear();
+            })
+            .unwrap();
+
+        // Drawing frames without session changes must inspect zero chats.
+        visual.refresh().unwrap();
+        visual.refresh().unwrap();
+        window
+            .update(visual, |shell, _, _| {
+                assert_eq!(shell.notification_state.probe.chats_inspected, 0);
+            })
+            .unwrap();
+
+        // Pushing an approval on `a` while hidden updates only `a` (1 chat, not 2)
+        // and updates ApprovalNotices + badge + announcement body before any render.
+        window
+            .update(visual, |shell, _, cx| {
+                let chat_a = shell.sessions[&a].clone();
+                chat_a.update(cx, |chat, cx| {
+                    chat.push_approval_for_test(
+                        monocode_core::agent::Approval {
+                            id: "req-1".into(),
+                            title: "Run tests".into(),
+                            detail: "cargo test".into(),
+                            can_remember: true,
+                        },
+                        cx,
+                    );
+                });
+            })
+            .unwrap();
+        visual.run_until_parked();
+        window
+            .update(visual, |shell, _, cx| {
+                assert_eq!(shell.notification_state.probe.chats_inspected, 1);
+                assert_eq!(shell.notification_state.badge, 1);
+                assert!(!shell.notification_state.approvals.read(cx).is_empty());
+                assert_eq!(
+                    shell.notification_state.probe.delivered,
+                    vec![(a, "agentInput".into(), "Approve: Run tests".into())]
+                );
+            })
+            .unwrap();
+
+        // Forgetting `a` clears its approval notice and badge.
+        window
+            .update(visual, |shell, _, cx| {
+                shell.workspace.close_pane(a);
+                shell.forget_notification_session(a, cx);
+                assert_eq!(shell.notification_state.badge, 0);
+                assert!(shell.notification_state.approvals.read(cx).is_empty());
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn idle_notification_scheduler_parks_without_one_second_wakeups(cx: &mut TestAppContext) {
+        let (window, _, _) = crate::shell::tests::window(cx);
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+
+        window
+            .update(visual, |shell, _, _| {
+                shell.notification_state.probe.deadline_ticks = 0;
+            })
+            .unwrap();
+        cx.executor().advance_clock(Duration::from_secs(10));
+        visual.run_until_parked();
+        window
+            .update(visual, |shell, _, _| {
+                assert_eq!(
+                    shell.notification_state.probe.deadline_ticks, 0,
+                    "idle scheduler must not wake every second when nothing is due"
+                );
+            })
+            .unwrap();
+
+        // Scheduling a mute deadline wakes once to arm, then waits until the deadline.
+        let deadline = monocode_core::time::now_ms() + 5_000;
+        window
+            .update(visual, |shell, _, cx| {
+                let prefs = &mut *shell.workspace.preferences;
+                delivery::mute_projects(
+                    &mut prefs.project_notifications,
+                    &["local:/work/monocode".into()],
+                    Some(delivery::Mute::Until(deadline)),
+                    deadline - 5_000,
+                );
+                shell.reschedule_notification_deadlines(cx);
+            })
+            .unwrap();
+        visual.run_until_parked();
+        window
+            .update(visual, |shell, _, _| {
+                shell.notification_state.probe.deadline_ticks = 0;
+            })
+            .unwrap();
+        cx.executor().advance_clock(Duration::from_secs(4));
+        visual.run_until_parked();
+        window
+            .update(visual, |shell, _, _| {
+                assert_eq!(shell.notification_state.probe.deadline_ticks, 0);
+            })
+            .unwrap();
+        cx.executor().advance_clock(Duration::from_secs(2));
+        visual.run_until_parked();
+        window
+            .update(visual, |shell, _, _| {
+                assert!(shell.notification_state.probe.deadline_ticks >= 1);
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn new_layout_notice_renders_from_workspace_and_dismisses(cx: &mut TestAppContext) {
+        let (window, _, _) = crate::shell::tests::window(cx);
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        window
+            .update(visual, |shell, _, cx| {
+                shell.workspace.classic_layout = true;
+                shell.workspace.new_layout_prompt_dismissed = false;
+                cx.notify();
+            })
+            .unwrap();
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+        let dismiss = visual.debug_bounds("new-layout-not-now").unwrap();
+        visual.simulate_click(dismiss.center(), Default::default());
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+        assert!(visual.debug_bounds("new-layout-notice").is_none());
+        window
+            .update(visual, |shell, _, _| {
+                assert!(shell.workspace.new_layout_prompt_dismissed);
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn linked_activity_skips_empty_polls_and_acknowledges_on_cleanup(cx: &mut TestAppContext) {
+        use super::github_activity::{Card, Entry, EntryKind};
+        let (window, a, _) = crate::shell::tests::window(cx);
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        window
+            .update(visual, |shell, _, cx| {
+                shell.notification_state.linked_seen_ready = true;
+                shell.notification_state.probe.linked_polls = 0;
+                shell.poll_linked_activity(cx);
+                assert_eq!(
+                    shell.notification_state.probe.linked_polls, 0,
+                    "polling must be skipped when no session has a linked work item"
+                );
+
+                let card = Card {
+                    session: a,
+                    item: monocode_core::session_groups::WorkItem {
+                        kind: "pr".into(),
+                        repo: "org/repo".into(),
+                        number: 7,
+                        url: "https://github.com/org/repo/pull/7".into(),
+                    },
+                    title: "Fix".into(),
+                    state: "merged".into(),
+                    updated_at: 123,
+                    entries: vec![Entry {
+                        id: "1".into(),
+                        kind: EntryKind::Comment,
+                        author: "alice".into(),
+                        text: "Merged".into(),
+                        created_at: "2026-01-01T00:00:00Z".into(),
+                        url: String::new(),
+                    }],
+                    details_error: false,
+                    truncated: false,
+                };
+                shell
+                    .notification_state
+                    .github
+                    .update(cx, |feed, cx| feed.insert_card_for_test(card, cx));
+            })
+            .unwrap();
+        visual.run_until_parked();
+        window
+            .update(visual, |shell, _, cx| {
+                assert!(shell.linked_notice(a, cx).is_some());
+                shell.finish_linked_cleanup(a, true, cx);
+                assert!(shell.linked_notice(a, cx).is_none());
+                assert!(shell.notification_state.github.read(cx).card(a).is_none());
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn linked_activity_wakes_when_work_item_added_after_idling(cx: &mut TestAppContext) {
+        let (window, a, _) = crate::shell::tests::window(cx);
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+
+        window
+            .update(visual, |shell, _, cx| {
+                shell.notification_state.linked_seen_ready = true;
+                shell.notification_state.probe.linked_polls = 0;
+                shell
+                    .notification_state
+                    .github
+                    .update(cx, |feed, _| feed.pause_fetch_for_test());
+            })
+            .unwrap();
+        cx.executor().advance_clock(Duration::from_secs(65));
+        visual.run_until_parked();
+        window
+            .update(visual, |shell, _, _| {
+                assert_eq!(shell.notification_state.probe.linked_polls, 0);
+            })
+            .unwrap();
+
+        let item = monocode_core::session_groups::WorkItem {
+            kind: "pr".into(),
+            repo: "org/repo".into(),
+            number: 9,
+            url: "https://github.com/org/repo/pull/9".into(),
+        };
+        window
+            .update(visual, |shell, _, cx| {
+                if let Some(summary) = shell.session_summaries.get_mut(&a) {
+                    summary.work_item = Some(item.clone());
+                }
+                let chat = shell.sessions[&a].clone();
+                chat.update(cx, |chat, cx| {
+                    chat.summary.work_item = Some(item);
+                    cx.emit(crate::conversation::SessionChanged);
+                });
+            })
+            .unwrap();
+        visual.run_until_parked();
+        window
+            .update(visual, |shell, _, cx| {
+                assert_eq!(shell.notification_state.probe.linked_polls, 1);
+                let chat = shell.sessions[&a].clone();
+                chat.update(cx, |_, cx| {
+                    cx.emit(crate::conversation::SessionChanged);
+                });
+            })
+            .unwrap();
+        visual.run_until_parked();
+        window
+            .update(visual, |shell, _, _| {
+                assert_eq!(
+                    shell.notification_state.probe.linked_polls, 1,
+                    "active linked polling must not re-wake on every SessionChanged"
+                );
             })
             .unwrap();
     }

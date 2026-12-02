@@ -108,6 +108,7 @@ impl Shell {
         self.sync_window_facts(window, cx);
         self.sync_theme(window, cx);
         self.sync_settings_cached(cx);
+        self.sync_notice_focus(window, cx);
         if self.mono_panes_unsettled(cx) {
             let this = cx.entity();
             window.defer(cx, move |window, cx| {
