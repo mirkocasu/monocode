@@ -1,4 +1,4 @@
-//! React Settings forms and their asynchronous actions.
+//! Settings forms and their asynchronous actions.
 use super::{Section, SettingsEvent, SettingsView, data, widgets::note};
 use crate::{
     input::{self, Input},

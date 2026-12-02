@@ -400,8 +400,7 @@ impl Shell {
 
     fn prepare_classic_sidebar_list(&mut self, entries: &[Entry]) {
         let groups = self.project_groups();
-        // Original Sidebar.tsx: the list has p-1.5, gap-0.5 and pb-10.
-        // Its project navigation and Mono roster belong to the first rail.
+        // The project navigation and Mono roster belong to the first rail.
         let mut rows = vec![Row::ClassicGap(6)];
         for (ix, entry) in entries.iter().enumerate() {
             if ix > 0 {
@@ -1412,8 +1411,8 @@ mod tests {
                 shell.refresh_sidebar_structure(cx);
                 let rebuilds = shell.sidebar.list.structural_rebuilds;
                 for _ in 0..100 {
-                    // This is the path used by scroll/hover redraws: visible
-                    // cards refresh, while membership/order stays cached.
+                    // Refreshing with membership and order unchanged keeps the
+                    // cached index.
                     shell.refresh_sidebar_structure(cx);
                 }
                 assert_eq!(shell.sidebar.list.structural_rebuilds, rebuilds);
@@ -1555,8 +1554,8 @@ mod tests {
         cx.refresh().unwrap();
         window
             .update(cx, |shell, _, _| {
-                // Like the Tauri sidebar, selecting a session (e.g. from a
-                // title tab) leaves the user's scroll position alone.
+                // Selecting a session (e.g. from a title tab) leaves the user's
+                // scroll position alone.
                 let after = shell.sidebar.list.state.logical_scroll_top();
                 assert_eq!(
                     (after.item_ix, after.offset_in_item),

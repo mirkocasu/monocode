@@ -1,6 +1,5 @@
-//! Port of src/features/settings/ui/SettingsView.tsx and
-//! src/app/shell/SettingsRail.tsx: the Settings pages, their rail and the
-//! breadcrumb, search and actions the inset layout puts in its title bar.
+//! The Settings pages, their rail and the breadcrumb, search and actions the
+//! inset layout puts in its title bar.
 mod data;
 #[cfg(test)]
 mod layout_tests;
@@ -547,7 +546,7 @@ impl SettingsView {
     fn restore_defaults(&mut self, cx: &mut Context<Self>) {
         self.appearance.accent_custom_open = false;
         self.update(cx, |p| p.restore_appearance());
-        // onInsetLayout(INSET_LAYOUT_DEFAULT): React's default is the classic layout.
+        // Resetting appearance goes back to the classic layout.
         cx.emit(SettingsEvent::NewLayout(false));
     }
     /// Jump to a search result, on this page or another.

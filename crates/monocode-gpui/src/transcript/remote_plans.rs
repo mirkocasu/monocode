@@ -1,4 +1,4 @@
-//! The original PlanPreview actions, backed by host-owned plan identities.
+//! The plan preview actions, backed by host-owned plan identities.
 use super::*;
 use crate::conversation::remote_plans::Plan;
 use crate::ui::icon;

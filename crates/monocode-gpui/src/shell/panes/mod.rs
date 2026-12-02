@@ -53,7 +53,7 @@ impl DragSource {
         }
     }
 }
-/// PaneTree.tsx's pane drag and the external drops from TitleBar/Sidebar.
+/// A pane drag, and the external drops from the title bar and sidebar.
 pub(super) struct PaneDrag {
     pub(super) source: DragSource,
     pub(super) start: Point<Pixels>,
@@ -84,8 +84,8 @@ pub(super) struct PaneMotion {
     pub(super) header: Option<bool>,
     pub(super) slide: PaneSlide,
 }
-/// A sideways tab drag sags; only a deliberate pull below the strip
-/// targets a pane (TitleBar's PANE_DROP_PULL).
+/// A sideways tab drag sags; only a deliberate pull below the strip targets a
+/// pane.
 pub(super) const PANE_DROP_PULL: f32 = 32.;
 
 /// The pane tree's own state: its bounds, the sash being dragged and the
@@ -128,8 +128,8 @@ impl Panes {
     }
 }
 
-/// paneEnterFrom/collapsedRect: a pane on an outer edge slides in from it;
-/// one in the middle opens from its centre line.
+/// A pane on an outer edge slides in from it; one in the middle opens from its
+/// centre line.
 fn enter_from(leaf: &LayoutLeaf) -> (Edge, Rect) {
     let r = leaf.rect;
     let edge = 0.001;
@@ -219,11 +219,11 @@ impl Shell {
             PaneKind::Session | PaneKind::Review => None,
         }
     }
-    /// The session pane's split header (SessionPane.tsx): grip, focus dot,
-    /// title and a close button. The header moves the chat independently of
-    /// its review; closing a lone chat leaves the review in the tab.
-    /// `shown` is the review split's progress: the header grows and fades
-    /// with the slide instead of shifting the chat at once.
+    /// The session pane's split header: grip, focus dot, title and a close
+    /// button. The header moves the chat independently of its review; closing a
+    /// lone chat leaves the review in the tab. `shown` is the review split's
+    /// progress: the header grows and fades with the slide instead of shifting
+    /// the chat at once.
     pub(super) fn split_header(
         &self,
         id: i64,
@@ -339,8 +339,8 @@ impl Shell {
             .and_then(AnchorSlot::get)
             .map_or(800., |b| b.size.width.as_f32())
     }
-    /// PaneTree.tsx: absolutely placed panes, sashes on shared edges and a
-    /// drop hint on the pane under a drag.
+    /// Absolutely placed panes, sashes on shared edges and a drop hint on the
+    /// pane under a drag.
     pub(super) fn pane_tree(
         &mut self,
         tab: i64,
@@ -528,7 +528,7 @@ impl Shell {
             }))
             .into_any_element()
     }
-    /// PaneDropHint: half the pane washed toward the edge it will take.
+    /// Half the pane washed toward the edge it will take.
     pub(super) fn drop_hint(&self, id: PaneTarget, cx: &App) -> Option<AnyElement> {
         let drag = self.pane_drag.as_ref().filter(|d| d.active)?;
         let (target, edge) = drag.over?;
@@ -726,7 +726,7 @@ impl Shell {
                     )
                     // Ride the moving leading edge at a fixed layout width.
                     // Pinning to the outer right edge would only uncover the
-                    // contents, losing the slide React gives the whole surface.
+                    // contents, losing the slide the whole surface should have.
                     .map(|d| {
                         // The same progress drives both directions, so a
                         // reversal cannot flash from a faded exit to opaque.
@@ -801,7 +801,7 @@ impl Shell {
         review.update(cx, |r, cx| r.set_ratio(ratio, cx));
         cx.notify();
     }
-    /// A click anywhere in a pane focuses it (PaneTree's onFocus).
+    /// A click anywhere in a pane focuses it.
     pub(super) fn focus_pane(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
         match self.workspace.pane_kind(id) {
             PaneKind::Mono if self.workspace.active == Some(id) => return,
@@ -877,8 +877,8 @@ impl Shell {
             cx.notify();
         }
     }
-    /// cmd-d / shift-cmd-d: a new session beside the focused pane, with the
-    /// focused session's provider.
+    /// A new session beside the focused pane, with the focused session's
+    /// provider.
     pub(super) fn split_session(&mut self, dir: SplitDir, cx: &mut Context<Self>) {
         if self.app_view_open() || self.workspace.active.is_none() {
             return;

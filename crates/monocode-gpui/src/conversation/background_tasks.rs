@@ -1,6 +1,6 @@
-//! LiveFoldTitle's "running in background": once the agent has answered with
-//! commands or subagents still going, they sit on the composer's ledge above
-//! the message queue until they finish or the agent picks the thread back up.
+//! "Running in background": once the agent has answered with commands or
+//! subagents still going, they sit on the composer's ledge above the message
+//! queue until they finish or the agent picks the thread back up.
 use super::{Conversation, composer_shelf};
 use crate::{
     theme::content,

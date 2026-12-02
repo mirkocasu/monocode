@@ -418,7 +418,7 @@ fn card() -> Div {
         .flex()
         .flex_col()
 }
-/// MonoOverview's search row above the Sessions, Habits and Documents lists.
+/// The search row above the Sessions, Habits and Documents lists.
 pub(super) fn search_bar(field: Entity<Input>) -> Div {
     div()
         .h(px(PANE_HEADER_HEIGHT))
@@ -459,7 +459,7 @@ pub(super) fn empty_note(glyph: &'static str) -> gpui::Div {
         .text_color(content(0.55))
         .child(icon(glyph, 18.))
 }
-/// monoPanelParts' EmptyState: an icon over a short, centred note.
+/// An icon over a short, centred note.
 pub(super) fn empty_state(glyph: &'static str, message: &str) -> AnyElement {
     empty_note(glyph)
         .size_full()
@@ -487,7 +487,7 @@ fn empty(message: &str) -> AnyElement {
 struct LookChanged {
     mono: Mono,
 }
-/// Enter in the name field: MonoMenu commits the name and closes.
+/// Enter in the name field: the options menu commits the name and closes.
 struct LookSubmitted;
 /// The names of `mono::COLORS_MONO`, in order.
 const COLOR_NAMES: [&str; 9] = [
@@ -568,8 +568,8 @@ impl gpui::Render for LookEditor {
         if self.settings {
             return self.settings_controls(cx);
         }
-        // MonoMenu: the name, MascotPicker and the inline ColorPicker, each
-        // ten columns wide.
+        // The name, mascot picker and inline color picker, each ten columns
+        // wide.
         let preset = mono::COLORS_MONO.contains(&self.mono.color);
         let swatch = |id: gpui::ElementId, label: SharedString, ring: bool, dot: AnyElement| {
             div()
@@ -950,7 +950,7 @@ impl Monos {
         let label = label.to_string();
         let field = cx.new(|cx| {
             if key == Field::Habit(HabitField::Instructions) {
-                // NewHabitPage's three-row AutoTextarea, capped like React's.
+                // Starts three rows tall and grows up to a cap.
                 return Input::textarea(cx)
                     .label("What it does")
                     .placeholder(
@@ -1070,7 +1070,7 @@ impl Monos {
             cx.notify();
         }
     }
-    /// MonoSidebarHeader lives in the base page, so routed pages replace its
+    /// The sidebar header lives in the base page, so routed pages replace its
     /// tabs and close control together with the overview body.
     pub(super) fn original_overview_header(
         &self,
@@ -1083,8 +1083,7 @@ impl Monos {
             .debug_selector(|| "original-mono-overview-header".into())
             .h(px(TITLE_BAR_HEIGHT))
             .flex_shrink_0()
-            // MonoSidebarHeader's pl-4 and OverviewTabs' -ml-2 combine
-            // into an 8px inset, keeping the tab icons aligned with actions.
+            // An 8px inset keeps the tab icons aligned with the actions.
             .pl(px(8.))
             // The window's top-right corner: clear of client-drawn controls.
             .pr(px(12. + crate::ui::corner_controls_width(window)))
@@ -1452,7 +1451,7 @@ impl Monos {
                     documents[range]
                         .iter()
                         .map(|(id, title, summary, kind)| {
-                            // MonoOverview's DocumentRow: laid out like a habit.
+                            // Laid out like a habit.
                             let id = id.clone();
                             let visual = matches!(kind.as_str(), "html" | "visual");
                             let label = if visual { "Visual" } else { "Document" };
@@ -2245,7 +2244,7 @@ impl Monos {
             }))
             .into_any_element()
     }
-    /// MonoMenu, beside the row's options button or at a right-click.
+    /// The options menu, beside the row's options button or at a right-click.
     pub(super) fn open_options(
         &mut self,
         id: &str,

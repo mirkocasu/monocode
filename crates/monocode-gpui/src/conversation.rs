@@ -70,7 +70,7 @@ use std::{path::Path, sync::Arc};
 // this width the empty session drops its title.
 const COMPOSER_COLUMN: f32 = COLUMN;
 const COMPOSER_RADIUS: f32 = 12.;
-// Tailwind v4 accents the composer menus tint their icons with.
+// Accents the composer menus tint their icons with.
 const YELLOW_300: u32 = 0xffdf20;
 const SKY_300: u32 = 0x74d4ff;
 const FUCHSIA_300: u32 = 0xf4a8ff;
@@ -229,8 +229,8 @@ impl Conversation {
             cx.notify();
         }
     }
-    /// SessionCardPreview.tsx's compact model/status header and workspace details.
-    /// Its latest message is saved as a draft, not sent (`session.draft`).
+    /// Whether the session's latest message is saved as a draft rather than
+    /// sent (`session.draft`).
     pub(crate) fn has_saved_draft(&self) -> bool {
         if self.turn.loaded() {
             self.follow_ups.has_draft()
@@ -820,7 +820,6 @@ impl Conversation {
         })
         .detach();
     }
-    /// The quick composer's files, sent with its prompt.
     pub(crate) fn quick_attach(&mut self, paths: Vec<std::path::PathBuf>, cx: &mut Context<Self>) {
         if !paths.is_empty() {
             self.add_attachments(paths, cx);
@@ -1851,7 +1850,8 @@ impl Conversation {
                 && !(beside && model.efforts.is_empty() && model.tiers.is_empty())
         })
     }
-    /// Combined ModelPicker trigger; beside mode renders these as separate pills.
+    /// The effort part of the combined model trigger; beside mode renders them
+    /// as separate pills.
     fn trigger_effort_label(&self) -> Option<SharedString> {
         if let Some(model) = self.model_info() {
             if let Some(control) = model.controls.iter().find(|control| {
@@ -2243,7 +2243,7 @@ impl Conversation {
                     MenuStyle::Settings,
                 )
             }
-            // Composer.tsx's plus menu with native mode and attachment actions.
+            // The plus menu: native mode and attachment actions.
             ComposerMenu::Add => {
                 let mut items = vec![MenuItem::Header("Add to message".into())];
                 items.extend(
@@ -2289,7 +2289,7 @@ impl Conversation {
                 250.,
                 MenuStyle::Composer,
             ),
-            // ModelPicker: a "Model" row whose flyout lists the models.
+            // A "Model" row whose flyout lists the models.
             ComposerMenu::Model => {
                 let list = cx.new(|cx| {
                     let hidden =
@@ -2363,8 +2363,7 @@ impl Conversation {
         }
         self.toggle_menu(ComposerMenu::Model, window, cx);
     }
-    /// `App: Switch Model` (Cmd+.): toggles the recent models, as ModelPicker's
-    /// hotkey does.
+    /// `App: Switch Model`: toggles the recent models.
     pub(crate) fn toggle_recent_models(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.mono.close_models();
         self.toggle_menu(ComposerMenu::Recent, window, cx);
@@ -2375,8 +2374,8 @@ impl Conversation {
             self.toggle_recent_models(window, cx);
         }
     }
-    /// recentMenuModels: up to six remembered choices, with the current model
-    /// added when it is not among them.
+    /// Up to six remembered choices, with the current model added when it is
+    /// not among them.
     fn recent_model_items(&self, cx: &gpui::App) -> Vec<MenuItem> {
         let provider = Kind::from_id(&self.summary.provider);
         let current = (provider, self.composer.model_cloned());
@@ -2444,7 +2443,7 @@ impl Conversation {
         cx.emit(SessionChanged::Busy);
         cx.notify();
     }
-    // Composer.tsx in the inset layout: a frosted, rounded box holding the
+    // The composer in the inset layout: a frosted, rounded box holding the
     // field and its toolbar, with the workspace bar sitting under it.
     fn composer_runner(
         &mut self,
@@ -2678,7 +2677,7 @@ impl Conversation {
             }))
             .into_any_element()
         } else {
-            // WorkspaceIdentity: a started conversation owns this working copy.
+            // A started conversation owns this working copy.
             div()
                 .id("composer-workspace")
                 .role(Role::Group)
@@ -2796,7 +2795,7 @@ impl Conversation {
             )
     }
 
-    // ComposerAction: a solid submit, dimmed while empty; Stop while busy.
+    // A solid submit, dimmed while empty; Stop while busy.
     fn action(&self, has_value: bool, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let busy = self.responding() && !has_value;
         let draft = self.draft_active(cx);
@@ -2881,9 +2880,9 @@ impl Conversation {
     ) {
         self.composer.retire_empty_canvases(arcade, ink, window, cx);
     }
-    // EmptySession.tsx: the composer centred under its question, or resting
-    // where it will dock once a neighbouring pane squeezes it narrower than
-    // the column. A narrow window alone keeps it centred.
+    // The empty session: the composer centred under its question, or resting
+    // where it will dock once a neighbouring pane squeezes it narrower than the
+    // column. A narrow window alone keeps it centred.
     fn empty(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         // A chat background replaces the canvas; the ink only lives in motion.
         let fill = crate::settings::Preferences::empty_session_in(cx);
@@ -3134,7 +3133,7 @@ mod composer_motion_tests {
                                         .abs()
                                             <= 2.
                                 })
-                                .expect("the composer paints React's content-3% surface");
+                                .expect("the composer paints its content-3% surface");
                             #[cfg(any(target_os = "macos", target_os = "windows"))]
                             assert_eq!(
                                 surface.border_color,
@@ -3375,7 +3374,7 @@ impl Render for Conversation {
                     cx.stop_propagation();
                     return;
                 }
-                // BtwSheet: Esc anywhere in this pane folds an open sheet away.
+                // Esc anywhere in this pane folds an open /btw sheet away.
                 if this.btw.dismiss(window, cx) {
                     cx.stop_propagation();
                 }
@@ -3462,7 +3461,7 @@ impl Render for Conversation {
     }
 }
 
-// The composer's `h-6.5` toolbar pills share `bg-selection` and its hover.
+// The composer's 26px toolbar pills share the selection fill and its hover.
 fn tool_pill(id: &'static str, label: &'static str) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
@@ -3504,7 +3503,7 @@ fn composer_surface(radius: f32) -> impl IntoElement {
     .left_0()
     .size_full()
 }
-// GitPickerTrigger: the quiet `h-6` controls in the bar under the box.
+// The quiet controls in the bar under the box.
 fn bar_trigger(
     id: &'static str,
     path: &'static str,
@@ -4274,7 +4273,7 @@ mod menu_tests {
             .update(cx, |c, _, _| {
                 assert!(!c.composer.menu_open());
                 assert_eq!(c.composer.model(), Some("sonnet"));
-                // The pill drops the catalog's "Claude " prefix, as React's does.
+                // The pill drops the catalog's "Claude " prefix.
                 assert_eq!(c.model_label(), "Sonnet");
             })
             .unwrap();

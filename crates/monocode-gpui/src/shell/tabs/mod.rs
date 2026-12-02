@@ -172,9 +172,8 @@ pub(super) const PANE_TICK_DURATION: f32 = 0.24;
 pub(super) const TILE_SHUFFLE_DURATION: f32 = 0.34;
 
 impl Shell {
-    /// App.tsx's toTitleTab with TitleBar's tabCopy: a split tab, or a chat
-    /// with a file beside it, heads with the focused pane and names the rest
-    /// on a second line.
+    /// The copy of a title tab: a split tab, or a chat with a file beside it,
+    /// heads with the focused pane and names the rest on a second line.
     pub(super) fn tab_copy(&self, tab: i64, cx: &App) -> TabCopy {
         let focus = self.workspace.tab_focus(tab);
         let review = |id: &i64| self.non_empty_review_state(*id, cx);
@@ -673,8 +672,8 @@ impl Shell {
             .as_ref()
             .map_or(px(0.), |d| d.reorder.shift(ix))
     }
-    /// The tab strip's width: between the navigation and TitleBar.tsx's right
-    /// panel toggle, `pl-1.5 pr-3` clear of the edge.
+    /// The tab strip's width: between the navigation and the right panel
+    /// toggle, clear of the window edge.
     pub(super) fn tabs_width(&self, window: &Window, cx: &App) -> f32 {
         let trailing = if self.titlebar_holds_panel_toggle() {
             self.toggle_room(cx)
@@ -722,8 +721,8 @@ impl Shell {
             .map_or((None, 0.), |(dock, w)| (Some(dock), w));
         let viewport = (strip_width - dock_width).max(0.);
         // Every tab fits: they share the strip, however many there are. A tab
-        // easing in or out holds its share of a slot, so the others give way
-        // to it gradually, as flex-shrink does in TitleBar.tsx.
+        // easing in or out holds its share of a slot, so the others give way to
+        // it gradually.
         let share: f32 = slots
             .iter()
             .map(|s| match s {
@@ -1135,7 +1134,7 @@ impl Shell {
             window.request_animation_frame();
         }
         let mut live: HashMap<TitleTab, AnyElement> = tabs.iter().cloned().zip(elements).collect();
-        // TabWidthMotion: the slot's width eases while the tab keeps its own.
+        // The slot's width eases while the tab keeps its own.
         let slot = |tab: &TitleTab, open: f32| {
             let (w, give) = slot_size(tab, open);
             div()
@@ -1266,7 +1265,7 @@ impl Shell {
             )
             .into_any()
     }
-    /// titleTabDropFromPoint: the strip slot nearest the pointer.
+    /// The strip slot nearest the pointer.
     pub(super) fn tab_insert_at(&self, position: Point<Pixels>, cx: &App) -> Option<usize> {
         let strip = self.tabs.scroll.bounds();
         if !strip.contains(&position) {

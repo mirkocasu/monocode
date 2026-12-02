@@ -1,4 +1,4 @@
-//! Sidebar.tsx's session actions: pins, renames, GitHub links, reminders,
+//! The sidebar's session actions: pins, renames, GitHub links, reminders,
 //! folders and deletion, and the grouped list they shape.
 use crate::theme::*;
 use crate::ui::icon;
@@ -48,7 +48,7 @@ pub(in crate::shell) fn bind(cx: &mut App) {
     ]);
 }
 
-/// tabGroups.ts's TAB_GROUP_COLORS; 0 is the default wash.
+/// The folder colors; 0 is the default wash.
 const FOLDER_COLORS: [(f32, f32, f32); 9] = [
     (210., 0.08, 0.58),
     (211., 0.92, 0.62),
@@ -65,7 +65,7 @@ fn folder_color(ix: usize) -> Option<gpui::Hsla> {
         .get(ix)
         .map(|&(h, s, l)| gpui::hsla(h / 360., s, l, 1.))
 }
-/// Sidebar.tsx's REMINDERS_COLOR, amber-500.
+/// The reminders color, amber-500.
 const REMINDERS_COLOR: u32 = 0xf59e0b;
 
 fn local_ms(at: NaiveDateTime) -> Option<u64> {
@@ -147,7 +147,7 @@ pub(in crate::shell) struct LinkDialog {
     _events: Vec<Subscription>,
 }
 
-/// FolderColorSwatches: the folder menu's palette row.
+/// The folder menu's palette row.
 pub(in crate::shell) struct FolderSwatches {
     focus: FocusHandle,
     selected: usize,
@@ -1068,7 +1068,7 @@ impl Shell {
         self.invalidate_chrome(cx);
         cx.notify();
     }
-    /// SessionRenameRow and FolderRenameRow: the name in a focused field.
+    /// The name of a session or folder in a focused field.
     pub(in crate::shell) fn rename_row(
         &self,
         target: &RenameTarget,
@@ -1195,7 +1195,7 @@ impl Shell {
         )
     }
 
-    /// SessionCard's linked issue or PR, opened on GitHub. Hover underlines
+    /// A session card's linked issue or PR, opened on GitHub. Hover underlines
     /// it as a link; with no number shown, the line runs under the icon.
     pub(in crate::shell) fn work_item_badge(
         &self,
@@ -1491,8 +1491,8 @@ impl Shell {
             .into_any()
     }
 
-    /// Original FolderRow and its enclosing tinted shell. The count and label
-    /// retain their original alignment in collapsed and expanded states.
+    /// A folder row and its enclosing tinted shell. The count and label keep
+    /// their alignment in collapsed and expanded states.
     #[allow(clippy::too_many_arguments)]
     fn classic_group_row(
         &self,
@@ -1855,7 +1855,7 @@ impl Shell {
         self.invalidate_chrome(cx);
         self.close_link_dialog(window, cx);
     }
-    /// LinkSessionWorkItemDialog, centred over the window.
+    /// The dialog that links a work item to a session, centred over the window.
     pub(in crate::shell) fn link_modal(
         &self,
         window: &Window,

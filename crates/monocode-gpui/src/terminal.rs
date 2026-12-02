@@ -1,5 +1,5 @@
-//! Port of TerminalView.tsx: a login shell on a PTY, emulated by
-//! alacritty_terminal and painted as a grid of cell-snapped text runs.
+//! A login shell on a PTY, emulated by alacritty_terminal and painted as a grid
+//! of cell-snapped text runs.
 mod shell;
 use shell::default_shell;
 
@@ -61,10 +61,10 @@ pub(crate) fn bind(cx: &mut App) {
 }
 
 const FONT_SIZE: f32 = 13.;
-/// TerminalView's `scrollback`, retained for every open terminal.
+/// Lines of scrollback retained for every open terminal.
 const SCROLLBACK: usize = 2000;
 const PADDING: f32 = 8.;
-/// The web build's WebLinksAddon URL pattern.
+/// What counts as a URL in terminal output.
 const URL_PATTERN: &str = r#"(https?|HTTPS?)://[^\s"'!*(){}|\\^<>`]*[^\s"':,.!?{}|\\^~\[\]`()<>]"#;
 
 /// Wakeups, titles and replies from the PTY thread.
@@ -213,10 +213,10 @@ fn fresh_term(
     (term, listener, rx)
 }
 
-/// Start the login shell on a PTY with TerminalView's environment. A failure
-/// is written into the grid, as TerminalView prints it. Resolving the login
-/// shell's PATH and forking can block, so this runs off the UI thread; the
-/// theme's lightness is read by the caller because the tokens live there.
+/// Start the login shell on a PTY. A failure is written into the grid.
+/// Resolving the login shell's PATH and forking can block, so this runs off the
+/// UI thread; the theme's lightness is read by the caller because the tokens
+/// live there.
 fn start(
     term: &Arc<FairMutex<Term<Listener>>>,
     listener: Listener,
@@ -327,7 +327,8 @@ impl Terminal {
                 }
             }
         });
-        // TerminalView's 1s foreground poll; a hidden dock has no title to paint.
+        // Polls the foreground process each second; a hidden dock has no title
+        // to paint.
         let poll = schedule::every(
             cx,
             Duration::from_secs(1),
@@ -1250,7 +1251,7 @@ fn link_at<T>(term: &Term<T>, regex: &mut RegexSearch, at: GridPoint) -> Option<
         })
         .filter(|link| is_web_link(&link.uri))
 }
-/// Only HTTP(S) opens, as TerminalView's `openTerminalLink` allows.
+/// Only HTTP(S) links open.
 fn is_web_link(uri: &str) -> bool {
     let lower = uri.get(..8).unwrap_or(uri).to_ascii_lowercase();
     lower.starts_with("http://") || lower.starts_with("https://")
@@ -1265,7 +1266,7 @@ fn write_note(term: &Arc<FairMutex<Term<Listener>>>, text: &str) {
     parser.advance(&mut *term.lock(), text.as_bytes());
 }
 
-/// TerminalView's ANSI_DARK palette.
+/// The ANSI palette for dark themes.
 const ANSI_DARK: [u32; 16] = [
     0x1d2428, 0xf87171, 0x4ade80, 0xfbbf24, 0x60a5fa, 0xc084fc, 0x22d3ee, 0xe8eef2, 0x64748b,
     0xfca5a5, 0x86efac, 0xfde68a, 0x93c5fd, 0xd8b4fe, 0x67e8f9, 0xf8fafc,
@@ -1284,9 +1285,9 @@ fn rgb_value(color: Hsla) -> u32 {
     let channel = |value: f32| (value.clamp(0., 1.) * 255.).round() as u32;
     (channel(color.r) << 16) | (channel(color.g) << 8) | channel(color.b)
 }
-/// What a CLI asking for colours (OSC 10/11) is told, from the theme: the
-/// dark values are oscColors() and the light ones are the theme's own ink and
-/// opaque surface.
+/// What a CLI asking for colours (OSC 10/11) is told, from the theme: the dark
+/// values are fixed and the light ones are the theme's own ink and opaque
+/// surface.
 fn osc_foreground() -> u32 {
     if is_light() {
         rgb_value(content(1.))
@@ -1393,8 +1394,9 @@ fn color(value: AnsiColor, colors: &Colors, foreground: bool) -> Hsla {
     }
 }
 
-/// Bytes a keystroke sends, or None to leave it to the app's bindings.
-/// Includes terminalKeys.ts's macOS editing shortcuts.
+/// Bytes a keystroke sends, or None to leave it to the app's bindings. Includes
+/// the macOS editing shortcuts: command moves to the line's start or end and
+/// deletes the line, option moves by word.
 pub(crate) fn key_bytes(keystroke: &Keystroke, mode: TermMode) -> Option<Vec<u8>> {
     let m = &keystroke.modifiers;
     let key = keystroke.key.as_str();
@@ -1504,7 +1506,7 @@ pub(crate) fn key_bytes(keystroke: &Keystroke, mode: TermMode) -> Option<Vec<u8>
         };
         return meta(&[code]);
     }
-    // Option is Meta (`macOptionIsMeta`): the key itself, after ESC.
+    // Option is Meta: the key itself, after ESC.
     if m.alt {
         let text = if key == "space" {
             " ".to_owned()
@@ -1780,7 +1782,7 @@ mod tests {
         assert_eq!(bytes("pagedown"), Some(b"\x1b[6~".to_vec()));
         assert_eq!(bytes("f5"), Some(b"\x1b[15~".to_vec()));
         assert_eq!(bytes("shift-tab"), Some(b"\x1b[Z".to_vec()));
-        // terminalKeys.ts
+        // macOS editing shortcuts
         assert_eq!(bytes("alt-left"), Some(b"\x1bb".to_vec()));
         assert_eq!(bytes("alt-right"), Some(b"\x1bf".to_vec()));
         assert_eq!(bytes("cmd-left"), Some(b"\x01".to_vec()));

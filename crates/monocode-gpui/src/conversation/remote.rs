@@ -1,4 +1,4 @@
-//! RemoteSession.tsx's host observation and composer restrictions.
+//! A remote session's host observation and composer restrictions.
 use super::{Conversation, Launch, SessionChanged, locked};
 use crate::{input, theme::content};
 use gpui::{AnyElement, Context, div, prelude::*, px};

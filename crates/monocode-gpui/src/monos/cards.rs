@@ -137,7 +137,7 @@ fn choices(
         }))
         .into_any_element()
 }
-/// ArtifactCard: the document's icon and title, opening it in the reader.
+/// The document's icon and title, opening it in the reader.
 fn artifact(value: &Value, cx: &mut Context<crate::transcript::TranscriptView>) -> AnyElement {
     let html = value["kind"] == "html";
     let label = if html { "visual" } else { "document" };
@@ -180,8 +180,8 @@ fn state_label(state: LaunchState) -> &'static str {
         LaunchState::Unavailable => "Unavailable",
     }
 }
-/// LaunchedSessionCard: its status, title and the provider and project it
-/// runs in. Without a known state it shows the plain chat mark.
+/// A launched session's status, title and the provider and project it runs in.
+/// Without a known state it shows the plain chat mark.
 pub(crate) fn launch(
     id: i64,
     view: Option<&crate::transcript::LaunchView>,
@@ -386,7 +386,7 @@ pub(crate) fn render(
         )
         .into_any_element()
 }
-/// launchedSessionState: where a session the Mono started stands.
+/// Where a session the Mono started stands.
 fn launched_state(session: &Conversation, cx: &App) -> LaunchState {
     if session.needs_approval() {
         LaunchState::Input
@@ -402,14 +402,14 @@ fn launched_state(session: &Conversation, cx: &App) -> LaunchState {
         }
     }
 }
-/// LaunchedSessionCard: how each session `mono` started stands, for its cards
-/// in the chat and on the phone.
+/// How each session `mono` started stands, for its cards in the chat and on the
+/// phone.
 pub(crate) fn launch_views(
     mono: &monocode_core::mono::Mono,
     owner: &crate::shell::Shell,
     cx: &App,
 ) -> HashMap<i64, crate::transcript::LaunchView> {
-    // LaunchedSessionCard: each launch's live state, for the chat's cards.
+    // Each launch's live state, for the chat's cards.
     mono.launches
         .iter()
         .map(|launch| {

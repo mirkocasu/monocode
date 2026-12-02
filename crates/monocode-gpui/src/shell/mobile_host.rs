@@ -200,7 +200,6 @@ impl Snapshot<'_> {
     }
 }
 
-/// `encodeURIComponent`, as paired phones already know projects by it.
 /// A visual document's component tree, as its first render draws it.
 fn visual_tree(body: &str) -> Result<Value, String> {
     use monocode_core::visual::{VisualDocument, VisualRuntime};
@@ -210,6 +209,8 @@ fn visual_tree(body: &str) -> Result<Value, String> {
     serde_json::to_value(tree).map_err(|e| e.to_string())
 }
 
+/// The path percent-encoded like `encodeURIComponent`, as paired phones already
+/// know projects by it.
 pub(super) fn project_id(path: &str) -> String {
     let mut out = String::with_capacity(path.len());
     for byte in path.bytes() {
@@ -2378,8 +2379,6 @@ impl Shell {
         }
     }
 
-    /// The desktop footer's usage windows for a provider's accounts, from the
-    /// same cache; only an explicit refresh probes again.
     /// A document a Mono wrote, for the phone's reader: only one a Mono's
     /// chat lists, read from the store when the roster has no body for it.
     fn mobile_document(&mut self, request: Request, cx: &mut Context<Self>) {
@@ -2511,6 +2510,8 @@ impl Shell {
             .detach();
     }
 
+    /// The desktop footer's usage windows for a provider's accounts, from the
+    /// same cache; only an explicit refresh probes again.
     fn mobile_usage(&mut self, request: Request, cx: &mut Context<Self>) {
         let Some(kind) = request.params["provider"]
             .as_str()

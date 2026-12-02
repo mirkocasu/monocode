@@ -49,8 +49,8 @@ impl Conversation {
             None => TextModel::automatic(kind, account),
         }
     }
-    /// Tauri's sessionDisplayTitle: the harness prefix belongs to persistence,
-    /// while every conversation headline shows only the user's title.
+    /// The harness prefix belongs to persistence, while every conversation
+    /// headline shows only the user's title.
     pub(crate) fn display_title(&self) -> String {
         display_title(&self.summary.title, &self.summary.provider).replace('\n', " ")
     }
@@ -101,8 +101,8 @@ impl Conversation {
                 .as_ref()
                 .filter(|_| titled)
                 .and_then(|outside| outside.title(text, Path::new(&cwd), &message, flag));
-            // Tauri's resolveLinkedWorkItem: a pasted issue or PR links the
-            // session even when a manual name kept the title.
+            // A pasted issue or PR links the session even when a manual name
+            // kept the title.
             let linked = match &outside {
                 Some(outside) => outside.work_item(
                     &message,

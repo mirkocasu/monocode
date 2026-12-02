@@ -1,4 +1,4 @@
-//! TabGroupMenu's project appearance controls and ProjectBackgroundDialog.
+//! A project's appearance controls and its background dialog.
 use crate::ui::AnchorSlot;
 use crate::ui::{icon, icon_button};
 use crate::{
@@ -24,7 +24,7 @@ pub(crate) enum Event {
     Close,
 }
 
-// The original 8x8 project sprites from projectMascots.ts, by MASCOTS name.
+// The 8x8 project sprites, by MASCOTS name.
 const SPRITES: [(&str, [&str; 8]); 10] = [
     (
         "invader",
@@ -144,7 +144,7 @@ pub(crate) fn project_icon(appearance: &ProjectAppearance, project: &str, side: 
         ),
     }
 }
-/// Sidebar.tsx's CurrentProjectIcon: a 10px mascot inside a 20px tile.
+/// A 10px mascot inside a 20px tile.
 pub(crate) fn header_project_icon(appearance: &ProjectAppearance, project: &str) -> AnyElement {
     if is_remote_path(project) && appearance.logo.is_none() {
         return div()
@@ -881,7 +881,6 @@ impl BackgroundDialog {
                     .child(
                         div()
                             .text_size(px(13.))
-                            // React's inline label sits in a 16px / 24px line box.
                             .line_height(px(24.))
                             .font_weight(gpui::FontWeight::MEDIUM)
                             .child("Background effect"),

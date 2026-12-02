@@ -1,5 +1,5 @@
-//! AgentTranscript's DaySeparator and opensNewStretch, in the reader's local time.
-//! Like a messaging app, a badge marks each new day; times stay on messages.
+//! Day separators, in the reader's local time. Like a messaging app, a badge
+//! marks each new day; times stay on messages.
 use super::*;
 use chrono::{DateTime, Datelike, Local, NaiveDate};
 use monocode_core::time::local_day;

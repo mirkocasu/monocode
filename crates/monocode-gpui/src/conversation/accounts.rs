@@ -977,7 +977,7 @@ mod tests {
         );
 
         // Unknown or elapsed reset times keep a manual Resume control and the
-        // same right-aligned actions, as in React's composer variant.
+        // same right-aligned actions.
         for resets_at in [None, Some(monocode_core::time::now_ms() as i64 - 1_000)] {
             window
                 .update(visual, |v, _, cx| {

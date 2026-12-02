@@ -1,5 +1,5 @@
-//! Port of src/features/settings/model/settings.ts: the pages, their rail
-//! groups and the index Settings search jumps through.
+//! The Settings pages, their rail groups and the index Settings search jumps
+//! through.
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -141,7 +141,7 @@ impl Section {
             Section::Worktrees => "git branch worktree working copy project create delete",
         }
     }
-    /// SettingsRail.tsx's SECTION_ICONS.
+    /// The icon of the section's rail entry.
     pub(crate) fn icon(self) -> &'static str {
         match self {
             Section::General => "sliders",
@@ -589,7 +589,7 @@ fn score(needle: &str, entry: &Entry) -> Option<f32> {
     }
 }
 
-/// searchSettings: individual settings first, then whole sections.
+/// Individual settings first, then whole sections.
 pub(crate) fn search(query: &str, compositor: &str) -> Vec<SearchResult> {
     let needle = query.trim().to_lowercase();
     if needle.is_empty() {

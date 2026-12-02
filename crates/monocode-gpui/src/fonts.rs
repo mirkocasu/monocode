@@ -24,8 +24,8 @@ const PLAIN_MONOS: &[&str] = &[
 ];
 
 /// GPUI matches family names literally outside macOS, so the CSS generic
-/// `monospace` resolves to nothing there and text falls back to a
-/// proportional sans. Mirror the web build's terminal stack instead.
+/// `monospace` resolves to nothing there and text falls back to a proportional
+/// sans. List concrete terminal families instead.
 fn mono_candidates() -> impl Iterator<Item = &'static str> {
     TERMINAL_PRIMARY
         .iter()
@@ -48,8 +48,8 @@ pub(crate) fn mono() -> &'static str {
     )
 }
 
-/// The terminal's lead faces, as the web build's `--font-terminal`: a Nerd
-/// Font patched JetBrains Mono keeps prompt text and icons in one face.
+/// The terminal's lead faces: a Nerd Font patched JetBrains Mono keeps prompt
+/// text and icons in one face.
 const TERMINAL_PRIMARY: &[&str] = &[
     "JetBrainsMono NFM",
     "JetBrainsMono Nerd Font Mono",

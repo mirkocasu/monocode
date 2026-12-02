@@ -1,5 +1,4 @@
-// The prompt outline rail, ported from src/features/sessions/ui/PromptOutline.tsx
-// and its model in src/features/sessions/model/promptOutline.ts.
+// The prompt outline rail.
 use super::TranscriptView;
 use crate::popover::{Align, Anchor, Side, popover};
 use crate::theme::*;
@@ -25,14 +24,14 @@ const BAR_GAP: f32 = 10.;
 const BAR_GAP_MIN: f32 = 1.;
 const BAR_STACK_MAX: f32 = 330.;
 const BAR_STACK_PANE_SHARE: f32 = 0.75;
-// The React rail hides below a 58rem container.
+// The rail hides below a 58rem container.
 const MIN_PANE_WIDTH: f32 = 928.;
 const NEAR_END: f32 = 16.;
 /// How far the hover ripple reaches, in bars on each side.
 const RIPPLE_SPAN: usize = 2;
 const REPLY_SCAN_CHARS: usize = 2000;
 
-/// A bar's width and opacity, eased like the rail's CSS transition.
+/// A bar's width and opacity, eased.
 #[derive(Clone, Copy)]
 struct Tween {
     from: (f32, f32),
@@ -122,7 +121,7 @@ impl TranscriptView {
             .map_or(self.rows.len(), |m| m.display_start);
         (end > first).then_some((first, end))
     }
-    /// Read after the list lays out, like the React rail's deferred measure.
+    /// Read after the list lays out.
     pub(super) fn update_outline(&mut self, cx: &mut Context<Self>) {
         if let Some(active) = self.outline_change() {
             self.outline.active = active;

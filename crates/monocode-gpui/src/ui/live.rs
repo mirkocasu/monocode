@@ -107,14 +107,12 @@ impl Element for Looping {
     }
 }
 
-/// One wave across the working spinner's grid, as TerminalSpinner's
-/// `monocode-spinner-wave`.
+/// The period of one wave across the working spinner's grid.
 const SPINNER_PERIOD: Duration = Duration::from_millis(1_200);
 
-/// The working spinner turning on the shared clock at `rate`:
-/// TerminalSpinner's 12px 3×3 grid, where a soft wave washes from the
-/// top-left corner to the bottom-right and dots off the centre diagonal peak
-/// dimmer.
+/// The working spinner turning on the shared clock at `rate`: A 12px 3×3 grid,
+/// where a soft wave washes from the top-left corner to the bottom-right and
+/// dots off the centre diagonal peak dimmer.
 pub(crate) fn spinner(rate: Rate) -> Looping {
     looping(SPINNER_PERIOD, rate, |bounds, fraction, window, _| {
         let phase = fraction * TAU;

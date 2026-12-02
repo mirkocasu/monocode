@@ -1,4 +1,4 @@
-//! Hosts the same notification stack as App.tsx, and routes native clicks.
+//! Hosts the notification stack and routes native clicks.
 use super::{Shell, session_groups::local_reminder_label};
 use crate::{
     conversation::Conversation,
@@ -1356,7 +1356,7 @@ impl Shell {
             chime
         };
         if play_chime {
-            // React uses a deduplicated chime, without an OS/banner here.
+            // A chime only: no OS banner for linked activity.
             crate::sound::play(crate::sound::Cue::LinkedActivity, cx);
         }
         self.notification_state.linked_primed = true;

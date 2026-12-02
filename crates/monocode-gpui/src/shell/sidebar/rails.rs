@@ -1,7 +1,7 @@
-//! Sidebar.tsx's rails: an orchestrator's agents (OrchestrationSidebarAgents,
-//! `tree`) and the sessions an /operator thread started hang off a line under
-//! its row. Each rail opens while its thread, or one of the thread's
-//! sessions, is in view, chosen or working, and RevealHeight grows it in.
+//! Sidebar rails: an orchestrator's agents (`tree`) and the sessions an
+//! /operator thread started hang off a line under its row. Each rail opens
+//! while its thread, or one of the thread's sessions, is in view, chosen or
+//! working, and a `Disclosure` grows it in.
 use super::session_groups;
 use crate::motion::{Tween, bezier};
 use crate::reveal::Disclosure;
@@ -24,7 +24,7 @@ use monocode_core::{provider::Kind, util::paths::basename};
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-/// RevealHeight's `reveal-height-in` and `reveal-height-out`.
+/// How long a rail takes to open and to close.
 const OPEN: Duration = Duration::from_millis(240);
 const CLOSE: Duration = Duration::from_millis(180);
 
@@ -110,9 +110,8 @@ impl Shell {
                 .view(id)
                 .is_some_and(|s| s.read(cx).responding())
     }
-    /// groupStartedSessions: each listed session another started joins the
-    /// listed session at the top of its chain; one whose caller is not listed
-    /// stays where it is.
+    /// Each listed session another started joins the listed session at the top
+    /// of its chain; one whose caller is not listed stays where it is.
     pub(in crate::shell) fn started_groups(
         &self,
         ids: &[i64],
@@ -154,7 +153,7 @@ impl Shell {
     }
     fn rail_open(&self, id: i64, rail: &Rail<'_>, cx: &App) -> bool {
         match rail {
-            // orchestrationExpanded: the lead in view, chosen or working.
+            // The lead in view, chosen or working.
             Rail::Agents(_) => self.in_play(id, cx),
             Rail::Started(children) => {
                 self.in_play(id, cx) || children.iter().any(|c| self.in_play(*c, cx))
@@ -165,7 +164,7 @@ impl Shell {
     /// is simply there; later changes grow and fold.
     pub(in crate::shell) fn sync_rails(&mut self, ids: &[i64], cx: &mut Context<Self>) {
         let (started, children) = if self.layout_mode().is_classic() {
-            // Original Sidebar.tsx leaves /operator launches in the list.
+            // The classic sidebar leaves /operator launches in the list.
             (HashMap::new(), HashSet::new())
         } else {
             self.started_groups(ids)
@@ -299,7 +298,7 @@ impl Shell {
             .into_any_element()
     }
 
-    /// The original sidebar uses the full, three-line SessionCard. Folder
+    /// The classic sidebar uses the full, three-line session card. Folder
     /// members omit only the model header. Orchestrated agents are contained
     /// within their lead's card, between its title and workspace footer.
     pub(in crate::shell) fn classic_session_card_at_depth(
@@ -749,7 +748,7 @@ impl Shell {
                 .into_any_element()
         }
     }
-    /// OrchestrationSidebarAgents, `tree`.
+    /// The agents of an orchestration, as a `tree`.
     fn agents(
         &self,
         lead: i64,

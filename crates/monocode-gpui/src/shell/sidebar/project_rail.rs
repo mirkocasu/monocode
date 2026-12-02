@@ -1428,8 +1428,8 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Tauri's row buttons take keyboard focus on press. Keep Escape on the
-        // workspace while a native div row is being dragged as well.
+        // Keep Escape on the workspace while a div row is being dragged, as it
+        // is for the rail's buttons.
         window.focus(&self.focus, cx);
         let now = crate::motion::now(cx);
         let items: Vec<(String, Bounds<Pixels>)> = if group {
@@ -1480,7 +1480,7 @@ impl Shell {
         let Some(from) = items.iter().position(|(path, _)| *path == id) else {
             return;
         };
-        // A new press finishes any previous settling, as useAnimatedReorder does.
+        // A new press finishes any previous settling.
         self.sidebar.project_rail_list.shifts.clear();
         self.sidebar.project_rail_list.settling = None;
         self.sidebar.project_rail_list.skip_click = false;

@@ -1,5 +1,5 @@
-//! MonoChangesView: assigned-project tabs with a retained commit/review surface
-//! per checkout. Only the selected checkout owns a live Git poller.
+//! The Mono's changes view: assigned-project tabs with a retained commit/review
+//! surface per checkout. Only the selected checkout owns a live Git poller.
 use super::{
     Monos,
     panels::{OpenPicker, Route},

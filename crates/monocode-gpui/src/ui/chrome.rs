@@ -39,7 +39,7 @@ pub(crate) fn pane_header(id: &'static str, label: &'static str) -> Stateful<gpu
         .text_color(content(0.85))
 }
 
-/// GitChangesPanel's `IconAction`: a 20px square, ink at 55%.
+/// An icon action: a 20px square, ink at 55%.
 pub(crate) fn icon_action(
     id: impl Into<gpui::ElementId>,
     label: impl Into<SharedString>,

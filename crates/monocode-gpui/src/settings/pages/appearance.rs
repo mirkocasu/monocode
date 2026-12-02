@@ -1,4 +1,4 @@
-//! AppearancePage, ChatBackgroundCard, workspace themes and AccentColorPicker.
+//! The Appearance page: chat background, workspace themes and accent color.
 use crate::input::Input;
 use crate::popover::{Align, Anchor, Side, popover};
 use crate::settings::{
@@ -359,7 +359,7 @@ impl SettingsView {
         page
     }
 
-    /// AccentColorPicker: Default plus six presets and a custom color.
+    /// Default plus six presets and a custom color.
     fn accent_picker(&self, cx: &mut Context<Self>) -> AnyElement {
         let value = self.prefs.accent_color.clone();
         let preset = match &value {
@@ -532,7 +532,7 @@ impl SettingsView {
         exists.then(|| path.clone())
     }
 
-    /// ChatBackgroundCard: the global image behind every chat pane.
+    /// The global image behind every chat pane.
     fn chat_background_card(&self, cx: &mut Context<Self>) -> AnyElement {
         let p = &self.prefs;
         let image = self.chat_background_image();

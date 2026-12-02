@@ -94,8 +94,8 @@ impl MonoStatus {
             Self::Idle => "Idle",
         }
     }
-    /// MonoStatusDot and MonoStatus's dot: accent when it needs you, the
-    /// Mono's color while it works, grey at rest.
+    /// The status dot: accent when it needs you, the Mono's color while it
+    /// works, grey at rest.
     pub(crate) fn fill(self, color: u32) -> gpui::Hsla {
         match self {
             Self::Working => rgb(color).into(),
@@ -299,7 +299,7 @@ impl Monos {
                         cx.quit();
                     } else if id == "composer" {
                         // The composer is its own panel: the workspace window
-                        // stays where it is, as in the Tauri menu.
+                        // stays where it is.
                         if let Some(handle) = this.parent_window {
                             let owner = this.owner.clone();
                             let app: &mut App = cx;
@@ -509,7 +509,7 @@ impl Monos {
             cx.emit(ShowDetails(id));
         }
     }
-    /// TitleBar.tsx's MonoTitle, used by the original full-width Mono view.
+    /// The Mono title of the original full-width Mono view.
     pub(crate) fn original_title(&self, inset: f32, cx: &App) -> AnyElement {
         let Some(mono) = self.current() else {
             return div().flex_1().min_w_0().into_any_element();
@@ -1370,9 +1370,8 @@ impl Monos {
                             .count()
                     })
                     .unwrap_or(0);
-                // Like MonoRailSection, an open Mono has already been seen.
-                // Activity belongs on the mascot, rather than an idle dot at
-                // the end of every row.
+                // An open Mono has already been seen. Activity belongs on the
+                // mascot, rather than an idle dot at the end of every row.
                 let unread = if active { 0 } else { unread };
                 let label = if unread == 0 {
                     format!("{}, {state}", mono.label())
@@ -1527,7 +1526,7 @@ impl Monos {
                         }),
                     )
             }))
-            // MonoRailSection owns its menu and background dialog; the Mono
+            // The rail section owns its menu and background dialog; the Mono
             // view paints them instead while it is open.
             .when(self.current().is_none(), |d| {
                 d.children(self.options_surface(cx))

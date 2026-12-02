@@ -5,7 +5,7 @@ use super::*;
 
 #[derive(Default)]
 pub(super) struct Indexed {
-    /// Messages entering the chat, by source start, as useBottomChatMotion.
+    /// Messages entering the chat, by source start.
     pub entrances: HashMap<usize, Instant>,
     /// The emoji a Mono answered a prompt with, by the prompt's start.
     pub reactions: HashMap<usize, (String, Option<Instant>)>,

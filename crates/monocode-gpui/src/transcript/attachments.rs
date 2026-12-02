@@ -304,7 +304,6 @@ fn photo_size(shape: Option<(u32, u32)>) -> (f32, f32) {
 impl Render for Photo {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         if self.whole {
-            // AttachmentChip's `photo`: max-h-60 max-w-60 rounded-2xl.
             let (width, height) = photo_size(self.shape);
             let frame = div()
                 .w(px(width))

@@ -1013,7 +1013,7 @@ mod tests {
                 - px(33.))
             .abs()
                 < px(1.),
-            "React's 32px page padding plus the card border: page={page:?}, frame={card:?}"
+            "the 32px page padding plus the card border: page={page:?}, frame={card:?}"
         );
         assert!(visual.debug_bounds("settings-toggle-sounds").is_some());
         assert!(visual.debug_bounds("sidebar-content").is_none());

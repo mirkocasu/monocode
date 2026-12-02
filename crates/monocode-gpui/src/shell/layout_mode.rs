@@ -153,8 +153,8 @@ impl Shell {
             LayoutMode::Classic | LayoutMode::Boxy => false,
         }
     }
-    /// `pr-1.5` only beside the open sidebar; closed, the tab strip's own
-    /// inset is gap enough after the arrows.
+    /// 6px only beside the open sidebar; closed, the tab strip's own inset is
+    /// gap enough after the arrows.
     pub(super) fn navigation_pad(&self) -> f32 {
         match self.layout_mode() {
             LayoutMode::Classic if self.workspace.project_rail_open || self.settings.is_some() => {

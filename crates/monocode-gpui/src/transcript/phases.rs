@@ -44,7 +44,8 @@ pub(crate) fn pins(call: &Presented, at: usize, live_turn: Option<usize>) -> boo
             || matches!(call.state, ToolState::Failed | ToolState::Cancelled))
 }
 
-/// `tool` reads the tool message starting at a source row.
+/// `tool` reads the tool message starting at a source row. A tool call is one
+/// row holding the whole call as JSON, so its message never spans rows.
 pub(crate) fn collect(
     rows: &[Row],
     from: usize,
@@ -116,7 +117,7 @@ pub(crate) fn collect(
             // A visual published mid-work belongs to that work; it must not
             // split the group around the call that published it.
         } else {
-            // React's first assistant message replaces the initial private think.
+            // The first assistant message replaces the initial private think.
             if *role == RowRole::Assistant && leading && calls.is_empty() {
                 result.hidden.extend(members.drain(..));
             }

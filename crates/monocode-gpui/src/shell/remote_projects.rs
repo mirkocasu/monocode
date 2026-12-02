@@ -1,4 +1,5 @@
-//! AddRemoteProjectDialog.tsx: browse host directories and remember their remote identity.
+//! The add-remote-project dialog: browse host directories and remember their
+//! remote identity.
 use super::Shell;
 use crate::theme::*;
 use crate::ui::icon;
