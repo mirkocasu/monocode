@@ -1,14 +1,17 @@
 //! RemoteSession.tsx's host observation and composer restrictions.
-use super::*;
-use monocode_core::util::paths::is_remote_path;
+use super::{Conversation, Launch, SessionChanged, locked};
+use crate::{input, theme::content};
+use gpui::{AnyElement, Context, div, prelude::*, px};
+use monocode_core::{store::Session, util::paths::is_remote_path};
 use serde_json::{Value, json};
+use std::sync::Arc;
 
 #[derive(Default)]
 pub(super) struct State {
-    pub(super) client: Option<Arc<monocode_core::remote::Connections>>,
-    pub(super) refreshing: bool,
-    pub(super) pending: bool,
-    pub(super) online: bool,
+    client: Option<Arc<monocode_core::remote::Connections>>,
+    refreshing: bool,
+    pending: bool,
+    online: bool,
     error: Option<String>,
     /// The status line shows `error`, so the next good refresh may clear it.
     error_status: bool,
@@ -16,9 +19,56 @@ pub(super) struct State {
     host_summary: Option<Session>,
     rejected: Option<Value>,
     snapshot: Option<Value>,
-    pub(super) capabilities: std::collections::HashSet<String>,
+    capabilities: std::collections::HashSet<String>,
 }
 impl State {
+    pub(super) fn client(&self) -> Option<&Arc<monocode_core::remote::Connections>> {
+        self.client.as_ref()
+    }
+    pub(super) fn online(&self) -> bool {
+        self.online
+    }
+    pub(super) fn pending(&self) -> bool {
+        self.pending
+    }
+    pub(super) fn supports(&self, capability: &str) -> bool {
+        self.capabilities.contains(capability)
+    }
+    pub(super) fn finish_refresh(&mut self) {
+        self.refreshing = false;
+    }
+    #[cfg(test)]
+    pub(super) fn refreshing_for_test(&self) -> bool {
+        self.refreshing
+    }
+    #[cfg(test)]
+    pub(super) fn snapshot_for_test(&self) -> Option<&Value> {
+        self.snapshot.as_ref()
+    }
+    #[cfg(test)]
+    pub(super) fn set_online_for_test(&mut self, online: bool) {
+        self.online = online;
+    }
+    #[cfg(test)]
+    pub(super) fn set_pending_for_test(&mut self, pending: bool) {
+        self.pending = pending;
+    }
+    #[cfg(test)]
+    pub(super) fn set_client_for_test(&mut self, client: Arc<monocode_core::remote::Connections>) {
+        self.client = Some(client);
+    }
+    #[cfg(test)]
+    pub(super) fn set_capabilities_for_test(&mut self, capabilities: &[&str]) {
+        self.capabilities = capabilities.iter().copied().map(str::to_owned).collect();
+    }
+    #[cfg(test)]
+    pub(super) fn clear_capabilities_for_test(&mut self) {
+        self.capabilities.clear();
+    }
+    #[cfg(test)]
+    pub(super) fn set_rejected_for_test(&mut self, rejected: Value) {
+        self.rejected = Some(rejected);
+    }
     fn legacy_recovery_error(&self) -> Option<&str> {
         self.rejected.as_ref().filter(|rejected| rejected["legacyRecovery"] == true)
             .map(|rejected| rejected["error"].as_str().unwrap_or("Older pending requests could not be linked to one conversation. Open the original desktop to recover them."))
@@ -30,36 +80,40 @@ impl Conversation {
     }
     pub(crate) fn remote_connection_error(&mut self, error: &str, cx: &mut Context<Self>) {
         if self.is_remote()
-            && !self.busy
+            && !self.turn.busy()
             && (self.remote_state.online || self.remote_state.error.as_deref() != Some(error))
         {
             self.remote_state.online = false;
             self.remote_state.error = Some(error.into());
             self.remote_state.error_status = true;
-            self.status = error.into();
+            self.turn.set_status(error);
             cx.notify();
         }
     }
     /// The shell's remote clock asks each open conversation for the host's
     /// latest. A live turn has its own 750 ms sync and control loop.
     pub(crate) fn poll_remote(&mut self, cx: &mut Context<Self>) {
-        if self.is_remote() && self.loaded && !self.busy && !self.stopping && !self.history_unloaded
+        if self.is_remote()
+            && self.turn.loaded()
+            && !self.turn.busy()
+            && !self.turn.stopping()
+            && !self.turn.history_unloaded()
         {
             self.refresh_remote_snapshot(cx);
         }
     }
     pub(super) fn load_remote(&mut self, cx: &mut Context<Self>) {
-        if !self.loaded || self.history_unloaded {
+        if !self.turn.loaded() || self.turn.history_unloaded() {
             self.refresh_remote_snapshot(cx);
         }
     }
     pub(super) fn refresh_remote_snapshot(&mut self, cx: &mut Context<Self>) {
-        if self.remote_state.refreshing || self.busy || self.stopping {
+        if self.remote_state.refreshing || self.turn.busy() || self.turn.stopping() {
             return;
         }
         self.remote_state.refreshing = true;
-        let initial = !self.loaded || self.history_unloaded;
-        self.loading = initial;
+        let initial = !self.turn.loaded() || self.turn.history_unloaded();
+        self.turn.set_loading(initial);
         let store = self.store.clone();
         let id = self.summary.id;
         let mut known = self.remote_state.snapshot.take();
@@ -129,7 +183,7 @@ impl Conversation {
             let (result, snapshot) = work.await;
             let _ = this.update(cx, |this, cx| {
                 this.remote_state.refreshing = false;
-                this.loading = false;
+                this.turn.set_loading(false);
                 let mut changed = false;
                 match result {
                     Ok((remote, settings, history, descriptor)) => {
@@ -182,31 +236,33 @@ impl Conversation {
                             || (initial && settings.revision >= this.settings.revision)
                         {
                             this.settings = settings;
-                            this.model = this.settings.model.clone();
+                            this.composer.set_model(this.settings.model.clone());
                             changed = true;
                         }
                         if let Some((history, turns)) = history {
-                            this.receipts = turns.clone();
+                            this.turn.set_receipts(turns.clone());
                             this.transcript.update(cx, |view, cx| {
                                 view.set_turns(turns);
                                 view.install_prepared_history(history, cx);
                             });
                         }
-                        this.loaded = true;
-                        this.history_unloaded = false;
+                        this.turn.set_loaded(true);
+                        this.turn.set_history_unloaded(false);
                         // A guard message the user is reading is not the poll's to clear.
                         if initial || this.remote_state.error_status {
-                            this.status = "Ready".into();
+                            this.turn.set_status("Ready");
                             this.remote_state.error_status = false;
                         }
                         let running = snapshot.as_ref().is_some_and(|s| s["status"] == "running");
                         if let Some(snapshot) = &snapshot
                             && changed
                         {
-                            this.context = snapshot["session"]
-                                .get("context")
-                                .cloned()
-                                .and_then(|context| serde_json::from_value(context).ok());
+                            this.composer.set_context(
+                                snapshot["session"]
+                                    .get("context")
+                                    .cloned()
+                                    .and_then(|context| serde_json::from_value(context).ok()),
+                            );
                             this.install_remote_draft(snapshot, cx);
                             this.install_remote_plans(snapshot, cx);
                         }
@@ -215,10 +271,10 @@ impl Conversation {
                             this.refresh_catalog(cx);
                             this.refresh_git(cx);
                         }
-                        if let Some((row, query)) = this.pending_search.take() {
+                        if let Some((row, query)) = this.turn.take_pending_search() {
                             this.reveal_search(row, query, cx);
                         }
-                        if running && !this.busy && !this.stopping {
+                        if running && !this.turn.busy() && !this.turn.stopping() {
                             this.launch_prompt(
                                 String::new(),
                                 Launch::remote(json!({"type":"attach"})),
@@ -229,7 +285,7 @@ impl Conversation {
                         }
                     }
                     Err(error) => {
-                        if !this.history_unloaded {
+                        if !this.turn.history_unloaded() {
                             this.remote_state.snapshot = snapshot;
                         }
                         this.remote_connection_error(&error, cx);
@@ -254,12 +310,12 @@ impl Conversation {
                 at: self.transcript.read(cx).source_rows().len(),
                 ..Default::default()
             });
-        self.follow_ups.state.draft = draft.clone();
+        self.follow_ups.set_draft(draft.clone());
         self.transcript
             .update(cx, |view, cx| view.set_saved_draft(draft, cx));
     }
     pub(super) fn remote_send_guard(&mut self, cx: &mut Context<Self>) -> bool {
-        let error = if !self.loaded {
+        let error = if !self.turn.loaded() {
             Some("Wait for this remote conversation to load.")
         } else if !self.remote_state.online {
             Some("The machine is offline. Reconnect in Settings → Connections, then Retry.")
@@ -267,48 +323,51 @@ impl Conversation {
             Some(self.remote_state.legacy_recovery_error().unwrap_or(
                 "A remote command needs confirmation. Choose Retry before sending another message.",
             ))
-        } else if self.busy || self.stopping {
+        } else if self.turn.busy() || self.turn.stopping() {
             Some("Wait for this remote turn to finish before sending another message.")
         } else {
             None
         };
         if let Some(error) = error {
-            self.status = error.into();
+            self.turn.set_status(error);
             cx.notify();
             return true;
         }
         if self.settings.new_worktree && self.settings.worktree_cwd.is_none() {
-            if !self.preparing_worktree {
+            if !self.turn.preparing_worktree() {
                 self.prepare_worktree(cx);
             }
             return true;
         }
-        if !self.attachments.is_empty()
+        if !self.composer.attachments().is_empty()
             && !self
                 .remote_state
                 .capabilities
                 .contains("attachments.upload")
         {
-            self.status =
-                "Update MonoCode Host in Connections settings to send attachments.".into();
+            self.turn
+                .set_status("Update MonoCode Host in Connections settings to send attachments.");
             cx.notify();
             return true;
         }
         if self.turn_mode() == Some(input::Command::Plan)
             && !self.remote_state.capabilities.contains("sessions.plan")
         {
-            self.status = "Update MonoCode Host in Connections settings to use Plan mode.".into();
+            self.turn
+                .set_status("Update MonoCode Host in Connections settings to use Plan mode.");
             cx.notify();
             return true;
         }
         if self.draft_active(cx) && !self.remote_state.capabilities.contains("sessions.draft") {
-            self.status = "Update MonoCode Host in Connections settings to save drafts.".into();
+            self.turn
+                .set_status("Update MonoCode Host in Connections settings to save drafts.");
             cx.notify();
             return true;
         }
-        let text = self.input.read(cx).text().trim();
+        let text = self.composer.input().read(cx).text().trim();
         if text == "/compact" {
-            self.input
+            self.composer
+                .input()
                 .update(cx, |input, cx| input.set_text(String::new(), cx));
             self.launch_prompt("/compact".into(), Launch::default(), cx);
             return true;
@@ -318,8 +377,9 @@ impl Conversation {
                 .iter()
                 .any(|command| text == *command || text.starts_with(&format!("{command} ")))
         {
-            self.status =
-                "Only /plan, /compact and saved drafts are supported by this remote host.".into();
+            self.turn.set_status(
+                "Only /plan, /compact and saved drafts are supported by this remote host.",
+            );
             cx.notify();
             return true;
         }
@@ -327,17 +387,22 @@ impl Conversation {
             self.turn_mode(),
             Some(input::Command::Operator | input::Command::Orchestrator)
         ) {
-            self.status = "Operator and orchestration are not available on remote projects.".into();
+            self.turn
+                .set_status("Operator and orchestration are not available on remote projects.");
             cx.notify();
             return true;
         }
         false
     }
     pub(super) fn remote_draft_action(&mut self, send: bool, cx: &mut Context<Self>) {
-        if self.busy || self.stopping || self.remote_state.pending || !self.remote_state.online {
+        if self.turn.busy()
+            || self.turn.stopping()
+            || self.remote_state.pending
+            || !self.remote_state.online
+        {
             return;
         }
-        let Some(draft) = self.follow_ups.state.draft.as_ref() else {
+        let Some(draft) = self.follow_ups.draft() else {
             return;
         };
         let prompt = if send {
@@ -356,21 +421,22 @@ impl Conversation {
         if self.remote_send_guard(cx) {
             return;
         }
-        let raw = self.input.read(cx).text().to_string();
+        let raw = self.composer.input().read(cx).text().to_string();
         let prompt = monocode_core::composer::consume_command(&raw, "draft")
             .unwrap_or(&raw)
             .to_owned();
-        if prompt.trim().is_empty() && self.attachments.is_empty() {
+        if prompt.trim().is_empty() && self.composer.attachments().is_empty() {
             return;
         }
-        self.input
+        self.composer
+            .input()
             .update(cx, |input, cx| input.set_text(String::new(), cx));
-        self.follow_ups.draft_selected = false;
+        self.follow_ups.set_draft_selected(false);
         self.launch_prompt(prompt, Launch::remote(json!({"type":"draft"})), cx);
     }
     pub(super) fn remote_notice(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !self.is_remote()
-            || self.busy
+            || self.turn.busy()
             || (self.remote_state.error.is_none() && !self.remote_state.pending)
         {
             return None;
@@ -385,11 +451,11 @@ impl Conversation {
     }
     fn retry_remote(&mut self, cx: &mut Context<Self>) {
         if let Some(error) = self.remote_state.legacy_recovery_error() {
-            self.status = error.to_owned();
+            self.turn.set_status(error);
             cx.notify();
             return;
         }
-        if self.busy || self.stopping {
+        if self.turn.busy() || self.turn.stopping() {
             return;
         }
         if self.remote_state.pending {
@@ -403,12 +469,15 @@ impl Conversation {
     }
     fn restore_remote_message(&mut self, cx: &mut Context<Self>) {
         if let Some(error) = self.remote_state.legacy_recovery_error() {
-            self.status = error.to_owned();
+            self.turn.set_status(error);
             cx.notify();
             return;
         }
-        if !self.input.read(cx).text().trim().is_empty() || !self.attachments.is_empty() {
-            self.status = "Clear the composer before restoring the rejected message.".into();
+        if !self.composer.input().read(cx).text().trim().is_empty()
+            || !self.composer.attachments().is_empty()
+        {
+            self.turn
+                .set_status("Clear the composer before restoring the rejected message.");
             cx.notify();
             return;
         }
@@ -427,9 +496,10 @@ impl Conversation {
                 } else {
                     message["text"].as_str().unwrap_or("")
                 };
-                self.input
+                self.composer
+                    .input()
                     .update(cx, |input, cx| input.set_text(text.to_owned(), cx));
-                self.attachments.paths = rejected["uploads"]
+                self.composer.attachments_mut().paths = rejected["uploads"]
                     .as_array()
                     .into_iter()
                     .flatten()

@@ -518,7 +518,7 @@ impl Shell {
                     this.add(summary, cx);
                     this.sessions[&id].update(cx, |view, cx| {
                         view.seed_new_settings(settings, cx);
-                        view.input.update(cx, |input, cx| {
+                        view.input().update(cx, |input, cx| {
                             input.set_text(format!("@note/{} ", note.slug), cx)
                         });
                     });

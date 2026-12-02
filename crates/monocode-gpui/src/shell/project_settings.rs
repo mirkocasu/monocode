@@ -96,7 +96,7 @@ impl Shell {
     ) {
         appearance.normalize();
         for session in self.sessions.values() {
-            if session.read(cx).summary.cwd == path {
+            if session.read(cx).summary().cwd == path {
                 session.update(cx, |session, cx| {
                     session.set_project_appearance(&appearance, cx)
                 });
@@ -294,7 +294,10 @@ impl Shell {
         };
         let (path, empty) = {
             let session = chat.read(cx);
-            (session.summary.cwd.clone(), !session.summary.has_messages)
+            (
+                session.summary().cwd.clone(),
+                !session.summary().has_messages,
+            )
         };
         let own = self.workspace.project_appearance.get(&path);
         let global = match own {

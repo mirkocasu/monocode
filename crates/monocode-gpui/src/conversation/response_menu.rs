@@ -1,13 +1,25 @@
-use super::*;
-use crate::popover::MenuOpened;
-use gpui::App;
+use super::Conversation;
+use crate::{
+    pickers::{effort_name, model_display_name, without_claude},
+    popover::{
+        Anchor, Flyout, Menu, MenuAction, MenuEvent, MenuItem, MenuOpened, MenuStyle, Side,
+        menu_popover,
+    },
+    ui::AnchorSlot,
+};
+use gpui::{AnyElement, App, Context, Entity, Focusable, Subscription, Window, prelude::*};
 use monocode_core::{
     accounts::Profile,
     agent::Settings,
+    catalog::{self, Model},
+    provider::Kind,
     response::{Target, TransferKind},
     transcript::Row,
 };
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Instant,
+};
 
 /// What the transcript's message actions ask of the conversation.
 pub(crate) enum Request {
@@ -51,11 +63,58 @@ pub(crate) struct Transfer {
 
 type Catalogs = Vec<(Kind, Option<Result<Vec<Model>, String>>)>;
 
-pub(super) struct ResponseMenu {
-    pub(super) menu: Entity<Menu>,
-    pub(super) anchor: AnchorSlot,
-    pub(super) _events: Vec<Subscription>,
-    pub(super) regions: Vec<AnchorSlot>,
+#[derive(Default)]
+pub(super) struct State {
+    events: Option<Subscription>,
+    menu: Option<ResponseMenu>,
+    request: Option<(usize, TransferKind, Instant)>,
+}
+impl State {
+    pub(super) fn is_open(&self) -> bool {
+        self.menu.is_some()
+    }
+    pub(super) fn is_active(&self) -> bool {
+        self.request.is_some() || self.menu.is_some()
+    }
+    pub(super) fn has_events(&self) -> bool {
+        self.events.is_some()
+    }
+    pub(super) fn set_events(&mut self, events: Subscription) {
+        self.events = Some(events);
+    }
+    pub(super) fn clear_menu(&mut self) {
+        self.menu = None;
+    }
+    pub(super) fn close(&mut self) {
+        self.menu = None;
+        self.request = None;
+    }
+    pub(super) fn is_same_request(&self, turn: usize, kind: TransferKind) -> bool {
+        self.request
+            .is_some_and(|(at, k, _)| at == turn && k == kind)
+    }
+    pub(super) fn begin_request(&mut self, turn: usize, kind: TransferKind) -> Instant {
+        let token = Instant::now();
+        self.request = Some((turn, kind, token));
+        token
+    }
+    pub(super) fn popover(&self, cx: &App) -> Option<AnyElement> {
+        let menu = self.menu.as_ref()?;
+        let panel = menu_popover(&menu.menu, Anchor::Slot(menu.anchor.clone()), cx).side(Side::Top);
+        Some(
+            menu.regions
+                .iter()
+                .fold(panel, |panel, region| panel.ignore(region.clone()))
+                .into_any_element(),
+        )
+    }
+}
+
+struct ResponseMenu {
+    menu: Entity<Menu>,
+    anchor: AnchorSlot,
+    _events: Vec<Subscription>,
+    regions: Vec<AnchorSlot>,
     models: HashMap<Kind, Entity<Menu>>,
     profiles: HashMap<Kind, Profile>,
     requested: HashSet<Kind>,
@@ -106,7 +165,7 @@ impl Conversation {
         cx.spawn_in(window, async move |this, cx| {
             let result = work.await;
             let _ = this.update_in(cx, |this, window, cx| {
-                if this.response_request != Some((turn, kind, token)) {
+                if this.response_menu.request != Some((turn, kind, token)) {
                     return;
                 }
                 match result {
@@ -114,7 +173,7 @@ impl Conversation {
                         this.make_response_menu(turn, kind, anchor, Some(catalogs), window, cx)
                     }
                     Err(error) => {
-                        if let Some(menu) = &this.response_menu {
+                        if let Some(menu) = &this.response_menu.menu {
                             menu.menu.update(cx, |menu, cx| {
                                 menu.set_items(vec![MenuItem::Note(error.into())], cx)
                             });
@@ -196,7 +255,7 @@ impl Conversation {
                     MenuEvent::Picked(id, _) => this.finish_response_target(turn, kind, id, cx),
                     MenuEvent::Dismissed => {
                         this.close_response_menu(cx);
-                        window.focus(&this.input.focus_handle(cx), cx);
+                        window.focus(&this.composer.input().focus_handle(cx), cx);
                     }
                 },
             ));
@@ -232,7 +291,7 @@ impl Conversation {
                 MenuEvent::Picked(id, _) => this.finish_response_target(turn, kind, id, cx),
                 MenuEvent::Dismissed => {
                     this.close_response_menu(cx);
-                    window.focus(&this.input.focus_handle(cx), cx);
+                    window.focus(&this.composer.input().focus_handle(cx), cx);
                 }
             },
         ));
@@ -241,7 +300,7 @@ impl Conversation {
                 this.load_response_models(provider, cx);
             }
         }));
-        self.response_menu = Some(ResponseMenu {
+        self.response_menu.menu = Some(ResponseMenu {
             menu,
             anchor,
             _events: events,
@@ -253,7 +312,7 @@ impl Conversation {
     }
 
     fn load_response_models(&mut self, provider: Kind, cx: &mut Context<Self>) {
-        let Some(menu) = &mut self.response_menu else {
+        let Some(menu) = &mut self.response_menu.menu else {
             return;
         };
         if !menu.requested.insert(provider) {
@@ -267,7 +326,7 @@ impl Conversation {
             return;
         }
         let profile = menu.profiles.get(&provider).cloned().unwrap_or_default();
-        let request = self.response_request;
+        let request = self.response_menu.request;
         let work = cx
             .background_executor()
             .spawn(async move { catalog::models_for_blocking(provider, &profile) });
@@ -290,7 +349,7 @@ impl Conversation {
     ) {
         // A closed/reopened picker must not receive an older request.
         let Some((turn, kind, _)) =
-            request.filter(|request| self.response_request == Some(*request))
+            request.filter(|request| self.response_menu.request == Some(*request))
         else {
             return;
         };
@@ -302,8 +361,7 @@ impl Conversation {
     fn response_provider(&self, turn: usize, cx: &App) -> String {
         self.transcript
             .read(cx)
-            .turns
-            .get(&turn)
+            .turn_info(turn)
             .map(|t| t.provider.as_str())
             .filter(|s| !s.is_empty())
             .unwrap_or(&self.summary.provider)
@@ -328,7 +386,7 @@ impl Conversation {
         };
         let from = self.response_provider(turn, cx);
         let transcript = self.transcript.read(cx);
-        let source = transcript.turns.get(&turn);
+        let source = transcript.turn_info(turn);
         let mut options = Vec::new();
         for model in models {
             if kind == TransferKind::SecondOpinion
@@ -389,10 +447,17 @@ impl Conversation {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use gpui::{TestAppContext, WindowHandle};
-    use monocode_core::store::Store;
-    use monocode_core::transcript::Role as RowRole;
+    use super::Conversation;
+    use crate::{input, popover::MenuItem, store::Database, ui::AnchorSlot};
+    use gpui::{Focusable, TestAppContext, WindowHandle, prelude::*, px};
+    use monocode_core::{
+        catalog::Model,
+        provider::Kind,
+        response::{Target, TransferKind},
+        store::Store,
+        transcript::Role as RowRole,
+    };
+    use std::{collections::HashSet, path::Path, time::Instant};
 
     fn conversation(cx: &mut TestAppContext) -> WindowHandle<Conversation> {
         let store = Store::open(Path::new(":memory:")).unwrap();
@@ -431,7 +496,7 @@ mod tests {
                         cx,
                     );
                 });
-                window.focus(&view.input.focus_handle(cx), cx)
+                window.focus(&view.composer.input().focus_handle(cx), cx)
             })
             .unwrap();
         cx.run_until_parked();
@@ -460,7 +525,7 @@ mod tests {
         let window = conversation(cx);
         window
             .update(cx, |view, window, cx| {
-                view.response_request = Some((1, TransferKind::SecondOpinion, Instant::now()));
+                view.response_menu.request = Some((1, TransferKind::SecondOpinion, Instant::now()));
                 view.make_response_menu(
                     1,
                     TransferKind::SecondOpinion,
@@ -473,7 +538,14 @@ mod tests {
                     window,
                     cx,
                 );
-                assert!(view.response_menu.as_ref().unwrap().requested.is_empty());
+                assert!(
+                    view.response_menu
+                        .menu
+                        .as_ref()
+                        .unwrap()
+                        .requested
+                        .is_empty()
+                );
             })
             .unwrap();
         cx.run_until_parked();
@@ -481,19 +553,22 @@ mod tests {
         cx.run_until_parked();
         window
             .update(cx, |view, window, cx| {
-                let menu = view.response_menu.as_ref().unwrap();
+                let menu = view.response_menu.menu.as_ref().unwrap();
                 assert_eq!(menu.requested, HashSet::from([Kind::Codex]));
                 let root = menu.menu.entity_id();
                 let models = menu.models[&Kind::Codex].clone();
                 assert!(models.focus_handle(cx).is_focused(window));
                 view.finish_response_models(
-                    view.response_request,
+                    view.response_menu.request,
                     Kind::Codex,
                     &models,
                     Ok(vec![model("review", "Review model")]),
                     cx,
                 );
-                assert_eq!(view.response_menu.as_ref().unwrap().menu.entity_id(), root);
+                assert_eq!(
+                    view.response_menu.menu.as_ref().unwrap().menu.entity_id(),
+                    root
+                );
                 assert!(models.focus_handle(cx).is_focused(window));
             })
             .unwrap();
@@ -503,7 +578,7 @@ mod tests {
         cx.simulate_keystrokes(window.into(), "right down enter");
         cx.run_until_parked();
         window
-            .update(cx, |view, _, _| assert!(view.response_menu.is_none()))
+            .update(cx, |view, _, _| assert!(view.response_menu.menu.is_none()))
             .unwrap();
     }
 
@@ -513,7 +588,7 @@ mod tests {
         window
             .update(cx, |view, window, cx| {
                 let request = Some((1, TransferKind::Handoff, Instant::now()));
-                view.response_request = request;
+                view.response_menu.request = request;
                 let anchor = AnchorSlot::default();
                 anchor.set(Some(gpui::Bounds::new(
                     gpui::point(px(100.), px(300.)),
@@ -530,7 +605,7 @@ mod tests {
                     window,
                     cx,
                 );
-                let models = view.response_menu.as_ref().unwrap().models[&Kind::Codex].clone();
+                let models = view.response_menu.menu.as_ref().unwrap().models[&Kind::Codex].clone();
                 view.finish_response_models(
                     Some((1, TransferKind::Handoff, Instant::now())),
                     Kind::Codex,
@@ -552,7 +627,7 @@ mod tests {
             .expect("the stale failure did not replace the model");
         let surface = window
             .update(visual, |view, _, cx| {
-                let models = &view.response_menu.as_ref().unwrap().models[&Kind::Codex];
+                let models = &view.response_menu.menu.as_ref().unwrap().models[&Kind::Codex];
                 models.read(cx).surface_region().get().unwrap()
             })
             .unwrap();
@@ -568,7 +643,7 @@ mod tests {
         window
             .update(cx, |view, _, cx| {
                 view.transcript.update(cx, |transcript, _| {
-                    transcript.turns.insert(
+                    transcript.insert_turn_info_for_test(
                         1,
                         monocode_core::agent::TurnInfo {
                             provider: "claude".into(),

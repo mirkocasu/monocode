@@ -1,21 +1,39 @@
 //! BtwSheet.tsx's isolated side threads. Their transcript and cancellation never
 //! share the parent provider session, turn queue, or main transcript rows.
-use super::*;
-use crate::motion::{
-    burst::{self as fx, Bubble, Halo},
-    lerp,
+use super::{Conversation, ResponseRequest, composer_surface, pill_label, save_note, tool_pill};
+use crate::{
+    input,
+    motion::{
+        burst::{self as fx, Bubble, Halo},
+        lerp,
+    },
+    pickers::effort_name,
+    popover::{Anchor, Menu, MenuAction, MenuEvent, MenuItem, MenuStyle, Side, menu_popover},
+    store::{Database, locked},
+    theme::{composer_border, composer_fill, composer_shadow, content},
+    transcript::TranscriptView,
+    ui::{AnchorSlot, icon, provider_icon},
 };
-use crate::ui::{icon, provider_icon};
 use gpui::{
-    AnyElement, App, Bounds, Corners, Hsla, Pixels, Point, Render, Window, point, rgb, size,
+    AnyElement, App, Bounds, Context, Corners, Entity, Focusable, Hsla, MouseButton, Pixels, Point,
+    Render, Role, SharedString, StyleRefinement, Subscription, Window, canvas, div, point,
+    prelude::*, px, rgb, size,
 };
-use monocode_core::transcript::Role as RowRole;
 use monocode_core::{
-    provider::{self, Event, Request},
-    transcript::{Row, Transcript},
+    agent::{AccessMode, Settings, TurnRequest},
+    catalog::{self, Model},
+    provider::{self, Event, Kind, Request},
+    transcript::{Role as RowRole, Row, Transcript},
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Instant,
+};
 
 const SNAPSHOT_CHARS: usize = 64_000;
 /// BtwSheet's `max-w-4xl`.
@@ -62,6 +80,58 @@ fn snapshot(rows: &[Row]) -> String {
     }
     result.reverse();
     result.join("\n\n")
+}
+
+pub(super) struct Slot {
+    sheet: Option<Entity<Btw>>,
+    /// The composer box the /btw sheet morphs out of, and how visible the
+    /// composer is under the sheet.
+    home: (AnchorSlot, f32),
+    _observer: Option<Subscription>,
+}
+impl Default for Slot {
+    fn default() -> Self {
+        Self {
+            sheet: None,
+            home: (AnchorSlot::default(), 1.),
+            _observer: None,
+        }
+    }
+}
+impl Slot {
+    pub(super) fn sheet(&self) -> Option<&Entity<Btw>> {
+        self.sheet.as_ref()
+    }
+    pub(super) fn home_probe(&self) -> impl IntoElement {
+        self.home.0.probe()
+    }
+    pub(super) fn home_opacity(&self) -> f32 {
+        self.home.1
+    }
+    pub(super) fn is_active(&self, cx: &gpui::App) -> bool {
+        self.sheet
+            .as_ref()
+            .is_some_and(|sheet| sheet.read(cx).is_open() || sheet.read(cx).is_running())
+    }
+    pub(super) fn dismiss(&self, window: &mut Window, cx: &mut App) -> bool {
+        self.sheet
+            .as_ref()
+            .cloned()
+            .is_some_and(|btw| btw.update(cx, |btw, cx| btw.dismiss(window, cx)))
+    }
+    pub(super) fn release(&mut self) {
+        self.sheet = None;
+        self._observer = None;
+        self.home.1 = 1.;
+    }
+    #[cfg(test)]
+    pub(super) fn is_loaded_for_test(&self) -> bool {
+        self.sheet.is_some()
+    }
+    #[cfg(test)]
+    pub(super) fn set_sheet_for_test(&mut self, sheet: Entity<Btw>) {
+        self.sheet = Some(sheet);
+    }
 }
 
 #[derive(Clone)]
@@ -1854,7 +1924,7 @@ impl Conversation {
         #[cfg(test)]
         tests::TARGETS.with(|count| count.set(count.get() + 1));
         if !self.history_ready()
-            || self.mono.is_some()
+            || self.mono.is_active()
             || self.settings.worktree_removed
             || self.editing_last_turn.pending()
         {
@@ -1862,7 +1932,8 @@ impl Conversation {
         }
         let rows = self.transcript.read(cx).source_rows();
         let (turn, info) = self
-            .receipts
+            .turn
+            .receipts()
             .iter()
             .filter(|(_, info)| {
                 info.completed_at.is_some()
@@ -1895,64 +1966,70 @@ impl Conversation {
             source_turn: user,
             snapshot: snapshot(&rows[..end]),
             provider,
-            model: info.model_id.clone().or_else(|| self.model.clone()),
+            model: info
+                .model_id
+                .clone()
+                .or_else(|| self.composer.model_cloned()),
             cwd: self.execution_cwd().into(),
             settings,
             environment,
         })
     }
     pub(super) fn open_btw(&mut self, text: String, draft: bool, cx: &mut Context<Self>) -> bool {
-        if self.attachments.reading
-            || !self.attachments.is_empty()
-            || self.input.read(cx).is_composing()
+        if self.composer.attachments().reading
+            || !self.composer.attachments().is_empty()
+            || self.composer.input().read(cx).is_composing()
         {
             return false;
         }
         self.attach_account(cx);
         let Some(target) = self.btw_target(cx) else {
-            self.status =
-                "Finish a supported conversation turn before asking a side question.".into();
+            self.turn
+                .set_status("Finish a supported conversation turn before asking a side question.");
             cx.notify();
             return false;
         };
-        if self.btw.is_none() {
+        if self.btw.sheet.is_none() {
             let btw = cx.new(|cx| {
                 Btw::new(
                     self.summary.id,
                     self.store.clone(),
-                    self.input.clone(),
-                    self.btw_home.0.clone(),
+                    self.composer.input().clone(),
+                    self.btw.home.0.clone(),
                     target.clone(),
                     cx,
                 )
             });
             // Only the composer's fade needs this view to redraw with the sheet.
-            self._btw_observer = Some(cx.observe(&btw, |this, btw, cx| {
+            self.btw._observer = Some(cx.observe(&btw, |this, btw, cx| {
                 let home = btw.read(cx).home_opacity(Instant::now());
-                if home != this.btw_home.1 {
-                    this.btw_home.1 = home;
+                if home != this.btw.home.1 {
+                    this.btw.home.1 = home;
                     cx.notify();
                 }
             }));
-            self.btw = Some(btw);
+            self.btw.sheet = Some(btw);
         }
-        if let Some(btw) = &self.btw {
+        if let Some(btw) = &self.btw.sheet {
             btw.update(cx, |btw, cx| btw.open_with(target, text, draft, cx));
         }
-        self.completion
+        self.composer
+            .completion()
             .update(cx, |completion, cx| completion.dismiss(cx));
-        self.input.update(cx, |input, cx| {
+        self.composer.input().update(cx, |input, cx| {
             input.take(cx);
         });
         cx.notify();
         true
     }
     pub(super) fn open_typed_btw(&mut self, cx: &mut Context<Self>) {
-        let Some(question) = typed_question(self.input.read(cx).text()).map(str::to_owned) else {
+        let Some(question) =
+            typed_question(self.composer.input().read(cx).text()).map(str::to_owned)
+        else {
             return;
         };
-        if self.input.read(cx).is_composing()
-            || !self.attachments.is_empty()
+        if self.composer.input().read(cx).is_composing()
+            || !self.composer.attachments().is_empty()
             || self.btw_target(cx).is_none()
         {
             return;
@@ -1971,14 +2048,33 @@ fn typed_question(content: &str) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     thread_local! {
         /// How often a conversation worked out its side-question target.
         pub(super) static TARGETS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
-    use gpui::TestAppContext;
-    use monocode_core::store::Store;
-    use std::{cell::Cell, rc::Rc};
+    use super::{
+        ANSWER_BYTES, Btw, Conversation, OPEN_EASE, SNAPSHOT_CHARS, Stream, TRUNCATED_NOTE, Target,
+        Thread, compact_question, fx, invert, outline_opacity, snapshot, status_color,
+        typed_question,
+    };
+    use crate::{input, store::Database, ui::AnchorSlot};
+    use gpui::{Entity, TestAppContext, prelude::*};
+    use monocode_core::{
+        agent::Settings,
+        provider::Kind,
+        store::Store,
+        transcript::{Role as RowRole, Row, Transcript},
+    };
+    use std::{
+        cell::Cell,
+        collections::HashMap,
+        path::Path,
+        rc::Rc,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+    };
 
     fn target() -> Target {
         Target {
@@ -2125,21 +2221,23 @@ mod tests {
         let session = store.create("codex", "/repo").unwrap();
         let chat = cx.new(|cx| Conversation::new(session, Database::new(store), cx));
         chat.update(cx, |chat, _| {
-            chat.loaded = true;
-            chat.status = "Ready".into();
+            chat.turn.set_loaded(true);
+            chat.turn.set_status("Ready");
         });
         cx.run_until_parked();
         TARGETS.with(|count| count.set(0));
         for text in ["Explain the /btw command", "/b", "/btw", "/btwo fish"] {
             chat.update(cx, |chat, cx| {
-                chat.input
+                chat.composer
+                    .input()
                     .update(cx, |input, cx| input.set_text(text.into(), cx));
             });
             cx.run_until_parked();
         }
         assert_eq!(TARGETS.with(Cell::get), 0);
         chat.update(cx, |chat, cx| {
-            chat.input
+            chat.composer
+                .input()
                 .update(cx, |input, cx| input.set_text("/btw why".into(), cx));
         });
         cx.run_until_parked();
@@ -2164,15 +2262,17 @@ mod tests {
         let chat = cx.new(|cx| Conversation::new(session, store.clone(), cx));
         let btw = sheet(id, &store, cx);
         chat.update(cx, |chat, cx| {
-            chat.loaded = true;
-            chat.status = "Ready".into();
+            chat.turn.set_loaded(true);
+            chat.turn.set_status("Ready");
             chat.transcript.update(cx, |view, cx| {
                 view.visible(false, cx);
                 view.patch(0, vec![row("assistant", "Saved answer", true)], cx);
             });
-            chat.btw = Some(btw.clone());
-            chat.arcade = Some(cx.new(crate::arcade::Arcade::new));
-            chat.ink = Some(cx.new(crate::ink_field::InkField::new));
+            chat.btw.set_sheet_for_test(btw.clone());
+            chat.composer
+                .set_arcade_for_test(cx.new(crate::arcade::Arcade::new));
+            chat.composer
+                .set_ink_for_test(cx.new(crate::ink_field::InkField::new));
         });
         let (_, tx) = ask(&btw, cx);
         tx.try_send(Stream::Text("A side answer".into())).unwrap();
@@ -2182,7 +2282,7 @@ mod tests {
         drop(btw);
         chat.update(cx, |chat, cx| {
             assert!(chat.unload_history(cx));
-            assert!(chat.btw.is_none() && chat.arcade.is_none() && chat.ink.is_none());
+            assert!(!chat.btw.is_loaded_for_test() && !chat.composer.empty_canvas_active());
         });
         cx.run_until_parked();
         assert!(sheet_was.upgrade().is_none(), "the threads leave memory");

@@ -225,7 +225,7 @@ fn assert_original_surface(surface: Surface, cx: &mut TestAppContext) {
         .read_with(visual, |shell, cx| {
             (
                 shell.workspace.tabs().to_vec(),
-                shell.sessions[&session].read(cx).input.entity_id(),
+                shell.sessions[&session].read(cx).input().entity_id(),
             )
         })
         .unwrap();
@@ -261,7 +261,7 @@ fn assert_original_surface(surface: Surface, cx: &mut TestAppContext) {
             assert_eq!(shell.workspace.tabs(), tabs.as_slice());
             assert_eq!(shell.workspace.active, Some(session));
             assert_eq!(
-                shell.sessions[&session].read(cx).input.entity_id(),
+                shell.sessions[&session].read(cx).input().entity_id(),
                 conversation,
                 "opening a destination retains the current conversation and draft field"
             );

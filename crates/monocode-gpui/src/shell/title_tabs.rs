@@ -466,7 +466,7 @@ mod tests {
                 assert!(
                     shell.sessions[&second]
                         .read(cx)
-                        .input
+                        .input()
                         .focus_handle(cx)
                         .is_focused(w)
                 );
@@ -506,7 +506,7 @@ mod tests {
                 assert!(
                     shell.sessions[&second]
                         .read(cx)
-                        .input
+                        .input()
                         .focus_handle(cx)
                         .is_focused(w)
                 );
@@ -527,7 +527,7 @@ mod tests {
                 assert!(
                     shell.sessions[&second]
                         .read(cx)
-                        .input
+                        .input()
                         .focus_handle(cx)
                         .is_focused(w)
                 );
@@ -693,7 +693,7 @@ mod tests {
                     assert_eq!(
                         shell.sessions[&tab.session().unwrap()]
                             .read(cx)
-                            .summary
+                            .summary()
                             .provider,
                         provider.id()
                     );
@@ -746,8 +746,8 @@ mod interaction_tests {
             .update(cx, |shell, w, cx| {
                 for id in [other, session] {
                     shell.sessions[&id].update(cx, |view, _| {
-                        view.summary.cwd = "/work/monocode".into();
-                        view.summary.has_messages = true;
+                        view.summary_mut().cwd = "/work/monocode".into();
+                        view.summary_mut().has_messages = true;
                     });
                 }
                 shell
@@ -865,7 +865,7 @@ mod interaction_tests {
             .update(visual, |shell, w, cx| {
                 assert_eq!(shell.active_title_tab(cx), Some(mono));
                 let chat = shell.mono_manager().read(cx).chat().unwrap();
-                assert!(chat.read(cx).input.focus_handle(cx).is_focused(w));
+                assert!(chat.read(cx).input().focus_handle(cx).is_focused(w));
                 assert_eq!(shell.workspace.project, "/work/monocode");
             })
             .unwrap();

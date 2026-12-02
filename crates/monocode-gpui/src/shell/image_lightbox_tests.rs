@@ -19,9 +19,9 @@ fn image_lightbox_opens_from_composer_and_sent_images_and_restores_focus(cx: &mu
     std::fs::write(&path, base64::engine::general_purpose::STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=").unwrap()).unwrap();
     let input = window
         .update(visual, |shell, window, cx| {
-            let input = shell.sessions[&active].read(cx).input.clone();
+            let input = shell.sessions[&active].read(cx).input().clone();
             shell.sessions[&active].update(cx, |view, cx| {
-                view.input
+                view.input()
                     .update(cx, |input, cx| input.set_text("Keep this draft".into(), cx));
                 cx.notify();
             });
@@ -72,10 +72,10 @@ fn image_lightbox_opens_from_composer_and_sent_images_and_restores_focus(cx: &mu
     let data = base64::engine::general_purpose::STANDARD.encode(br##"<svg xmlns="http://www.w3.org/2000/svg" width="640" height="480"><rect width="640" height="480" fill="#4da3f5"/></svg>"##);
     window.update(visual, |shell, _, cx| {
         shell.sessions[&active].update(cx, |view, cx| {
-            view.summary.has_messages = true;
+            view.summary_mut().has_messages = true;
             cx.notify();
         });
-        let transcript = shell.sessions[&active].read(cx).transcript.clone();
+        let transcript = shell.sessions[&active].read(cx).transcript().clone();
         transcript.update(cx, |view, cx| view.patch(0, vec![
             monocode_core::transcript::Row { role: RowRole::User, text: "Look at this".into(), first: true, sent_at: None, action: None },
             monocode_core::transcript::Row { role: RowRole::Attachments, text: serde_json::json!([{"kind":"image", "name":"Persisted image", "mimeType":"image/svg+xml", "data":data}]).to_string(), first: true, sent_at: None, action: None },

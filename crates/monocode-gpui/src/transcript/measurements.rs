@@ -121,7 +121,7 @@ impl TranscriptView {
     pub(super) fn split_prompt_width(&mut self, ix: usize, window: &Window) -> Option<Pixels> {
         let row = &self.rows[ix];
         let message = row.owner(&self.messages)?;
-        if !self.chat_layout || message.role != RowRole::User || (row.first && row.last) {
+        if !self.mode.is_chat_layout() || message.role != RowRole::User || (row.first && row.last) {
             return None;
         }
         let fingerprint = message.prompt_fingerprint;
@@ -784,7 +784,7 @@ mod tests {
     ) {
         let window = fixture(cx, true);
         probe(window, cx, |view, window, cx| {
-            assert!(view.mono && view.chat_layout);
+            assert!(view.mode.is_mono() && view.mode.is_chat_layout());
             view.visible = false;
             let mut transcript = monocode_core::transcript::Transcript::default();
             let prompt = transcript.begin(RowRole::User);

@@ -35,7 +35,7 @@ impl Shell {
             cx.propagate();
             return;
         };
-        if session.summary.archived || session.archive_shortcut_blocked(cx) {
+        if session.summary().archived || session.archive_shortcut_blocked(cx) {
             cx.propagate();
             return;
         }
@@ -80,7 +80,7 @@ mod tests {
         cx.run_until_parked();
         let next = window
             .update(cx, |shell, _, cx| {
-                assert!(shell.sessions[&first].read(cx).summary.archived);
+                assert!(shell.sessions[&first].read(cx).summary().archived);
                 assert!(!shell.workspace.open_sessions().contains(&first));
                 assert!(
                     !locked(&shell.store)
@@ -90,7 +90,7 @@ mod tests {
                         .rows
                         .is_empty()
                 );
-                assert!(!shell.sessions[&other].read(cx).summary.archived);
+                assert!(!shell.sessions[&other].read(cx).summary().archived);
                 shell
                     .workspace
                     .active
@@ -102,7 +102,7 @@ mod tests {
         cx.run_until_parked();
         window
             .update(cx, |shell, _, cx| {
-                assert!(!shell.sessions[&next].read(cx).summary.archived);
+                assert!(!shell.sessions[&next].read(cx).summary().archived);
             })
             .unwrap();
         cx.update_window(window.into(), |_, window, cx| {
@@ -141,7 +141,7 @@ mod tests {
         cx.simulate_keystrokes(window.into(), &shortcut());
         window
             .update(cx, |shell, _, cx| {
-                assert!(!shell.sessions[&active].read(cx).summary.archived);
+                assert!(!shell.sessions[&active].read(cx).summary().archived);
                 let modifier = if cfg!(target_os = "macos") {
                     "cmd"
                 } else {
@@ -158,7 +158,7 @@ mod tests {
         cx.simulate_keystrokes(window.into(), &shortcut());
         window
             .update(cx, |shell, _, cx| {
-                assert!(!shell.sessions[&active].read(cx).summary.archived)
+                assert!(!shell.sessions[&active].read(cx).summary().archived)
             })
             .unwrap();
         let modifier = if cfg!(target_os = "macos") {
@@ -170,8 +170,8 @@ mod tests {
         cx.run_until_parked();
         window
             .update(cx, |shell, _, cx| {
-                assert!(shell.sessions[&active].read(cx).summary.archived);
-                assert!(!shell.sessions[&first].read(cx).summary.archived);
+                assert!(shell.sessions[&active].read(cx).summary().archived);
+                assert!(!shell.sessions[&first].read(cx).summary().archived);
             })
             .unwrap();
     }
@@ -189,7 +189,7 @@ mod tests {
         cx.simulate_keystrokes(window.into(), &shortcut());
         window
             .update(cx, |shell, window, cx| {
-                assert!(!shell.sessions[&active].read(cx).summary.archived);
+                assert!(!shell.sessions[&active].read(cx).summary().archived);
                 shell.close_quick_open(window, cx);
                 shell.sessions[&active]
                     .update(cx, |session, cx| session.toggle_model_menu(window, cx));
@@ -199,7 +199,7 @@ mod tests {
         cx.run_until_parked();
         window
             .update(cx, |shell, _, cx| {
-                assert!(!shell.sessions[&active].read(cx).summary.archived)
+                assert!(!shell.sessions[&active].read(cx).summary().archived)
             })
             .unwrap();
     }

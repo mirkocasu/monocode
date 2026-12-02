@@ -423,7 +423,7 @@ impl Shell {
             .and_then(|id| {
                 self.sessions
                     .get(&id)
-                    .map(|view| view.read(cx).settings.clone())
+                    .map(|view| view.read(cx).settings().clone())
             })
             .unwrap_or_default();
         settings.account = account;
@@ -530,7 +530,7 @@ impl Shell {
                         this.add(summary, cx);
                         if let Some(linked) = linked {
                             this.sessions[&id]
-                                .update(cx, |view, _| view.summary.work_item = Some(linked));
+                                .update(cx, |view, _| view.set_work_item(Some(linked)));
                         }
                         this.automation_state
                             .session_automations
@@ -542,7 +542,7 @@ impl Shell {
                                 submitting: true,
                                 generation_before: this.sessions[&id]
                                     .read(cx)
-                                    .submission_generation,
+                                    .submission_generation(),
                             },
                         );
                         this.update_automation_run(
@@ -612,7 +612,7 @@ impl Shell {
         }
         let cancelled = view.notification_was_cancelled();
         let (mut ok, mut message) = view.external_outcome(cx);
-        if view.submission_generation == run.generation_before {
+        if view.submission_generation() == run.generation_before {
             ok = false;
             message = "The selected agent session could not start this run.".into();
         }
@@ -887,7 +887,7 @@ mod tests {
                 // The session is edited before the launch comes back.
                 let view = shell.sessions[&summary.id].clone();
                 view.update(cx, |view, cx| {
-                    view.input
+                    view.input()
                         .update(cx, |input, cx| input.set_text("draft".into(), cx))
                 });
                 (summary.id, store)

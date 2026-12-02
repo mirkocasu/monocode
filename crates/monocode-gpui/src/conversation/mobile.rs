@@ -1,8 +1,15 @@
 //! A paired phone's view of and commands for this chat, through the same paths
 //! the composer and its pickers use.
-use super::*;
-use crate::notifications::approvals::InputKind;
-use monocode_core::agent::{Question, QuestionItem, QuestionOption};
+use super::{Conversation, SessionChanged};
+use crate::{
+    notifications::approvals::InputKind,
+    pickers::{ModelPicked, remember_model},
+};
+use gpui::Context;
+use monocode_core::{
+    agent::{AccessMode, Question, QuestionItem, QuestionOption, Settings, control},
+    provider::Kind,
+};
 use serde_json::{Value, json};
 
 /// The phone's own "Other" choice, as the desktop's question form names it.
@@ -28,12 +35,12 @@ impl Conversation {
             Usage {
                 session_id: self.summary.id,
                 provider: &self.summary.provider,
-                model: self.model.as_deref(),
+                model: self.composer.model(),
                 settings: &self.settings,
-                receipts: &self.receipts,
-                busy: self.busy
-                    || self.stopping
-                    || self.account_switching
+                receipts: self.turn.receipts(),
+                busy: self.turn.busy()
+                    || self.turn.stopping()
+                    || self.accounts.is_switching()
                     || self.needs_history_restore(),
                 remote: self.is_remote(),
             },
@@ -118,29 +125,32 @@ impl Conversation {
             );
             return;
         }
-        let composer_busy = self.attachments.reading
-            || !self.input.read(cx).text().is_empty()
-            || !self.attachments.is_empty();
-        if self.busy
-            || self.stopping
-            || self.preparing_worktree
+        let composer_busy = self.composer.attachments().reading
+            || !self.composer.input().read(cx).text().is_empty()
+            || !self.composer.attachments().is_empty();
+        if self.turn.busy()
+            || self.turn.stopping()
+            || self.turn.preparing_worktree()
             || composer_busy
             || self.editing_last_turn.pending()
             || self.settings.pending_provider_switch.is_some()
-            || (!self.follow_ups.state.messages.is_empty() && !self.follow_ups.state.paused)
+            || self.follow_ups.has_active_queue()
         {
-            let composer = std::mem::replace(&mut self.attachments.paths, attachments);
+            let composer = self.composer.take_attachment_paths();
+            self.composer.attachments_mut().paths = attachments;
             self.enqueue_follow_up(prompt, None, cx);
-            self.attachments.paths = composer;
-            if !self.busy {
+            self.composer.attachments_mut().paths = composer;
+            if !self.turn.busy() {
                 self.pump_follow_ups(cx);
             }
             cx.emit(SessionChanged);
             cx.notify();
             return;
         }
-        self.attachments.paths = attachments;
-        self.input.update(cx, |i, cx| i.set_text(prompt, cx));
+        self.composer.attachments_mut().paths = attachments;
+        self.composer
+            .input()
+            .update(cx, |i, cx| i.set_text(prompt, cx));
         self.send(cx);
         cx.emit(SessionChanged);
     }
@@ -155,7 +165,7 @@ impl Conversation {
         cx: &mut Context<Self>,
     ) {
         if let Some((kind, model)) = model
-            && (self.summary.provider != kind.id() || self.model != model)
+            && (self.summary.provider != kind.id() || self.composer.model() != model.as_deref())
         {
             let picked = ModelPicked(kind, model);
             if self.apply_model_pick(&picked, cx) {
@@ -193,7 +203,7 @@ impl Conversation {
 
     /// The current model id, as a picker would select it.
     pub(crate) fn mobile_model(&self) -> Option<&str> {
-        self.model.as_deref().or(self.resolved_model.as_deref())
+        self.composer.active_model()
     }
 
     /// The model sheet's settings as the phone names them.
@@ -225,9 +235,9 @@ impl Conversation {
     /// The question the agent waits on, as the phone's `QuestionPrompt`; null
     /// for none. Only the first: the desktop answers its questions in order.
     pub(crate) fn mobile_question(&self, cx: &gpui::App) -> Value {
-        self.questions.front().map_or(Value::Null, |(card, _)| {
-            question_prompt(card.read(cx).request())
-        })
+        self.turn
+            .front_question()
+            .map_or(Value::Null, |card| question_prompt(card.read(cx).request()))
     }
 
     /// A phone's reply to the question it was shown, or with no reply its ask
@@ -240,9 +250,9 @@ impl Conversation {
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         let card = self
-            .questions
-            .front()
-            .map(|(card, _)| card.clone())
+            .turn
+            .front_question()
+            .cloned()
             .filter(|card| question_request_id(card.read(cx).id()) == request_id)
             .ok_or("This question was already answered")?;
         match reply {
@@ -469,8 +479,13 @@ pub(crate) fn usage_state(
 
 #[cfg(test)]
 mod usage_tests {
-    use super::*;
-    use monocode_core::usage::Limit;
+    use super::{Usage, usage_state};
+    use crate::{
+        conversation::Conversation,
+        store::{Database, locked},
+    };
+    use gpui::prelude::*;
+    use monocode_core::{agent::Settings, usage::Limit};
 
     fn usage(
         session_id: i64,
@@ -547,16 +562,16 @@ mod usage_tests {
         let view = cx.new(|cx| Conversation::new(summary, store, cx));
         cx.run_until_parked();
         view.update(cx, |v, cx| {
-            v.loaded = true;
+            v.turn.set_loaded(true);
             v.settings.usage_limit = Some(Limit::default());
             let token = v.mobile_usage_limit(cx)["token"].clone();
-            v.model = Some("different-model".into());
+            v.composer.set_model(Some("different-model".into()));
             assert!(
                 v.mobile_resume_usage(&token, None, cx)
                     .unwrap_err()
                     .contains("changed")
             );
-            v.model = None;
+            v.composer.set_model(None);
             v.settings.account.id = "different-account".into();
             assert!(v.mobile_resume_usage(&token, None, cx).is_err());
             v.settings.account = Default::default();
@@ -600,12 +615,13 @@ mod usage_tests {
             .detach();
         });
         view.update(cx, |v, cx| {
-            v.loaded = true;
-            v.mono = Some(monocode_core::agent::MonoContext {
-                mono: Default::default(),
-                root: "/fixture".into(),
-                executable: "/fixture/binary".into(),
-            });
+            v.turn.set_loaded(true);
+            v.mono
+                .set_context_for_test(Some(monocode_core::agent::MonoContext {
+                    mono: Default::default(),
+                    root: "/fixture".into(),
+                    executable: "/fixture/binary".into(),
+                }));
             v.settings.usage_limit = Some(Limit {
                 resets_at: Some(monocode_core::time::now_ms() as i64 + 60_000),
                 resume_at_reset: false,
@@ -677,7 +693,9 @@ mod usage_tests {
 
 #[cfg(test)]
 mod question_tests {
-    use super::*;
+    use super::{question_answers, question_prompt, question_request_id};
+    use monocode_core::agent::{Question, QuestionItem, QuestionOption};
+    use serde_json::json;
 
     fn question() -> Question {
         Question {

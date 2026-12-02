@@ -137,19 +137,19 @@ impl Shell {
         summaries.extend(
             conversations
                 .iter()
-                .map(|s| (s.read(cx).summary.id, s.read(cx).summary.clone())),
+                .map(|s| (s.read(cx).summary().id, s.read(cx).summary().clone())),
         );
         let summaries = summaries.into_values().collect();
         let live = conversations
             .iter()
             // A paged Mono's saved search covers turns not loaded yet.
             .filter(|s| {
-                s.read(cx).history_loaded() && s.read(cx).transcript.read(cx).history_complete()
+                s.read(cx).history_loaded() && s.read(cx).transcript().read(cx).history_complete()
             })
             .map(|s| {
                 (
-                    s.read(cx).summary.id,
-                    s.read(cx).transcript.read(cx).history_snapshot(),
+                    s.read(cx).summary().id,
+                    s.read(cx).transcript().read(cx).history_snapshot(),
                 )
             })
             .collect();
@@ -305,12 +305,12 @@ impl Shell {
             .map(|m| m.read(cx).search_conversations())
             .unwrap_or_default();
         for view in views {
-            let transcript = view.read(cx).transcript.read(cx);
+            let transcript = view.read(cx).transcript().read(cx);
             if !transcript.history_complete() {
                 continue;
             }
             let rows = transcript.history_snapshot();
-            let summary = view.read(cx).summary.clone();
+            let summary = view.read(cx).summary().clone();
             search
                 .view
                 .update(cx, |v, cx| v.update_session(summary, rows, cx));
@@ -324,11 +324,11 @@ impl Shell {
             return;
         };
         let session = session.read(cx);
-        let transcript = session.transcript.read(cx);
+        let transcript = session.transcript().read(cx);
         if !transcript.history_complete() {
             return;
         }
-        let summary = session.summary.clone();
+        let summary = session.summary().clone();
         let rows = transcript.history_snapshot();
         search
             .view
@@ -351,11 +351,12 @@ mod tests {
         window
             .update(cx, |shell, w, cx| {
                 shell.open(b, w, cx);
-                let input = shell.sessions[&b].read(cx).input.clone();
+                let input = shell.sessions[&b].read(cx).input().clone();
                 input.update(cx, |i, cx| i.set_text("preserve this draft".into(), cx));
                 w.focus(&input.focus_handle(cx), cx);
-                shell.sessions[&a]
-                    .update(cx, |v, _| v.summary.title = "Needle conversation".into());
+                shell.sessions[&a].update(cx, |v, _| {
+                    v.summary_mut().title = "Needle conversation".into()
+                });
                 shell.open_app_search(w, cx);
             })
             .unwrap();
@@ -372,7 +373,7 @@ mod tests {
         window
             .update(cx, |shell, w, cx| {
                 assert!(shell.app_search.is_none());
-                let input = &shell.sessions[&b].read(cx).input;
+                let input = &shell.sessions[&b].read(cx).input();
                 assert_eq!(input.read(cx).text(), "preserve this draft");
                 assert!(input.focus_handle(cx).is_focused(w));
                 shell.open_app_search(w, cx);
@@ -389,7 +390,7 @@ mod tests {
                 assert_eq!(shell.workspace.active, Some(a));
                 assert_eq!(shell.workspace.project, "/work/another-project");
                 assert_eq!(
-                    shell.sessions[&b].read(cx).input.read(cx).text(),
+                    shell.sessions[&b].read(cx).input().read(cx).text(),
                     "preserve this draft"
                 );
             })
@@ -407,7 +408,7 @@ mod tests {
         cx.run_until_parked();
         window
             .update(cx, |shell, w, cx| {
-                let transcript = shell.sessions[&a].read(cx).transcript.clone();
+                let transcript = shell.sessions[&a].read(cx).transcript().clone();
                 assert!(!transcript.read(cx).history_rows().is_empty());
                 // The transcript and the copy in hand.
                 assert_eq!(

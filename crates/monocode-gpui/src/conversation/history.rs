@@ -1,26 +1,29 @@
 //! Release inactive transcript payloads while the composer and provider live on.
-use super::*;
+use super::{Conversation, SessionChanged, locked, readiness::Blocker};
+use gpui::Context;
 
 pub(super) type HistoryAction = Box<dyn FnOnce(&mut Conversation, &mut Context<Conversation>)>;
 
 impl Conversation {
     pub(super) fn history_ready(&self) -> bool {
-        self.loaded && !self.history_unloaded && !self.loading
+        self.turn.history_ready()
     }
     pub(crate) fn needs_history_restore(&self) -> bool {
-        self.history_unloaded || self.loading || (!self.loaded && self.summary.has_messages)
+        self.turn.history_unloaded()
+            || self.turn.loading()
+            || (!self.turn.loaded() && self.summary.has_messages)
     }
     pub(crate) fn defer_history_action(
         &mut self,
         action: impl FnOnce(&mut Conversation, &mut Context<Conversation>) + 'static,
         cx: &mut Context<Self>,
     ) {
-        self.history_actions.push_back(Box::new(action));
+        self.turn.push_history_action(Box::new(action));
         self.load(cx);
     }
     pub(super) fn run_history_actions(&mut self, cx: &mut Context<Self>) {
-        while self.history_ready() && !self.stopping && !self.editing_last_turn.pending() {
-            let Some(action) = self.history_actions.pop_front() else {
+        while self.history_ready() && !self.turn.stopping() && !self.editing_last_turn.pending() {
+            let Some(action) = self.turn.pop_history_action() else {
                 break;
             };
             action(self, cx);
@@ -28,18 +31,19 @@ impl Conversation {
     }
 
     pub(super) fn preserve_new_composer(&self, cx: &gpui::App) -> bool {
-        self.mono.is_none()
-            && (!self.input.read(cx).text().is_empty() || !self.attachments.is_empty())
+        !self.mono.is_active()
+            && (!self.composer.input().read(cx).text().is_empty()
+                || !self.composer.attachments().is_empty())
     }
     pub(super) fn enqueue_restored_prompt(&mut self, prompt: String, cx: &mut Context<Self>) {
         // The accepted prompt predates this composer draft. Queue it without
         // taking any files the user attached while history was restoring.
-        let attachments = std::mem::take(&mut self.attachments.paths);
+        let attachments = self.composer.take_attachment_paths();
         self.enqueue_follow_up(prompt, self.turn_mode(), cx);
-        self.attachments.paths = attachments;
+        self.composer.attachments_mut().paths = attachments;
     }
     pub(crate) fn history_loaded(&self) -> bool {
-        self.loaded && !self.history_unloaded
+        self.turn.history_loaded()
     }
     pub(crate) fn history_weight(&self, cx: &gpui::App) -> usize {
         self.transcript.read(cx).history_weight()
@@ -59,15 +63,12 @@ impl Conversation {
         let suspended = self
             .transcript
             .update(cx, |view, cx| view.suspend_history(cx));
-        self.history_unloaded = suspended;
+        self.turn.set_history_unloaded(suspended);
         if suspended {
             // The sheet reads its saved threads again when next opened, and
             // the empty session's canvas comes back with its first frame.
-            self.btw = None;
-            self._btw_observer = None;
-            self.btw_home.1 = 1.;
-            self.arcade = None;
-            self.ink = None;
+            self.btw.release();
+            self.composer.release_empty_canvases();
             if self.is_remote() {
                 self.release_remote_snapshot();
             }
@@ -81,13 +82,13 @@ impl Conversation {
             self.refresh_remote_snapshot(cx);
             return;
         }
-        if self.loading || !self.history_unloaded {
+        if self.turn.loading() || !self.turn.history_unloaded() {
             return;
         }
-        self.loading = true;
+        self.turn.set_loading(true);
         let id = self.summary.id;
         let store = self.store.clone();
-        let mono = self.mono.is_some();
+        let mono = self.mono.is_active();
         let work = cx.background_executor().spawn(async move {
             let (history, turns, before) = {
                 let store = locked(&store)?;
@@ -106,27 +107,27 @@ impl Conversation {
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
-                this.loading = false;
+                this.turn.set_loading(false);
                 match result {
                     Ok((history, turns, before)) => {
-                        this.receipts = turns.clone();
+                        this.turn.set_receipts(turns.clone());
                         let pager = this.history_pager();
                         this.transcript.update(cx, |view, cx| {
                             view.set_turns(turns);
                             view.restore_prepared_history(history, cx);
                             view.set_history_pager(before, Some(pager));
                         });
-                        this.history_unloaded = false;
+                        this.turn.set_history_unloaded(false);
                         this.sync_review(cx);
-                        this.status = "Ready".into();
-                        if let Some((row, query)) = this.pending_search.take() {
+                        this.turn.set_status("Ready");
+                        if let Some((row, query)) = this.turn.take_pending_search() {
                             this.reveal_search(row, query, cx);
                         }
                         this.run_history_actions(cx);
                         this.pump_follow_ups(cx);
                         this.mono_flush_external(cx);
                     }
-                    Err(error) => this.status = error,
+                    Err(error) => this.turn.set_status(error),
                 }
                 cx.emit(SessionChanged);
                 cx.notify();
@@ -138,10 +139,15 @@ impl Conversation {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use gpui::TestAppContext;
-    use monocode_core::transcript::Role as RowRole;
-    use monocode_core::{store::Store, transcript::Row};
+    use super::Conversation;
+    use crate::store::Database;
+    use gpui::{TestAppContext, prelude::*};
+    use monocode_core::{
+        agent::Settings,
+        store::Store,
+        transcript::{Role as RowRole, Row},
+    };
+    use std::path::Path;
 
     #[gpui::test]
     fn history_eviction_keeps_live_state_and_pins_drafts_running_and_failed_saves(
@@ -151,8 +157,8 @@ mod tests {
         let session = store.create("codex", "/project").unwrap();
         let chat = cx.new(|cx| Conversation::new(session, Database::new(store), cx));
         chat.update(cx, |chat, cx| {
-            chat.loaded = true;
-            chat.status = "Ready".into();
+            chat.turn.set_loaded(true);
+            chat.turn.set_status("Ready");
             chat.settings.revision = 7;
             chat.settings.model = Some("chosen-model".into());
             chat.transcript.update(cx, |view, cx| {
@@ -169,31 +175,38 @@ mod tests {
                     cx,
                 );
             });
-            chat.busy = true;
+            chat.turn.set_busy(true);
             assert!(!chat.unload_history(cx));
-            chat.busy = false;
-            chat.status = "Could not save history".into();
+            chat.turn.set_busy(false);
+            chat.turn.set_status("Could not save history");
             assert!(!chat.unload_history(cx));
-            chat.status = "Ready".into();
-            chat.attachments.paths.push("/tmp/unsent-image.png".into());
+            chat.turn.set_status("Ready");
+            chat.composer
+                .attachments_mut()
+                .paths
+                .push("/tmp/unsent-image.png".into());
             assert!(!chat.unload_history(cx));
-            chat.attachments.paths.clear();
-            chat.input
+            chat.composer.attachments_mut().paths.clear();
+            chat.composer
+                .input()
                 .update(cx, |input, cx| input.set_text("Unsent draft".into(), cx));
             assert!(!chat.unload_history(cx));
-            assert_eq!(chat.input.read(cx).text(), "Unsent draft");
-            chat.input
+            assert_eq!(chat.composer.input().read(cx).text(), "Unsent draft");
+            chat.composer
+                .input()
                 .update(cx, |input, cx| input.set_text(String::new(), cx));
-            chat.follow_ups.state.revision = 2;
-            chat.follow_ups.persisted = 1;
+            chat.follow_ups.set_revision_for_test(2, 1);
             assert!(!chat.unload_history(cx));
-            chat.follow_ups.persisted = 2;
+            chat.follow_ups.set_revision_for_test(2, 2);
             assert!(chat.unload_history(cx));
             assert!(!chat.history_loaded());
-            assert!(chat.loaded, "composer/settings lifecycle remains loaded");
+            assert!(
+                chat.turn.loaded(),
+                "composer/settings lifecycle remains loaded"
+            );
             assert_eq!(chat.settings.revision, 7);
             assert_eq!(chat.settings.model.as_deref(), Some("chosen-model"));
-            assert_eq!(chat.follow_ups.state.revision, 2);
+            assert_eq!(chat.follow_ups.revision_for_test(), 2);
             assert_eq!(chat.history_weight(cx), 0);
         });
     }
@@ -206,14 +219,15 @@ mod tests {
         let session = store.create("codex", "/project").unwrap();
         let chat = cx.new(|cx| Conversation::new(session, Database::new(store), cx));
         chat.update(cx, |chat, cx| {
-            chat.loaded = true;
-            chat.history_unloaded = true;
+            chat.turn.set_loaded(true);
+            chat.turn.set_history_unloaded(true);
             // Keep the test's restore under its own control; no provider runs.
-            chat.loading = true;
+            chat.turn.set_loading(true);
             chat.settings.revision = 17;
-            chat.delivering = Some("delivery-receipt".into());
-            chat.model = Some("original-model".into());
-            chat.input
+            chat.turn.set_delivering(Some("delivery-receipt".into()));
+            chat.composer.set_model(Some("original-model".into()));
+            chat.composer
+                .input()
                 .update(cx, |input, cx| input.set_text("Unsent draft".into(), cx));
             let transfer = Settings {
                 revision: 99,
@@ -221,18 +235,18 @@ mod tests {
                 ..Default::default()
             };
             chat.quick_submit("Queued API prompt".into(), transfer, cx);
-            assert!(!chat.busy);
+            assert!(!chat.turn.busy());
             assert_eq!(chat.settings.revision, 17);
-            assert_eq!(chat.model.as_deref(), Some("original-model"));
-            assert_eq!(chat.delivering.as_deref(), Some("delivery-receipt"));
-            assert_eq!(chat.input.read(cx).text(), "Unsent draft");
-            assert_eq!(chat.history_actions.len(), 1);
+            assert_eq!(chat.composer.model(), Some("original-model"));
+            assert_eq!(chat.turn.delivering(), Some("delivery-receipt"));
+            assert_eq!(chat.composer.input().read(cx).text(), "Unsent draft");
+            assert_eq!(chat.turn.history_actions_len_for_test(), 1);
             assert!(!chat.ready_for_external(cx));
             assert!(chat.mono_post("assistant", "Report".into(), cx).is_err());
             assert!(chat.transcript.read(cx).source_rows().is_empty());
             // Replace the launch intent with observable, provider-free work to
             // verify FIFO actions cannot run against the empty suspended view.
-            chat.history_actions.clear();
+            chat.turn.clear_history_actions_for_test();
             chat.defer_history_action(
                 |chat, cx| {
                     assert_eq!(
@@ -252,7 +266,7 @@ mod tests {
             );
             chat.run_history_actions(cx);
             assert_eq!(chat.settings.revision, 17);
-            assert_eq!(chat.history_actions.len(), 2);
+            assert_eq!(chat.turn.history_actions_len_for_test(), 2);
             chat.transcript.update(cx, |view, cx| {
                 view.restore_history(
                     vec![Row {
@@ -265,28 +279,33 @@ mod tests {
                     cx,
                 )
             });
-            chat.history_unloaded = false;
-            chat.loading = false;
+            chat.turn.set_history_unloaded(false);
+            chat.turn.set_loading(false);
             chat.run_history_actions(cx);
             assert_eq!(chat.settings.revision, 19);
-            assert!(chat.history_actions.is_empty());
-            assert_eq!(chat.delivering.as_deref(), Some("delivery-receipt"));
-            chat.follow_ups.state.paused = true;
-            chat.attachments
+            assert!(!chat.turn.has_history_actions());
+            assert_eq!(chat.turn.delivering(), Some("delivery-receipt"));
+            chat.follow_ups.set_paused_for_test(true);
+            chat.composer
+                .attachments_mut()
                 .paths
                 .push("/tmp/new-composer-image.png".into());
             assert!(chat.preserve_new_composer(cx));
             chat.enqueue_restored_prompt("Accepted before restore".into(), cx);
-            assert_eq!(chat.input.read(cx).text(), "Unsent draft");
+            assert_eq!(chat.composer.input().read(cx).text(), "Unsent draft");
             assert_eq!(
-                chat.attachments.paths,
+                chat.composer.attachments().paths,
                 vec![std::path::PathBuf::from("/tmp/new-composer-image.png")]
             );
             assert_eq!(
-                chat.follow_ups.state.messages[0].text,
+                chat.follow_ups.messages_for_test()[0].text,
                 "Accepted before restore"
             );
-            assert!(chat.follow_ups.state.messages[0].attachments.is_empty());
+            assert!(
+                chat.follow_ups.messages_for_test()[0]
+                    .attachments
+                    .is_empty()
+            );
         });
     }
 
@@ -296,21 +315,25 @@ mod tests {
         let session = store.create("codex", "/project").unwrap();
         let chat = cx.new(|cx| Conversation::new(session, Database::new(store), cx));
         chat.update(cx, |chat, cx| {
-            chat.loaded = true;
-            chat.follow_ups.state.paused = true;
-            chat.input
+            chat.turn.set_loaded(true);
+            chat.follow_ups.set_paused_for_test(true);
+            chat.composer
+                .input()
                 .update(cx, |input, cx| input.set_text("New draft".into(), cx));
-            chat.attachments.paths.push("/tmp/new-draft.png".into());
+            chat.composer
+                .attachments_mut()
+                .paths
+                .push("/tmp/new-draft.png".into());
             chat.enqueue_restored_prompt("Accepted prompt".into(), cx);
-            assert_eq!(chat.input.read(cx).text(), "New draft");
+            assert_eq!(chat.composer.input().read(cx).text(), "New draft");
             assert_eq!(
-                chat.attachments.paths,
+                chat.composer.attachments().paths,
                 vec![std::path::PathBuf::from("/tmp/new-draft.png")]
             );
-            let queued = &chat.follow_ups.state.messages[0];
+            let queued = &chat.follow_ups.messages_for_test()[0];
             assert_eq!(queued.text, "Accepted prompt");
             assert!(queued.attachments.is_empty());
-            assert!(!chat.busy);
+            assert!(!chat.turn.busy());
         });
     }
 }

@@ -57,17 +57,17 @@ impl Shell {
             .iter()
             .filter_map(|id| {
                 let view = self.sessions.get(id)?.read(cx);
-                let done = !view.busy && self.unseen_finished.contains(id);
-                if view.summary.archived || !(view.responding() || done) {
+                let done = !view.is_busy() && self.unseen_finished.contains(id);
+                if view.summary().archived || !(view.responding() || done) {
                     return None;
                 }
                 let (tool, started_at, duration_ms) =
-                    view.transcript.read(cx).live_turn(&view.summary.cwd);
+                    view.transcript().read(cx).live_turn(&view.summary().cwd);
                 let needs_approval = view.needs_approval();
                 Some(LiveAgent {
                     id: *id,
-                    cwd: view.summary.cwd.clone(),
-                    provider: view.summary.provider.clone(),
+                    cwd: view.summary().cwd.clone(),
+                    provider: view.summary().provider.clone(),
                     title: view.display_title(),
                     activity: if needs_approval {
                         "Need approval".into()

@@ -300,7 +300,7 @@ impl Shell {
         let Some(session) = self.ensure_session(owner, cx) else {
             return;
         };
-        self.workspace.project = session.read(cx).summary.cwd.clone();
+        self.workspace.project = session.read(cx).summary().cwd.clone();
         if let Some(monos) = &self.monos {
             monos.update(cx, |m, cx| m.close(cx));
         }
@@ -352,7 +352,7 @@ mod tests {
                 assert!(shell.mono_active(cx));
                 let mono = shell.active_title_tab(cx).unwrap();
                 let chat = shell.mono_manager().read(cx).chat().unwrap();
-                chat.read(cx).input.clone().update(cx, |input, cx| {
+                chat.read(cx).input().clone().update(cx, |input, cx| {
                     input.set_text("Keep my Mono draft".into(), cx)
                 });
                 (mono, chat)
@@ -421,10 +421,10 @@ mod tests {
                     "the original live Mono conversation is retained"
                 );
                 assert_eq!(
-                    restored.read(cx).input.read(cx).text().as_ref(),
+                    restored.read(cx).input().read(cx).text().as_ref(),
                     "Keep my Mono draft"
                 );
-                assert!(restored.read(cx).input.focus_handle(cx).is_focused(w));
+                assert!(restored.read(cx).input().focus_handle(cx).is_focused(w));
                 w.dispatch_action(Box::new(crate::file_editor::OpenPath(path.clone())), cx);
             })
             .unwrap();
@@ -567,8 +567,9 @@ mod tests {
             let (window, first, session) = window(cx);
             let file = window
                 .update(cx, |shell, w, cx| {
-                    shell.sessions[&first]
-                        .update(cx, |s, _| s.summary.cwd = shell.workspace.project.clone());
+                    shell.sessions[&first].update(cx, |s, _| {
+                        s.summary_mut().cwd = shell.workspace.project.clone()
+                    });
                     shell.open(first, w, cx);
                     shell.open_review(
                         ReviewTab::File {
@@ -642,7 +643,7 @@ mod tests {
                         assert!(
                             shell.sessions[&session]
                                 .read(cx)
-                                .input
+                                .input()
                                 .focus_handle(cx)
                                 .is_focused(w)
                         );
@@ -669,7 +670,7 @@ mod tests {
         let (chat, review) = window
             .update(cx, |shell, w, cx| {
                 let chat = shell.sessions[&session].clone();
-                chat.read(cx).input.clone().update(cx, |input, cx| {
+                chat.read(cx).input().clone().update(cx, |input, cx| {
                     input.set_text("Keep this draft".into(), cx);
                 });
                 shell.open_review(
@@ -777,7 +778,7 @@ mod tests {
                 assert_eq!(shell.workspace.active, Some(session));
                 assert_eq!(shell.sessions[&session], chat);
                 assert_eq!(
-                    chat.read(cx).input.read(cx).text().as_ref(),
+                    chat.read(cx).input().read(cx).text().as_ref(),
                     "Keep this draft"
                 );
                 assert_eq!(shell.reviews[&file], review);
@@ -787,7 +788,7 @@ mod tests {
                 let sessions: Vec<_> = shell
                     .sessions
                     .iter()
-                    .map(|(id, s)| (*id, s.read(cx).summary.cwd.clone()))
+                    .map(|(id, s)| (*id, s.read(cx).summary().cwd.clone()))
                     .collect();
                 let restored =
                     Workspace::restore(Some(&saved), &sessions, &shell.workspace.project);
@@ -948,7 +949,7 @@ mod tests {
                 let sessions: Vec<_> = shell
                     .sessions
                     .iter()
-                    .map(|(id, s)| (*id, s.read(cx).summary.cwd.clone()))
+                    .map(|(id, s)| (*id, s.read(cx).summary().cwd.clone()))
                     .collect();
                 let restored =
                     Workspace::restore(Some(&saved), &sessions, &shell.workspace.project);
@@ -1032,7 +1033,7 @@ mod tests {
                 let sessions: Vec<_> = shell
                     .sessions
                     .iter()
-                    .map(|(id, s)| (*id, s.read(cx).summary.cwd.clone()))
+                    .map(|(id, s)| (*id, s.read(cx).summary().cwd.clone()))
                     .collect();
                 let restored =
                     Workspace::restore(Some(&saved), &sessions, &shell.workspace.project);

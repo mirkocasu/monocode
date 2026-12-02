@@ -1568,7 +1568,7 @@ impl Monos {
                 }
                 let title = view
                     .as_ref()
-                    .map(|v| v.read(cx).summary.title.clone())
+                    .map(|v| v.read(cx).summary().title.clone())
                     .unwrap_or_else(|| "Session unavailable".into());
                 div()
                     .size_full()
@@ -1687,7 +1687,7 @@ impl Monos {
     }
     /// Where the Activity tab's turn starts among the chat's loaded rows.
     pub(super) fn activity_start(&self, cx: &App) -> Option<usize> {
-        let transcript = self.chat()?.read(cx).transcript.read(cx);
+        let transcript = self.chat()?.read(cx).transcript().read(cx);
         let start = self.activity_turn? + history_base(transcript) as isize;
         usize::try_from(start)
             .ok()
@@ -1707,7 +1707,7 @@ impl Monos {
             );
         };
         // Response actions number turns across every loaded page.
-        let source = chat.read(cx).transcript.read(cx).history_rows();
+        let source = chat.read(cx).transcript().read(cx).history_rows();
         let end = source
             .iter()
             .enumerate()
@@ -1989,11 +1989,11 @@ impl Monos {
             .unwrap_or_else(|| "Loading…".into());
         let provider = chat
             .as_ref()
-            .map(|v| v.read(cx).summary.provider.clone())
+            .map(|v| v.read(cx).summary().provider.clone())
             .unwrap_or_else(|| "codex".into());
         let mode = chat
             .as_ref()
-            .map(|v| v.read(cx).settings.access)
+            .map(|v| v.read(cx).settings().access)
             .unwrap_or(AccessMode::Auto);
         let model_options = chat
             .as_ref()
@@ -2300,10 +2300,10 @@ impl Monos {
             return;
         };
         let view = chat.read(cx);
-        let provider = Kind::from_id(&view.summary.provider);
+        let provider = Kind::from_id(&view.summary().provider);
         let model = view.mono_model();
-        let project = view.summary.cwd.clone();
-        let account = view.settings.account.clone();
+        let project = view.summary().cwd.clone();
+        let account = view.settings().account.clone();
         let list = cx.new(|cx| ModelList::new_for(provider, model, &project, account, cx));
         let focus = list.read(cx).search_focus(cx);
         let picked = cx.subscribe(&list, |this, _, picked: &ModelPicked, cx| {
@@ -2346,15 +2346,15 @@ impl Monos {
         let chat = self.chat();
         let own = chat
             .as_ref()
-            .map(|v| v.read(cx).summary.provider.clone())
+            .map(|v| v.read(cx).summary().provider.clone())
             .unwrap_or_else(|| "codex".into());
         let kind = Kind::from_id(set.harness.as_deref().unwrap_or(&own));
         let profile = chat
             .as_ref()
-            .filter(|v| v.read(cx).summary.provider == kind.id())
-            .map(|v| v.read(cx).settings.account.clone())
+            .filter(|v| v.read(cx).summary().provider == kind.id())
+            .map(|v| v.read(cx).settings().account.clone())
             .or_else(|| {
-                let project = chat.as_ref().map(|v| v.read(cx).summary.cwd.clone())?;
+                let project = chat.as_ref().map(|v| v.read(cx).summary().cwd.clone())?;
                 crate::accounts::get(cx).map(|c| c.read(cx).selected(kind, &project))
             })
             .unwrap_or_default();
@@ -2429,7 +2429,7 @@ impl Monos {
         let choice = self.subsession_choice(&mono, cx);
         let project = self
             .chat()
-            .map(|v| v.read(cx).summary.cwd.clone())
+            .map(|v| v.read(cx).summary().cwd.clone())
             .unwrap_or_default();
         let current = (!inherited).then_some(choice.current_model).flatten();
         let list =

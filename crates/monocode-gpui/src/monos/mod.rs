@@ -261,7 +261,7 @@ impl Monos {
             .values()
             .chain(self.running.values().map(|r| &r.view))
             .map(|v| {
-                let s = &v.read(cx).summary;
+                let s = v.read(cx).summary();
                 (
                     s.id,
                     crate::resource_pressure::SessionInfo {
@@ -277,7 +277,7 @@ impl Monos {
             .chats
             .values()
             .chain(self.running.values().map(|r| &r.view))
-            .find(|v| v.read(cx).summary.id == id)
+            .find(|v| v.read(cx).summary().id == id)
         {
             view.update(cx, |v, cx| v.stop_if_busy(cx));
         }
@@ -695,8 +695,8 @@ impl Monos {
         cx: &mut Context<Self>,
     ) {
         for view in self.chats.values() {
-            if view.read(cx).summary.provider == kind.id()
-                && view.read(cx).settings.account.id == id
+            if view.read(cx).summary().provider == kind.id()
+                && view.read(cx).settings().account.id == id
             {
                 view.update(cx, |view, cx| {
                     if removed {
@@ -852,7 +852,7 @@ impl Monos {
                 let env = this
                     .bridge
                     .as_ref()
-                    .map(|b| b.environment(view.read(cx).summary.id))
+                    .map(|b| b.environment(view.read(cx).summary().id))
                     .unwrap_or_default();
                 view.update(cx, |view, cx| {
                     view.configure_mono(mono, root, env, cx);
@@ -924,7 +924,7 @@ impl Monos {
                         this.queue_changed(&source, &event.id, event.remove, cx)
                     },
                 ));
-                let transcript = view.read(cx).transcript.clone();
+                let transcript = view.read(cx).transcript().clone();
                 let target = view.clone();
                 let source = id.clone();
                 this.observations.push(cx.subscribe(
@@ -1018,7 +1018,7 @@ impl Monos {
             let env = self
                 .bridge
                 .as_ref()
-                .map(|b| b.environment(view.read(cx).summary.id))
+                .map(|b| b.environment(view.read(cx).summary().id))
                 .unwrap_or_default();
             let root = self.root.clone();
             view.update(cx, |view, cx| view.configure_mono(mono, root, env, cx));
@@ -1109,7 +1109,7 @@ impl Monos {
                         self.failed_reports.insert(id.into());
                         failed.push(report);
                     } else if let Some(body) = body {
-                        let session = view.read(cx).summary.id;
+                        let session = view.read(cx).summary().id;
                         cx.emit(NotificationPosted { session, body });
                     }
                 }
@@ -1122,7 +1122,7 @@ impl Monos {
         let Some(view) = self.chats.get(id).cloned() else {
             return;
         };
-        let busy = view.read(cx).busy;
+        let busy = view.read(cx).is_busy();
         let Some(message) = self
             .roster
             .get(id)
@@ -1142,10 +1142,10 @@ impl Monos {
         };
         let view = view.read(cx);
         let row_count = view.mono_rows(cx).len();
-        let finished = !view.busy;
+        let finished = !view.is_busy();
         let completion =
             (finished && self.inflight.contains_key(id)).then(|| NotificationFinished {
-                summary: view.summary.clone(),
+                summary: view.summary().clone(),
                 body: view.notification_reply_body(cx),
                 habit: false,
                 was_cancelled: view.notification_was_cancelled(),
@@ -1218,7 +1218,7 @@ impl Monos {
         if self.settings.is_none()
             && let Some(chat) = self.chat()
         {
-            window.focus(&chat.read(cx).input.focus_handle(cx), cx);
+            window.focus(&chat.read(cx).input().focus_handle(cx), cx);
         } else {
             window.focus(&self.settings_focus, cx);
         }
@@ -1244,7 +1244,7 @@ impl Monos {
         }
         self.save_open_file(cx);
         if let Some(chat) = self.chat() {
-            window.focus(&chat.read(cx).input.focus_handle(cx), cx);
+            window.focus(&chat.read(cx).input().focus_handle(cx), cx);
         }
         cx.notify();
         true
@@ -1702,7 +1702,9 @@ impl gpui::Render for Monos {
             .entry(mono.id.clone())
             .or_insert_with(|| cx.new(|_| crate::project_background::ProjectBackground::default()))
             .clone();
-        let empty = self.chat().is_none_or(|v| !v.read(cx).summary.has_messages);
+        let empty = self
+            .chat()
+            .is_none_or(|v| !v.read(cx).summary().has_messages);
         bg.update(cx, |bg, cx| {
             bg.configure(mono.background.clone(), empty, None, cx)
         });

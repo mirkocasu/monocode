@@ -28,8 +28,8 @@ impl Shell {
     pub(super) fn session_metadata<'a>(&'a self, id: i64, cx: &'a App) -> Metadata<'a> {
         let live = self.sessions.get(&id).map(|view| view.read(cx));
         Metadata {
-            summary: live.map_or_else(|| &self.session_summaries[&id], |v| &v.summary),
-            busy: live.is_some_and(|v| v.busy)
+            summary: live.map_or_else(|| &self.session_summaries[&id], |v| v.summary()),
+            busy: live.is_some_and(|v| v.is_busy())
                 || self.remote_marks.get(&id).is_some_and(|state| state.0),
             live,
             draft: self.draft_sessions.contains(&id),
@@ -60,15 +60,18 @@ impl Shell {
             .values()
             .filter_map(|view| {
                 let chat = view.read(cx);
-                let id = chat.summary.id;
-                (!shown.contains(&id) && preview != Some(id) && !chat.busy && chat.history_loaded())
-                    .then(|| {
-                        (
-                            id,
-                            self.history_recency.get(&id).copied().unwrap_or(0),
-                            chat.history_weight(cx),
-                        )
-                    })
+                let id = chat.summary().id;
+                (!shown.contains(&id)
+                    && preview != Some(id)
+                    && !chat.is_busy()
+                    && chat.history_loaded())
+                .then(|| {
+                    (
+                        id,
+                        self.history_recency.get(&id).copied().unwrap_or(0),
+                        chat.history_weight(cx),
+                    )
+                })
             })
             .collect();
         inactive.sort_unstable_by_key(|&(id, recency, _)| (recency, id));
@@ -509,7 +512,7 @@ mod tests {
                 let chat = shell.sessions[&ids[0]].read(cx);
                 assert!(chat.history_loaded());
                 assert_eq!(
-                    chat.transcript.read(cx).source_rows()[0].text,
+                    chat.transcript().read(cx).source_rows()[0].text,
                     "Saved answer 0"
                 );
             })

@@ -118,17 +118,7 @@ impl Shell {
                             }
                             if let Some(view) = this.sessions.get(&id) {
                                 view.update(cx, |view, cx| {
-                                    if !view.busy {
-                                        if view.summary != summary {
-                                            view.summary = summary.clone();
-                                            cx.notify();
-                                        }
-                                    } else if view.summary.title != summary.title {
-                                        // A running turn owns the rest; a host title is metadata.
-                                        view.summary.title = summary.title.clone();
-                                        cx.emit(crate::conversation::SessionChanged);
-                                        cx.notify();
-                                    }
+                                    view.apply_remote_summary(summary.clone(), cx);
                                 });
                             }
                             changed |=
@@ -153,7 +143,7 @@ impl Shell {
                         if let Some(id) = this.workspace.active
                             && let Some(view) =
                                 this.sessions.get(&this.workspace.session_for_pane(id))
-                            && view.read(cx).summary.cwd == failed_project
+                            && view.read(cx).summary().cwd == failed_project
                         {
                             view.update(cx, |view, cx| view.remote_connection_error(&error, cx));
                         }

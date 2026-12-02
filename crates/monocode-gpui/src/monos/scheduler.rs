@@ -1419,7 +1419,7 @@ impl Monos {
             .monos
             .iter()
             .filter(|m| m.heartbeat_minutes > 0 && m.session_id.is_some() && m.outbox.is_empty())
-            .filter(|m| !self.chats.get(&m.id).is_some_and(|v| v.read(cx).busy))
+            .filter(|m| !self.chats.get(&m.id).is_some_and(|v| v.read(cx).is_busy()))
             .filter(|m| !self.inflight.contains_key(&m.id))
             .map(|m| HeartbeatCandidate {
                 mono: m.clone(),
@@ -1590,7 +1590,7 @@ impl Monos {
         // A chat that isn't loaded yet still has its settings in the store.
         let live = self.chats.get(id).map(|v| {
             let v = v.read(cx);
-            (v.summary.provider.clone(), v.settings.clone())
+            (v.summary().provider.clone(), v.settings().clone())
         });
         let default_provider = self
             .prefs
@@ -1709,7 +1709,7 @@ impl Monos {
         let Some(run) = self.running.get(&session) else {
             return;
         };
-        if run.view.read(cx).busy {
+        if run.view.read(cx).is_busy() {
             self.changed(cx);
             return;
         }
@@ -1748,7 +1748,7 @@ impl Monos {
         let completion = {
             let view = run.view.read(cx);
             NotificationFinished {
-                summary: view.summary.clone(),
+                summary: view.summary().clone(),
                 body: view.notification_reply_body(cx),
                 habit: true,
                 was_cancelled: view.notification_was_cancelled(),

@@ -98,23 +98,23 @@ impl Shell {
         if let Some(active) = &active {
             let v = active.read(cx);
             profiles.insert(
-                Kind::from_id(&v.summary.provider),
-                v.settings.account.id.clone(),
+                Kind::from_id(&v.summary().provider),
+                v.settings().account.id.clone(),
             );
         }
         for session in active.iter().chain(self.sessions.values()) {
             let session = session.read(cx);
-            if profiles.get(&Kind::from_id(&session.summary.provider))
-                != Some(&session.settings.account.id)
+            if profiles.get(&Kind::from_id(&session.summary().provider))
+                != Some(&session.settings().account.id)
             {
                 continue;
             }
-            if catalogs.contains_key(&session.summary.provider) {
+            if catalogs.contains_key(&session.summary().provider) {
                 continue;
             }
             let models = session.settings_models();
             if !models.is_empty() {
-                catalogs.insert(session.summary.provider.clone(), models);
+                catalogs.insert(session.summary().provider.clone(), models);
             }
         }
         SettingsContext {
@@ -517,9 +517,13 @@ impl Shell {
                 self.probe.transcript_applies += 1;
             }
             for session in self.sessions.values() {
-                session.read(cx).transcript.clone().update(cx, |view, cx| {
-                    view.apply_preferences(&self.workspace.preferences, cx)
-                });
+                session
+                    .read(cx)
+                    .transcript()
+                    .clone()
+                    .update(cx, |view, cx| {
+                        view.apply_preferences(&self.workspace.preferences, cx)
+                    });
             }
         }
         if conversation_changed {
@@ -596,7 +600,7 @@ impl Shell {
     }
     fn any_busy(&self, ids: &[i64], cx: &App) -> bool {
         ids.iter()
-            .any(|id| self.sessions.get(id).is_some_and(|v| v.read(cx).busy))
+            .any(|id| self.sessions.get(id).is_some_and(|v| v.read(cx).is_busy()))
     }
     fn remove_settings_worktree(
         &mut self,

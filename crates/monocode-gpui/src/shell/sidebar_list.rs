@@ -820,8 +820,8 @@ mod tests {
             .update(cx, |shell, _, cx| {
                 for id in [a, b] {
                     shell.sessions[&id].update(cx, |session, _| {
-                        session.summary.cwd = shell.workspace.project.clone();
-                        session.summary.has_messages = true;
+                        session.summary_mut().cwd = shell.workspace.project.clone();
+                        session.summary_mut().has_messages = true;
                     });
                 }
                 shell.workspace.classic_layout = true;
@@ -925,7 +925,7 @@ mod tests {
             .update(visual, |shell, w, cx| {
                 shell.close_app_view(w, cx);
                 shell.sessions[&active]
-                    .update(cx, |session, _| session.summary.has_messages = true);
+                    .update(cx, |session, _| session.summary_mut().has_messages = true);
             })
             .unwrap();
         visual.run_until_parked();
@@ -1176,7 +1176,7 @@ mod tests {
         window
             .update(cx, |shell, _, cx| {
                 for id in [a, b] {
-                    shell.sessions[&id].update(cx, |session, _| session.busy = true);
+                    shell.sessions[&id].update(cx, |session, _| session.set_busy_for_test(true));
                 }
                 shell.invalidate_chrome(cx);
             })
@@ -1313,8 +1313,8 @@ mod tests {
             .update(cx, |shell, _, cx| {
                 for id in [a, b] {
                     shell.sessions[&id].update(cx, |session, cx| {
-                        session.busy = true;
-                        session.transcript.update(cx, |transcript, cx| {
+                        session.set_busy_for_test(true);
+                        session.transcript().update(cx, |transcript, cx| {
                             transcript.patch(
                                 0,
                                 vec![monocode_core::transcript::Row {

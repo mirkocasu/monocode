@@ -117,7 +117,7 @@ impl Shell {
             return false;
         };
         match self.monos.as_ref().and_then(|m| m.read(cx).open_chat(id)) {
-            Some(chat) => window.focus(&chat.read(cx).input.focus_handle(cx), cx),
+            Some(chat) => window.focus(&chat.read(cx).input().focus_handle(cx), cx),
             None => window.focus(&self.focus, cx),
         }
         true
@@ -285,7 +285,7 @@ mod tests {
                 assert_eq!(shell.visible_tabs(cx), [TitleTab::Session(first)]);
                 assert_eq!(shell.tab_copy(first, cx).panes.len(), 2);
                 let chat = shell.mono_manager().read(cx).open_chat(&id).unwrap();
-                assert!(chat.read(cx).input.focus_handle(cx).is_focused(w));
+                assert!(chat.read(cx).input().focus_handle(cx).is_focused(w));
                 pane
             })
             .unwrap();

@@ -1030,7 +1030,7 @@ mod tests {
                     shell.add(summary, cx);
                 }
                 for id in ids.iter().copied().chain([lead]) {
-                    shell.sessions[&id].update(cx, |s, _| s.summary.has_messages = true);
+                    shell.sessions[&id].update(cx, |s, _| s.summary_mut().has_messages = true);
                 }
                 let (child, other, worker) = (ids[0], ids[1], ids[2]);
                 shell.started_by.insert(child, lead);
@@ -1144,7 +1144,7 @@ mod tests {
                 }
                 let (other, worker) = (ids[0], ids[1]);
                 for id in [other, lead] {
-                    shell.sessions[&id].update(cx, |s, _| s.summary.has_messages = true);
+                    shell.sessions[&id].update(cx, |s, _| s.summary_mut().has_messages = true);
                 }
                 shell.orchestration_summaries.insert(
                     other,

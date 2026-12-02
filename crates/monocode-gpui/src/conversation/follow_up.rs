@@ -1,20 +1,174 @@
 //! Composer.tsx / MessageQueue.tsx's durable follow-ups and saved user draft.
-use super::*;
-use crate::ui::icon;
-use monocode_core::follow_up::{Message, State};
+use super::{Conversation, Launch, Launched, SessionChanged, composer_shelf, locked};
+use crate::{input, theme::content, ui::icon};
+use gpui::{
+    AnyElement, Context, Entity, Focusable, MouseButton, Role, SharedString, Subscription, Window,
+    div, prelude::*, px,
+};
+use monocode_core::{
+    agent::{Control, Decision, TurnRequest},
+    follow_up::{Message, State},
+    provider::Kind,
+};
+use std::{path::Path, sync::atomic::Ordering};
 
 #[derive(Default)]
 pub(super) struct FollowUps {
-    pub state: State,
-    pub motion: super::composer_shelf::Motion,
-    pub persisted: u64,
-    pub sending: Option<String>,
-    pub requested: Option<String>,
-    pub continuations: std::collections::VecDeque<String>,
-    pub resuming: bool,
-    pub ready: bool,
-    pub draft_selected: bool,
-    pub edit: Option<QueueEdit>,
+    state: State,
+    motion: super::composer_shelf::Motion,
+    persisted: u64,
+    sending: Option<String>,
+    requested: Option<String>,
+    continuations: std::collections::VecDeque<String>,
+    resuming: bool,
+    ready: bool,
+    draft_selected: bool,
+    edit: Option<QueueEdit>,
+}
+impl FollowUps {
+    pub(super) fn is_empty(&self) -> bool {
+        self.state.messages.is_empty()
+    }
+    pub(super) fn has_active_queue(&self) -> bool {
+        !self.state.messages.is_empty() && !self.state.paused
+    }
+    pub(super) fn has_draft(&self) -> bool {
+        self.state.draft.is_some()
+    }
+    pub(super) fn draft(&self) -> Option<&Message> {
+        self.state.draft.as_ref()
+    }
+    pub(super) fn draft_selected(&self) -> bool {
+        self.draft_selected
+    }
+    pub(super) fn ready(&self) -> bool {
+        self.ready
+    }
+    pub(super) fn sending_id(&self) -> Option<&str> {
+        self.sending.as_deref()
+    }
+    pub(super) fn first_message_id(&self) -> Option<String> {
+        self.state.messages.first().map(|m| m.id.clone())
+    }
+    pub(super) fn unsaved(&self) -> bool {
+        self.state.revision != self.persisted
+    }
+    pub(super) fn has_edit(&self) -> bool {
+        self.edit.is_some()
+    }
+    pub(super) fn has_sending(&self) -> bool {
+        self.sending.is_some()
+    }
+    pub(super) fn has_requested(&self) -> bool {
+        self.requested.is_some()
+    }
+    pub(super) fn load(&mut self, state: State) -> Option<Message> {
+        self.persisted = state.revision;
+        self.state = state;
+        self.state.draft.clone()
+    }
+    pub(super) fn set_ready(&mut self, ready: bool) {
+        self.ready = ready;
+    }
+    pub(super) fn set_draft_selected(&mut self, selected: bool) {
+        self.draft_selected = selected;
+    }
+    pub(super) fn set_draft(&mut self, draft: Option<Message>) {
+        self.state.draft = draft;
+    }
+    pub(super) fn append_rewound_draft_or_queue(&mut self, message: Message) {
+        if self.state.draft.is_none() {
+            self.state.draft = Some(message);
+        } else {
+            self.state.paused = true;
+            self.state.messages.push(message);
+        }
+    }
+    pub(super) fn pause(&mut self) {
+        self.state.paused = true;
+    }
+    pub(super) fn pause_and_clear_requested(&mut self) {
+        self.state.paused = true;
+        self.requested = None;
+    }
+    pub(super) fn pause_on_mono_handoff(&mut self) {
+        self.state.paused = true;
+        self.ready = false;
+        self.requested = None;
+    }
+    pub(super) fn pause_on_stop(&mut self) -> bool {
+        self.resuming = false;
+        self.continuations.clear();
+        let paused = !self.state.messages.is_empty();
+        if paused {
+            self.state.paused = true;
+            self.requested = None;
+        }
+        self.ready = false;
+        paused
+    }
+    pub(super) fn resume_and_clear_errors(&mut self) {
+        self.state.paused = false;
+        for message in &mut self.state.messages {
+            message.error = None;
+        }
+    }
+    pub(super) fn finish_turn_resume(&mut self, clear_errors: bool) -> bool {
+        self.ready = false;
+        if self.resuming {
+            self.resuming = false;
+            if clear_errors {
+                self.resume_and_clear_errors();
+                return true;
+            }
+        }
+        false
+    }
+    pub(super) fn pause_if_non_empty(&mut self) -> bool {
+        if !self.state.messages.is_empty() {
+            self.state.paused = true;
+            true
+        } else {
+            false
+        }
+    }
+    #[cfg(test)]
+    pub(super) fn messages_for_test(&self) -> &[Message] {
+        &self.state.messages
+    }
+    #[cfg(test)]
+    pub(super) fn paused_for_test(&self) -> bool {
+        self.state.paused
+    }
+    #[cfg(test)]
+    pub(super) fn revision_for_test(&self) -> u64 {
+        self.state.revision
+    }
+    #[cfg(test)]
+    pub(super) fn set_ready_for_test(&mut self, ready: bool) {
+        self.ready = ready;
+    }
+    #[cfg(test)]
+    pub(super) fn set_paused_for_test(&mut self, paused: bool) {
+        self.state.paused = paused;
+    }
+    #[cfg(test)]
+    pub(super) fn set_revision_for_test(&mut self, revision: u64, persisted: u64) {
+        self.state.revision = revision;
+        self.persisted = persisted;
+    }
+    #[cfg(test)]
+    pub(super) fn set_draft_for_test(&mut self, draft: Option<Message>) {
+        self.state.draft = draft;
+    }
+    #[cfg(test)]
+    pub(super) fn set_messages_for_test(&mut self, messages: Vec<Message>) {
+        self.state.messages = messages;
+    }
+    #[cfg(test)]
+    pub(super) fn advance_motion_for_test(&mut self, duration: std::time::Duration) {
+        self.motion.elapsed(duration);
+    }
 }
 pub(super) struct QueueEdit {
     id: String,
@@ -25,8 +179,11 @@ pub(super) struct QueueEdit {
 impl Conversation {
     pub(super) fn draft_active(&self, cx: &gpui::App) -> bool {
         self.follow_ups.draft_selected
-            || monocode_core::composer::consume_command(self.input.read(cx).text(), "draft")
-                .is_some()
+            || monocode_core::composer::consume_command(
+                self.composer.input().read(cx).text(),
+                "draft",
+            )
+            .is_some()
     }
     pub(super) fn message(
         &mut self,
@@ -78,9 +235,10 @@ impl Conversation {
                     }
                     Err(error) if this.follow_ups.state.revision == revision => {
                         this.follow_ups.state.paused = true;
-                        this.status = format!("Could not save messages: {error}");
+                        this.turn
+                            .set_status(format!("Could not save messages: {error}"));
                         if let Some(head) = this.follow_ups.state.messages.first_mut() {
-                            head.error = Some(this.status.clone());
+                            head.error = Some(this.turn.status().to_owned());
                         }
                     }
                     Err(_) => {}
@@ -108,7 +266,7 @@ impl Conversation {
         // Once the agent has answered and only background work is left, which
         // may never end (a dev server), queuing would park the message behind
         // it, so hand it to the agent now.
-        (prefers_steer != invert || !self.background.tasks.is_empty())
+        (prefers_steer != invert || !self.background.is_empty())
             && Kind::from_id(&self.summary.provider).can_steer()
     }
     /// `invert` flips the follow-up preference for this message (Cmd+Enter).
@@ -119,10 +277,10 @@ impl Conversation {
         invert: bool,
         cx: &mut Context<Self>,
     ) {
-        let attachments = std::mem::take(&mut self.attachments.paths);
+        let attachments = self.composer.take_attachment_paths();
         let mut message = self.message(prompt, attachments, mode, cx);
         message.steer = message.can_steer() && self.steers_follow_up(invert, cx);
-        if invert && self.busy && message.steer {
+        if invert && self.turn.busy() && message.steer {
             self.follow_ups.requested = Some(message.id.clone());
         }
         self.follow_ups.motion.insert(
@@ -151,23 +309,25 @@ impl Conversation {
             self.defer_history_action(|this, cx| this.save_message_draft(cx), cx);
             return;
         }
-        if self.busy
+        if self.turn.busy()
             || self.follow_ups.state.draft.is_some()
-            || !self.loaded
-            || self.attachments.reading
-            || self.input.read(cx).is_composing()
+            || !self.turn.loaded()
+            || self.composer.attachments().reading
+            || self.composer.input().read(cx).is_composing()
         {
             return;
         }
-        let raw = self.input.read(cx).text().to_string();
+        let raw = self.composer.input().read(cx).text().to_string();
         let text = monocode_core::composer::consume_command(&raw, "draft")
             .unwrap_or(&raw)
             .to_owned();
-        if text.trim().is_empty() && self.attachments.is_empty() {
+        if text.trim().is_empty() && self.composer.attachments().is_empty() {
             return;
         }
-        self.input.update(cx, |i, cx| i.set_text(String::new(), cx));
-        let attachments = std::mem::take(&mut self.attachments.paths);
+        self.composer
+            .input()
+            .update(cx, |i, cx| i.set_text(String::new(), cx));
+        let attachments = self.composer.take_attachment_paths();
         let mut message = self.message(text, attachments, None, cx);
         message.at = self.transcript.read(cx).source_rows().len();
         if self.untitled() {
@@ -191,7 +351,7 @@ impl Conversation {
                 .detach();
         }
         if !self.summary.has_messages {
-            self.composer_motion.capture(self.composer_anchor.get());
+            self.composer.capture_motion();
         }
         self.summary.has_messages = true;
         self.set_mode(None);
@@ -199,7 +359,8 @@ impl Conversation {
         self.follow_ups.state.draft = Some(message.clone());
         self.transcript
             .update(cx, |view, cx| view.introduce_saved_draft(message, cx));
-        self.completion
+        self.composer
+            .completion()
             .update(cx, |completion, cx| completion.dismiss(cx));
         self.save_follow_ups(cx);
         cx.emit(SessionChanged);
@@ -213,7 +374,7 @@ impl Conversation {
             self.defer_history_action(move |this, cx| this.draft_action(send, cx), cx);
             return;
         }
-        if send && (!self.loaded || self.preparing_worktree) {
+        if send && (!self.turn.loaded() || self.turn.preparing_worktree()) {
             return;
         }
         let Some(mut message) = self.follow_ups.state.draft.take() else {
@@ -223,7 +384,7 @@ impl Conversation {
             message.steer = crate::settings::Preferences::follow_up_in(cx)
                 == crate::settings::FollowUpMode::Steer
                 && Kind::from_id(&self.summary.provider).can_steer();
-            if !self.busy {
+            if !self.turn.busy() {
                 self.follow_ups.requested = Some(message.id.clone());
             }
             self.follow_ups.motion.insert(
@@ -289,7 +450,7 @@ impl Conversation {
         }
     }
     pub(super) fn pump_follow_ups(&mut self, cx: &mut Context<Self>) {
-        if self.editing_last_turn.pending() || self.stopping {
+        if self.editing_last_turn.pending() || self.turn.stopping() {
             return;
         }
         if !self.history_ready() {
@@ -299,10 +460,10 @@ impl Conversation {
         }
         if self.settings.usage_limit.is_some()
             || self.settings.worktree_removed
-            || self.account_switching
-            || self.mono.is_some()
-            || !self.loaded
-            || self.preparing_worktree
+            || self.accounts.is_switching()
+            || self.mono.is_active()
+            || !self.turn.loaded()
+            || self.turn.preparing_worktree()
             || (self.follow_ups.state.paused && self.follow_ups.requested.is_none())
             || self.follow_ups.sending.is_some()
             || self.follow_ups.resuming
@@ -316,7 +477,8 @@ impl Conversation {
             .as_ref()
             .and_then(|id| self.follow_ups.state.messages.iter().find(|m| &m.id == id))
             .or_else(|| {
-                self.busy
+                self.turn
+                    .busy()
                     .then(|| self.follow_ups.state.messages.iter().find(|m| m.steer))
                     .flatten()
             })
@@ -332,7 +494,7 @@ impl Conversation {
         {
             return;
         }
-        if self.busy {
+        if self.turn.busy() {
             let requested = self.follow_ups.requested.as_deref() == Some(message.id.as_str());
             if self.settings.pending_provider_switch.is_some() {
                 if requested {
@@ -348,13 +510,14 @@ impl Conversation {
                 || !self.follow_ups.ready
                 || (!requested
                     && self
-                        .questions
+                        .turn
+                        .questions()
                         .iter()
                         .any(|(card, _)| card.read(cx).blocks_steering()))
             {
                 return;
             }
-            if let Some(controls) = &self.controls {
+            if let Some(controls) = self.turn.controls() {
                 if controls
                     .send(Control {
                         id: message.id.clone(),
@@ -379,7 +542,7 @@ impl Conversation {
             self.follow_ups.sending = Some(message.id.clone());
             let message_id = message.id.clone();
             if self.launch_message(message, Some(message_id.clone()), cx) == Launched::Refused {
-                self.fail_follow_up(&message_id, self.status.clone(), cx);
+                self.fail_follow_up(&message_id, self.turn.status().to_owned(), cx);
             }
         }
         cx.notify();
@@ -418,11 +581,14 @@ impl Conversation {
         self.launch_prompt(message.text, launch, cx)
     }
     fn resume_queue(&mut self, cx: &mut Context<Self>) {
-        if self.stopping {
+        if self.turn.stopping() {
             self.defer_history_action(|this, cx| this.resume_queue(cx), cx);
             return;
         }
-        if self.busy || !self.follow_ups.state.paused || self.follow_ups.state.messages.is_empty() {
+        if self.turn.busy()
+            || !self.follow_ups.state.paused
+            || self.follow_ups.state.messages.is_empty()
+        {
             return;
         }
         // Resume the interrupted provider turn before releasing its outbox,
@@ -433,7 +599,7 @@ impl Conversation {
             Launch::default(),
             cx,
         );
-        if !self.busy {
+        if !self.turn.busy() {
             self.follow_ups.resuming = false;
         }
         cx.notify();
@@ -486,7 +652,7 @@ impl Conversation {
         }
         if save {
             let text = edit.input.read(cx).text().to_string();
-            let prepared = self.completion.read(cx).prepare_prompt(&text);
+            let prepared = self.composer.completion().read(cx).prepare_prompt(&text);
             if let Some(message) = self
                 .follow_ups
                 .state
@@ -502,7 +668,7 @@ impl Conversation {
             }
         }
         self.follow_ups.edit = None;
-        window.focus(&self.input.focus_handle(cx), cx);
+        window.focus(&self.composer.input().focus_handle(cx), cx);
         if save {
             self.save_follow_ups(cx);
         } else {
@@ -511,7 +677,7 @@ impl Conversation {
         cx.notify();
     }
     pub(super) fn message_queue(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let width = self.composer_anchor.get().map(|bounds| bounds.size.width);
+        let width = self.composer.anchor().get().map(|bounds| bounds.size.width);
         self.follow_ups.motion.retain(
             self.follow_ups
                 .state
@@ -532,7 +698,7 @@ impl Conversation {
             .iter()
             .any(|m| m.error.is_some());
         let card =
-            composer_shelf::card("message-queue-card", self.classic_layout)
+            composer_shelf::card("message-queue-card", self.composer.classic_layout())
                 .when(
                     self.follow_ups.state.paused && !self.follow_ups.resuming,
                     |d| {
@@ -670,7 +836,8 @@ impl Conversation {
                                                             .iter_mut()
                                                             .find(|m| m.id == steer)
                                                     {
-                                                        if !message.can_steer() && this.busy {
+                                                        if !message.can_steer() && this.turn.busy()
+                                                        {
                                                             return;
                                                         }
                                                         message.steer = true;
@@ -767,9 +934,14 @@ fn queue_button(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use gpui::{TestAppContext, WindowHandle};
-    use monocode_core::store::Store;
+    use super::Conversation;
+    use crate::{
+        input,
+        store::{Database, locked},
+    };
+    use gpui::{Focusable, TestAppContext, WindowHandle, prelude::*};
+    use monocode_core::{agent::Decision, store::Store};
+    use std::path::Path;
 
     fn conversation(cx: &mut TestAppContext) -> WindowHandle<Conversation> {
         let store = Store::open(Path::new(":memory:")).unwrap();
@@ -785,7 +957,7 @@ mod tests {
             cx.open_window(Default::default(), |_, cx| {
                 cx.new(|cx| {
                     let mut view = Conversation::new(summary, Database::new(store), cx);
-                    view.loaded = true;
+                    view.turn.set_loaded(true);
                     view
                 })
             })
@@ -803,7 +975,7 @@ mod tests {
         window
             .update(cx, |view, _, cx| {
                 view.summary.has_messages = true;
-                view.busy = true;
+                view.turn.set_busy(true);
                 view.follow_ups.state.paused = true;
                 cx.notify();
             })
@@ -821,7 +993,7 @@ mod tests {
                         })
                         .expect("the composer surface must be painted");
                     (
-                        f32::from(view.composer_anchor.get().unwrap().top()),
+                        f32::from(view.composer.anchor_bounds_for_test().unwrap().top()),
                         composer.bounds.top().0 / window.scale_factor(),
                     )
                 })
@@ -907,26 +1079,28 @@ mod tests {
             cx.run_until_parked();
             window
                 .update(cx, |view, _, cx| {
-                    view.busy = true;
+                    view.turn.set_busy(true);
                     view.follow_ups.state.paused = true;
                     view.toggle_mode(mode, cx);
-                    let selected = view.input.read(cx).text().clone();
+                    let selected = view.composer.input().read(cx).text().clone();
                     view.send(cx);
                     assert_eq!(
-                        *view.input.read(cx).text(),
+                        *view.composer.input().read(cx).text(),
                         selected,
                         "an empty submission keeps its mode"
                     );
-                    view.input
+                    view.composer
+                        .input()
                         .update(cx, |i, cx| i.set_text(format!("/{name} first message"), cx));
                     view.send(cx);
-                    assert!(view.input.read(cx).text().is_empty());
+                    assert!(view.composer.input().read(cx).text().is_empty());
                     assert!(
                         !view.settings.plan
                             && !view.settings.operator
                             && !view.settings.orchestrator
                     );
-                    view.input
+                    view.composer
+                        .input()
                         .update(cx, |i, cx| i.set_text("ordinary follow-up".into(), cx));
                     view.send(cx);
                     let messages = &view.follow_ups.state.messages;
@@ -956,16 +1130,21 @@ mod tests {
         let (controls, received) = std::sync::mpsc::channel();
         window
             .update(cx, |view, _, cx| {
-                view.busy = true;
-                view.controls = Some(controls);
-                view.input
+                view.turn.set_busy(true);
+                view.turn.set_controls(controls);
+                view.composer
+                    .input()
                     .update(cx, |i, cx| i.set_text("first".into(), cx));
-                view.attachments.paths.push("/tmp/image.png".into());
+                view.composer
+                    .attachments_mut()
+                    .paths
+                    .push("/tmp/image.png".into());
                 view.send(cx);
-                view.input
+                view.composer
+                    .input()
                     .update(cx, |i, cx| i.set_text("second".into(), cx));
                 view.send(cx);
-                assert!(view.input.read(cx).text().is_empty());
+                assert!(view.composer.input().read(cx).text().is_empty());
                 assert_eq!(
                     view.follow_ups
                         .state
@@ -1029,16 +1208,17 @@ mod tests {
         let (controls, received) = std::sync::mpsc::channel();
         window
             .update(cx, |view, _, cx| {
-                view.busy = true;
-                view.controls = Some(controls);
-                view.input
+                view.turn.set_busy(true);
+                view.turn.set_controls(controls);
+                view.composer
+                    .input()
                     .update(cx, |input, cx| input.set_text("keep this".into(), cx));
                 view.send(cx);
                 view.stop(cx);
-                assert!(view.stopping);
+                assert!(view.turn.stopping());
                 assert!(view.follow_ups.state.paused);
                 assert!(!view.follow_ups.ready);
-                assert!(view.controls.is_none());
+                assert!(!view.turn.has_controls());
                 assert_eq!(view.follow_ups.state.messages[0].text, "keep this");
             })
             .unwrap();
@@ -1060,10 +1240,11 @@ mod tests {
         let (controls, received) = std::sync::mpsc::channel();
         window
             .update(cx, |view, _, cx| {
-                view.busy = true;
-                view.controls = Some(controls);
+                view.turn.set_busy(true);
+                view.turn.set_controls(controls);
                 view.follow_ups.ready = true;
-                view.input
+                view.composer
+                    .input()
                     .update(cx, |input, cx| input.set_text("keep this".into(), cx));
                 view.send(cx);
             })
@@ -1092,10 +1273,11 @@ mod tests {
         });
         window
             .update(cx, |view, window, cx| {
-                view.busy = true;
-                view.input
+                view.turn.set_busy(true);
+                view.composer
+                    .input()
                     .update(cx, |input, cx| input.set_text(text.into(), cx));
-                window.focus(&view.input.focus_handle(cx), cx);
+                window.focus(&view.composer.input().focus_handle(cx), cx);
             })
             .unwrap();
         cx.run_until_parked();
@@ -1108,7 +1290,7 @@ mod tests {
         cx.run_until_parked();
         window
             .update(cx, |view, _, cx| {
-                assert!(view.input.read(cx).text().is_empty());
+                assert!(view.composer.input().read(cx).text().is_empty());
                 let messages = &view.follow_ups.state.messages;
                 assert_eq!(messages.len(), 1);
                 assert!(text.ends_with(messages[0].text.as_str()));
@@ -1132,7 +1314,9 @@ mod tests {
                 .map(|action| action.label())
         };
         assert_eq!(action(cx, "steer", false), None, "idle sends start a turn");
-        window.update(cx, |view, _, _| view.busy = true).unwrap();
+        window
+            .update(cx, |view, _, _| view.turn.set_busy(true))
+            .unwrap();
         assert_eq!(action(cx, "steer", false), Some("Steer"));
         assert_eq!(action(cx, "steer", true), Some("Queue"));
         assert_eq!(action(cx, "queue", false), Some("Queue"));
@@ -1153,13 +1337,15 @@ mod tests {
         let (controls, received) = std::sync::mpsc::channel();
         window
             .update(cx, |view, _, cx| {
-                view.busy = true;
-                view.controls = Some(controls);
+                view.turn.set_busy(true);
+                view.turn.set_controls(controls);
                 view.follow_ups.ready = true;
-                view.input
+                view.composer
+                    .input()
                     .update(cx, |input, cx| input.set_text("queued".into(), cx));
                 view.send(cx);
-                view.input
+                view.composer
+                    .input()
                     .update(cx, |input, cx| input.set_text("steering".into(), cx));
                 view.send_follow_up(true, cx);
             })
@@ -1191,13 +1377,15 @@ mod tests {
         let (controls, received) = std::sync::mpsc::channel();
         window
             .update(cx, |view, _, cx| {
-                view.busy = true;
-                view.controls = Some(controls);
+                view.turn.set_busy(true);
+                view.turn.set_controls(controls);
                 view.follow_ups.ready = true;
-                view.input
+                view.composer
+                    .input()
                     .update(cx, |input, cx| input.set_text("queued".into(), cx));
                 view.send_follow_up(true, cx);
-                view.input
+                view.composer
+                    .input()
                     .update(cx, |input, cx| input.set_text("steering".into(), cx));
                 view.send(cx);
             })
@@ -1230,8 +1418,9 @@ mod tests {
             window
                 .update(cx, |view, _, cx| {
                     view.summary.has_messages = true;
-                    view.busy = true;
-                    view.input
+                    view.turn.set_busy(true);
+                    view.composer
+                        .input()
                         .update(cx, |input, cx| input.set_text("message".into(), cx));
                     cx.notify();
                 })
@@ -1276,12 +1465,15 @@ mod tests {
         let window = conversation(cx);
         window
             .update(cx, |view, _, cx| {
-                view.input.update(cx, |i, cx| {
+                view.composer.input().update(cx, |i, cx| {
                     i.set_text(" /DRAFT Explore this later".into(), cx)
                 });
-                view.attachments.paths.push("/tmp/note.txt".into());
+                view.composer
+                    .attachments_mut()
+                    .paths
+                    .push("/tmp/note.txt".into());
                 view.send(cx);
-                assert!(!view.busy);
+                assert!(!view.turn.busy());
                 assert!(view.summary.has_messages);
                 assert!(
                     view.transcript.read(cx).source_rows().is_empty(),
@@ -1291,7 +1483,7 @@ mod tests {
                     view.follow_ups.state.draft.as_ref().unwrap().text,
                     "Explore this later"
                 );
-                assert!(view.input.read(cx).text().is_empty());
+                assert!(view.composer.input().read(cx).text().is_empty());
             })
             .unwrap();
         cx.run_until_parked();
@@ -1305,11 +1497,12 @@ mod tests {
                     saved.draft.unwrap().attachments,
                     [std::path::PathBuf::from("/tmp/note.txt")]
                 );
-                view.input
+                view.composer
+                    .input()
                     .update(cx, |i, cx| i.set_text("my next message".into(), cx));
                 view.draft_action(false, cx);
                 assert!(!view.summary.has_messages);
-                assert_eq!(view.input.read(cx).text(), "my next message");
+                assert_eq!(view.composer.input().read(cx).text(), "my next message");
             })
             .unwrap();
         cx.run_until_parked();
@@ -1331,15 +1524,20 @@ mod tests {
         let (controls, received) = std::sync::mpsc::channel();
         window
             .update(cx, |view, _, cx| {
-                view.input
+                view.composer
+                    .input()
                     .update(cx, |i, cx| i.set_text("/draft send later".into(), cx));
                 view.send(cx);
-                view.busy = true;
+                view.turn.set_busy(true);
                 view.follow_ups.ready = true;
-                view.controls = Some(controls);
-                view.input
+                view.turn.set_controls(controls);
+                view.composer
+                    .input()
                     .update(cx, |i, cx| i.set_text("keep typing".into(), cx));
-                view.attachments.paths.push("/tmp/new-file.txt".into());
+                view.composer
+                    .attachments_mut()
+                    .paths
+                    .push("/tmp/new-file.txt".into());
                 view.draft_action(true, cx);
             })
             .unwrap();
@@ -1352,9 +1550,9 @@ mod tests {
         assert!(message.attachments.is_empty());
         window
             .update(cx, |view, _, cx| {
-                assert_eq!(view.input.read(cx).text(), "keep typing");
+                assert_eq!(view.composer.input().read(cx).text(), "keep typing");
                 assert_eq!(
-                    view.attachments.paths,
+                    view.composer.attachments().paths,
                     [std::path::PathBuf::from("/tmp/new-file.txt")]
                 );
                 assert!(view.follow_ups.state.draft.is_none());

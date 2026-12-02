@@ -1,6 +1,9 @@
-use super::*;
-use crate::explorer::DraggedFile;
-use gpui::ExternalPaths;
+use super::Conversation;
+use crate::{
+    explorer::DraggedFile,
+    theme::{accent_color, content},
+};
+use gpui::{AnyElement, Context, ExternalPaths, Focusable, MouseButton, div, prelude::*, px};
 
 impl Conversation {
     /// Like the session drop region, accepts files over the transcript as well
@@ -11,13 +14,13 @@ impl Conversation {
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         if !cx.has_active_drag() {
-            self.file_drag = false;
+            self.composer.set_file_drag(false);
         }
         div()
             .id(id)
             .key_context("Session")
             .relative()
-            .child(self.completion.read(cx).container_probe())
+            .child(self.composer.completion().read(cx).container_probe())
             .on_drag_move::<ExternalPaths>(cx.listener(
                 |this, event: &gpui::DragMoveEvent<ExternalPaths>, _, cx| {
                     this.set_file_drag(event.bounds.contains(&event.event.position), cx);
@@ -35,7 +38,7 @@ impl Conversation {
                 cx.listener(|this, _, _, cx| this.set_file_drag(false, cx)),
             )
             .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
-                if event.keystroke.key == "escape" && this.file_drag {
+                if event.keystroke.key == "escape" && this.composer.file_drag() {
                     cx.stop_active_drag(window);
                     this.set_file_drag(false, cx);
                     cx.stop_propagation();
@@ -44,7 +47,7 @@ impl Conversation {
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 this.set_file_drag(false, cx);
                 if paths.paths().is_empty() {
-                    this.attachments.error = Some(
+                    this.composer.attachments_mut().error = Some(
                         "This drag did not provide a file. Save the image, then drag the saved file here."
                             .into(),
                     );
@@ -52,24 +55,23 @@ impl Conversation {
                 } else {
                     this.add_attachments(paths.paths().to_vec(), cx);
                 }
-                window.focus(&this.input.focus_handle(cx), cx);
+                window.focus(&this.composer.input().focus_handle(cx), cx);
             }))
             .on_drop(cx.listener(|this, file: &DraggedFile, window, cx| {
                 this.set_file_drag(false, cx);
                 this.add_attachments(vec![file.0.clone()], cx);
-                window.focus(&this.input.focus_handle(cx), cx);
+                window.focus(&this.composer.input().focus_handle(cx), cx);
             }))
     }
 
     fn set_file_drag(&mut self, over: bool, cx: &mut Context<Self>) {
-        if self.file_drag != over {
-            self.file_drag = over;
+        if self.composer.set_file_drag(over) {
             cx.notify();
         }
     }
 
     pub(super) fn attachment_drop_overlay(&self, radius: f32) -> Option<AnyElement> {
-        self.file_drag.then(|| {
+        self.composer.file_drag().then(|| {
             div()
                 .absolute()
                 .inset_0()

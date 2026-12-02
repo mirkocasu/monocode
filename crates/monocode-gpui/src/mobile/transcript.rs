@@ -1198,7 +1198,7 @@ mod tests {
                 view
             });
             let desktop: Vec<String> = desktop.update(cx, |view, cx| {
-                view.turns = turns.clone();
+                view.set_turns_for_test(turns.clone());
                 view.patch(0, rows.clone(), cx);
                 let mut ids: Vec<String> = Vec::new();
                 for run in runs(&rows) {

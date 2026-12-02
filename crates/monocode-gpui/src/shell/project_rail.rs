@@ -2093,7 +2093,7 @@ mod tests {
                         shell.projects_frame.clone(),
                         shell.sidebar_frame.clone(),
                         shell.tabs_frame.clone(),
-                        shell.sessions[&active].read(cx).transcript.clone(),
+                        shell.sessions[&active].read(cx).transcript().clone(),
                     )
                 })
                 .unwrap();
@@ -2106,10 +2106,10 @@ mod tests {
             window
                 .update(visual, |shell, w, cx| {
                     shell.sessions[&active].update(cx, |view, cx| {
-                        view.input.update(cx, |input, cx| {
+                        view.input().update(cx, |input, cx| {
                             input.replace_text_in_range(None, "typing", w, cx)
                         });
-                        view.transcript.update(cx, |t, cx| {
+                        view.transcript().update(cx, |t, cx| {
                             t.patch(
                                 0,
                                 vec![monocode_core::transcript::Row {
@@ -2135,7 +2135,7 @@ mod tests {
             );
             assert_eq!(sidebar.read_with(visual, |v, _| v.renders), before[1]);
             assert_eq!(tabs.read_with(visual, |v, _| v.renders), before[2]);
-            let before = transcript.read_with(visual, |v, _| v.render_passes);
+            let before = transcript.read_with(visual, |v, _| v.render_passes());
             if !compact {
                 let inbox = visual.debug_bounds("sidebar-navigation-Inbox").unwrap();
                 visual.simulate_mouse_move(inbox.center(), None, Default::default());
@@ -2144,7 +2144,7 @@ mod tests {
                 visual.simulate_mouse_move(notes.center(), None, Default::default());
                 visual.run_until_parked();
                 assert_eq!(
-                    transcript.read_with(visual, |v, _| v.render_passes),
+                    transcript.read_with(visual, |v, _| v.render_passes()),
                     before,
                     "rail hover must not rebuild the chat"
                 );

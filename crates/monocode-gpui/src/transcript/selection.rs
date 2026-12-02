@@ -390,7 +390,7 @@ impl TranscriptView {
         quote: bool,
         cx: &Context<Self>,
     ) -> Option<crate::markdown::Selection> {
-        (!self.document).then(|| {
+        (!self.mode.is_document_like()).then(|| {
             crate::markdown::Selection::new(TextSelection {
                 state: self.selection.clone(),
                 view: cx.weak_entity(),
@@ -608,7 +608,7 @@ impl TranscriptView {
                 d.child(
                     button("selection-chat", "Add to chat", "comment-add").on_click(cx.listener(
                         move |this, _, window, cx| {
-                            if this.mono {
+                            if this.mode.is_mono() {
                                 cx.emit(MonoResponseAction::Quote {
                                     text: text.clone(),
                                     window: window.window_handle(),

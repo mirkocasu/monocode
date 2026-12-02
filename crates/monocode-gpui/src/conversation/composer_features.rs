@@ -1,6 +1,10 @@
-use super::*;
-use crate::ui::icon;
-use monocode_core::transcript::Role as RowRole;
+use super::{ChooseFolder, Conversation, FUCHSIA_300, Launch, readiness::Blocker, tool_pill};
+use crate::{input, store::locked, theme::content, ui::icon};
+use gpui::{AnyElement, Context, CursorStyle, MouseButton, Role, div, prelude::*, px};
+use monocode_core::{
+    agent::{Settings, TurnRequest},
+    transcript::Role as RowRole,
+};
 use std::path::PathBuf;
 pub(crate) struct StartOrchestration(pub monocode_core::orchestration::Plan);
 pub(crate) struct StopOrchestration;
@@ -32,18 +36,20 @@ pub(super) fn set_turn_mode(settings: &mut Settings, mode: Option<input::Command
 
 impl Conversation {
     pub(crate) fn request_folder(&mut self, cx: &mut Context<Self>) {
-        if self.mono.is_none() {
-            self.completion
+        if !self.mono.is_active() {
+            self.composer
+                .completion()
                 .update(cx, |completion, cx| completion.dismiss(cx));
-            cx.emit(ChooseFolder(self.composer_anchor.clone()));
+            cx.emit(ChooseFolder(self.composer.anchor().clone()));
             cx.notify();
         }
     }
     pub(crate) fn folder_chosen(&mut self, cx: &mut Context<Self>) {
-        self.folder_selected = true;
-        let text = self.input.read(cx).text().clone();
+        self.composer.set_folder_selected(true);
+        let text = self.composer.input().read(cx).text().clone();
         if text.trim().eq_ignore_ascii_case("/add-to-folder") {
-            self.input
+            self.composer
+                .input()
                 .update(cx, |input, cx| input.set_text(format!("{text} "), cx));
         }
     }
@@ -51,7 +57,7 @@ impl Conversation {
         &mut self,
         environment: std::collections::HashMap<String, String>,
     ) {
-        self.app_environment = environment;
+        self.composer.set_app_environment(environment);
     }
     /// The mode the next turn runs in.
     pub(super) fn turn_mode(&self) -> Option<input::Command> {
@@ -59,14 +65,15 @@ impl Conversation {
     }
     /// The composer's selection: Draft, or the next turn's mode.
     pub(super) fn mode(&self) -> Option<input::Command> {
-        if self.follow_ups.draft_selected {
+        if self.follow_ups.draft_selected() {
             Some(input::Command::Draft)
         } else {
             self.turn_mode()
         }
     }
     pub(super) fn set_mode(&mut self, mode: Option<input::Command>) {
-        self.follow_ups.draft_selected = mode == Some(input::Command::Draft);
+        self.follow_ups
+            .set_draft_selected(mode == Some(input::Command::Draft));
         set_turn_mode(&mut self.settings, mode);
     }
     pub(crate) fn enable_mode(&mut self, mode: input::Command, cx: &mut Context<Self>) {
@@ -87,7 +94,8 @@ impl Conversation {
         // The accepted turn or queue item already owns its mode. The empty
         // composer starts a fresh draft, matching Composer.tsx's submit reset.
         set_turn_mode(&mut self.settings, None);
-        self.input
+        self.composer
+            .input()
             .update(cx, |input, cx| input.selected_command(None, cx));
         self.save_settings(cx);
         cx.notify();
@@ -99,14 +107,15 @@ impl Conversation {
                 input::Command::Operator | input::Command::Orchestrator
             )
         {
-            self.status = "This mode is not available on remote projects.".into();
+            self.turn
+                .set_status("This mode is not available on remote projects.");
             cx.notify();
             return;
         }
         let selected = (self.mode() != Some(mode)).then_some(mode);
         self.set_mode(selected);
         let selected = selected.map(input::Command::name);
-        self.input.update(cx, |input, cx| {
+        self.composer.input().update(cx, |input, cx| {
             let leading = input::Command::leading(input.text());
             if leading.map(input::Command::name) != selected {
                 let body = leading.map_or(input.text().as_ref(), |mode| {
@@ -166,18 +175,25 @@ impl Conversation {
                 .thread_attachments_dir(id)?
                 .unwrap_or_else(|| std::env::temp_dir().join("monocode-attachments")))
         };
-        self.attachments
-            .paste(clipboard, dir, |this: &mut Self| &mut this.attachments, cx)
+        self.composer.attachments_mut().paste(
+            clipboard,
+            dir,
+            |this: &mut Self| this.composer.attachments_mut(),
+            cx,
+        )
     }
     pub(super) fn add_attachments(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
-        self.attachments
-            .add(paths, |this: &mut Self| &mut this.attachments, cx);
+        self.composer.attachments_mut().add(
+            paths,
+            |this: &mut Self| this.composer.attachments_mut(),
+            cx,
+        );
     }
     pub(super) fn attachment_chips(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let photos = self.attachments.photos(cx).clone();
-        if self.attachments.is_empty()
-            && self.attachments.error.is_none()
-            && !self.attachments.reading
+        let photos = self.composer.attachments_mut().photos(cx).clone();
+        if self.composer.attachments().is_empty()
+            && self.composer.attachments().error.is_none()
+            && !self.composer.attachments().reading
         {
             return None;
         }
@@ -189,89 +205,98 @@ impl Conversation {
                 .flex()
                 .flex_wrap()
                 .gap_1p5()
-                .children(self.attachments.paths.iter().enumerate().map(|(ix, path)| {
-                    let label = path
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .to_string();
-                    let photo = photos.get(path).cloned();
-                    let image = monocode_core::composer::image_mime(path).is_some();
-                    let remove = div()
-                        .id(("remove-attachment", ix))
-                        .role(Role::Button)
-                        .aria_label(format!("Remove {label}"))
-                        .cursor_pointer()
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .when(image, |d| {
-                            d.absolute()
-                                .top(px(-4.))
-                                .right(px(-4.))
-                                .size(px(20.))
-                                .rounded_full()
-                                .bg(content(0.2))
-                                .text_color(content(0.7))
-                                .hover(|s| s.bg(content(0.3)).text_color(content(1.)))
-                        })
-                        .when(!image, |d| {
-                            d.h(px(26.))
-                                .px(px(6.))
-                                .rounded_md()
-                                .bg(content(0.1))
-                                .text_color(content(1.))
-                                .hover(|s| s.bg(content(0.15)))
-                        })
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(icon("close", if image { 12. } else { 10. }))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            if this.attachments.remove(ix).is_some() {
-                                cx.notify();
+                .children(
+                    self.composer
+                        .attachments()
+                        .paths
+                        .iter()
+                        .enumerate()
+                        .map(|(ix, path)| {
+                            let label = path
+                                .file_name()
+                                .unwrap_or_default()
+                                .to_string_lossy()
+                                .to_string();
+                            let photo = photos.get(path).cloned();
+                            let image = monocode_core::composer::image_mime(path).is_some();
+                            let remove = div()
+                                .id(("remove-attachment", ix))
+                                .role(Role::Button)
+                                .aria_label(format!("Remove {label}"))
+                                .cursor_pointer()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .when(image, |d| {
+                                    d.absolute()
+                                        .top(px(-4.))
+                                        .right(px(-4.))
+                                        .size(px(20.))
+                                        .rounded_full()
+                                        .bg(content(0.2))
+                                        .text_color(content(0.7))
+                                        .hover(|s| s.bg(content(0.3)).text_color(content(1.)))
+                                })
+                                .when(!image, |d| {
+                                    d.h(px(26.))
+                                        .px(px(6.))
+                                        .rounded_md()
+                                        .bg(content(0.1))
+                                        .text_color(content(1.))
+                                        .hover(|s| s.bg(content(0.15)))
+                                })
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .child(icon("close", if image { 12. } else { 10. }))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    if this.composer.attachments_mut().remove(ix).is_some() {
+                                        cx.notify();
+                                    }
+                                }));
+                            if image {
+                                let preview = crate::image_lightbox::Open {
+                                    source: crate::image_lightbox::Source::Path(path.clone()),
+                                    alt: label.clone().into(),
+                                };
+                                return div()
+                                    .id(("attachment", ix))
+                                    .relative()
+                                    .size(px(36.))
+                                    .flex_shrink_0()
+                                    .role(Role::Button)
+                                    .focusable()
+                                    .debug_selector(move || format!("composer-image-{ix}"))
+                                    .aria_label(format!("Open {label} full screen"))
+                                    .cursor(CursorStyle::PointingHand)
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .on_click(move |_, window, cx| {
+                                        cx.stop_propagation();
+                                        window.dispatch_action(Box::new(preview.clone()), cx);
+                                    })
+                                    .children(photo)
+                                    .child(remove)
+                                    .into_any_element();
                             }
-                        }));
-                    if image {
-                        let preview = crate::image_lightbox::Open {
-                            source: crate::image_lightbox::Source::Path(path.clone()),
-                            alt: label.clone().into(),
-                        };
-                        return div()
-                            .id(("attachment", ix))
-                            .relative()
-                            .size(px(36.))
-                            .flex_shrink_0()
-                            .role(Role::Button)
-                            .focusable()
-                            .debug_selector(move || format!("composer-image-{ix}"))
-                            .aria_label(format!("Open {label} full screen"))
-                            .cursor(CursorStyle::PointingHand)
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(move |_, window, cx| {
-                                cx.stop_propagation();
-                                window.dispatch_action(Box::new(preview.clone()), cx);
-                            })
-                            .children(photo)
-                            .child(remove)
-                            .into_any_element();
-                    }
-                    div()
-                        .id(("attachment", ix))
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .px_2()
-                        .py_1()
-                        .rounded_md()
-                        .bg(content(0.06))
-                        .text_size(px(11.))
-                        .child(crate::file_icons::file_type_icon(&label, false, false, 14.))
-                        .child(div().max_w(px(190.)).truncate().child(label))
-                        .child(remove)
-                        .into_any_element()
-                }))
-                .when(self.attachments.reading, |d| {
+                            div()
+                                .id(("attachment", ix))
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .px_2()
+                                .py_1()
+                                .rounded_md()
+                                .bg(content(0.06))
+                                .text_size(px(11.))
+                                .child(crate::file_icons::file_type_icon(&label, false, false, 14.))
+                                .child(div().max_w(px(190.)).truncate().child(label))
+                                .child(remove)
+                                .into_any_element()
+                        }),
+                )
+                .when(self.composer.attachments().reading, |d| {
                     d.child(
                         div()
                             .text_size(px(11.))
@@ -279,7 +304,7 @@ impl Conversation {
                             .child("Attaching…"),
                     )
                 })
-                .when_some(self.attachments.error.clone(), |d, error| {
+                .when_some(self.composer.attachments().error.clone(), |d, error| {
                     d.child(
                         div()
                             .text_size(px(11.))
@@ -291,10 +316,10 @@ impl Conversation {
         )
     }
     pub(super) fn finish_orchestration_plan(&mut self, cx: &mut Context<Self>) {
-        if !self.planning_orchestration {
+        if !self.turn.planning_orchestration() {
             return;
         }
-        self.planning_orchestration = false;
+        self.turn.set_planning_orchestration(false);
         let rows = self.transcript.read(cx).source_rows();
         let start = rows
             .iter()
@@ -306,8 +331,8 @@ impl Conversation {
             .map(|row| row.text.as_str())
             .collect();
         match monocode_core::orchestration::parse(&text) {
-            Ok(plan) => self.orchestration_plan = Some(plan),
-            Err(error) => self.orchestration_error = Some(error),
+            Ok(plan) => self.turn.set_orchestration_plan(Some(plan)),
+            Err(error) => self.turn.set_orchestration_error(Some(error)),
         }
     }
     pub(crate) fn set_orchestration_progress(
@@ -315,7 +340,7 @@ impl Conversation {
         progress: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        self.orchestration_progress = progress;
+        self.turn.set_orchestration_progress(progress);
         if self.needs_history_restore() {
             self.load(cx);
         }
@@ -330,7 +355,7 @@ impl Conversation {
         let text = monocode_core::response::prose(&rows[start..]);
         (
             self.is_ready(),
-            monocode_core::util::text::limit(&format!("{}\n{}", self.status, text), 12_000),
+            monocode_core::util::text::limit(&format!("{}\n{}", self.turn.status(), text), 12_000),
         )
     }
     pub(crate) fn ready_for_external(&self, cx: &gpui::App) -> bool {
@@ -389,7 +414,7 @@ impl Conversation {
         )
     }
     pub(crate) fn send_coordinator_report(&mut self, prompt: String, cx: &mut Context<Self>) {
-        if !self.history_ready() || self.stopping {
+        if !self.history_ready() || self.turn.stopping() {
             self.defer_history_action(move |this, cx| this.send_coordinator_report(prompt, cx), cx);
             return;
         }
@@ -403,9 +428,9 @@ impl Conversation {
         self.launch_prompt(prompt, launch, cx);
     }
     pub(super) fn orchestration_card(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if self.orchestration_plan.is_none()
-            && self.orchestration_error.is_none()
-            && self.orchestration_progress.is_none()
+        if self.turn.orchestration_plan().is_none()
+            && self.turn.orchestration_error().is_none()
+            && self.turn.orchestration_progress().is_none()
         {
             return None;
         }
@@ -428,13 +453,14 @@ impl Conversation {
                     .gap_2()
                     .child(icon("share", 16.).text_color(crate::ui::tinted(FUCHSIA_300, 0.8)))
                     .child(
-                        self.orchestration_plan
+                        self.turn
+                            .orchestration_plan()
                             .as_ref()
                             .map(|p| p.title.clone())
                             .unwrap_or_else(|| "Orchestrator".into()),
                     ),
             );
-        if let Some(plan) = &self.orchestration_plan {
+        if let Some(plan) = self.turn.orchestration_plan() {
             card = card
                 .child(
                     div()
@@ -463,7 +489,7 @@ impl Conversation {
                                 ))
                         })),
                 );
-            if self.orchestration_progress.is_none() {
+            if self.turn.orchestration_progress().is_none() {
                 card = card.child(
                     div()
                         .flex()
@@ -473,7 +499,7 @@ impl Conversation {
                                 .bg(content(0.1))
                                 .child("Start agents")
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    if let Some(plan) = this.orchestration_plan.clone() {
+                                    if let Some(plan) = this.turn.orchestration_plan().cloned() {
                                         cx.emit(StartOrchestration(plan));
                                     }
                                 })),
@@ -482,32 +508,32 @@ impl Conversation {
                             tool_pill("dismiss-orchestration", "Dismiss plan")
                                 .child("Dismiss")
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.orchestration_plan = None;
+                                    this.turn.set_orchestration_plan(None);
                                     cx.notify();
                                 })),
                         ),
                 );
             }
         }
-        if let Some(error) = &self.orchestration_error {
+        if let Some(error) = self.turn.orchestration_error() {
             card = card
                 .child(
                     div()
                         .text_color(crate::ui::tinted(crate::ui::WARNING, 0.9))
-                        .child(error.clone()),
+                        .child(error.to_owned()),
                 )
                 .child(
                     tool_pill("dismiss-plan-error", "Dismiss")
                         .child("Dismiss")
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.orchestration_error = None;
+                            this.turn.set_orchestration_error(None);
                             cx.notify();
                         })),
                 );
         }
-        if let Some(progress) = &self.orchestration_progress {
+        if let Some(progress) = self.turn.orchestration_progress() {
             card = card
-                .child(div().text_color(content(0.6)).child(progress.clone()))
+                .child(div().text_color(content(0.6)).child(progress.to_owned()))
                 .child(
                     tool_pill("stop-orchestration", "Stop agents")
                         .child("Stop agents")

@@ -245,7 +245,7 @@ impl Shell {
             return;
         };
         if let Some(session) = self.ensure_session(owner, cx) {
-            self.workspace.project = session.read(cx).summary.cwd.clone();
+            self.workspace.project = session.read(cx).summary().cwd.clone();
         }
         if let Some(monos) = &self.monos {
             monos.update(cx, |m, cx| m.close(cx));

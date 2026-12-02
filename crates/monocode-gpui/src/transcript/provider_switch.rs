@@ -19,7 +19,7 @@ impl TranscriptView {
     }
 
     pub(super) fn provider_separator(&self, start: usize) -> Option<gpui::AnyElement> {
-        if self.mono || self.document || self.source.get(start)?.role != RowRole::User {
+        if !matches!(self.mode, Mode::Chat(_)) || self.source.get(start)?.role != RowRole::User {
             return None;
         }
         let previous = self.source[..start]

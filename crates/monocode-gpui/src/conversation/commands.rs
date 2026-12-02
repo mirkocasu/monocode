@@ -1,20 +1,24 @@
 //! Composer commands are handled before taking a draft or entering the turn queue.
-use super::*;
-use monocode_core::provider::{self, Event, Request};
+use super::{Conversation, SessionChanged, readiness::Blocker};
+use crate::store::locked;
+use gpui::Context;
+use monocode_core::provider::{self, Event, Kind, Request};
 use monocode_core::tool::{ToolCall, ToolState};
 use monocode_core::transcript::Role as RowRole;
 use monocode_core::transcript::Row;
+use std::sync::atomic::Ordering;
 
 impl Conversation {
     /// Returns true when this input belongs to a local command, including failures.
     /// A rejected command keeps its draft and attachments intact.
     pub(super) fn handle_local_command(&mut self, cx: &mut Context<Self>) -> bool {
-        let text = self.input.read(cx).text().trim().to_owned();
+        let text = self.composer.input().read(cx).text().trim().to_owned();
         if text.eq_ignore_ascii_case("/mcp") {
-            if self.input.read(cx).is_composing() {
+            if self.composer.input().read(cx).is_composing() {
                 return true;
             }
-            self.completion
+            self.composer
+                .completion()
                 .update(cx, |completion, cx| completion.open_mcp(cx));
             return true;
         }
@@ -38,14 +42,15 @@ impl Conversation {
     }
 
     fn visualize_command(&mut self, text: &str, request: &str, cx: &mut Context<Self>) {
-        if self.input.read(cx).is_composing() {
+        if self.composer.input().read(cx).is_composing() {
             return;
         }
         if self.blocked_by(
             &[Blocker::Busy, Blocker::Stopping, Blocker::QueuedMessages],
             cx,
         ) {
-            self.status = "Wait for the current turn and queued messages before /visualize.".into();
+            self.turn
+                .set_status("Wait for the current turn and queued messages before /visualize.");
             cx.notify();
             return;
         }
@@ -62,18 +67,20 @@ impl Conversation {
             ],
             cx,
         ) {
-            self.status = "/visualize is not available in this session.".into();
+            self.turn
+                .set_status("/visualize is not available in this session.");
             cx.notify();
             return;
         }
-        let request = self.completion.read(cx).prepare_prompt(request);
-        let attachments = std::mem::take(&mut self.attachments.paths);
+        let request = self.composer.completion().read(cx).prepare_prompt(request);
+        let attachments = self.composer.take_attachment_paths();
         let mut message = self.message(text.to_owned(), attachments, None, cx);
         message.prepared_prompt = Some(monocode_core::visual_bridge::requested_prompt(&request));
-        self.input.update(cx, |input, cx| {
+        self.composer.input().update(cx, |input, cx| {
             input.take(cx);
         });
-        self.completion
+        self.composer
+            .completion()
             .update(cx, |completion, cx| completion.dismiss(cx));
         self.launch_message(message, None, cx);
     }
@@ -98,30 +105,32 @@ impl Conversation {
             return;
         }
         if self.blocked_by(&[Blocker::Busy, Blocker::QueuedMessages], cx) {
-            self.status =
-                "Wait for the current turn and queued messages before compacting context.".into();
+            self.turn.set_status(
+                "Wait for the current turn and queued messages before compacting context.",
+            );
             cx.notify();
             return;
         }
         let kind = Kind::from_id(&self.summary.provider);
         if !provider::supports_compact(kind) {
-            self.status = format!(
+            self.turn.set_status(format!(
                 "Context compaction is not supported by the native {} transport.",
                 kind.label()
-            );
+            ));
             cx.notify();
             return;
         }
         if self.summary.provider_id.is_none() {
-            self.status = "Send a message before compacting this chat.".into();
+            self.turn
+                .set_status("Send a message before compacting this chat.");
             cx.notify();
             return;
         }
-        if self.settings.worktree_removed || self.preparing_worktree || !self.loaded {
+        if self.settings.worktree_removed || self.turn.preparing_worktree() || !self.turn.loaded() {
             return;
         }
         if let Some(reason) = self.store.edit_recovery_reason_cached(self.summary.id) {
-            self.status = reason;
+            self.turn.set_status(reason);
             cx.notify();
             return;
         }
@@ -133,14 +142,12 @@ impl Conversation {
             .is_some_and(|preferences| !preferences.claude_hooks);
         let cwd = self.execution_cwd().to_owned();
         let provider_id = self.summary.provider_id.clone();
-        let model = self.model.clone();
-        self.cancel = Arc::new(AtomicBool::new(false));
-        let cancel = self.cancel.clone();
-        let mut context = self.context.unwrap_or_default();
-        self.busy = true;
-        self.submission_generation = self.submission_generation.wrapping_add(1);
-        let generation = self.submission_generation;
-        self.status = "Compacting context…".into();
+        let model = self.composer.model_cloned();
+        let cancel = self.turn.reset_cancel();
+        let mut context = self.composer.context().unwrap_or_default();
+        self.turn.set_busy(true);
+        let generation = self.turn.bump_submission_generation();
+        self.turn.set_status("Compacting context…");
         let compact_start = self.transcript.read(cx).source_rows().len();
         let mut compact_tool = ToolCall::new(
             &format!(
@@ -160,7 +167,7 @@ impl Conversation {
             view.run_tool_outside_turn(&compact_tool.id);
             view.patch(compact_start, vec![compact_row.clone()], cx);
         });
-        let compact_draft = self.input.read(cx).text().clone();
+        let compact_draft = self.composer.input().read(cx).text().clone();
         let clear_command = compact_draft.trim().eq_ignore_ascii_case("/compact");
         let store = self.store.clone();
         let session = self.summary.id;
@@ -168,7 +175,8 @@ impl Conversation {
         let source_account = self.settings.account.id.clone();
         let persist_provider = source_provider.clone();
         let persist_account = source_account.clone();
-        self.completion
+        self.composer
+            .completion()
             .update(cx, |completion, cx| completion.dismiss(cx));
         let work = cx.background_executor().spawn(async move {
             let mut commands = None;
@@ -231,28 +239,29 @@ impl Conversation {
         cx.spawn(async move |this, cx| {
             let (result, context, commands, compact_row) = work.await;
             let _ = this.update(cx, |this, cx| {
-                if this.submission_generation != generation {
+                if this.turn.submission_generation() != generation {
                     return;
                 }
-                this.busy = false;
-                this.stopping = false;
+                this.turn.set_busy(false);
+                this.turn.set_stopping(false);
                 this.transcript.update(cx, |view, cx| {
                     view.patch(compact_start, vec![compact_row], cx);
                 });
                 let source_selected = this.summary.provider == source_provider
                     && this.settings.account.id == source_account;
                 if let Some(commands) = commands.filter(|_| source_selected) {
-                    this.completion.update(cx, |completion, cx| {
+                    this.composer.completion().update(cx, |completion, cx| {
                         completion.set_native_commands(commands, cx)
                     });
                 }
                 if source_selected {
-                    this.context = Some(context);
+                    this.composer.set_context(Some(context));
                 }
-                this.status = match result {
+                this.turn.set_status(match result {
                     Ok(()) => {
-                        if clear_command && *this.input.read(cx).text() == compact_draft {
-                            this.input.update(cx, |input, cx| {
+                        if clear_command && *this.composer.input().read(cx).text() == compact_draft
+                        {
+                            this.composer.input().update(cx, |input, cx| {
                                 input.take(cx);
                             });
                         }
@@ -260,7 +269,7 @@ impl Conversation {
                     }
                     Err(error) if monocode_core::provider::is_stopped(&error) => "Ready".into(),
                     Err(error) => error,
-                };
+                });
                 if this.is_ready() {
                     this.run_history_actions(cx);
                     this.pump_follow_ups(cx);
@@ -276,10 +285,11 @@ impl Conversation {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use gpui::TestAppContext;
+    use super::Conversation;
+    use crate::{input, store::Database};
+    use gpui::{TestAppContext, prelude::*};
     use monocode_core::store::Store;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     #[gpui::test]
     fn visualize_command_preserves_rejected_drafts_and_starts_an_explicit_turn(
@@ -294,7 +304,7 @@ mod tests {
             cx.open_window(Default::default(), |_, cx| {
                 cx.new(|cx| {
                     let mut view = Conversation::new(summary, Database::new(store), cx);
-                    view.loaded = true;
+                    view.turn.set_loaded(true);
                     view.summary.has_messages = true;
                     view
                 })
@@ -305,28 +315,31 @@ mod tests {
         window
             .update(visual, |view, _, cx| {
                 for text in ["/visualizer", "Explain /visualize", "> /visualize"] {
-                    view.input
+                    view.composer
+                        .input()
                         .update(cx, |input, cx| input.set_text(text.into(), cx));
                     assert!(!view.handle_local_command(cx));
                 }
-                view.busy = true;
-                view.attachments.paths = vec![PathBuf::from("/tmp/visual-context.txt")];
-                view.input
+                view.turn.set_busy(true);
+                view.composer.attachments_mut().paths =
+                    vec![PathBuf::from("/tmp/visual-context.txt")];
+                view.composer
+                    .input()
                     .update(cx, |input, cx| input.set_text("/visualize".into(), cx));
                 view.send(cx);
-                assert!(view.follow_ups.state.messages.is_empty());
-                assert_eq!(view.input.read(cx).text(), "/visualize");
-                assert_eq!(view.attachments.paths.len(), 1);
-                assert!(view.status.contains("Wait for the current turn"));
+                assert!(view.follow_ups.is_empty());
+                assert_eq!(view.composer.input().read(cx).text(), "/visualize");
+                assert_eq!(view.composer.attachments().paths.len(), 1);
+                assert!(view.turn.status().contains("Wait for the current turn"));
 
-                view.busy = false;
-                view.attachments.paths.clear();
-                view.input.update(cx, |input, cx| {
+                view.turn.set_busy(false);
+                view.composer.attachments_mut().paths.clear();
+                view.composer.input().update(cx, |input, cx| {
                     input.set_text("/Visualize Compare the two approaches".into(), cx)
                 });
                 view.send(cx);
-                assert!(view.busy);
-                assert!(view.input.read(cx).text().is_empty());
+                assert!(view.turn.busy());
+                assert!(view.composer.input().read(cx).text().is_empty());
                 let rows = view.transcript.read(cx).source_rows();
                 assert_eq!(
                     rows.iter()

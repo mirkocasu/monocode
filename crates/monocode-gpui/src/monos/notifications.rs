@@ -34,7 +34,7 @@ impl Monos {
         self.chats
             .values()
             .chain(self.running.values().map(|run| &run.view))
-            .filter(|view| seen.insert(view.read(cx).summary.id))
+            .filter(|view| seen.insert(view.read(cx).summary().id))
             .cloned()
             .collect()
     }
@@ -49,13 +49,13 @@ impl Monos {
         if self.settings.is_some() {
             return None;
         }
-        self.chat().map(|chat| chat.read(cx).summary.id)
+        self.chat().map(|chat| chat.read(cx).summary().id)
     }
     pub(crate) fn notification_entity(&self, id: i64, cx: &App) -> Option<Entity<Conversation>> {
         self.chats
             .values()
             .chain(self.running.values().map(|run| &run.view))
-            .find(|view| view.read(cx).summary.id == id)
+            .find(|view| view.read(cx).summary().id == id)
             .cloned()
     }
     /// Main Mono chats stay in their workspace. A habit run has no dedicated

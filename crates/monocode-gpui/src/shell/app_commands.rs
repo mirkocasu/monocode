@@ -95,7 +95,7 @@ impl Shell {
                                 summary.archived = true;
                             }
                             if let Some(view) = this.sessions.get(&id) {
-                                view.update(cx, |v, _| v.summary.archived = true);
+                                view.update(cx, |v, _| v.set_archived(true));
                             }
                             this.refresh_session_mark(id, cx);
                             if this.workspace.tab_of(id).is_some() {
@@ -127,22 +127,22 @@ impl Shell {
             .sessions
             .get(&call.session)
             .map(|v| v.read(cx))
-            .filter(|v| v.settings.operator_enabled)
+            .filter(|v| v.settings().operator_enabled)
             .ok_or("Operator is not enabled for this thread.")?;
-        if is_remote_path(&caller.summary.cwd) {
+        if is_remote_path(&caller.summary().cwd) {
             return Err("Operator is not available on remote projects".into());
         }
         if call
             .input
             .get("project")
             .and_then(Value::as_str)
-            .is_some_and(|p| !same_project(p, &caller.summary.cwd))
+            .is_some_and(|p| !same_project(p, &caller.summary().cwd))
         {
             return Err("Operator can only access this thread's project.".into());
         }
-        if (caller.app_read_only
-            || caller.settings.plan
-            || caller.settings.access == monocode_core::agent::AccessMode::ReadOnly)
+        if (caller.app_read_only()
+            || caller.settings().plan
+            || caller.settings().access == monocode_core::agent::AccessMode::ReadOnly)
             && !api::read_only(&call.action)
         {
             return Err("This thread's access policy allows read-only app actions.".into());
@@ -256,10 +256,10 @@ impl Shell {
                 }
                 let live = self.sessions.get(id).map(|v| v.read(cx));
                 let model = live
-                    .and_then(|v| v.settings.model.clone())
+                    .and_then(|v| v.settings().model.clone())
                     .or_else(|| self.session_details.get(id).and_then(|m| m.model.clone()));
                 let has_draft = live
-                    .is_some_and(|v| v.has_saved_draft() || !v.input.read(cx).text().is_empty())
+                    .is_some_and(|v| v.has_saved_draft() || !v.input().read(cx).text().is_empty())
                     || self.draft_sessions.contains(id);
                 Some(json!({
                     "id": id,
@@ -285,9 +285,9 @@ impl Shell {
             return;
         };
         let caller = self.sessions[&call.session].read(cx);
-        let project = caller.summary.cwd.clone();
-        let provider = caller.summary.provider.clone();
-        let inherited = caller.settings.clone();
+        let project = caller.summary().cwd.clone();
+        let provider = caller.summary().provider.clone();
+        let inherited = caller.settings().clone();
         let input = call.input.clone();
         let name = call.action.clone();
         let result: Result<Value, String> = match act {
@@ -473,7 +473,7 @@ impl Shell {
                                                 v.save_app_draft(prompt, cx)
                                             } else {
                                                 v.install_transfer(
-                                                    v.settings.clone(),
+                                                    v.settings().clone(),
                                                     Some(prompt),
                                                     cx,
                                                 )

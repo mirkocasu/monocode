@@ -1,14 +1,23 @@
 //! Folds one beat's update from a turn's worker into the conversation.
-use super::*;
+use super::{Conversation, Run, SessionChanged, WAITING_FOR_ANSWER};
+use crate::{
+    pickers::{model_display_name, model_name},
+    runtime::{End, Update},
+};
+use gpui::{Context, SharedString, prelude::*};
+use monocode_core::{
+    agent::{Control, Decision, Landing},
+    provider::Kind,
+};
 
 impl Conversation {
     pub(super) fn apply_update(&mut self, update: Update, run: &mut Run, cx: &mut Context<Self>) {
         let this = self;
-        if this.submission_generation != run.generation {
+        if this.turn.submission_generation() != run.generation {
             return;
         }
         let finished = update.finished();
-        let stopping = this.stopping;
+        let stopping = this.turn.stopping();
         // The final update settles accepted rows and storage.
         // Ignore streaming notifications after the user stops.
         if stopping && !finished {
@@ -19,11 +28,14 @@ impl Conversation {
         // Rows, turn ids and metrics go to the transcript, which redraws on
         // its own; anything else may show in the composer or the chrome.
         let composer_changed = !carries_only_transcript(&update);
-        let (status, sending) = (this.status.clone(), this.follow_ups.sending.clone());
+        let (status, sending) = (
+            this.turn.status().to_owned(),
+            this.follow_ups.sending_id().map(str::to_owned),
+        );
         if let Some(cwd) = update.worktree_cwd
             && (this.settings.worktree_cwd.as_ref() != Some(&cwd) || this.settings.new_worktree)
         {
-            this.preparing_worktree = false;
+            this.turn.set_preparing_worktree(false);
             this.settings.worktree_cwd = Some(cwd);
             this.settings.new_worktree = false;
             this.save_settings(cx);
@@ -38,14 +50,14 @@ impl Conversation {
             cx.emit(SessionChanged);
         }
         if let Some(commands) = update.commands.filter(|_| source_selected) {
-            this.completion.update(cx, |completion, cx| {
+            this.composer.completion().update(cx, |completion, cx| {
                 completion.set_native_commands(commands, cx)
             });
         }
         let needed_approval = this.needs_approval();
         let incoming_notification_input =
             !stopping && (!update.approvals.is_empty() || !update.questions.is_empty());
-        let mono_queue_changed = this.mono.is_some()
+        let mono_queue_changed = this.mono.is_active()
             && (update.turn_ready
                 || update.delivered.is_some()
                 || !update.follow_up_delivered.is_empty()
@@ -87,7 +99,7 @@ impl Conversation {
             ) {
                 Landing::Outgoing(pending) => pending.model = Some(model),
                 Landing::Selected => {
-                    this.model = Some(model.clone());
+                    this.composer.set_model(Some(model.clone()));
                     this.settings.model = Some(model);
                 }
                 Landing::Elsewhere => {}
@@ -108,7 +120,8 @@ impl Conversation {
         if let Some(model) = update.model {
             run.model_id = Some(model.clone());
             let name: SharedString = this
-                .catalog
+                .accounts
+                .catalog()
                 .iter()
                 .find(|entry| source_selected && entry.id == model)
                 .map(|entry| {
@@ -121,52 +134,52 @@ impl Conversation {
                 })
                 .unwrap_or_else(|| model_name(Kind::from_id(&run.source_provider), Some(&model)));
             if source_selected {
-                this.resolved_model = Some(model);
+                this.composer.set_resolved_model(Some(model));
             }
             this.transcript
                 .update(cx, |v, _| v.identity(&run.source_provider, &name));
         }
         if let Some(context) = update.context.filter(|_| source_selected) {
-            this.context = Some(context);
+            this.composer.set_context(Some(context));
         }
         if let Some(metrics) = update.metrics {
             this.transcript.update(cx, |v, _| v.metrics(metrics));
         }
         if update.turn_ready && !stopping {
-            this.follow_ups.ready = true;
+            this.follow_ups.set_ready(true);
         }
         for id in update.follow_up_delivered {
-            if this.mono.is_some() {
+            if this.mono.is_active() {
                 this.mono_message_delivered(id, cx);
             } else {
                 this.follow_up_delivered(&id, cx);
             }
         }
         for (id, error) in update.follow_up_errors {
-            if this.mono.is_some() {
+            if this.mono.is_active() {
                 this.mono_message_failed(id, error);
             } else {
                 this.fail_follow_up(&id, error, cx);
             }
         }
         if let Some(id) = update.delivered {
-            if this.mono.is_some() {
+            if this.mono.is_active() {
                 this.mono_message_delivered(id, cx);
             } else {
                 this.follow_up_delivered(&id, cx);
             }
         }
         if !stopping || finished {
-            this.status = update.status;
+            this.turn.set_status(update.status);
         }
         if let Some(tasks) = update.background.filter(|_| !stopping) {
             this.set_background(tasks, cx);
         }
         if !stopping {
-            this.approvals.extend(update.approvals);
+            this.turn.extend_approvals(update.approvals);
         }
         for id in update.approvals_resolved {
-            this.approvals.retain(|approval| approval.id != id);
+            this.turn.retain_approvals(|approval| approval.id != id);
         }
         for id in update.questions_resolved {
             this.dismiss_questions(|card, cx| card.read(cx).id() == id, cx);
@@ -175,9 +188,9 @@ impl Conversation {
             let card = cx.new(|cx| crate::questions::QuestionCard::new(request, cx));
             let events = cx.subscribe(&card, |this, _, reply: &crate::questions::Answered, cx| {
                 if this
-                    .questions
-                    .front()
-                    .is_none_or(|(card, _)| card.read(cx).id() != reply.id)
+                    .turn
+                    .front_question()
+                    .is_none_or(|card| card.read(cx).id() != reply.id)
                 {
                     return;
                 }
@@ -186,7 +199,7 @@ impl Conversation {
                     .answers
                     .clone()
                     .map_or(Decision::Deny, Decision::Answer);
-                if this.controls.as_ref().is_none_or(|controls| {
+                if this.turn.controls().is_none_or(|controls| {
                     controls
                         .send(Control {
                             id: reply.id.clone(),
@@ -194,14 +207,15 @@ impl Conversation {
                         })
                         .is_err()
                 }) {
-                    this.status = "The provider is no longer waiting for this answer".into();
+                    this.turn
+                        .set_status("The provider is no longer waiting for this answer");
                     cx.notify();
                     return;
                 }
-                if let Some((card, _)) = this.questions.pop_front() {
-                    this.question_overlay.release(card, cx);
+                if let Some(card) = this.turn.pop_question() {
+                    this.turn.release_question_overlay(card, cx);
                 }
-                this.status = this.turn_status().into();
+                this.turn.set_status(this.turn_status());
                 if before != this.needs_approval() {
                     cx.emit(SessionChanged);
                 }
@@ -210,7 +224,7 @@ impl Conversation {
             let keep_open = cx.subscribe(
                 &card,
                 |this, _, request: &crate::questions::KeptOpen, cx| {
-                    if let Some(controls) = &this.controls {
+                    if let Some(controls) = this.turn.controls() {
                         let _ = controls.send(Control {
                             id: request.id.clone(),
                             decision: Decision::KeepOpen,
@@ -220,25 +234,22 @@ impl Conversation {
                     cx.notify();
                 },
             );
-            this.questions.push_back((card, vec![events, keep_open]));
-            this.status = WAITING_FOR_ANSWER.into();
+            this.turn.push_question(card, vec![events, keep_open]);
+            this.turn.set_status(WAITING_FOR_ANSWER);
         }
         if !finished && let Some(waiting) = this.waiting_status() {
-            this.status = waiting.into();
+            this.turn.set_status(waiting);
         }
         if finished {
             if this.is_remote() {
-                this.remote_state.refreshing = false;
+                this.remote_state.finish_refresh();
             }
             this.summary.updated_at = monocode_core::time::now_ms();
-            this.busy = false;
-            this.delivering = None;
-            this.stopping = false;
+            this.turn.finish_turn();
             this.clear_background();
             if this.is_remote() {
                 this.refresh_remote_snapshot(cx);
             }
-            this.preparing_worktree = false;
             if !stopping && let Some(limit) = update.usage_limit {
                 this.settings.usage_limit = Some(limit);
             }
@@ -247,47 +258,35 @@ impl Conversation {
             }
             this.review
                 .update(cx, |review, cx| review.set_busy(false, cx));
-            this.follow_ups.ready = false;
-            if this.follow_ups.resuming {
-                this.follow_ups.resuming = false;
-                if !stopping && update.end == Some(End::Ready) {
-                    this.follow_ups.state.paused = false;
-                    for message in &mut this.follow_ups.state.messages {
-                        message.error = None;
-                    }
-                    this.save_follow_ups(cx);
-                }
+            if this
+                .follow_ups
+                .finish_turn_resume(!stopping && update.end == Some(End::Ready))
+            {
+                this.save_follow_ups(cx);
             }
-            if let Some(id) = this.follow_ups.sending.clone() {
+            if let Some(id) = this.follow_ups.sending_id().map(str::to_owned) {
                 this.fail_follow_up(
                     &id,
                     "The turn ended before this message was accepted".into(),
                     cx,
                 );
             }
-            if update.end != Some(End::Ready) && !this.follow_ups.state.messages.is_empty() {
-                this.follow_ups.state.paused = true;
+            if update.end != Some(End::Ready) && this.follow_ups.pause_if_non_empty() {
                 this.save_follow_ups(cx);
             }
-            this.approvals.clear();
             this.dismiss_questions(|_, _| true, cx);
-            this.controls = None;
             this.transcript.update(cx, |v, cx| v.streaming(false, cx));
             let model_id = run.model_id.clone();
-            this.transcript.update(cx, |view, _| {
-                if let Some(turn) = view.active_turn()
-                    && let Some(info) = view.turns.get_mut(&turn)
-                {
-                    info.model_id = model_id;
-                }
-            });
+            this.transcript
+                .update(cx, |view, _| view.set_active_turn_model_id(model_id));
             if stopping {
-                this.planning_orchestration = false;
-                this.orchestration_progress = None;
+                this.turn.set_planning_orchestration(false);
+                this.turn.set_orchestration_progress(None);
             } else {
                 this.finish_orchestration_plan(cx);
             }
-            this.receipts = this.transcript.read(cx).window_turns();
+            this.turn
+                .set_receipts(this.transcript.read(cx).window_turns());
             this.save_settings(cx);
             this.refresh_git(cx);
             this.run_history_actions(cx);
@@ -300,7 +299,10 @@ impl Conversation {
             cx.emit(SessionChanged);
         }
         this.pump_follow_ups(cx);
-        if composer_changed || this.status != status || this.follow_ups.sending != sending {
+        if composer_changed
+            || this.turn.status() != status
+            || this.follow_ups.sending_id() != sending.as_deref()
+        {
             cx.notify();
         }
     }
