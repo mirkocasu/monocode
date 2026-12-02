@@ -575,18 +575,6 @@ impl Shell {
         self.invalidate_chrome(cx);
         cx.notify();
     }
-    /// Dock, pane and title-bar terminals all keep a shell in their folder.
-    fn terminal_inside(&self, path: &str, cx: &App) -> bool {
-        use monocode_core::files::is_equal_or_inside;
-        self.terminals
-            .values()
-            .chain(self.terminal_pane_views.values())
-            .any(|t| is_equal_or_inside(&t.read(cx).cwd, path))
-            || self
-                .workspace
-                .terminal_panes()
-                .any(|(_, pane)| is_equal_or_inside(&pane.cwd, path))
-    }
     fn any_busy(&self, ids: &[i64], cx: &App) -> bool {
         ids.iter().any(|id| {
             self.sessions
@@ -792,7 +780,6 @@ mod tests {
         let (window, owner, _) = window(cx);
         let pane = window
             .update(cx, |shell, _, cx| {
-                let terminal = shell.spawn_terminal(tree.clone(), cx);
                 let pane = shell.workspace.next_pane_id();
                 shell.workspace.insert_terminal_pane_for_test(
                     pane,
@@ -801,7 +788,6 @@ mod tests {
                         cwd: tree.clone(),
                     },
                 );
-                shell.terminal_pane_views.insert(pane, terminal);
                 shell.remove_settings_worktree(project.clone(), tree.clone(), false, cx);
                 pane
             })
@@ -812,7 +798,6 @@ mod tests {
         window
             .update(cx, |shell, _, cx| {
                 shell.workspace.remove_terminal_pane(pane);
-                shell.terminal_pane_views.remove(&pane);
                 shell.remove_settings_worktree(project.clone(), tree.clone(), false, cx);
             })
             .unwrap();

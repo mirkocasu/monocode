@@ -63,8 +63,7 @@ impl Shell {
             });
         let reveal = self.workspace.preferences.action_opens_terminal;
         // The right panel shows the terminal instead of the dock.
-        let in_panel = self.terminal_in_panel(cx);
-        let viewport = (self.viewport_width, self.viewport_height);
+        let in_panel = self.terminal_placement(cx) == terminals::Placement::Panel;
         let was_open = self
             .workspace
             .dock(&project)
@@ -82,14 +81,8 @@ impl Shell {
             None => {
                 let cwd = self.terminal_cwd(cx);
                 // Opening shows the dock when reveal applies; a background run keeps it as it was.
-                let id = self.workspace.dock_add_terminal(
-                    &project,
-                    cwd.clone(),
-                    viewport,
-                    (reveal && !in_panel) || was_open,
-                );
-                let terminal = self.spawn_terminal(cwd, cx);
-                self.terminals.insert(id, terminal.clone());
+                let open = (reveal && !in_panel) || was_open;
+                let terminal = self.add_dock_terminal(&project, cwd, open, cx);
                 self.action_terminals.insert(key, terminal.downgrade());
                 terminal
             }
@@ -98,9 +91,7 @@ impl Shell {
         if reveal && in_panel {
             self.show_panel_terminal(window, cx);
         } else if reveal {
-            if let Some(dock) = self.workspace.dock(&project) {
-                self.dock_tab_scroll.scroll_to_item(dock.active_index());
-            }
+            self.reveal_dock_tab(&project);
             if !was_open {
                 self.slide_dock(true, cx);
             }

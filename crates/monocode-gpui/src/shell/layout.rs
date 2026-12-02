@@ -155,10 +155,7 @@ impl Shell {
         cfg!(target_os = "macos")
             && self.workspace.classic_layout
             && !self.workspace.project_rail_open
-            && self.settings.is_none()
-            && !self.app_view_open()
-            && !self.search_page()
-            && !self.mono_active(cx)
+            && !self.workspace_covered(cx)
     }
     /// Switch navigation layouts without changing the new layout's frame style.
     pub(super) fn toggle_layout(&mut self, cx: &mut Context<Self>) {
@@ -548,10 +545,7 @@ impl Shell {
         6. + tabs + self.diff_stat_room(cx) + CORNER_BUTTONS_WIDTH + 12. + controls
     }
     fn corner_tabs_shown(&self) -> bool {
-        self.workspace.right_panel_open
-            && !self.app_view_open()
-            && self.settings.is_none()
-            && !self.search_page()
+        self.workspace.right_panel_open && !self.page_open()
     }
     /// Classic: the panel toggle holds the corner while Explorer, Terminal (when
     /// it lives in the panel) and History start at the panel's left edge. The
@@ -590,7 +584,7 @@ impl Shell {
             ),
             ("right-panel-history", "History", "clock", RightTab::Graph),
         ];
-        if self.terminal_in_panel(cx) {
+        if self.terminal_placement(cx) == super::terminals::Placement::Panel {
             tabs.insert(
                 1,
                 (
@@ -829,8 +823,8 @@ impl Shell {
                 d.children(pressure)
                     .when(between, |d| {
                         d.child(
-                            super::terminal_dock::footer_separator()
-                                .mr(px(super::terminal_dock::FOOTER_GAP + 3.))
+                            super::terminals::footer_separator()
+                                .mr(px(super::terminals::FOOTER_GAP + 3.))
                                 .when(!self.workspace.boxy_layout(), |d| d.mb(px(2.))),
                         )
                     })
@@ -850,9 +844,9 @@ impl Shell {
                 .flex_shrink_0()
                 .map(|d| match (classic, alone) {
                     (true, true) => d,
-                    (true, false) => d.mr(px(super::terminal_dock::FOOTER_GAP)),
+                    (true, false) => d.mr(px(super::terminals::FOOTER_GAP)),
                     (false, true) => d.mr(px(6.)).pb(px(2.)),
-                    (false, false) => d.mr(px(super::terminal_dock::FOOTER_GAP)).pb(px(2.)),
+                    (false, false) => d.mr(px(super::terminals::FOOTER_GAP)).pb(px(2.)),
                 })
                 .child(self.resources.clone())
                 .into_any_element(),

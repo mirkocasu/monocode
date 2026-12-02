@@ -20,6 +20,7 @@ pub(crate) mod new_chat_choice;
 mod new_chat_choice_tests;
 mod notifications;
 mod orchestration;
+mod overlays;
 mod pinned_tabs;
 mod project_rail;
 mod project_removal;
@@ -42,15 +43,14 @@ mod sidebar_list;
 mod sidebar_peek;
 mod space_reorder;
 mod sync;
-mod terminal_dock;
-mod terminal_panes;
+mod terminals;
 use crate::tab_tile::{provider_glyph, title_tab_plate};
 use crate::ui::AnchorSlot;
 use crate::ui::MOD;
 use crate::ui::{DismissMenu, client_controls_width, corner_controls_width, titlebar_drag_area};
 use crate::ui::{icon, icon_button, icon_button_enabled, provider_icon};
 use monocode_core::util::paths::is_remote_path;
-use terminal_panes::terminal_drag_ghost;
+use terminals::{Placement, terminal_drag_ghost};
 mod title_tabs;
 mod worktrees;
 
@@ -717,30 +717,11 @@ pub(crate) struct Shell {
     pane_sash: Option<SashDrag>,
     pane_motion: Option<PaneMotion>,
     skip_session_click: bool,
-    /// Live terminals of each project's dock, keyed by `DockTerminalId`.
-    terminals: HashMap<crate::workspace::DockTerminalId, Entity<Terminal>>,
-    /// The project, app view and terminals the docks last showed, see
-    /// `with_dock`.
-    terminals_shown: Option<(String, bool, Vec<gpui::EntityId>)>,
-    /// Live shells of `workspace.terminal_panes`, spawned when first shown.
-    terminal_pane_views: HashMap<i64, Entity<Terminal>>,
-    /// A project's dock sliding open (toward 1) or shut (toward 0).
-    dock_slide: Option<(String, PaneSlide)>,
-    dock_resize: Option<(f32, f32)>,
-    dock_hover: Option<usize>,
-    /// Tab animations for the dock's terminals, with each tab's last title.
-    dock_tab_motion: crate::motion::tab_strip::TabMotion<gpui::EntityId, SharedString>,
-    dock_drag: Option<terminal_dock::DockTabDrag>,
+    terminals: terminals::Terminals,
     /// The right panel's drawn width this frame, 0 while it is hidden.
     right_drawn: f32,
     /// Classic: the corner tab opening out and the one folding away.
     corner_reveal: Option<crate::project_tabs::TabReveal>,
-    dock_shifts: Shifts<gpui::EntityId>,
-    dock_skip_click: bool,
-    dock_tab_scroll: ScrollHandle,
-    move_terminal_anchor: AnchorSlot,
-    terminal_chip_anchor: AnchorSlot,
-    live_mark: Option<Entity<terminal_dock::LiveMark>>,
     /// The sidebar collapsed itself to make room; it returns with the room.
     sidebar_auto_hidden: bool,
     /// The room the sidebar was last fitted to; a change refits it.
@@ -1066,22 +1047,9 @@ impl Shell {
             skip_session_click: false,
             sidebar_auto_hidden: false,
             sidebar_fitted_room: None,
-            terminals: HashMap::new(),
-            terminals_shown: None,
-            terminal_pane_views: HashMap::new(),
-            dock_slide: None,
-            dock_resize: None,
-            dock_hover: None,
-            dock_tab_motion: Default::default(),
-            dock_drag: None,
+            terminals: Default::default(),
             right_drawn: 0.,
             corner_reveal: None,
-            dock_shifts: Shifts::default(),
-            dock_skip_click: false,
-            dock_tab_scroll: ScrollHandle::new(),
-            move_terminal_anchor: AnchorSlot::default(),
-            terminal_chip_anchor: AnchorSlot::default(),
-            live_mark: None,
             viewport_width: 1200.,
             viewport_height: 800.,
             observations: vec![
@@ -1235,24 +1203,14 @@ impl Shell {
         }
         // Every pane of the active tab is on screen, not just the focused one.
         let mut shown: HashSet<i64> = match self.workspace.active_tab() {
-            Some(tab)
-                if !self.app_view_open()
-                    && self.settings.is_none()
-                    && !self.search_page()
-                    && !self.mono_active(cx) =>
-            {
+            Some(tab) if !self.workspace_covered(cx) => {
                 self.workspace.iter_tab_leaf_ids(tab).collect()
             }
             _ => HashSet::new(),
         };
         // A session opened in the Mono details panel is on screen too. Left
         // out, it was trimmed as inactive and the panel showed it empty.
-        if self.mono_active(cx)
-            && self.workspace.right_panel_open
-            && !self.app_view_open()
-            && self.settings.is_none()
-            && !self.search_page()
-        {
+        if self.mono_active(cx) && self.workspace.right_panel_open && !self.page_open() {
             shown.extend(
                 self.monos
                     .as_ref()
@@ -1685,9 +1643,7 @@ impl Shell {
     fn right_panel_shown(&self, cx: &App) -> bool {
         (self.workspace.right_panel_open || self.right_slide.is_some())
             && (!self.workspace.classic_layout || self.mono_active(cx))
-            && !self.app_view_open()
-            && self.settings.is_none()
-            && !self.search_page()
+            && !self.page_open()
             && (self.mono_active(cx) || self.git.read(cx).available())
     }
     fn sync_right_panel(&mut self, cx: &mut Context<Self>) {
@@ -1695,9 +1651,7 @@ impl Shell {
         let shown = !self.mono_active(cx)
             && !self.workspace.classic_layout
             && self.workspace.right_panel_open
-            && !self.app_view_open()
-            && self.settings.is_none()
-            && !self.search_page()
+            && !self.page_open()
             && !opening;
         if let Some(panel) = &self.right_panel {
             let sidebar_tab = (self.workspace.classic_layout
@@ -1706,7 +1660,7 @@ impl Shell {
                 && self.settings.is_none())
             .then(|| self.classic_sidebar_tab.tool_tab())
             .flatten();
-            let terminal_tab = self.terminal_in_panel(cx);
+            let terminal_tab = self.terminal_placement(cx) == Placement::Panel;
             panel.update(cx, |p, cx| {
                 p.set_shown(shown, cx);
                 p.set_sidebar_tab(sidebar_tab, cx);
@@ -1812,7 +1766,7 @@ impl Shell {
             self.workspace.right_panel_tabs().to_vec(),
             self.workspace.changes_view,
         );
-        let terminal_tab = self.terminal_in_panel(cx);
+        let terminal_tab = self.terminal_placement(cx) == Placement::Panel;
         let panel = cx.new(|cx| {
             let mut panel = RightPanel::new(git, tab, order, window, cx);
             panel.set_terminal_tab(terminal_tab, cx);
@@ -2791,7 +2745,7 @@ impl Shell {
             || self.right_resize.is_some()
             || self.review_drag
             || self.pane_sash.is_some()
-            || self.dock_resize.is_some()
+            || self.terminals.resizing()
             || self.project_resize.is_some()
         {
             return;
@@ -2815,449 +2769,6 @@ impl Shell {
                 }
             });
         });
-    }
-    /// newTerminalCwd: the focused session's worktree, else its folder, else
-    /// the project.
-    fn terminal_cwd(&self, cx: &App) -> String {
-        self.active_session()
-            .and_then(|id| self.sessions.view(id))
-            .map(|view| {
-                let view = view.read(cx);
-                view.settings()
-                    .worktree_cwd
-                    .clone()
-                    .unwrap_or_else(|| view.summary().cwd.clone())
-            })
-            .unwrap_or_else(|| self.working_copy().to_owned())
-    }
-    fn spawn_terminal(&mut self, cwd: String, cx: &mut Context<Self>) -> Entity<Terminal> {
-        let terminal = cx.new(|cx| Terminal::new(cwd, cx));
-        self.observations
-            .push(cx.subscribe(&terminal, |_, _, _: &TerminalEvent, cx| cx.notify()));
-        terminal
-    }
-    /// A restored dock reopens its tabs as fresh shells once it is shown.
-    fn ensure_terminals(&mut self, project: &str, cx: &mut Context<Self>) {
-        if is_remote_path(project) {
-            return;
-        }
-        let Some(entries) = self
-            .workspace
-            .dock(project)
-            .map(|dock| dock.entries().to_vec())
-        else {
-            return;
-        };
-        for entry in entries {
-            if !self.terminals.contains_key(&entry.id) {
-                let terminal = self.spawn_terminal(entry.cwd, cx);
-                self.terminals.insert(entry.id, terminal);
-            }
-        }
-    }
-    /// The focused terminal of the current project's dock.
-    fn dock_focused(&self, window: &Window, cx: &App) -> Option<usize> {
-        self.workspace
-            .dock(&self.workspace.project)?
-            .entries()
-            .iter()
-            .position(|entry| {
-                self.terminals
-                    .get(&entry.id)
-                    .is_some_and(|t| t.focus_handle(cx).contains_focused(window, cx))
-            })
-    }
-    fn focus_terminal(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(terminal) = self.active_dock_terminal(&self.workspace.project) {
-            let focus = terminal.focus_handle(cx);
-            window.focus(&focus, cx);
-        }
-    }
-    fn slide_dock(&mut self, open: bool, cx: &mut Context<Self>) {
-        let project = self.workspace.project.clone();
-        let Some(size) = self.workspace.dock(&project).map(|d| d.size()) else {
-            return;
-        };
-        if cx.reduce_motion() {
-            self.dock_slide = None;
-            return;
-        }
-        let to = if open { 1. } else { 0. };
-        let previous = self
-            .dock_slide
-            .take()
-            .filter(|(p, _)| *p == project)
-            .map(|(_, slide)| slide);
-        self.dock_slide = Some((
-            project.clone(),
-            PaneSlide::toward(previous, 1. - to, to, size, crate::motion::now(cx)),
-        ));
-    }
-    /// Terminal: New (cmd-`): another terminal in the project's dock, which
-    /// opens if it was hidden.
-    fn new_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if is_remote_path(&self.workspace.project) {
-            self.error = Some("Terminals are not available on remote projects.".into());
-            cx.notify();
-            return;
-        }
-        if self.app_view_open() {
-            return;
-        }
-        let project = self.workspace.project.clone();
-        let cwd = self.terminal_cwd(cx);
-        let was_open = self
-            .workspace
-            .dock(&project)
-            .is_some_and(|d| d.open && !d.is_empty());
-        self.ensure_terminals(&project, cx);
-        let viewport = (self.viewport_width, self.viewport_height);
-        let in_panel = self.terminal_in_panel(cx);
-        let id = self
-            .workspace
-            .dock_add_terminal(&project, cwd.clone(), viewport, !in_panel);
-        let active = self
-            .workspace
-            .dock(&project)
-            .map_or(0, |dock| dock.active_index());
-        self.dock_tab_scroll.scroll_to_item(active);
-        let terminal = self.spawn_terminal(cwd, cx);
-        self.terminals.insert(id, terminal);
-        if in_panel {
-            self.show_panel_terminal(window, cx);
-            self.save(cx);
-            return;
-        }
-        if !was_open {
-            self.slide_dock(true, cx);
-        }
-        self.focus_terminal(window, cx);
-        self.fit_sidebar(cx);
-        self.save(cx);
-        cx.notify();
-    }
-    /// Terminal: Toggle (cmd-j).
-    fn toggle_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if is_remote_path(&self.workspace.project) {
-            self.error = Some("Terminals are not available on remote projects.".into());
-            cx.notify();
-            return;
-        }
-        if self.terminal_in_panel(cx) {
-            if self.panel_terminal_shown(cx) {
-                self.set_right_panel_open(false, window, cx);
-            } else {
-                self.show_panel_terminal(window, cx);
-            }
-            return;
-        }
-        let project = self.workspace.project.clone();
-        let Some(open) = self
-            .workspace
-            .dock(&project)
-            .filter(|d| !d.is_empty())
-            .map(|d| !d.open)
-        else {
-            self.new_terminal(window, cx);
-            return;
-        };
-        self.workspace.dock_set_open(&project, open);
-        self.slide_dock(open, cx);
-        if open {
-            self.ensure_terminals(&project, cx);
-            self.focus_terminal(window, cx);
-        } else if self.dock_focused(window, cx).is_some() {
-            self.focus_active(window, cx);
-        }
-        self.fit_sidebar(cx);
-        self.save(cx);
-        cx.notify();
-    }
-    fn select_terminal(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let project = self.workspace.project.clone();
-        if let Some(active) = self.workspace.dock_set_active_index(&project, ix) {
-            self.dock_tab_scroll.scroll_to_item(active);
-        }
-        self.focus_terminal(window, cx);
-        self.save(cx);
-        cx.notify();
-    }
-    /// confirmCloseTerminal: a terminal running something asks first.
-    fn close_terminal(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let project = self.workspace.project.clone();
-        let Some((_, terminal)) = self.dock_terminal_at(&project, ix) else {
-            return;
-        };
-        let (process, label) = {
-            let t = terminal.read(cx);
-            (t.foreground.clone(), basename(&t.cwd))
-        };
-        // The panel's last terminal stays: closing it hides the panel, and
-        // stops whatever it was running.
-        if self.terminal_in_panel(cx)
-            && self
-                .workspace
-                .dock(&project)
-                .is_some_and(|d| d.entries().len() == 1)
-        {
-            let Some(process) = process else {
-                self.set_right_panel_open(false, window, cx);
-                return;
-            };
-            let answer = window.prompt(
-                gpui::PromptLevel::Critical,
-                &format!("\"{process}\" is still running in {label}. Stop it and close the panel?"),
-                None,
-                &["Stop", "Cancel"],
-                cx,
-            );
-            cx.spawn_in(window, async move |this, cx| {
-                if matches!(answer.await, Ok(0)) {
-                    let _ = this.update_in(cx, |this, window, cx| {
-                        terminal.update(cx, |t, cx| t.stop_foreground(cx));
-                        this.set_right_panel_open(false, window, cx);
-                    });
-                }
-            })
-            .detach();
-            return;
-        }
-        let Some(process) = process else {
-            self.remove_terminal(&project, ix, window, cx);
-            return;
-        };
-        let answer = window.prompt(
-            gpui::PromptLevel::Critical,
-            &format!("\"{process}\" is still running in {label}. Close this terminal anyway?"),
-            None,
-            &["Close", "Cancel"],
-            cx,
-        );
-        cx.spawn_in(window, async move |this, cx| {
-            if matches!(answer.await, Ok(0)) {
-                let _ = this.update_in(cx, |this, window, cx| {
-                    if let Some(ix) = this.workspace.dock(&project).and_then(|dock| {
-                        dock.entries()
-                            .iter()
-                            .position(|entry| this.terminals.get(&entry.id) == Some(&terminal))
-                    }) {
-                        this.remove_terminal(&project, ix, window, cx);
-                    }
-                });
-            }
-        })
-        .detach();
-    }
-    fn remove_terminal(
-        &mut self,
-        project: &str,
-        ix: usize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let had_focus = self.dock_focused(window, cx).is_some();
-        let Some(term_id) = self
-            .workspace
-            .dock(project)
-            .and_then(|d| d.entries().get(ix))
-            .map(|e| e.id)
-        else {
-            return;
-        };
-        self.terminals.remove(&term_id);
-        let Some(has_more) = self.workspace.dock_close_terminal(project, term_id) else {
-            return;
-        };
-        if !has_more {
-            // The last terminal closes the dock; it slides shut empty.
-            self.slide_dock(false, cx);
-            if had_focus {
-                self.focus_active(window, cx);
-            }
-            self.fit_sidebar(cx);
-        } else if had_focus {
-            self.focus_terminal(window, cx);
-        }
-        self.save(cx);
-        cx.notify();
-    }
-    fn set_dock_side(&mut self, side: DockSide, cx: &mut Context<Self>) {
-        let viewport = (self.viewport_width, self.viewport_height);
-        let project = self.workspace.project.clone();
-        self.workspace.dock_set_side(&project, side, viewport);
-        self.dock_slide = None;
-        self.fit_sidebar(cx);
-        self.save(cx);
-        cx.notify();
-    }
-    fn drag_dock(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
-        let Some((start, size)) = self.dock_resize else {
-            return;
-        };
-        if event.pressed_button != Some(MouseButton::Left) {
-            self.release_resizes(cx);
-            return;
-        }
-        let Some(dock) = self.workspace.dock(&self.workspace.project) else {
-            return;
-        };
-        let at = if dock.side.vertical() {
-            event.position.y.as_f32()
-        } else {
-            event.position.x.as_f32()
-        };
-        let delta = at - start;
-        let signed = if matches!(dock.side, DockSide::Bottom | DockSide::Right) {
-            -delta
-        } else {
-            delta
-        };
-        let target = ResizeTarget::Dock(self.workspace.project.clone());
-        self.drag_resize(target, size + signed, cx);
-    }
-    /// App.tsx's dock grid: the project's terminal dock on its side of the
-    /// workspace. Opening or closing slides the track while the terminal
-    /// keeps its full size and rides the moving edge, so it fits once.
-    fn with_dock(
-        &mut self,
-        body: AnyElement,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let project = self.workspace.project.clone();
-        // The right panel's Terminal tab hosts the shells instead.
-        if self.terminal_in_panel(cx) {
-            return body;
-        }
-        let Some(dock) = self.workspace.dock(&project).cloned() else {
-            return body;
-        };
-        let progress = match self.dock_slide.as_ref().filter(|(p, _)| *p == project) {
-            Some((_, slide)) => {
-                let (t, done) = slide.at(crate::motion::now(cx));
-                if done {
-                    self.dock_slide = None;
-                    None
-                } else {
-                    window.request_animation_frame();
-                    Some(t)
-                }
-            }
-            None => None,
-        };
-        let shown = (dock.open || progress.is_some()) && !self.app_view_open();
-        if !shown {
-            return body;
-        }
-        let size = dock.size();
-        let track = size * progress.unwrap_or(1.);
-        let vertical = dock.side.vertical();
-        let leading = matches!(dock.side, DockSide::Top | DockSide::Left);
-        let active_terminal = self.active_dock_terminal(&project);
-        let surface = div()
-            .absolute()
-            .flex()
-            .flex_col()
-            .map(|d| {
-                if vertical {
-                    d.left_0().w_full().h(px(size))
-                } else {
-                    d.top_0().h_full().w(px(size))
-                }
-            })
-            .map(|d| match dock.side {
-                DockSide::Top => d.bottom_0(),
-                DockSide::Left => d.right_0(),
-                DockSide::Bottom => d.top_0(),
-                DockSide::Right => d.left_0(),
-            })
-            .child(self.dock_header(&dock, false, window, cx))
-            .child(
-                div().flex_1().min_h_0().min_w_0().children(
-                    active_terminal
-                        // The grid shapes every line; redraw it only when the
-                        // terminal itself changes.
-                        .map(|t| t.cached(StyleRefinement::default().size_full())),
-                ),
-            );
-        let sash = div()
-            .id("terminal-dock-sash")
-            .debug_selector(|| "terminal-dock-sash".into())
-            .group("resize-handle")
-            .role(Role::Splitter)
-            .aria_label("Resize terminal")
-            .absolute()
-            .child(resize_border(!vertical, self.dock_resize.is_some()))
-            .map(|d| match dock.side {
-                DockSide::Bottom => d.bottom(px(track - 3.5)).left_0().right_0().h(px(6.)),
-                DockSide::Top => d.top(px(track - 3.5)).left_0().right_0().h(px(6.)),
-                DockSide::Left => d.left(px(track - 3.5)).top_0().bottom_0().w(px(6.)),
-                DockSide::Right => d.right(px(track - 3.5)).top_0().bottom_0().w(px(6.)),
-            })
-            .cursor(if vertical {
-                CursorStyle::ResizeUpDown
-            } else {
-                CursorStyle::ResizeLeftRight
-            })
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                    cx.stop_propagation();
-                    // A double click restores the side's default size.
-                    if event.click_count == 2 {
-                        let project = this.workspace.project.clone();
-                        this.workspace.dock_reset_size(&project);
-                        this.save(cx);
-                        cx.notify();
-                        return;
-                    }
-                    let at = if vertical {
-                        event.position.y.as_f32()
-                    } else {
-                        event.position.x.as_f32()
-                    };
-                    this.dock_resize = Some((at, size));
-                }),
-            );
-        let frame = div()
-            .id("terminal-dock")
-            .debug_selector(|| "terminal-dock".into())
-            .role(Role::Region)
-            .aria_label("Terminal")
-            .relative()
-            .flex_shrink_0()
-            .overflow_hidden()
-            .border_color(crate::ui::stroke())
-            .map(|d| match dock.side {
-                DockSide::Bottom => d.border_t_1(),
-                DockSide::Top => d.border_b_1(),
-                DockSide::Left => d.border_r_1(),
-                DockSide::Right => d.border_l_1(),
-            })
-            .map(|d| {
-                if vertical {
-                    d.w_full().h(px(track))
-                } else {
-                    d.h_full().w(px(track))
-                }
-            })
-            .child(surface);
-        let main = div().flex_1().min_w_0().min_h_0().child(body);
-        div()
-            .size_full()
-            .relative()
-            .flex()
-            .when(vertical, |d| d.flex_col())
-            .map(|d| {
-                if leading {
-                    d.child(frame).child(main)
-                } else {
-                    d.child(main).child(frame)
-                }
-            })
-            // Paint the full hit area above both surfaces, outside the dock's clip.
-            .when(progress.is_none(), |d| d.child(sash))
-            .into_any_element()
     }
     /// A click anywhere in a pane focuses it (PaneTree's onFocus).
     fn focus_pane(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
@@ -3821,7 +3332,7 @@ impl Shell {
             self.resize.take().is_some(),
             self.project_resize.take().is_some(),
             self.right_resize.take().is_some(),
-            self.dock_resize.take().is_some(),
+            self.terminals.end_resize(),
         ]
         .contains(&true);
         if any {
@@ -3847,9 +3358,7 @@ impl Shell {
     }
     pub(super) fn reconcile_navigation(&mut self, cx: &mut Context<Self>) {
         // A terminal pane closed with its tab or pane stops its shell.
-        for pane in self.workspace.prune_terminal_panes() {
-            self.terminal_pane_views.remove(&pane);
-        }
+        self.prune_terminal_panes();
         if let Some(id) = self.workspace.active {
             self.refresh_session_mark(id, cx);
         }
@@ -4554,7 +4063,7 @@ impl Shell {
                     .cached(StyleRefinement::default().size_full())
                     .into_any_element()
             }
-        } else if self.terminal_in_panel(cx)
+        } else if self.terminal_placement(cx) == Placement::Panel
             && panel.read(cx).tab(cx) == crate::right_panel::RightTab::Terminal
         {
             self.panel_terminal(window, cx)
@@ -5036,7 +4545,7 @@ impl Shell {
     /// Explorer and History, and Terminal when it lives in the panel. Changes
     /// opens from the diff stat instead.
     fn right_tab_count(&self, cx: &App) -> usize {
-        2 + usize::from(self.terminal_in_panel(cx))
+        2 + usize::from(self.terminal_placement(cx) == Placement::Panel)
     }
     /// The toggle's room at the end of the strip: `pl-1.5`, the button, `pr-3`.
     fn toggle_room(&self, cx: &App) -> f32 {
@@ -8047,7 +7556,7 @@ impl Shell {
                             )
                             .on_click(cx.listener(|this, _, window, cx| {
                                 // Title bar terminals: pick a session or a terminal.
-                                if !this.terminal_in_title() {
+                                if this.terminal_placement(cx) != Placement::Title {
                                     this.new_chat(cx);
                                 } else if this.menu_open(&MenuTarget::NewTab) {
                                     this.close_menu(cx);
@@ -8604,26 +8113,17 @@ impl Shell {
             .on_action(
                 cx.listener(|this, _: &FocusSearch, window, cx| this.open_app_search(window, cx)),
             )
-            .on_action(cx.listener(|this, _: &ToggleTerminal, window, cx| {
-                // Title bar terminals open a new tab each time.
-                if this.terminal_in_title() {
-                    this.new_title_terminal(window, cx)
-                } else {
+            .on_action(
+                cx.listener(|this, _: &ToggleTerminal, window, cx| {
                     this.toggle_terminal(window, cx)
-                }
-            }))
+                }),
+            )
             .on_action(
                 cx.listener(|this, _: &NewTerminal, window, cx| this.new_terminal(window, cx)),
             )
-            .on_action(cx.listener(|this, _: &SplitTerminal, window, cx| {
-                // Title bar terminals split beside the focused pane; the dock
-                // and panel placements have no pane to split, so add a tab.
-                if this.terminal_in_title() {
-                    this.split_title_terminal(window, cx)
-                } else {
-                    this.new_terminal(window, cx)
-                }
-            }))
+            .on_action(
+                cx.listener(|this, _: &SplitTerminal, window, cx| this.split_terminal(window, cx)),
+            )
             .on_action(cx.listener(|this, _: &ToggleLayout, _, cx| this.toggle_layout(cx)))
             .on_action(
                 cx.listener(|this, _: &ToggleWorkspaceStyle, _, cx| {
@@ -12953,93 +12453,6 @@ mod tests {
             .unwrap();
     }
     #[gpui::test]
-    fn the_terminal_dock_toggles_adds_closes_and_moves(cx: &mut TestAppContext) {
-        let (window, _, b) = window(cx);
-        cx.update(|cx| {
-            bind_keys(cx);
-            crate::terminal::bind(cx);
-            cx.set_reduce_motion(true);
-        });
-        window
-            .update(cx, |shell, w, cx| {
-                shell.open(b, w, cx);
-                shell.focus_active(w, cx);
-            })
-            .unwrap();
-        let cx = &mut gpui::VisualTestContext::from_window(window.into(), cx);
-        cx.run_until_parked();
-        assert!(cx.debug_bounds("terminal-dock").is_none());
-        cx.simulate_keystrokes("cmd-j");
-        cx.run_until_parked();
-        let project = window
-            .update(cx, |shell, w, cx| {
-                let project = shell.workspace.project.clone();
-                let dock = shell.workspace.dock(&project).unwrap();
-                assert!(dock.open);
-                assert_eq!(dock.cwds(), vec![project.as_str()]);
-                assert_eq!(shell.live_terminals().len(), 1);
-                // The new terminal has the keys.
-                assert_eq!(shell.dock_focused(w, cx), Some(0));
-                project
-            })
-            .unwrap();
-        let dock = cx.debug_bounds("terminal-dock").unwrap();
-        assert!((dock.size.height - px(220.)).abs() < px(2.));
-        // ⌘T in the dock opens another terminal, not a session tab.
-        let tabs = window
-            .update(cx, |s, _, _| s.workspace.tabs().len())
-            .unwrap();
-        cx.simulate_keystrokes("cmd-t");
-        cx.run_until_parked();
-        window
-            .update(cx, |shell, w, cx| {
-                assert_eq!(shell.workspace.tabs().len(), tabs);
-                let dock = shell.workspace.dock(&project).unwrap();
-                assert_eq!(dock.entries().len(), 2);
-                assert_eq!(dock.active_index(), 1);
-                assert_eq!(shell.dock_focused(w, cx), Some(1));
-            })
-            .unwrap();
-        assert!(cx.debug_bounds("terminal-tab-1").is_some());
-        // ⌘W closes the focused terminal; the session tab stays.
-        cx.simulate_keystrokes("cmd-w");
-        cx.run_until_parked();
-        window
-            .update(cx, |shell, _, _| {
-                assert_eq!(shell.workspace.tabs().len(), tabs);
-                assert_eq!(shell.workspace.dock(&project).unwrap().entries().len(), 1);
-                assert_eq!(shell.live_terminals().len(), 1);
-            })
-            .unwrap();
-        // Docked right, it takes width: a narrow window gives up its sidebar.
-        cx.simulate_resize(gpui::size(px(1000.), px(800.)));
-        cx.run_until_parked();
-        window
-            .update(cx, |shell, _, cx| {
-                shell.workspace.dock_set_size(&project, 360.);
-                shell.set_dock_side(DockSide::Right, cx);
-                assert!(!shell.workspace.sidebar_visible);
-            })
-            .unwrap();
-        cx.run_until_parked();
-        let dock = cx.debug_bounds("terminal-dock").unwrap();
-        assert!((dock.size.width - px(360.)).abs() < px(2.), "{dock:?}");
-        // ⌘J hides it and the composer takes the keys back.
-        window
-            .update(cx, |shell, w, cx| shell.focus_terminal(w, cx))
-            .unwrap();
-        cx.simulate_keystrokes("cmd-j");
-        cx.run_until_parked();
-        window
-            .update(cx, |shell, w, cx| {
-                assert!(!shell.workspace.dock(&project).unwrap().open);
-                assert_eq!(shell.dock_focused(w, cx), None);
-                assert!(shell.workspace.sidebar_visible);
-            })
-            .unwrap();
-        assert!(cx.debug_bounds("terminal-dock").is_none());
-    }
-    #[gpui::test]
     fn closing_the_last_review_tab_removes_the_pane(cx: &mut TestAppContext) {
         let (window, _, b) = window(cx);
         let cx = &mut gpui::VisualTestContext::from_window(window.into(), cx);
@@ -13212,44 +12625,6 @@ mod tests {
             automations.read_with(cx, |view, _| view.renders),
             renders + 1,
             "the session clock keeps its relative times current"
-        );
-    }
-
-    #[gpui::test]
-    fn another_projects_terminal_output_does_not_redraw_the_window(cx: &mut TestAppContext) {
-        let (window, _, _) = window(cx);
-        let (term_id, terminal) = window
-            .update(cx, |shell, _, cx| {
-                let term_id = shell.workspace.dock_add_terminal(
-                    "/work/another-project",
-                    "/tmp".into(),
-                    (shell.viewport_width, shell.viewport_height),
-                    true,
-                );
-                let terminal = cx.new(|cx| crate::terminal::Terminal::new("/tmp".into(), cx));
-                shell.terminals.insert(term_id, terminal.clone());
-                cx.notify();
-                (term_id, terminal)
-            })
-            .unwrap();
-        cx.run_until_parked();
-        window
-            .update(cx, |shell, _, cx| {
-                assert!(!shell.terminals[&term_id].read(cx).is_visible());
-                cx.notify();
-            })
-            .unwrap();
-        cx.run_until_parked();
-        let passes = window
-            .read_with(cx, |shell, _| shell.render_passes)
-            .unwrap();
-        terminal.update(cx, |_, cx| cx.notify());
-        cx.run_until_parked();
-        assert_eq!(
-            window
-                .read_with(cx, |shell, _| shell.render_passes)
-                .unwrap(),
-            passes
         );
     }
 

@@ -264,59 +264,6 @@ impl Shell {
         }
     }
 
-    /// Terminals show while their project's dock does; the dock's tabs of a
-    /// restored project start their shells once it is shown.
-    fn sync_terminals(&mut self, cx: &mut Context<Self>) {
-        let project = self.workspace.project.clone();
-        // Touching a terminal redraws the window on its output, so they are
-        // only touched when what they show changes.
-        let shown = (
-            project.clone(),
-            self.app_view_open(),
-            self.terminals
-                .values()
-                .map(|terminal| terminal.entity_id())
-                .collect::<Vec<_>>(),
-        );
-        if self.terminals_shown.as_ref() != Some(&shown) {
-            for (path, dock) in self.workspace.docks_iter() {
-                let shown = path == project && !self.app_view_open();
-                for entry in dock.entries() {
-                    if let Some(terminal) = self.terminals.get(&entry.id) {
-                        terminal.update(cx, |t, cx| t.set_visible(shown, cx));
-                    }
-                }
-            }
-            self.terminals_shown = Some(shown);
-        }
-        // Shells start only once their dock or panel tab shows, not while
-        // Settings, the search page or a Mono covers the workspace.
-        if self.app_view_open()
-            || self.settings.is_some()
-            || self.search_page()
-            || self.mono_active(cx)
-        {
-            return;
-        }
-        if self.terminal_in_panel(cx) {
-            if self.right_panel_shown(cx) && self.panel_terminal_shown(cx) {
-                self.ensure_panel_terminal(cx);
-            }
-            return;
-        }
-        let sliding = self
-            .dock_slide
-            .as_ref()
-            .is_some_and(|(slid, _)| *slid == project);
-        if self
-            .workspace
-            .dock(&project)
-            .is_some_and(|dock| dock.open || sliding)
-        {
-            self.ensure_terminals(&project, cx);
-        }
-    }
-
     /// The setters a panel, the search page and the Monos pane expose for
     /// the chrome around them.
     fn sync_panel_chrome(&mut self, cx: &mut Context<Self>) {
@@ -358,7 +305,6 @@ impl Shell {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use crate::settings::Section;
     use crate::shell::tests::window;
     use gpui::TestAppContext;
@@ -505,67 +451,6 @@ mod tests {
         let (fitted, shut) = slide(cx, false);
         assert!(shut > room);
         assert_eq!(fitted, Some(shut), "the room the panel left is fitted");
-    }
-
-    #[gpui::test]
-    fn a_restored_dock_starts_its_terminals_outside_frames(cx: &mut TestAppContext) {
-        let store = monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap();
-        let summary = store.create("codex", "/work/monocode").unwrap();
-        let mut state = Workspace::default();
-        state.add_project("/work/monocode");
-        state.open(summary.id);
-        for _ in 0..4 {
-            state.dock_add_terminal(
-                "/work/monocode",
-                "/work/monocode".into(),
-                (1200., 800.),
-                true,
-            );
-        }
-        let saved = serde_json::to_string(&state).unwrap();
-        let store = Database::new(store);
-        let window = cx.update(|cx| {
-            cx.open_window(Default::default(), |window, cx| {
-                cx.new(|cx| {
-                    Shell::new(
-                        store,
-                        vec![summary],
-                        "/work/monocode".into(),
-                        Some(saved),
-                        window,
-                        cx,
-                    )
-                })
-            })
-            .unwrap()
-        });
-        let started = |cx: &mut TestAppContext| {
-            window
-                .update(cx, |shell, _, _| {
-                    shell.live_terminals_for("/work/monocode").len()
-                })
-                .unwrap()
-        };
-        assert_eq!(started(cx), 4, "the shells start with the window");
-        frames(cx, 3);
-        window
-            .update(cx, |shell, _, _| {
-                shell.terminals.clear();
-                shell.terminals_shown = None;
-            })
-            .unwrap();
-        frames(cx, 2);
-        assert_eq!(started(cx), 0, "a frame starts none");
-        window
-            .update(cx, |shell, window, cx| {
-                shell.open_settings(Section::General, window, cx)
-            })
-            .unwrap();
-        assert_eq!(started(cx), 0, "nor does a dock Settings covers");
-        window
-            .update(cx, |shell, window, cx| shell.close_settings(window, cx))
-            .unwrap();
-        assert_eq!(started(cx), 4, "showing the dock again does");
     }
 
     #[gpui::test]
