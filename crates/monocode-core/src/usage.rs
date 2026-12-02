@@ -10,7 +10,7 @@ use serde_json::Value;
 use std::{
     path::{Path, PathBuf},
     sync::{LazyLock, Mutex},
-    time::SystemTime,
+    time::{Duration, SystemTime},
 };
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -60,10 +60,31 @@ pub struct ResetCredits {
     pub available_count: u64,
     pub credits: Vec<ResetCredit>,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ResetCreditStatus {
+    Available,
+    Redeeming,
+    Redeemed,
+    #[serde(other)]
+    Unknown,
+}
+impl ResetCreditStatus {
+    pub fn is_claimable(self) -> bool {
+        matches!(self, Self::Available | Self::Unknown)
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResetOutcome {
+    Reset,
+    NothingToReset,
+    NoCredit,
+    AlreadyRedeemed,
+}
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ResetCredit {
     pub id: String,
-    pub status: String,
+    pub status: ResetCreditStatus,
     pub reset_type: String,
     pub granted_at: Option<i64>,
     pub expires_at: Option<i64>,
@@ -230,23 +251,22 @@ fn fetch_devin() -> Result<Snapshot, FetchError> {
         .as_str();
     devin::fetch(env!("CARGO_PKG_VERSION"), version)
 }
+pub fn scope(kind: Kind, model: Option<&str>) -> Option<&'static str> {
+    (kind == Kind::Pi)
+        .then(|| pi::provider_for_model(model).map(pi::PiUsageProvider::key))
+        .flatten()
+}
+
 fn fetch_pi(model: Option<&str>) -> Result<Snapshot, FetchError> {
-    let model = model.unwrap_or("").trim_start_matches("pi:");
-    let billing = if model.starts_with("anthropic/") {
-        pi::PiUsageProvider::Anthropic
-    } else if model.starts_with("openai-codex/") {
-        pi::PiUsageProvider::OpenaiCodex
-    } else {
-        return Err(FetchError::unavailable(
-            "Subscription usage is unavailable for this Pi model",
-        ));
-    };
+    let billing = pi::provider_for_model(model).ok_or_else(|| {
+        FetchError::unavailable("Subscription usage is unavailable for this Pi model")
+    })?;
     pi::fetch(billing)
 }
 pub fn consume_reset(
     profile: &crate::accounts::Profile,
     credit: Option<&str>,
-) -> Result<String, String> {
+) -> Result<ResetOutcome, String> {
     let mut params = serde_json::json!({"idempotencyKey": uuid::Uuid::new_v4().to_string()});
     if let Some(credit) = credit {
         params["creditId"] = credit.into();
@@ -254,13 +274,41 @@ pub fn consume_reset(
     let result =
         catalog::codex_request_blocking(profile, "account/rateLimitResetCredit/consume", params)?;
     match result["outcome"].as_str() {
-        Some(outcome @ ("reset" | "nothingToReset" | "noCredit" | "alreadyRedeemed")) => {
-            Ok(outcome.into())
-        }
+        Some("reset") => Ok(ResetOutcome::Reset),
+        Some("nothingToReset") => Ok(ResetOutcome::NothingToReset),
+        Some("noCredit") => Ok(ResetOutcome::NoCredit),
+        Some("alreadyRedeemed") => Ok(ResetOutcome::AlreadyRedeemed),
         _ => Err("Codex returned an unknown reset result".into()),
     }
 }
 impl Snapshot {
+    pub const REFRESH_INTERVAL: Duration = Duration::from_secs(900);
+    pub const RESET_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
+
+    pub fn has_passed_reset(&self, now_ms: i64) -> bool {
+        self.windows.iter().any(|w| {
+            w.resets_at
+                .is_some_and(|at| at > self.updated_at && at <= now_ms)
+        })
+    }
+
+    pub fn refresh_interval(&self, now_ms: i64) -> Duration {
+        if self.has_passed_reset(now_ms) {
+            Self::RESET_REFRESH_INTERVAL
+        } else {
+            Self::REFRESH_INTERVAL
+        }
+    }
+
+    pub fn refresh_due(
+        snapshot: Option<&Self>,
+        elapsed_since_attempt: Option<Duration>,
+        now_ms: i64,
+    ) -> bool {
+        let interval = snapshot.map_or(Self::REFRESH_INTERVAL, |s| s.refresh_interval(now_ms));
+        elapsed_since_attempt.is_none_or(|elapsed| elapsed >= interval)
+    }
+
     pub fn headroom(&self, now: i64) -> Option<f64> {
         self.windows
             .iter()
@@ -384,11 +432,12 @@ fn parse_reset_credits(value: &Value) -> Option<ResetCredits> {
             let id = row["id"].as_str().filter(|s| !s.trim().is_empty())?;
             Some(ResetCredit {
                 id: id.into(),
-                status: row["status"]
-                    .as_str()
-                    .filter(|s| matches!(*s, "available" | "redeeming" | "redeemed"))
-                    .unwrap_or("unknown")
-                    .into(),
+                status: match row["status"].as_str() {
+                    Some("available") => ResetCreditStatus::Available,
+                    Some("redeeming") => ResetCreditStatus::Redeeming,
+                    Some("redeemed") => ResetCreditStatus::Redeemed,
+                    _ => ResetCreditStatus::Unknown,
+                },
                 reset_type: if row["resetType"] == "codexRateLimits" {
                     "codexRateLimits"
                 } else {
@@ -444,7 +493,7 @@ mod tests {
         assert_eq!(credits.available_count, 2);
         assert_eq!(credits.credits.len(), 2);
         assert_eq!(credits.credits[0].expires_at, Some(1_800_000_000_000));
-        assert_eq!(credits.credits[1].status, "unknown");
+        assert_eq!(credits.credits[1].status, ResetCreditStatus::Unknown);
         assert_eq!(credits.credits[1].reset_type, "unknown");
         assert!(parse_reset_credits(&json!({"rateLimitResetCredits":{"credits":[]}})).is_none());
     }
@@ -545,5 +594,54 @@ mod tests {
             resets_at: None,
         };
         assert_eq!(w.countdown(0), "5h");
+    }
+
+    #[test]
+    fn refresh_due_uses_shorter_interval_after_a_reset_passes() {
+        let base = 1_000_000;
+        let snapshot = Snapshot {
+            updated_at: base,
+            windows: vec![Window {
+                used_percent: 90.,
+                minutes: 300,
+                resets_at: Some(base + 60_000),
+            }],
+            ..Default::default()
+        };
+        assert!(Snapshot::refresh_due(Some(&snapshot), None, base));
+        assert!(!Snapshot::refresh_due(
+            Some(&snapshot),
+            Some(Duration::from_secs(400)),
+            base + 30_000,
+        ));
+        assert!(Snapshot::refresh_due(
+            Some(&snapshot),
+            Some(Duration::from_secs(300)),
+            base + 60_000,
+        ));
+        assert!(Snapshot::refresh_due(
+            None,
+            Some(Duration::from_secs(900)),
+            base,
+        ));
+        assert!(!Snapshot::refresh_due(
+            None,
+            Some(Duration::from_secs(899)),
+            base,
+        ));
+    }
+
+    #[test]
+    fn pi_scope_uses_catalog_model_normalization() {
+        assert_eq!(
+            scope(Kind::Pi, Some("pi:anthropic/claude-opus-4[thinking=high]")),
+            Some("anthropic")
+        );
+        assert_eq!(
+            scope(Kind::Pi, Some("openai-codex/gpt-5")),
+            Some("openai-codex")
+        );
+        assert_eq!(scope(Kind::Pi, Some("openrouter/model")), None);
+        assert_eq!(scope(Kind::Codex, Some("anthropic/model")), None);
     }
 }

@@ -18,7 +18,7 @@ pub(crate) fn rows(snapshot: Option<&Snapshot>) -> Vec<ResetRow> {
     let mut rows: Vec<_> = credits
         .credits
         .iter()
-        .filter(|c| matches!(c.status.as_str(), "available" | "unknown"))
+        .filter(|c| c.status.is_claimable())
         .enumerate()
         .map(|(i, credit)| ResetRow {
             key: format!("credit:{}", credit.id),
@@ -44,7 +44,7 @@ pub(crate) fn rows(snapshot: Option<&Snapshot>) -> Vec<ResetRow> {
 pub(crate) struct ResetAction {
     /// Retained after a failed refresh to prevent spending a stale card again.
     pub row: Option<String>,
-    pub result: Option<Result<String, String>>,
+    pub result: Option<Result<usage::ResetOutcome, String>>,
 }
 impl ResetAction {
     pub(crate) fn applying(&self) -> bool {
@@ -52,19 +52,18 @@ impl ResetAction {
     }
     pub(crate) fn message(&self) -> Option<&str> {
         Some(match self.result.as_ref()? {
-            Ok(outcome) => match outcome.as_str() {
-                "reset" => "Codex usage was reset.",
-                "nothingToReset" => "There’s no active usage to reset.",
-                "noCredit" => "No banked resets are available.",
-                "alreadyRedeemed" => "That reset was already used.",
-                _ => "Codex returned an unknown reset result.",
+            Ok(outcome) => match outcome {
+                usage::ResetOutcome::Reset => "Codex usage was reset.",
+                usage::ResetOutcome::NothingToReset => "There’s no active usage to reset.",
+                usage::ResetOutcome::NoCredit => "No banked resets are available.",
+                usage::ResetOutcome::AlreadyRedeemed => "That reset was already used.",
             },
             Err(error) => error,
         })
     }
 }
 
-impl Accounts {
+impl AccountData {
     pub(crate) fn consume_reset(&mut self, key: Key, row: &str, cx: &mut Context<Self>) {
         let kind = key.kind;
         self.consume_reset_with(
@@ -82,13 +81,15 @@ impl Accounts {
 
     fn consume_reset_with(
         &mut self,
-        key: Key,
+        mut key: Key,
         row: &str,
         consume: impl FnOnce(
             &Profile,
             Option<&str>,
-        ) -> (Result<String, String>, Result<Snapshot, FetchError>)
-        + Send
+        ) -> (
+            Result<usage::ResetOutcome, String>,
+            Result<Snapshot, FetchError>,
+        ) + Send
         + 'static,
         cx: &mut Context<Self>,
     ) {
@@ -102,6 +103,7 @@ impl Accounts {
         {
             return;
         }
+        key.profile = self.profile(&key.profile.id);
         let Some(row) = rows(self.usage.get(&key).and_then(|s| s.snapshot.as_ref()))
             .into_iter()
             .find(|r| r.key == row)
@@ -135,7 +137,7 @@ impl Accounts {
                 }
                 let refreshed_ok = refreshed.is_ok();
                 let queued = std::mem::take(&mut state.queued);
-                state.attempted = Some(Instant::now());
+                state.attempted = Some(cx.background_executor().now());
                 state.complete(refreshed);
                 if let Some(identity) = state.snapshot.as_ref().and_then(|s| s.identity.clone()) {
                     this.identities
@@ -147,6 +149,7 @@ impl Accounts {
                         action.row = None;
                     }
                 }
+                this.refresh_watched_stamps();
                 if queued {
                     this.refresh(key, true, cx);
                 }
@@ -176,20 +179,24 @@ mod tests {
     #[test]
     fn banked_rows_keep_details_filter_spent_credits_and_fill_aggregate_count() {
         let mut data = snapshot(3);
-        data.reset_credits.as_mut().unwrap().credits =
-            ["available", "redeemed", "unknown", "redeeming"]
-                .into_iter()
-                .enumerate()
-                .map(|(i, status)| usage::ResetCredit {
-                    id: i.to_string(),
-                    status: status.into(),
-                    reset_type: "codexRateLimits".into(),
-                    granted_at: None,
-                    expires_at: Some(2_000_000),
-                    title: Some("A reward".into()),
-                    description: Some("One Codex reset".into()),
-                })
-                .collect();
+        data.reset_credits.as_mut().unwrap().credits = [
+            usage::ResetCreditStatus::Available,
+            usage::ResetCreditStatus::Redeemed,
+            usage::ResetCreditStatus::Unknown,
+            usage::ResetCreditStatus::Redeeming,
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, status)| usage::ResetCredit {
+            id: i.to_string(),
+            status,
+            reset_type: "codexRateLimits".into(),
+            granted_at: None,
+            expires_at: Some(2_000_000),
+            title: Some("A reward".into()),
+            description: Some("One Codex reset".into()),
+        })
+        .collect();
         let cards = rows(Some(&data));
         assert_eq!(cards.len(), 3);
         assert_eq!(cards[0].key, "credit:0");
@@ -217,22 +224,26 @@ mod tests {
         let store = Arc::new(std::sync::Mutex::new(
             monocode_core::store::Store::open(Path::new(":memory:")).unwrap(),
         ));
-        let center =
-            cx.new(|cx| Accounts::new(PathBuf::from("/fixture"), Book::default(), store, cx));
+        let center = cx.new(|cx| {
+            AccountData::new(
+                Some(PathBuf::from("/fixture")),
+                Book::default(),
+                None,
+                store,
+                cx,
+            )
+        });
         let calls = Arc::new(AtomicUsize::new(0));
         let key = Key::new(Kind::Codex, Profile::default(), None);
         center.update(cx, |accounts, cx| {
-            accounts.book.accounts.push(Account {
-                id: "other".into(),
-                provider: "codex".into(),
-                label: "Other".into(),
-            });
+            accounts.add_test_account(Kind::Codex, "Other");
+            let other_id = accounts.accounts(Kind::Codex)[1].id.clone();
             accounts
                 .usage
                 .entry(key.clone())
                 .or_default()
                 .complete(Ok(snapshot(2)));
-            let other = Key::new(Kind::Codex, accounts.profile("other"), None);
+            let other = Key::new(Kind::Codex, accounts.profile(&other_id), None);
             let mut other_snapshot = snapshot(3);
             other_snapshot
                 .reset_credits
@@ -241,7 +252,7 @@ mod tests {
                 .credits
                 .push(usage::ResetCredit {
                     id: "specific-credit".into(),
-                    status: "available".into(),
+                    status: usage::ResetCreditStatus::Available,
                     reset_type: "codexRateLimits".into(),
                     granted_at: None,
                     expires_at: None,
@@ -262,7 +273,7 @@ mod tests {
                         calls.fetch_add(1, Ordering::SeqCst);
                         assert_eq!(profile.id, accounts::DEFAULT);
                         assert!(credit.is_none());
-                        (Ok("reset".into()), Ok(snapshot(1)))
+                        (Ok(usage::ResetOutcome::Reset), Ok(snapshot(1)))
                     },
                     cx,
                 );
@@ -270,10 +281,10 @@ mod tests {
             accounts.consume_reset_with(
                 other.clone(),
                 "credit:specific-credit",
-                |profile, credit| {
-                    assert_eq!(profile.id, "other");
+                move |profile, credit| {
+                    assert_eq!(profile.id, other_id);
                     assert_eq!(credit, Some("specific-credit"));
-                    (Ok("nothingToReset".into()), Ok(snapshot(3)))
+                    (Ok(usage::ResetOutcome::NothingToReset), Ok(snapshot(3)))
                 },
                 cx,
             );
@@ -299,7 +310,8 @@ mod tests {
                 Some("Codex usage was reset.")
             );
             assert!(accounts.reset_actions[&key].row.is_none());
-            let other = Key::new(Kind::Codex, accounts.profile("other"), None);
+            let other_id = &accounts.accounts(Kind::Codex)[1].id;
+            let other = Key::new(Kind::Codex, accounts.profile(other_id), None);
             assert_eq!(
                 accounts.reset_actions[&other].message(),
                 Some("There’s no active usage to reset.")
@@ -315,8 +327,15 @@ mod tests {
         let store = Arc::new(std::sync::Mutex::new(
             monocode_core::store::Store::open(Path::new(":memory:")).unwrap(),
         ));
-        let center =
-            cx.new(|cx| Accounts::new(PathBuf::from("/fixture"), Book::default(), store, cx));
+        let center = cx.new(|cx| {
+            AccountData::new(
+                Some(PathBuf::from("/fixture")),
+                Book::default(),
+                None,
+                store,
+                cx,
+            )
+        });
         let key = Key::new(Kind::Codex, Profile::default(), None);
         center.update(cx, |accounts, cx| {
             accounts
@@ -350,7 +369,7 @@ mod tests {
             accounts.consume_reset_with(
                 key.clone(),
                 "unlisted:0",
-                |_, _| (Ok("reset".into()), Ok(snapshot(0))),
+                |_, _| (Ok(usage::ResetOutcome::Reset), Ok(snapshot(0))),
                 cx,
             );
             // Match sign-out's generation change while the old account request is pending.

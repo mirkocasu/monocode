@@ -2,7 +2,7 @@ use super::*;
 use crate::accounts::AccountEvent;
 impl Shell {
     pub(super) fn observe_accounts(&mut self, cx: &mut Context<Self>) {
-        let Some(center) = crate::accounts::get(cx) else {
+        let Some(center) = crate::accounts::ui(cx) else {
             return;
         };
         self.observations.push(cx.subscribe(
@@ -63,7 +63,7 @@ impl Shell {
         let Some(center) = crate::accounts::get(cx) else {
             return;
         };
-        if !center.read(cx).book.exists(kind, id) {
+        if !center.read(cx).exists(kind, id) {
             return;
         }
         let profile = center.read(cx).profile(id);
@@ -160,25 +160,25 @@ mod tests {
     use monocode_core::transcript::Role as RowRole;
 
     fn account_switch(cx: &mut gpui::TestAppContext, carry: bool, cold: bool, limited: bool) {
-        use monocode_core::{accounts::Profile, transcript::Row};
+        use monocode_core::transcript::Row;
         let (window, _, id) = crate::shell::tests::window(cx);
         let (target, destination, original_count, active, tab_count) = window
             .update(cx, |shell, _, cx| {
                 let center = crate::accounts::get(cx).unwrap();
                 let (source, target) = center.update(cx, |center, _| {
                     (
-                        center.book.add(Kind::Claude, "Limited").unwrap(),
-                        center.book.add(Kind::Claude, "Available").unwrap(),
+                        center.add_test_account(Kind::Claude, "Limited"),
+                        center.add_test_account(Kind::Claude, "Available"),
                     )
                 });
-                let root = center.read(cx).root.clone();
-                let source = Profile::new(&source.id, &root);
-                let destination = Profile::new(&target.id, &root)
+                let source_profile = center.read(cx).profile(&source.id);
+                let target_profile = center.read(cx).profile(&target.id);
+                let destination = target_profile
                     .home(Kind::Claude)
                     .unwrap()
                     .join("projects/-fixture/saved-thread.jsonl");
                 if carry {
-                    let transcript = source
+                    let transcript = source_profile
                         .home(Kind::Claude)
                         .unwrap()
                         .join("projects/-fixture/saved-thread.jsonl");
@@ -214,13 +214,15 @@ mod tests {
                 }
                 {
                     let store = locked(&shell.store).unwrap();
-                    store.save_provider_accounts(&center.read(cx).book).unwrap();
+                    store
+                        .save_provider_accounts(center.read(cx).book())
+                        .unwrap();
                     store.provider_id(id, "saved-thread").unwrap();
                     store.write_rows(id, 0, &rows).unwrap();
                 }
                 shell.sessions[&id].update(cx, |view, cx| {
                     let mut settings = view.settings.clone();
-                    settings.account = source;
+                    settings.account = source_profile;
                     // Block provider launch at preflight: these tests exercise the
                     // account transfer and routing without making a live request.
                     settings.worktree_removed = true;
@@ -336,11 +338,11 @@ mod tests {
             .update(cx, |shell, _, cx| {
                 let center = crate::accounts::get(cx).unwrap();
                 let account = center.update(cx, |center, _| {
-                    center.book.add(Kind::Claude, "Work").unwrap()
+                    center.add_test_account(Kind::Claude, "Work")
                 });
                 locked(&shell.store)
                     .unwrap()
-                    .save_provider_accounts(&center.read(cx).book)
+                    .save_provider_accounts(center.read(cx).book())
                     .unwrap();
                 let count = shell.sessions.len();
                 shell.select_provider_account(
@@ -370,6 +372,23 @@ mod tests {
                 assert_eq!(view.settings.account.id, monocode_core::accounts::DEFAULT);
                 assert!(view.settings.usage_limit.is_none());
                 assert_eq!(shell.sessions.len(), count);
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn manage_event_from_accounts_ui_opens_provider_settings(cx: &mut gpui::TestAppContext) {
+        let (window, _, _) = crate::shell::tests::window(cx);
+        let ui = cx.update(|cx| crate::accounts::ui(cx).unwrap());
+        ui.update(cx, |_, cx| cx.emit(AccountEvent::Manage));
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, _, cx| {
+                let settings = shell.settings.as_ref().expect("settings should open");
+                assert_eq!(
+                    settings.read(cx).section,
+                    crate::settings::Section::Providers
+                );
             })
             .unwrap();
     }

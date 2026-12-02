@@ -53,9 +53,7 @@ pub(super) fn prepare(
             }
         });
         let mut account = source.account.clone();
-        if account.id != monocode_core::accounts::DEFAULT && account.root.is_none() {
-            account.root = root;
-        }
+        account.attach_root(root.as_deref());
         let request = Request {
             owner: Some(session),
             kind,

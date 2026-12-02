@@ -408,15 +408,13 @@ impl Shell {
         crate::app_menu::install(&self.workspace.preferences, cx);
         cx.set_global(self.workspace.preferences.clone());
         self.sync_right_panel(cx);
-        if let Some(center) = crate::accounts::get(cx) {
+        if let Some(center) = crate::accounts::ui(cx) {
             center.update(cx, |center, cx| {
-                let changed = center.mask_emails != self.workspace.preferences.mask_emails
-                    || center.show_remaining != self.workspace.preferences.show_remaining_usage;
-                center.mask_emails = self.workspace.preferences.mask_emails;
-                center.show_remaining = self.workspace.preferences.show_remaining_usage;
-                if changed {
-                    cx.notify();
-                }
+                center.set_display(
+                    self.workspace.preferences.mask_emails,
+                    self.workspace.preferences.show_remaining_usage,
+                    cx,
+                );
             });
         }
         for session in self.sessions.values() {

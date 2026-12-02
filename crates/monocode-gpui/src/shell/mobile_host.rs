@@ -1763,7 +1763,7 @@ impl Shell {
             return Err("This provider does not support account switching".into());
         }
         match id.as_str() {
-            Some(id) if center.book.exists(kind, id) => Ok(center.profile(id)),
+            Some(id) if center.exists(kind, id) => Ok(center.profile(id)),
             _ => Err(
                 "Account is no longer available. Choose another account in the model picker."
                     .into(),
@@ -1896,7 +1896,7 @@ impl Shell {
             .map(|center| {
                 account_kinds
                     .iter()
-                    .flat_map(|kind| center.book.list(*kind))
+                    .flat_map(|kind| center.accounts(*kind))
                     .map(|a| {
                         let mut value =
                             json!({"id": a.id, "provider": a.provider, "label": a.label});
@@ -1913,11 +1913,7 @@ impl Shell {
             .map(|k| {
                 (
                     k.id().to_owned(),
-                    json!(
-                        center
-                            .map(|c| c.book.selected(*k, &cwd))
-                            .unwrap_or_default()
-                    ),
+                    json!(center.map(|c| c.selected_id(*k, &cwd)).unwrap_or_default()),
                 )
             })
             .collect();
@@ -2129,15 +2125,13 @@ impl Shell {
         let refresh = request.params["refresh"] == true;
         let accounts: Vec<String> = center
             .read(cx)
-            .book
-            .list(kind)
-            .into_iter()
-            .map(|a| a.id)
+            .accounts(kind)
+            .iter()
+            .map(|a| a.id.clone())
             .collect();
         center.update(cx, |center, cx| {
             for id in &accounts {
-                let key = crate::accounts::Key::new(kind, center.profile(id), None);
-                center.refresh(key, refresh, cx);
+                center.refresh_account(kind, id, None, refresh, cx);
             }
         });
         let show_remaining = self.workspace.preferences.show_remaining_usage;
@@ -2148,8 +2142,9 @@ impl Shell {
                     .update(|cx| {
                         let center = center.read(cx);
                         accounts.iter().any(|id| {
-                            let key = crate::accounts::Key::new(kind, center.profile(id), None);
-                            center.usage.get(&key).is_some_and(|state| state.fetching)
+                            center
+                                .usage_state(kind, id, None)
+                                .is_some_and(|state| state.fetching)
                         })
                     });
                 if !fetching {
@@ -2163,8 +2158,7 @@ impl Shell {
                 let snapshots: serde_json::Map<String, Value> = accounts
                     .iter()
                     .map(|id| {
-                        let key = crate::accounts::Key::new(kind, center.profile(id), None);
-                        let state = center.usage.get(&key);
+                        let state = center.usage_state(kind, id, None);
                         let status = center.status(kind, id);
                         let snapshot = state.and_then(|s| s.snapshot.as_ref());
                         let meters: Vec<Value> = snapshot

@@ -8,10 +8,7 @@ pub(super) const USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
 pub(super) const USAGE_BETA: &str = "oauth-2025-04-20";
 
 pub(super) fn fetch_for(profile: &crate::accounts::Profile) -> Result<Snapshot, FetchError> {
-    let config = profile
-        .directory(crate::provider::Kind::Claude)
-        .map_err(FetchError::failed)?
-        .or_else(config_dir);
+    let config = profile.claude_config_dir().map_err(FetchError::failed)?;
     let credentials = credentials(config).ok_or_else(|| {
         FetchError::unavailable("Sign in with claude auth login, then refresh usage.")
     })?;
@@ -71,11 +68,6 @@ fn expired_error(oauth: &Value) -> FetchError {
     }
 }
 
-fn config_dir() -> Option<PathBuf> {
-    std::env::var_os("CLAUDE_CONFIG_DIR")
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-}
 fn credentials(config: Option<PathBuf>) -> Option<Value> {
     // On macOS the CLI keeps its login in Keychain only. An item that is there
     // but blank (the CLI clears it when a refresh fails) means signed out; an
@@ -83,7 +75,7 @@ fn credentials(config: Option<PathBuf>) -> Option<Value> {
     // promise a renewal with a long-dead refresh token and hide Sign in.
     #[cfg(target_os = "macos")]
     {
-        if let Some(raw) = keychain(config.as_deref()) {
+        if let Some(raw) = crate::accounts::claude_keychain::read(config.as_deref()) {
             return credential_blob(&raw);
         }
     }
@@ -97,59 +89,6 @@ fn credential_blob(raw: &str) -> Option<Value> {
         .as_str()
         .filter(|s| !s.trim().is_empty())?;
     Some(value)
-}
-
-#[cfg(target_os = "macos")]
-pub(crate) fn delete_keychain(config: &std::path::Path) -> Result<(), String> {
-    use crate::util::run::{Failure, Keep, Run};
-    let service = keychain_service(Some(config));
-    let output = Run::new("/usr/bin/security")
-        .args(["delete-generic-password", "-s", &service])
-        .stdout(Keep::Nothing)
-        .stderr(Keep::Nothing)
-        .deadline(Duration::from_secs(5))
-        .supervised()
-        .run_blocking()
-        .map_err(|failure| match failure {
-            Failure::TimedOut => "Removing Claude credentials timed out".to_owned(),
-            failure => failure.to_string(),
-        })?;
-    // 44: there is no such item.
-    if output.status.success() || output.status.code() == Some(44) {
-        Ok(())
-    } else {
-        Err("Could not remove the account's Claude Keychain credentials".into())
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn keychain_service(config: Option<&std::path::Path>) -> String {
-    use sha2::{Digest, Sha256};
-    use unicode_normalization::UnicodeNormalization;
-    config
-        .map(|dir| {
-            let selector: String = dir.to_string_lossy().nfc().collect();
-            let digest = format!("{:x}", Sha256::digest(selector.as_bytes()));
-            format!("Claude Code-credentials-{}", &digest[..8])
-        })
-        .unwrap_or_else(|| "Claude Code-credentials".into())
-}
-
-#[cfg(target_os = "macos")]
-/// The raw Keychain secret, or None when there is no item (or it cannot be read).
-fn keychain(config: Option<&std::path::Path>) -> Option<String> {
-    use crate::util::run::{Keep, Run};
-    let service = keychain_service(config);
-    let output = Run::new("/usr/bin/security")
-        .args(["find-generic-password", "-s", &service, "-w"])
-        .stdout(Keep::Head(1024 * 1024))
-        .stderr(Keep::Nothing)
-        .deadline(Duration::from_secs(5))
-        .supervised()
-        .run_blocking()
-        .ok()?;
-    (output.status.success() && !output.truncated)
-        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 #[cfg(test)]

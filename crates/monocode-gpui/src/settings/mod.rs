@@ -242,7 +242,7 @@ impl SettingsView {
         ctx: SettingsContext,
         cx: &mut Context<Self>,
     ) -> Self {
-        if let Some(center) = crate::accounts::get(cx) {
+        if let Some(center) = crate::accounts::ui(cx) {
             center.update(cx, |center, _| center.hide_emails());
         }
         let search = cx.new(|cx| {
@@ -302,7 +302,7 @@ impl SettingsView {
                 }
             }),
         ];
-        if let Some(center) = crate::accounts::get(cx) {
+        if let Some(center) = crate::accounts::ui(cx) {
             subscriptions.push(cx.observe(&center, |_, _, cx| cx.notify()));
         }
         subscriptions.push(cx.on_release(|this, cx| this.connections.cancel_job(cx)));
@@ -485,7 +485,7 @@ impl SettingsView {
     }
     pub(crate) fn select_section(&mut self, section: Section, cx: &mut Context<Self>) {
         if self.section != section {
-            if let Some(center) = crate::accounts::get(cx) {
+            if let Some(center) = crate::accounts::ui(cx) {
                 center.update(cx, |center, _| center.hide_emails());
             }
             // A form waiting on its job stays, hidden, until the job ends;

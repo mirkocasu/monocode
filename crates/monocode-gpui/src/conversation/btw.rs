@@ -201,10 +201,10 @@ impl Btw {
                 .into_iter()
                 .map(|thread| {
                     let kind = Kind::from_id(&thread.provider);
-                    let account = monocode_core::accounts::Profile {
-                        id: accounts.selected(kind, &thread.cwd),
-                        root: root.clone(),
-                    };
+                    let account = monocode_core::accounts::Profile::at(
+                        &accounts.selected(kind, &thread.cwd),
+                        root.as_deref(),
+                    );
                     let effort = monocode_core::agent::control::EFFORT_KEYS
                         .into_iter()
                         .find_map(|key| thread.model_settings.get(key).cloned());
@@ -718,7 +718,8 @@ impl Btw {
                     if !store.provider_accounts()?.exists(provider, &settings.account.id) {
                         return Err("This provider account was removed. Choose another account before retrying the side question.".into());
                     }
-                    settings.account.root = store.data_dir().map(std::path::Path::to_path_buf);
+                    let data_dir = store.data_dir().map(std::path::Path::to_path_buf);
+                    settings.account.attach_root(data_dir.as_deref());
                 }
                 let binary = provider::resolve(provider).ok_or_else(|| provider.unavailable_hint())?;
                 provider::run(Request { kind:provider, binary, cwd:cwd.into(), prompt, provider_id:None, model, settings, turn, owner:None }, cancel.clone(), |events| {
@@ -959,8 +960,10 @@ impl Btw {
         }
         let provider = Kind::from_id(&thread.provider);
         let mut account = thread.account.clone();
-        if account.id != monocode_core::accounts::DEFAULT {
-            account.root = crate::accounts::get(cx).map(|center| center.read(cx).root.clone());
+        if let Some(center) = crate::accounts::get(cx) {
+            center.read(cx).attach_root(&mut account);
+        } else {
+            account.attach_root(None);
         }
         // Cached rows show at once; the fresh catalog replaces them.
         let cached = catalog::cached_models_for(provider, &account);

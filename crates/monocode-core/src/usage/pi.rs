@@ -20,10 +20,17 @@ struct PiOAuth {
 }
 
 impl PiUsageProvider {
-    fn key(self) -> &'static str {
+    pub(super) fn key(self) -> &'static str {
         match self {
             Self::Anthropic => "anthropic",
             Self::OpenaiCodex => "openai-codex",
+        }
+    }
+    fn from_id(id: &str) -> Option<Self> {
+        match id {
+            "anthropic" => Some(Self::Anthropic),
+            "openai-codex" => Some(Self::OpenaiCodex),
+            _ => None,
         }
     }
     fn endpoint(self) -> &'static str {
@@ -32,6 +39,13 @@ impl PiUsageProvider {
             Self::OpenaiCodex => "https://chatgpt.com/backend-api/wham/usage",
         }
     }
+}
+
+pub(super) fn provider_for_model(model: Option<&str>) -> Option<PiUsageProvider> {
+    let native =
+        model.and_then(|m| crate::catalog::native_model(m, crate::provider::Kind::Pi.id()))?;
+    let (provider, _) = native.split_once('/')?;
+    PiUsageProvider::from_id(provider)
 }
 
 pub(super) fn fetch(provider: PiUsageProvider) -> Result<Snapshot, FetchError> {
@@ -267,7 +281,8 @@ fn codex_windows(value: &Value) -> Option<Vec<Window>> {
 fn percentage(value: &Value) -> Option<f64> {
     value
         .as_f64()
-        .filter(|v| v.is_finite() && (0.0..=100.0).contains(v))
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .map(|v| v.clamp(0.0, 100.0))
 }
 
 #[cfg(test)]
@@ -567,5 +582,19 @@ mod tests {
         for body in ["{}", "not JSON", r#"{"five_hour":{"utilization":"30"}}"#] {
             assert!(failed(&parse_usage(PiUsageProvider::Anthropic, body)));
         }
+    }
+
+    #[test]
+    fn codex_usage_above_hundred_clamps_and_negative_is_rejected() {
+        let windows = parse_usage(
+            PiUsageProvider::OpenaiCodex,
+            r#"{"rate_limit":{"primary_window":{"used_percent":105,"limit_window_seconds":18000,"reset_at":1790700198}}}"#,
+        )
+        .unwrap();
+        assert_eq!(windows[0].used_percent, 100.0);
+        assert!(failed(&parse_usage(
+            PiUsageProvider::OpenaiCodex,
+            r#"{"rate_limit":{"primary_window":{"used_percent":-1,"limit_window_seconds":18000}}}"#,
+        )));
     }
 }
