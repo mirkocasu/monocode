@@ -237,3 +237,75 @@ fn saved_search_builds_its_matcher_once_for_every_message() {
     assert!(hits.iter().all(|hit| hit.highlights.len() == 1));
     assert_eq!(compiled() - before, 1);
 }
+
+#[test]
+fn quick_open_search_and_completion_rank_identically_and_respect_limit_and_cancel() {
+    let raw: Vec<ProjectFile> = [
+        "src/nested/deep/search_panel.rs",
+        "src/search.rs",
+        "search.rs",
+        "crates/app/src/SearchView.tsx",
+        "docs/search-notes.md",
+        "a/b/c/search_extra.rs",
+        "İstanbul/CaféSearch.rs",
+    ]
+    .into_iter()
+    .chain((0..60).map(|i| match i % 3 {
+        0 => "z/search_0.rs",
+        1 => "z/search_1.rs",
+        _ => "z/other.rs",
+    }))
+    .enumerate()
+    .map(|(ix, rel)| {
+        let relative = if ix >= 7 {
+            format!(
+                "z/item_{ix:03}_{}.rs",
+                if ix % 3 == 2 { "other" } else { "search" }
+            )
+        } else {
+            rel.to_owned()
+        };
+        let name = relative.rsplit('/').next().unwrap().to_owned();
+        ProjectFile {
+            name,
+            path: format!("/repo/{relative}"),
+            relative,
+        }
+    })
+    .collect();
+    let index = ProjectIndex::from_project_files("/repo", raw.clone());
+
+    for query in ["search", "sv", "srch rs", "café", "İ"] {
+        let ranked: Vec<&str> = rank_files(&index, query, 40, None)
+            .into_iter()
+            .map(IndexedFile::relative)
+            .collect();
+        let hits: Vec<String> = file_hits(&index, query, &[], 40, None)
+            .into_iter()
+            .map(|h| h.meta)
+            .collect();
+        let legacy: Vec<String> = filenames(&raw, query, &[])
+            .into_iter()
+            .map(|h| h.meta)
+            .collect();
+        assert_eq!(ranked.len(), hits.len(), "query={query}");
+        for (a, b) in ranked.iter().zip(hits.iter()) {
+            assert_eq!(*a, b.as_str(), "query={query}");
+        }
+        assert_eq!(hits, legacy, "query={query}");
+    }
+
+    assert_eq!(rank_files(&index, "search", 5, None).len(), 5);
+    assert_eq!(
+        rank_files(&index, "search", 10, Some(&AtomicBool::new(true))).len(),
+        0
+    );
+    assert_eq!(
+        FuzzyQuery::new("café").score_prelowercased("CaféSearch.rs", "cafésearch.rs"),
+        fuzzy("café", "CaféSearch.rs").map(|(s, _)| s)
+    );
+    assert_eq!(
+        FuzzyQuery::new("İ").score_prelowercased("İstanbul", "i\u{307}stanbul"),
+        fuzzy("İ", "İstanbul").map(|(s, _)| s)
+    );
+}

@@ -15,12 +15,11 @@ use std::{
 };
 
 use monocode_core::{
-    composer,
     diff::{self, Line, LineKind},
-    files::{self, ProjectFile},
+    files::{self, IndexedFile},
     git,
     provider::Kind,
-    scm,
+    scm, search as core_search,
 };
 use serde_json::{Value, json};
 
@@ -94,16 +93,34 @@ pub(crate) fn files(root: &Path, relative: &str) -> Result<Value, String> {
     Ok(json!({ "entries": entries }))
 }
 
+static SEARCH_CANCEL: LazyLock<Mutex<Option<Arc<AtomicBool>>>> = LazyLock::new(|| Mutex::new(None));
+
+fn next_search_cancel() -> Arc<AtomicBool> {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut slot = SEARCH_CANCEL.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(prev) = slot.replace(cancel.clone()) {
+        prev.store(true, std::sync::atomic::Ordering::Release);
+    }
+    cancel
+}
+
 /// Files whose paths match a phone's search, best first, from the same index
 /// and ranking as the desktop's quick open. The index lists files only.
 pub(crate) fn search(root: &Path, query: &str) -> Result<Value, String> {
+    search_with_cancel(root, query, &next_search_cancel())
+}
+
+fn search_with_cancel(root: &Path, query: &str, cancel: &AtomicBool) -> Result<Value, String> {
     if query.trim().is_empty() {
         return Ok(json!({ "results": [] }));
     }
-    let files = files::list_project_files(&root.to_string_lossy())?;
-    let results: Vec<Value> = composer::rank_files(&files, query, 50)
+    let index = files::project_index(&root.to_string_lossy(), Some(cancel))?;
+    if cancel.load(std::sync::atomic::Ordering::Acquire) {
+        return Ok(json!({ "results": [] }));
+    }
+    let results: Vec<Value> = core_search::rank_files(&index, query, 50, Some(cancel))
         .into_iter()
-        .map(|file| json!({ "path": file.relative, "name": file.name }))
+        .map(|file| json!({ "path": file.relative(), "name": file.name() }))
         .collect();
     Ok(json!({ "results": results }))
 }
@@ -171,8 +188,11 @@ fn resolve_openable(root: &Path, href: &str) -> Option<String> {
     if hint.is_empty() {
         return None;
     }
-    let files = files::list_project_files(&root.to_string_lossy()).unwrap_or_default();
-    Some(pick_openable(&files, &hint).unwrap_or(hint))
+    let index = files::project_index(&root.to_string_lossy(), None).ok();
+    let matched = index
+        .as_deref()
+        .and_then(|idx| pick_openable(idx.files(), &hint));
+    Some(matched.unwrap_or(hint))
 }
 
 fn openable_hint(root: &Path, href: &str) -> String {
@@ -194,23 +214,23 @@ fn openable_hint(root: &Path, href: &str) -> String {
         .to_string()
 }
 
-fn pick_openable(files: &[ProjectFile], hint: &str) -> Option<String> {
-    if let Some(file) = files.iter().find(|file| file.relative == hint) {
-        return Some(file.relative.clone());
+fn pick_openable(files: &[IndexedFile], hint: &str) -> Option<String> {
+    if let Some(file) = files.iter().find(|file| file.relative() == hint) {
+        return Some(file.relative().to_owned());
     }
     let suffix = format!("/{hint}");
-    let ends = |file: &&ProjectFile| file.relative.ends_with(&suffix);
+    let ends = |file: &&IndexedFile| file.relative().ends_with(&suffix);
     let mut suffixed: Vec<_> = files
         .iter()
-        .filter(|file| ends(file) || hint.ends_with(&file.relative))
+        .filter(|file| ends(file) || hint.ends_with(file.relative()))
         .collect();
     if suffixed.len() == 1 {
-        return Some(suffixed[0].relative.clone());
+        return Some(suffixed[0].relative().to_owned());
     }
     let name = hint.rsplit('/').find(|part| !part.is_empty())?;
-    let mut named: Vec<_> = files.iter().filter(|file| file.name == name).collect();
+    let mut named: Vec<_> = files.iter().filter(|file| file.name() == name).collect();
     if named.len() == 1 {
-        return Some(named[0].relative.clone());
+        return Some(named[0].relative().to_owned());
     }
     suffixed.retain(ends);
     let candidates = if suffixed.is_empty() {
@@ -218,8 +238,8 @@ fn pick_openable(files: &[ProjectFile], hint: &str) -> Option<String> {
     } else {
         &mut suffixed
     };
-    candidates.sort_by_key(|file| file.relative.len());
-    candidates.first().map(|file| file.relative.clone())
+    candidates.sort_by_key(|file| file.relative().len());
+    candidates.first().map(|file| file.relative().to_owned())
 }
 
 // ---------------------------------------------------------------------------
@@ -1116,5 +1136,29 @@ mod tests {
         assert_eq!(strip("src/app.ts:12:3"), "src/app.ts");
         assert_eq!(strip("src/app.ts#L4-L9"), "src/app.ts");
         assert_eq!(strip("src/app.ts"), "src/app.ts");
+    }
+
+    #[test]
+    fn mobile_search_shares_cached_index_and_cancels_superseded_requests() {
+        let dir = Temp::new("search-cancel");
+        let root = &dir.0;
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/widget.rs"), "fn widget() {}").unwrap();
+
+        let shared = files::project_index(&root.to_string_lossy(), None).unwrap();
+        let reply = search(root, "widget").unwrap();
+        assert_eq!(reply["results"][0]["path"], "src/widget.rs");
+        assert!(Arc::ptr_eq(
+            &shared,
+            &files::cached_project_index(&root.to_string_lossy()).unwrap()
+        ));
+
+        let first = next_search_cancel();
+        assert!(!first.load(std::sync::atomic::Ordering::Acquire));
+        let second = next_search_cancel();
+        assert!(first.load(std::sync::atomic::Ordering::Acquire));
+        assert!(!second.load(std::sync::atomic::Ordering::Acquire));
+        let cancelled = search_with_cancel(root, "widget", &first).unwrap();
+        assert_eq!(cancelled["results"], json!([]));
     }
 }

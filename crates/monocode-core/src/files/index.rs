@@ -4,18 +4,23 @@ use super::Ignore;
 use crate::util::{
     env::{expand_home, home},
     git::{git, Git},
-    paths::path_to_js,
+    paths::{join_path, normalize, path_key, path_to_js},
     run::{Keep, Output},
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering},
-    time::Duration,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, OnceLock,
+    },
+    time::{Duration, Instant},
 };
 const MAX_PROJECT_FILES: usize = 20_000;
 const MAX_WALK_DIRS: usize = 4_000;
+const MAX_CACHED_ROOTS: usize = 24;
+const INDEX_TTL: Duration = Duration::from_secs(30);
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
@@ -23,6 +28,369 @@ pub struct ProjectFile {
     pub name: String,
     pub path: String,
     pub relative: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct IndexedFile {
+    relative: String,
+    relative_lower: String,
+    name_start: usize,
+    name_lower_start: usize,
+}
+
+impl IndexedFile {
+    pub fn new(relative: String) -> Self {
+        let name_start = relative.rfind('/').map_or(0, |i| i + 1);
+        let (relative_lower, name_lower_start) = if relative.is_ascii() {
+            (relative.to_ascii_lowercase(), name_start)
+        } else {
+            let (dir, name) = relative.split_at(name_start);
+            let mut lower = dir.to_lowercase();
+            let name_lower_start = lower.len();
+            lower.push_str(&name.to_lowercase());
+            (lower, name_lower_start)
+        };
+        Self {
+            relative,
+            relative_lower,
+            name_start,
+            name_lower_start,
+        }
+    }
+
+    pub fn relative(&self) -> &str {
+        &self.relative
+    }
+
+    pub fn name(&self) -> &str {
+        &self.relative[self.name_start..]
+    }
+
+    pub fn relative_lower(&self) -> &str {
+        &self.relative_lower
+    }
+
+    pub fn name_lower(&self) -> &str {
+        &self.relative_lower[self.name_lower_start..]
+    }
+
+    pub fn to_project_file(&self, root: &str) -> ProjectFile {
+        ProjectFile {
+            name: self.name().to_owned(),
+            path: join_path(root, &self.relative),
+            relative: self.relative.clone(),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct MentionIndex {
+    short_mentions: HashMap<String, String>,
+    known_tokens: HashSet<String>,
+}
+
+#[derive(Debug)]
+pub struct ProjectIndex {
+    root: String,
+    files: Vec<IndexedFile>,
+    mentions: OnceLock<MentionIndex>,
+}
+
+impl ProjectIndex {
+    pub fn empty(cwd: &str) -> Self {
+        Self::from_indexed(resolved_root_string(cwd), Vec::new())
+    }
+
+    pub fn from_project_files(root: &str, files: Vec<ProjectFile>) -> Self {
+        let files = files
+            .into_iter()
+            .map(|f| IndexedFile::new(f.relative))
+            .collect();
+        Self::from_indexed(resolved_root_string(root), files)
+    }
+
+    fn from_indexed(root: String, files: Vec<IndexedFile>) -> Self {
+        Self {
+            root,
+            files,
+            mentions: OnceLock::new(),
+        }
+    }
+
+    pub fn root(&self) -> &str {
+        &self.root
+    }
+
+    pub fn files(&self) -> &[IndexedFile] {
+        &self.files
+    }
+
+    pub fn len(&self) -> usize {
+        self.files.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty()
+    }
+
+    pub fn full_path(&self, file: &IndexedFile) -> String {
+        join_path(&self.root, file.relative())
+    }
+
+    pub fn find_by_path(&self, path: &str) -> Option<&IndexedFile> {
+        let root = self.root.trim_end_matches('/');
+        let rel = if root.is_empty() {
+            path
+        } else if let Some(rel) = path.strip_prefix(root).and_then(|s| s.strip_prefix('/')) {
+            rel
+        } else {
+            path
+        };
+        self.files.iter().find(|f| f.relative() == rel)
+    }
+
+    fn mention_index(&self) -> &MentionIndex {
+        self.mentions.get_or_init(|| {
+            let mut counts = HashMap::<&str, usize>::new();
+            for file in &self.files {
+                *counts.entry(file.name()).or_default() += 1;
+            }
+            let mut short_mentions = HashMap::new();
+            let mut known_tokens = HashSet::with_capacity(self.files.len());
+            for file in &self.files {
+                let full = crate::composer::mention_text(file.relative());
+                if file.name() != file.relative()
+                    && counts[file.name()] == 1
+                    && !file.name().chars().any(char::is_whitespace)
+                {
+                    let short = crate::composer::mention_text(file.name());
+                    known_tokens.insert(short.clone());
+                    short_mentions.insert(short, full.clone());
+                }
+                known_tokens.insert(full);
+            }
+            MentionIndex {
+                short_mentions,
+                known_tokens,
+            }
+        })
+    }
+
+    pub fn short_mentions(&self) -> &HashMap<String, String> {
+        &self.mention_index().short_mentions
+    }
+
+    pub fn mention_label(&self, file: &IndexedFile) -> String {
+        let full = crate::composer::mention_text(file.relative());
+        let short = crate::composer::mention_text(file.name());
+        if self.short_mentions().get(&short) == Some(&full) {
+            short
+        } else {
+            full
+        }
+    }
+
+    pub fn has_mention(&self, token: &str) -> bool {
+        self.mention_index().known_tokens.contains(token)
+    }
+}
+
+fn resolved_root_string(cwd: &str) -> String {
+    if super::remote::is_remote(Path::new(cwd)) {
+        normalize(cwd)
+    } else {
+        path_to_js(&expand_home(Path::new(cwd)))
+    }
+}
+
+fn cache_key(cwd: &str) -> String {
+    path_key(&resolved_root_string(cwd))
+}
+
+#[derive(Default)]
+struct CacheEntry {
+    used: u64,
+    generation: u64,
+    index: Option<Arc<ProjectIndex>>,
+    loaded_at: Option<Instant>,
+}
+
+#[derive(Default)]
+struct IndexCache {
+    clock: u64,
+    entries: HashMap<String, CacheEntry>,
+}
+
+impl IndexCache {
+    fn entry_mut(&mut self, key: &str) -> &mut CacheEntry {
+        self.clock += 1;
+        let used = self.clock;
+        let entry = self.entries.entry(key.to_owned()).or_default();
+        entry.used = used;
+        entry
+    }
+
+    fn fresh(&mut self, key: &str) -> Option<Arc<ProjectIndex>> {
+        let entry = self.entries.get_mut(key)?;
+        if entry.loaded_at.is_some_and(|at| at.elapsed() < INDEX_TTL) {
+            self.clock += 1;
+            entry.used = self.clock;
+            entry.index.clone()
+        } else {
+            None
+        }
+    }
+
+    fn generation(&self, key: &str) -> u64 {
+        self.entries.get(key).map_or(0, |e| e.generation)
+    }
+
+    fn put(&mut self, key: &str, index: Arc<ProjectIndex>) {
+        let entry = self.entry_mut(key);
+        entry.index = Some(index);
+        entry.loaded_at = Some(Instant::now());
+        self.trim();
+    }
+
+    fn invalidate(&mut self, key: &str) {
+        let entry = self.entry_mut(key);
+        entry.loaded_at = None;
+        entry.generation = entry.generation.wrapping_add(1);
+        self.trim();
+    }
+
+    fn trim(&mut self) {
+        while self.entries.len() > MAX_CACHED_ROOTS {
+            let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| e.used)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+    }
+}
+
+fn index_cache() -> &'static Mutex<IndexCache> {
+    static CACHE: OnceLock<Mutex<IndexCache>> = OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+fn gate(key: &str) -> Arc<Mutex<()>> {
+    static GATES: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
+    let mut gates = GATES
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if gates.len() > MAX_CACHED_ROOTS * 4 {
+        gates.retain(|_, g| Arc::strong_count(g) > 1);
+    }
+    gates.entry(key.to_owned()).or_default().clone()
+}
+
+pub fn cached_project_index(cwd: &str) -> Option<Arc<ProjectIndex>> {
+    let key = cache_key(cwd);
+    index_cache()
+        .lock()
+        .ok()
+        .and_then(|mut cache| cache.fresh(&key))
+}
+
+pub fn is_index_current(cwd: &str, index: &Arc<ProjectIndex>) -> bool {
+    let key = cache_key(cwd);
+    index_cache()
+        .lock()
+        .ok()
+        .and_then(|mut cache| cache.fresh(&key))
+        .is_some_and(|cached| Arc::ptr_eq(&cached, index))
+}
+
+pub fn invalidate_project_index(cwd: &str) {
+    let key = cache_key(cwd);
+    if let Ok(mut cache) = index_cache().lock() {
+        cache.invalidate(&key);
+    }
+}
+
+pub fn project_index(cwd: &str, cancel: Option<&AtomicBool>) -> Result<Arc<ProjectIndex>, String> {
+    if cancel.is_some_and(|token| token.load(Ordering::Acquire)) {
+        return Ok(Arc::new(ProjectIndex::empty(cwd)));
+    }
+    let key = cache_key(cwd);
+    if let Some(cached) = index_cache()
+        .lock()
+        .ok()
+        .and_then(|mut cache| cache.fresh(&key))
+    {
+        return Ok(cached);
+    }
+    let gate = gate(&key);
+    let _turn = gate.lock().unwrap_or_else(|e| e.into_inner());
+    for attempt in 0..2 {
+        if cancel.is_some_and(|token| token.load(Ordering::Acquire)) {
+            return Ok(Arc::new(ProjectIndex::empty(cwd)));
+        }
+        let state = index_cache()
+            .lock()
+            .ok()
+            .map(|mut cache| cache.fresh(&key).ok_or_else(|| cache.generation(&key)));
+        let generation = match state {
+            Some(Ok(cached)) => return Ok(cached),
+            Some(Err(gen)) => Some(gen),
+            None => None,
+        };
+        let index = Arc::new(build_project_index(cwd, cancel)?);
+        if cancel.is_some_and(|token| token.load(Ordering::Acquire)) {
+            return Ok(Arc::new(ProjectIndex::empty(cwd)));
+        }
+        let invalidated = index_cache().lock().ok().is_some_and(|mut cache| {
+            if attempt == 0 && generation.is_some_and(|before| cache.generation(&key) != before) {
+                true
+            } else {
+                cache.put(&key, index.clone());
+                false
+            }
+        });
+        if !invalidated {
+            return Ok(index);
+        }
+    }
+    unreachable!("loop always returns on attempt 1")
+}
+
+fn build_project_index(cwd: &str, cancel: Option<&AtomicBool>) -> Result<ProjectIndex, String> {
+    if super::remote::is_remote(Path::new(cwd)) {
+        let files: Vec<ProjectFile> = super::remote::command(
+            super::remote::Command::ListProjectFiles,
+            serde_json::json!({"cwd":cwd}),
+        )?;
+        if cancel.is_some_and(|token| token.load(Ordering::Acquire)) {
+            return Ok(ProjectIndex::empty(cwd));
+        }
+        return Ok(ProjectIndex::from_project_files(cwd, files));
+    }
+    let root = expand_home(Path::new(cwd));
+    if !root.is_dir() {
+        return Err(format!("{}: Not a directory", root.display()));
+    }
+    if !is_indexable_root(&root) {
+        return Ok(ProjectIndex::empty(cwd));
+    }
+    if cancel.is_some_and(|token| token.load(Ordering::Acquire)) {
+        return Ok(ProjectIndex::empty(cwd));
+    }
+    let relatives = if let Some(files) = git_ls_files_relatives(&root, cancel, MAX_LS_FILES_BYTES) {
+        files
+    } else if cancel.is_some_and(|token| token.load(Ordering::Acquire)) {
+        return Ok(ProjectIndex::empty(cwd));
+    } else {
+        walk_project_relatives(&root, cancel)
+    };
+    let indexed = relatives.into_iter().map(IndexedFile::new).collect();
+    Ok(ProjectIndex::from_indexed(path_to_js(&root), indexed))
 }
 
 /// Workspace files for Quick Open. Prefer `git ls-files` (gitignore-aware,
@@ -81,11 +449,11 @@ pub fn list_project_files_sync_cancellable(
 
 const MAX_LS_FILES_BYTES: usize = 8 * 1024 * 1024;
 
-fn git_ls_files(
+fn git_ls_files_relatives(
     root: &Path,
     cancel: Option<&AtomicBool>,
     max_bytes: usize,
-) -> Option<Vec<ProjectFile>> {
+) -> Option<Vec<String>> {
     // Routed through the bounded reader rather than `Command::output()`: this
     // is the path a cancelled search actually takes, because a repository with
     // a git index never reaches the walk. `output()` buffers the whole listing
@@ -128,23 +496,35 @@ fn git_ls_files(
         if relative.ends_with('/') || path_has_skipped_dir(&relative) {
             continue;
         }
-        let path = root.join(&relative);
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        let Some(name) = relative.rsplit('/').next().filter(|n| !n.is_empty()) else {
             continue;
         };
         if name == ".DS_Store" {
             continue;
         }
-        files.push(ProjectFile {
-            name: name.to_string(),
-            path: path_to_js(&path),
-            relative,
-        });
+        files.push(relative);
         if files.len() >= MAX_PROJECT_FILES {
             break;
         }
     }
     Some(files)
+}
+
+fn relatives_to_project_files(root: &Path, relatives: Vec<String>) -> Vec<ProjectFile> {
+    let root_str = path_to_js(root);
+    relatives
+        .into_iter()
+        .map(|relative| IndexedFile::new(relative).to_project_file(&root_str))
+        .collect()
+}
+
+fn git_ls_files(
+    root: &Path,
+    cancel: Option<&AtomicBool>,
+    max_bytes: usize,
+) -> Option<Vec<ProjectFile>> {
+    git_ls_files_relatives(root, cancel, max_bytes)
+        .map(|relatives| relatives_to_project_files(root, relatives))
 }
 
 /// What `git` printed, up to `max_bytes` or 5 seconds (past either it is
@@ -164,7 +544,7 @@ pub(crate) fn git_output_capped<'a>(
         .ok()
 }
 
-fn walk_project_files(root: &Path, cancel: Option<&AtomicBool>) -> Vec<ProjectFile> {
+fn walk_project_relatives(root: &Path, cancel: Option<&AtomicBool>) -> Vec<String> {
     let stopped = || cancel.is_some_and(|flag| flag.load(Ordering::Acquire));
     let ignore = Ignore::load(root);
     let mut files = Vec::new();
@@ -211,18 +591,17 @@ fn walk_project_files(root: &Path, cancel: Option<&AtomicBool>) -> Vec<ProjectFi
             let Ok(relative) = path.strip_prefix(root) else {
                 continue;
             };
-            let relative = path_to_js(relative);
-            files.push(ProjectFile {
-                name: name.to_string(),
-                path: path_to_js(&path),
-                relative,
-            });
+            files.push(path_to_js(relative));
             if files.len() >= MAX_PROJECT_FILES {
                 break;
             }
         }
     }
     files
+}
+
+fn walk_project_files(root: &Path, cancel: Option<&AtomicBool>) -> Vec<ProjectFile> {
+    relatives_to_project_files(root, walk_project_relatives(root, cancel))
 }
 
 /// Build-output and dependency folders skipped by both indexing and the file
@@ -384,5 +763,58 @@ mod tests {
         assert!(!walk_project_files(root, None)
             .iter()
             .any(|file| file.relative.starts_with("DerivedData/")));
+    }
+
+    #[test]
+    fn shared_project_index_reuses_arc_precomputes_lowercase_and_refreshes_on_invalidation() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        assert!(git(root).args(["init", "-q"]).succeeds());
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/Unique.rs"), "fn a() {}").unwrap();
+        std::fs::write(root.join("src/mod.rs"), "").unwrap();
+        std::fs::create_dir_all(root.join("lib")).unwrap();
+        std::fs::write(root.join("lib/mod.rs"), "").unwrap();
+
+        let root_str = root.to_str().unwrap();
+        let first = project_index(root_str, None).unwrap();
+        let second = project_index(root_str, None).unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        assert!(is_index_current(root_str, &first));
+        assert!(cached_project_index(root_str).is_some());
+
+        let unique = first
+            .files()
+            .iter()
+            .find(|f| f.relative() == "src/Unique.rs")
+            .unwrap();
+        assert_eq!(unique.name(), "Unique.rs");
+        assert_eq!(unique.name_lower(), "unique.rs");
+        assert_eq!(unique.relative_lower(), "src/unique.rs");
+        assert_eq!(first.mention_label(unique), "@Unique.rs");
+        assert!(first.has_mention("@Unique.rs"));
+        assert!(first.has_mention("@src/Unique.rs"));
+        let non_unique = first
+            .files()
+            .iter()
+            .find(|f| f.relative() == "src/mod.rs")
+            .unwrap();
+        assert_eq!(first.mention_label(non_unique), "@src/mod.rs");
+
+        let unicode = IndexedFile::new("İstanbul/Café.rs".into());
+        assert_eq!(unicode.name(), "Café.rs");
+        assert_eq!(unicode.name_lower(), "café.rs");
+        assert_eq!(unicode.relative_lower(), "i\u{307}stanbul/café.rs");
+
+        std::fs::write(root.join("added.rs"), "").unwrap();
+        assert!(Arc::ptr_eq(&first, &project_index(root_str, None).unwrap()));
+
+        invalidate_project_index(root_str);
+        assert!(!is_index_current(root_str, &first));
+        assert!(cached_project_index(root_str).is_none());
+
+        let refreshed = project_index(root_str, None).unwrap();
+        assert!(!Arc::ptr_eq(&first, &refreshed));
+        assert!(refreshed.files().iter().any(|f| f.relative() == "added.rs"));
     }
 }

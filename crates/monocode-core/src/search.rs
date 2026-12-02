@@ -2,12 +2,12 @@
 //! matches, stable identities, and the same per-scope ordering and limits.
 pub mod project;
 use crate::{
-    files::ProjectFile,
+    files::{IndexedFile, ProjectFile, ProjectIndex},
     store::Session,
     transcript::{message_end, message_text, Role, Row},
 };
 use std::{
-    collections::HashMap,
+    collections::{BinaryHeap, HashMap},
     ops::Range,
     sync::atomic::{AtomicBool, Ordering},
 };
@@ -118,53 +118,225 @@ pub fn recency(updated: u64) -> i64 {
     (24. * (1. - (crate::time::now_ms().saturating_sub(updated).min(week) as f64 / week as f64)))
         .round() as i64
 }
+fn is_boundary_byte(b: u8) -> bool {
+    matches!(b, b'/' | b'\\' | b'-' | b'_' | b'.' | b' ')
+}
+
+fn is_boundary_char(ch: char) -> bool {
+    matches!(ch, '/' | '\\' | '-' | '_' | '.' | ' ')
+}
+
+/// Pre-parsed, lowercased fuzzy query shared across all candidate checks in a search.
+pub struct FuzzyQuery {
+    tokens: Vec<Vec<char>>,
+    ascii_tokens: Option<Vec<Vec<u8>>>,
+}
+
+impl FuzzyQuery {
+    pub fn new(query: &str) -> Self {
+        let mut tokens: Vec<Vec<char>> = Vec::new();
+        let mut ascii = true;
+        for token in query.split_whitespace() {
+            if !token.is_ascii() {
+                ascii = false;
+            }
+            tokens.push(token.chars().flat_map(char::to_lowercase).collect());
+        }
+        let ascii_tokens = ascii.then(|| {
+            tokens
+                .iter()
+                .map(|t| t.iter().map(|&c| c as u8).collect())
+                .collect()
+        });
+        Self {
+            tokens,
+            ascii_tokens,
+        }
+    }
+
+    pub fn score(&self, text: &str) -> Option<i64> {
+        self.score_internal(text, None)
+    }
+
+    pub fn score_prelowercased(&self, text: &str, text_lower: &str) -> Option<i64> {
+        if self.tokens.is_empty() {
+            return Some(0);
+        }
+        if text.is_ascii() {
+            if let Some(ascii_tokens) = &self.ascii_tokens {
+                return self.score_ascii(text.as_bytes(), ascii_tokens, None);
+            }
+        }
+        for needle in &self.tokens {
+            let mut qi = 0;
+            for ch in text_lower.chars() {
+                if ch == needle[qi] {
+                    qi += 1;
+                    if qi == needle.len() {
+                        break;
+                    }
+                }
+            }
+            if qi != needle.len() {
+                return None;
+            }
+        }
+        self.score_internal(text, None)
+    }
+
+    pub fn score_with_ranges(&self, text: &str) -> Option<(i64, Vec<Range<usize>>)> {
+        let mut ranges = Vec::new();
+        let score = self.score_internal(text, Some(&mut ranges))?;
+        ranges.sort_by_key(|r| r.start);
+        ranges.dedup();
+        Some((score, ranges))
+    }
+
+    fn score_ascii(
+        &self,
+        bytes: &[u8],
+        ascii_tokens: &[Vec<u8>],
+        mut ranges: Option<&mut Vec<Range<usize>>>,
+    ) -> Option<i64> {
+        let mut score = 0i64;
+        for needle in ascii_tokens {
+            if bytes.len() < needle.len() {
+                return None;
+            }
+            let mut qi = 0;
+            let mut consecutive = 0i64;
+            for (ix, &b) in bytes.iter().enumerate() {
+                if qi == needle.len() {
+                    break;
+                }
+                if b.to_ascii_lowercase() != needle[qi] {
+                    consecutive = 0;
+                    continue;
+                }
+                consecutive += 1;
+                score += 1 + consecutive * 4;
+                if ix == 0 || is_boundary_byte(bytes[ix - 1]) {
+                    score += 14;
+                } else if b.is_ascii_uppercase() && !bytes[ix - 1].is_ascii_uppercase() {
+                    score += 10;
+                }
+                if let Some(out) = ranges.as_deref_mut() {
+                    out.push(ix..ix + 1);
+                }
+                qi += 1;
+            }
+            if qi != needle.len() {
+                return None;
+            }
+            score -= bytes.len() as i64 - needle.len() as i64;
+        }
+        Some(score)
+    }
+
+    fn score_internal(
+        &self,
+        text: &str,
+        mut ranges: Option<&mut Vec<Range<usize>>>,
+    ) -> Option<i64> {
+        if self.tokens.is_empty() {
+            return Some(0);
+        }
+        if text.is_ascii() {
+            if let Some(ascii_tokens) = &self.ascii_tokens {
+                return self.score_ascii(text.as_bytes(), ascii_tokens, ranges);
+            }
+        }
+
+        let mut total_lower_chars: Option<usize> = None;
+        let mut score = 0i64;
+        for needle in &self.tokens {
+            let mut qi = 0;
+            let mut consecutive = 0i64;
+            let mut prev_ch: Option<char> = None;
+            let mut lower_count = 0usize;
+            for (at, ch) in text.char_indices() {
+                if ch.is_ascii() {
+                    lower_count += 1;
+                    if qi < needle.len() {
+                        if ch.to_ascii_lowercase() == needle[qi] {
+                            consecutive += 1;
+                            score += 1 + consecutive * 4;
+                            if prev_ch.is_none_or(is_boundary_char) {
+                                score += 14;
+                            } else if ch.is_ascii_uppercase()
+                                && prev_ch.is_some_and(|p| !p.is_ascii_uppercase())
+                            {
+                                score += 10;
+                            }
+                            if let Some(out) = ranges.as_deref_mut() {
+                                out.push(at..at + 1);
+                            }
+                            qi += 1;
+                            if qi == needle.len() && total_lower_chars.is_some() {
+                                break;
+                            }
+                        } else {
+                            consecutive = 0;
+                        }
+                    }
+                    prev_ch = Some(ch);
+                } else {
+                    for lower in ch.to_lowercase() {
+                        lower_count += 1;
+                        if qi < needle.len() {
+                            if lower == needle[qi] {
+                                consecutive += 1;
+                                score += 1 + consecutive * 4;
+                                if prev_ch.is_none_or(is_boundary_char) {
+                                    score += 14;
+                                } else if ch.is_ascii_uppercase()
+                                    && prev_ch.is_some_and(|p| !p.is_ascii_uppercase())
+                                {
+                                    score += 10;
+                                }
+                                if let Some(out) = ranges.as_deref_mut() {
+                                    out.push(at..at + ch.len_utf8());
+                                }
+                                qi += 1;
+                            } else {
+                                consecutive = 0;
+                            }
+                        }
+                        prev_ch = Some(ch);
+                    }
+                    if qi == needle.len() && total_lower_chars.is_some() {
+                        break;
+                    }
+                }
+            }
+            if qi != needle.len() {
+                return None;
+            }
+            let total = *total_lower_chars.get_or_insert(lower_count);
+            score -= total as i64 - needle.len() as i64;
+        }
+        Some(score)
+    }
+}
+
 /// Port of shared/lib/fuzzy.ts. Positions are native UTF-8 byte ranges.
 pub fn fuzzy(query: &str, text: &str) -> Option<(i64, Vec<Range<usize>>)> {
-    let chars: Vec<_> = text
-        .char_indices()
-        .flat_map(|(at, ch)| ch.to_lowercase().map(move |lower| (at, ch, lower)))
-        .collect();
-    let mut score = 0;
-    let mut ranges = Vec::new();
-    for token in query.split_whitespace() {
-        let needle: Vec<_> = token.chars().flat_map(char::to_lowercase).collect();
-        let mut qi = 0;
-        let mut consecutive = 0;
-        for (ix, &(at, ch, lower)) in chars.iter().enumerate() {
-            if qi == needle.len() {
-                break;
-            }
-            if lower != needle[qi] {
-                consecutive = 0;
-                continue;
-            }
-            consecutive += 1;
-            score += 1 + consecutive * 4;
-            if ix == 0 || "/\\-_. ".contains(chars[ix - 1].1) {
-                score += 14;
-            } else if ch.is_ascii_uppercase() && !chars[ix - 1].1.is_ascii_uppercase() {
-                score += 10;
-            }
-            ranges.push(at..at + ch.len_utf8());
-            qi += 1;
-        }
-        if qi != needle.len() {
-            return None;
-        }
-        score -= chars.len() as i64 - needle.len() as i64;
-    }
-    ranges.sort_by_key(|r| r.start);
-    ranges.dedup();
-    Some((score, ranges))
+    FuzzyQuery::new(query).score_with_ranges(text)
 }
+
+pub fn fuzzy_score(query: &str, text: &str) -> Option<i64> {
+    FuzzyQuery::new(query).score(text)
+}
+
 pub fn titles(rows: &[Session], query: &str) -> Vec<Hit> {
     if query.trim().is_empty() {
         return vec![];
     }
+    let fq = FuzzyQuery::new(query);
     rows.iter()
         .filter_map(|s| {
             let title = crate::session_title::display_title(&s.title, &s.provider);
-            let (score, highlights) = fuzzy(query, title)?;
+            let (score, highlights) = fq.score_with_ranges(title)?;
             Some(Hit {
                 id: format!("conversation:{}", s.id),
                 target: Target::Conversation(s.id),
@@ -179,14 +351,15 @@ pub fn titles(rows: &[Session], query: &str) -> Vec<Hit> {
         .collect()
 }
 pub fn projects(paths: &[String], query: &str) -> Vec<Hit> {
+    let fq = FuzzyQuery::new(query);
     paths
         .iter()
         .filter_map(|path| {
             let title = crate::util::paths::basename(path);
-            let (score, highlights) = if let Some((s, h)) = fuzzy(query, &title) {
+            let (score, highlights) = if let Some((s, h)) = fq.score_with_ranges(&title) {
                 (s + 80, h)
             } else {
-                (fuzzy(query, path)?.0, vec![])
+                (fq.score(path)?, vec![])
             };
             Some(Hit {
                 id: format!("project:{path}"),
@@ -201,41 +374,211 @@ pub fn projects(paths: &[String], query: &str) -> Vec<Hit> {
         })
         .collect()
 }
-pub fn filenames(files: &[ProjectFile], query: &str, recent: &[String]) -> Vec<Hit> {
-    let mut hits: Vec<_> = files
-        .iter()
-        .filter_map(|f| {
-            let (mut score, highlights) = if let Some((s, h)) = fuzzy(query, &f.name) {
-                (s + 400, h)
+
+struct HeapItem<'a, T> {
+    item: &'a T,
+    score: i64,
+    relative: &'a str,
+}
+
+impl<T> HeapItem<'_, T> {
+    fn cmp_worst(&self, other: &Self) -> std::cmp::Ordering {
+        other
+            .score
+            .cmp(&self.score)
+            .then_with(|| self.relative.len().cmp(&other.relative.len()))
+            .then_with(|| self.relative.cmp(other.relative))
+    }
+}
+
+impl<T> PartialEq for HeapItem<'_, T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp_worst(other) == std::cmp::Ordering::Equal
+    }
+}
+impl<T> Eq for HeapItem<'_, T> {}
+impl<T> PartialOrd for HeapItem<'_, T> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl<T> Ord for HeapItem<'_, T> {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.cmp_worst(other)
+    }
+}
+
+fn recent_boosts<'a>(recent: &'a [String], root: Option<&str>) -> HashMap<&'a str, i64> {
+    if recent.is_empty() {
+        return HashMap::new();
+    }
+    let mut map = HashMap::with_capacity(recent.len());
+    let root = root.map(|r| r.trim_end_matches('/'));
+    for (ix, path) in recent.iter().enumerate() {
+        let boost = (30 - ix.min(30)) as i64 * 8;
+        if let Some(root) = root {
+            if root.is_empty() {
+                map.entry(path.as_str()).or_insert(boost);
+            } else if let Some(rel) = path.strip_prefix(root).and_then(|s| s.strip_prefix('/')) {
+                map.entry(rel).or_insert(boost);
             } else {
-                (fuzzy(query, &f.relative)?.0, vec![])
-            };
-            if let Some(ix) = recent.iter().position(|p| p == &f.path) {
-                score += (30 - ix.min(30)) as i64 * 8;
+                map.entry(path.as_str()).or_insert(boost);
             }
-            Some(Hit {
-                id: format!("file:{}", f.path),
-                target: Target::File {
-                    path: f.path.clone(),
-                    location: None,
-                },
-                title: f.name.clone(),
-                meta: f.relative.clone(),
-                provider: String::new(),
-                highlights,
-                score,
-                updated_at: 0,
-            })
-        })
-        .collect();
-    hits.sort_by(|a, b| {
-        b.score
-            .cmp(&a.score)
-            .then(a.meta.len().cmp(&b.meta.len()))
-            .then(a.meta.cmp(&b.meta))
-    });
-    hits.truncate(40);
-    hits
+        } else {
+            map.entry(path.as_str()).or_insert(boost);
+        }
+    }
+    map
+}
+
+fn rank_top_files<'a, T>(
+    items: &'a [T],
+    fq: &FuzzyQuery,
+    limit: usize,
+    cancel: Option<&AtomicBool>,
+    score_item: impl Fn(&'a T, &FuzzyQuery) -> Option<(i64, &'a str)>,
+    recent_boost: impl Fn(&T) -> i64,
+) -> Vec<(&'a T, i64)> {
+    if limit == 0 || items.is_empty() || cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Vec::new();
+    }
+    let mut heap: BinaryHeap<HeapItem<'a, T>> = BinaryHeap::with_capacity(limit);
+    for (ix, item) in items.iter().enumerate() {
+        if (ix & 255) == 0 && cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Vec::new();
+        }
+        let Some((base, relative)) = score_item(item, fq) else {
+            continue;
+        };
+        let candidate = HeapItem {
+            item,
+            score: base + recent_boost(item),
+            relative,
+        };
+        if heap.len() < limit {
+            heap.push(candidate);
+        } else if let Some(mut worst) = heap.peek_mut() {
+            if candidate.cmp_worst(&worst) == std::cmp::Ordering::Less {
+                *worst = candidate;
+            }
+        }
+    }
+    let mut winners = heap.into_vec();
+    winners.sort_unstable_by(|a, b| a.cmp_worst(b));
+    winners.into_iter().map(|w| (w.item, w.score)).collect()
+}
+
+/// Rank files from the shared per-root index using the single unified fuzzy
+/// ranker, keeping only the top `limit` winners without sorting all candidates.
+pub fn rank_files<'a>(
+    index: &'a ProjectIndex,
+    query: &str,
+    limit: usize,
+    cancel: Option<&AtomicBool>,
+) -> Vec<&'a IndexedFile> {
+    let fq = FuzzyQuery::new(query);
+    rank_top_files(
+        index.files(),
+        &fq,
+        limit,
+        cancel,
+        |f, fq| {
+            let s = fq
+                .score_prelowercased(f.name(), f.name_lower())
+                .map(|s| s + 400)
+                .or_else(|| fq.score_prelowercased(f.relative(), f.relative_lower()))?;
+            Some((s, f.relative()))
+        },
+        |_| 0,
+    )
+    .into_iter()
+    .map(|(file, _)| file)
+    .collect()
+}
+
+/// Build search [`Hit`]s for the top `limit` matching files in `index`.
+pub fn file_hits(
+    index: &ProjectIndex,
+    query: &str,
+    recent: &[String],
+    limit: usize,
+    cancel: Option<&AtomicBool>,
+) -> Vec<Hit> {
+    let fq = FuzzyQuery::new(query);
+    let recent = recent_boosts(recent, Some(index.root()));
+    rank_top_files(
+        index.files(),
+        &fq,
+        limit,
+        cancel,
+        |f, fq| {
+            let s = fq
+                .score_prelowercased(f.name(), f.name_lower())
+                .map(|s| s + 400)
+                .or_else(|| fq.score_prelowercased(f.relative(), f.relative_lower()))?;
+            Some((s, f.relative()))
+        },
+        |f| recent.get(f.relative()).copied().unwrap_or(0),
+    )
+    .into_iter()
+    .map(|(f, score)| {
+        let path = index.full_path(f);
+        let highlights = fq
+            .score_with_ranges(f.name())
+            .map(|(_, h)| h)
+            .unwrap_or_default();
+        Hit {
+            id: format!("file:{path}"),
+            target: Target::File {
+                path,
+                location: None,
+            },
+            title: f.name().to_owned(),
+            meta: f.relative().to_owned(),
+            provider: String::new(),
+            highlights,
+            score,
+            updated_at: 0,
+        }
+    })
+    .collect()
+}
+
+pub fn filenames(files: &[ProjectFile], query: &str, recent: &[String]) -> Vec<Hit> {
+    let fq = FuzzyQuery::new(query);
+    let recent = recent_boosts(recent, None);
+    rank_top_files(
+        files,
+        &fq,
+        40,
+        None,
+        |f, fq| {
+            let s = fq
+                .score(&f.name)
+                .map(|s| s + 400)
+                .or_else(|| fq.score(&f.relative))?;
+            Some((s, f.relative.as_str()))
+        },
+        |f| recent.get(f.path.as_str()).copied().unwrap_or(0),
+    )
+    .into_iter()
+    .map(|(f, score)| Hit {
+        id: format!("file:{}", f.path),
+        target: Target::File {
+            path: f.path.clone(),
+            location: None,
+        },
+        title: f.name.clone(),
+        meta: f.relative.clone(),
+        provider: String::new(),
+        highlights: fq
+            .score_with_ranges(&f.name)
+            .map(|(_, h)| h)
+            .unwrap_or_default(),
+        score,
+        updated_at: 0,
+    })
+    .collect()
 }
 /// A search regex, counted in tests so they can see how often one is built.
 pub(crate) fn compile(pattern: &str, case_insensitive: bool) -> Option<regex::Regex> {

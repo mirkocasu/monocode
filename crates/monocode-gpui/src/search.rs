@@ -12,6 +12,7 @@ use gpui::{
     Subscription, Task, Window, canvas, div, fill, point, prelude::*, px, relative, size,
 };
 use monocode_core::{
+    files::ProjectIndex,
     search::{self, Hit, Scope, Target},
     store::Session,
     transcript::Row,
@@ -24,6 +25,58 @@ use std::{
     },
     time::Duration,
 };
+
+/// Cancels superseded background search work and shares the 200 ms typing debounce.
+pub(crate) struct SearchGate {
+    cancel: Arc<AtomicBool>,
+    pending: Option<Task<()>>,
+}
+
+impl Default for SearchGate {
+    fn default() -> Self {
+        Self {
+            cancel: Arc::new(AtomicBool::new(false)),
+            pending: None,
+        }
+    }
+}
+
+impl Drop for SearchGate {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+    }
+}
+
+impl SearchGate {
+    pub(crate) fn reset(&mut self) -> Arc<AtomicBool> {
+        self.cancel.store(true, Ordering::Release);
+        self.cancel = Arc::new(AtomicBool::new(false));
+        self.pending = None;
+        self.cancel.clone()
+    }
+
+    pub(crate) fn token(&self) -> Arc<AtomicBool> {
+        self.cancel.clone()
+    }
+
+    pub(crate) fn debounce<V: 'static>(
+        &mut self,
+        cx: &mut Context<V>,
+        run: impl FnOnce(&mut V, &mut Context<V>) + 'static,
+    ) -> Arc<AtomicBool> {
+        let token = self.reset();
+        let check = token.clone();
+        self.pending = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(crate::motion::DEBOUNCE)
+                .await;
+            if !check.load(Ordering::Acquire) {
+                let _ = this.update(cx, run);
+            }
+        }));
+        token
+    }
+}
 
 pub(crate) enum Event {
     Open(Target, String),
@@ -52,7 +105,10 @@ pub(crate) struct SearchView {
     original_header: Option<f32>,
     /// Floating command panel; otherwise the original full page.
     panel: bool,
-    files: Vec<monocode_core::files::ProjectFile>,
+    index: Option<Arc<ProjectIndex>>,
+    file_hits: Vec<Hit>,
+    file_hits_query: String,
+    file_hits_index: Option<Arc<ProjectIndex>>,
     scope: Scope,
     query: String,
     hits: Vec<Hit>,
@@ -68,21 +124,17 @@ pub(crate) struct SearchView {
     files_loading: bool,
     truncated: (bool, bool),
     error: Option<String>,
-    cancel: Arc<AtomicBool>,
-    listing_cancel: Arc<AtomicBool>,
-    debounce: Option<Task<()>>,
+    gate: SearchGate,
+    _listing_gate: SearchGate,
+    rank_gate: SearchGate,
+    #[cfg(test)]
+    file_rank_runs: usize,
     _changed: Subscription,
 }
 impl EventEmitter<Event> for SearchView {}
 impl Focusable for SearchView {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
         self.input.focus_handle(cx)
-    }
-}
-impl Drop for SearchView {
-    fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Release);
-        self.listing_cancel.store(true, Ordering::Release);
     }
 }
 impl SearchView {
@@ -110,22 +162,25 @@ impl SearchView {
             this.active = 0;
             this.refresh(cx);
         });
-        let listing_cancel = Arc::new(AtomicBool::new(false));
-        let flag = listing_cancel.clone();
-        let root = cwd.clone();
-        let work = cx.background_executor().spawn(async move {
-            monocode_core::files::list_project_files_sync_cancellable(&root, Some(&flag))
-        });
-        cx.spawn(async move |this, cx| {
-            let result = work.await;
-            let _ = this.update(cx, |this, cx| {
-                if let Ok(files) = result {
-                    this.files = files;
-                    this.rank(cx);
-                }
-            });
-        })
-        .detach();
+        let listing_gate = SearchGate::default();
+        let cached_index = monocode_core::files::cached_project_index(&cwd);
+        if cached_index.is_none() {
+            let flag = listing_gate.token();
+            let root = cwd.clone();
+            let work = cx
+                .background_executor()
+                .spawn(async move { monocode_core::files::project_index(&root, Some(&flag)) });
+            cx.spawn(async move |this, cx| {
+                let result = work.await;
+                let _ = this.update(cx, |this, cx| {
+                    if let Ok(index) = result {
+                        this.index = Some(index);
+                        this.rank(cx);
+                    }
+                });
+            })
+            .detach();
+        }
         let mut view = Self {
             input,
             cwd,
@@ -138,7 +193,10 @@ impl SearchView {
             classic: sources.classic,
             original_header: None,
             panel: sources.panel,
-            files: vec![],
+            index: cached_index,
+            file_hits: vec![],
+            file_hits_query: String::new(),
+            file_hits_index: None,
             scope: Scope::All,
             query: String::new(),
             hits: vec![],
@@ -154,9 +212,11 @@ impl SearchView {
             files_loading: false,
             truncated: (false, false),
             error: None,
-            cancel: Arc::new(AtomicBool::new(false)),
-            listing_cancel,
-            debounce: None,
+            gate: SearchGate::default(),
+            _listing_gate: listing_gate,
+            rank_gate: SearchGate::default(),
+            #[cfg(test)]
+            file_rank_runs: 0,
             _changed: changed,
         };
         // Recent conversations show at once; recent files join once listed.
@@ -213,7 +273,7 @@ impl SearchView {
         if self.query.is_empty() || !self.scope.sessions() || self.live_task.is_some() {
             return;
         }
-        let check = self.cancel.clone();
+        let check = self.gate.token();
         self.live_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(100))
@@ -222,7 +282,7 @@ impl SearchView {
                 let live = this.live.clone();
                 let summaries = this.summaries.clone();
                 let query = this.query.clone();
-                let flag = this.cancel.clone();
+                let flag = this.gate.token();
                 (
                     cx.background_executor().spawn(async move {
                         summaries
@@ -254,6 +314,64 @@ impl SearchView {
         }));
     }
     fn rank(&mut self, cx: &mut Context<Self>) {
+        if self.query.is_empty() {
+            self.rank_gate.reset();
+            self.file_hits.clear();
+            self.file_hits_query.clear();
+            self.file_hits_index = None;
+            self.regroup(cx);
+            return;
+        }
+        if self.scope.files() {
+            let same_index = match (&self.file_hits_index, &self.index) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            };
+            if self.file_hits_query != self.query || !same_index {
+                self.file_hits.clear();
+                if let Some(index) = self.index.clone()
+                    && !index.is_empty()
+                {
+                    #[cfg(test)]
+                    {
+                        self.file_rank_runs += 1;
+                    }
+                    let flag = self.rank_gate.reset();
+                    let check = flag.clone();
+                    let query = self.query.clone();
+                    let recent = self.recent.clone();
+                    let work = cx.background_executor().spawn(async move {
+                        search::file_hits(&index, &query, &recent, 40, Some(&flag))
+                    });
+                    let ranked_index = self.index.clone();
+                    let ranked_query = self.query.clone();
+                    cx.spawn(async move |this, cx| {
+                        let hits = work.await;
+                        if check.load(Ordering::Acquire) {
+                            return;
+                        }
+                        let _ = this.update(cx, |this, cx| {
+                            if this.query != ranked_query {
+                                return;
+                            }
+                            this.file_hits = hits;
+                            this.file_hits_query = ranked_query;
+                            this.file_hits_index = ranked_index;
+                            this.regroup(cx);
+                        });
+                    })
+                    .detach();
+                } else {
+                    self.rank_gate.reset();
+                    self.file_hits_query = self.query.clone();
+                    self.file_hits_index = self.index.clone();
+                }
+            }
+        }
+        self.regroup(cx);
+    }
+    fn regroup(&mut self, cx: &mut Context<Self>) {
         self.hits = if self.query.is_empty() {
             if self.panel {
                 self.suggestions()
@@ -261,13 +379,18 @@ impl SearchView {
                 vec![]
             }
         } else {
+            let file_hits = if self.scope.files() && self.file_hits_query == self.query {
+                self.file_hits.iter().cloned()
+            } else {
+                [].iter().cloned()
+            };
             search::grouped(
                 search::titles(&self.summaries, &self.query)
                     .into_iter()
-                    .chain(self.local.clone())
-                    .chain(self.remote.clone())
-                    .chain(search::filenames(&self.files, &self.query, &self.recent))
-                    .chain(self.content.clone())
+                    .chain(self.local.iter().cloned())
+                    .chain(self.remote.iter().cloned())
+                    .chain(file_hits)
+                    .chain(self.content.iter().cloned())
                     .chain(search::projects(&self.projects, &self.query)),
                 self.scope,
             )
@@ -279,9 +402,7 @@ impl SearchView {
         cx.notify();
     }
     fn refresh(&mut self, cx: &mut Context<Self>) {
-        self.cancel.store(true, Ordering::Release);
-        self.cancel = Arc::new(AtomicBool::new(false));
-        self.debounce = None;
+        self.gate.reset();
         self.live_task = None;
         self.local.clear();
         self.remote.clear();
@@ -295,18 +416,13 @@ impl SearchView {
         if self.query.is_empty() {
             return;
         }
-        self.debounce = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(crate::motion::DEBOUNCE)
-                .await;
-            let _ = this.update(cx, |this, cx| this.start(cx));
-        }));
+        self.gate.debounce(cx, |this, cx| this.start(cx));
     }
     fn start(&mut self, cx: &mut Context<Self>) {
         if self.scope.sessions() {
             let store = self.store.clone();
             let query = self.query.clone();
-            let flag = self.cancel.clone();
+            let flag = self.gate.token();
             let check = flag.clone();
             let live = self.live.clone();
             let summaries = self.summaries.clone();
@@ -355,7 +471,7 @@ impl SearchView {
         if self.scope.files() {
             let cwd = self.cwd.clone();
             let query = self.query.clone();
-            let flag = self.cancel.clone();
+            let flag = self.gate.token();
             let check = flag.clone();
             let work = cx.background_executor().spawn(async move {
                 search::project::search_project(
@@ -587,25 +703,32 @@ impl SearchView {
             score: 0,
             updated_at: s.updated_at,
         }));
-        hits.extend(
-            self.recent
-                .iter()
-                .filter_map(|path| self.files.iter().find(|f| &f.path == path))
-                .take(files)
-                .map(|f| Hit {
-                    id: format!("file:{}", f.path),
-                    target: Target::File {
-                        path: f.path.clone(),
-                        location: None,
-                    },
-                    title: f.name.clone(),
-                    meta: f.relative.clone(),
-                    provider: String::new(),
-                    highlights: vec![],
-                    score: 0,
-                    updated_at: 0,
-                }),
-        );
+        if files > 0
+            && let Some(index) = &self.index
+        {
+            hits.extend(
+                self.recent
+                    .iter()
+                    .filter_map(|path| index.find_by_path(path))
+                    .take(files)
+                    .map(|f| {
+                        let path = index.full_path(f);
+                        Hit {
+                            id: format!("file:{path}"),
+                            target: Target::File {
+                                path,
+                                location: None,
+                            },
+                            title: f.name().to_owned(),
+                            meta: f.relative().to_owned(),
+                            provider: String::new(),
+                            highlights: vec![],
+                            score: 0,
+                            updated_at: 0,
+                        }
+                    }),
+            );
+        }
         hits.extend(self.projects.iter().take(projects).map(|path| Hit {
             id: format!("project:{path}"),
             target: Target::Project(path.clone()),
@@ -1327,7 +1450,7 @@ mod tests {
                         .iter()
                         .all(|h| matches!(h.target, Target::File { .. }))
                 );
-                let stale = view.cancel.clone();
+                let stale = view.gate.token();
                 view.input
                     .update(cx, |i, cx| i.set_text("absent".into(), cx));
                 // Changed is delivered after this update.
@@ -1407,6 +1530,62 @@ mod tests {
         visual.simulate_keystrokes("shift-tab");
         window
             .update(visual, |view, _, _| assert_eq!(view.scope, Scope::All))
+            .unwrap();
+    }
+    #[gpui::test]
+    fn search_shares_project_index_and_caches_file_hits_across_session_updates(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = TempDir::new();
+        std::fs::write(dir.path().join("alpha_target.rs"), "fn alpha() {}\n").unwrap();
+        let cwd = dir.path().to_string_lossy().into_owned();
+        let preloaded = monocode_core::files::project_index(&cwd, None).unwrap();
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let session = store.create("codex", &cwd).unwrap();
+        let window = cx.update(|cx| {
+            input::bind(cx);
+            crate::shell::bind_keys(cx);
+            cx.open_window(Default::default(), |w, cx| {
+                let view = cx.new(|cx| {
+                    SearchView::new(
+                        cwd.clone(),
+                        Arc::new(Mutex::new(store)),
+                        Sources {
+                            summaries: vec![session.clone()],
+                            ..Default::default()
+                        },
+                        cx,
+                    )
+                });
+                w.focus(&view.focus_handle(cx), cx);
+                view
+            })
+            .unwrap()
+        });
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, _| {
+                assert!(Arc::ptr_eq(&preloaded, view.index.as_ref().unwrap()));
+            })
+            .unwrap();
+        cx.simulate_input(window.into(), "alpha");
+        cx.run_until_parked();
+        let runs_after_query = window
+            .update(cx, |view, _, cx| {
+                assert_eq!(view.file_rank_runs, 5);
+                let mut updated = session.clone();
+                updated.title = "alpha updated".into();
+                view.update_session(updated, Arc::new(Vec::new()), cx);
+                view.file_rank_runs
+            })
+            .unwrap();
+        cx.executor().advance_clock(crate::motion::DEBOUNCE);
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, _| {
+                assert_eq!(view.file_rank_runs, runs_after_query);
+                assert!(view.hits.iter().any(|h| h.title == "alpha_target.rs"));
+            })
             .unwrap();
     }
 }

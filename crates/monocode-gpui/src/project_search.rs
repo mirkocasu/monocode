@@ -4,22 +4,16 @@ use crate::{
     file_icons::file_type_icon,
     git_status::checkout,
     input::{self, Input},
+    search::SearchGate,
     theme::*,
     ui::{DANGER, stroke, tabular},
 };
 use gpui::{
     AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, HighlightStyle, Role,
-    ScrollHandle, StyledText, Subscription, Task, Window, div, point, prelude::*, px, rgb,
+    ScrollHandle, StyledText, Window, div, point, prelude::*, px, rgb,
 };
 use monocode_core::search::project::{self, SearchMatch, SearchOptions};
-use std::{
-    collections::HashMap,
-    ops::Range,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-};
+use std::{collections::HashMap, ops::Range, sync::atomic::Ordering};
 
 pub(crate) enum SearchEvent {
     Open {
@@ -57,10 +51,9 @@ pub(crate) struct ProjectSearch {
     groups: Vec<Group>,
     count: usize,
     truncated: bool,
-    cancel: Arc<AtomicBool>,
-    debounce: Option<Task<()>>,
+    gate: SearchGate,
     scroll: ScrollHandle,
-    _subscriptions: Vec<Subscription>,
+    _subscriptions: Vec<gpui::Subscription>,
 }
 
 impl EventEmitter<SearchEvent> for ProjectSearch {}
@@ -68,12 +61,6 @@ impl EventEmitter<SearchEvent> for ProjectSearch {}
 impl Focusable for ProjectSearch {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
         self.query.focus_handle(cx)
-    }
-}
-
-impl Drop for ProjectSearch {
-    fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Release);
     }
 }
 
@@ -112,8 +99,7 @@ impl ProjectSearch {
             groups: Vec::new(),
             count: 0,
             truncated: false,
-            cancel: Arc::new(AtomicBool::new(false)),
-            debounce: None,
+            gate: SearchGate::default(),
             scroll: ScrollHandle::new(),
             _subscriptions: subscriptions,
         }
@@ -166,9 +152,7 @@ impl ProjectSearch {
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
-        self.cancel.store(true, Ordering::Release);
-        self.cancel = Arc::new(AtomicBool::new(false));
-        self.debounce = None;
+        self.gate.reset();
         self.loading = false;
         self.error = None;
         self.truncated = false;
@@ -181,22 +165,14 @@ impl ProjectSearch {
             return;
         }
         if self.active {
-            let check = self.cancel.clone();
-            self.debounce = Some(cx.spawn(async move |this, cx| {
-                cx.background_executor()
-                    .timer(crate::motion::DEBOUNCE)
-                    .await;
-                if !check.load(Ordering::Acquire) {
-                    let _ = this.update(cx, |this, cx| this.start(options, cx));
-                }
-            }));
+            self.gate.debounce(cx, |this, cx| this.start(options, cx));
         }
         cx.notify();
     }
 
     fn start(&mut self, options: SearchOptions, cx: &mut Context<Self>) {
         self.loading = true;
-        let flag = self.cancel.clone();
+        let flag = self.gate.token();
         let check = flag.clone();
         let work = cx.background_executor().spawn(async move {
             let result =
