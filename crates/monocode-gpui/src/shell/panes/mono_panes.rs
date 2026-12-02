@@ -5,7 +5,7 @@
 use super::*;
 
 impl Shell {
-    pub(super) fn mono_pane_id(&self, id: i64) -> Option<&str> {
+    pub(in crate::shell) fn mono_pane_id(&self, id: i64) -> Option<&str> {
         match self.workspace.mono_pane_tab(id)? {
             TitleTab::Mono { id, .. } => Some(id.as_str()),
             _ => None,
@@ -13,7 +13,7 @@ impl Shell {
     }
 
     /// The visible Mono as a drop target: its whole view, by edge.
-    pub(super) fn mono_view_hit(
+    pub(in crate::shell) fn mono_view_hit(
         &self,
         position: Point<Pixels>,
         cx: &App,
@@ -41,7 +41,7 @@ impl Shell {
 
     /// A drop on the visible Mono first turns it into a lone pane in its own
     /// tab, so the drop can split beside it like any other pane.
-    pub(super) fn resolve_mono_target(
+    pub(in crate::shell) fn resolve_mono_target(
         &mut self,
         target: PaneTarget,
         cx: &mut Context<Self>,
@@ -61,7 +61,7 @@ impl Shell {
     }
 
     /// A Mono tab released over a pane, or over another visible Mono.
-    pub(super) fn drop_mono_tab(
+    pub(in crate::shell) fn drop_mono_tab(
         &mut self,
         mono: TitleTab,
         window: &mut Window,
@@ -84,7 +84,7 @@ impl Shell {
     }
 
     /// Focus a Mono's pane, showing the tab that holds it.
-    pub(super) fn open_mono_pane(
+    pub(in crate::shell) fn open_mono_pane(
         &mut self,
         pane: i64,
         window: &mut Window,
@@ -117,7 +117,11 @@ impl Shell {
     }
 
     /// The focused Mono pane's composer.
-    pub(super) fn focus_mono_pane(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    pub(in crate::shell) fn focus_mono_pane(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Some(id) = self
             .workspace
             .active
@@ -134,7 +138,11 @@ impl Shell {
 
     /// Opening a Mono that lives in a split focuses its pane instead of
     /// showing the same chat a second time.
-    pub(super) fn redirect_mono_to_pane(&mut self, id: &str, cx: &mut Context<Self>) -> bool {
+    pub(in crate::shell) fn redirect_mono_to_pane(
+        &mut self,
+        id: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Some(pane) = self.workspace.mono_pane(id) else {
             return false;
         };
@@ -148,7 +156,7 @@ impl Shell {
         true
     }
 
-    pub(super) fn mono_panes_unsettled(&self, cx: &App) -> bool {
+    pub(in crate::shell) fn mono_panes_unsettled(&self, cx: &App) -> bool {
         self.workspace.mono_pane_ids().any(|pane| {
             self.workspace
                 .tab_of(pane)
@@ -161,7 +169,11 @@ impl Shell {
 
     /// Panes whose Mono was deleted close; a Mono left alone in its tab
     /// becomes its Mono tab again, shown when it had focus.
-    pub(super) fn settle_mono_panes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(in crate::shell) fn settle_mono_panes(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.workspace.has_mono_panes() {
             return;
         }
@@ -186,7 +198,7 @@ impl Shell {
     }
 
     /// A Mono pane: its split header over the Mono's chat.
-    pub(super) fn mono_pane_surface(
+    pub(in crate::shell) fn mono_pane_surface(
         &mut self,
         pane: i64,
         split: Option<f32>,
@@ -209,12 +221,12 @@ impl Shell {
             .into_any_element()
     }
 
-    pub(super) fn mono_pane_title(&self, pane: i64, cx: &App) -> Option<String> {
+    pub(in crate::shell) fn mono_pane_title(&self, pane: i64, cx: &App) -> Option<String> {
         let id = self.mono_pane_id(pane)?;
         self.monos.as_ref()?.read(cx).label(id)
     }
 
-    pub(super) fn mono_pane_mark(&self, pane: i64, cx: &App) -> Option<PaneMark> {
+    pub(in crate::shell) fn mono_pane_mark(&self, pane: i64, cx: &App) -> Option<PaneMark> {
         let id = self.mono_pane_id(pane)?;
         let (mascot, color) = self.monos.as_ref()?.read(cx).pane_mark(id)?;
         Some(PaneMark::Mono(mascot, color))

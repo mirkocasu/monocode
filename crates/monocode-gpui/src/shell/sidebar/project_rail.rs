@@ -12,7 +12,7 @@ use monocode_core::scm::DiffStats;
 use monocode_core::util::paths::is_remote_path;
 use std::time::Instant;
 
-pub(super) const ICON_RAIL_WIDTH: f32 = 48.;
+pub(in crate::shell) const ICON_RAIL_WIDTH: f32 = 48.;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ProjectRailRow {
@@ -23,7 +23,7 @@ enum ProjectRailRow {
     Gap,
     Empty,
 }
-pub(super) struct ProjectRailList {
+pub(in crate::shell) struct ProjectRailList {
     state: ListState,
     rows: Vec<ProjectRailRow>,
     monos: usize,
@@ -34,7 +34,7 @@ pub(super) struct ProjectRailList {
     skip_click: bool,
 }
 impl ProjectRailList {
-    pub(super) fn new(cx: &mut Context<Shell>) -> Self {
+    pub(in crate::shell) fn new(cx: &mut Context<Shell>) -> Self {
         let state = ListState::new(0, ListAlignment::Top, px(96.));
         let owner = cx.weak_entity();
         state.set_scroll_handler(move |_, _, cx| {
@@ -108,13 +108,13 @@ impl ProjectRailList {
     }
 }
 #[derive(Default)]
-pub(super) struct ProjectRailStats {
+pub(in crate::shell) struct ProjectRailStats {
     values: HashMap<String, Option<DiffStats>>,
     queued: HashSet<String>,
     loading: bool,
     deferred: bool,
 }
-pub(super) struct ProjectRailDrag {
+pub(in crate::shell) struct ProjectRailDrag {
     path: String,
     group: bool,
     order: Vec<String>,
@@ -163,7 +163,7 @@ impl Render for ProjectTooltip {
     }
 }
 impl Shell {
-    pub(super) fn left_sidebar_width(&self, cx: &App) -> f32 {
+    pub(in crate::shell) fn left_sidebar_width(&self, cx: &App) -> f32 {
         self.project_rail_drawn_width()
             + if !self.session_sidebar_available(cx) {
                 0.
@@ -171,7 +171,7 @@ impl Shell {
                 self.workspace.sidebar_width() * self.sidebar_fraction
             }
     }
-    pub(super) fn project_rail_frame(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(in crate::shell) fn project_rail_frame(&self, cx: &mut Context<Self>) -> AnyElement {
         let width = self.project_rail_drawn_width();
         let frame = div()
             .id("project-rail-frame")
@@ -253,7 +253,7 @@ impl Shell {
             frame
         }
     }
-    pub(super) fn project_rail(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    pub(in crate::shell) fn project_rail(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let compact = !self.workspace.project_rail_open && self.settings.is_none();
         let header = titlebar_drag_area().h(px(TITLE_BAR_HEIGHT)).flex_shrink_0();
         if self.settings.is_some() {
@@ -1000,7 +1000,7 @@ impl Shell {
             row
         }
     }
-    pub(super) fn project_rail_group_controls(
+    pub(in crate::shell) fn project_rail_group_controls(
         &self,
         id: &str,
         events: &mut Vec<Subscription>,
@@ -1293,19 +1293,19 @@ impl Shell {
             row
         }
     }
-    pub(super) fn reveal_active_project_rail(&self) {
+    pub(in crate::shell) fn reveal_active_project_rail(&self) {
         if let Some(ix) = self.project_rail_list.rows.iter().position(
             |row| matches!(row,ProjectRailRow::Project {path,..} if path==&self.workspace.project),
         ) {
             self.project_rail_list.state.scroll_to_reveal_item(ix);
         }
     }
-    pub(super) fn toggle_project_rail_pin(&mut self, path: &str, cx: &mut Context<Self>) {
+    pub(in crate::shell) fn toggle_project_rail_pin(&mut self, path: &str, cx: &mut Context<Self>) {
         self.workspace.toggle_project_rail_pin(path);
         self.save(cx);
         self.projects_frame.update(cx, |_, cx| cx.notify());
     }
-    pub(super) fn assign_project_rail_group(
+    pub(in crate::shell) fn assign_project_rail_group(
         &mut self,
         path: &str,
         group: &str,
@@ -1316,7 +1316,7 @@ impl Shell {
         self.save(cx);
         self.projects_frame.update(cx, |_, cx| cx.notify());
     }
-    pub(super) fn create_project_rail_group(
+    pub(in crate::shell) fn create_project_rail_group(
         &mut self,
         path: Option<&str>,
         cx: &mut Context<Self>,
@@ -1390,7 +1390,7 @@ impl Shell {
             .as_ref()
             .is_some_and(|drag| drag.active)
     }
-    pub(super) fn project_rail_animating(&self, now: Instant) -> bool {
+    pub(in crate::shell) fn project_rail_animating(&self, now: Instant) -> bool {
         self.layout_mode().is_classic()
             && self.workspace.project_rail_open
             && self.project_rail_list.shifts.moving(now)
@@ -1469,7 +1469,7 @@ impl Shell {
             active: false,
         });
     }
-    pub(super) fn move_project_rail_drag(
+    pub(in crate::shell) fn move_project_rail_drag(
         &mut self,
         event: &MouseMoveEvent,
         cx: &mut Context<Self>,
@@ -1511,7 +1511,7 @@ impl Shell {
         }
         self.projects_frame.update(cx, |_, cx| cx.notify());
     }
-    pub(super) fn finish_project_rail_drag(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::shell) fn finish_project_rail_drag(&mut self, cx: &mut Context<Self>) {
         let Some(drag) = self.project_rail_drag.take() else {
             return;
         };
@@ -1547,7 +1547,7 @@ impl Shell {
         self.save(cx);
         self.projects_frame.update(cx, |_, cx| cx.notify());
     }
-    pub(super) fn cancel_project_rail_drag(&mut self, cx: &mut Context<Self>) -> bool {
+    pub(in crate::shell) fn cancel_project_rail_drag(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(drag) = self.project_rail_drag.take() else {
             return false;
         };
@@ -1626,7 +1626,7 @@ impl Shell {
         })
         .detach();
     }
-    pub(super) fn sync_project_rail_git_stats(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::shell) fn sync_project_rail_git_stats(&mut self, cx: &mut Context<Self>) {
         let git = self.git.read(cx);
         if let Some(stats) = git.stats() {
             let followed = git.project().to_owned();
@@ -1639,7 +1639,7 @@ impl Shell {
 
     /// Only the checkout the git observer follows gets change events; the
     /// other rows are reread from here, and rows of removed projects dropped.
-    pub(super) fn refresh_project_rail_stats(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::shell) fn refresh_project_rail_stats(&mut self, cx: &mut Context<Self>) {
         let projects = self.workspace.projects();
         self.project_rail_stats
             .values

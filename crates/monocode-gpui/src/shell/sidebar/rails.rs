@@ -26,8 +26,8 @@ pub(crate) struct Rails {
     /// Agent rows opened to their details, by lead and task.
     open_tasks: HashSet<OpenTask>,
     /// This frame's /operator groups, and the sessions they took from the list.
-    pub(super) started: HashMap<i64, Vec<i64>>,
-    pub(super) children: HashSet<i64>,
+    pub(in crate::shell) started: HashMap<i64, Vec<i64>>,
+    pub(in crate::shell) children: HashSet<i64>,
 }
 #[derive(Clone, Copy)]
 struct Motion {
@@ -76,7 +76,7 @@ pub(crate) enum Rail<'a> {
 
 /// `.zen-phase-step.orchestration-tree-step`: a step branching off the
 /// transcript's tool rail, its row 2px lower inside the step's padding.
-pub(super) fn step(last: bool, child: impl IntoElement) -> gpui::Div {
+pub(in crate::shell) fn step(last: bool, child: impl IntoElement) -> gpui::Div {
     div()
         .relative()
         .pl(px(20.))
@@ -97,7 +97,10 @@ impl Shell {
     /// groupStartedSessions: each listed session another started joins the
     /// listed session at the top of its chain; one whose caller is not listed
     /// stays where it is.
-    pub(super) fn started_groups(&self, ids: &[i64]) -> (HashMap<i64, Vec<i64>>, HashSet<i64>) {
+    pub(in crate::shell) fn started_groups(
+        &self,
+        ids: &[i64],
+    ) -> (HashMap<i64, Vec<i64>>, HashSet<i64>) {
         let listed: HashSet<i64> = ids.iter().copied().collect();
         let caller = |id: i64| self.sessions.started_by(id).filter(|p| listed.contains(p));
         let mut groups: HashMap<i64, Vec<i64>> = HashMap::new();
@@ -119,7 +122,7 @@ impl Shell {
         (groups, children)
     }
     /// Orchestrated workers live on their lead's rail, never in the list.
-    pub(super) fn orchestration_worker(&self, id: i64) -> bool {
+    pub(in crate::shell) fn orchestration_worker(&self, id: i64) -> bool {
         self.sessions.is_orchestration_worker(id)
     }
     fn rail<'a>(&'a self, id: i64, started: &'a HashMap<i64, Vec<i64>>) -> Option<Rail<'a>> {
@@ -144,7 +147,7 @@ impl Shell {
     }
     /// Moves each rail toward its open state. A rail the sidebar first shows
     /// is simply there; later changes grow and fold.
-    pub(super) fn sync_rails(&mut self, ids: &[i64], cx: &mut Context<Self>) {
+    pub(in crate::shell) fn sync_rails(&mut self, ids: &[i64], cx: &mut Context<Self>) {
         let (started, children) = if self.layout_mode().is_classic() {
             // Original Sidebar.tsx leaves /operator launches in the list.
             (HashMap::new(), HashSet::new())
@@ -191,20 +194,24 @@ impl Shell {
     }
     /// Whether a rail is still growing or folding: the sidebar draws its next
     /// frame without listing its rows again.
-    pub(super) fn rails_moving(&self, now: std::time::Instant) -> bool {
+    pub(in crate::shell) fn rails_moving(&self, now: std::time::Instant) -> bool {
         self.rails
             .motions
             .values()
             .any(|motion| !motion.tween.done(now))
     }
     /// A session row and, under it, whatever rail it has.
-    pub(super) fn session_card(&self, id: i64, cx: &mut Context<Self>) -> AnyElement {
+    pub(in crate::shell) fn session_card(&self, id: i64, cx: &mut Context<Self>) -> AnyElement {
         self.session_card_at_depth(id, false, cx)
     }
 
     /// Folder members use the same compact row as an Operator's children,
     /// while keeping any Operator or Orchestrator rail of their own.
-    pub(super) fn nested_session_card(&self, id: i64, cx: &mut Context<Self>) -> AnyElement {
+    pub(in crate::shell) fn nested_session_card(
+        &self,
+        id: i64,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         self.session_card_at_depth(id, true, cx)
     }
 
@@ -267,7 +274,7 @@ impl Shell {
     /// The original sidebar uses the full, three-line SessionCard. Folder
     /// members omit only the model header. Orchestrated agents are contained
     /// within their lead's card, between its title and workspace footer.
-    pub(super) fn classic_session_card_at_depth(
+    pub(in crate::shell) fn classic_session_card_at_depth(
         &self,
         id: i64,
         nested: bool,
@@ -601,7 +608,7 @@ impl Shell {
 
     /// The original search applies the same fuzzy query independently to the
     /// title, model, harness, and repository/branch fields.
-    pub(super) fn classic_session_matches_query(&self, id: i64, cx: &App) -> bool {
+    pub(in crate::shell) fn classic_session_matches_query(&self, id: i64, cx: &App) -> bool {
         let query = self.query.trim();
         if query.is_empty() {
             return true;

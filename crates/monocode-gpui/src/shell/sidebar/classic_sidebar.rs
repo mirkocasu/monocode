@@ -8,7 +8,7 @@ use crate::worktree_switcher::{Event, TabSession, WorktreeSwitcher};
 use monocode_core::util::paths::is_remote_path;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub(super) enum ClassicSidebarTab {
+pub(in crate::shell) enum ClassicSidebarTab {
     #[default]
     Sessions,
     Files,
@@ -16,7 +16,7 @@ pub(super) enum ClassicSidebarTab {
 }
 
 impl ClassicSidebarTab {
-    pub(super) fn id(self) -> &'static str {
+    pub(in crate::shell) fn id(self) -> &'static str {
         match self {
             Self::Sessions => "sessions",
             Self::Files => "files",
@@ -24,7 +24,7 @@ impl ClassicSidebarTab {
         }
     }
 
-    pub(super) fn from_id(id: &str) -> Self {
+    pub(in crate::shell) fn from_id(id: &str) -> Self {
         match id {
             "files" => Self::Files,
             "changes" => Self::Changes,
@@ -32,7 +32,7 @@ impl ClassicSidebarTab {
         }
     }
 
-    pub(super) fn tool_tab(self) -> Option<RightTab> {
+    pub(in crate::shell) fn tool_tab(self) -> Option<RightTab> {
         match self {
             Self::Sessions => None,
             Self::Files => Some(RightTab::Files),
@@ -40,7 +40,7 @@ impl ClassicSidebarTab {
         }
     }
 
-    pub(super) fn label(self) -> &'static str {
+    pub(in crate::shell) fn label(self) -> &'static str {
         match self {
             Self::Sessions => "Sessions",
             Self::Files => "Explorer",
@@ -56,7 +56,7 @@ impl ClassicSidebarTab {
         }
     }
 
-    pub(super) fn normalize(order: &[String]) -> Vec<Self> {
+    pub(in crate::shell) fn normalize(order: &[String]) -> Vec<Self> {
         let mut tabs = Vec::with_capacity(3);
         for id in order
             .iter()
@@ -78,7 +78,7 @@ impl ClassicSidebarTab {
 }
 
 #[derive(Default)]
-pub(super) struct WorkspaceTabs {
+pub(in crate::shell) struct WorkspaceTabs {
     bounds: [AnchorSlot; 3],
     drag: Option<Reorder<ClassicSidebarTab>>,
     shifts: Shifts<ClassicSidebarTab>,
@@ -86,7 +86,7 @@ pub(super) struct WorkspaceTabs {
 }
 
 impl WorkspaceTabs {
-    pub(super) fn animating(&self, now: std::time::Instant) -> bool {
+    pub(in crate::shell) fn animating(&self, now: std::time::Instant) -> bool {
         self.shifts.moving(now)
     }
 
@@ -101,7 +101,7 @@ impl WorkspaceTabs {
     }
 }
 
-pub(super) fn session_search(cx: &mut Context<Shell>) -> Entity<input::Input> {
+pub(in crate::shell) fn session_search(cx: &mut Context<Shell>) -> Entity<input::Input> {
     cx.new(|cx| {
         let mut input = input::Input::field(
             "Search conversations",
@@ -115,7 +115,7 @@ pub(super) fn session_search(cx: &mut Context<Shell>) -> Entity<input::Input> {
     })
 }
 
-pub(super) fn bind_session_search(
+pub(in crate::shell) fn bind_session_search(
     search: &Entity<input::Input>,
     cx: &mut Context<Shell>,
 ) -> Subscription {
@@ -132,7 +132,7 @@ pub(super) fn bind_session_search(
     })
 }
 
-pub(super) struct WorktreePicker {
+pub(in crate::shell) struct WorktreePicker {
     project: String,
     view: Entity<WorktreeSwitcher>,
     restore: Option<FocusHandle>,
@@ -255,7 +255,7 @@ impl gpui::RenderOnce for ChangeStats {
 }
 
 impl Shell {
-    pub(super) fn classic_sidebar(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    pub(in crate::shell) fn classic_sidebar(&mut self, cx: &mut Context<Self>) -> AnyElement {
         self.refresh_sidebar_structure(cx);
         if self
             .classic_worktree_picker
@@ -627,7 +627,7 @@ impl Shell {
         self.classic_tabs.drag = Reorder::start(order, bounds, from, event.position.x);
     }
 
-    pub(super) fn move_classic_sidebar_tab(
+    pub(in crate::shell) fn move_classic_sidebar_tab(
         &mut self,
         event: &MouseMoveEvent,
         cx: &mut Context<Self>,
@@ -664,7 +664,7 @@ impl Shell {
         self.sidebar_frame.update(cx, |_, cx| cx.notify());
     }
 
-    pub(super) fn end_classic_sidebar_tab(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::shell) fn end_classic_sidebar_tab(&mut self, cx: &mut Context<Self>) {
         let Some(drag) = self.classic_tabs.drag.take() else {
             return;
         };
@@ -689,7 +689,7 @@ impl Shell {
         cx.notify();
     }
 
-    pub(super) fn cancel_classic_sidebar_tab(&mut self, cx: &mut Context<Self>) -> bool {
+    pub(in crate::shell) fn cancel_classic_sidebar_tab(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(drag) = self.classic_tabs.drag.take() else {
             return false;
         };
@@ -705,7 +705,7 @@ impl Shell {
         true
     }
 
-    pub(super) fn close_classic_worktree_picker(
+    pub(in crate::shell) fn close_classic_worktree_picker(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -721,7 +721,7 @@ impl Shell {
         }
     }
 
-    pub(super) fn open_classic_worktree_picker(
+    pub(in crate::shell) fn open_classic_worktree_picker(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -839,7 +839,10 @@ impl Shell {
     }
 
     /// The hover preview beside a sidebar row, shared by both layouts.
-    pub(super) fn session_preview_popover(&self, cx: &Context<Self>) -> Option<AnyElement> {
+    pub(in crate::shell) fn session_preview_popover(
+        &self,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
         let preview = self.session_preview.as_ref()?;
         let id = preview.id;
         Some(

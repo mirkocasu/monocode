@@ -34,14 +34,14 @@ enum Row {
     Empty,
 }
 
-pub(super) struct SidebarList {
-    pub(super) state: ListState,
+pub(in crate::shell) struct SidebarList {
+    pub(in crate::shell) state: ListState,
     rows: Vec<Row>,
     scope: String,
     structure_dirty: Cell<bool>,
     indexed_minute: u64,
     #[cfg(test)]
-    pub(super) structural_rebuilds: usize,
+    pub(in crate::shell) structural_rebuilds: usize,
     #[cfg(test)]
     listable_checks: Cell<usize>,
     /// Only anchors constructed for the last viewport, including nested rails.
@@ -50,7 +50,7 @@ pub(super) struct SidebarList {
 }
 
 impl SidebarList {
-    pub(super) fn new(cx: &mut Context<Shell>) -> Self {
+    pub(in crate::shell) fn new(cx: &mut Context<Shell>) -> Self {
         let state =
             ListState::new(0, ListAlignment::Top, px(96.)).with_uniform_item_height(px(33.));
         let owner = cx.weak_entity();
@@ -78,21 +78,21 @@ impl SidebarList {
         }
     }
 
-    pub(super) fn invalidate_structure(&self) {
+    pub(in crate::shell) fn invalidate_structure(&self) {
         self.structure_dirty.set(true);
     }
 
     #[cfg(test)]
-    pub(super) fn count_listable_check(&self) {
+    pub(in crate::shell) fn count_listable_check(&self) {
         self.listable_checks.set(self.listable_checks.get() + 1);
     }
 
-    pub(super) fn remeasure(&self) {
+    pub(in crate::shell) fn remeasure(&self) {
         self.state.remeasure_items(0..self.rows.len());
         self.clear_bounds();
     }
 
-    pub(super) fn track_anchor(&self, anchor: AnchorSlot) {
+    pub(in crate::shell) fn track_anchor(&self, anchor: AnchorSlot) {
         self.visible_anchors.borrow_mut().push(anchor);
     }
 
@@ -237,7 +237,7 @@ impl Shell {
     /// Session membership/order changes independently of scroll position and
     /// hover state. Keep the expensive project index until a data notification
     /// invalidates it; individual cards still read live metadata each render.
-    pub(super) fn refresh_sidebar_structure(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::shell) fn refresh_sidebar_structure(&mut self, cx: &mut Context<Self>) {
         let scope = self.sidebar_scope();
         let minute = monocode_core::time::now_ms() / 60_000;
         if self.sidebar_list.structure_dirty.replace(false)
@@ -289,7 +289,7 @@ impl Shell {
         )
     }
 
-    pub(super) fn prepare_sidebar_list(&mut self, entries: &[Entry], cx: &App) {
+    pub(in crate::shell) fn prepare_sidebar_list(&mut self, entries: &[Entry], cx: &App) {
         if self.layout_mode().is_classic() {
             self.prepare_classic_sidebar_list(entries);
             return;
@@ -455,7 +455,7 @@ impl Shell {
         }
     }
 
-    pub(super) fn virtual_sidebar(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    pub(in crate::shell) fn virtual_sidebar(&mut self, cx: &mut Context<Self>) -> AnyElement {
         div()
             .id("sidebar-scroll")
             .debug_selector(|| "sidebar-sessions".into())
@@ -569,7 +569,7 @@ impl Shell {
 }
 
 /// A Search, Inbox, Notes or Automations row, shared by both layouts' sidebars.
-pub(super) fn navigation_row(
+pub(in crate::shell) fn navigation_row(
     label: &'static str,
     glyph: &'static str,
     selected: bool,
@@ -602,7 +602,7 @@ pub(super) fn navigation_row(
 const TRAILING_SLOT: f32 = 14.;
 
 impl Shell {
-    pub(super) fn sidebar_options_menu_items(&self) -> Vec<MenuItem> {
+    pub(in crate::shell) fn sidebar_options_menu_items(&self) -> Vec<MenuItem> {
         vec![
             MenuAction::new("sidebar-search", "Search")
                 .icon("search")
@@ -638,7 +638,7 @@ impl Shell {
         ]
     }
 
-    pub(super) fn change_sidebar_option(&mut self, action: &str, cx: &mut Context<Self>) {
+    pub(in crate::shell) fn change_sidebar_option(&mut self, action: &str, cx: &mut Context<Self>) {
         if action == "sidebar-monos" {
             self.update_preferences(cx, |p| p.monos = !p.monos);
             self.sync_settings(cx);
@@ -661,7 +661,7 @@ impl Shell {
         cx.notify();
     }
 
-    pub(super) fn sidebar_navigation(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    pub(in crate::shell) fn sidebar_navigation(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let blank_session = self.active_session_is_blank(cx);
         div()
             .w_full()
@@ -755,7 +755,10 @@ impl Shell {
                     .is_some_and(|m| !m.summary.has_messages)
             })
     }
-    pub(super) fn sidebar_filter_button(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(in crate::shell) fn sidebar_filter_button(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let active = self
             .workspace
             .session_filters

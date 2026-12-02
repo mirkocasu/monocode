@@ -17,7 +17,7 @@ actions!(
     [CancelRename, RenameSidebarItem, DeleteSidebarSelection]
 );
 
-pub(super) fn bind(cx: &mut App) {
+pub(in crate::shell) fn bind(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("escape", CancelRename, Some("SessionRename")),
         KeyBinding::new("f2", RenameSidebarItem, Some("Workspace && !SessionRename")),
@@ -64,10 +64,10 @@ fn local_time(ms: u64) -> Option<NaiveDateTime> {
     chrono::DateTime::from_timestamp_millis(ms as i64)
         .map(|at| at.with_timezone(&Local).naive_local())
 }
-pub(super) fn local_reminder_label(ms: u64) -> String {
+pub(in crate::shell) fn local_reminder_label(ms: u64) -> String {
     local_time(ms).map(format_reminder).unwrap_or_default()
 }
-pub(super) fn reminder_caption(ms: u64) -> String {
+pub(in crate::shell) fn reminder_caption(ms: u64) -> String {
     let Some(at) = local_time(ms) else {
         return String::new();
     };
@@ -82,19 +82,19 @@ pub(super) fn reminder_caption(ms: u64) -> String {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(super) enum ListDrop {
+pub(in crate::shell) enum ListDrop {
     Folder(String),
     Session(i64),
 }
 /// Which kind of group a classic member row belongs to.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum GroupKind {
+pub(in crate::shell) enum GroupKind {
     Reminders,
     Folder(String),
     Pinned,
 }
 impl GroupKind {
-    pub(super) fn of(entry: &Entry) -> Option<Self> {
+    pub(in crate::shell) fn of(entry: &Entry) -> Option<Self> {
         match entry {
             Entry::Reminders { .. } => Some(Self::Reminders),
             Entry::Folder { id, .. } => Some(Self::Folder(id.clone())),
@@ -104,28 +104,28 @@ impl GroupKind {
     }
 }
 #[derive(Default)]
-pub(super) struct DropTargets {
+pub(in crate::shell) struct DropTargets {
     folders: Vec<String>,
     rows: Vec<(i64, Option<String>)>,
 }
-pub(super) struct FolderDrag {
-    pub(super) id: String,
-    pub(super) start: Point<Pixels>,
-    pub(super) active: bool,
-    pub(super) over: Option<String>,
+pub(in crate::shell) struct FolderDrag {
+    pub(in crate::shell) id: String,
+    pub(in crate::shell) start: Point<Pixels>,
+    pub(in crate::shell) active: bool,
+    pub(in crate::shell) over: Option<String>,
 }
 
 #[derive(Clone, PartialEq)]
-pub(super) enum RenameTarget {
+pub(in crate::shell) enum RenameTarget {
     Session(i64),
     Folder(String),
 }
-pub(super) struct Renaming {
-    pub(super) target: RenameTarget,
+pub(in crate::shell) struct Renaming {
+    pub(in crate::shell) target: RenameTarget,
     input: Entity<input::Input>,
     _events: Vec<Subscription>,
 }
-pub(super) struct LinkDialog {
+pub(in crate::shell) struct LinkDialog {
     id: i64,
     input: Entity<input::Input>,
     error: Option<SharedString>,
@@ -134,11 +134,11 @@ pub(super) struct LinkDialog {
 }
 
 /// FolderColorSwatches: the folder menu's palette row.
-pub(super) struct FolderSwatches {
+pub(in crate::shell) struct FolderSwatches {
     focus: FocusHandle,
     selected: usize,
 }
-pub(super) struct SwatchPicked(Option<usize>);
+pub(in crate::shell) struct SwatchPicked(Option<usize>);
 impl EventEmitter<SwatchPicked> for FolderSwatches {}
 impl Render for FolderSwatches {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -183,7 +183,11 @@ impl Render for FolderSwatches {
 }
 
 impl Shell {
-    pub(super) fn rename_sidebar_item(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(in crate::shell) fn rename_sidebar_item(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let target = if self.sidebar_focus.is_focused(window) {
             self.sidebar_target.clone()
         } else {
@@ -195,14 +199,18 @@ impl Shell {
             self.start_rename(target, window, cx);
         }
     }
-    pub(super) fn delete_sidebar_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(in crate::shell) fn delete_sidebar_selection(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let mut ids: Vec<_> = self.selected_sessions.iter().copied().collect();
         ids.sort_unstable();
         self.confirm_delete_sessions(ids, window, cx);
     }
     /// What a session drag can land on: the folders and listed rows as they
     /// are when the drag starts.
-    pub(super) fn sidebar_drop_targets(&self, source: i64, cx: &App) -> DropTargets {
+    pub(in crate::shell) fn sidebar_drop_targets(&self, source: i64, cx: &App) -> DropTargets {
         if !self.workspace.sidebar_visible || self.reminders.iter().any(|r| r.session_id == source)
         {
             return DropTargets::default();
@@ -219,7 +227,7 @@ impl Shell {
             rows,
         }
     }
-    pub(super) fn sidebar_drop_at(
+    pub(in crate::shell) fn sidebar_drop_at(
         &self,
         position: Point<Pixels>,
         targets: &DropTargets,
@@ -244,7 +252,7 @@ impl Shell {
                 None => ListDrop::Session(*id),
             })
     }
-    pub(super) fn apply_sidebar_drop(
+    pub(in crate::shell) fn apply_sidebar_drop(
         &mut self,
         source: i64,
         target: ListDrop,
@@ -265,7 +273,11 @@ impl Shell {
             _ => {}
         }
     }
-    pub(super) fn move_folder_drag(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+    pub(in crate::shell) fn move_folder_drag(
+        &mut self,
+        event: &MouseMoveEvent,
+        cx: &mut Context<Self>,
+    ) {
         let Some(drag) = &mut self.folder_drag else {
             return;
         };
@@ -290,7 +302,7 @@ impl Shell {
         self.skip_folder_click = true;
         self.repaint_sidebar(cx);
     }
-    pub(super) fn finish_folder_drag(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::shell) fn finish_folder_drag(&mut self, cx: &mut Context<Self>) {
         let Some(drag) = self.folder_drag.take() else {
             return;
         };
@@ -312,11 +324,11 @@ impl Shell {
         }
         self.repaint_sidebar(cx);
     }
-    pub(super) fn project_groups(&self) -> &Groups {
+    pub(in crate::shell) fn project_groups(&self) -> &Groups {
         static NONE: std::sync::LazyLock<Groups> = std::sync::LazyLock::new(Groups::default);
         self.groups.get(&self.workspace.project).unwrap_or(&NONE)
     }
-    pub(super) fn update_groups(
+    pub(in crate::shell) fn update_groups(
         &mut self,
         cx: &mut Context<Self>,
         change: impl FnOnce(&mut Groups),
@@ -327,7 +339,7 @@ impl Shell {
         cx.notify();
     }
     /// Changes a project's groups and saves them.
-    pub(super) fn update_project_groups(
+    pub(in crate::shell) fn update_project_groups(
         &mut self,
         project: &str,
         cx: &mut Context<Self>,
@@ -341,7 +353,7 @@ impl Shell {
             store.save_groups(&project, &groups)
         });
     }
-    pub(super) fn store_write(
+    pub(in crate::shell) fn store_write(
         &mut self,
         what: &'static str,
         cx: &mut Context<Self>,
@@ -351,7 +363,7 @@ impl Shell {
     }
     /// A write that may be a host's to make: it takes the store only for the
     /// local half, never across the call to the host.
-    pub(super) fn remote_write(
+    pub(in crate::shell) fn remote_write(
         &mut self,
         what: &'static str,
         cx: &mut Context<Self>,
@@ -378,7 +390,7 @@ impl Shell {
     }
 
     /// The project's sidebar entries, reminders first.
-    pub(super) fn session_entries(&self, ids: &[i64], cx: &App) -> Vec<Entry> {
+    pub(in crate::shell) fn session_entries(&self, ids: &[i64], cx: &App) -> Vec<Entry> {
         let reminders: Vec<_> = self
             .reminders
             .iter()
@@ -395,7 +407,7 @@ impl Shell {
         )
     }
     /// The sessions in the order the sidebar shows them, for stepping.
-    pub(super) fn sidebar_navigation_ids(&self, cx: &App) -> Vec<i64> {
+    pub(in crate::shell) fn sidebar_navigation_ids(&self, cx: &App) -> Vec<i64> {
         let ids = self.sidebar_session_ids(cx);
         let groups = self.project_groups();
         let entries: Vec<_> = self
@@ -426,7 +438,7 @@ impl Shell {
     }
     /// A right-click on a session outside the selection selects just that
     /// session while its menu is open.
-    pub(super) fn select_for_context(&mut self, id: i64) {
+    pub(in crate::shell) fn select_for_context(&mut self, id: i64) {
         self.context_selection = !self.selected_sessions.contains(&id);
         if self.context_selection {
             self.selected_sessions.clear();
@@ -435,13 +447,13 @@ impl Shell {
             self.sidebar_list.invalidate_structure();
         }
     }
-    pub(super) fn clear_context_selection(&mut self) {
+    pub(in crate::shell) fn clear_context_selection(&mut self) {
         if std::mem::take(&mut self.context_selection) {
             self.selected_sessions.clear();
             self.sidebar_list.invalidate_structure();
         }
     }
-    pub(super) fn select_sidebar_session(
+    pub(in crate::shell) fn select_sidebar_session(
         &mut self,
         id: i64,
         modifiers: gpui::Modifiers,
@@ -489,7 +501,7 @@ impl Shell {
         self.invalidate_chrome(cx);
         cx.notify();
     }
-    pub(super) fn session_menu_items(&self, id: i64, cx: &App) -> Vec<MenuItem> {
+    pub(in crate::shell) fn session_menu_items(&self, id: i64, cx: &App) -> Vec<MenuItem> {
         let Some(meta) = self.session_metadata(id, cx) else {
             return Vec::new();
         };
@@ -582,7 +594,7 @@ impl Shell {
         ]);
         items
     }
-    pub(super) fn run_session_menu(
+    pub(in crate::shell) fn run_session_menu(
         &mut self,
         id: i64,
         action: &str,
@@ -702,7 +714,7 @@ impl Shell {
             _ => {}
         }
     }
-    pub(super) fn folder_menu_items(
+    pub(in crate::shell) fn folder_menu_items(
         &self,
         folder: &str,
         events: &mut Vec<Subscription>,
@@ -732,7 +744,7 @@ impl Shell {
             MenuAction::new("ungroup", "Ungroup").into(),
         ]
     }
-    pub(super) fn run_folder_menu(
+    pub(in crate::shell) fn run_folder_menu(
         &mut self,
         folder: String,
         action: &str,
@@ -747,7 +759,7 @@ impl Shell {
     }
 
     /// Opening a session whose reminder is due dismisses it.
-    pub(super) fn dismiss_due_reminder(&mut self, id: i64, cx: &mut Context<Self>) {
+    pub(in crate::shell) fn dismiss_due_reminder(&mut self, id: i64, cx: &mut Context<Self>) {
         let now = monocode_core::time::now_ms();
         let Some(due) = self
             .reminders
@@ -760,7 +772,7 @@ impl Shell {
         self.clear_notification_reminder(id, due, cx);
     }
 
-    pub(super) fn poll_reminders(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::shell) fn poll_reminders(&mut self, cx: &mut Context<Self>) {
         if self.notification_state.reminder_error.is_some() {
             return;
         }
@@ -829,7 +841,12 @@ impl Shell {
         self.invalidate_chrome(cx);
     }
 
-    pub(super) fn delete_session(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
+    pub(in crate::shell) fn delete_session(
+        &mut self,
+        id: i64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.workspace.review_panes().any(|(pane, owner)| {
             owner == id
                 && (self.workspace.tab_of(pane).is_some()
@@ -894,7 +911,7 @@ impl Shell {
         })
         .detach();
     }
-    pub(super) fn forget_session(&mut self, id: i64, cx: &mut Context<Self>) {
+    pub(in crate::shell) fn forget_session(&mut self, id: i64, cx: &mut Context<Self>) {
         // A tab opened on it while the store was deleting keeps it alive.
         if self.workspace.tab_of(id).is_some() {
             return;
@@ -1037,7 +1054,7 @@ impl Shell {
         cx.notify();
     }
     /// SessionRenameRow and FolderRenameRow: the name in a focused field.
-    pub(super) fn rename_row(
+    pub(in crate::shell) fn rename_row(
         &self,
         target: &RenameTarget,
         cx: &mut Context<Self>,
@@ -1165,7 +1182,7 @@ impl Shell {
 
     /// SessionCard's linked issue or PR, opened on GitHub. Hover underlines
     /// it as a link; with no number shown, the line runs under the icon.
-    pub(super) fn work_item_badge(
+    pub(in crate::shell) fn work_item_badge(
         &self,
         id: i64,
         compact: bool,
@@ -1224,11 +1241,15 @@ impl Shell {
     }
 
     /// A search opens every group, folded or not.
-    pub(super) fn group_expanded(&self, collapsed: bool) -> bool {
+    pub(in crate::shell) fn group_expanded(&self, collapsed: bool) -> bool {
         !collapsed || !self.query.is_empty()
     }
     /// A virtualized group renders its header separately from its member cards.
-    pub(super) fn sidebar_group_header(&self, entry: &Entry, cx: &mut Context<Self>) -> AnyElement {
+    pub(in crate::shell) fn sidebar_group_header(
+        &self,
+        entry: &Entry,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let folders = self.project_groups();
         let (key, name, glyph, color, collapsed, sessions): (
             String,
@@ -1672,7 +1693,7 @@ impl Shell {
             .unwrap_or_else(|| content(0.05))
     }
 
-    pub(super) fn classic_group_member(
+    pub(in crate::shell) fn classic_group_member(
         &self,
         kind: &GroupKind,
         id: i64,
@@ -1691,7 +1712,7 @@ impl Shell {
             .into_any_element()
     }
 
-    pub(super) fn classic_folder_new_session(
+    pub(in crate::shell) fn classic_folder_new_session(
         &self,
         id: &str,
         cx: &mut Context<Self>,
@@ -1772,7 +1793,11 @@ impl Shell {
         });
         cx.notify();
     }
-    pub(super) fn close_link_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(in crate::shell) fn close_link_dialog(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.link_dialog.take().is_some() {
             self.focus_active(window, cx);
             cx.notify();
@@ -1816,7 +1841,11 @@ impl Shell {
         self.close_link_dialog(window, cx);
     }
     /// LinkSessionWorkItemDialog, centred over the window.
-    pub(super) fn link_modal(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(in crate::shell) fn link_modal(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let dialog = self.link_dialog.as_ref()?;
         let title = self
             .session_metadata(dialog.id, cx)

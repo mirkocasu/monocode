@@ -9,7 +9,7 @@ const EDGE_PAGE_DELAY: Duration = Duration::from_millis(350);
 /// The strip's `gap_1` between spaces.
 const SPACE_GAP: f32 = 4.;
 
-pub(super) struct SpaceDrag {
+pub(in crate::shell) struct SpaceDrag {
     path: String,
     from: usize,
     to: usize,
@@ -25,19 +25,19 @@ pub(super) struct SpaceDrag {
 }
 
 #[derive(Default)]
-pub(super) struct SpaceReorder {
+pub(in crate::shell) struct SpaceReorder {
     drag: Option<SpaceDrag>,
     skip_click: bool,
     /// Counts drags so a page timer stops once its own drag has ended.
     generation: usize,
     /// The strip the spaces are laid out in.
-    pub(super) strip: AnchorSlot,
+    pub(in crate::shell) strip: AnchorSlot,
 }
 
 impl SpaceReorder {
     /// The projects in the order the strip draws them: mid-drag, the dragged
     /// space already sits in the slot it would drop into.
-    pub(super) fn order(&self, projects: &[String]) -> Vec<String> {
+    pub(in crate::shell) fn order(&self, projects: &[String]) -> Vec<String> {
         let mut order = projects.to_vec();
         if let Some(drag) = self.drag.as_ref().filter(|drag| drag.active)
             && drag.from < order.len()
@@ -49,7 +49,7 @@ impl SpaceReorder {
     }
     /// How far the dragged space sits from its slot, `ix` places into the
     /// order, so it stays under the pointer. Every other space sits in its slot.
-    pub(super) fn offset(&self, path: &str, ix: usize, first: usize) -> f32 {
+    pub(in crate::shell) fn offset(&self, path: &str, ix: usize, first: usize) -> f32 {
         self.drag
             .as_ref()
             .filter(|drag| drag.active && drag.path == path)
@@ -58,19 +58,19 @@ impl SpaceReorder {
                 (drag.pointer - drag.grab).as_f32() - slot
             })
     }
-    pub(super) fn dragging(&self, path: &str) -> bool {
+    pub(in crate::shell) fn dragging(&self, path: &str) -> bool {
         self.drag
             .as_ref()
             .is_some_and(|drag| drag.active && drag.path == path)
     }
     /// A drag just ended on this space; its click must not also select it.
-    pub(super) fn take_click(&mut self) -> bool {
+    pub(in crate::shell) fn take_click(&mut self) -> bool {
         std::mem::take(&mut self.skip_click)
     }
 }
 
 impl Shell {
-    pub(super) fn start_space_drag(&mut self, path: &str, event: &MouseDownEvent) {
+    pub(in crate::shell) fn start_space_drag(&mut self, path: &str, event: &MouseDownEvent) {
         self.space_reorder.skip_click = false;
         let projects = self.workspace.projects();
         let (Some(from), Some(strip)) = (
@@ -101,7 +101,7 @@ impl Shell {
         });
     }
 
-    pub(super) fn move_space_drag(
+    pub(in crate::shell) fn move_space_drag(
         &mut self,
         event: &MouseMoveEvent,
         window: &mut Window,
@@ -198,7 +198,7 @@ impl Shell {
         drag.to = (first + slot).min(len - 1);
     }
 
-    pub(super) fn finish_space_drag(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::shell) fn finish_space_drag(&mut self, cx: &mut Context<Self>) {
         let Some(drag) = self.space_reorder.drag.take() else {
             return;
         };
@@ -212,7 +212,7 @@ impl Shell {
     }
 
     /// Escape puts every space back where it was. Returns whether a drag ended.
-    pub(super) fn cancel_space_drag(&mut self, cx: &mut Context<Self>) -> bool {
+    pub(in crate::shell) fn cancel_space_drag(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(drag) = self.space_reorder.drag.take() else {
             return false;
         };

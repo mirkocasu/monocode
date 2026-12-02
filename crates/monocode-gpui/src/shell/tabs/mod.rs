@@ -154,6 +154,9 @@ pub(super) const PANE_TICK_DURATION: f32 = 0.24;
 pub(super) const TILE_SHUFFLE_DURATION: f32 = 0.34;
 
 impl Shell {
+    /// App.tsx's toTitleTab with TitleBar's tabCopy: a split tab, or a chat
+    /// with a file beside it, heads with the focused pane and names the rest
+    /// on a second line.
     pub(super) fn tab_copy(&self, tab: i64, cx: &App) -> TabCopy {
         let focus = self.workspace.tab_focus(tab);
         let review = |id: &i64| self.non_empty_review_state(*id, cx);

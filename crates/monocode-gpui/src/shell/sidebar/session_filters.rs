@@ -3,7 +3,7 @@ use super::*;
 use monocode_core::session_filters::{Status, TimeFilter};
 
 impl Shell {
-    pub(super) fn filter_menu_items(&self, cx: &App) -> Vec<MenuItem> {
+    pub(in crate::shell) fn filter_menu_items(&self, cx: &App) -> Vec<MenuItem> {
         let filters = &self.workspace.session_filters;
         let mut items = vec![
             MenuAction::new("archived", "Archived")
@@ -65,7 +65,7 @@ impl Shell {
         items
     }
 
-    pub(super) fn change_session_filter(&mut self, action: &str, cx: &mut Context<Self>) {
+    pub(in crate::shell) fn change_session_filter(&mut self, action: &str, cx: &mut Context<Self>) {
         match action {
             "archived" => {
                 self.update_preferences(cx, |p| p.show_archived = !p.show_archived);
@@ -111,7 +111,7 @@ impl Shell {
         cx.notify();
     }
 
-    pub(super) fn filter_session(&self, id: i64, start: u64, cx: &App) -> bool {
+    pub(in crate::shell) fn filter_session(&self, id: i64, start: u64, cx: &App) -> bool {
         let Some(session) = self.session_metadata(id, cx) else {
             return false;
         };

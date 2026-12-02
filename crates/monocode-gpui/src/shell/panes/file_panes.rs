@@ -3,7 +3,7 @@
 use super::*;
 
 impl Shell {
-    pub(super) fn review_state<'a>(
+    pub(in crate::shell) fn review_state<'a>(
         &'a self,
         id: i64,
         cx: &'a App,
@@ -14,7 +14,7 @@ impl Shell {
             .or_else(|| self.workspace.review_state(id))
     }
 
-    pub(super) fn non_empty_review_state<'a>(
+    pub(in crate::shell) fn non_empty_review_state<'a>(
         &'a self,
         id: i64,
         cx: &'a App,
@@ -22,7 +22,11 @@ impl Shell {
         self.review_state(id, cx).filter(|r| !r.tabs.is_empty())
     }
 
-    pub(super) fn independent_file_pane(&mut self, id: i64, cx: &mut Context<Self>) -> Option<i64> {
+    pub(in crate::shell) fn independent_file_pane(
+        &mut self,
+        id: i64,
+        cx: &mut Context<Self>,
+    ) -> Option<i64> {
         let pane = self.take_review_pane(id, cx)?;
         self.workspace.open(pane);
         Some(pane)
@@ -30,7 +34,7 @@ impl Shell {
 
     /// On a committed chat drop, leave its file surface in the original
     /// layout slot and give the existing conversation its own movable pane.
-    pub(super) fn separate_session_review(
+    pub(in crate::shell) fn separate_session_review(
         &mut self,
         id: i64,
         cx: &mut Context<Self>,
@@ -45,7 +49,7 @@ impl Shell {
     }
 
     /// A chat can be dropped on its attached file, but never on itself.
-    pub(super) fn session_review_hit(
+    pub(in crate::shell) fn session_review_hit(
         &self,
         id: i64,
         position: Point<Pixels>,
@@ -87,7 +91,7 @@ impl Shell {
         Some(pane)
     }
 
-    pub(super) fn review_for(
+    pub(in crate::shell) fn review_for(
         &mut self,
         id: i64,
         cx: &mut Context<Self>,
@@ -102,7 +106,7 @@ impl Shell {
         }
         Some(self.make_review(id, state, cx))
     }
-    pub(super) fn make_review(
+    pub(in crate::shell) fn make_review(
         &mut self,
         id: i64,
         state: crate::review::ReviewState,
@@ -161,7 +165,7 @@ impl Shell {
     }
     /// openChangesTab / openCommitTab in the active tab; the pane slides
     /// in beside the chat when it is new.
-    pub(super) fn open_review(
+    pub(in crate::shell) fn open_review(
         &mut self,
         tab: crate::review::ReviewTab,
         window: &mut Window,
@@ -170,7 +174,7 @@ impl Shell {
         self.open_review_with_preview(tab, None, window, cx);
     }
     /// Explorer search previews reuse a clean file tab; explicit opens keep it.
-    pub(super) fn open_review_with_preview(
+    pub(in crate::shell) fn open_review_with_preview(
         &mut self,
         tab: crate::review::ReviewTab,
         pin: Option<bool>,
@@ -239,7 +243,7 @@ impl Shell {
     }
     /// The pane's last tab closed: it slides out, and a tab without its
     /// chat closes with it.
-    pub(super) fn close_review(&mut self, id: i64, cx: &mut Context<Self>) {
+    pub(in crate::shell) fn close_review(&mut self, id: i64, cx: &mut Context<Self>) {
         let Some(review) = self.reviews.remove(&id) else {
             return;
         };
@@ -292,7 +296,12 @@ impl Shell {
         cx.notify();
     }
 
-    pub(super) fn open_file_pane(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
+    pub(in crate::shell) fn open_file_pane(
+        &mut self,
+        id: i64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let owner = self.workspace.session_for_pane(id);
         if self.deleting.contains(&owner) {
             return;
