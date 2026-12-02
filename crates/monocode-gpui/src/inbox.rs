@@ -655,12 +655,11 @@ mod tests {
         let store = Database::new(store);
         let (window, inbox) = crate::ui::testing::open_under_workspace(cx, |window, cx| {
             cx.new(|cx| {
-                Inbox::new_inner(
+                Inbox::new(
                     store,
                     cx.new(|_| InboxService::default()),
                     vec![],
                     PathBuf::from("/private/tmp/inbox-p66"),
-                    false,
                     window,
                     cx,
                 )
