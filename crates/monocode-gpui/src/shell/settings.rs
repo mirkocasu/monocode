@@ -303,7 +303,7 @@ impl Shell {
                     open_router,
                     remote_address,
                 } => this.mobile_configure(*enabled, *open_router, remote_address.clone(), cx),
-                SettingsEvent::MobilePair => this.pair_mobile(cx),
+                SettingsEvent::MobilePair => this.mobile_pair(cx),
                 SettingsEvent::MobileCancelInvite => this.mobile_cancel_invite(cx),
                 SettingsEvent::MobileRevoke(id) => this.mobile_revoke(id, cx),
             },
@@ -352,37 +352,6 @@ impl Shell {
         };
         self.focus_active(window, cx);
         this_update(self, cx);
-    }
-    /// MobileSettings.tsx's pair: the desktop listens only while a phone is
-    /// paired or being paired, so start listening before making the code.
-    fn pair_mobile(&mut self, cx: &mut Context<Self>) {
-        let Some(status) = self.mobile_status() else {
-            return;
-        };
-        if status.enabled && status.listening {
-            self.mobile_invite(cx);
-            return;
-        }
-        self.mobile_configure(true, status.open_router, status.remote_address, cx);
-        cx.spawn(async move |this, cx| {
-            // Binding runs in the background; a failure lands in `error`.
-            for _ in 0..100 {
-                cx.background_executor()
-                    .timer(std::time::Duration::from_millis(100))
-                    .await;
-                let Ok(ready) = this.update(cx, |this, _| {
-                    this.mobile_status()
-                        .is_some_and(|status| status.enabled && status.listening)
-                }) else {
-                    return;
-                };
-                if ready {
-                    let _ = this.update(cx, |this, cx| this.mobile_invite(cx));
-                    return;
-                }
-            }
-        })
-        .detach();
     }
     pub(super) fn apply_preferences(&mut self, cx: &mut Context<Self>) {
         self.sync_notification_preferences(cx);
