@@ -41,10 +41,7 @@ impl Accounts {
                 if let Some(focus) = this.editor.take().and_then(|e| e.previous_focus) {
                     window.focus(&focus, cx);
                 }
-                this.data.update(cx, |data, cx| {
-                    data.error = None;
-                    cx.notify();
-                });
+                this.data.update(cx, |data, cx| data.clear_error(cx));
                 cx.notify();
             });
             return div()
@@ -177,9 +174,11 @@ impl Accounts {
                                     window.focus(&focus, cx);
                                 }
                                 this.data.update(cx, |data, cx| {
-                                    data.error = None;
-                                    data.signin = None;
-                                    cx.notify();
+                                    let had_signin = data.signin.take().is_some();
+                                    data.clear_error(cx);
+                                    if had_signin {
+                                        cx.notify();
+                                    }
                                 });
                                 cx.notify();
                             })),

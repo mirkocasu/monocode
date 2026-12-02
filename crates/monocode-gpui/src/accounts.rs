@@ -538,6 +538,13 @@ impl AccountData {
         self.load_error.as_deref()
     }
 
+    pub(super) fn clear_error(&mut self, cx: &mut Context<Self>) {
+        if self.error != self.load_error {
+            self.error = self.load_error.clone();
+            cx.notify();
+        }
+    }
+
     pub(crate) fn error(&self) -> Option<&str> {
         self.error.as_deref()
     }
@@ -1489,10 +1496,7 @@ impl Accounts {
             _submit: submit,
             _changed: changed,
         });
-        self.data.update(cx, |data, cx| {
-            data.error = None;
-            cx.notify();
-        });
+        self.data.update(cx, |data, cx| data.clear_error(cx));
         cx.notify();
     }
 
@@ -1651,6 +1655,8 @@ mod tests {
         data.update(cx, |data, cx| {
             assert!(data.load_error().is_some());
             assert!(data.error().is_some());
+            data.clear_error(cx);
+            assert_eq!(data.error(), data.load_error());
             data.choose(Kind::Codex, accounts::DEFAULT.into(), "/p".into(), None, cx);
             assert!(data.error().is_some());
         });

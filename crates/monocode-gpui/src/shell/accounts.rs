@@ -2,7 +2,7 @@ use super::*;
 use crate::accounts::AccountEvent;
 impl Shell {
     pub(super) fn observe_accounts(&mut self, cx: &mut Context<Self>) {
-        let Some(center) = crate::accounts::get(cx) else {
+        let Some(center) = crate::accounts::ui(cx) else {
             return;
         };
         self.observations.push(cx.subscribe(
@@ -372,6 +372,23 @@ mod tests {
                 assert_eq!(view.settings.account.id, monocode_core::accounts::DEFAULT);
                 assert!(view.settings.usage_limit.is_none());
                 assert_eq!(shell.sessions.len(), count);
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn manage_event_from_accounts_ui_opens_provider_settings(cx: &mut gpui::TestAppContext) {
+        let (window, _, _) = crate::shell::tests::window(cx);
+        let ui = cx.update(|cx| crate::accounts::ui(cx).unwrap());
+        ui.update(cx, |_, cx| cx.emit(AccountEvent::Manage));
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, _, cx| {
+                let settings = shell.settings.as_ref().expect("settings should open");
+                assert_eq!(
+                    settings.read(cx).section,
+                    crate::settings::Section::Providers
+                );
             })
             .unwrap();
     }

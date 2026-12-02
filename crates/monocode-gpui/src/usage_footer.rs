@@ -73,18 +73,17 @@ impl UsageFooter {
     }
     pub(crate) fn new(kind: Kind, cx: &mut Context<Self>) -> Self {
         let key = Key::new(kind, Default::default(), None);
-        let observation =
-            crate::accounts::get(cx).map(|data| cx.observe(&data, |_, _, cx| cx.notify()));
+        let observation = crate::accounts::ui(cx).map(|ui| cx.observe(&ui, |_, _, cx| cx.notify()));
         let usage_watch = crate::accounts::get(cx)
             .map(|data| data.update(cx, |data, _| data.watch_key(key.clone())));
         let mut this = Self {
-            _account_events: crate::accounts::get(cx).map(|center| {
+            _account_events: crate::accounts::ui(cx).map(|center| {
                 cx.subscribe(
                     &center,
                     |_this, center, event: &crate::accounts::AccountEvent, cx| {
                         let modal_auth =
                             matches!(event, crate::accounts::AccountEvent::AuthStarted)
-                                && center.read(cx).has_modal_auth();
+                                && center.read(cx).has_modal_auth(cx);
                         if modal_auth
                             || matches!(
                                 event,
@@ -964,6 +963,53 @@ mod tests {
                     footer.cached_usage(cx).snapshot.as_ref().unwrap().windows[0].used_percent,
                     42.
                 );
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn picker_dismiss_and_manage_events_close_the_usage_popover(cx: &mut gpui::TestAppContext) {
+        let store = Arc::new(Mutex::new(
+            monocode_core::store::Store::open(Path::new(":memory:")).unwrap(),
+        ));
+        cx.update(|cx| {
+            bind(cx);
+            crate::accounts::install(store, cx);
+        });
+        let ui = cx.update(|cx| crate::accounts::ui(cx).unwrap());
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|cx| UsageFooter::new(Kind::Codex, cx))
+            })
+            .unwrap()
+        });
+        window
+            .update(cx, |footer, window, cx| {
+                footer.toggle(window, cx);
+                footer.open_accounts(window, cx);
+                assert!(footer.open);
+                assert!(footer.show_accounts);
+            })
+            .unwrap();
+        ui.update(cx, |_, cx| {
+            cx.emit(crate::accounts::AccountEvent::PickerDismiss);
+        });
+        cx.run_until_parked();
+        window
+            .update(cx, |footer, window, cx| {
+                assert!(!footer.open);
+                footer.toggle(window, cx);
+                footer.open_accounts(window, cx);
+                assert!(footer.open);
+            })
+            .unwrap();
+        ui.update(cx, |_, cx| {
+            cx.emit(crate::accounts::AccountEvent::Manage);
+        });
+        cx.run_until_parked();
+        window
+            .update(cx, |footer, _, _| {
+                assert!(!footer.open);
             })
             .unwrap();
     }

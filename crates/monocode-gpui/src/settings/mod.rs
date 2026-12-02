@@ -302,7 +302,7 @@ impl SettingsView {
                 }
             }),
         ];
-        if let Some(center) = crate::accounts::get(cx) {
+        if let Some(center) = crate::accounts::ui(cx) {
             subscriptions.push(cx.observe(&center, |_, _, cx| cx.notify()));
         }
         subscriptions.push(cx.on_release(|this, cx| this.connections.cancel_job(cx)));
