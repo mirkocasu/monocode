@@ -3837,7 +3837,9 @@ impl Shell {
         let mut snapshot = self.workspace.clone();
         for (id, review) in &self.reviews {
             let state = review.read(cx).state();
-            if !state.tabs.is_empty() {
+            if state.tabs.is_empty() {
+                snapshot.remove_review(*id);
+            } else {
                 snapshot.set_review(*id, state.clone());
             }
         }
@@ -3853,39 +3855,40 @@ impl Shell {
             cx.background_executor().timer(Self::SAVE_DEBOUNCE).await;
             let snapshot = match this.update(cx, |this, cx| {
                 this.save_dirty = false;
+                #[cfg(test)]
+                {
+                    this.save_flushes += 1;
+                }
                 this.workspace_snapshot(cx)
             }) {
                 Ok(snapshot) => snapshot,
                 Err(_) => return,
             };
-            #[cfg(test)]
-            let _ = this.update(cx, |this, _| {
-                this.save_flushes += 1;
-            });
             let result = cx
                 .background_executor()
                 .spawn(async move {
                     let state =
                         serde_json::to_string(&snapshot).map_err(|error| error.to_string())?;
-                    *latest_state.lock().unwrap_or_else(|e| e.into_inner()) = state.clone();
                     let store = locked(&store)?;
                     if generation.load(Ordering::SeqCst) == revision {
+                        *latest_state.lock().unwrap_or_else(|e| e.into_inner()) = state.clone();
                         store.save_ui_state(&state)?;
                     }
                     Ok::<_, String>(())
                 })
                 .await;
-            if let Err(error) = result {
-                let _ = this.update(cx, |this, cx| {
+            let _ = this.update(cx, |this, cx| {
+                this.save_debounce = None;
+                if let Err(error) = result {
                     this.error = Some(format!("Could not save workspace: {error}"));
                     cx.notify();
-                });
-            }
+                }
+            });
         }));
     }
     pub(super) fn take_dirty_snapshot(&mut self, cx: &App) -> Option<Workspace> {
-        self.save_debounce = None;
-        if !self.save_dirty {
+        let pending = self.save_debounce.take().is_some();
+        if !self.save_dirty && !pending {
             return None;
         }
         self.save_dirty = false;
@@ -4215,16 +4218,7 @@ impl Shell {
             .get(&path)
             .copied()
             .filter(|id| {
-                self.workspace.tab_of(*id).is_some()
-                    && self
-                        .session_summaries
-                        .contains_key(&self.workspace.session_for_pane(*id))
-                    && self
-                        .session_metadata(self.workspace.session_for_pane(*id), cx)
-                        .summary
-                        .cwd
-                        == path
-                    && self.in_worktree_scope(*id, cx)
+                self.workspace.tab_of(*id).is_some() && self.pane_in_project_scope(*id, &path, cx)
             })
             .or_else(|| {
                 self.workspace
@@ -4232,20 +4226,7 @@ impl Shell {
                     .iter()
                     .rev()
                     .find(|id| {
-                        self.session_summaries.contains_key(
-                            &self
-                                .workspace
-                                .session_for_pane(self.workspace.scope_pane(**id)),
-                        ) && self
-                            .session_metadata(
-                                self.workspace
-                                    .session_for_pane(self.workspace.scope_pane(**id)),
-                                cx,
-                            )
-                            .summary
-                            .cwd
-                            == path
-                            && self.in_worktree_scope(self.workspace.scope_pane(**id), cx)
+                        self.pane_in_project_scope(self.workspace.scope_pane(**id), &path, cx)
                     })
                     .map(|tab| self.workspace.tab_focus(*tab))
             });
@@ -4263,19 +4244,19 @@ impl Shell {
             return;
         }
         if let Some(id) = self.order.iter().copied().find(|id| {
-            let s = self.session_metadata(*id, cx);
-            s.summary.cwd == self.workspace.project
-                && monocode_core::files::path_key(self.session_working_copy(*id, cx))
-                    == monocode_core::files::path_key(self.working_copy())
-                && !s.summary.archived
-                && !s.summary.has_messages
-                && !s.busy
-                && !s.has_saved_draft()
+            self.workspace.tab_of(*id).is_none()
+                && self.pane_in_project_scope(*id, &self.workspace.project, cx)
+                && {
+                    let s = self.session_metadata(*id, cx);
+                    !s.summary.archived
+                        && !s.summary.has_messages
+                        && !s.busy
+                        && !s.has_saved_draft()
+                }
                 && self
                     .sessions
                     .get(id)
                     .is_none_or(|v| v.read(cx).input.read(cx).text().is_empty())
-                && self.workspace.tab_of(*id).is_none()
                 && self.review_state(*id, cx).is_none_or(|r| r.tabs.is_empty())
         }) {
             self.activate_session(id, window, cx);
@@ -6954,7 +6935,7 @@ impl Shell {
         // Layout order, a chat before the file beside it, so moving focus
         // right or down rolls the headline up.
         let mut panes = Vec::new();
-        for id in self.workspace.layout(tab).leaf_ids() {
+        for id in self.workspace.iter_tab_leaf_ids(tab) {
             if let (Some(title), Some(mark)) = (
                 self.mono_pane_title(id, cx)
                     .or_else(|| self.terminal_pane_title(id, cx)),
@@ -7286,21 +7267,20 @@ impl Shell {
         let Some(tab) = self.workspace.tab_of(id) else {
             return false;
         };
-        let layout = self.workspace.layout(tab);
         tabs > 1
-            || layout.is_split()
-            || layout.leaf_ids().iter().any(|id| {
-                self.session_summaries.contains_key(id) && {
-                    let s = self.session_metadata(*id, cx);
+            || self.workspace.is_split(tab)
+            || self.workspace.iter_tab_leaf_ids(tab).any(|id| {
+                self.session_summaries.contains_key(&id) && {
+                    let s = self.session_metadata(id, cx);
                     s.summary.has_messages
                         || s.busy
                         || s.has_saved_draft()
                         || self
                             .sessions
-                            .get(id)
+                            .get(&id)
                             .is_some_and(|v| !v.read(cx).input.read(cx).text().is_empty())
                 } || self
-                    .review_state(*id, cx)
+                    .review_state(id, cx)
                     .is_some_and(|r| !r.tabs.is_empty())
             })
     }
@@ -7676,9 +7656,7 @@ impl Shell {
                 // the sidebar card does.
                 let draft = self
                     .workspace
-                    .layout(id)
-                    .leaf_ids()
-                    .into_iter()
+                    .iter_tab_leaf_ids(id)
                     .filter(|pane| self.session_summaries.contains_key(pane))
                     .any(|pane| self.session_metadata(pane, cx).has_saved_draft());
                 let tab = div()
@@ -13524,6 +13502,28 @@ mod tests {
                     shell.classic_sidebar_tab,
                     crate::shell::classic_sidebar::ClassicSidebarTab::Files
                 );
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn flush_save_persists_pending_changes_without_waiting_for_debounce(cx: &mut TestAppContext) {
+        let (window, _, _) = window(cx);
+        cx.executor().advance_clock(Shell::SAVE_DEBOUNCE);
+        cx.run_until_parked();
+        let flushes_before = window.read_with(cx, |shell, _| shell.save_flushes).unwrap();
+        window
+            .update(cx, |shell, _, cx| {
+                shell.workspace.sidebar_visible = false;
+                shell.save(cx);
+                assert!(shell.save_dirty);
+                assert_eq!(shell.save_flushes, flushes_before);
+                shell.flush_save(cx);
+                assert!(!shell.save_dirty);
+                assert_eq!(shell.save_flushes, flushes_before + 1);
+                let saved = locked(&shell.store).unwrap().ui_state().unwrap().unwrap();
+                let restored = Workspace::restore(Some(&saved), &[], "/work/monocode");
+                assert!(!restored.sidebar_visible);
             })
             .unwrap();
     }

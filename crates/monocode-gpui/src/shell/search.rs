@@ -89,6 +89,7 @@ impl Shell {
             if let Some(tab) = self.active_title_tab(cx) {
                 self.remember_title_tab(tab);
             }
+            self.sync_right_panel(cx);
             self.save(cx);
             self.invalidate_chrome(cx);
             cx.notify();
@@ -237,6 +238,7 @@ impl Shell {
         self.remember_title_tab(TitleTab::Search);
         self.reveal_active_tab(cx);
         self.update_chat_visibility(cx);
+        self.sync_right_panel(cx);
         self.save(cx);
         self.invalidate_chrome(cx);
         cx.notify();

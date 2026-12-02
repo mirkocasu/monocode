@@ -10,9 +10,7 @@ impl Shell {
         {
             ids.extend(
                 self.workspace
-                    .layout(tab)
-                    .leaf_ids()
-                    .into_iter()
+                    .iter_tab_leaf_ids(tab)
                     .map(|pane| self.workspace.session_for_pane(pane)),
             );
         }
