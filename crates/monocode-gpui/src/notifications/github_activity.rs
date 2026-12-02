@@ -7,16 +7,104 @@ use monocode_core::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{
-    collections::HashMap,
-    path::Path,
-    time::{Duration, Instant},
-};
+use std::{collections::HashMap, path::Path, time::Duration};
 const SEEN_KEY: &str = "linked-work-item-seen";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WorkItemKind {
+    Pr,
+    Issue,
+}
+
+impl WorkItemKind {
+    pub(crate) fn from_str(kind: &str) -> Self {
+        if kind == "pr" { Self::Pr } else { Self::Issue }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Pr => "Pull request",
+            Self::Issue => "Issue",
+        }
+    }
+
+    pub(crate) fn noun(self) -> &'static str {
+        match self {
+            Self::Pr => "pull request",
+            Self::Issue => "issue",
+        }
+    }
+
+    pub(crate) fn open_label(self) -> &'static str {
+        match self {
+            Self::Pr => "Open PR",
+            Self::Issue => "Open issue",
+        }
+    }
+
+    pub(crate) fn category(self) -> &'static str {
+        match self {
+            Self::Pr => "pullRequests",
+            Self::Issue => "issues",
+        }
+    }
+
+    pub(crate) fn icon(self) -> &'static str {
+        match self {
+            Self::Pr => "git-pull-request",
+            Self::Issue => "circle-dashed",
+        }
+    }
+
+    pub(crate) fn api_segment(self) -> &'static str {
+        match self {
+            Self::Pr => "pulls",
+            Self::Issue => "issues",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum EntryKind {
+    Comment,
+    Review,
+    ReviewComment,
+    Commit,
+}
+
+impl EntryKind {
+    pub(crate) fn is_discussion(self) -> bool {
+        matches!(self, Self::Comment | Self::Review | Self::ReviewComment)
+    }
+
+    pub(crate) fn is_commit(self) -> bool {
+        self == Self::Commit
+    }
+
+    pub(crate) fn label(self, id: &str) -> String {
+        match self {
+            Self::Commit => format!("Commit {}", id.chars().take(7).collect::<String>()),
+            Self::Review => "Review".into(),
+            Self::ReviewComment => "Review comment".into(),
+            Self::Comment => "Comment".into(),
+        }
+    }
+
+    pub(crate) fn prompt_name(self) -> &'static str {
+        match self {
+            Self::Commit => "commit",
+            Self::Review => "review",
+            Self::ReviewComment => "review comment",
+            Self::Comment => "comment",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Entry {
     pub id: String,
-    pub kind: String,
+    pub kind: EntryKind,
     pub author: String,
     pub text: String,
     pub created_at: String,
@@ -34,23 +122,37 @@ pub(crate) struct Card {
     pub truncated: bool,
 }
 impl Card {
+    pub(crate) fn item_kind(&self) -> WorkItemKind {
+        WorkItemKind::from_str(&self.item.kind)
+    }
+
+    pub(crate) fn notification_project(&self) -> String {
+        format!(
+            "repository:github.com/{}",
+            self.item.repo.trim().to_lowercase()
+        )
+    }
+
     pub(crate) fn summary(&self) -> String {
-        let count = |kind: &str| {
-            self.entries
-                .iter()
-                .filter(|e| {
-                    if kind == "comment" {
-                        e.kind == "comment" || e.kind == "review_comment"
-                    } else {
-                        e.kind == kind
-                    }
-                })
-                .count()
-        };
+        let commits = self
+            .entries
+            .iter()
+            .filter(|e| e.kind == EntryKind::Commit)
+            .count();
+        let reviews = self
+            .entries
+            .iter()
+            .filter(|e| e.kind == EntryKind::Review)
+            .count();
+        let comments = self
+            .entries
+            .iter()
+            .filter(|e| matches!(e.kind, EntryKind::Comment | EntryKind::ReviewComment))
+            .count();
         let parts = [
-            (count("commit"), "commit"),
-            (count("review"), "review"),
-            (count("comment"), "comment"),
+            (commits, "commit"),
+            (reviews, "review"),
+            (comments, "comment"),
         ]
         .into_iter()
         .filter(|(n, _)| *n > 0)
@@ -65,20 +167,17 @@ impl Card {
         }
     }
     pub(crate) fn terminal_label(&self) -> Option<&'static str> {
-        match (
-            self.item.kind.as_str(),
-            self.state.to_ascii_lowercase().as_str(),
-        ) {
-            ("pr", "merged") => Some("Pull request merged"),
-            ("pr", "closed") => Some("Pull request closed"),
-            ("issue", "closed") => Some("Issue closed"),
+        match (self.item_kind(), self.state.to_ascii_lowercase().as_str()) {
+            (WorkItemKind::Pr, "merged") => Some("Pull request merged"),
+            (WorkItemKind::Pr, "closed") => Some("Pull request closed"),
+            (WorkItemKind::Issue, "closed") => Some("Issue closed"),
             _ => None,
         }
     }
     pub(crate) fn prompt(&self) -> String {
         let first = self.entries.first();
-        let instruction = match first.map(|e| e.kind.as_str()) {
-            Some("commit") => "Review the new commit and continue the work where needed.",
+        let instruction = match first.map(|e| e.kind) {
+            Some(EntryKind::Commit) => "Review the new commit and continue the work where needed.",
             Some(_) => "Address the new feedback and continue the work where needed.",
             None => "Review the latest update and continue the work where needed.",
         };
@@ -95,7 +194,7 @@ impl Card {
                 .map(|e| {
                     format!(
                         "- {}{}: {}",
-                        e.kind.replace('_', " "),
+                        e.kind.prompt_name(),
                         if e.author.is_empty() {
                             String::new()
                         } else {
@@ -112,11 +211,7 @@ impl Card {
         };
         format!(
             "{instruction}\n\nThe linked GitHub {} has new activity:\n\n#{} {}\n{}\n\n{}",
-            if self.item.kind == "pr" {
-                "pull request"
-            } else {
-                "issue"
-            },
+            self.item_kind().noun(),
             self.item.number,
             self.title,
             self.item.url,
@@ -153,9 +248,8 @@ pub(crate) enum GithubActivityEvent {
     Acknowledged(HashMap<i64, i64>),
 }
 pub(crate) struct GithubActivity {
-    pub cards: HashMap<i64, Card>,
+    cards: HashMap<i64, Card>,
     seen: HashMap<i64, i64>,
-    checked: Option<Instant>,
     checking: bool,
     /// Detail feeds by URL with the item `updated_at` they were fetched for:
     /// an unchanged item reuses them instead of calling gh every poll.
@@ -168,18 +262,34 @@ impl GithubActivity {
         Self {
             cards: HashMap::new(),
             seen,
-            checked: None,
             checking: false,
             details: HashMap::new(),
         }
     }
-    pub(crate) fn restore_seen(&mut self, seen: HashMap<i64, i64>) {
+    pub(crate) fn cards(&self) -> &HashMap<i64, Card> {
+        &self.cards
+    }
+    pub(crate) fn card(&self, session: i64) -> Option<&Card> {
+        self.cards.get(&session)
+    }
+    #[cfg(test)]
+    pub(crate) fn insert_card_for_test(&mut self, card: Card, cx: &mut Context<Self>) {
+        self.cards.insert(card.session, card);
+        cx.emit(GithubActivityEvent::Changed);
+        cx.notify();
+    }
+    pub(crate) fn restore_seen(&mut self, seen: HashMap<i64, i64>, cx: &mut Context<Self>) {
         for (id, at) in seen {
             let current = self.seen.entry(id).or_default();
             *current = (*current).max(at);
         }
+        let before = self.cards.len();
         self.cards
             .retain(|id, card| card.updated_at > *self.seen.get(id).unwrap_or(&0));
+        if self.cards.len() != before {
+            cx.emit(GithubActivityEvent::Changed);
+            cx.notify();
+        }
     }
     pub(crate) fn acknowledge(&mut self, session: i64, cx: &mut Context<Self>) {
         if let Some(card) = self.cards.remove(&session) {
@@ -195,22 +305,11 @@ impl GithubActivity {
             cx.notify();
         }
     }
-    pub(crate) fn ready_to_poll(&self) -> bool {
-        !self.checking
-            && self
-                .checked
-                .is_none_or(|at| at.elapsed() >= Duration::from_secs(60))
-    }
     pub(crate) fn poll(&mut self, sessions: Vec<Session>, cx: &mut Context<Self>) {
-        if self.checking
-            || self
-                .checked
-                .is_some_and(|at| at.elapsed() < Duration::from_secs(60))
-        {
+        if self.checking {
             return;
         }
         self.checking = true;
-        self.checked = Some(Instant::now());
         let seen = self.seen.clone();
         let details = std::mem::take(&mut self.details);
         let work = cx
@@ -232,6 +331,10 @@ impl GithubActivity {
         })
         .detach();
     }
+}
+
+pub(crate) fn has_linked_item(session: &Session) -> bool {
+    !session.archived && session.work_item.as_ref().is_some_and(canonical)
 }
 fn timestamp(value: &str) -> i64 {
     chrono::DateTime::parse_from_rfc3339(value)
@@ -325,10 +428,7 @@ fn fetch(
 ) -> (HashMap<i64, Card>, Details) {
     let mut cards = HashMap::new();
     let mut details = Details::new();
-    let sessions: Vec<_> = sessions
-        .into_iter()
-        .filter(|s| !s.archived && s.work_item.as_ref().is_some_and(canonical))
-        .collect();
+    let sessions: Vec<_> = sessions.into_iter().filter(has_linked_item).collect();
     let mut items: Vec<(String, u64)> = sessions
         .iter()
         .filter_map(|s| s.work_item.as_ref())
@@ -340,10 +440,11 @@ fn fetch(
     let mut cache: HashMap<String, Option<Value>> = HashMap::new();
     for session in sessions {
         let item = session.work_item.clone().unwrap();
+        let item_kind = WorkItemKind::from_str(&item.kind);
         let base = format!(
-            "repos/{}/{}s/{}",
+            "repos/{}/{}/{}",
             item.repo,
-            if item.kind == "pr" { "pull" } else { "issue" },
+            item_kind.api_segment(),
             item.number
         );
         let summary = match &batched {
@@ -377,12 +478,18 @@ fn fetch(
             truncated: false,
         };
         let issue_base = format!("repos/{}/issues/{}", card.item.repo, card.item.number);
-        let mut feeds = vec![(format!("{issue_base}/comments?per_page=100"), "comment")];
-        if card.item.kind == "pr" {
+        let mut feeds = vec![(
+            format!("{issue_base}/comments?per_page=100"),
+            EntryKind::Comment,
+        )];
+        if card.item_kind() == WorkItemKind::Pr {
             feeds.extend([
-                (format!("{base}/reviews?per_page=100"), "review"),
-                (format!("{base}/comments?per_page=100"), "review_comment"),
-                (format!("{base}/commits?per_page=100"), "commit"),
+                (format!("{base}/reviews?per_page=100"), EntryKind::Review),
+                (
+                    format!("{base}/comments?per_page=100"),
+                    EntryKind::ReviewComment,
+                ),
+                (format!("{base}/commits?per_page=100"), EntryKind::Commit),
             ]);
         }
         for (url, kind) in feeds {
@@ -403,10 +510,10 @@ fn fetch(
             };
             card.truncated |= entries.len() == 100;
             for entry in entries {
-                let commit = kind == "commit";
+                let commit = kind.is_commit();
                 let at = if commit {
                     entry["commit"]["committer"]["date"].as_str()
-                } else if kind == "review" {
+                } else if kind == EntryKind::Review {
                     entry["submitted_at"].as_str()
                 } else {
                     entry["created_at"].as_str()
@@ -425,7 +532,7 @@ fn fetch(
                         .into()
                 } else {
                     let body = entry["body"].as_str().unwrap_or("");
-                    if kind == "review" {
+                    if kind == EntryKind::Review {
                         format!(
                             "{}: {body}",
                             entry["state"].as_str().unwrap_or("").replace('_', " ")
@@ -446,7 +553,7 @@ fn fetch(
                     } else {
                         entry["id"].to_string()
                     },
-                    kind: kind.into(),
+                    kind,
                     author: entry["user"]["login"]
                         .as_str()
                         .or_else(|| entry["author"]["login"].as_str())
@@ -463,4 +570,73 @@ fn fetch(
         cards.insert(card.session, card);
     }
     (cards, details)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn session_with(archived: bool, repo: &str, kind: &str, number: u64) -> Session {
+        Session {
+            id: 1,
+            provider: "claude".into(),
+            title: "Chat".into(),
+            cwd: "/work/repo".into(),
+            updated_at: 0,
+            pinned: false,
+            archived,
+            has_messages: false,
+            provider_id: None,
+            work_item: Some(WorkItem {
+                kind: kind.into(),
+                repo: repo.into(),
+                number,
+                url: format!("https://github.com/{repo}/pull/{number}"),
+            }),
+        }
+    }
+
+    #[test]
+    fn work_item_and_entry_kinds_format_uniformly() {
+        let card = Card {
+            session: 7,
+            item: WorkItem {
+                kind: "pr".into(),
+                repo: "Org/Repo".into(),
+                number: 12,
+                url: "https://github.com/Org/Repo/pull/12".into(),
+            },
+            title: "Fix bug".into(),
+            state: "MERGED".into(),
+            updated_at: 100,
+            entries: vec![Entry {
+                id: "abcdef12345".into(),
+                kind: EntryKind::Commit,
+                author: "alice".into(),
+                text: "Apply fix".into(),
+                created_at: "2026-01-01T00:00:00Z".into(),
+                url: "https://github.com/Org/Repo/commit/abcdef12345".into(),
+            }],
+            details_error: false,
+            truncated: false,
+        };
+        assert_eq!(card.item_kind(), WorkItemKind::Pr);
+        assert_eq!(card.item_kind().category(), "pullRequests");
+        assert_eq!(
+            card.notification_project(),
+            "repository:github.com/org/repo"
+        );
+        assert_eq!(card.terminal_label(), Some("Pull request merged"));
+        assert_eq!(card.summary(), "1 new commit");
+        assert!(card.prompt().contains("Review the new commit"));
+        assert!(card.prompt().contains("- commit by @alice: Apply fix"));
+    }
+
+    #[test]
+    fn has_linked_item_filters_archived_and_non_canonical_sessions() {
+        assert!(has_linked_item(&session_with(false, "org/repo", "pr", 5)));
+        assert!(!has_linked_item(&session_with(true, "org/repo", "pr", 5)));
+        assert!(!has_linked_item(&session_with(false, "invalid", "pr", 5)));
+        assert!(!has_linked_item(&session_with(false, "org/repo", "pr", 0)));
+    }
 }

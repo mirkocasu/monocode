@@ -81,4 +81,15 @@ impl Conversation {
         cx.notify();
         true
     }
+
+    #[cfg(test)]
+    pub(crate) fn push_approval_for_test(
+        &mut self,
+        approval: monocode_core::agent::Approval,
+        cx: &mut Context<Self>,
+    ) {
+        self.approvals.push_back(approval);
+        cx.emit(SessionChanged);
+        cx.notify();
+    }
 }

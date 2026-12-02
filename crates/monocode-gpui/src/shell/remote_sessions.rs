@@ -95,6 +95,7 @@ impl Shell {
                             if this.workspace.tab_of(id).is_none() {
                                 this.session_summaries.remove(&id);
                                 this.sessions.remove(&id);
+                                this.forget_notification_session(id, cx);
                             }
                         }
                         for (summary, running, waiting, draft) in summaries {

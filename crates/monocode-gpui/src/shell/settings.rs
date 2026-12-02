@@ -385,7 +385,7 @@ impl Shell {
         .detach();
     }
     pub(super) fn apply_preferences(&mut self, cx: &mut Context<Self>) {
-        self.refresh_notification_permission(cx);
+        self.sync_notification_preferences(cx);
         self.configure_quick_composer(cx);
         // Switching search styles closes an open search of the other style.
         if self

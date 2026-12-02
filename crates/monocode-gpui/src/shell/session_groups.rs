@@ -644,6 +644,8 @@ impl Shell {
                     due_at,
                     fired_at: None,
                 }));
+                self.sync_reminder_notices(cx);
+                self.reschedule_notification_deadlines(cx);
                 self.update_groups(cx, |groups| groups.reminders_collapsed = false);
                 self.store_write("set the reminder", cx, move |s| {
                     s.set_reminders(&ids, due_at)
@@ -803,10 +805,14 @@ impl Shell {
                             Some(format!("Could not deliver reminders: {error}"));
                     }
                 }
+                this.sync_reminder_notices(cx);
+                this.reschedule_notification_deadlines(cx);
                 this.invalidate_chrome(cx);
                 cx.notify();
             });
         }));
+        self.sync_reminder_notices(cx);
+        self.reschedule_notification_deadlines(cx);
         self.invalidate_chrome(cx);
     }
 
@@ -865,8 +871,16 @@ impl Shell {
             let _ = this.update(cx, |this, cx| {
                 this.deleting.remove(&id);
                 match result {
-                    Ok(()) => this.forget_session(id, cx),
+                    Ok(()) => {
+                        this.forget_session(id, cx);
+                        this.finish_linked_cleanup(
+                            id,
+                            !this.session_summaries.contains_key(&id),
+                            cx,
+                        );
+                    }
                     Err(error) => {
+                        this.finish_linked_cleanup(id, false, cx);
                         this.error = Some(format!("Could not delete the session: {error}"))
                     }
                 }
@@ -900,6 +914,7 @@ impl Shell {
         self.unseen_finished.remove(&id);
         self.selected_sessions.remove(&id);
         self.reminders.retain(|r| r.session_id != id);
+        self.forget_notification_session(id, cx);
         self.workspace.project_focus.retain(|_, s| *s != id);
         self.history
             .prune(&self.workspace.open_sessions(), self.workspace.active);

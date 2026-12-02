@@ -1357,6 +1357,7 @@ impl Shell {
         if !self.order.contains(&id) {
             self.order.push(id);
         }
+        self.notification_session_changed(id, cx);
     }
     /// SessionPane's reviewUndoLocked: another running session shares the checkout.
     fn sync_review_locks(&mut self, cx: &mut Context<Self>) {
@@ -1443,6 +1444,7 @@ impl Shell {
                             });
                         }
                         this.refresh_session_mark(id, cx);
+                        this.finish_linked_cleanup(id, true, cx);
                         if archived && this.workspace.tab_of(id).is_some() {
                             this.close_pane(id, window, cx);
                         } else {
@@ -1451,6 +1453,7 @@ impl Shell {
                         }
                     }
                     Err(error) => {
+                        this.finish_linked_cleanup(id, false, cx);
                         this.error = Some(format!("Could not update archive: {error}"));
                         this.invalidate_chrome(cx);
                         cx.notify();
@@ -1750,9 +1753,7 @@ impl Shell {
         self.observations.push(cx.subscribe(
             &explorer,
             |this, _, event: &crate::explorer::FileActionError, cx| {
-                this.notification_state
-                    .file_error
-                    .update(cx, |notice, cx| notice.set_message(event.0.clone(), cx));
+                this.notification_state.file_error = event.0.clone();
                 cx.notify();
             },
         ));
@@ -8177,7 +8178,6 @@ impl Shell {
         if settled {
             cx.defer_in(window, |this, window, cx| this.sync(window, cx));
         }
-        self.sync_notices(window, cx);
         crate::link_menu::LinkMenus::attach(div(), &self.link_menus)
             .id("monocode-workspace")
             .relative()

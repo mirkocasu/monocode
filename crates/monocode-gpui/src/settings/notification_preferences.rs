@@ -1,12 +1,12 @@
-//! Exact project identity and timestamp semantics of notificationPreferences.ts.
-use super::{Preferences, SettingsView};
+//! UI for per-project notification mutes and category toggles.
+use super::SettingsView;
 use crate::ui::AnchorSlot;
 use crate::ui::icon;
 use crate::ui::secondary_button;
 use crate::{
     input,
     notifications::{
-        delivery::{Permission, ProjectRule},
+        delivery::{self, CATEGORIES, Mute, Permission},
         platform,
     },
     popover::{Align, Anchor, Menu, MenuAction, MenuEvent, menu_popover, popover},
@@ -14,195 +14,19 @@ use crate::{
 };
 use chrono::{Datelike, Local, NaiveDate, NaiveDateTime, TimeZone};
 use gpui::{AnyElement, Context, Entity, Role, Subscription, Task, Window, div, prelude::*, px};
-use serde_json::{Value, json};
+use monocode_core::util::paths::path_key;
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
     time::Duration,
 };
 
-pub(crate) const CATEGORIES: [(&str, &str); 5] = [
-    ("pullRequests", "Pull requests / Merge requests"),
-    ("issues", "Issues and Linear tasks"),
-    ("agentFinished", "Agent finished"),
-    ("agentInput", "Agent approvals and questions"),
-    ("reminders", "Reminders"),
-];
-fn path_key(path: &str) -> String {
-    let windows =
-        path.as_bytes().get(1) == Some(&b':') || path.starts_with("\\\\") || path.starts_with("//");
-    let normalized = if windows || cfg!(target_os = "windows") {
-        path.replace('\\', "/")
-    } else {
-        path.to_owned()
-    };
-    let normalized = normalized.trim_end_matches('/');
-    if normalized.is_empty() {
-        return "/".into();
-    }
-    if windows {
-        normalized.to_lowercase()
-    } else {
-        normalized.into()
-    }
-}
-fn looks_like_project(path: &str) -> bool {
-    let key = path_key(path);
-    !path.is_empty()
-        && key != "/"
-        && key != "~"
-        && !(key.len() == 2 && key.ends_with(':'))
-        && !path.contains(".app/")
-        && !path.contains(".app\\")
-        && std::env::var("HOME")
-            .ok()
-            .is_none_or(|home| path_key(&home) != key)
-}
 #[derive(Clone)]
 pub(super) struct Project {
     id: String,
     name: String,
     detail: String,
     kind: String,
-}
-impl Preferences {
-    pub(crate) fn known_notification_project_id(&self, cwd: &str) -> Option<String> {
-        if !looks_like_project(cwd) {
-            return None;
-        }
-        let key = path_key(cwd);
-        self.notification_projects
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|project| {
-                valid_project(project)
-                    && project["paths"].as_array().is_some_and(|paths| {
-                        paths
-                            .iter()
-                            .any(|p| p.as_str().is_some_and(|p| path_key(p) == key))
-                    })
-            })
-            .and_then(|project| project["id"].as_str())
-            .map(str::to_owned)
-            .or_else(|| Some(format!("local:{key}")))
-    }
-    /// None means muted until manually resumed. Time is milliseconds since epoch.
-    pub(crate) fn mute_notification_project(&mut self, cwd: &str, until: Option<u64>) {
-        if let Some(id) = self.known_notification_project_id(cwd) {
-            self.mute_projects(
-                &[id],
-                Some(until.map_or(Value::Null, |at| json!(at))),
-                monocode_core::time::now_ms(),
-            );
-        }
-    }
-    pub(crate) fn resume_notification_project(&mut self, cwd: &str) {
-        if let Some(id) = self.known_notification_project_id(cwd) {
-            self.mute_projects(&[id], None, monocode_core::time::now_ms());
-        }
-    }
-    pub(crate) fn allows_project_notification(
-        &self,
-        cwd: &str,
-        category: &str,
-        occurred_at: Option<u64>,
-        now: u64,
-    ) -> bool {
-        self.known_notification_project_id(cwd)
-            .is_some_and(|id| self.allows_notification_project(&id, category, occurred_at, now))
-    }
-    pub(crate) fn allows_notification_project(
-        &self,
-        id: &str,
-        category: &str,
-        occurred_at: Option<u64>,
-        now: u64,
-    ) -> bool {
-        let rule = ProjectRule::from_preferences(&self.project_notifications, id, category);
-        rule.allows(occurred_at.unwrap_or(now), now)
-    }
-    /// How many of the times notification rules switch at (mutes ending,
-    /// resumes, categories enabled) are at or before `now`. A change means
-    /// some rule now answers differently.
-    pub(crate) fn notification_times_passed(&self, now: u64) -> usize {
-        let passed = |value: &Value| value.as_f64().is_some_and(|at| at <= now as f64);
-        self.project_notifications
-            .as_object()
-            .into_iter()
-            .flat_map(|map| map.values())
-            .map(|p| {
-                let enabled = p["enabledAfter"]
-                    .as_object()
-                    .map_or(0, |map| map.values().filter(|at| passed(at)).count());
-                usize::from(passed(&p["mutedUntil"]))
-                    + usize::from(passed(&p["resumedAt"]))
-                    + enabled
-            })
-            .sum()
-    }
-    fn project_muted(&self, id: &str, now: u64) -> bool {
-        let p = &self.project_notifications[id];
-        p.get("mutedUntil") == Some(&Value::Null)
-            || p["mutedUntil"].as_u64().is_some_and(|at| at > now)
-    }
-    fn mute_projects(&mut self, ids: &[String], until: Option<Value>, now: u64) {
-        if !self.project_notifications.is_object() {
-            self.project_notifications = json!({});
-        }
-        for id in ids {
-            let p = &mut self.project_notifications[id];
-            if !p.is_object() {
-                *p = json!({"disabled":[]});
-            }
-            if let Some(until) = &until {
-                p["mutedUntil"] = until.clone();
-            } else if p.get("mutedUntil").is_some() {
-                p.as_object_mut().unwrap().remove("mutedUntil");
-                p["resumedAt"] = json!(now);
-            }
-        }
-    }
-    fn set_category(&mut self, id: &str, category: &str, enabled: bool, now: u64) {
-        if !self.project_notifications.is_object() {
-            self.project_notifications = json!({});
-        }
-        let p = &mut self.project_notifications[id];
-        if !p.is_object() {
-            *p = json!({"disabled":[]});
-        }
-        let mut disabled: Vec<_> = p["disabled"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .filter(|id| CATEGORIES.iter().any(|(cat, _)| id == cat))
-            .map(str::to_owned)
-            .collect();
-        let was_disabled = disabled.iter().any(|id| id == category);
-        disabled.retain(|id| id != category);
-        if !enabled {
-            disabled.push(category.to_owned());
-        }
-        if enabled && was_disabled {
-            if !p["enabledAfter"].is_object() {
-                p["enabledAfter"] = json!({});
-            }
-            p["enabledAfter"][category] = json!(now);
-        }
-        p["disabled"] = json!(disabled);
-    }
-}
-fn valid_project(p: &Value) -> bool {
-    ["id", "name", "detail"]
-        .iter()
-        .all(|key| p[*key].is_string())
-        && p["kind"]
-            .as_str()
-            .is_some_and(|kind| ["repository", "local", "linear", "jira"].contains(&kind))
-        && p["paths"]
-            .as_array()
-            .is_some_and(|paths| paths.iter().all(Value::is_string))
 }
 struct MuteMenu {
     menu: Entity<Menu>,
@@ -284,15 +108,7 @@ impl SettingsView {
     }
     pub(super) fn notification_deadline(&mut self, cx: &mut Context<Self>) {
         let now = monocode_core::time::now_ms();
-        let deadline = self
-            .prefs
-            .project_notifications
-            .as_object()
-            .into_iter()
-            .flat_map(|map| map.values())
-            .filter_map(|p| p["mutedUntil"].as_u64())
-            .filter(|at| *at > now)
-            .min();
+        let deadline = delivery::next_mute_deadline(&self.prefs.project_notifications, now);
         self.notification_state._deadline = deadline.map(|at| {
             cx.spawn(async move |this, cx| {
                 cx.background_executor()
@@ -371,36 +187,26 @@ impl SettingsView {
             .iter()
             .map(|(path, _)| path.as_str())
             .chain(std::iter::once(self.ctx.cwd.as_str()))
-            .filter(|path| looks_like_project(path))
+            .filter(|path| delivery::looks_like_project(path))
             .collect();
-        for p in self
-            .prefs
-            .notification_projects
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|p| valid_project(p))
-        {
-            if p["paths"].as_array().is_some_and(|entries| {
-                entries.is_empty()
-                    || entries.iter().any(|entry| {
-                        entry.as_str().is_some_and(|entry| {
-                            paths.iter().any(|path| path_key(entry) == path_key(path))
-                        })
-                    })
-            }) {
-                let id = p["id"].as_str().unwrap().to_owned();
-                ids.insert(id.clone());
+        for p in delivery::parse_projects(&self.prefs.notification_projects) {
+            if p.paths.is_empty()
+                || p.paths
+                    .iter()
+                    .any(|entry| paths.iter().any(|path| path_key(entry) == path_key(path)))
+            {
+                ids.insert(p.id.clone());
                 projects.push(Project {
-                    id,
-                    name: p["name"].as_str().unwrap().into(),
-                    detail: p["detail"].as_str().unwrap().into(),
-                    kind: p["kind"].as_str().unwrap().into(),
+                    id: p.id,
+                    name: p.name,
+                    detail: p.detail,
+                    kind: p.kind,
                 });
             }
         }
         for path in paths {
-            let Some(id) = self.prefs.known_notification_project_id(path) else {
+            let Some(id) = delivery::known_project_id(&self.prefs.notification_projects, path)
+            else {
                 continue;
             };
             if ids.insert(id.clone()) {
@@ -458,8 +264,8 @@ impl SettingsView {
                 let now = monocode_core::time::now_ms();
                 if id.as_ref() == "mute:custom" {
                     let initial = if targets.len() == 1 {
-                        this.prefs.project_notifications[&targets[0]]["mutedUntil"]
-                            .as_u64()
+                        delivery::project_pref(&this.prefs.project_notifications, &targets[0])
+                            .muted_until()
                             .filter(|at| *at > now)
                             .unwrap_or(now + 3_600_000)
                     } else {
@@ -495,14 +301,21 @@ impl SettingsView {
                     });
                 } else {
                     let until = if id.as_ref() == "mute:indefinite" {
-                        Some(Value::Null)
+                        Some(Mute::Indefinite)
                     } else {
                         id.strip_prefix("mute:")
                             .and_then(|h| h.parse::<u64>().ok())
-                            .map(|h| json!(now + h * 3_600_000))
+                            .map(|h| Mute::Until(now + h * 3_600_000))
                     };
                     if let Some(until) = until {
-                        this.update(cx, |p| p.mute_projects(&targets, Some(until), now));
+                        this.update(cx, |p| {
+                            delivery::mute_projects(
+                                &mut p.project_notifications,
+                                &targets,
+                                Some(until),
+                                now,
+                            )
+                        });
                     }
                 }
             }
@@ -520,14 +333,16 @@ impl SettingsView {
         let now = monocode_core::time::now_ms();
         let muted: Vec<_> = ids
             .iter()
-            .filter(|id| self.prefs.project_muted(id, now))
+            .filter(|id| {
+                delivery::project_pref(&self.prefs.project_notifications, id).is_muted(now)
+            })
             .collect();
         let status = if muted.is_empty() {
             String::new()
         } else if ids.len() > 1 {
             format!("{} of {} projects muted", muted.len(), ids.len())
         } else {
-            match self.prefs.project_notifications[&ids[0]]["mutedUntil"].as_u64() {
+            match delivery::project_pref(&self.prefs.project_notifications, &ids[0]).muted_until() {
                 Some(at) => chrono::DateTime::from_timestamp_millis(at as i64)
                     .map(|at| {
                         format!(
@@ -569,7 +384,12 @@ impl SettingsView {
                     .child("Resume notifications")
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.update(cx, |p| {
-                            p.mute_projects(&resume_ids, None, monocode_core::time::now_ms())
+                            delivery::mute_projects(
+                                &mut p.project_notifications,
+                                &resume_ids,
+                                None,
+                                monocode_core::time::now_ms(),
+                            )
                         })
                     })),
                 )
@@ -669,7 +489,8 @@ impl SettingsView {
             let expand_id = id.clone();
             let select_id = id.clone();
             let expanded = self.notification_state.expanded.as_ref() == Some(&id);
-            let muted = self.prefs.project_muted(&id, monocode_core::time::now_ms());
+            let pref = delivery::project_pref(&self.prefs.project_notifications, &id);
+            let muted = pref.is_muted(monocode_core::time::now_ms());
             let categories: Vec<_> = CATEGORIES
                 .iter()
                 .filter(|(cat, _)| match project.kind.as_str() {
@@ -680,11 +501,7 @@ impl SettingsView {
                 .collect();
             let enabled_count = categories
                 .iter()
-                .filter(|(cat, _)| {
-                    !self.prefs.project_notifications[&id]["disabled"]
-                        .as_array()
-                        .is_some_and(|values| values.iter().any(|v| v.as_str() == Some(cat)))
-                })
+                .filter(|(cat, _)| pref.is_category_enabled(cat))
                 .count();
             let status = if muted {
                 "All notifications paused".into()
@@ -700,9 +517,7 @@ impl SettingsView {
             for (cat, label) in categories {
                 let category = (*cat).to_owned();
                 let project_id = id.clone();
-                let enabled = !self.prefs.project_notifications[&id]["disabled"]
-                    .as_array()
-                    .is_some_and(|values| values.iter().any(|v| v.as_str() == Some(cat)));
+                let enabled = pref.is_category_enabled(cat);
                 category_rows.push(
                     div()
                         .flex()
@@ -746,7 +561,8 @@ impl SettingsView {
                                 )
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.update(cx, |p| {
-                                        p.set_category(
+                                        delivery::set_category(
+                                            &mut p.project_notifications,
                                             &project_id,
                                             &category,
                                             !enabled,
@@ -1007,7 +823,12 @@ impl SettingsView {
                                                 Some(at) if at > now => {
                                                     let ids = custom.ids.clone();
                                                     this.update(cx, |p| {
-                                                        p.mute_projects(&ids, Some(json!(at)), now)
+                                                        delivery::mute_projects(
+                                                            &mut p.project_notifications,
+                                                            &ids,
+                                                            Some(Mute::Until(at)),
+                                                            now,
+                                                        )
                                                     });
                                                     this.notification_state.custom = None;
                                                 }
