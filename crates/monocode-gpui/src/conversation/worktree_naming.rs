@@ -1,6 +1,14 @@
 //! Name a new checkout without delaying or joining the user's provider turn.
-use super::*;
+use super::{Conversation, SessionChanged, locked};
+use gpui::Context;
 use monocode_core::git::{self, naming};
+use std::{
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 impl Conversation {
     pub(super) fn generate_worktree_branch(&mut self, message: &str, cx: &mut Context<Self>) {
@@ -23,7 +31,7 @@ impl Conversation {
         cx: &mut Context<Self>,
         generate: impl FnOnce(&Path, Arc<AtomicBool>) -> Option<String> + Send + 'static,
     ) {
-        if self.is_remote() || self.worktree_name_cancel.is_some() {
+        if self.is_remote() || self.turn.has_worktree_name_cancel() {
             return;
         }
         let Some(cwd) = self.settings.worktree_cwd.clone() else {
@@ -34,7 +42,7 @@ impl Conversation {
             return;
         };
         let cancel = Arc::new(AtomicBool::new(false));
-        self.worktree_name_cancel = Some(cancel.clone());
+        self.turn.set_worktree_name_cancel(cancel.clone());
         let flag = cancel.clone();
         let root = self.summary.cwd.clone();
         let store = self.store.clone();
@@ -59,14 +67,13 @@ impl Conversation {
         cx.spawn(async move |this, cx| {
             let named = work.await;
             let _ = this.update(cx, |this, cx| {
-                this.worktree_name_cancel = None;
+                this.turn.clear_worktree_name_cancel();
                 if cancel.load(Ordering::Relaxed) || this.execution_cwd() != cwd {
                     return;
                 }
                 if let Some(git) = named {
                     crate::git_status::remember(&cwd, &git);
-                    this.branch = git.current.clone();
-                    this.git = Some(git);
+                    this.git.set_snapshot(Some(git));
                     this.refresh_git(cx);
                     cx.emit(SessionChanged);
                     cx.notify();
@@ -79,8 +86,15 @@ impl Conversation {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use monocode_core::store::Store;
+    use super::Conversation;
+    use crate::store::{Database, locked};
+    use gpui::prelude::*;
+    use monocode_core::{
+        agent::Settings,
+        git::{self, naming},
+        store::Store,
+    };
+    use std::path::Path;
 
     #[gpui::test]
     fn new_worktrees_receive_names_and_deleted_sessions_reject_late_names(
@@ -166,7 +180,8 @@ mod tests {
             );
             if !deleted {
                 assert_eq!(
-                    view.read_with(cx, |view, _| view.branch.clone()).as_deref(),
+                    view.read_with(cx, |view, _| view.git.branch_cloned())
+                        .as_deref(),
                     Some(expected)
                 );
                 assert_eq!(

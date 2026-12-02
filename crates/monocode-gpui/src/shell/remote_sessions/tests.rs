@@ -238,9 +238,9 @@ fn surfaces(ui: &Ui, cx: &mut TestAppContext) -> [String; 3] {
 fn set_busy(ui: &Ui, cx: &mut TestAppContext, busy: bool) {
     read(ui, cx, |shell, cx| {
         shell.sessions[&ui.chat].update(cx, |view, _| {
-            view.busy = busy;
+            view.set_busy_for_test(busy);
             // A running turn owns these; an index must not rewind them.
-            view.summary.updated_at = 5555;
+            view.summary_mut().updated_at = 5555;
         });
     });
 }
@@ -257,8 +257,12 @@ fn a_host_title_in_a_refresh_reaches_a_busy_view_without_a_rename(cx: &mut TestA
     assert_eq!(surfaces(&ui, cx), ["Named by the host"; 3]);
     read(&ui, cx, |shell, cx| {
         let view = shell.sessions[&ui.chat].read(cx);
-        assert!(view.busy, "the title must not end the running turn");
-        assert_eq!(view.summary.updated_at, 5555, "turn-owned fields are kept");
+        assert!(view.is_busy(), "the title must not end the running turn");
+        assert_eq!(
+            view.summary().updated_at,
+            5555,
+            "turn-owned fields are kept"
+        );
         assert_eq!(view.display_title(), "Named by the host");
     });
     // The turn ending does not need another index to show it.
@@ -284,7 +288,7 @@ fn an_idle_view_still_takes_the_whole_host_summary(cx: &mut TestAppContext) {
     refresh(&ui, cx);
     assert_eq!(surfaces(&ui, cx), ["Named by the host"; 3]);
     read(&ui, cx, |shell, cx| {
-        assert_eq!(shell.sessions[&ui.chat].read(cx).summary.updated_at, 9000);
+        assert_eq!(shell.sessions[&ui.chat].read(cx).summary().updated_at, 9000);
     });
     assert_eq!(host.sent("sessions.update"), 0);
 }
@@ -297,8 +301,8 @@ fn a_busy_view_keeps_its_title_when_the_host_has_not_changed_it(cx: &mut TestApp
     refresh(&ui, cx);
     read(&ui, cx, |shell, cx| {
         let view = shell.sessions[&ui.chat].read(cx);
-        assert_eq!(view.summary.title, "New chat");
-        assert_eq!(view.summary.updated_at, 5555);
+        assert_eq!(view.summary().title, "New chat");
+        assert_eq!(view.summary().updated_at, 5555);
     });
     assert_eq!(host.sent("sessions.update"), 0);
 }
@@ -377,12 +381,15 @@ fn a_failed_refresh_blames_only_the_project_it_was_for(cx: &mut TestAppContext) 
     });
     cx.run_until_parked();
     read(&ui, cx, |shell, cx| {
-        shell.sessions[&other].update(cx, |view, _| view.status = "Composing".into());
+        shell.sessions[&other].update(cx, |view, _| view.set_status_for_test("Composing".into()));
     });
     host.refuse_lists(true);
     refresh(&ui, cx);
     read(&ui, cx, |shell, cx| {
-        assert_eq!(shell.sessions[&other].read(cx).status, "Composing");
+        assert_eq!(
+            shell.sessions[&other].read(cx).status_for_test(),
+            "Composing"
+        );
     });
 }
 

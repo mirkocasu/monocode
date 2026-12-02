@@ -451,7 +451,7 @@ impl Shell {
         let worktree_cwd =
             (automation.workspace_mode == "existing").then(|| automation.worktree_cwd.clone());
         let reuse_settings = reuse.and_then(|id| self.sessions.view(id)).map(|view| {
-            let mut settings = view.read(cx).settings.clone();
+            let mut settings = view.read(cx).settings().clone();
             settings.account = account.clone();
             settings.model = model;
             settings.model_settings = automation.model_settings.clone();
@@ -563,7 +563,7 @@ impl Shell {
                             return;
                         };
                         if let Some(linked) = linked {
-                            view.update(cx, |view, _| view.summary.work_item = Some(linked));
+                            view.update(cx, |view, _| view.set_work_item(Some(linked)));
                         }
                         this.automation_state
                             .session_automations
@@ -573,7 +573,7 @@ impl Shell {
                             Running {
                                 run_id: due.run.id.clone(),
                                 submitting: true,
-                                generation_before: view.read(cx).submission_generation,
+                                generation_before: view.read(cx).submission_generation(),
                             },
                         );
                         this.update_automation_run(
@@ -642,7 +642,7 @@ impl Shell {
         }
         let cancelled = view.notification_was_cancelled();
         let (mut ok, mut message) = view.external_outcome(cx);
-        if view.submission_generation == run.generation_before {
+        if view.submission_generation() == run.generation_before {
             ok = false;
             message = "The selected agent session could not start this run.".into();
         }
@@ -917,7 +917,7 @@ mod tests {
                 // The session is edited before the launch comes back.
                 let view = shell.sessions[&summary.id].clone();
                 view.update(cx, |view, cx| {
-                    view.input
+                    view.input()
                         .update(cx, |input, cx| input.set_text("draft".into(), cx))
                 });
                 (summary.id, store)

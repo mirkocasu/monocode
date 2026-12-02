@@ -1,8 +1,21 @@
-use super::*;
-use gpui::{TestAppContext, WindowHandle};
-use monocode_core::transcript::Role as RowRole;
-use monocode_core::{store::Store, transcript::attachments};
-use std::sync::Mutex;
+use super::{Conversation, Launched, Run, SessionChanged, accounts, title};
+use crate::{
+    input,
+    pickers::ModelPicked,
+    runtime::{End, Update},
+    store::{Database, locked},
+};
+use gpui::{Context, TestAppContext, WindowHandle, prelude::*};
+use monocode_core::{
+    agent::Decision,
+    provider::Kind,
+    store::Store,
+    transcript::{Role as RowRole, attachments},
+};
+use std::{
+    path::Path,
+    sync::{Arc, Mutex},
+};
 
 fn conversation(cx: &mut TestAppContext) -> WindowHandle<Conversation> {
     let store = Store::open(Path::new(":memory:")).unwrap();
@@ -16,7 +29,7 @@ fn conversation(cx: &mut TestAppContext) -> WindowHandle<Conversation> {
         cx.open_window(Default::default(), |_, cx| {
             cx.new(|cx| {
                 let mut view = Conversation::new(summary, Database::new(store), cx);
-                view.loaded = true;
+                view.turn.set_loaded(true);
                 view
             })
         })
@@ -37,8 +50,8 @@ fn mono_messages_steer_the_ready_provider_once_and_keep_their_send_time(cx: &mut
                 Default::default(),
                 cx,
             );
-            view.busy = true;
-            view.controls = Some(send);
+            view.turn.set_busy(true);
+            view.turn.set_controls(send);
             let message = monocode_core::mono::Message {
                 id: "follow-up".into(),
                 text: "is".into(),
@@ -51,7 +64,7 @@ fn mono_messages_steer_the_ready_provider_once_and_keep_their_send_time(cx: &mut
                 !view.mono_dispatch(&message, cx),
                 "wait for provider readiness"
             );
-            view.follow_ups.ready = true;
+            view.follow_ups.set_ready_for_test(true);
             assert!(view.mono_dispatch(&message, cx));
             let control = receive.try_recv().unwrap();
             let Decision::Steer(steer) = control.decision else {
@@ -64,7 +77,7 @@ fn mono_messages_steer_the_ready_provider_once_and_keep_their_send_time(cx: &mut
                 steer.attachments,
                 vec![std::path::PathBuf::from("/tmp/image.png")]
             );
-            assert!(view.busy);
+            assert!(view.turn.busy());
             assert!(
                 !view.mono_dispatch(&message, cx),
                 "do not send twice while acknowledgement is pending"
@@ -85,7 +98,7 @@ fn mono_messages_steer_the_ready_provider_once_and_keep_their_send_time(cx: &mut
                 view.mono_take_failures(),
                 vec![(second.id, "Could not steer".into())]
             );
-            assert!(view.mono_ui.sending.is_none());
+            assert!(!view.mono.has_sending_for_test());
         })
         .unwrap();
 }
@@ -101,14 +114,18 @@ fn send_paints_before_storage_and_keeps_one_message_after_startup_failure(cx: &m
         let attachment = std::path::PathBuf::from("/missing/optimistic-attachment.png");
         let sent_at = window
             .update(cx, |view, _, cx| {
-                view.attachments.paths.push(attachment.clone());
-                view.input
+                view.composer
+                    .attachments_mut()
+                    .paths
+                    .push(attachment.clone());
+                view.composer
+                    .input()
                     .update(cx, |input, cx| input.set_text(text.clone(), cx));
                 view.send(cx);
-                assert!(view.busy);
+                assert!(view.turn.busy());
                 assert!(view.summary.has_messages);
-                assert!(view.input.read(cx).text().is_empty());
-                assert!(view.attachments.is_empty());
+                assert!(view.composer.input().read(cx).text().is_empty());
+                assert!(view.composer.attachments().is_empty());
                 let rows = view.transcript.read(cx).source_rows();
                 assert_eq!(
                     rows.iter()
@@ -147,7 +164,7 @@ fn send_paints_before_storage_and_keeps_one_message_after_startup_failure(cx: &m
         cx.run_until_parked();
         window
             .update(cx, |view, _, cx| {
-                assert!(!view.busy);
+                assert!(!view.turn.busy());
                 let rows = view.transcript.read(cx).source_rows();
                 assert_eq!(
                     rows.iter()
@@ -169,7 +186,8 @@ fn send_paints_before_storage_and_keeps_one_message_after_startup_failure(cx: &m
                         .rows
                 );
                 // A later send must append after the failed message, not replace it.
-                view.input
+                view.composer
+                    .input()
                     .update(cx, |input, cx| input.set_text("Try again".into(), cx));
                 view.send(cx);
                 assert_eq!(
@@ -215,34 +233,36 @@ fn worktree_setup_shows_the_prompt_immediately_and_preserves_it_on_failure(
         .update(cx, |view, _, cx| {
             view.settings.new_worktree = true;
             view.settings.plan = true;
-            view.input.update(cx, |input, cx| {
+            view.composer.input().update(cx, |input, cx| {
                 input.set_text("Start in a worktree".into(), cx)
             });
             view.send(cx);
-            assert!(view.busy && view.preparing_worktree);
-            assert_eq!(view.status, "Creating worktree…");
-            assert!(view.input.read(cx).text().is_empty());
+            assert!(view.turn.busy() && view.turn.preparing_worktree());
+            assert_eq!(view.turn.status(), "Creating worktree…");
+            assert!(view.composer.input().read(cx).text().is_empty());
             assert!(!view.settings.plan);
             assert_eq!(
                 view.transcript.read(cx).source_rows()[0].text,
                 "Start in a worktree"
             );
-            view.input
+            view.composer
+                .input()
                 .update(cx, |input, cx| input.set_text("Follow up".into(), cx));
             view.send(cx);
-            assert_eq!(view.follow_ups.state.messages[0].text, "Follow up");
-            assert_eq!(view.follow_ups.state.messages[0].mode, None);
-            view.input
+            assert_eq!(view.follow_ups.messages_for_test()[0].text, "Follow up");
+            assert_eq!(view.follow_ups.messages_for_test()[0].mode, None);
+            view.composer
+                .input()
                 .update(cx, |input, cx| input.set_text("Unsent draft".into(), cx));
         })
         .unwrap();
     cx.run_until_parked();
     window
         .update(cx, |view, _, cx| {
-            assert!(!view.busy && !view.preparing_worktree);
-            assert_eq!(view.input.read(cx).text(), "Unsent draft");
-            assert!(view.follow_ups.state.paused);
-            assert_eq!(view.follow_ups.state.messages[0].text, "Follow up");
+            assert!(!view.turn.busy() && !view.turn.preparing_worktree());
+            assert_eq!(view.composer.input().read(cx).text(), "Unsent draft");
+            assert!(view.follow_ups.paused_for_test());
+            assert_eq!(view.follow_ups.messages_for_test()[0].text, "Follow up");
             let rows = view.transcript.read(cx).source_rows();
             assert_eq!(rows[0].text, "Start in a worktree");
             assert_eq!(rows.last().unwrap().role, RowRole::Error);
@@ -265,12 +285,12 @@ fn stopping_before_the_worker_runs_keeps_the_optimistic_message(cx: &mut TestApp
         window
             .update(cx, |view, _, cx| {
                 view.settings.new_worktree = new_worktree;
-                view.input.update(cx, |input, cx| {
+                view.composer.input().update(cx, |input, cx| {
                     input.set_text("Keep this message".into(), cx)
                 });
                 view.send(cx);
                 view.stop(cx);
-                assert!(!view.busy);
+                assert!(!view.turn.busy());
                 assert_eq!(
                     view.transcript.read(cx).source_rows()[0].text,
                     "Keep this message"
@@ -280,8 +300,8 @@ fn stopping_before_the_worker_runs_keeps_the_optimistic_message(cx: &mut TestApp
         cx.run_until_parked();
         window
             .update(cx, |view, _, cx| {
-                assert!(!view.stopping);
-                assert!(!view.preparing_worktree);
+                assert!(!view.turn.stopping());
+                assert!(!view.turn.preparing_worktree());
                 let rows = view.transcript.read(cx).source_rows();
                 assert_eq!(
                     rows.iter()
@@ -332,7 +352,7 @@ fn composer_modes_exclude_each_other(cx: &mut TestAppContext) {
                 view.toggle_mode(mode, cx);
                 assert_eq!(view.mode(), Some(mode));
                 assert_eq!(view.turn_mode(), (mode != Draft).then_some(mode));
-                assert_eq!(view.follow_ups.draft_selected, mode == Draft);
+                assert_eq!(view.follow_ups.draft_selected(), mode == Draft);
                 assert_eq!(
                     (
                         view.settings.plan,
@@ -342,13 +362,13 @@ fn composer_modes_exclude_each_other(cx: &mut TestAppContext) {
                     (mode == Plan, mode == Operator, mode == Orchestrator)
                 );
                 assert_eq!(
-                    view.input.read(cx).text().as_ref(),
+                    view.composer.input().read(cx).text().as_ref(),
                     format!("/{} ", mode.name())
                 );
             }
             view.toggle_mode(Orchestrator, cx);
             assert_eq!(view.mode(), None);
-            assert!(view.input.read(cx).text().is_empty());
+            assert!(view.composer.input().read(cx).text().is_empty());
 
             view.enable_mode(Plan, cx);
             view.enable_mode(Plan, cx);
@@ -378,9 +398,9 @@ fn a_queued_message_runs_in_its_own_mode_and_leaves_the_composers(cx: &mut TestA
             let message = view.message("Queued".into(), Vec::new(), Some(Operator), cx);
             assert_eq!(message.mode.as_deref(), Some("operator"));
             view.launch_message(message, None, cx);
-            assert!(view.busy);
+            assert!(view.turn.busy());
             assert!(view.settings.operator_enabled, "the turn ran as Operator");
-            assert!(!view.app_read_only, "and not as the composer's Plan");
+            assert!(!view.turn.app_read_only(), "and not as the composer's Plan");
             assert_eq!(view.turn_mode(), Some(Plan));
         })
         .unwrap();
@@ -392,7 +412,9 @@ fn completion_follows_the_project_once_the_worktree_is_gone(cx: &mut TestAppCont
     let cwd = |cx: &mut TestAppContext| {
         cx.run_until_parked();
         window
-            .update(cx, |view, _, cx| view.completion.read(cx).cwd().to_owned())
+            .update(cx, |view, _, cx| {
+                view.composer.completion().read(cx).cwd().to_owned()
+            })
             .unwrap()
     };
     let project = cwd(cx);
@@ -419,27 +441,27 @@ fn questions_leave_through_the_overlays_fade_however_they_end(cx: &mut TestAppCo
         .update(cx, |view, _, cx| {
             let ask = |view: &mut Conversation, cx: &mut Context<Conversation>| {
                 let card = cx.new(|cx| crate::questions::QuestionCard::new(question(), cx));
-                view.questions.push_back((card.clone(), Vec::new()));
+                view.turn.push_question(card.clone(), Vec::new());
                 card.entity_id()
             };
             let stopped = ask(view, cx);
-            view.busy = true;
+            view.turn.set_busy(true);
             view.stop(cx);
-            assert!(view.questions.is_empty());
-            assert_eq!(view.question_overlay.releasing(), Some(stopped));
+            assert!(!view.turn.has_questions());
+            assert_eq!(view.turn.question_overlay().releasing(), Some(stopped));
 
             let shown = ask(view, cx);
             let waiting = ask(view, cx);
             view.dismiss_questions(|card, _| card.entity_id() == waiting, cx);
-            assert_eq!(view.questions.len(), 1);
+            assert_eq!(view.turn.questions().len(), 1);
             assert_eq!(
-                view.question_overlay.releasing(),
+                view.turn.question_overlay().releasing(),
                 Some(stopped),
                 "a card that was never shown has nothing to fade"
             );
             view.dismiss_questions(|card, _| card.entity_id() == shown, cx);
-            assert!(view.questions.is_empty());
-            assert_eq!(view.question_overlay.releasing(), Some(shown));
+            assert!(!view.turn.has_questions());
+            assert_eq!(view.turn.question_overlay().releasing(), Some(shown));
         })
         .unwrap();
 }
@@ -469,11 +491,11 @@ fn saving_a_draft_names_only_an_untitled_session(cx: &mut TestAppContext) {
             }
             view.rename("New parser plan".into(), cx);
             assert!(!view.untitled());
-            view.input.update(cx, |input, cx| {
+            view.composer.input().update(cx, |input, cx| {
                 input.set_text("Rework the lexer".into(), cx)
             });
             view.save_message_draft(cx);
-            assert!(view.follow_ups.state.draft.is_some());
+            assert!(view.follow_ups.has_draft());
             assert_eq!(view.summary.title, "New parser plan");
         })
         .unwrap();
@@ -481,7 +503,7 @@ fn saving_a_draft_names_only_an_untitled_session(cx: &mut TestAppContext) {
     window
         .update(cx, |view, _, cx| {
             view.summary.title = title::placeholder(Kind::from_id(&view.summary.provider));
-            view.input.update(cx, |input, cx| {
+            view.composer.input().update(cx, |input, cx| {
                 input.set_text("Rework the lexer".into(), cx)
             });
             view.save_message_draft(cx);
@@ -516,7 +538,7 @@ fn a_provider_pick_reads_the_handoff_brief_off_the_main_thread(cx: &mut TestAppC
             let handoff = view.settings.handoff.as_ref().unwrap();
             assert_eq!(handoff.from, "codex");
             assert!(handoff.brief.is_empty(), "not read inside the click");
-            assert!(view.handoff_brief.is_some());
+            assert!(view.accounts.has_handoff_brief_for_test());
         })
         .unwrap();
     cx.run_until_parked();
@@ -525,7 +547,7 @@ fn a_provider_pick_reads_the_handoff_brief_off_the_main_thread(cx: &mut TestAppC
             let brief = &view.settings.handoff.as_ref().unwrap().brief;
             assert!(!brief.is_empty());
             assert_eq!(*brief, monocode_core::response::handoff(&rows));
-            assert!(view.handoff_brief.is_none());
+            assert!(!view.accounts.has_handoff_brief_for_test());
         })
         .unwrap();
 }
@@ -539,7 +561,7 @@ fn a_turn_launched_early_reads_the_same_handoff_brief() {
         sent_at: None,
         action: None,
     }];
-    let brief = HandoffBrief::new(rows.clone());
+    let brief = accounts::HandoffBrief::new(rows.clone());
     let launched = brief.clone();
     let turn = std::thread::spawn(move || launched.text().to_owned());
     assert_eq!(
@@ -551,7 +573,7 @@ fn a_turn_launched_early_reads_the_same_handoff_brief() {
 
 fn run_of(view: &Conversation) -> Run {
     Run {
-        generation: view.submission_generation,
+        generation: view.turn.submission_generation(),
         source_provider: view.summary.provider.clone(),
         source_account: view.settings.account.id.clone(),
         worktree_message: String::new(),
@@ -566,8 +588,8 @@ fn a_launch_that_waits_for_history_still_runs_with_its_own_request(cx: &mut Test
     window
         .update(cx, |view, _, cx| {
             let composer = std::path::PathBuf::from("/tmp/composer-draft.png");
-            view.attachments.paths.push(composer.clone());
-            view.loading = true;
+            view.composer.attachments_mut().paths.push(composer.clone());
+            view.turn.set_loading(true);
             let mut message = view.message(
                 "Queued".into(),
                 vec!["/tmp/queued.png".into()],
@@ -579,18 +601,18 @@ fn a_launch_that_waits_for_history_still_runs_with_its_own_request(cx: &mut Test
                 view.launch_message(message, Some("queued-id".into()), cx),
                 Launched::Deferred
             ));
-            assert!(!view.busy, "history has not restored yet");
+            assert!(!view.turn.busy(), "history has not restored yet");
             assert_eq!(view.turn_mode(), None, "the mode is not applied early");
-            view.loading = false;
+            view.turn.set_loading(false);
             view.run_history_actions(cx);
-            assert!(view.busy);
-            assert_eq!(view.delivering.as_deref(), Some("queued-id"));
+            assert!(view.turn.busy());
+            assert_eq!(view.turn.delivering(), Some("queued-id"));
             assert!(
                 view.settings.operator_enabled,
                 "the deferred turn ran in its message's own mode"
             );
             assert_eq!(view.turn_mode(), None, "and the composer's mode is back");
-            assert_eq!(view.attachments.paths, vec![composer]);
+            assert_eq!(view.composer.attachments().paths, vec![composer]);
             let manifest = view
                 .transcript
                 .read(cx)
@@ -614,7 +636,7 @@ fn a_launch_during_an_account_switch_is_refused_with_a_reason(cx: &mut TestAppCo
         .update(cx, |view, _, cx| {
             assert!(view.ready_for_external(cx));
             assert!(view.git_actions_ready(cx));
-            view.account_switching = true;
+            view.accounts.set_switching_for_test(true);
             assert!(!view.ready_for_external(cx));
             assert!(!view.git_actions_ready(cx));
             let message = view.message("Queued".into(), Vec::new(), None, cx);
@@ -622,8 +644,12 @@ fn a_launch_during_an_account_switch_is_refused_with_a_reason(cx: &mut TestAppCo
                 view.launch_message(message, None, cx),
                 Launched::Refused
             ));
-            assert!(!view.busy);
-            assert!(view.status.contains("account"), "{}", view.status);
+            assert!(!view.turn.busy());
+            assert!(
+                view.turn.status().contains("account"),
+                "{}",
+                view.turn.status()
+            );
         })
         .unwrap();
 }
@@ -633,15 +659,16 @@ fn a_started_turn_carries_the_mono_and_environment_only_in_its_request(cx: &mut 
     let window = conversation(cx);
     window
         .update(cx, |view, _, cx| {
-            view.mono_environment
-                .insert("MONO_KEY".into(), "secret".into());
-            view.app_environment
-                .insert("APP_KEY".into(), "bridge".into());
+            view.mono
+                .insert_environment_for_test("MONO_KEY".into(), "secret".into());
+            view.composer
+                .insert_app_environment_for_test("APP_KEY".into(), "bridge".into());
             let before = serde_json::to_value(&view.settings).unwrap();
-            view.input
+            view.composer
+                .input()
                 .update(cx, |input, cx| input.set_text("Hello".into(), cx));
             view.send(cx);
-            assert!(view.busy);
+            assert!(view.turn.busy());
             assert_eq!(
                 serde_json::to_value(&view.settings).unwrap(),
                 before,
@@ -668,8 +695,8 @@ fn every_provider_run_of_a_mono_chat_carries_its_mono_and_bridges(cx: &mut TestA
                 std::collections::HashMap::from([("MONO_KEY".into(), "secret".into())]),
                 cx,
             );
-            view.app_environment
-                .insert("APP_KEY".into(), "bridge".into());
+            view.composer
+                .insert_app_environment_for_test("APP_KEY".into(), "bridge".into());
             let request = view.bridged_request();
             assert_eq!(
                 request
@@ -697,12 +724,12 @@ fn an_update_that_does_not_end_the_turn_still_tells_the_chrome_about_a_new_title
             let view = view.read(cx);
             log.lock()
                 .unwrap()
-                .push((view.busy, view.summary.title.to_string()));
+                .push((view.turn.busy(), view.summary.title.to_string()));
         })
     });
     window
         .update(cx, |view, _, cx| {
-            view.busy = true;
+            view.turn.set_busy(true);
             let mut run = run_of(view);
             let update = Update {
                 title: Some("Named by the host".into()),
@@ -733,8 +760,8 @@ fn streamed_rows_redraw_the_transcript_without_notifying_the_conversation(cx: &m
     });
     window
         .update(cx, |view, _, cx| {
-            view.busy = true;
-            view.status = "Streaming…".into();
+            view.turn.set_busy(true);
+            view.turn.set_status("Streaming…");
             let mut run = run_of(view);
             for text in ["Hel", "Hello"] {
                 let row = monocode_core::transcript::Row {
@@ -767,7 +794,7 @@ fn a_session_id_lands_on_the_provider_switch_armed_away_from_its_run(cx: &mut Te
     let window = conversation(cx);
     window
         .update(cx, |view, _, cx| {
-            view.busy = true;
+            view.turn.set_busy(true);
             view.summary.provider = "codex".into();
             view.settings.pending_provider_switch = Some(monocode_core::agent::ProviderSwitch {
                 from: "claude".into(),
@@ -819,21 +846,22 @@ fn the_way_a_turn_ended_decides_whether_the_queue_carries_on(cx: &mut TestAppCon
                 (End::Failed, "Ready", true),
                 (End::Ready, "anything the worker says", false),
             ] {
-                view.busy = true;
-                view.follow_ups.state.paused = false;
-                view.follow_ups.state.messages = vec![monocode_core::follow_up::Message {
-                    id: "queued".into(),
-                    text: "Later".into(),
-                    ..Default::default()
-                }];
+                view.turn.set_busy(true);
+                view.follow_ups.set_paused_for_test(false);
+                view.follow_ups
+                    .set_messages_for_test(vec![monocode_core::follow_up::Message {
+                        id: "queued".into(),
+                        text: "Later".into(),
+                        ..Default::default()
+                    }]);
                 let mut run = run_of(view);
                 let update = Update {
                     end: Some(end),
                     ..Update::status(status)
                 };
                 view.apply_update(update, &mut run, cx);
-                assert!(!view.busy);
-                assert_eq!(view.follow_ups.state.paused, paused, "{end:?}");
+                assert!(!view.turn.busy());
+                assert_eq!(view.follow_ups.paused_for_test(), paused, "{end:?}");
             }
         })
         .unwrap();

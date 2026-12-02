@@ -4,14 +4,107 @@
 //! alone. The agent, not MonoCode's edit log, decides which changes are its.
 //! Once a step lands the pill moves on: staged work offers Commit, and an
 //! unpushed commit offers Push.
-use super::*;
-use crate::session_work::GitAction;
-use crate::ui::icon;
+use super::{ComposerMenu, Conversation, readiness::Blocker};
+use crate::{
+    git_picker::GitPicker,
+    popover::{MenuAction, MenuItem},
+    session_work::GitAction,
+    store::locked,
+    theme::content,
+    ui::{AnchorSlot, icon},
+};
+use gpui::{
+    AnyElement, Context, Entity, MouseButton, Role, SharedString, Subscription, div, prelude::*, px,
+};
+use std::path::Path;
 
 /// The action the pill offers: the last one picked, across sessions.
 #[derive(Clone, Copy)]
 struct LastGitAction(GitAction);
 impl gpui::Global for LastGitAction {}
+
+#[derive(Default)]
+pub(super) struct State {
+    branch: Option<String>,
+    snapshot: Option<monocode_core::git::Snapshot>,
+    picker: Option<Entity<GitPicker>>,
+    events: Option<Subscription>,
+    action_anchor: AnchorSlot,
+    /// Files this session's edit tools changed, across its whole history.
+    session_edits: Vec<String>,
+    session_edits_seen: std::collections::HashSet<String>,
+    /// The hash of the session's latest commit, from any turn.
+    latest_commit: Option<String>,
+    /// Where `session_edits` stand in Git: uncommitted ones show the pill.
+    session_git: monocode_core::git::SessionChanges,
+    /// The session's latest action commit is on no remote yet: the pill offers Push.
+    session_unpushed: bool,
+    session_edits_generation: u64,
+    /// On screen in a tab or pane, so its git pill is worth keeping current.
+    shown: bool,
+    /// Git changed while the session was out of sight.
+    actions_stale: bool,
+}
+impl State {
+    pub(super) fn new(snapshot: Option<monocode_core::git::Snapshot>) -> Self {
+        Self {
+            branch: snapshot.as_ref().and_then(|s| s.current.clone()),
+            snapshot,
+            ..Default::default()
+        }
+    }
+    pub(super) fn branch(&self) -> Option<&str> {
+        self.branch.as_deref()
+    }
+    pub(super) fn branch_cloned(&self) -> Option<String> {
+        self.branch.clone()
+    }
+    pub(super) fn set_branch(&mut self, branch: Option<String>) {
+        self.branch = branch;
+    }
+    pub(super) fn set_snapshot(&mut self, snapshot: Option<monocode_core::git::Snapshot>) {
+        self.branch = snapshot.as_ref().and_then(|s| s.current.clone());
+        self.snapshot = snapshot;
+    }
+    pub(super) fn set_worktree_snapshot(
+        &mut self,
+        branch: Option<String>,
+        snapshot: Option<monocode_core::git::Snapshot>,
+    ) {
+        self.snapshot = snapshot;
+        self.branch = branch.or_else(|| self.snapshot.as_ref().and_then(|s| s.current.clone()));
+    }
+    pub(super) fn has_snapshot(&self) -> bool {
+        self.snapshot.is_some()
+    }
+    pub(super) fn is_linked(&self) -> bool {
+        self.snapshot.as_ref().is_some_and(|s| s.linked)
+    }
+    pub(super) fn is_detached(&self) -> bool {
+        self.snapshot.as_ref().is_some_and(|s| s.detached)
+    }
+    pub(super) fn picker(&self) -> Option<&Entity<GitPicker>> {
+        self.picker.as_ref()
+    }
+    pub(super) fn picker_open(&self) -> bool {
+        self.picker.is_some()
+    }
+    pub(super) fn close_picker(&mut self) -> bool {
+        let had = self.picker.take().is_some();
+        self.events = None;
+        had
+    }
+    pub(super) fn open_picker(&mut self, picker: Entity<GitPicker>, events: Subscription) {
+        self.picker = Some(picker);
+        self.events = Some(events);
+    }
+    pub(super) fn action_anchor(&self) -> &AnchorSlot {
+        &self.action_anchor
+    }
+    pub(super) fn session_edits_len(&self) -> usize {
+        self.session_edits.len()
+    }
+}
 
 impl Conversation {
     /// Adds `paths` to this session's edits, resolved against its checkout.
@@ -23,8 +116,8 @@ impl Conversation {
             )
             .to_string_lossy()
             .into_owned();
-            if self.session_edits_seen.insert(resolved.clone()) {
-                self.session_edits.push(resolved);
+            if self.git.session_edits_seen.insert(resolved.clone()) {
+                self.git.session_edits.push(resolved);
             }
         }
     }
@@ -44,14 +137,14 @@ impl Conversation {
             self.remember_session_edits(work.paths);
         }
         if let Some(commit) = work.commit {
-            self.latest_commit = commit;
+            self.git.latest_commit = commit;
         }
     }
     pub(super) fn collect_session_edits(&mut self, cx: &mut Context<Self>) {
         self.absorb_work(cx);
         if self.review.read(cx).session().1 != self.execution_cwd() {
-            self.session_git = Default::default();
-            self.session_unpushed = false;
+            self.git.session_git = Default::default();
+            self.git.session_unpushed = false;
         }
         self.refresh_git_actions(cx);
     }
@@ -62,10 +155,10 @@ impl Conversation {
         if self.review.read(cx).session().1 != project {
             return;
         }
-        if self.shown {
+        if self.git.shown {
             self.reread_git(project, cx);
         } else {
-            self.git_actions_stale = true;
+            self.git.actions_stale = true;
         }
     }
     fn reread_git(&mut self, project: &str, cx: &mut Context<Self>) {
@@ -74,9 +167,9 @@ impl Conversation {
             .update(cx, |review, cx| review.git_changed(project, cx));
     }
     pub(crate) fn set_shown(&mut self, shown: bool, cx: &mut Context<Self>) {
-        let appeared = shown && !self.shown;
-        self.shown = shown;
-        if appeared && std::mem::take(&mut self.git_actions_stale) {
+        let appeared = shown && !self.git.shown;
+        self.git.shown = shown;
+        if appeared && std::mem::take(&mut self.git.actions_stale) {
             let project = self.review.read(cx).session().1.to_owned();
             self.reread_git(&project, cx);
         }
@@ -85,23 +178,23 @@ impl Conversation {
     /// a turn. A late read must never publish into another working copy.
     pub(crate) fn refresh_git_actions(&mut self, cx: &mut Context<Self>) {
         self.absorb_work(cx);
-        self.session_edits_generation = self.session_edits_generation.wrapping_add(1);
-        let generation = self.session_edits_generation;
-        if !self.history_loaded() || self.busy || self.is_remote() || self.mono.is_some() {
+        self.git.session_edits_generation = self.git.session_edits_generation.wrapping_add(1);
+        let generation = self.git.session_edits_generation;
+        if !self.history_loaded() || self.turn.busy() || self.is_remote() || self.mono.is_active() {
             return;
         }
-        if self.session_edits.is_empty() || self.settings.worktree_removed {
-            if self.session_git.uncommitted() || self.session_unpushed {
-                self.session_git = Default::default();
-                self.session_unpushed = false;
+        if self.git.session_edits.is_empty() || self.settings.worktree_removed {
+            if self.git.session_git.uncommitted() || self.git.session_unpushed {
+                self.git.session_git = Default::default();
+                self.git.session_unpushed = false;
                 cx.notify();
             }
             return;
         }
         let cwd = self.execution_cwd().to_owned();
         let work_cwd = cwd.clone();
-        let paths = self.session_edits.clone();
-        let commit = self.latest_commit.clone();
+        let paths = self.git.session_edits.clone();
+        let commit = self.git.latest_commit.clone();
         let work = cx.background_executor().spawn(async move {
             let cwd = Path::new(&work_cwd);
             let changes = monocode_core::git::session_changes(cwd, &paths).unwrap_or_default();
@@ -112,12 +205,12 @@ impl Conversation {
         cx.spawn(async move |this, cx| {
             let (changes, unpushed) = work.await;
             let _ = this.update(cx, |this, cx| {
-                if this.session_edits_generation == generation
+                if this.git.session_edits_generation == generation
                     && this.execution_cwd() == cwd
-                    && (this.session_git, this.session_unpushed) != (changes, unpushed)
+                    && (this.git.session_git, this.git.session_unpushed) != (changes, unpushed)
                 {
-                    this.session_git = changes;
-                    this.session_unpushed = unpushed;
+                    this.git.session_git = changes;
+                    this.git.session_unpushed = unpushed;
                     cx.notify();
                 }
             });
@@ -128,11 +221,11 @@ impl Conversation {
     /// unstaged work offers every action, staged work skips Stage, and a
     /// committed but unpushed session offers only Push.
     fn git_offers(&self, cx: &gpui::App) -> Vec<GitAction> {
-        let mut offers = if self.session_git.unstaged {
+        let mut offers = if self.git.session_git.unstaged {
             GitAction::ALL.to_vec()
-        } else if self.session_git.staged {
+        } else if self.git.session_git.staged {
             vec![GitAction::Commit, GitAction::CommitPush]
-        } else if self.session_unpushed {
+        } else if self.git.session_unpushed {
             return vec![GitAction::Push];
         } else {
             return Vec::new();
@@ -153,7 +246,8 @@ impl Conversation {
     /// turns without edits leave the pill available until the work is pushed
     /// or the files are clean.
     fn git_actions_shown(&self, cx: &gpui::App) -> bool {
-        (self.session_git.uncommitted() || self.session_unpushed) && self.git_actions_ready(cx)
+        (self.git.session_git.uncommitted() || self.git.session_unpushed)
+            && self.git_actions_ready(cx)
     }
     /// Everything the pill needs except work to act on: `/stage` and
     /// `/commit` may still ask, and the agent says when it changed nothing.
@@ -220,28 +314,36 @@ impl Conversation {
         else {
             return false;
         };
-        if self.completion.read(cx).has_user_command(action.id()) {
+        if self
+            .composer
+            .completion()
+            .read(cx)
+            .has_user_command(action.id())
+        {
             return false;
         }
-        if self.input.read(cx).is_composing() {
+        if self.composer.input().read(cx).is_composing() {
             return true;
         }
         if !self.git_actions_ready(cx) {
-            self.status = if self.blocked_by(&[Blocker::Busy, Blocker::QueuedMessages], cx) {
-                format!(
-                    "Wait for the current turn and queued messages before /{}.",
-                    action.id()
-                )
-            } else {
-                format!("/{} is not available in this session.", action.id())
-            };
+            self.turn.set_status(
+                if self.blocked_by(&[Blocker::Busy, Blocker::QueuedMessages], cx) {
+                    format!(
+                        "Wait for the current turn and queued messages before /{}.",
+                        action.id()
+                    )
+                } else {
+                    format!("/{} is not available in this session.", action.id())
+                },
+            );
             cx.notify();
             return true;
         }
-        self.input.update(cx, |input, cx| {
+        self.composer.input().update(cx, |input, cx| {
             input.take(cx);
         });
-        self.completion
+        self.composer
+            .completion()
             .update(cx, |completion, cx| completion.dismiss(cx));
         self.start_git_action(action, cx);
         true
@@ -316,7 +418,7 @@ impl Conversation {
                 .group("git-actions")
                 .child(crate::transcript::floating_surface())
                 // The menu opens from the pill's left end, not the chevron.
-                .child(self.git_action_anchor.probe())
+                .child(self.git.action_anchor.probe())
                 .child(main)
                 .when(has_menu, |d| {
                     // Dropped while either half is lit, so the fill reads whole.
@@ -337,13 +439,15 @@ impl Conversation {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use gpui::TestAppContext;
-    use monocode_core::store::Store;
+    use super::{Conversation, LastGitAction};
+    use crate::{input, session_work::GitAction, store::Database};
+    use gpui::{TestAppContext, prelude::*};
     use monocode_core::{
+        store::Store,
         tool::{ToolCall, ToolState},
         transcript::Row,
     };
+    use std::{path::Path, sync::atomic::Ordering};
 
     struct Repo(std::path::PathBuf);
     impl Repo {
@@ -450,9 +554,9 @@ mod tests {
         assert!(!shown(visual), "only another session's file is dirty");
         window
             .update(visual, |view, _, _| {
-                assert!(view.loaded, "{}", view.status);
+                assert!(view.turn.loaded(), "{}", view.turn.status());
                 assert_eq!(
-                    view.session_edits,
+                    view.git.session_edits,
                     [repo.0.join("own.rs").to_string_lossy()]
                 );
             })
@@ -502,7 +606,7 @@ mod tests {
             .update(visual, |_, _, cx| {
                 cx.new(|cx| {
                     let mut view = Conversation::new(other_summary, store, cx);
-                    view.loaded = true;
+                    view.turn.set_loaded(true);
                     view.sync_review(cx);
                     view
                 })
@@ -639,7 +743,7 @@ mod tests {
             cx.open_window(Default::default(), |_, cx| {
                 cx.new(|cx| {
                     let mut view = Conversation::new(summary, store.clone(), cx);
-                    view.loaded = true;
+                    view.turn.set_loaded(true);
                     view
                 })
             })
@@ -666,7 +770,7 @@ mod tests {
         edit.input = serde_json::json!({ "file_path": own }).to_string();
         window
             .update(visual, |view, _, cx| {
-                assert_eq!(view.session_edits, std::slice::from_ref(&own));
+                assert_eq!(view.git.session_edits, std::slice::from_ref(&own));
                 view.transcript.update(cx, |transcript, cx| {
                     transcript.patch(
                         0,
@@ -705,7 +809,7 @@ mod tests {
             cx.open_window(Default::default(), |_, cx| {
                 cx.new(|cx| {
                     let mut view = Conversation::new(summary, Database::new(store), cx);
-                    view.loaded = true;
+                    view.turn.set_loaded(true);
                     view.summary.has_messages = true;
                     view
                 })
@@ -731,8 +835,8 @@ mod tests {
         window
             .update(visual, |view, _, cx| {
                 view.review.update(cx, |r, cx| r.set_files(vec![file], cx));
-                view.session_git.unstaged = true;
-                view.busy = true;
+                view.git.session_git.unstaged = true;
+                view.turn.set_busy(true);
                 cx.notify();
             })
             .unwrap();
@@ -740,7 +844,7 @@ mod tests {
 
         window
             .update(visual, |view, _, cx| {
-                view.busy = false;
+                view.turn.set_busy(false);
                 cx.notify();
             })
             .unwrap();
@@ -751,8 +855,8 @@ mod tests {
                 view.settings.plan = true;
                 view.run_git_action(GitAction::Stage, cx);
                 // Sent at once, not parked in the queue above the composer.
-                assert!(view.follow_ups.state.messages.is_empty());
-                assert!(view.busy);
+                assert!(view.follow_ups.is_empty());
+                assert!(view.turn.busy());
                 let rows = view.transcript.read(cx).source_rows();
                 assert_eq!(
                     rows.iter()
@@ -783,7 +887,7 @@ mod tests {
             cx.open_window(Default::default(), |_, cx| {
                 cx.new(|cx| {
                     let mut view = Conversation::new(summary, Database::new(store), cx);
-                    view.loaded = true;
+                    view.turn.set_loaded(true);
                     view
                 })
             })
@@ -792,31 +896,31 @@ mod tests {
         window
             .update(cx, |view, _, cx| {
                 let project = view.review.read(cx).session().1.to_owned();
-                let generation = view.session_edits_generation;
+                let generation = view.git.session_edits_generation;
                 view.git_changed(&project, cx);
                 view.git_changed("/another/checkout", cx);
                 assert_eq!(
-                    view.session_edits_generation, generation,
+                    view.git.session_edits_generation, generation,
                     "out of sight, a change costs no git processes"
                 );
-                assert!(view.git_actions_stale);
+                assert!(view.git.actions_stale);
 
                 view.set_shown(true, cx);
-                assert_eq!(view.session_edits_generation, generation + 1);
-                assert!(!view.git_actions_stale);
+                assert_eq!(view.git.session_edits_generation, generation + 1);
+                assert!(!view.git.actions_stale);
 
                 view.git_changed(&project, cx);
                 assert_eq!(
-                    view.session_edits_generation,
+                    view.git.session_edits_generation,
                     generation + 2,
                     "on screen, it rereads at once"
                 );
                 view.git_changed("/another/checkout", cx);
-                assert_eq!(view.session_edits_generation, generation + 2);
+                assert_eq!(view.git.session_edits_generation, generation + 2);
                 view.set_shown(false, cx);
                 view.set_shown(true, cx);
                 assert_eq!(
-                    view.session_edits_generation,
+                    view.git.session_edits_generation,
                     generation + 2,
                     "reappearing with nothing missed reads nothing"
                 );
@@ -835,7 +939,7 @@ mod tests {
             cx.open_window(Default::default(), |_, cx| {
                 cx.new(|cx| {
                     let mut view = Conversation::new(summary, Database::new(store), cx);
-                    view.loaded = true;
+                    view.turn.set_loaded(true);
                     view.summary.has_messages = true;
                     view
                 })
@@ -846,29 +950,32 @@ mod tests {
         window
             .update(visual, |view, _, cx| {
                 cx.set_global(LastGitAction(GitAction::Stage));
-                view.session_git = monocode_core::git::SessionChanges {
+                view.git.session_git = monocode_core::git::SessionChanges {
                     staged: false,
                     unstaged: true,
                 };
                 assert_eq!(view.git_offers(cx), GitAction::ALL, "the habit leads");
 
-                view.session_git.staged = true;
-                view.session_git.unstaged = false;
+                view.git.session_git.staged = true;
+                view.git.session_git.unstaged = false;
                 assert_eq!(
                     view.git_offers(cx),
                     [GitAction::Commit, GitAction::CommitPush],
                     "staged work skips Stage"
                 );
                 assert!(view.git_action_choice("git-action:stage", cx));
-                assert!(!view.busy, "an action no longer offered does nothing");
+                assert!(
+                    !view.turn.busy(),
+                    "an action no longer offered does nothing"
+                );
 
-                view.session_git = Default::default();
+                view.git.session_git = Default::default();
                 assert!(!view.git_actions_shown(cx));
-                view.session_unpushed = true;
+                view.git.session_unpushed = true;
                 assert!(view.git_actions_shown(cx));
                 assert_eq!(view.git_offers(cx), [GitAction::Push]);
                 view.run_git_action(GitAction::Push, cx);
-                assert!(view.busy);
+                assert!(view.turn.busy());
                 assert_eq!(
                     cx.global::<LastGitAction>().0,
                     GitAction::Stage,
@@ -895,7 +1002,7 @@ mod tests {
             cx.open_window(Default::default(), |_, cx| {
                 cx.new(|cx| {
                     let mut view = Conversation::new(summary, Database::new(store), cx);
-                    view.loaded = true;
+                    view.turn.set_loaded(true);
                     view.summary.has_messages = true;
                     view
                 })
@@ -905,11 +1012,11 @@ mod tests {
         let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
         window
             .update(visual, |view, _, cx| {
-                view.input.update(cx, |input, cx| {
+                view.composer.input().update(cx, |input, cx| {
                     input.set_text(GitAction::Commit.message().into(), cx)
                 });
                 view.send(cx);
-                assert!(view.busy);
+                assert!(view.turn.busy());
                 let rows = view.transcript.read(cx).source_rows();
                 assert_eq!(
                     rows.iter()
@@ -934,7 +1041,7 @@ mod tests {
             cx.open_window(Default::default(), |_, cx| {
                 cx.new(|cx| {
                     let mut view = Conversation::new(summary, Database::new(store), cx);
-                    view.loaded = true;
+                    view.turn.set_loaded(true);
                     view.summary.has_messages = true;
                     view
                 })
@@ -944,21 +1051,27 @@ mod tests {
         let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
         window
             .update(visual, |view, _, cx| {
-                view.busy = true;
-                view.input
+                view.turn.set_busy(true);
+                view.composer
+                    .input()
                     .update(cx, |input, cx| input.set_text("/commit".into(), cx));
                 view.send(cx);
-                assert!(view.follow_ups.state.messages.is_empty(), "never queued");
-                assert_eq!(view.input.read(cx).text(), "/commit", "draft kept");
+                assert!(view.follow_ups.is_empty(), "never queued");
+                assert_eq!(
+                    view.composer.input().read(cx).text(),
+                    "/commit",
+                    "draft kept"
+                );
 
                 // Works without the pill: the agent finds its own changes.
-                view.busy = false;
+                view.turn.set_busy(false);
                 assert!(!view.git_actions_shown(cx));
-                view.input
+                view.composer
+                    .input()
                     .update(cx, |input, cx| input.set_text("/Commit ".into(), cx));
                 view.send(cx);
-                assert!(view.busy);
-                assert!(view.input.read(cx).text().is_empty());
+                assert!(view.turn.busy());
+                assert!(view.composer.input().read(cx).text().is_empty());
                 let rows = view.transcript.read(cx).source_rows();
                 assert_eq!(
                     rows.iter()

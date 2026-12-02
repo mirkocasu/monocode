@@ -1,9 +1,15 @@
 //! UI invariants around the host-owned conversation and the next local draft.
-use super::*;
-use gpui::TestAppContext;
+use super::{Conversation, SessionChanged};
+use crate::store::Database;
+use gpui::{Entity, TestAppContext, prelude::*};
 use serde_json::json;
-use std::path::PathBuf;
-use std::sync::Mutex;
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 fn conversation(cx: &mut TestAppContext) -> Entity<Conversation> {
     let store = monocode_core::store::Store::open(Path::new(":memory:")).unwrap();
@@ -12,14 +18,14 @@ fn conversation(cx: &mut TestAppContext) -> Entity<Conversation> {
     cx.update(|cx| {
         cx.new(|cx| {
             let mut view = Conversation::new(summary, Database::new(store), cx);
-            view.loaded = true;
-            view.remote_state.online = true;
-            view.remote_state.capabilities =
-                ["sessions.draft", "sessions.plan", "attachments.upload"]
-                    .into_iter()
-                    .map(str::to_owned)
-                    .collect();
-            view.input.update(cx, |input, cx| {
+            view.turn.set_loaded(true);
+            view.remote_state.set_online_for_test(true);
+            view.remote_state.set_capabilities_for_test(&[
+                "sessions.draft",
+                "sessions.plan",
+                "attachments.upload",
+            ]);
+            view.composer.input().update(cx, |input, cx| {
                 input.set_text("Keep this next message".into(), cx)
             });
             view
@@ -44,17 +50,24 @@ fn offline_pending_and_busy_guards_preserve_typed_message(cx: &mut TestAppContex
                 (true, true, true, false, "command needs confirmation"),
                 (true, true, false, true, "remote turn to finish"),
             ] {
-                view.loaded = loaded;
-                view.remote_state.online = online;
-                view.remote_state.pending = pending;
-                view.busy = busy;
+                view.turn.set_loaded(loaded);
+                view.remote_state.set_online_for_test(online);
+                view.remote_state.set_pending_for_test(pending);
+                view.turn.set_busy(busy);
                 view.send(cx);
-                assert!(view.status.contains(expected), "{}", view.status);
-                assert_eq!(view.input.read(cx).text(), "Keep this next message");
-                assert!(view.follow_ups.state.messages.is_empty());
+                assert!(
+                    view.turn.status().contains(expected),
+                    "{}",
+                    view.turn.status()
+                );
+                assert_eq!(
+                    view.composer.input().read(cx).text(),
+                    "Keep this next message"
+                );
+                assert!(view.follow_ups.is_empty());
                 assert!(view.transcript.read(cx).source_rows().is_empty());
             }
-            view.busy = false;
+            view.turn.set_busy(false);
         })
     });
 }
@@ -64,29 +77,30 @@ fn remote_capability_and_command_guards_keep_composer_and_attachments(cx: &mut T
     let view = conversation(cx);
     cx.update(|cx| {
         view.update(cx, |view, cx| {
-            view.remote_state.capabilities.clear();
-            view.attachments.paths = vec![PathBuf::from("/home/me/design.png")];
+            view.remote_state.clear_capabilities_for_test();
+            view.composer.attachments_mut().paths = vec![PathBuf::from("/home/me/design.png")];
             assert!(view.remote_send_guard(cx));
-            assert!(view.status.contains("attachments"));
-            assert_eq!(view.attachments.paths.len(), 1);
-            view.attachments.paths.clear();
+            assert!(view.turn.status().contains("attachments"));
+            assert_eq!(view.composer.attachments().paths.len(), 1);
+            view.composer.attachments_mut().paths.clear();
             view.settings.plan = true;
             assert!(view.remote_send_guard(cx));
-            assert!(view.status.contains("Plan mode"));
+            assert!(view.turn.status().contains("Plan mode"));
             view.settings.plan = false;
-            view.follow_ups.draft_selected = true;
+            view.follow_ups.set_draft_selected(true);
             assert!(view.remote_send_guard(cx));
-            assert!(view.status.contains("save drafts"));
-            view.follow_ups.draft_selected = false;
+            assert!(view.turn.status().contains("save drafts"));
+            view.follow_ups.set_draft_selected(false);
             for command in [
                 "/operator delegate this",
                 "/orchestrate a task",
                 "/add-to-folder name",
             ] {
-                view.input
+                view.composer
+                    .input()
                     .update(cx, |input, cx| input.set_text(command.into(), cx));
                 assert!(view.remote_send_guard(cx));
-                assert_eq!(view.input.read(cx).text().as_ref(), command);
+                assert_eq!(view.composer.input().read(cx).text().as_ref(), command);
             }
         })
     });
@@ -100,13 +114,19 @@ fn restoring_host_saved_draft_preserves_the_next_typed_message(cx: &mut TestAppC
             view.install_remote_draft(&json!({"session": {"blocks": [
             {"id": "saved-remote-draft", "role": "user", "draft": true, "text": "Saved on the host"}
         ]}}), cx);
-            let draft = view.follow_ups.state.draft.as_ref().unwrap();
+            let draft = view.follow_ups.draft().unwrap();
             assert_eq!(draft.id, "saved-remote-draft");
             assert_eq!(draft.text, "Saved on the host");
-            assert_eq!(view.input.read(cx).text(), "Keep this next message");
+            assert_eq!(
+                view.composer.input().read(cx).text(),
+                "Keep this next message"
+            );
             view.install_remote_draft(&json!({"session": {"blocks": []}}), cx);
-            assert!(view.follow_ups.state.draft.is_none());
-            assert_eq!(view.input.read(cx).text(), "Keep this next message");
+            assert!(!view.follow_ups.has_draft());
+            assert_eq!(
+                view.composer.input().read(cx).text(),
+                "Keep this next message"
+            );
         })
     });
 }
@@ -114,7 +134,7 @@ fn restoring_host_saved_draft_preserves_the_next_typed_message(cx: &mut TestAppC
 #[gpui::test]
 fn dropping_remote_conversation_does_not_cancel_its_host_turn(cx: &mut TestAppContext) {
     let view = conversation(cx);
-    let cancel = cx.update(|cx| view.read(cx).cancel.clone());
+    let cancel = cx.update(|cx| view.read(cx).turn.cancel().clone());
     cx.update(|_| drop(view));
     cx.run_until_parked();
     assert!(!cancel.load(Ordering::Relaxed));
@@ -123,7 +143,7 @@ fn dropping_remote_conversation_does_not_cancel_its_host_turn(cx: &mut TestAppCo
     let local_cancel = cx.update(|cx| {
         local.update(cx, |view, _| {
             view.summary.cwd = "/local/project".into();
-            view.cancel.clone()
+            view.turn.cancel().clone()
         })
     });
     cx.update(|_| drop(local));
@@ -270,8 +290,8 @@ impl HostFixture {
         cx.update(|cx| {
             cx.new(|cx| {
                 let mut view = Conversation::new(self.summary.clone(), self.store.clone(), cx);
-                view.remote_state.client = Some(self.client.clone());
-                view.input.update(cx, |input, cx| {
+                view.remote_state.set_client_for_test(self.client.clone());
+                view.composer.input().update(cx, |input, cx| {
                     input.set_text("Keep this next message".into(), cx)
                 });
                 view.load_remote(cx);
@@ -284,7 +304,8 @@ impl HostFixture {
             cx.run_until_parked();
             if cx.update(|cx| {
                 let view = view.read(cx);
-                view.loaded && (!settled || (!view.busy && !view.remote_state.refreshing))
+                view.turn.loaded()
+                    && (!settled || (!view.turn.busy() && !view.remote_state.refreshing_for_test()))
             }) {
                 return;
             }
@@ -293,7 +314,7 @@ impl HostFixture {
         cx.update(|cx| {
             panic!(
                 "remote conversation did not settle: {}",
-                view.read(cx).status
+                view.read(cx).turn.status().to_owned()
             )
         });
     }
@@ -318,13 +339,13 @@ fn snapshot_load_restores_host_draft_without_replacing_unsent_composer(cx: &mut 
     host.wait(&view, cx, true);
     cx.update(|cx| {
         let view = view.read(cx);
-        assert!(view.remote_state.online);
+        assert!(view.remote_state.online());
         assert_eq!(view.summary.title, "Conversation on host");
+        assert_eq!(view.follow_ups.draft().unwrap().text, "Saved host draft");
         assert_eq!(
-            view.follow_ups.state.draft.as_ref().unwrap().text,
-            "Saved host draft"
+            view.composer.input().read(cx).text(),
+            "Keep this next message"
         );
-        assert_eq!(view.input.read(cx).text(), "Keep this next message");
     });
     assert!(
         !host
@@ -353,7 +374,7 @@ fn a_host_title_change_reaches_the_busy_view_without_a_rename_request(cx: &mut T
             let view = view.read(cx);
             log.lock()
                 .unwrap()
-                .push((view.busy, view.summary.title.to_string()));
+                .push((view.turn.busy(), view.summary.title.to_string()));
         })
     });
     host.wait(&view, cx, true);
@@ -444,7 +465,8 @@ fn a_poll_keeps_a_message_the_user_is_reading_and_an_edit_the_host_has_not_echoe
     host.wait(&view, cx, true);
     cx.update(|cx| {
         view.update(cx, |view, _| {
-            view.status = "Wait for the current turn and queued messages before /visualize.".into();
+            view.turn
+                .set_status("Wait for the current turn and queued messages before /visualize.");
             view.summary.pinned = true;
         })
     });
@@ -452,9 +474,9 @@ fn a_poll_keeps_a_message_the_user_is_reading_and_an_edit_the_host_has_not_echoe
     cx.update(|cx| {
         let view = view.read(cx);
         assert!(
-            view.status.starts_with("Wait for the current turn"),
+            view.turn.status().starts_with("Wait for the current turn"),
             "{}",
-            view.status
+            view.turn.status()
         );
         assert!(view.summary.pinned, "the host has not echoed the pin yet");
     });
@@ -467,7 +489,7 @@ fn a_failed_poll_keeps_the_held_session_so_the_next_asks_only_for_changes(cx: &m
     host.wait(&view, cx, true);
     host.refusing.store(true, Ordering::Relaxed);
     host.poll(&view, cx);
-    cx.update(|cx| assert!(!view.read(cx).remote_state.online));
+    cx.update(|cx| assert!(!view.read(cx).remote_state.online()));
     host.refusing.store(false, Ordering::Relaxed);
     host.poll(&view, cx);
     let asked = host
@@ -478,7 +500,7 @@ fn a_failed_poll_keeps_the_held_session_so_the_next_asks_only_for_changes(cx: &m
         .rfind(|r| r["method"] == "sessions.sync")
         .map(|r| r["params"]["revision"].clone());
     assert_eq!(asked, Some(json!(1)), "the held revision, not a fresh copy");
-    cx.update(|cx| assert!(view.read(cx).remote_state.online));
+    cx.update(|cx| assert!(view.read(cx).remote_state.online()));
 }
 
 #[gpui::test]
@@ -491,12 +513,12 @@ fn a_poll_clears_only_the_status_the_connection_error_set(cx: &mut TestAppContex
             view.remote_connection_error("The machine is unreachable", cx)
         })
     });
-    cx.update(|cx| assert!(!view.read(cx).remote_state.online));
+    cx.update(|cx| assert!(!view.read(cx).remote_state.online()));
     host.poll(&view, cx);
     cx.update(|cx| {
         let view = view.read(cx);
-        assert!(view.remote_state.online);
-        assert_eq!(view.status, "Ready");
+        assert!(view.remote_state.online());
+        assert_eq!(view.turn.status(), "Ready");
     });
 }
 
@@ -507,13 +529,16 @@ fn opening_running_host_reattaches_without_dispatching_another_turn(cx: &mut Tes
     host.wait(&view, cx, true);
     cx.update(|cx| {
         let view = view.read(cx);
-        assert!(view.remote_state.online);
-        assert_eq!(view.input.read(cx).text(), "Keep this next message");
+        assert!(view.remote_state.online());
         assert_eq!(
-            view.remote_state.snapshot.as_ref().unwrap()["status"],
+            view.composer.input().read(cx).text(),
+            "Keep this next message"
+        );
+        assert_eq!(
+            view.remote_state.snapshot_for_test().unwrap()["status"],
             "idle"
         );
-        assert!(!view.cancel.load(Ordering::Relaxed));
+        assert!(!view.turn.cancel().load(Ordering::Relaxed));
     });
     let requests = host.requests.lock().unwrap();
     assert!(
@@ -541,12 +566,16 @@ fn explicit_retry_reuses_pending_command_and_preserves_new_composer_and_attachme
     }
     cx.update(|cx| {
         view.update(cx, |view, cx| {
-            view.remote_state.pending = true;
-            view.attachments.paths = vec![PathBuf::from("/unsent/new-attachment.png")];
+            view.remote_state.set_pending_for_test(true);
+            view.composer.attachments_mut().paths =
+                vec![PathBuf::from("/unsent/new-attachment.png")];
             view.retry_remote(cx);
-            assert_eq!(view.input.read(cx).text(), "Keep this next message");
             assert_eq!(
-                view.attachments.paths,
+                view.composer.input().read(cx).text(),
+                "Keep this next message"
+            );
+            assert_eq!(
+                view.composer.attachments().paths,
                 [PathBuf::from("/unsent/new-attachment.png")]
             );
         })
@@ -567,8 +596,11 @@ fn explicit_retry_reuses_pending_command_and_preserves_new_composer_and_attachme
     drop(requests);
     cx.update(|cx| {
         let view = view.read(cx);
-        assert_eq!(view.input.read(cx).text(), "Keep this next message");
-        assert_eq!(view.attachments.paths.len(), 1);
+        assert_eq!(
+            view.composer.input().read(cx).text(),
+            "Keep this next message"
+        );
+        assert_eq!(view.composer.attachments().paths.len(), 1);
     });
 }
 
@@ -579,7 +611,7 @@ fn rejected_message_restore_preserves_new_draft_then_restores_original_text_and_
     let view = conversation(cx);
     cx.update(|cx| {
         view.update(cx, |view, cx| {
-        view.remote_state.rejected = Some(json!({
+            view.remote_state.set_rejected_for_test(json!({
             "error": "Host rejected request: permission denied",
             "commands": [
                 {"type": "configure", "commandId": "configure-original"},
@@ -587,18 +619,32 @@ fn rejected_message_restore_preserves_new_draft_then_restores_original_text_and_
             ],
             "uploads": [{"commandId": "send-original", "path": "/original/rejected.png"}]
         }));
-        view.attachments.paths = vec![PathBuf::from("/new/unsent.png")];
-        view.restore_remote_message(cx);
-        assert_eq!(view.input.read(cx).text(), "Keep this next message");
-        assert_eq!(view.attachments.paths, [PathBuf::from("/new/unsent.png")]);
-        assert!(view.status.contains("Clear the composer"));
+            view.composer.attachments_mut().paths = vec![PathBuf::from("/new/unsent.png")];
+            view.restore_remote_message(cx);
+            assert_eq!(
+                view.composer.input().read(cx).text(),
+                "Keep this next message"
+            );
+            assert_eq!(
+                view.composer.attachments().paths,
+                [PathBuf::from("/new/unsent.png")]
+            );
+            assert!(view.turn.status().contains("Clear the composer"));
 
-        view.input.update(cx, |input, cx| input.set_text(String::new(), cx));
-        view.attachments.paths.clear();
-        view.restore_remote_message(cx);
-        assert_eq!(view.input.read(cx).text(), "Original rejected message");
-        assert_eq!(view.attachments.paths, [PathBuf::from("/original/rejected.png")]);
-    })
+            view.composer
+                .input()
+                .update(cx, |input, cx| input.set_text(String::new(), cx));
+            view.composer.attachments_mut().paths.clear();
+            view.restore_remote_message(cx);
+            assert_eq!(
+                view.composer.input().read(cx).text(),
+                "Original rejected message"
+            );
+            assert_eq!(
+                view.composer.attachments().paths,
+                [PathBuf::from("/original/rejected.png")]
+            );
+        })
     });
 }
 
@@ -609,21 +655,24 @@ fn ambiguous_legacy_requests_block_send_retry_and_restore_without_consuming_draf
     let view = conversation(cx);
     cx.update(|cx| {
         view.update(cx, |view, cx| {
-            view.remote_state.rejected = Some(json!({
+            view.remote_state.set_rejected_for_test(json!({
                 "legacyRecovery": true,
                 "error": "Open the original desktop to recover older pending requests.",
                 "commands": [{"type": "send", "text": "Ambiguous original message"}]
             }));
-            view.remote_state.pending = true;
+            view.remote_state.set_pending_for_test(true);
             view.send(cx);
             view.retry_remote(cx);
             view.restore_remote_message(cx);
             assert_eq!(
-                view.status,
+                view.turn.status(),
                 "Open the original desktop to recover older pending requests."
             );
-            assert_eq!(view.input.read(cx).text(), "Keep this next message");
-            assert!(!view.busy);
+            assert_eq!(
+                view.composer.input().read(cx).text(),
+                "Keep this next message"
+            );
+            assert!(!view.turn.busy());
             assert!(view.transcript.read(cx).source_rows().is_empty());
         })
     });

@@ -119,9 +119,9 @@ fn saved_desktop_mono_opens_in_actual_manager_without_replacing_its_conversation
             assert_eq!(mono.name, "Big Boss");
             assert_eq!(mono.mascot, "ghost");
             let chat = m.chats[&mono.id].read(cx);
-            assert_eq!(chat.summary.id, session.id);
-            assert_eq!(chat.summary.provider, "codex");
-            assert_eq!(chat.settings.model.as_deref(), Some("gpt-6.1-sol"));
+            assert_eq!(chat.summary().id, session.id);
+            assert_eq!(chat.summary().provider, "codex");
+            assert_eq!(chat.settings().model.as_deref(), Some("gpt-6.1-sol"));
             assert_eq!(m.chats.len(), 1);
         });
     });
@@ -401,16 +401,16 @@ fn heartbeat_runs_keep_the_monos_selected_permissions(cx: &mut TestAppContext) {
         let s = setup(cx);
         s.manager.update(cx, |m, cx| {
             hold_runs(m);
-            m.chats[&s.id].update(cx, |chat, _| chat.settings.access = mode);
+            m.chats[&s.id].update(cx, |chat, _| chat.settings_mut().access = mode);
             m.start_heartbeat(&s.id, "Check for follow-ups".into(), cx);
         });
         cx.run_until_parked();
         s.manager.read_with(cx, |m, cx| {
             assert!(m.error.is_none(), "heartbeat failed: {:?}", m.error);
             let run = &m.running[&m.active_run.expect("heartbeat session was created")];
-            assert_eq!(run.view.read(cx).settings.access, mode);
+            assert_eq!(run.view.read(cx).settings().access, mode);
             assert!(
-                !run.view.read(cx).busy,
+                !run.view.read(cx).is_busy(),
                 "the fixture must not start a provider"
             );
         });
@@ -435,9 +435,9 @@ fn runs_of_a_mono_whose_chat_is_not_loaded_use_its_stored_settings(cx: &mut Test
     s.manager.read_with(cx, |m, cx| {
         assert!(m.error.is_none(), "heartbeat failed: {:?}", m.error);
         let run = m.running[&m.active_run.unwrap()].view.read(cx);
-        assert_eq!(run.summary.provider, "claude");
-        assert_eq!(run.settings.access, AccessMode::Supervised);
-        assert_eq!(run.settings.model.as_deref(), Some("stored-model"));
+        assert_eq!(run.summary().provider, "claude");
+        assert_eq!(run.settings().access, AccessMode::Supervised);
+        assert_eq!(run.settings().model.as_deref(), Some("stored-model"));
     });
 }
 
@@ -824,7 +824,7 @@ fn the_activity_tab_keeps_its_turn_when_older_turns_load(cx: &mut TestAppContext
     };
     let transcript = s
         .manager
-        .read_with(cx, |m, cx| m.chats[&s.id].read(cx).transcript.clone());
+        .read_with(cx, |m, cx| m.chats[&s.id].read(cx).transcript().clone());
     transcript.update(cx, |t, cx| {
         t.replace_history(
             vec![
@@ -877,7 +877,7 @@ fn the_activity_tab_keeps_its_view_across_prepend_and_switches_across_monos(
     };
     let transcript = s
         .manager
-        .read_with(visual, |m, cx| m.chats[&s.id].read(cx).transcript.clone());
+        .read_with(visual, |m, cx| m.chats[&s.id].read(cx).transcript().clone());
     transcript.update(visual, |t, cx| {
         t.replace_history(
             vec![
@@ -934,7 +934,7 @@ fn the_activity_tab_keeps_its_view_across_prepend_and_switches_across_monos(
     visual.run_until_parked();
     let (second_id, second_transcript) = s.manager.read_with(visual, |m, cx| {
         let id = m.current().unwrap().id.clone();
-        (id.clone(), m.chats[&id].read(cx).transcript.clone())
+        (id.clone(), m.chats[&id].read(cx).transcript().clone())
     });
     assert_ne!(second_id, s.id);
     s.manager
@@ -1006,7 +1006,7 @@ fn clearing_a_conversation_while_it_loads_keeps_it_cleared(cx: &mut TestAppConte
     s.manager.read_with(cx, |m, cx| {
         let session = m.roster.get(&s.id).unwrap().session_id.unwrap();
         assert_ne!(session, s.session);
-        assert_eq!(m.chats[&s.id].read(cx).summary.id, session);
+        assert_eq!(m.chats[&s.id].read(cx).summary().id, session);
     });
 }
 
@@ -1645,7 +1645,7 @@ fn app_actions_are_project_scoped_and_mutation_retries_are_idempotent(cx: &mut T
                 .text,
             "Review the project"
         );
-        assert!(!view.read(cx).busy);
+        assert!(!view.read(cx).is_busy());
         assert!(m.hidden_session(child));
     });
 }
@@ -1925,7 +1925,7 @@ fn chat_composer_matches_the_session_box_and_opens_the_model_list(cx: &mut TestA
             handle
                 .update(visual, |_, w, cx| chat
                     .read(cx)
-                    .input
+                    .input()
                     .focus_handle(cx)
                     .is_focused(w))
                 .unwrap(),
@@ -1955,7 +1955,8 @@ fn chat_composer_matches_the_session_box_and_opens_the_model_list(cx: &mut TestA
         "".to_owned(),
     ] {
         chat.update(visual, |chat, cx| {
-            chat.input.update(cx, |input, cx| input.set_text(draft, cx));
+            chat.input()
+                .update(cx, |input, cx| input.set_text(draft, cx));
         });
         visual.run_until_parked();
         visual.refresh().unwrap();
@@ -2604,7 +2605,7 @@ fn new_habit_click_transfers_composer_focus_after_the_animated_page_mounts(
                     m.chat()
                         .unwrap()
                         .read(cx)
-                        .input
+                        .input()
                         .focus_handle(cx)
                         .is_focused(window)
                 );
@@ -2642,7 +2643,7 @@ fn new_habit_click_transfers_composer_focus_after_the_animated_page_mounts(
                     !m.chat()
                         .unwrap()
                         .read(cx)
-                        .input
+                        .input()
                         .focus_handle(cx)
                         .is_focused(window)
                 );

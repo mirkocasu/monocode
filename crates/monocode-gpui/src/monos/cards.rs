@@ -372,9 +372,9 @@ pub(crate) fn render(
 fn launched_state(session: &Conversation, cx: &App) -> LaunchState {
     if session.needs_approval() {
         LaunchState::Input
-    } else if session.busy {
+    } else if session.is_busy() {
         LaunchState::Working
-    } else if !session.summary.has_messages {
+    } else if !session.summary().has_messages {
         LaunchState::Draft
     } else {
         match session.external_outcome(cx) {
@@ -400,10 +400,10 @@ pub(crate) fn launch_views(
                 Some(session) => {
                     let session = session.read(cx);
                     crate::transcript::LaunchView {
-                        title: session.summary.title.clone(),
+                        title: session.summary().title.clone(),
                         state: launched_state(session, cx).as_str(),
-                        harness: session.summary.provider.clone(),
-                        cwd: session.summary.cwd.clone(),
+                        harness: session.summary().provider.clone(),
+                        cwd: session.summary().cwd.clone(),
                     }
                 }
                 None => {
@@ -444,7 +444,7 @@ impl Monos {
             .upgrade()
             .map(|owner| launch_views(&mono, owner.read(cx), cx))
             .unwrap_or_default();
-        let transcript = chat.read(cx).transcript.clone();
+        let transcript = chat.read(cx).transcript().clone();
         transcript.update(cx, |t, cx| t.set_launches(launches, cx));
         // Only mutable cards need a snapshot; never clone the conversation's
         // prose or tool output while refreshing a few card states.
@@ -471,10 +471,10 @@ impl Monos {
                         .and_then(|o| o.read(cx).mono_session_entity(id))
                 }) {
                     let session = session.read(cx);
-                    value["title"] = json!(session.summary.title);
+                    value["title"] = json!(session.summary().title);
                     value["state"] = json!(launched_state(session, cx).as_str());
-                    value["harness"] = json!(session.summary.provider);
-                    value["cwd"] = json!(session.summary.cwd);
+                    value["harness"] = json!(session.summary().provider);
+                    value["cwd"] = json!(session.summary().cwd);
                 }
             } else if value["type"] == "habit" {
                 value["started"] = json!(self.habits.iter().any(|h| h.id == format!("card-{id}")));

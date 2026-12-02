@@ -80,7 +80,10 @@ fn ordinary_send_keeps_the_previous_anchor_until_its_prompt_arrives(cx: &mut Tes
                 }
                 let before = view.list.logical_scroll_top();
                 view.streaming(true, cx);
-                assert_eq!(view.anchor_turn, Some(PromptAnchor::Prompt(2)));
+                assert_eq!(
+                    view.mode.chat().unwrap().anchor_turn,
+                    Some(PromptAnchor::Prompt(2))
+                );
                 assert_eq!(view.list.is_following_tail(), !reading_history);
                 before
             })
@@ -94,14 +97,17 @@ fn ordinary_send_keeps_the_previous_anchor_until_its_prompt_arrives(cx: &mut Tes
                 assert_eq!(after.item_ix, before.item_ix);
                 assert_eq!(after.offset_in_item, before.offset_in_item);
                 assert_eq!(view.follow.offset, 0.);
-                assert!(view.prompt_rise.is_none());
+                assert!(view.mode.chat().unwrap().prompt_rise.is_none());
                 view.patch(4, vec![row("user", "New prompt")], cx);
-                assert_eq!(view.anchor_turn, Some(PromptAnchor::Prompt(4)));
                 assert_eq!(
-                    view.prompt_rise.map(|(at, _)| at),
+                    view.mode.chat().unwrap().anchor_turn,
                     Some(PromptAnchor::Prompt(4))
                 );
-                assert!(view.prompt_rise_pending);
+                assert_eq!(
+                    view.mode.chat().unwrap().prompt_rise.map(|(at, _)| at),
+                    Some(PromptAnchor::Prompt(4))
+                );
+                assert!(view.mode.chat().unwrap().prompt_rise_pending);
                 assert!(view.list.is_following_tail());
                 assert!(view.follow.measured.is_none());
             })
@@ -146,7 +152,7 @@ fn mono_new_turn_keeps_its_pending_message_below_the_previous_answer(cx: &mut Te
             view.streaming(true, cx);
             assert_order(view);
 
-            let entrance = view.pending_entrances.get("next").copied();
+            let entrance = view.mode.mono().unwrap().pending_entrances.get("next").copied();
             view.submit_prompt(
                 "Next prompt",
                 &Default::default(),
@@ -211,7 +217,7 @@ fn mono_pending_messages_show_thinking_and_keep_the_same_height_on_delivery(
                         }],
                         cx,
                     );
-                    view.pending_entrances.insert(
+                    view.mode.mono_mut().unwrap().pending_entrances.insert(
                         "next".into(),
                         Instant::now() - std::time::Duration::from_secs(1),
                     );
@@ -297,7 +303,7 @@ fn mono_steered_bubbles_align_and_stay_together_after_the_answer_and_reload(
                     }],
                     cx,
                 );
-                view.pending_entrances.insert(
+                view.mode.mono_mut().unwrap().pending_entrances.insert(
                     "steer".into(),
                     Instant::now() - std::time::Duration::from_secs(1),
                 );
@@ -582,8 +588,11 @@ fn optimistic_prompt_anchors_once_and_worker_acceptance_keeps_its_entrance(
             view.visible = true;
             view.streaming(true, cx);
             view.submit_prompt("New question", &Default::default(), &Default::default(), cx);
-            assert_eq!(view.anchor_turn, Some(PromptAnchor::Prompt(2)));
-            assert_eq!(view.introduced_prompt, Some(2));
+            assert_eq!(
+                view.mode.chat().unwrap().anchor_turn,
+                Some(PromptAnchor::Prompt(2))
+            );
+            assert_eq!(view.mode.chat().unwrap().introduced_prompt, Some(2));
             assert!(
                 view.rows
                     .iter()
@@ -594,16 +603,20 @@ fn optimistic_prompt_anchors_once_and_worker_acceptance_keeps_its_entrance(
                     .iter()
                     .any(|row| matches!(row.body, Body::WorkLine { .. }))
             );
-            let entrance = view.prompt_rise;
+            let entrance = view.mode.chat().unwrap().prompt_rise;
             assert!(entrance.is_some());
             let accepted = view.source[2..].to_vec();
             view.patch(2, accepted, cx);
             assert_eq!(view.source.len(), 4);
             assert_eq!(
-                view.prompt_rise, entrance,
+                view.mode.chat().unwrap().prompt_rise,
+                entrance,
                 "saving must not restart the message animation"
             );
-            assert_eq!(view.anchor_turn, Some(PromptAnchor::Prompt(2)));
+            assert_eq!(
+                view.mode.chat().unwrap().anchor_turn,
+                Some(PromptAnchor::Prompt(2))
+            );
         })
         .unwrap();
 }
@@ -623,7 +636,7 @@ fn ordinary_short_replies_fill_the_prompt_spacer_without_moving_the_chat(cx: &mu
                 cx,
             );
             view.visible = true;
-            view.prompt_rise = None;
+            view.mode.chat_mut().unwrap().prompt_rise = None;
         })
         .unwrap();
     render(window, cx);
@@ -655,7 +668,7 @@ fn ordinary_overflow_glides_and_keeps_settling_after_streaming_ends(cx: &mut Tes
     let window = chat_mode(cx, false);
     window
         .update(cx, |view, _, cx| {
-            view.anchor_prompts = false;
+            view.mode.chat_mut().unwrap().anchor_prompts = false;
             view.smooth_reveal = false;
             view.streaming(true, cx);
             view.visible = false;
@@ -710,7 +723,7 @@ fn ordinary_height_collapse_eases_back_and_a_new_prompt_resets_follow(cx: &mut T
     let window = chat_mode(cx, false);
     window
         .update(cx, |view, _, cx| {
-            view.anchor_prompts = false;
+            view.mode.chat_mut().unwrap().anchor_prompts = false;
             view.smooth_reveal = false;
             view.streaming(true, cx);
             view.visible = false;
@@ -944,7 +957,7 @@ fn multiline_sends_keep_sliding_when_the_composer_shrinks_and_delivery_is_immedi
                 chat.transcript.update(cx, |view, cx| {
                     view.set_pending(vec![PendingMessage {id:"queued".into(),text:sent.clone().into(),error:None,sent_at:None,attachments:Vec::new()}], cx);
                     let born = Instant::now() - std::time::Duration::from_millis(10);
-                    view.pending_entrances.insert("queued".into(), born);
+                    view.mode.mono_mut().unwrap().pending_entrances.insert("queued".into(), born);
                     if remove_first {
                         view.set_pending(Vec::new(), cx);
                     }
@@ -1045,7 +1058,7 @@ fn delivery_does_not_restart_settled_bubbles_or_override_reduced_motion(cx: &mut
                     cx,
                 );
                 if !reduced {
-                    view.pending_entrances.insert(
+                    view.mode.mono_mut().unwrap().pending_entrances.insert(
                         "q".into(),
                         Instant::now() - std::time::Duration::from_secs(1),
                     );
@@ -3312,7 +3325,6 @@ fn a_growing_activity_keeps_the_view_and_its_rows(cx: &mut TestAppContext) {
     let window = chat_mode(cx, false);
     window
         .update(cx, |view, _, cx| {
-            view.document = true;
             view.set_activity(vec![tool(0, true), tool(1, true)], cx);
         })
         .unwrap();

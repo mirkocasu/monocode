@@ -21,7 +21,7 @@ impl Shell {
             .or_else(|| {
                 self.sessions
                     .view(id)
-                    .and_then(|v| v.read(cx).settings.worktree_cwd.as_deref())
+                    .and_then(|v| v.read(cx).settings().worktree_cwd.as_deref())
             })
             .unwrap_or(&session.summary.cwd)
     }
@@ -285,7 +285,7 @@ mod tests {
                 assert!(
                     shell.sessions[&active]
                         .read(cx)
-                        .input
+                        .input()
                         .read(cx)
                         .text()
                         .is_empty(),
@@ -326,7 +326,7 @@ mod tests {
         window
             .update(cx, |shell, w, cx| {
                 shell.sessions[&existing]
-                    .update(cx, |session, _| session.summary.has_messages = true);
+                    .update(cx, |session, _| session.summary_mut().has_messages = true);
                 shell.open_menu(
                     MenuTarget::Header,
                     Anchor::Slot(shell.project_anchor.clone()),
@@ -355,13 +355,13 @@ mod tests {
                 let id = shell.workspace.active.unwrap();
                 assert_ne!(id, existing);
                 let session = shell.sessions[&id].read(cx);
-                assert_eq!(session.summary.cwd, project);
+                assert_eq!(session.summary().cwd, project);
                 assert_eq!(
                     session
-                        .settings
+                        .settings()
                         .worktree_cwd
                         .as_deref()
-                        .unwrap_or(&session.summary.cwd),
+                        .unwrap_or(&session.summary().cwd),
                     project
                 );
             })
@@ -387,11 +387,11 @@ mod tests {
         window
             .update(cx, |shell, w, cx| {
                 shell.sessions[&feature_session].update(cx, |session, cx| {
-                    session.summary.cwd = project.into();
-                    session.settings.worktree_cwd = Some(feature.path.clone());
-                    session.busy = true;
+                    session.summary_mut().cwd = project.into();
+                    session.settings_mut().worktree_cwd = Some(feature.path.clone());
+                    session.set_busy_for_test(true);
                     session
-                        .input
+                        .input()
                         .update(cx, |input, cx| input.set_text("keep this draft".into(), cx));
                 });
                 shell
@@ -401,7 +401,7 @@ mod tests {
                     .workspace
                     .set_tab_workspace(feature_session, feature.path.clone());
                 shell.sessions[&main_session]
-                    .update(cx, |session, _| session.summary.has_messages = true);
+                    .update(cx, |session, _| session.summary_mut().has_messages = true);
                 shell.open(main_session, w, cx);
                 shell
                     .groups
@@ -455,11 +455,11 @@ mod tests {
                     .active
                     .expect("reuse the completed blank for this copy");
                 assert_eq!(shell.sessions.live_count(), 3);
-                assert_eq!(shell.sessions[&id].read(cx).summary.cwd, project);
+                assert_eq!(shell.sessions[&id].read(cx).summary().cwd, project);
                 assert_eq!(
                     shell.sessions[&id]
                         .read(cx)
-                        .settings
+                        .settings()
                         .worktree_cwd
                         .as_deref(),
                     Some(other.path.as_str())
@@ -492,8 +492,8 @@ mod tests {
                 assert_eq!(shell.workspace.project, project);
                 assert_eq!(shell.terminal_cwd(cx), other.path);
                 let running = shell.sessions[&feature_session].read(cx);
-                assert!(running.busy);
-                assert_eq!(running.input.read(cx).text().as_ref(), "keep this draft");
+                assert!(running.is_busy());
+                assert_eq!(running.input().read(cx).text().as_ref(), "keep this draft");
                 assert!(shell.worktree_focus.contains_key(project));
                 // A directly opened chat joins the selected workspace without
                 // changing either its checkout or the explicit sidebar filter.

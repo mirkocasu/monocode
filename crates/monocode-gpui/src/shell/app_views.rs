@@ -507,7 +507,7 @@ impl Shell {
                     if let Some(view) = this.sessions.view(id).cloned() {
                         view.update(cx, |view, cx| {
                             view.seed_new_settings(settings, cx);
-                            view.input.update(cx, |input, cx| {
+                            view.input().update(cx, |input, cx| {
                                 input.set_text(format!("@note/{} ", note.slug), cx)
                             });
                         });

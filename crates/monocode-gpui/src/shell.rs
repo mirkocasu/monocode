@@ -1265,7 +1265,7 @@ impl Shell {
                     v.load(cx);
                 }
                 v.set_shown(shown.contains(&id), cx);
-                v.transcript
+                v.transcript()
                     .update(cx, |t, cx| t.visible(shown.contains(&id), cx))
             });
         }
@@ -1290,19 +1290,19 @@ impl Shell {
             // Events may arrive before the first asynchronous agent load. Seed
             // the indexed working directory so those events cannot erase it.
             view.restore_worktree(worktree, None, cx);
-            view.draft_hint = draft_hint;
+            view.set_draft_hint(draft_hint);
             if let Some(bridge) = &self.app_bridge {
                 view.set_app_environment(bridge.environment(id));
             }
             view.set_project_appearance(&appearance, cx);
-            view.transcript.update(cx, |transcript, cx| {
+            view.transcript().update(cx, |transcript, cx| {
                 transcript.apply_preferences(&self.workspace.preferences, cx)
             });
         });
         self.wire_session(view, cx);
     }
     pub(super) fn wire_session(&mut self, view: Entity<Conversation>, cx: &mut Context<Self>) {
-        let summary = view.read(cx).summary.clone();
+        let summary = view.read(cx).summary().clone();
         let id = summary.id;
         if self.sessions.is_live(id) {
             return;
@@ -1318,7 +1318,7 @@ impl Shell {
                     return;
                 };
                 this.sessions
-                    .set_worktree(id, view.read(cx).settings.worktree_cwd.clone());
+                    .set_worktree(id, view.read(cx).settings().worktree_cwd.clone());
                 // A finished turn may have edited files or moved to a worktree.
                 if this.active_session() == Some(id) {
                     this.sync_git(cx);
@@ -1372,13 +1372,13 @@ impl Shell {
         let running: Vec<(i64, String)> = self
             .sessions
             .live_views()
-            .filter(|(_, view)| view.read(cx).busy)
-            .map(|(id, view)| (id, view.read(cx).review.read(cx).session().1.to_owned()))
+            .filter(|(_, view)| view.read(cx).is_busy())
+            .map(|(id, view)| (id, view.read(cx).review().read(cx).session().1.to_owned()))
             .collect();
         let reviews: Vec<_> = self
             .sessions
             .live_views()
-            .map(|(id, view)| (id, view.read(cx).review.clone()))
+            .map(|(id, view)| (id, view.read(cx).review().clone()))
             .collect();
         for (id, review) in reviews {
             let cwd = review.read(cx).session().1.to_owned();
@@ -1399,15 +1399,15 @@ impl Shell {
         if busy {
             self.sessions.set_busy(id, true);
             self.sessions.set_unseen_finished(id, false);
-        } else if session.busy {
+        } else if session.is_busy() {
             // Explicit cancellation is already idle in the UI. The worker is
             // only finishing its save, so it must not announce a completed turn.
             self.sessions.set_busy(id, false);
             self.sessions.set_unseen_finished(id, false);
-        } else if self.sessions.set_busy(id, false) && !focused && !session.summary.archived {
+        } else if self.sessions.set_busy(id, false) && !focused && !session.summary().archived {
             self.sessions.set_unseen_finished(id, true);
         }
-        if focused || session.summary.archived {
+        if focused || session.summary().archived {
             self.sessions.set_unseen_finished(id, false);
         }
         let state = if busy {
@@ -1424,7 +1424,7 @@ impl Shell {
         } else {
             state
         };
-        let provider = session.summary.provider.clone();
+        let provider = session.summary().provider.clone();
         if let Some(marks) = self.sessions.marks(id) {
             let (sidebar, tab) = (marks.sidebar.clone(), marks.tab.clone());
             sidebar.update(cx, |mark, cx| mark.set(&provider, state, cx));
@@ -1457,7 +1457,7 @@ impl Shell {
                         }
                         if let Some(view) = this.sessions.view(id).cloned() {
                             view.update(cx, |session, cx| {
-                                session.summary.archived = archived;
+                                session.set_archived(archived);
                                 if archived {
                                     session.stop_if_busy(cx);
                                 }
@@ -1624,11 +1624,11 @@ impl Shell {
             .map(|view| {
                 let view = view.read(cx);
                 (
-                    view.settings
+                    view.settings()
                         .worktree_cwd
                         .clone()
-                        .unwrap_or_else(|| view.summary.cwd.clone()),
-                    Kind::from_id(&view.summary.provider),
+                        .unwrap_or_else(|| view.summary().cwd.clone()),
+                    Kind::from_id(&view.summary().provider),
                 )
             });
         let (project, provider) = match session {
@@ -2022,9 +2022,9 @@ impl Shell {
         let transcript = self
             .active_session()
             .and_then(|id| self.sessions.view(id))
-            .map(|session| session.read(cx).transcript.read(cx));
+            .map(|session| session.read(cx).transcript().read(cx));
         let mut bases: Vec<std::path::PathBuf> = transcript
-            .and_then(|transcript| transcript.file_link_base.as_ref())
+            .and_then(|transcript| transcript.file_link_base())
             .map(Into::into)
             .into_iter()
             .collect();
@@ -2050,7 +2050,7 @@ impl Shell {
         let Some(view) = self.ensure_session(id, cx) else {
             return;
         };
-        let input = view.read(cx).input.clone();
+        let input = view.read(cx).input().clone();
         if input.read(cx).is_composing() {
             return;
         }
@@ -2785,10 +2785,10 @@ impl Shell {
             .and_then(|id| self.sessions.view(id))
             .map(|view| {
                 let view = view.read(cx);
-                view.settings
+                view.settings()
                     .worktree_cwd
                     .clone()
-                    .unwrap_or_else(|| view.summary.cwd.clone())
+                    .unwrap_or_else(|| view.summary().cwd.clone())
             })
             .unwrap_or_else(|| self.working_copy().to_owned())
     }
@@ -3244,7 +3244,7 @@ impl Shell {
         self.history.record(id);
         self.workspace.open(id);
         if let Some(view) = self.sessions.view(id).cloned() {
-            self.workspace.project = view.read(cx).summary.cwd.clone();
+            self.workspace.project = view.read(cx).summary().cwd.clone();
             self.workspace
                 .project_focus
                 .insert(self.workspace.project.clone(), id);
@@ -3307,7 +3307,7 @@ impl Shell {
         let kind = self
             .active_session()
             .and_then(|id| self.sessions.view(id))
-            .and_then(|s| Kind::parse(&s.read(cx).summary.provider))
+            .and_then(|s| Kind::parse(&s.read(cx).summary().provider))
             .unwrap_or(Kind::Codex);
         let defaults = session_loading::NewSessionDefaults::read(
             self.explicit_choice(kind),
@@ -3937,11 +3937,11 @@ impl Shell {
         let view = self.active_chat(cx);
         if let Some(view) = view {
             let view = view.read(cx);
-            let kind = Kind::from_id(&view.summary.provider);
-            let profile = view.settings.account.clone();
+            let kind = Kind::from_id(&view.summary().provider);
+            let profile = view.settings().account.clone();
             let model = view.account_model().map(str::to_owned);
-            let project = view.summary.cwd.clone();
-            let session = Some(view.summary.id);
+            let project = view.summary().cwd.clone();
+            let session = Some(view.summary().id);
             self.usage_footer.update(cx, |footer, cx| {
                 footer.context(kind, profile, model.as_deref(), project, session, cx)
             });
@@ -3971,7 +3971,7 @@ impl Shell {
             return;
         }
         if let Some(view) = self.active_session().and_then(|id| self.sessions.view(id)) {
-            let focus = view.read(cx).input.read(cx).focus_handle(cx);
+            let focus = view.read(cx).input().read(cx).focus_handle(cx);
             window.focus(&focus, cx);
         } else {
             window.focus(&self.focus, cx);
@@ -4066,7 +4066,7 @@ impl Shell {
         };
         self.history.record(id);
         self.workspace.open(id);
-        self.workspace.project = view.read(cx).summary.cwd.clone();
+        self.workspace.project = view.read(cx).summary().cwd.clone();
         self.workspace
             .project_focus
             .insert(self.workspace.project.clone(), id);
@@ -8138,7 +8138,7 @@ impl Shell {
             && let Some(view) = self.sessions.view(id)
         {
             self.review_focused = false;
-            window.focus(&view.read(cx).input.focus_handle(cx), cx);
+            window.focus(&view.read(cx).input().focus_handle(cx), cx);
         }
         if let Some(m) = &self.monos {
             m.read(cx).hide_html(cx);
@@ -8809,10 +8809,11 @@ mod tests {
         window
             .update(cx, |shell, _, cx| {
                 shell.sessions[&a].update(cx, |session, _| {
-                    session.summary.cwd = "/work/monocode".into();
-                    session.summary.has_messages = true;
+                    session.summary_mut().cwd = "/work/monocode".into();
+                    session.summary_mut().has_messages = true;
                 });
-                shell.sessions[&b].update(cx, |session, _| session.summary.has_messages = true);
+                shell.sessions[&b]
+                    .update(cx, |session, _| session.summary_mut().has_messages = true);
                 shell.invalidate_chrome(cx);
             })
             .unwrap();
@@ -8837,7 +8838,7 @@ mod tests {
                     "the archive click must not select its row"
                 );
                 assert!(!shell.workspace.tabs().contains(&a));
-                assert!(shell.sessions[&a].read(cx).summary.archived);
+                assert!(shell.sessions[&a].read(cx).summary().archived);
                 assert!(!shell.sidebar_session_ids(cx).contains(&a));
                 assert!(
                     !locked(&shell.store)
@@ -8855,7 +8856,7 @@ mod tests {
         visual.run_until_parked();
         window
             .update(visual, |shell, window, cx| {
-                assert!(!shell.sessions[&a].read(cx).summary.archived);
+                assert!(!shell.sessions[&a].read(cx).summary().archived);
                 shell.run_menu(MenuTarget::SessionFilter, "clear", None, window, cx);
                 assert!(shell.sidebar_session_ids(cx).contains(&a));
                 assert_eq!(shell.workspace.active, Some(b));
@@ -8870,28 +8871,28 @@ mod tests {
         let transcript = window
             .update(cx, |shell, _, cx| {
                 shell.sessions[&a].update(cx, |session, cx| {
-                    session.busy = true;
-                    session.summary.cwd = "/work/monocode".into();
-                    session.summary.has_messages = true;
+                    session.set_busy_for_test(true);
+                    session.summary_mut().cwd = "/work/monocode".into();
+                    session.summary_mut().has_messages = true;
                     cx.emit(SessionChanged);
                 });
-                shell.sessions[&b].read(cx).transcript.clone()
+                shell.sessions[&b].read(cx).transcript().clone()
             })
             .unwrap();
         cx.run_until_parked();
         cx.refresh().unwrap();
-        let before = transcript.read_with(cx, |view, _| view.render_passes);
+        let before = transcript.read_with(cx, |view, _| view.render_passes());
         cx.executor()
             .advance_clock(std::time::Duration::from_millis(160));
         cx.run_until_parked();
         assert_eq!(
             before,
-            transcript.read_with(cx, |view, _| view.render_passes)
+            transcript.read_with(cx, |view, _| view.render_passes())
         );
         window
             .update(cx, |shell, _, cx| {
                 shell.sessions[&a].update(cx, |session, cx| {
-                    session.busy = false;
+                    session.set_busy_for_test(false);
                     cx.emit(SessionChanged);
                 });
             })
@@ -8961,10 +8962,11 @@ mod tests {
         window
             .update(cx, |shell, _, cx| {
                 shell.sessions[&a].update(cx, |session, _| {
-                    session.summary.cwd = "/work/monocode".into();
-                    session.summary.has_messages = true;
+                    session.summary_mut().cwd = "/work/monocode".into();
+                    session.summary_mut().has_messages = true;
                 });
-                shell.sessions[&b].update(cx, |session, _| session.summary.has_messages = true);
+                shell.sessions[&b]
+                    .update(cx, |session, _| session.summary_mut().has_messages = true);
                 shell.invalidate_chrome(cx);
             })
             .unwrap();
@@ -9090,7 +9092,7 @@ mod tests {
                 shell.open(b, w, cx);
                 assert_eq!(shell.usage_footer.read(cx).kind(), Kind::Claude);
                 shell.sessions[&b].update(cx, |conversation, cx| {
-                    conversation.summary.provider = "codex".into();
+                    conversation.summary_mut().provider = "codex".into();
                     cx.emit(SessionChanged);
                 });
             })
@@ -9145,7 +9147,7 @@ mod tests {
                 assert_eq!(shell.workspace.tabs().len(), 2);
                 let active = shell.workspace.active.unwrap();
                 assert!(![a, b].contains(&active));
-                assert!(!shell.sessions[&active].read(cx).summary.has_messages);
+                assert!(!shell.sessions[&active].read(cx).summary().has_messages);
                 assert!(shell.sessions.is_live(a) && shell.sessions.is_live(b));
                 assert!(shell.history.back.iter().all(|id| *id == b));
                 assert!(shell.history.forward.is_empty());
@@ -9239,7 +9241,7 @@ mod tests {
                     shell
                         .sessions
                         .live_views()
-                        .filter(|(_, s)| s.read(cx).summary.cwd == "/work/empty")
+                        .filter(|(_, s)| s.read(cx).summary().cwd == "/work/empty")
                         .count(),
                     1
                 );
@@ -9267,7 +9269,7 @@ mod tests {
                 assert_eq!(shell.visible_tabs(cx).len(), 1);
                 assert_eq!(shell.workspace.tabs().len(), 2);
                 let active = shell.workspace.active.unwrap();
-                assert!(!shell.sessions[&active].read(cx).summary.has_messages);
+                assert!(!shell.sessions[&active].read(cx).summary().has_messages);
             })
             .unwrap();
     }
@@ -9304,8 +9306,8 @@ mod tests {
         window
             .update(cx, |shell, w, cx| {
                 shell.sessions[&b].update(cx, |s, cx| {
-                    s.busy = true;
-                    s.input.update(cx, |i, cx| {
+                    s.set_busy_for_test(true);
+                    s.input().update(cx, |i, cx| {
                         i.replace_text_in_range(None, "Keep this draft", w, cx)
                     });
                 });
@@ -9320,11 +9322,11 @@ mod tests {
                 let blank = shell.workspace.active.unwrap();
                 assert_ne!(blank, b);
                 assert_eq!(shell.workspace.tabs(), [a, blank]);
-                assert!(!shell.sessions[&blank].read(cx).summary.has_messages);
-                assert!(shell.sessions[&b].read(cx).busy);
+                assert!(!shell.sessions[&blank].read(cx).summary().has_messages);
+                assert!(shell.sessions[&b].read(cx).is_busy());
                 shell.open(b, w, cx);
                 assert_eq!(
-                    shell.sessions[&b].read(cx).input.read(cx).text().as_ref(),
+                    shell.sessions[&b].read(cx).input().read(cx).text().as_ref(),
                     "Keep this draft"
                 );
             })
@@ -9335,7 +9337,7 @@ mod tests {
         let (window, a, b) = window(cx);
         window
             .update(cx, |shell, w, cx| {
-                shell.sessions[&b].update(cx, |s, _| s.summary.has_messages = true);
+                shell.sessions[&b].update(cx, |s, _| s.summary_mut().has_messages = true);
                 shell.close(b, w, cx);
             })
             .unwrap();
@@ -9405,7 +9407,7 @@ mod tests {
                 let summaries: Vec<_> = shell
                     .sessions
                     .live_views()
-                    .map(|(id, s)| (id, s.read(cx).summary.cwd.clone()))
+                    .map(|(id, s)| (id, s.read(cx).summary().cwd.clone()))
                     .collect();
                 let restored = Workspace::restore(Some(&saved), &summaries, "/work/monocode");
                 assert_eq!(restored.project_focus["/work/monocode"], b);
@@ -9444,7 +9446,7 @@ mod tests {
                 assert!(!shell.reviews.contains_key(&b));
                 let active = shell.workspace.active.unwrap();
                 assert_eq!(
-                    shell.sessions[&active].read(cx).summary.cwd,
+                    shell.sessions[&active].read(cx).summary().cwd,
                     "/work/monocode"
                 );
             })
@@ -9458,7 +9460,7 @@ mod tests {
                 .workspace
                 .active
                 .expect("a project always has an active session");
-            let summary = &shell.sessions[&id].read(cx).summary;
+            let summary = shell.sessions[&id].read(cx).summary();
             assert_eq!(summary.cwd, "/work/empty");
             assert!(!summary.has_messages);
             id
@@ -9727,7 +9729,7 @@ mod tests {
         window
             .update(visual, |shell, _, cx| {
                 shell.sessions[&active].update(cx, |session, cx| {
-                    session.summary.has_messages = true;
+                    session.summary_mut().has_messages = true;
                     cx.notify();
                 });
                 cx.notify();
@@ -10016,7 +10018,7 @@ mod tests {
         window
             .update(cx, |shell, _, cx| {
                 shell.sessions[&a].update(cx, |session, cx| {
-                    session.busy = true;
+                    session.set_busy_for_test(true);
                     cx.emit(SessionChanged);
                 });
             })
@@ -10046,13 +10048,13 @@ mod tests {
             .update(cx, |shell, w, cx| {
                 for id in [a, b] {
                     shell.sessions[&id].update(cx, |session, cx| {
-                        session.summary.cwd = "/work/monocode".into();
-                        session.summary.has_messages = true;
+                        session.summary_mut().cwd = "/work/monocode".into();
+                        session.summary_mut().has_messages = true;
                         cx.emit(SessionChanged);
                     });
                 }
                 shell.sessions[&a].update(cx, |session, cx| {
-                    session.busy = true;
+                    session.set_busy_for_test(true);
                     cx.emit(SessionChanged);
                 });
                 shell.focus_active(w, cx);
@@ -11061,7 +11063,7 @@ mod tests {
         window
             .update(cx, |shell, _, cx| {
                 shell.sessions[&active].update(cx, |session, _| {
-                    session.summary.has_messages = true;
+                    session.summary_mut().has_messages = true;
                 });
                 shell.invalidate_chrome(cx);
                 cx.notify();
@@ -11239,8 +11241,8 @@ mod tests {
                 shell.add(summary, cx);
                 for (id, updated_at) in [(first, 1), (current, 2)] {
                     shell.sessions[&id].update(cx, |session, _| {
-                        session.summary.has_messages = true;
-                        session.summary.updated_at = updated_at;
+                        session.summary_mut().has_messages = true;
+                        session.summary_mut().updated_at = updated_at;
                     });
                 }
                 shell.open(current, w, cx);
@@ -11355,7 +11357,7 @@ mod tests {
         window
             .update(cx, |shell, w, cx| {
                 let id = shell.workspace.active.unwrap();
-                let input = shell.sessions[&id].read(cx).input.clone();
+                let input = shell.sessions[&id].read(cx).input().clone();
                 w.focus(&input.focus_handle(cx), cx);
                 input.update(cx, |i, cx| i.replace_text_in_range(None, "draft", w, cx));
             })
@@ -11448,7 +11450,7 @@ mod tests {
         window
             .update(cx, |shell, w, cx| {
                 assert_eq!(shell.workspace.active, Some(id));
-                let transcript = shell.sessions[&id].read(cx).transcript.read(cx);
+                let transcript = shell.sessions[&id].read(cx).transcript().read(cx);
                 assert_eq!(transcript.source_rows()[0].text, "Existing desktop history");
                 shell.open_menu(
                     MenuTarget::Session(id),
@@ -11468,9 +11470,10 @@ mod tests {
     fn sidebar_hover_does_not_rebuild_the_chat(cx: &mut TestAppContext) {
         let (window, _, active) = window(cx);
         let root = window.root(cx).unwrap();
-        let transcript =
-            root.read_with(cx, |s, cx| s.sessions[&active].read(cx).transcript.clone());
-        let before = transcript.read_with(cx, |t, _| t.render_passes);
+        let transcript = root.read_with(cx, |s, cx| {
+            s.sessions[&active].read(cx).transcript().clone()
+        });
+        let before = transcript.read_with(cx, |t, _| t.render_passes());
         for y in [133., 166.] {
             cx.update_window(window.into(), |_, w, cx| {
                 w.simulate_mouse_move(gpui::point(px(40.), px(y)), cx)
@@ -11478,7 +11481,7 @@ mod tests {
             .unwrap();
             cx.run_until_parked();
         }
-        assert_eq!(transcript.read_with(cx, |t, _| t.render_passes), before);
+        assert_eq!(transcript.read_with(cx, |t, _| t.render_passes()), before);
     }
     #[gpui::test]
     fn many_blank_tabs_fit_without_creating_sidebar_conversations(cx: &mut TestAppContext) {
@@ -11533,7 +11536,7 @@ mod tests {
         let (window, a, b) = window(cx);
         window
             .update(cx, |shell, _, cx| {
-                shell.sessions[&a].update(cx, |s, _| s.summary.cwd = "/work/monocode".into());
+                shell.sessions[&a].update(cx, |s, _| s.summary_mut().cwd = "/work/monocode".into());
                 shell.invalidate_chrome(cx);
             })
             .unwrap();
@@ -11548,14 +11551,14 @@ mod tests {
         window
             .update(cx, |shell, _, cx| {
                 shell.sessions[&active].update(cx, |chat, cx| {
-                    chat.input.update(cx, |input, cx| {
+                    chat.input().update(cx, |input, cx| {
                         input.set_text("Existing draft\n".into(), cx)
                     });
                 });
                 shell.add_to_chat(active, "@src/main.rs (lines 2-4)", cx);
                 let chat = shell.sessions[&active].read(cx);
                 assert_eq!(
-                    chat.input.read(cx).text(),
+                    chat.input().read(cx).text(),
                     "Existing draft\n\n@src/main.rs (lines 2-4)\n\n"
                 );
                 assert_eq!(shell.pending_composer_focus, Some(active));
@@ -11668,9 +11671,9 @@ mod tests {
                             shell.layout_changed(cx);
                             shell.open(id, window, cx);
                             shell.sessions[&id].update(cx, |view, cx| {
-                                view.summary.has_messages = has_messages;
-                                window.focus(&view.input.focus_handle(cx), cx);
-                                view.input
+                                view.summary_mut().has_messages = has_messages;
+                                window.focus(&view.input().focus_handle(cx), cx);
+                                view.input()
                                     .update(cx, |input, cx| input.set_text("/".into(), cx));
                                 cx.notify();
                             });
@@ -11887,15 +11890,15 @@ mod tests {
             shell.open(id, w, cx);
             let session = shell.sessions[&id].clone();
             session.update(cx, |session, cx| {
-                session.summary.has_messages = true;
+                session.summary_mut().has_messages = true;
                 let mut history = monocode_core::transcript::Transcript::default();
                 for _ in 0..10_000 {
                     history.begin(RowRole::Assistant);
                     history.append("A conversation with enough text to wrap while its pane changes width.\nA second line of native text.");
                 }
-                session.transcript.update(cx, |view, cx| view.patch(0, history.rows, cx));
+                session.transcript().update(cx, |view, cx| view.patch(0, history.rows, cx));
                 cx.notify();
-                session.transcript.clone()
+                session.transcript().clone()
             })
         }).unwrap();
         cx.update_window(window.into(), |_, window, cx| {
@@ -11948,7 +11951,7 @@ mod tests {
                 );
                 settling_passes += passes - 1;
                 frames.push(start.elapsed().as_secs_f64() * 1000.);
-                let rendered = transcript.read_with(cx, |view, _| view.rendered);
+                let rendered = transcript.read_with(cx, |view, _| view.rendered_count());
                 assert!(
                     rendered > 0 && rendered < 100,
                     "expected visible history work, got {rendered}"
@@ -12113,7 +12116,7 @@ mod tests {
                 })
                 .to_string();
                 tool.state = monocode_core::tool::ToolState::Completed;
-                let transcript = shell.sessions[&b].read(cx).transcript.clone();
+                let transcript = shell.sessions[&b].read(cx).transcript().clone();
                 let base = transcript.update(cx, |transcript, cx| {
                     transcript.patch(
                         0,
@@ -12126,7 +12129,7 @@ mod tests {
                         }],
                         cx,
                     );
-                    transcript.file_link_base.clone()
+                    transcript.file_link_base().map(str::to_owned)
                 });
                 let base = base.unwrap_or_else(|| shell.git.read(cx).project().to_owned());
                 let link = format!("{base}/crates/app/src/shell.rs");
@@ -12168,7 +12171,7 @@ mod tests {
         });
         window
             .update(cx, |shell, w, cx| {
-                shell.sessions[&b].update(cx, |chat, _| chat.summary.has_messages = true);
+                shell.sessions[&b].update(cx, |chat, _| chat.summary_mut().has_messages = true);
                 shell.open(b, w, cx);
                 shell.focus_active(w, cx);
             })
@@ -12247,8 +12250,8 @@ mod tests {
         window
             .update(cx, |shell, _, cx| {
                 shell.sessions[&a].update(cx, |s, _| {
-                    s.summary.cwd = "/work/monocode".into();
-                    s.summary.has_messages = true;
+                    s.summary_mut().cwd = "/work/monocode".into();
+                    s.summary_mut().has_messages = true;
                 });
                 shell.invalidate_chrome(cx);
             })
@@ -12621,10 +12624,10 @@ mod tests {
         );
         let transcript = window
             .update(visual, |shell, _, cx| {
-                shell.sessions[&session].read(cx).transcript.clone()
+                shell.sessions[&session].read(cx).transcript().clone()
             })
             .unwrap();
-        let settled = transcript.read_with(visual, |t, _| t.list.viewport_bounds());
+        let settled = transcript.read_with(visual, |t, _| t.viewport_bounds());
         visual
             .update_window(window.into(), |_, w, cx| {
                 w.refresh();
@@ -12633,7 +12636,7 @@ mod tests {
             .unwrap();
         assert!(visual.debug_bounds(header).is_none());
         assert_eq!(
-            transcript.read_with(visual, |t, _| t.list.viewport_bounds()),
+            transcript.read_with(visual, |t, _| t.viewport_bounds()),
             settled,
             "the transcript must not jump after the closing animation settles"
         );
@@ -12726,7 +12729,7 @@ mod tests {
                         .unwrap()
                         .expect("the split session saves its settings");
                     assert_eq!(saved.access.id(), "auto", "{keys} keeps the default access");
-                    let live = shell.sessions[&new].read(cx).settings.access;
+                    let live = shell.sessions[&new].read(cx).settings().access;
                     assert_eq!(live.id(), "auto", "{keys} shows the default access");
                 })
                 .unwrap();
@@ -12744,7 +12747,7 @@ mod tests {
             .update(cx, |shell, w, cx| {
                 shell.open(b, w, cx);
                 shell.sessions[&b].update(cx, |conversation, _| {
-                    conversation.summary.provider = "newer-provider".into();
+                    conversation.summary_mut().provider = "newer-provider".into();
                 });
                 shell.focus_active(w, cx);
             })
@@ -12757,7 +12760,7 @@ mod tests {
             .update(cx, |shell, _, cx| {
                 let new = shell.workspace.active.unwrap();
                 assert_ne!(new, b);
-                let provider = &shell.sessions[&new].read(cx).summary.provider;
+                let provider = &shell.sessions[&new].read(cx).summary().provider;
                 assert_eq!(provider, "codex");
             })
             .unwrap();
@@ -13036,7 +13039,7 @@ mod tests {
                 let keys: Vec<_> = copy.panes.iter().map(|p| p.key).collect();
                 assert_eq!((keys, copy.focus), (vec![(b, false), (b, true)], 1));
                 shell.review_focused = false;
-                shell.sessions[&b].update(cx, |s, _| s.summary.title = "Fix login".into());
+                shell.sessions[&b].update(cx, |s, _| s.summary_mut().title = "Fix login".into());
                 let copy = shell.tab_copy(b, cx);
                 assert_eq!(copy.headline, "Fix login");
                 assert_eq!((copy.panes[0].title.as_str(), copy.focus), ("Fix login", 0));
@@ -13067,20 +13070,20 @@ mod tests {
         window
             .update(cx, |shell, w, cx| {
                 shell.sessions[&b].update(cx, |v, cx| {
-                    v.busy = true;
-                    v.input.update(cx, |i, cx| {
+                    v.set_busy_for_test(true);
+                    v.input().update(cx, |i, cx| {
                         i.replace_text_in_range(None, "A retained draft 🙂", w, cx)
                     });
                 });
                 shell.close(b, w, cx);
                 assert_eq!(shell.workspace.active, None);
                 assert_eq!(shell.workspace.project, "/work/monocode");
-                assert!(shell.sessions[&b].read(cx).busy);
+                assert!(shell.sessions[&b].read(cx).is_busy());
                 shell.open(a, w, cx);
                 shell.open(b, w, cx);
                 assert_eq!(shell.workspace.active, Some(b));
                 assert_eq!(
-                    shell.sessions[&b].read(cx).input.read(cx).text().as_ref(),
+                    shell.sessions[&b].read(cx).input().read(cx).text().as_ref(),
                     "A retained draft 🙂"
                 );
                 shell.close(a, w, cx);
@@ -13102,10 +13105,9 @@ mod tests {
                 assert_eq!(
                     shell.sessions[&a]
                         .read(cx)
-                        .transcript
+                        .transcript()
                         .read(cx)
-                        .list
-                        .item_count(),
+                        .list_item_count(),
                     4,
                     "reopening a closed session must load its receipt, answer, actions and footer"
                 );
@@ -13235,10 +13237,10 @@ mod tests {
         window
             .update(cx, |shell, w, cx| {
                 shell.sessions[&b].update(cx, |v, cx| {
-                    v.input.update(cx, |i, cx| {
+                    v.input().update(cx, |i, cx| {
                         i.replace_text_in_range(None, "Local keystrokes", w, cx)
                     });
-                    v.transcript.update(cx, |t, cx| {
+                    v.transcript().update(cx, |t, cx| {
                         t.patch(
                             0,
                             vec![monocode_core::transcript::Row {
@@ -13279,7 +13281,7 @@ mod tests {
         window
             .update(cx, |shell, _, cx| {
                 shell.sessions[&id].update(cx, |session, cx| {
-                    session.summary.has_messages = true;
+                    session.summary_mut().has_messages = true;
                     session.rename("Original session title".into(), cx);
                 });
             })
@@ -13308,14 +13310,14 @@ mod tests {
                 (
                     shell.sidebar_frame.clone(),
                     shell.tabs_frame.clone(),
-                    shell.sessions[&id].read(cx).transcript.clone(),
+                    shell.sessions[&id].read(cx).transcript().clone(),
                 )
             })
             .unwrap();
         let before = (
             sidebar.read_with(cx, |view, _| view.renders),
             tabs.read_with(cx, |view, _| view.renders),
-            transcript.read_with(cx, |view, _| view.render_passes),
+            transcript.read_with(cx, |view, _| view.render_passes()),
         );
         for _ in 0..3 {
             cx.update_window(window.into(), |_, window, cx| {
@@ -13331,7 +13333,7 @@ mod tests {
         assert!(sidebar.read_with(cx, |view, _| view.renders) > before.0);
         assert_eq!(tabs.read_with(cx, |view, _| view.renders), before.1);
         assert_eq!(
-            transcript.read_with(cx, |view, _| view.render_passes),
+            transcript.read_with(cx, |view, _| view.render_passes()),
             before.2
         );
     }

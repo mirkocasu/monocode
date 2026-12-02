@@ -145,16 +145,16 @@ mod tests {
                 let project = shell.workspace.project.clone();
                 for id in [a, b] {
                     shell.sessions[&id].update(cx, |s, _| {
-                        s.summary.cwd = project.clone();
-                        s.summary.has_messages = true;
-                        s.summary.updated_at = monocode_core::time::now_ms();
+                        s.summary_mut().cwd = project.clone();
+                        s.summary_mut().has_messages = true;
+                        s.summary_mut().updated_at = monocode_core::time::now_ms();
                     });
                 }
                 shell.sessions[&a].update(cx, |s, _| {
-                    s.summary.provider = "codex".into();
-                    s.busy = true;
+                    s.summary_mut().provider = "codex".into();
+                    s.set_busy_for_test(true);
                 });
-                shell.sessions[&b].update(cx, |s, _| s.summary.provider = "claude".into());
+                shell.sessions[&b].update(cx, |s, _| s.summary_mut().provider = "claude".into());
                 shell.selected_sessions.insert(b);
                 shell.open_menu(
                     MenuTarget::SessionFilter,
@@ -175,7 +175,7 @@ mod tests {
                 assert!(shell.menu.is_some(), "status checkboxes keep the menu open");
                 assert_eq!(shell.sidebar_session_ids(cx), [a]);
                 assert_eq!(shell.workspace.active, Some(b));
-                assert!(shell.sessions[&a].read(cx).busy);
+                assert!(shell.sessions[&a].read(cx).is_busy());
                 assert!(!shell.selected_sessions.contains(&b));
                 let state: Workspace =
                     serde_json::from_str(&shell.latest_state.lock().unwrap()).unwrap();
@@ -188,18 +188,18 @@ mod tests {
         window
             .update(visual, |shell, _, cx| {
                 assert_eq!(shell.sidebar_session_ids(cx).len(), 2);
-                shell.sessions[&a].update(cx, |s, _| s.busy = false);
+                shell.sessions[&a].update(cx, |s, _| s.set_busy_for_test(false));
                 shell.sessions.set_unseen_finished(a, true);
                 shell.change_session_filter("done", cx);
                 assert_eq!(shell.sidebar_session_ids(cx), [a]);
-                shell.sessions[&b].update(cx, |s, _| s.busy = true);
+                shell.sessions[&b].update(cx, |s, _| s.set_busy_for_test(true));
                 shell.change_session_filter("working", cx);
                 assert_eq!(shell.sidebar_session_ids(cx).len(), 2);
                 shell.change_session_filter("provider:claude", cx);
                 assert_eq!(shell.sidebar_session_ids(cx), [a]);
                 shell.change_session_filter("time:today", cx);
                 assert_eq!(shell.sidebar_session_ids(cx), [a]);
-                shell.sessions[&a].update(cx, |s, _| s.summary.updated_at = 1);
+                shell.sessions[&a].update(cx, |s, _| s.summary_mut().updated_at = 1);
                 assert!(shell.sidebar_session_ids(cx).is_empty());
             })
             .unwrap();

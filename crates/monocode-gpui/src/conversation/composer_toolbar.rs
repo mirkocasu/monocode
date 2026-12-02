@@ -1,6 +1,12 @@
 //! The composer toolbar pieces the session and Mono composers share.
-use super::*;
-use crate::ui::{fast_bolt, icon, provider_icon};
+use super::{ComposerMenu, Conversation, pill_label, provider_icon, tool_pill};
+use crate::{
+    popover::{Align, Anchor, Side, popover},
+    theme::content,
+    ui::{fast_bolt, icon},
+};
+use gpui::{Context, MouseButton, Role, div, prelude::*, px};
+use monocode_core::{agent::AccessMode, provider::Kind};
 
 impl Conversation {
     /// The model pill, its setting pills when they sit beside it, and the
@@ -23,7 +29,7 @@ impl Conversation {
         let kind = Kind::from_id(&self.summary.provider);
         let models_open = self.menu_is(ComposerMenu::Model)
             || self.menu_is(ComposerMenu::Recent)
-            || self.mono_ui.models.is_some();
+            || self.mono.models_open();
         div()
             .flex_1()
             .min_w_0()
@@ -47,11 +53,11 @@ impl Conversation {
                             .unwrap_or_default()
                     ))
                     .aria_expanded(models_open)
-                    .child(self.model_anchor.probe())
+                    .child(self.composer.model_anchor().probe())
                     .on_click(cx.listener(|this, _, window, cx| {
                         // A Mono's trigger always opens its list afresh.
-                        if this.mono.is_some() {
-                            this.mono_ui.models = None;
+                        if this.mono.is_active() {
+                            this.mono.close_models();
                         }
                         this.toggle_menu(ComposerMenu::Model, window, cx)
                     }))
@@ -82,7 +88,7 @@ impl Conversation {
                 tool_pill(access_id, "Access")
                     .aria_label(format!("Access, {}", self.settings.access.label()))
                     .aria_expanded(self.menu_is(ComposerMenu::Access))
-                    .child(self.access_anchor.probe())
+                    .child(self.composer.access_anchor().probe())
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.toggle_menu(ComposerMenu::Access, window, cx)
                     }))
@@ -105,11 +111,11 @@ impl Conversation {
         tooltip: &'static str,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
-        let ratio = self.context.and_then(|usage| usage.ratio());
+        let ratio = self.composer.context().and_then(|usage| usage.ratio());
         let headline = ratio
             .map(|r| format!("{:.0}% context used", r * 100.))
             .unwrap_or_else(|| "No context used yet".into());
-        let detail = self.context.map(|usage| {
+        let detail = self.composer.context().map(|usage| {
             format!(
                 "{} / {} tokens",
                 monocode_core::context::format_tokens(usage.used),
@@ -126,36 +132,39 @@ impl Conversation {
                     .map(|s| format!(", {s}"))
                     .unwrap_or_default()
             ))
-            .child(self.context_anchor.probe())
+            .child(self.composer.context_anchor().probe())
             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                this.context_hovered = *hovered;
+                this.composer.set_context_hovered(*hovered);
                 cx.notify();
             }))
             .child(crate::context_meter::ring(ratio.unwrap_or(0.)))
-            .when(self.context_hovered, |d| {
+            .when(self.composer.context_hovered(), |d| {
                 d.child(
-                    popover(tooltip, Anchor::Slot(self.context_anchor.clone()))
-                        .side(Side::Top)
-                        .align(Align::End)
-                        .max_width(240.)
-                        .padding(10.)
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .text_size(px(12.))
-                                .line_height(px(16.))
-                                .text_color(content(1.))
-                                .child(headline)
-                                .when_some(detail, |d, detail| {
-                                    d.child(
-                                        div()
-                                            .text_size(px(11.))
-                                            .text_color(content(0.5))
-                                            .child(detail),
-                                    )
-                                }),
-                        ),
+                    popover(
+                        tooltip,
+                        Anchor::Slot(self.composer.context_anchor().clone()),
+                    )
+                    .side(Side::Top)
+                    .align(Align::End)
+                    .max_width(240.)
+                    .padding(10.)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .text_size(px(12.))
+                            .line_height(px(16.))
+                            .text_color(content(1.))
+                            .child(headline)
+                            .when_some(detail, |d, detail| {
+                                d.child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(content(0.5))
+                                        .child(detail),
+                                )
+                            }),
+                    ),
                 )
             })
     }

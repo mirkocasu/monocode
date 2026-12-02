@@ -73,15 +73,15 @@ fn submitted_operator_access_survives_the_composer_reset(cx: &mut TestAppContext
         .update(cx, |shell, _, cx| {
             shell.sessions[&caller].update(cx, |view, cx| {
                 // Save the turn, then fail without starting a real provider.
-                view.summary.provider = "fixture".into();
+                view.summary_mut().provider = "fixture".into();
                 view.quick_submit(
                     "/operator Start a test session".into(),
                     Settings::default(),
                     cx,
                 );
-                assert!(view.busy);
-                assert!(!view.settings.operator);
-                assert!(view.settings.operator_enabled);
+                assert!(view.is_busy());
+                assert!(!view.settings().operator);
+                assert!(view.settings().operator_enabled);
             });
             let (reply, _) = mpsc::channel();
             shell
@@ -111,8 +111,8 @@ fn submitted_operator_access_survives_the_composer_reset(cx: &mut TestAppContext
             assert!(saved.operator_enabled);
             shell.sessions[&caller].update(cx, |view, cx| {
                 view.quick_submit("List my sessions".into(), saved, cx);
-                assert!(!view.settings.operator);
-                assert!(view.settings.operator_enabled);
+                assert!(!view.settings().operator);
+                assert!(view.settings().operator_enabled);
             });
         })
         .unwrap();
@@ -126,7 +126,7 @@ fn submitted_operator_access_survives_the_composer_reset(cx: &mut TestAppContext
     );
     window
         .update(cx, |shell, _, cx| {
-            assert!(!shell.sessions[&child].read(cx).settings.operator_enabled);
+            assert!(!shell.sessions[&child].read(cx).settings().operator_enabled);
         })
         .unwrap();
 }
@@ -154,14 +154,14 @@ fn operator_planning_turns_keep_read_only_app_access_after_submission(cx: &mut T
         window
             .update(cx, |shell, _, cx| {
                 shell.sessions[&caller].update(cx, |view, cx| {
-                    view.summary.provider = "fixture".into();
+                    view.summary_mut().provider = "fixture".into();
                     view.quick_submit(
                         format!("/{mode} Inspect my sessions"),
-                        view.settings.clone(),
+                        view.settings().clone(),
                         cx,
                     );
-                    assert!(view.busy);
-                    assert!(!view.settings.plan && !view.settings.orchestrator);
+                    assert!(view.is_busy());
+                    assert!(!view.settings().plan && !view.settings().orchestrator);
                 });
             })
             .unwrap();
@@ -187,7 +187,7 @@ fn operator_scopes_sessions_and_preserves_an_unsent_draft(cx: &mut TestAppContex
     window
         .update(cx, |shell, _, cx| {
             shell.sessions[&caller].update(cx, |v, cx| {
-                v.input
+                v.input()
                     .update(cx, |i, cx| i.set_text("keep my draft".into(), cx))
             })
         })
@@ -232,11 +232,11 @@ fn operator_scopes_sessions_and_preserves_an_unsent_draft(cx: &mut TestAppContex
     window
         .update(cx, |shell, _, cx| {
             assert_eq!(
-                shell.sessions[&caller].read(cx).input.read(cx).text(),
+                shell.sessions[&caller].read(cx).input().read(cx).text(),
                 "keep my draft"
             );
             shell.sessions[&caller].update(cx, |v, _| {
-                v.settings.access = monocode_core::agent::AccessMode::ReadOnly
+                v.settings_mut().access = monocode_core::agent::AccessMode::ReadOnly
             });
         })
         .unwrap();
@@ -272,11 +272,11 @@ fn operator_children_are_visible_durable_and_do_not_navigate_by_default(cx: &mut
             assert!(!shell.monos.as_ref().unwrap().read(cx).hidden_session(child));
             let view = shell.sessions[&child].read(cx);
             assert_eq!(
-                view.settings.access,
+                view.settings().access,
                 monocode_core::agent::AccessMode::ReadOnly
             );
             assert!(view.has_saved_draft());
-            assert!(!view.busy);
+            assert!(!view.is_busy());
             let db = locked(&shell.store).unwrap();
             assert_eq!(
                 db.follow_ups(child).unwrap().draft.unwrap().text,
@@ -311,7 +311,7 @@ fn sessions_of_the_same_project_are_found_whatever_their_path_spelling(cx: &mut 
     let right = launch(window, caller, "right", json!({"placement":"right"}), cx);
     window
         .update(cx, |shell, _, cx| {
-            shell.sessions[&right].update(cx, |view, _| view.summary.cwd.push('/'));
+            shell.sessions[&right].update(cx, |view, _| view.summary_mut().cwd.push('/'));
         })
         .unwrap();
     let listed = call(window, caller, "list", "sessions.list", json!({}), cx).unwrap();
@@ -607,7 +607,7 @@ fn operator_creates_selects_and_validates_real_worktrees(cx: &mut TestAppContext
             assert_eq!(
                 shell.sessions[&selected]
                     .read(cx)
-                    .settings
+                    .settings()
                     .worktree_cwd
                     .as_deref(),
                 Some(path)
@@ -625,7 +625,7 @@ fn operator_creates_selects_and_validates_real_worktrees(cx: &mut TestAppContext
         .update(cx, |shell, _, cx| {
             let path = shell.sessions[&fresh]
                 .read(cx)
-                .settings
+                .settings()
                 .worktree_cwd
                 .as_deref()
                 .unwrap();
@@ -677,8 +677,8 @@ fn app_launch_submission_uses_the_saved_message_identity(cx: &mut TestAppContext
             view.update(cx, |v, cx| {
                 // Hold the provider boundary: verify queue acceptance without starting
                 // a real CLI or making an inference request.
-                v.busy = true;
-                v.install_app_launch(v.settings.clone(), true, cx);
+                v.set_busy_for_test(true);
+                v.install_app_launch(v.settings().clone(), true, cx);
             });
             expected
         })
@@ -691,7 +691,7 @@ fn app_launch_submission_uses_the_saved_message_identity(cx: &mut TestAppContext
             assert_eq!(state.messages.len(), 1);
             assert_eq!(state.messages[0].id, expected);
             assert_eq!(state.messages[0].text, "Review this project");
-            shell.sessions[&child].update(cx, |v, _| v.busy = false);
+            shell.sessions[&child].update(cx, |v, _| v.set_busy_for_test(false));
         })
         .unwrap();
 }

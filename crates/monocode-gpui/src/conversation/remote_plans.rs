@@ -1,6 +1,11 @@
 //! Host-owned plan previews and their read-only Markdown reader.
-use super::*;
-use crate::ui::{icon, icon_button};
+use super::{Conversation, Launch};
+use crate::{
+    theme::{content, pane_fill},
+    transcript::TranscriptView,
+    ui::{icon, icon_button},
+};
+use gpui::{AnyElement, Context, Entity, div, prelude::*, px};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -144,21 +149,22 @@ impl Conversation {
             cx.notify();
             return;
         }
-        if !self.loaded
-            || !self.remote_state.online
-            || self.remote_state.client.is_none()
-            || self.remote_state.pending
-            || self.busy
-            || self.stopping
+        if !self.turn.loaded()
+            || !self.remote_state.online()
+            || self.remote_state.client().is_none()
+            || self.remote_state.pending()
+            || self.turn.busy()
+            || self.turn.stopping()
         {
-            self.status =
-                "Reconnect and wait for the remote turn to finish before building this plan."
-                    .into();
+            self.turn.set_status(
+                "Reconnect and wait for the remote turn to finish before building this plan.",
+            );
             cx.notify();
             return;
         }
-        if !self.remote_state.capabilities.contains("sessions.plan") {
-            self.status = "Update MonoCode Host in Connections settings to build plans.".into();
+        if !self.remote_state.supports("sessions.plan") {
+            self.turn
+                .set_status("Update MonoCode Host in Connections settings to build plans.");
             cx.notify();
             return;
         }
@@ -181,10 +187,10 @@ impl Conversation {
         let id = reader.id.clone();
         let build = self.remote_plans.plans.get(&id).is_some_and(|plan| {
             plan.can_build(
-                self.busy
-                    || self.stopping
-                    || !self.remote_state.online
-                    || self.remote_state.pending,
+                self.turn.busy()
+                    || self.turn.stopping()
+                    || !self.remote_state.online()
+                    || self.remote_state.pending(),
             )
         });
         let title = self
@@ -248,7 +254,8 @@ impl Conversation {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::Plan;
+    use serde_json::json;
     #[test]
     fn approved_plan_actions_keep_host_identity_and_exact_text() {
         let mut plan = Plan {

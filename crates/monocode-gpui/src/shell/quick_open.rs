@@ -125,7 +125,7 @@ mod tests {
         let (window, _, active) = crate::shell::tests::window(cx);
         window
             .update(cx, |shell, _, cx| {
-                let input = shell.sessions[&active].read(cx).input.clone();
+                let input = shell.sessions[&active].read(cx).input().clone();
                 input.update(cx, |input, cx| input.set_text("keep this draft".into(), cx));
             })
             .unwrap();
@@ -147,7 +147,7 @@ mod tests {
                     assert!(shell.quick_open.is_some());
                     assert!(shell.app_search.is_none());
                     assert_eq!(
-                        shell.sessions[&active].read(cx).input.read(cx).text(),
+                        shell.sessions[&active].read(cx).input().read(cx).text(),
                         "keep this draft"
                     );
                     shell.close_quick_open(w, cx);
@@ -183,7 +183,7 @@ mod tests {
         let (window, _, active) = crate::shell::tests::window(cx);
         window
             .update(cx, |shell, w, cx| {
-                let input = shell.sessions[&active].read(cx).input.clone();
+                let input = shell.sessions[&active].read(cx).input().clone();
                 input.update(cx, |i, cx| i.set_text("keep this draft".into(), cx));
                 w.focus(&input.focus_handle(cx), cx);
             })
@@ -203,7 +203,7 @@ mod tests {
         window
             .update(cx, |shell, w, cx| {
                 assert!(shell.quick_open.is_none());
-                let input = &shell.sessions[&active].read(cx).input;
+                let input = &shell.sessions[&active].read(cx).input();
                 assert_eq!(input.read(cx).text(), "keep this draft");
                 assert!(input.focus_handle(cx).is_focused(w));
             })
@@ -250,8 +250,8 @@ mod tests {
         cx.run_until_parked();
         window
             .update(cx, |shell, window, cx| {
-                assert!(shell.sessions[&active].read(cx).settings.plan);
-                assert!(!shell.sessions[&active].read(cx).settings.operator);
+                assert!(shell.sessions[&active].read(cx).settings().plan);
+                assert!(!shell.sessions[&active].read(cx).settings().operator);
                 shell.open_quick_open(true, window, cx);
                 shell.quick_open.as_ref().unwrap().picker.clone()
             })
@@ -260,8 +260,8 @@ mod tests {
         cx.run_until_parked();
         window
             .update(cx, |shell, _, cx| {
-                assert!(shell.sessions[&active].read(cx).settings.operator);
-                assert!(!shell.sessions[&active].read(cx).settings.plan);
+                assert!(shell.sessions[&active].read(cx).settings().operator);
+                assert!(!shell.sessions[&active].read(cx).settings().plan);
             })
             .unwrap();
     }

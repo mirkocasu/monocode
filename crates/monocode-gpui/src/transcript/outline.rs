@@ -131,7 +131,7 @@ impl TranscriptView {
     }
     /// The prompt the rail should mark, when scrolling moved it.
     pub(super) fn outline_change(&self) -> Option<Option<usize>> {
-        if self.mono || !self.visible || self.viewport.size.height <= px(0.) {
+        if self.mode.chat().is_none() || !self.visible || self.viewport.size.height <= px(0.) {
             return None;
         }
         let active = self.measure_active();
@@ -203,8 +203,7 @@ impl TranscriptView {
         cx.notify();
     }
     pub(super) fn outline_visible_at(&self, width: gpui::Pixels) -> bool {
-        !self.mono
-            && !self.document
+        self.mode.chat().is_some()
             && self.visible
             && self.outline.prompts.len() >= MIN_PROMPTS
             && width >= px(MIN_PANE_WIDTH)

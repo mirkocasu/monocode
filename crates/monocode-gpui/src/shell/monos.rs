@@ -93,7 +93,7 @@ impl Shell {
             .live_views()
             .filter(|(_, v)| {
                 let v = v.read(cx);
-                v.busy || v.mono_external_pending()
+                v.is_busy() || v.mono_external_pending()
             })
             .map(|(id, _)| id)
             .chain(self.sessions.remote_busy_ids())

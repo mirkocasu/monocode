@@ -1,10 +1,13 @@
 //! LiveFoldTitle's "running in background": once the agent has answered with
 //! commands or subagents still going, they sit on the composer's ledge above
 //! the message queue until they finish or the agent picks the thread back up.
-use super::*;
-use crate::ui::icon;
-use crate::ui::live::ElapsedClock;
-use monocode_core::provider::BackgroundTask;
+use super::{Conversation, composer_shelf};
+use crate::{
+    theme::content,
+    ui::{icon, live::ElapsedClock},
+};
+use gpui::{AnyElement, Context, Entity, Role, SharedString, Window, div, prelude::*, px};
+use monocode_core::provider::{BackgroundTask, Kind};
 use std::collections::HashMap;
 
 const ROW_HEIGHT: f32 = 38.;
@@ -14,11 +17,16 @@ const LIVE: u32 = 0x4ade80;
 
 #[derive(Default)]
 pub(super) struct BackgroundTasks {
-    pub tasks: Vec<BackgroundTask>,
-    pub collapsed: bool,
-    pub motion: composer_shelf::Motion,
+    tasks: Vec<BackgroundTask>,
+    collapsed: bool,
+    motion: composer_shelf::Motion,
     /// Each task's clock, by task id.
     clocks: HashMap<String, Entity<ElapsedClock>>,
+}
+impl BackgroundTasks {
+    pub(super) fn is_empty(&self) -> bool {
+        self.tasks.is_empty()
+    }
 }
 
 impl Conversation {
@@ -49,7 +57,7 @@ impl Conversation {
     }
 
     pub(super) fn background_shelf(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let width = self.composer_anchor.get().map(|bounds| bounds.size.width);
+        let width = self.composer.anchor().get().map(|bounds| bounds.size.width);
         let tasks = &self.background.tasks;
         self.background.motion.retain(
             tasks.iter().map(|task| task.id.as_str()),
@@ -59,7 +67,7 @@ impl Conversation {
             return div().into_any_element();
         }
         // Over a queued message the card tucks in behind it, a deck of two.
-        let inset = if self.follow_ups.state.messages.is_empty() {
+        let inset = if self.follow_ups.is_empty() {
             px(8.)
         } else {
             px(20.)
@@ -157,7 +165,7 @@ impl Conversation {
                 let row = background_row(task, self.live_clock(task));
                 self.background.motion.row(&task.id, row, row_width, window)
             }));
-        let card = composer_shelf::card("background-tasks-card", self.classic_layout)
+        let card = composer_shelf::card("background-tasks-card", self.composer.classic_layout())
             .role(Role::Group)
             .aria_label("Background tasks")
             .child(header)
@@ -274,9 +282,11 @@ fn first_line(command: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use gpui::{TestAppContext, VisualTestContext};
+    use super::{BackgroundTask, Conversation, first_line};
+    use crate::{input, store::Database};
+    use gpui::{TestAppContext, VisualTestContext, prelude::*};
     use monocode_core::store::Store;
+    use std::path::Path;
 
     fn task(id: &str, agent: bool) -> BackgroundTask {
         BackgroundTask {
@@ -306,9 +316,9 @@ mod tests {
             cx.open_window(Default::default(), |_, cx| {
                 cx.new(|cx| {
                     let mut view = Conversation::new(summary, Database::new(store), cx);
-                    view.loaded = true;
+                    view.turn.set_loaded(true);
                     view.summary.has_messages = true;
-                    view.busy = true;
+                    view.turn.set_busy(true);
                     view.set_background(vec![task("dev", false), task("review", true)], cx);
                     view
                 })
@@ -330,11 +340,11 @@ mod tests {
             .update(visual, |view, _, cx| {
                 view.enqueue_follow_up("Is the server up?".into(), None, cx);
                 assert!(
-                    view.follow_ups.state.messages[0].steer,
+                    view.follow_ups.messages_for_test()[0].steer,
                     "a message must not wait behind a server that never ends"
                 );
                 view.stop(cx);
-                assert!(view.background.tasks.is_empty());
+                assert!(view.background.is_empty());
             })
             .unwrap();
         visual.refresh().unwrap();
@@ -350,7 +360,7 @@ mod tests {
             cx.open_window(Default::default(), |_, cx| {
                 cx.new(|cx| {
                     let mut view = Conversation::new(summary, Database::new(store), cx);
-                    view.loaded = true;
+                    view.turn.set_loaded(true);
                     view.summary.has_messages = true;
                     view.set_background(vec![task("dev", false)], cx);
                     view

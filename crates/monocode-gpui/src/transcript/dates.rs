@@ -109,7 +109,7 @@ impl TranscriptView {
     /// A user opens its stretch above its bubble. A standalone/internal run
     /// opens it above the Mono's header, since its prompt is hidden.
     fn mono_stamp(&self, start: usize) -> Option<u64> {
-        if !self.mono || self.document {
+        if !self.mode.is_mono() || self.mode.is_document_like() {
             return None;
         }
         let row = self.source.get(start)?;
@@ -143,11 +143,12 @@ impl TranscriptView {
     }
 
     pub(super) fn pending_separator(&self, index: usize) -> Option<gpui::AnyElement> {
-        let at = self.pending.get(index)?.sent_at;
+        let pending = &self.mode.mono()?.pending;
+        let at = pending.get(index)?.sent_at;
         let previous = if index == 0 {
             self.previous_send(self.source.len())
         } else {
-            self.pending[index - 1].sent_at
+            pending[index - 1].sent_at
         };
         opens_stretch(at, previous)
             .then_some(at)
@@ -322,7 +323,7 @@ mod tests {
                 Some(at(6, 0, 5)),
                 "delivery keeps the queued message's date"
             );
-            view.mono = false;
+            view.mode = Mode::Chat(ChatMode::default());
             assert_eq!(
                 view.mono_stamp(0),
                 None,

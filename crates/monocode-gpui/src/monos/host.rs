@@ -131,8 +131,8 @@ impl Monos {
                                 .chats
                                 .values()
                                 .chain(this.running.values().map(|r| &r.view))
-                                .find(|v| v.read(cx).summary.id == caller)
-                                .map(|v| v.read(cx).mono_turn)
+                                .find(|v| v.read(cx).summary().id == caller)
+                                .map(|v| v.read(cx).mono_turn())
                                 .unwrap_or(0);
                             if let Some(mono) = this.roster.get_mut(&mono_id) {
                                 mono.launches.push(Launch {
@@ -255,7 +255,10 @@ impl Monos {
             Action::ModelsList => {
                 let asker = source.as_ref().map(|s| {
                     let view = s.read(cx);
-                    (view.summary.provider.clone(), view.settings.account.clone())
+                    (
+                        view.summary().provider.clone(),
+                        view.settings().account.clone(),
+                    )
                 });
                 let profiles = crate::app_calls::catalog_profiles(
                     asker.as_ref().map(|(p, a)| (p.as_str(), a)),
@@ -276,20 +279,24 @@ impl Monos {
                     let provider = input["harness"]
                         .as_str()
                         .map(str::to_owned)
-                        .or_else(|| source.as_ref().map(|v| v.read(cx).summary.provider.clone()))
+                        .or_else(|| {
+                            source
+                                .as_ref()
+                                .map(|v| v.read(cx).summary().provider.clone())
+                        })
                         .unwrap_or_else(|| "codex".into());
                     let kind = Kind::parse(&provider).ok_or("Unknown provider")?;
                     let source_provider = source
                         .as_ref()
-                        .map(|v| v.read(cx).summary.provider.clone())
+                        .map(|v| v.read(cx).summary().provider.clone())
                         .unwrap_or_else(|| provider.clone());
                     let mut settings = source
                         .as_ref()
-                        .map(|v| v.read(cx).settings.clone())
+                        .map(|v| v.read(cx).settings().clone())
                         .unwrap_or_default();
                     if source
                         .as_ref()
-                        .is_none_or(|v| v.read(cx).summary.cwd != project)
+                        .is_none_or(|v| v.read(cx).summary().cwd != project)
                     {
                         settings.worktree_cwd = None;
                     }
@@ -415,9 +422,9 @@ impl Monos {
                         );
                         return;
                     };
-                    if view.read(cx).busy
+                    if view.read(cx).is_busy()
                         || view.read(cx).mono_external_pending()
-                        || !view.read(cx).input.read(cx).text().trim().is_empty()
+                        || !view.read(cx).input().read(cx).text().trim().is_empty()
                     {
                         self.finish_call(
                             call,
@@ -437,7 +444,8 @@ impl Monos {
                             }
                             if flag(&input, "notifyOnComplete", false) {
                                 if let Some(m) = self.roster.get_mut(&mono.id) {
-                                    let origin = source.map(|v| v.read(cx).mono_turn).unwrap_or(0);
+                                    let origin =
+                                        source.map(|v| v.read(cx).mono_turn()).unwrap_or(0);
                                     if let Some(launch) =
                                         m.launches.iter_mut().find(|l| l.session_id == session)
                                     {
@@ -449,7 +457,7 @@ impl Monos {
                                             turn: origin,
                                         };
                                     } else {
-                                        let summary = &view.read(cx).summary;
+                                        let summary = view.read(cx).summary();
                                         m.launches.push(Launch {
                                             session_id: session,
                                             cwd: summary.cwd.clone(),
@@ -852,7 +860,7 @@ if let Some(enabled)=input.get("enabled").and_then(Value::as_bool){h.enabled=ena
                     .chats
                     .values()
                     .chain(self.running.values().map(|r| &r.view))
-                    .any(|v| v.read(cx).summary.id == source && v.read(cx).busy)
+                    .any(|v| v.read(cx).summary().id == source && v.read(cx).is_busy())
                 {
                     continue;
                 }

@@ -265,7 +265,7 @@ impl Shell {
             if self.workspace.active == Some(open.session)
                 && let Some(session) = self.sessions.view(open.session)
             {
-                window.focus(&session.read(cx).input.focus_handle(cx), cx);
+                window.focus(&session.read(cx).input().focus_handle(cx), cx);
             }
             cx.notify();
         }
@@ -306,7 +306,7 @@ mod tests {
         window
             .update(cx, |shell, _, cx| {
                 shell.sessions[&id].update(cx, |view, cx| {
-                    view.input
+                    view.input()
                         .update(cx, |i, cx| i.set_text("/add-to-folder ".into(), cx));
                 });
             })
@@ -335,9 +335,9 @@ mod tests {
                     "Migration"
                 );
                 let session = shell.sessions[&id].read(cx);
-                assert!(!session.busy);
-                assert_eq!(session.input.read(cx).text().as_ref(), "/add-to-folder ");
-                assert!(session.input.focus_handle(cx).is_focused(w));
+                assert!(!session.is_busy());
+                assert_eq!(session.input().read(cx).text().as_ref(), "/add-to-folder ");
+                assert!(session.input().focus_handle(cx).is_focused(w));
                 assert!(
                     locked(&shell.store)
                         .unwrap()
@@ -347,7 +347,7 @@ mod tests {
                         .is_empty()
                 );
                 shell.sessions[&id].update(cx, |view, cx| {
-                    view.input.update(cx, |i, cx| {
+                    view.input().update(cx, |i, cx| {
                         i.set_text("/add-to-folder Preserve this prompt".into(), cx)
                     });
                     view.request_folder(cx);
@@ -374,11 +374,11 @@ mod tests {
                 assert!(shell.folder_picker.is_none());
                 let session = shell.sessions[&id].read(cx);
                 assert_eq!(
-                    session.input.read(cx).text().as_ref(),
+                    session.input().read(cx).text().as_ref(),
                     "/add-to-folder Preserve this prompt"
                 );
-                assert!(!session.busy);
-                assert!(session.input.focus_handle(cx).is_focused(w));
+                assert!(!session.is_busy());
+                assert!(session.input().focus_handle(cx).is_focused(w));
             })
             .unwrap();
     }

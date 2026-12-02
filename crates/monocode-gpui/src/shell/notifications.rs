@@ -167,7 +167,7 @@ impl Shell {
             self.forget_notification_session(id, cx);
             return;
         };
-        if github_activity::has_linked_item(&view.read(cx).summary) {
+        if github_activity::has_linked_item(view.read(cx).summary()) {
             self.ensure_linked_polling(cx);
         }
         self.update_chat_inputs(&view, cx);
@@ -177,10 +177,10 @@ impl Shell {
             self.sync_approval_notices(cx);
             return;
         }
-        let ended = self.notification_state.responding.remove(&id) && !chat.busy;
+        let ended = self.notification_state.responding.remove(&id) && !chat.is_busy();
         if ended {
             if chat.notification_was_cancelled()
-                || chat.summary.archived
+                || chat.summary().archived
                 || !self.sessions.is_live(id)
                 || self
                     .monos
@@ -190,7 +190,7 @@ impl Shell {
                 // Ended with no finish to send, as when stopped.
                 self.mobile_turn_ended(id);
             } else {
-                let summary = chat.summary.clone();
+                let summary = chat.summary().clone();
                 let body = chat.notification_reply_body(cx);
                 self.deliver_session_notice(
                     &summary,
@@ -246,7 +246,7 @@ impl Shell {
             |this, _, event, cx| {
                 if let HarnessUpdatesEvent::Updated(kind) = event {
                     for view in this.notification_chats(cx) {
-                        if Kind::from_id(&view.read(cx).summary.provider) == *kind {
+                        if Kind::from_id(&view.read(cx).summary().provider) == *kind {
                             view.update(cx, |view, cx| {
                                 view.refresh_models_after_harness_update(cx)
                             });
@@ -457,8 +457,8 @@ impl Shell {
             views.extend(monos.read(cx).all_notification_chats(cx));
         }
         let mut seen = HashSet::new();
-        views.retain(|view| seen.insert(view.read(cx).summary.id));
-        views.sort_by_key(|view| view.read(cx).summary.id);
+        views.retain(|view| seen.insert(view.read(cx).summary().id));
+        views.sort_by_key(|view| view.read(cx).summary().id);
         views
     }
 
@@ -470,7 +470,7 @@ impl Shell {
     }
 
     fn build_chat_inputs(&self, chat: &Conversation, cx: &App) -> SessionInputs {
-        let id = chat.summary.id;
+        let id = chat.summary().id;
         let conversation_focused = self
             .notification_state
             .chats
@@ -479,9 +479,9 @@ impl Shell {
         SessionInputs {
             session_id: id,
             title: chat.display_title().to_owned(),
-            provider: chat.summary.provider.clone(),
-            harness: Kind::from_id(&chat.summary.provider).label().to_owned(),
-            cwd: chat.summary.cwd.clone(),
+            provider: chat.summary().provider.clone(),
+            harness: Kind::from_id(&chat.summary().provider).label().to_owned(),
+            cwd: chat.summary().cwd.clone(),
             pending: chat.pending_notification_inputs(cx),
             inbox_ask: false,
             orchestration_worker: self.orchestration_worker(id),
@@ -506,7 +506,7 @@ impl Shell {
         self.notification_state.chats.insert(id, inputs);
         self.sync_dock_badge();
         if let Some(input) = announced {
-            let summary = view.read(cx).summary.clone();
+            let summary = view.read(cx).summary().clone();
             let body = approvals::notice_body(&input);
             self.deliver_session_notice(
                 &summary,
@@ -544,7 +544,7 @@ impl Shell {
             .as_ref()
             .map(|m| m.read(cx).all_notification_chats(cx))
             .unwrap_or_default();
-        let next_ids: HashSet<i64> = views.iter().map(|v| v.read(cx).summary.id).collect();
+        let next_ids: HashSet<i64> = views.iter().map(|v| v.read(cx).summary().id).collect();
         let stale: Vec<i64> = self
             .notification_state
             .mono_chat_ids
@@ -562,7 +562,7 @@ impl Shell {
                 .update(cx, |notices, _| notices.remove_session(id));
         }
         for view in views {
-            if github_activity::has_linked_item(&view.read(cx).summary) {
+            if github_activity::has_linked_item(view.read(cx).summary()) {
                 self.ensure_linked_polling(cx);
             }
             self.update_chat_inputs(&view, cx);
@@ -615,7 +615,7 @@ impl Shell {
                 .contains_key(&id)
                 && let Some(view) = self.notification_chat(id, cx)
             {
-                let handle = view.read(cx).input.focus_handle(cx);
+                let handle = view.read(cx).input().focus_handle(cx);
                 let focus_in = cx.on_focus_in(&handle, window, move |this, window, cx| {
                     this.update_chat_focus(id, window, cx);
                 });
@@ -1244,7 +1244,7 @@ impl Shell {
             || self
                 .notification_chats(cx)
                 .into_iter()
-                .any(|view| github_activity::has_linked_item(&view.read(cx).summary))
+                .any(|view| github_activity::has_linked_item(view.read(cx).summary()))
     }
 
     fn poll_linked_activity(&mut self, cx: &mut Context<Self>) {
@@ -1258,7 +1258,7 @@ impl Shell {
             .map(|(id, s)| (id, s.clone()))
             .collect();
         for view in self.notification_chats(cx) {
-            let summary = &view.read(cx).summary;
+            let summary = view.read(cx).summary();
             if github_activity::has_linked_item(summary) {
                 sessions.insert(summary.id, summary.clone());
             }
@@ -1427,7 +1427,7 @@ impl Shell {
                             this.open(id, window, cx);
                         }
                         if let Some(view) = this.notification_chat(id, cx) {
-                            let input = view.read(cx).input.clone();
+                            let input = view.read(cx).input().clone();
                             if !input.read(cx).is_composing() {
                                 input.update(cx, |input, cx| {
                                     let draft = input.text().to_string();
@@ -1833,7 +1833,7 @@ mod tests {
                 }
                 let chat = shell.sessions[&a].clone();
                 chat.update(cx, |chat, cx| {
-                    chat.summary.work_item = Some(item);
+                    chat.set_work_item(Some(item));
                     cx.emit(crate::conversation::SessionChanged);
                 });
             })
@@ -1881,7 +1881,7 @@ mod tests {
             .unwrap();
         cx.run_until_parked();
         view.update(cx, |chat, cx| {
-            chat.settings.worktree_cwd = Some("/work/habit-wt".into());
+            chat.settings_mut().worktree_cwd = Some("/work/habit-wt".into());
             cx.emit(crate::conversation::SessionChanged);
             cx.emit(crate::conversation::ChooseFolder(
                 crate::ui::AnchorSlot::default(),

@@ -85,7 +85,7 @@ impl TranscriptView {
         turn_end: usize,
         final_answer: Option<usize>,
     ) -> Option<Arc<GitCard>> {
-        if self.mono || turn == 0 {
+        if self.mode.is_mono() || turn == 0 {
             return None;
         }
         let mut prompts = self.source[prompt_start(&self.source, turn)..turn]
@@ -184,7 +184,10 @@ impl TranscriptView {
             .overflow_hidden();
         let mut parts = 0;
         if let Some(commit) = commit {
-            let copied = self.copied_commit.is_shown(&commit.hash);
+            let copied = self
+                .mode
+                .chat()
+                .is_some_and(|chat| chat.copied_commit.is_shown(&commit.hash));
             let hash = commit.hash.clone();
             subtitle = subtitle.child(
                 div()
@@ -219,12 +222,14 @@ impl TranscriptView {
                     .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.write_to_clipboard(ClipboardItem::new_string(hash.clone()));
-                        this.copied_commit.flash(
-                            hash.clone(),
-                            super::RESPONSE_COPIED,
-                            |this| &mut this.copied_commit,
-                            cx,
-                        );
+                        if let Some(chat) = this.mode.chat_mut() {
+                            chat.copied_commit.flash(
+                                hash.clone(),
+                                super::RESPONSE_COPIED,
+                                |this| &mut this.mode.chat_mut().unwrap().copied_commit,
+                                cx,
+                            );
+                        }
                     })),
             );
             parts += 1;
@@ -572,7 +577,11 @@ impl TranscriptView {
         }
         let mut files: Vec<FileLine> = Vec::new();
         for commit in &card.report.commits {
-            match self.commit_files.get(&commit.hash) {
+            match self
+                .mode
+                .chat()
+                .and_then(|chat| chat.commit_files.get(&commit.hash))
+            {
                 Some(Some(loaded)) => {
                     for file in loaded.iter() {
                         let counts = file.additions.zip(file.deletions);
@@ -600,7 +609,9 @@ impl TranscriptView {
         let Some(cwd) = self.file_link_base.clone() else {
             return;
         };
-        self.commit_files.insert(hash.clone(), None);
+        if let Some(chat) = self.mode.chat_mut() {
+            chat.commit_files.insert(hash.clone(), None);
+        }
         let work_hash = hash.clone();
         let work = cx.background_executor().spawn(async move {
             monocode_core::git::commit_files(std::path::Path::new(&cwd), &work_hash)
@@ -611,7 +622,9 @@ impl TranscriptView {
                 Vec::new()
             });
             let _ = this.update(cx, |this, cx| {
-                this.commit_files.insert(hash, Some(Arc::new(files)));
+                if let Some(chat) = this.mode.chat_mut() {
+                    chat.commit_files.insert(hash, Some(Arc::new(files)));
+                }
                 this.rebuild(message_start, cx);
             });
         })
@@ -842,6 +855,33 @@ mod tests {
                 let next = view.read_work();
                 assert_eq!(next.paths, ["/p/b.rs"], "the first turn is not read again");
                 assert_eq!(next.commit, Some(Some("abc1234".into())));
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn a_mono_transcript_reports_its_edits_too(cx: &mut TestAppContext) {
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|_| TranscriptView::new())
+            })
+            .unwrap()
+        });
+        let mut call = ToolCall::new("/p/a.rs", "Edit");
+        call.input = serde_json::json!({ "file_path": "/p/a.rs" }).to_string();
+        call.state = ToolState::Completed;
+        window
+            .update(cx, |view, _, cx| {
+                view.mono_mode("cat", 0xe86b5f, "MonoCat", super::super::cards::stub());
+                view.patch(
+                    0,
+                    vec![
+                        row("user", "Edit".into()),
+                        row("tool", serde_json::to_string(&call).unwrap()),
+                    ],
+                    cx,
+                );
+                assert_eq!(view.read_work().paths, ["/p/a.rs"]);
             })
             .unwrap();
     }

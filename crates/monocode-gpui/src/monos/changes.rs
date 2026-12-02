@@ -222,18 +222,18 @@ impl Monos {
     pub(super) fn ensure_changes_summary(&mut self, mono: &Mono, cx: &mut Context<Self>) {
         let chat = self.chats.get(&mono.id).map(|v| v.read(cx));
         let source = Source {
-            session: chat.as_ref().map(|v| v.summary.id).or(mono.session_id),
+            session: chat.as_ref().map(|v| v.summary().id).or(mono.session_id),
             cwd: chat
                 .as_ref()
                 .map(|v| {
-                    v.settings
+                    v.settings()
                         .worktree_cwd
                         .as_ref()
-                        .unwrap_or(&v.summary.cwd)
+                        .unwrap_or(&v.summary().cwd)
                         .clone()
                 })
                 .unwrap_or_else(|| mono.projects.first().cloned().unwrap_or_default()),
-            updated: chat.as_ref().map_or(0, |v| v.summary.updated_at),
+            updated: chat.as_ref().map_or(0, |v| v.summary().updated_at),
             projects: mono.projects.clone(),
         };
         let summary = self
@@ -380,7 +380,7 @@ impl Monos {
             let git = cx.new(|cx| crate::git_status::ProjectGit::new(root, cx));
             let provider = self
                 .chat()
-                .map(|v| Kind::from_id(&v.read(cx).summary.provider))
+                .map(|v| Kind::from_id(&v.read(cx).summary().provider))
                 .unwrap_or(Kind::Codex);
             let changes = cx.new(|cx| {
                 let mut view = crate::changes::Changes::new(git.clone(), window, cx);

@@ -631,7 +631,8 @@ mod native_tests {
         cx.run_until_parked();
         let root = window.root(cx).unwrap();
         let transcript = root.read_with(cx, |v, _| v.transcript.clone());
-        let (passes, rendered) = transcript.read_with(cx, |t, _| (t.render_passes, t.rendered));
+        let (passes, rendered) =
+            transcript.read_with(cx, |t, _| (t.render_passes(), t.rendered_count()));
         assert!(
             rendered > 0 && rendered < 100,
             "expected viewport-sized work, rendered {rendered} rows"
@@ -645,19 +646,18 @@ mod native_tests {
             .unwrap();
         cx.run_until_parked();
         assert_eq!(
-            transcript.read_with(cx, |t, _| t.render_passes),
+            transcript.read_with(cx, |t, _| t.render_passes()),
             passes,
             "typing must not rerender the transcript entity"
         );
         window
             .update(cx, |v, _, cx| {
                 v.transcript.update(cx, |t, cx| {
-                    t.list.pause_following_tail();
-                    t.list.scroll_to(ListOffset {
+                    t.pause_and_scroll_to_for_test(ListOffset {
                         item_ix: 5000,
                         offset_in_item: px(7.),
                     });
-                    let anchor = t.list.logical_scroll_top();
+                    let anchor = t.logical_scroll_top_for_test();
                     t.patch(
                         9999,
                         vec![Row {
@@ -669,9 +669,9 @@ mod native_tests {
                         }],
                         cx,
                     );
-                    assert_eq!(t.list.logical_scroll_top().item_ix, anchor.item_ix);
+                    assert_eq!(t.logical_scroll_top_for_test().item_ix, anchor.item_ix);
                     assert_eq!(
-                        t.list.logical_scroll_top().offset_in_item,
+                        t.logical_scroll_top_for_test().offset_in_item,
                         anchor.offset_in_item
                     );
                 });

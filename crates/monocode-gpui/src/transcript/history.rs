@@ -153,7 +153,7 @@ impl TranscriptView {
         // the long-lived conversation or parse its Markdown synchronously.
         let rows = self.source[start..previous].to_vec();
         let generation = self.history_generation;
-        let mono = self.mono;
+        let mono = self.mode.is_mono();
         let work = cx
             .background_executor()
             .spawn(async move { prepare_parsers(&rows, start, mono) });
@@ -187,7 +187,7 @@ impl TranscriptView {
         self.history_loading = true;
         self.list.pause_following_tail();
         let generation = self.history_generation;
-        let mono = self.mono;
+        let mono = self.mode.is_mono();
         let work = cx.background_executor().spawn(async move {
             let page = pager(before, all)?;
             let parsers = prepare_parsers(&page.rows, 0, mono);
@@ -278,33 +278,40 @@ impl TranscriptView {
         pair(&mut self.search_match, f);
         self.copied_response.rekey(|turn| f(*turn));
         pair(&mut self.hovered_action, f);
-        pair(&mut self.target_action, f);
-        self.prompt_rise = self
-            .prompt_rise
-            .take()
-            .and_then(|(anchor, born)| Some((anchor.renumbered(f)?, born)));
         self.copied.rekey(|copied| match *copied {
             Copied::Prompt(at) => f(at).map(Copied::Prompt),
             Copied::Fence(key) => key.renumbered(f).map(Copied::Fence),
         });
         self.phase_toggle = self.phase_toggle.and_then(f);
-        self.anchor_turn = self.anchor_turn.and_then(|anchor| anchor.renumbered(f));
-        self.introduced_prompt = self.introduced_prompt.and_then(f);
         self.live_start = f(self.live_start).unwrap_or(0);
-        if let Some(burst) = &mut self.burst {
-            match f(burst.prompt) {
-                Some(prompt) => burst.prompt = prompt,
-                None => self.burst = None,
+        self.outline.renumber(f);
+        match &mut self.mode {
+            Mode::Chat(chat) => {
+                pair(&mut chat.target_action, f);
+                chat.prompt_rise = chat
+                    .prompt_rise
+                    .take()
+                    .and_then(|(anchor, born)| Some((anchor.renumbered(f)?, born)));
+                chat.anchor_turn = chat.anchor_turn.and_then(|anchor| anchor.renumbered(f));
+                chat.introduced_prompt = chat.introduced_prompt.and_then(f);
+                if let Some(burst) = &mut chat.burst {
+                    match f(burst.prompt) {
+                        Some(prompt) => burst.prompt = prompt,
+                        None => chat.burst = None,
+                    }
+                }
             }
+            Mode::Mono(mono) => {
+                mono.groups.get_mut().clear();
+            }
+            Mode::Document(_) | Mode::Activity(_) => {}
         }
-        self.mono_groups.get_mut().clear();
         self.hover_rows.clear();
         self.hovered_turn = None;
         self.hovered_prompt = None;
         self.hovered_prompt_actions = None;
         self.phase_layouts.clear();
         self.selection.clear();
-        self.outline.renumber(f);
     }
     /// Forget older pages; the next history numbers rows from the window again.
     fn drop_older_history(&mut self) {
@@ -327,7 +334,7 @@ impl TranscriptView {
     }
 
     pub(crate) fn replace_history(&mut self, rows: Vec<Row>, cx: &mut Context<Self>) {
-        self.replace_prepared_history(PreparedHistory::new(rows, self.mono), cx);
+        self.replace_prepared_history(PreparedHistory::new(rows, self.mode.is_mono()), cx);
     }
     fn replace_prepared_history(&mut self, history: PreparedHistory, cx: &mut Context<Self>) {
         let len = history.rows.len();
@@ -338,13 +345,21 @@ impl TranscriptView {
         self.history_requested = false;
         self.history_search = None;
         self.history_jump = None;
-        self.mono_groups.get_mut().clear();
         self.active_provider_turn_id = None;
         self.search_match = None;
-        self.anchor_turn = None;
-        self.prompt_rise = None;
-        self.prompt_rise_pending = false;
-        self.introduced_prompt = None;
+        self.outline = Default::default();
+        match &mut self.mode {
+            Mode::Chat(chat) => {
+                chat.anchor_turn = None;
+                chat.prompt_rise = None;
+                chat.prompt_rise_pending = false;
+                chat.introduced_prompt = None;
+            }
+            Mode::Mono(mono) => {
+                mono.groups.get_mut().clear();
+            }
+            Mode::Document(_) | Mode::Activity(_) => {}
+        }
         self.turns.retain(|&start, _| start < len);
         self.indexed.replaced(len);
         self.agent_panels.retain_sources(len);
@@ -362,7 +377,6 @@ impl TranscriptView {
         self.hovered_turn = None;
         self.hovered_prompt = None;
         self.hovered_prompt_actions = None;
-        self.outline = Default::default();
         self.reflow = Default::default();
         self.follow = Default::default();
         self.history_generation = self.history_generation.wrapping_add(1);
@@ -390,13 +404,17 @@ impl TranscriptView {
             )
     }
     pub(crate) fn suspend_history(&mut self, cx: &mut Context<Self>) -> bool {
+        let mode_busy = match &self.mode {
+            Mode::Chat(chat) => chat.target_action.is_some(),
+            Mode::Mono(mono) => !mono.pending.is_empty(),
+            Mode::Document(_) | Mode::Activity(_) => false,
+        };
         if self.visible
             || self.streaming
             || self.history_position.is_some()
-            || !self.pending.is_empty()
+            || mode_busy
             || self.saved_draft.is_some()
             || !self.indexed.note_pending.is_empty()
-            || self.target_action.is_some()
         {
             return false;
         }
@@ -422,8 +440,15 @@ impl TranscriptView {
         self.history_search = None;
         self.history_jump = None;
         self.indexed.release();
-        self.commit_files.clear();
-        self.mono_groups = Default::default();
+        self.outline = Default::default();
+        match &mut self.mode {
+            Mode::Chat(chat) => chat.commit_files.clear(),
+            Mode::Mono(mono) => {
+                mono.groups = Default::default();
+                mono.taken = Vec::new();
+            }
+            Mode::Document(_) | Mode::Activity(_) => {}
+        }
         self.attachment_images = Default::default();
         self.visuals.clear();
         self.visual_entrances = HashMap::new();
@@ -435,13 +460,11 @@ impl TranscriptView {
         self.measurements = Default::default();
         self.phase_layouts = HashMap::new();
         self.motions = HashMap::new();
-        self.taken = Vec::new();
         self.hover_rows = HashMap::new();
         self.hovered_turn = None;
         self.hovered_prompt = None;
         self.hovered_prompt_actions = None;
         self.action_anchors = HashMap::new();
-        self.outline = Default::default();
         self.reflow = Default::default();
         self.follow = Default::default();
         self.history_generation = self.history_generation.wrapping_add(1);
@@ -455,7 +478,7 @@ impl TranscriptView {
     }
     #[cfg(test)]
     pub(crate) fn restore_history(&mut self, rows: Vec<Row>, cx: &mut Context<Self>) {
-        self.restore_prepared_history(PreparedHistory::new(rows, self.mono), cx);
+        self.restore_prepared_history(PreparedHistory::new(rows, self.mode.is_mono()), cx);
     }
     pub(crate) fn restore_prepared_history(
         &mut self,
@@ -467,6 +490,9 @@ impl TranscriptView {
         // Reopening also handles a source that became empty in another window.
         self.source = Default::default();
         self.work.changed(0);
+        if let Some(mono) = self.mode.mono_mut() {
+            mono.groups.get_mut().clear();
+        }
         self.response_prose.clear();
         self.indexed.published.clear();
         self.source_bytes = 0;
@@ -475,7 +501,6 @@ impl TranscriptView {
         self.history_start = 0;
         self.history_loading = false;
         self.history_requested = false;
-        self.mono_groups.get_mut().clear();
         self.list.reset(1);
         self.install_prepared_history(history, cx);
         if let Some(position) = position {
@@ -1191,10 +1216,14 @@ mod tests {
                 .phase_tiles
                 .insert(1, cx.new(|_| crate::phase_tile::PhaseTile::new()));
             view.indexed.seen_steps.insert(1);
-            view.commit_files.insert("abc".into(), None);
+            view.mode
+                .chat_mut()
+                .unwrap()
+                .commit_files
+                .insert("abc".into(), None);
             assert!(view.suspend_history(cx));
             assert!(view.indexed.phase_tiles.is_empty());
-            assert!(view.commit_files.is_empty());
+            assert!(view.mode.chat().unwrap().commit_files.is_empty());
             assert!(
                 view.indexed.seen_steps.contains(&1),
                 "what the reader set stays"

@@ -71,26 +71,26 @@ impl Shell {
             return;
         };
         let conversation = view.read(cx);
-        if conversation.busy {
+        if conversation.is_busy() {
             return;
         }
         let cwd = conversation
-            .settings
+            .settings()
             .worktree_cwd
             .clone()
-            .unwrap_or_else(|| conversation.summary.cwd.clone());
+            .unwrap_or_else(|| conversation.summary().cwd.clone());
         if self.sessions.orchestration_uses_cwd(&cwd) {
             self.error = Some("An orchestration is already using this checkout.".into());
             cx.notify();
             return;
         }
-        let mut settings = conversation.settings.clone();
+        let mut settings = conversation.settings().clone();
         settings.plan = false;
         settings.orchestrator = false;
         settings.operator = false;
         settings.operator_enabled = false;
         settings.handoff = None;
-        let provider = conversation.summary.provider.clone();
+        let provider = conversation.summary().provider.clone();
         let tasks = plan
             .tasks
             .into_iter()
@@ -161,7 +161,7 @@ impl Shell {
                 .sessions
                 .view(id)
                 .map(|view| view.read(cx))
-                .filter(|view| running && !view.busy)
+                .filter(|view| running && !view.is_busy())
                 .map(|view| view.external_outcome(cx));
             if let Some((success, report)) = outcome
                 && let Some(run) = self.sessions.orchestration_mut(lead)
@@ -342,7 +342,7 @@ impl Shell {
                 self.sessions.remove_orchestration(lead);
                 if let Some(view) = self.sessions.view(lead).cloned() {
                     view.update(cx, |v, cx| {
-                        v.orchestration_plan = None;
+                        v.clear_orchestration_plan();
                         v.set_orchestration_progress(None, cx);
                         if !stopped {
                             v.send_coordinator_report(format!("The orchestration workers have finished. Summarize and verify the combined results, identify incomplete work and report the outcome to the user. Preserve their changes.\n\n{reports}"), cx);
@@ -355,7 +355,7 @@ impl Shell {
             let Some(project) = self
                 .sessions
                 .view(lead)
-                .map(|v| v.read(cx).summary.cwd.clone())
+                .map(|v| v.read(cx).summary().cwd.clone())
             else {
                 return;
             };
@@ -498,7 +498,12 @@ mod tests {
         cx.run_until_parked();
         window
             .update(cx, |shell, _, cx| {
-                assert!(shell.sessions.live_views().all(|(_, v)| !v.read(cx).busy))
+                assert!(
+                    shell
+                        .sessions
+                        .live_views()
+                        .all(|(_, v)| !v.read(cx).is_busy())
+                )
             })
             .unwrap();
     }

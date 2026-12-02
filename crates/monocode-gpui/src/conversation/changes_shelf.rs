@@ -2,10 +2,13 @@
 //! A click opens the latest turn's review card on the composer's ledge, where
 //! background tasks and queued messages sit, so it can be read without
 //! scrolling back to the reply.
-use super::*;
-use crate::motion::slide::PaneSlide;
-use crate::ui::icon;
-use crate::ui::{format_integer, tabular};
+use super::{Conversation, composer_shelf};
+use crate::{
+    motion::slide::PaneSlide,
+    theme::content,
+    ui::{format_integer, icon, tabular},
+};
+use gpui::{AnyElement, Context, MouseButton, Role, SharedString, Window, div, prelude::*, px};
 
 use std::{cell::RefCell, time::Instant};
 
@@ -13,7 +16,7 @@ const SQUARES: usize = 5;
 
 #[derive(Default)]
 pub(super) struct ChangesShelf {
-    pub open: bool,
+    open: bool,
     /// The card growing up from the composer or folding back down into it.
     slide: RefCell<Option<PaneSlide>>,
 }
@@ -56,7 +59,7 @@ impl ChangesShelf {
 impl Conversation {
     /// The turn's totals while the pill has something to show.
     fn change_totals(&self, cx: &gpui::App) -> Option<(usize, i64, i64)> {
-        if self.busy || self.is_remote() || self.settings.worktree_removed {
+        if self.turn.busy() || self.is_remote() || self.settings.worktree_removed {
             return None;
         }
         self.review.read(cx).totals()
@@ -156,16 +159,15 @@ impl Conversation {
         let Some(progress) = self.changes.progress() else {
             return div().into_any_element();
         };
-        let width = self.composer_anchor.get().map(|bounds| bounds.size.width);
+        let width = self.composer.anchor().get().map(|bounds| bounds.size.width);
         // Over a queued message or background tasks it tucks in behind them.
-        let inset = if self.follow_ups.state.messages.is_empty() && self.background.tasks.is_empty()
-        {
+        let inset = if self.follow_ups.is_empty() && self.background.is_empty() {
             px(8.)
         } else {
             px(20.)
         };
         let card_width = (width.unwrap_or_default() - inset * 2.).max(px(0.));
-        let frame = composer_shelf::frame(self.classic_layout).overflow_hidden();
+        let frame = composer_shelf::frame(self.composer.classic_layout()).overflow_hidden();
         let card = self
             .review
             .update(cx, |review, cx| review.contents(frame, cx));

@@ -1,13 +1,139 @@
-use super::*;
-use crate::ui::{icon, provider_icon};
-use gpui::App;
-use monocode_core::transcript::Role as RowRole;
+use super::{ComposerMenu, Conversation, Launch, SessionChanged};
+use crate::{
+    store::locked,
+    theme::content,
+    ui::{icon, provider_icon},
+};
+use gpui::{AnyElement, App, Context, EventEmitter, Role, Subscription, div, prelude::*, px};
 use monocode_core::{
     accounts::Profile,
+    catalog::Model,
+    provider::Kind,
+    transcript::Role as RowRole,
     usage::{self, Limit},
 };
+use std::{path::Path, sync::Arc};
 pub(crate) struct UsageResumed;
 impl EventEmitter<UsageResumed> for Conversation {}
+
+/// A handoff brief read once from the rows it was armed with, by whichever
+/// thread asks first.
+#[derive(Clone)]
+pub(super) struct HandoffBrief(
+    Arc<(
+        Vec<monocode_core::transcript::Row>,
+        std::sync::OnceLock<String>,
+    )>,
+);
+impl HandoffBrief {
+    pub(super) fn new(rows: Vec<monocode_core::transcript::Row>) -> Self {
+        Self(Arc::new((rows, std::sync::OnceLock::new())))
+    }
+    pub(super) fn text(&self) -> &str {
+        let (rows, text) = &*self.0;
+        text.get_or_init(|| monocode_core::response::handoff(rows))
+    }
+    pub(super) fn is(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct State {
+    catalog: Vec<Model>,
+    catalog_epoch: u64,
+    switching: bool,
+    _usage: Option<Subscription>,
+    _tick: Option<Subscription>,
+    _limited_watch: Option<crate::accounts::LimitedWatch>,
+    last_usage_reset_label: Option<String>,
+    /// The armed handoff's brief, while it is still being read.
+    handoff_brief: Option<HandoffBrief>,
+}
+impl State {
+    pub(super) fn new(usage: Option<Subscription>, tick: Option<Subscription>) -> Self {
+        Self {
+            _usage: usage,
+            _tick: tick,
+            ..Default::default()
+        }
+    }
+    pub(super) fn is_switching(&self) -> bool {
+        self.switching
+    }
+    pub(super) fn catalog(&self) -> &[Model] {
+        &self.catalog
+    }
+    pub(super) fn bump_catalog_epoch(&mut self) -> u64 {
+        self.catalog_epoch += 1;
+        self.catalog_epoch
+    }
+    pub(super) fn apply_catalog(&mut self, epoch: u64, models: Vec<Model>) -> bool {
+        if self.catalog_epoch == epoch {
+            self.catalog = models;
+            true
+        } else {
+            false
+        }
+    }
+    pub(super) fn default_model_id(&self) -> Option<String> {
+        self.catalog
+            .iter()
+            .find(|m| m.default)
+            .or_else(|| self.catalog.first())
+            .map(|m| m.id.clone())
+    }
+    pub(super) fn find_model(&self, id: Option<&str>) -> Option<&Model> {
+        match id {
+            Some(id) => self.catalog.iter().find(|m| m.id == id),
+            None => self
+                .catalog
+                .iter()
+                .find(|m| m.default)
+                .or_else(|| self.catalog.first()),
+        }
+    }
+    pub(super) fn clear_catalog(&mut self) {
+        self.catalog.clear();
+    }
+    pub(super) fn take_handoff_brief(&mut self) -> Option<HandoffBrief> {
+        self.handoff_brief.take()
+    }
+    pub(super) fn arm_handoff_brief(&mut self, brief: HandoffBrief) {
+        self.handoff_brief = Some(brief);
+    }
+    pub(super) fn finish_handoff_brief(&mut self, brief: &HandoffBrief) -> bool {
+        if self
+            .handoff_brief
+            .as_ref()
+            .is_some_and(|pending| pending.is(brief))
+        {
+            self.handoff_brief = None;
+            true
+        } else {
+            false
+        }
+    }
+    pub(super) fn clear_handoff_brief(&mut self) {
+        self.handoff_brief = None;
+    }
+    #[cfg(test)]
+    pub(super) fn set_switching_for_test(&mut self, switching: bool) {
+        self.switching = switching;
+    }
+    #[cfg(test)]
+    pub(super) fn set_catalog_for_test(&mut self, catalog: Vec<Model>) {
+        self.catalog = catalog;
+    }
+    #[cfg(test)]
+    pub(super) fn push_catalog_for_test(&mut self, model: Model) {
+        self.catalog.push(model);
+    }
+    #[cfg(test)]
+    pub(super) fn has_handoff_brief_for_test(&self) -> bool {
+        self.handoff_brief.is_some()
+    }
+}
 impl Conversation {
     /// Update notifications refresh the account-specific picker after a CLI update.
     pub(crate) fn refresh_models_after_harness_update(&mut self, cx: &mut Context<Self>) {
@@ -22,10 +148,10 @@ impl Conversation {
     pub(super) fn auth_notice(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let kind = Kind::from_id(&self.summary.provider);
         let action = monocode_core::accounts::AuthAction::SignIn;
-        if self.busy || monocode_core::accounts::login_arguments(kind, action).is_none() {
+        if self.turn.busy() || monocode_core::accounts::login_arguments(kind, action).is_none() {
             return None;
         }
-        let status = self.status.to_ascii_lowercase();
+        let status = self.turn.status().to_ascii_lowercase();
         if ![
             "not signed in",
             "not authenticated",
@@ -83,31 +209,31 @@ impl Conversation {
     }
     pub(super) fn sync_usage_watch(&mut self, cx: &mut App) {
         if self.settings.usage_limit.is_some() {
-            if self._limited_watch.is_none() {
-                self._limited_watch = crate::accounts::get(cx)
+            if self.accounts._limited_watch.is_none() {
+                self.accounts._limited_watch = crate::accounts::get(cx)
                     .map(|center| center.update(cx, |center, cx| center.watch_limited(cx)));
             }
             let now = monocode_core::time::now_ms() as i64;
-            self.last_usage_reset_label = self
+            self.accounts.last_usage_reset_label = self
                 .settings
                 .usage_limit
                 .as_ref()
                 .and_then(|l| usage_reset_label(l, now));
         } else {
-            self._limited_watch = None;
-            self.last_usage_reset_label = None;
+            self.accounts._limited_watch = None;
+            self.accounts.last_usage_reset_label = None;
         }
     }
     pub(crate) fn account_model(&self) -> Option<&str> {
-        self.model.as_deref().or(self.resolved_model.as_deref())
+        self.composer.active_model()
     }
     pub(crate) fn set_blank_account(&mut self, profile: Profile, cx: &mut Context<Self>) {
-        if self.busy || self.summary.has_messages {
+        if self.turn.busy() || self.summary.has_messages {
             return;
         }
         self.settings.account = profile;
-        self.catalog.clear();
-        self.resolved_model = None;
+        self.accounts.catalog.clear();
+        self.composer.set_resolved_model(None);
         self.refresh_catalog(cx);
         self.save_settings(cx);
         cx.emit(SessionChanged);
@@ -118,7 +244,7 @@ impl Conversation {
             .settings
             .usage_limit
             .clone()
-            .or_else(|| Limit::from_error(&self.status))
+            .or_else(|| Limit::from_error(self.turn.status()))
         {
             if let Some(pending) = &mut self.settings.pending_provider_switch {
                 pending.skip_outgoing_recap = true;
@@ -126,7 +252,7 @@ impl Conversation {
             self.settings.usage_limit = Some(limit);
             self.sync_usage_watch(cx);
             self.save_settings(cx);
-            self.follow_ups.state.paused = true;
+            self.follow_ups.pause();
             self.save_follow_ups(cx);
             let kind = Kind::from_id(&self.summary.provider);
             if let Some(center) = crate::accounts::get(cx) {
@@ -147,7 +273,7 @@ impl Conversation {
         self.settings
             .usage_limit
             .clone()
-            .or_else(|| Limit::from_error(&self.status))
+            .or_else(|| Limit::from_error(self.turn.status()))
             .or_else(|| {
                 let rows = self.transcript.read(cx).source_rows();
                 let last = rows.last()?;
@@ -161,8 +287,8 @@ impl Conversation {
     }
     pub(super) fn tick_usage(&mut self, cx: &mut Context<Self>) {
         let Some(limit) = self.settings.usage_limit.clone() else {
-            self._limited_watch = None;
-            self.last_usage_reset_label = None;
+            self.accounts._limited_watch = None;
+            self.accounts.last_usage_reset_label = None;
             return;
         };
         let mut changed = false;
@@ -194,7 +320,7 @@ impl Conversation {
             .settings
             .usage_limit
             .as_ref()
-            .is_some_and(|l| l.resume_due(now, self.busy))
+            .is_some_and(|l| l.resume_due(now, self.turn.busy()))
         {
             self.resume_usage(cx);
             return;
@@ -204,8 +330,8 @@ impl Conversation {
             .usage_limit
             .as_ref()
             .and_then(|l| usage_reset_label(l, now));
-        if changed || label != self.last_usage_reset_label {
-            self.last_usage_reset_label = label;
+        if changed || label != self.accounts.last_usage_reset_label {
+            self.accounts.last_usage_reset_label = label;
             cx.notify();
         }
     }
@@ -214,17 +340,17 @@ impl Conversation {
             self.defer_history_action(|this, cx| this.resume_usage(cx), cx);
             return;
         }
-        if self.busy
-            || self.stopping
-            || self.account_switching
+        if self.turn.busy()
+            || self.turn.stopping()
+            || self.accounts.switching
             || self.settings.usage_limit.take().is_none()
         {
             return;
         }
         self.sync_usage_watch(cx);
-        self.status = "Ready".into();
+        self.turn.set_status("Ready");
         self.save_settings(cx);
-        if self.mono.is_some() {
+        if self.mono.is_active() {
             cx.emit(UsageResumed);
             cx.emit(SessionChanged);
             cx.notify();
@@ -239,18 +365,15 @@ impl Conversation {
         cx.notify();
     }
     pub(super) fn recover_usage_after_model_change(&mut self, cx: &mut Context<Self>) {
-        if self.busy || self.stopping || self.settings.usage_limit.take().is_none() {
+        if self.turn.busy() || self.turn.stopping() || self.settings.usage_limit.take().is_none() {
             return;
         }
         self.sync_usage_watch(cx);
-        self.status = "Ready".into();
-        self.follow_ups.state.paused = false;
-        for message in &mut self.follow_ups.state.messages {
-            message.error = None;
-        }
+        self.turn.set_status("Ready");
+        self.follow_ups.resume_and_clear_errors();
         self.save_settings(cx);
         self.save_follow_ups(cx);
-        if self.mono.is_some() {
+        if self.mono.is_active() {
             cx.emit(UsageResumed);
         }
         cx.emit(SessionChanged);
@@ -267,9 +390,9 @@ impl Conversation {
             self.defer_history_action(move |this, cx| this.switch_account(profile, cx), cx);
             return;
         }
-        if self.busy
-            || self.stopping
-            || self.account_switching
+        if self.turn.busy()
+            || self.turn.stopping()
+            || self.accounts.switching
             || self.settings.account.id == profile.id
         {
             return;
@@ -285,9 +408,9 @@ impl Conversation {
         let thread = self.summary.provider_id.clone();
         let expected = thread.clone();
         let kind = Kind::from_id(&self.summary.provider);
-        let can_transfer = !(kind == Kind::Codex && self.mono.is_some());
+        let can_transfer = !(kind == Kind::Codex && self.mono.is_active());
         let to = profile.clone();
-        self.account_switching = true;
+        self.accounts.switching = true;
         let work = cx.background_executor().spawn(async move {
             thread
                 .as_ref()
@@ -297,8 +420,8 @@ impl Conversation {
         cx.spawn(async move |this, cx| {
             let carried = work.await;
             let _ = this.update(cx, |this, cx| {
-                this.account_switching = false;
-                if this.busy
+                this.accounts.switching = false;
+                if this.turn.busy()
                     || (limited && this.settings.usage_limit.is_none())
                     || this.settings.account.id != old
                     || this.summary.provider_id != expected
@@ -331,7 +454,7 @@ impl Conversation {
                     );
                 }
                 this.settings.account = profile;
-                this.catalog.clear();
+                this.accounts.catalog.clear();
                 this.refresh_catalog(cx);
                 this.save_settings(cx);
                 if limited {
@@ -347,14 +470,13 @@ impl Conversation {
     }
     pub(crate) fn account_unavailable(&mut self, cx: &mut Context<Self>) {
         self.stop_if_busy(cx);
-        self.follow_ups.state.paused = true;
-        self.follow_ups.requested = None;
+        self.follow_ups.pause_and_clear_requested();
         self.save_follow_ups(cx);
-        self.catalog_epoch += 1;
-        self.catalog.clear();
-        self.status =
-            "This provider account is no longer signed in. Choose another account to continue."
-                .into();
+        self.accounts.catalog_epoch += 1;
+        self.accounts.catalog.clear();
+        self.turn.set_status(
+            "This provider account is no longer signed in. Choose another account to continue.",
+        );
         cx.notify();
     }
     pub(crate) fn account_authenticated(&mut self, cx: &mut Context<Self>) {
@@ -367,7 +489,7 @@ impl Conversation {
         let now = monocode_core::time::now_ms() as i64;
         let waiting = limit.waiting(now);
         let armed = limit.resume_at_reset;
-        let switching = self.account_switching;
+        let switching = self.accounts.switching;
         let kind = Kind::from_id(&self.summary.provider);
         let reset = usage_reset_label(limit, now);
         let mut controls = div()
@@ -425,7 +547,7 @@ impl Conversation {
                         .text_color(content(1.))
                         .bg(content(0.1))
                 })
-                .child(self.account_anchor.probe())
+                .child(self.composer.account_anchor().probe())
                 .child(if switching {
                     "Switching…"
                 } else if mono {
@@ -648,7 +770,11 @@ pub(super) fn usage_reset_label(limit: &Limit, now: i64) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Conversation, UsageResumed};
+    use crate::store::{Database, locked};
+    use gpui::{prelude::*, px};
+    use monocode_core::{provider::Kind, usage::Limit};
+    use std::{path::Path, sync::Arc};
 
     #[gpui::test]
     fn account_recovery_uses_the_terminal_limit_without_reviving_an_older_failure(
@@ -707,10 +833,10 @@ mod tests {
             .unwrap();
         let view = cx.new(|cx| Conversation::new(summary, store, cx));
         view.update(cx, |view, cx| {
-            view.status = "rate_limit".into();
+            view.turn.set_status("rate_limit");
             view.detect_usage_limit(cx);
             assert!(view.settings.usage_limit.is_some());
-            assert!(view.follow_ups.state.paused);
+            assert!(view.follow_ups.paused_for_test());
             let reported = Limit {
                 resets_at: Some(monocode_core::time::now_ms() as i64 + 3_600_000),
                 resume_at_reset: false,
@@ -742,8 +868,8 @@ mod tests {
             cx.open_window(Default::default(), |_, cx| {
                 cx.new(|cx| {
                     let mut view = Conversation::new(summary, store, cx);
-                    view.loaded = true;
-                    view.status = "Claude Code reached its usage limit.".into();
+                    view.turn.set_loaded(true);
+                    view.turn.set_status("Claude Code reached its usage limit.");
                     view.settings.usage_limit = Some(Limit {
                         resets_at: Some(monocode_core::time::now_ms() as i64 + 3_600_000),
                         resume_at_reset: false,
@@ -842,15 +968,17 @@ mod tests {
         let view = cx.new(|cx| Conversation::new(summary, store.clone(), cx));
         cx.run_until_parked();
         view.update(cx, |v, cx| {
-            v.mono = Some(monocode_core::agent::MonoContext {
-                mono: Default::default(),
-                root: "/fixture".into(),
-                executable: "/fixture/binary".into(),
-            });
-            v.status = "Usage limit reached: Fixture subscription exhausted".into();
+            v.mono
+                .set_context_for_test(Some(monocode_core::agent::MonoContext {
+                    mono: Default::default(),
+                    root: "/fixture".into(),
+                    executable: "/fixture/binary".into(),
+                }));
+            v.turn
+                .set_status("Usage limit reached: Fixture subscription exhausted");
             v.detect_usage_limit(cx);
             assert!(v.settings.usage_limit.is_some());
-            assert!(v.follow_ups.state.paused);
+            assert!(v.follow_ups.paused_for_test());
         });
         cx.run_until_parked();
         assert!(

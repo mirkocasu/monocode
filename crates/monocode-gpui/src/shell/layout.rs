@@ -868,7 +868,7 @@ impl Shell {
             .sessions
             .live_views()
             .map(|(id, session)| {
-                let summary = &session.read(cx).summary;
+                let summary = session.read(cx).summary();
                 let info = SessionInfo {
                     title: summary.title.clone().into(),
                     provider: summary.provider.clone(),

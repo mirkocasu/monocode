@@ -1,6 +1,17 @@
 //! Background session names never join or rewrite the user's provider history.
-use super::*;
-use monocode_core::session_title::{TextModel, display_title};
+use super::{Conversation, SessionChanged};
+use gpui::Context;
+use monocode_core::{
+    provider::Kind,
+    session_title::{TextModel, display_title},
+};
+use std::{
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 /// The title a session is created with and keeps until it is named.
 pub(super) fn placeholder(kind: Kind) -> String {
@@ -50,12 +61,10 @@ impl Conversation {
         cx.notify();
     }
     pub(super) fn cancel_title_generation(&mut self) {
-        if let Some(cancel) = self.title_cancel.take() {
-            cancel.store(true, Ordering::Relaxed);
-        }
+        self.turn.cancel_title();
     }
     pub(super) fn generate_title(&mut self, message: &str, cx: &mut Context<Self>) {
-        if self.summary.has_messages || self.mono.is_some() || !self.untitled() {
+        if self.summary.has_messages || self.mono.is_active() || !self.untitled() {
             return;
         }
         self.cancel_title_generation();
@@ -72,7 +81,7 @@ impl Conversation {
         }
         self.summary.title = seed.clone();
         let cancel = Arc::new(AtomicBool::new(false));
-        self.title_cancel = Some(cancel.clone());
+        self.turn.set_title_cancel(cancel.clone());
         let text = self.background_text_model(cx);
         let cwd = self.execution_cwd().to_owned();
         let message = message.to_owned();
@@ -168,7 +177,17 @@ impl Conversation {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::Conversation;
+    use crate::store::{Database, locked};
+    use gpui::prelude::*;
+    use monocode_core::session_title::display_title;
+    use std::{
+        path::Path,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+    };
     #[test]
     fn presentation_removes_only_the_sessions_own_canonical_provider_prefix() {
         assert_eq!(display_title("codex · Fix sidebar", "codex"), "Fix sidebar");
@@ -209,7 +228,7 @@ mod tests {
         view.update(cx, |v, cx| {
             assert_eq!(v.summary.title, "Improve session filtering");
             let cancelled = Arc::new(AtomicBool::new(false));
-            v.title_cancel = Some(cancelled.clone());
+            v.turn.set_title_cancel(cancelled.clone());
             v.rename("My session name".into(), cx);
             assert!(cancelled.load(Ordering::Relaxed));
             v.apply_generated_title(

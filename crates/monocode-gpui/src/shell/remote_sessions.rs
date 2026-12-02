@@ -112,17 +112,7 @@ impl Shell {
                             }
                             if let Some(view) = this.sessions.view(id).cloned() {
                                 view.update(cx, |view, cx| {
-                                    if !view.busy {
-                                        if view.summary != summary {
-                                            view.summary = summary.clone();
-                                            cx.notify();
-                                        }
-                                    } else if view.summary.title != summary.title {
-                                        // A running turn owns the rest; a host title is metadata.
-                                        view.summary.title = summary.title.clone();
-                                        cx.emit(crate::conversation::SessionChanged);
-                                        cx.notify();
-                                    }
+                                    view.apply_remote_summary(summary.clone(), cx);
                                 });
                             }
                             let prev_summary = this.sessions.summary(id).cloned();
@@ -149,7 +139,7 @@ impl Shell {
                         // it is one of the project that failed.
                         if let Some(id) = this.active_session()
                             && let Some(view) = this.sessions.view(id).cloned()
-                            && view.read(cx).summary.cwd == failed_project
+                            && view.read(cx).summary().cwd == failed_project
                         {
                             view.update(cx, |view, cx| view.remote_connection_error(&error, cx));
                         }

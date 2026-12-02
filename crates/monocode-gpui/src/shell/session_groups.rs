@@ -625,7 +625,7 @@ impl Shell {
                         summary.pinned = pinned;
                     }
                     if let Some(view) = self.sessions.view(*id).cloned() {
-                        view.update(cx, |s, _| s.summary.pinned = pinned);
+                        view.update(cx, |s, _| s.set_pinned(pinned));
                     }
                 }
                 self.remote_write("pin the session", cx, move |s| s.set_pinned(&ids, pinned));
@@ -1800,7 +1800,7 @@ impl Shell {
             summary.work_item = item.clone();
         }
         if let Some(session) = self.sessions.view(id).cloned() {
-            session.update(cx, |s, _| s.summary.work_item = item.clone());
+            session.update(cx, |s, _| s.set_work_item(item.clone()));
         }
         if self
             .sessions
@@ -2000,8 +2000,8 @@ mod tests {
             .update(cx, |shell, _, cx| {
                 for id in [a, b] {
                     shell.sessions[&id].update(cx, |session, _| {
-                        session.summary.cwd = shell.workspace.project.clone();
-                        session.summary.has_messages = true;
+                        session.summary_mut().cwd = shell.workspace.project.clone();
+                        session.summary_mut().has_messages = true;
                     });
                 }
                 shell.invalidate_chrome(cx);
@@ -2029,7 +2029,7 @@ mod tests {
                     ids.push(summary.id);
                     shell.add(summary, cx);
                     shell.sessions[ids.last().unwrap()]
-                        .update(cx, |chat, _| chat.summary.has_messages = true);
+                        .update(cx, |chat, _| chat.summary_mut().has_messages = true);
                 }
                 let (plain, child) = (ids[0], ids[1]);
                 shell.groups.insert(
@@ -2204,8 +2204,8 @@ mod tests {
         cx.run_until_parked();
         window
             .update(cx, |shell, _, cx| {
-                assert!(shell.sessions[&a].read(cx).summary.pinned);
-                assert!(shell.sessions[&b].read(cx).summary.pinned);
+                assert!(shell.sessions[&a].read(cx).summary().pinned);
+                assert!(shell.sessions[&b].read(cx).summary().pinned);
                 let stored = locked(&shell.store).unwrap().sessions().unwrap();
                 assert!(stored.iter().all(|s| s.pinned));
             })
@@ -2312,7 +2312,7 @@ mod tests {
         cx.run_until_parked();
         window
             .update(cx, |shell, w, cx| {
-                assert_eq!(shell.sessions[&a].read(cx).summary.title, "First name");
+                assert_eq!(shell.sessions[&a].read(cx).summary().title, "First name");
                 let saved = locked(&shell.store).unwrap().sessions().unwrap();
                 assert_eq!(
                     saved.iter().find(|s| s.id == a).unwrap().title,
@@ -2333,7 +2333,7 @@ mod tests {
         window
             .update(cx, |shell, _, cx| {
                 assert!(shell.renaming.is_none());
-                assert_eq!(shell.sessions[&a].read(cx).summary.title, "First name");
+                assert_eq!(shell.sessions[&a].read(cx).summary().title, "First name");
             })
             .unwrap();
     }

@@ -57,7 +57,7 @@ impl Floating {
             return;
         }
         if let Some(chat) = self.owner.read(cx).chats.get(&self.selected) {
-            window.focus(&chat.read(cx).input.focus_handle(cx), cx);
+            window.focus(&chat.read(cx).input().focus_handle(cx), cx);
             self.focused = Some(self.selected.clone());
         }
     }
@@ -307,7 +307,7 @@ impl gpui::Render for Floating {
         let mono = owner.roster.get(&self.selected).cloned();
         let failure = owner.error.clone();
         let state = MonoStatus::of(chat.as_ref(), cx);
-        let busy = chat.as_ref().is_some_and(|c| c.read(cx).busy);
+        let busy = chat.as_ref().is_some_and(|c| c.read(cx).is_busy());
         let light = is_light();
         div()
             .id("floating-mono")
@@ -385,7 +385,7 @@ impl Monos {
         let mut ids = self
             .chat()
             .into_iter()
-            .map(|chat| chat.read(cx).summary.id)
+            .map(|chat| chat.read(cx).summary().id)
             .collect::<Vec<_>>();
         for window in &self.floating {
             if let Some(window) = window.downcast::<Floating>()
@@ -393,7 +393,7 @@ impl Monos {
                 && view.shown
                 && let Some(chat) = self.chats.get(&view.selected)
             {
-                ids.push(chat.read(cx).summary.id);
+                ids.push(chat.read(cx).summary().id);
             }
         }
         ids

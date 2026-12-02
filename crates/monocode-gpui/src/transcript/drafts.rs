@@ -7,15 +7,19 @@ impl TranscriptView {
     /// Saving a new draft is a user submission, even though no provider starts.
     /// Cold restores and persistence updates use set_saved_draft without replay.
     pub(crate) fn introduce_saved_draft(&mut self, draft: Draft, cx: &mut Context<Self>) {
-        if !self.mono {
+        if !self.mode.is_mono() {
             self.follow = Follow::default();
         }
-        if self.anchor_prompts && !self.mono {
-            self.anchor_turn = Some(PromptAnchor::Draft);
+        let visible = self.visible;
+        let reduce_motion = cx.reduce_motion();
+        if let Some(chat) = self.mode.chat_mut()
+            && chat.anchor_prompts
+        {
+            chat.anchor_turn = Some(PromptAnchor::Draft);
             self.show_jump = false;
-            if self.visible && self.chat_layout && !cx.reduce_motion() {
-                self.prompt_rise = Some((PromptAnchor::Draft, Instant::now()));
-                self.prompt_rise_pending = true;
+            if visible && chat.chat_layout && !reduce_motion {
+                chat.prompt_rise = Some((PromptAnchor::Draft, Instant::now()));
+                chat.prompt_rise_pending = true;
             }
         }
         self.list.set_follow_mode(FollowMode::Tail);
@@ -28,14 +32,17 @@ impl TranscriptView {
             return;
         }
         self.saved_draft = draft;
-        if self.saved_draft.is_none() && self.anchor_turn == Some(PromptAnchor::Draft) {
-            self.anchor_turn = self
+        if self.saved_draft.is_none()
+            && let Some(chat) = self.mode.chat_mut()
+            && chat.anchor_turn == Some(PromptAnchor::Draft)
+        {
+            chat.anchor_turn = self
                 .source
                 .iter()
                 .rposition(|row| row.is_prompt())
                 .map(PromptAnchor::Prompt);
-            self.prompt_rise = None;
-            self.prompt_rise_pending = false;
+            chat.prompt_rise = None;
+            chat.prompt_rise_pending = false;
         }
         if self.source.is_empty() {
             self.rows.clear();
@@ -70,7 +77,8 @@ impl TranscriptView {
             return div().into_any_element();
         };
         let (mut rise, mut opacity) = (0., 1.);
-        if let Some((PromptAnchor::Draft, born)) = self.prompt_rise
+        if let Some((PromptAnchor::Draft, born)) =
+            self.mode.chat().and_then(|chat| chat.prompt_rise)
             && !cx.reduce_motion()
         {
             let elapsed = born.elapsed().as_secs_f32();
@@ -306,11 +314,11 @@ mod tests {
                         "saving a draft must not start a provider turn"
                     );
                     assert_eq!(
-                        view.prompt_rise.map(|(at, _)| at),
+                        view.mode.chat().unwrap().prompt_rise.map(|(at, _)| at),
                         Some(PromptAnchor::Draft)
                     );
                     // Measure the final position independently of animation timing.
-                    view.prompt_rise = None;
+                    view.mode.chat_mut().unwrap().prompt_rise = None;
                 })
                 .unwrap();
             cx.refresh().unwrap();
@@ -346,9 +354,15 @@ mod tests {
                     assert_anchor(view);
                     view.visible(false, cx);
                     view.visible(true, cx);
-                    assert_eq!(view.anchor_turn, Some(PromptAnchor::Draft));
+                    assert_eq!(
+                        view.mode.chat().unwrap().anchor_turn,
+                        Some(PromptAnchor::Draft)
+                    );
                     view.set_saved_draft(None, cx);
-                    assert_ne!(view.anchor_turn, Some(PromptAnchor::Draft));
+                    assert_ne!(
+                        view.mode.chat().unwrap().anchor_turn,
+                        Some(PromptAnchor::Draft)
+                    );
                     assert_eq!(view.source.len(), if history { 2 } else { 0 });
                 })
                 .unwrap();
@@ -369,8 +383,8 @@ mod tests {
                 }),
                 cx,
             );
-            assert!(view.anchor_turn.is_none());
-            assert!(view.prompt_rise.is_none());
+            assert!(view.mode.chat().unwrap().anchor_turn.is_none());
+            assert!(view.mode.chat().unwrap().prompt_rise.is_none());
             view.set_saved_draft(None, cx);
             view.apply_preferences(
                 &crate::settings::Preferences::from(monocode_core::prefs_schema::Preferences {
@@ -387,8 +401,8 @@ mod tests {
                 },
                 cx,
             );
-            assert!(view.anchor_turn.is_none());
-            assert!(view.prompt_rise.is_none());
+            assert!(view.mode.chat().unwrap().anchor_turn.is_none());
+            assert!(view.mode.chat().unwrap().prompt_rise.is_none());
         });
     }
 

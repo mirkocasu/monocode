@@ -6,6 +6,7 @@ mod btw;
 pub(crate) use btw::supported as btw_supported;
 mod changes_shelf;
 mod commands;
+mod composer;
 pub(crate) mod composer_features;
 mod composer_shelf;
 mod composer_toolbar;
@@ -26,11 +27,12 @@ mod apply;
 #[cfg(test)]
 mod submission_tests;
 mod title;
+mod turn;
+use turn::{Launch, Launched, Run, WAITING_FOR_ANSWER, WAITING_FOR_APPROVAL};
 mod worktree_naming;
 use crate::ui::AnchorSlot;
 use crate::ui::{icon, provider_icon};
 use crate::{
-    composer_motion::ComposerMotion,
     git_picker::{GitPicker, Mode as GitMode, Picked as GitPicked},
     input,
     pickers::{
@@ -38,18 +40,18 @@ use crate::{
         model_name, preferred_effort, remember_access, remember_model, without_claude,
     },
     popover::{
-        Align, Anchor, Flyout, Menu, MenuAction, MenuEvent, MenuItem, MenuStyle, Side,
-        menu_popover, popover,
+        Anchor, Flyout, Menu, MenuAction, MenuEvent, MenuItem, MenuStyle, Side, menu_popover,
+        popover,
     },
-    runtime::{End, Update, coalesce, run_turn, spawn_worker},
+    runtime::{coalesce, run_turn, spawn_worker},
     store::{Database, locked},
     theme::*,
     transcript::TranscriptView,
 };
 pub(crate) use accounts::UsageResumed;
 use gpui::{
-    AnyElement, Context, CursorStyle, Entity, EventEmitter, Focusable, MouseButton, Role,
-    SharedString, StyleRefinement, Subscription, Window, canvas, div, prelude::*, px,
+    AnyElement, Context, Entity, EventEmitter, Focusable, MouseButton, Role, SharedString,
+    StyleRefinement, Subscription, Window, canvas, div, prelude::*, px,
 };
 pub(crate) use mobile::{
     Usage as MobileUsage, Waiting as MobileWaiting, mobile_access_modes,
@@ -59,18 +61,11 @@ pub(crate) use mono::QueueChanged as MonoQueueChanged;
 pub(crate) use mono::Submitted as MonoSubmitted;
 use monocode_core::util::paths::is_remote_path;
 use monocode_core::{
-    agent::{AccessMode, Approval, Control, Decision, Landing, Settings, TurnRequest, control},
+    agent::{AccessMode, Settings, TurnRequest, control},
     catalog::{self, Model},
 };
 use monocode_core::{provider::Kind, store::Session};
-use std::{
-    path::Path,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Instant,
-};
+use std::{path::Path, sync::Arc};
 // Keep empty and docked composers aligned with the transcript column. Below
 // this width the empty session drops its title.
 const COMPOSER_COLUMN: f32 = COLUMN;
@@ -80,225 +75,34 @@ const YELLOW_300: u32 = 0xffdf20;
 const SKY_300: u32 = 0x74d4ff;
 const FUCHSIA_300: u32 = 0xf4a8ff;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ComposerMenu {
-    Add,
-    Model,
-    /// ModelPicker's recent models, on right-click or `App: Switch Model`.
-    Recent,
-    Access,
-    Account,
-    Workspace,
-    /// A Mono's model setting pill: 0 is effort, then each model control.
-    Setting(usize),
-    /// The commit pill's chevron above the composer.
-    GitActions,
-}
-struct OpenMenu {
-    kind: ComposerMenu,
-    menu: Entity<Menu>,
-    _events: Vec<Subscription>,
-}
-use readiness::Blocker;
-use response_menu::ResponseMenu;
+use composer::ComposerMenu;
 pub(crate) struct SessionChanged;
 pub(crate) struct ChooseFolder(pub(crate) AnchorSlot);
 /// The review card asked to open the session's recorded changes.
 pub(crate) struct OpenSessionChanges(pub(crate) crate::review::ReviewTab);
 pub(crate) struct Conversation {
     editing_last_turn: edit_last_turn::State,
-    btw: Option<Entity<btw::Btw>>,
-    /// The composer box the /btw sheet morphs out of, and how visible the
-    /// composer is under the sheet.
-    btw_home: (AnchorSlot, f32),
-    _btw_observer: Option<Subscription>,
-    pub(crate) summary: Session,
+    btw: btw::Slot,
+    summary: Session,
     remote_state: remote::State,
     remote_plans: remote_plans::State,
     store: Database,
-    pub(crate) transcript: Entity<TranscriptView>,
-    pub(crate) review: Entity<crate::session_review::SessionReview>,
+    transcript: Entity<TranscriptView>,
+    review: Entity<crate::session_review::SessionReview>,
     _review_events: Subscription,
     _review_observation: Subscription,
-    pub(crate) input: Entity<input::Input>,
-    completion: Entity<crate::composer_completion::Completion>,
-    _completion_event: Subscription,
-    _command_removal: Subscription,
-    _draft_observation: Subscription,
-    _input_focus: Option<[Subscription; 2]>,
-    draft_has_value: bool,
-    folder_selected: bool,
+    composer: composer::State,
     follow_ups: follow_up::FollowUps,
     background: background_tasks::BackgroundTasks,
     changes: changes_shelf::ChangesShelf,
-    attachments: crate::composer_attachments::Attachments,
-    file_drag: bool,
-    app_environment: std::collections::HashMap<String, String>,
-    /// The running turn's policy, independent of the next composer's mode.
-    pub(crate) app_read_only: bool,
-    planning_orchestration: bool,
-    pub(crate) orchestration_plan: Option<monocode_core::orchestration::Plan>,
-    orchestration_error: Option<String>,
-    pub(crate) orchestration_progress: Option<String>,
-    pub(crate) status: String,
-    loaded: bool,
-    history_unloaded: bool,
-    history_actions: std::collections::VecDeque<history::HistoryAction>,
-    pending_search: Option<(usize, String)>,
-    loading: bool,
-    pub(crate) busy: bool,
-    /// The UI is idle; serialize the next launch behind the worker's last save.
-    stopping: bool,
-    notification_cancelled: bool,
-    /// The store's saved-draft flag, until the conversation loads its own.
-    pub(crate) draft_hint: bool,
-    /// The provider model for the next turn; `None` uses its configured default.
-    model: Option<String>,
-    resolved_model: Option<String>,
-    pub(crate) settings: Settings,
-    /// The mono this chat belongs to, and the credentials it calls back with.
-    pub(crate) mono: Option<monocode_core::agent::MonoContext>,
-    mono_environment: std::collections::HashMap<String, String>,
-    /// What the saved turns record; kept apart from the settings they once rode in.
-    pub(crate) receipts: monocode_core::agent::TurnReceipts,
-    /// The mono or queued message the running turn was started for.
-    delivering: Option<String>,
-    pub(crate) mono_turn: u64,
-    pub(crate) submission_generation: u64,
-    mono_ui: mono::ChatState,
+    settings: Settings,
+    turn: turn::State,
+    mono: mono::State,
     project_appearance: monocode_core::project_appearance::ProjectAppearance,
-    classic_layout: bool,
-    catalog: Vec<Model>,
-    catalog_epoch: u64,
-    account_switching: bool,
-    _account_usage: Option<Subscription>,
-    _account_tick: Option<Subscription>,
-    _limited_watch: Option<crate::accounts::LimitedWatch>,
-    last_usage_reset_label: Option<String>,
-    approvals: std::collections::VecDeque<Approval>,
+    accounts: accounts::State,
     approval_ui: approvals::State,
-    questions:
-        std::collections::VecDeque<(Entity<crate::questions::QuestionCard>, Vec<Subscription>)>,
-    question_overlay: crate::questions::Overlay,
-    controls: Option<std::sync::mpsc::Sender<Control>>,
-    branch: Option<String>,
-    git: Option<monocode_core::git::Snapshot>,
-    git_picker: Option<Entity<GitPicker>>,
-    git_events: Option<Subscription>,
-    preparing_worktree: bool,
-    context: Option<monocode_core::context::Usage>,
-    context_hovered: bool,
-    /// The submit button's morph between square and labelled pill.
-    send_morph: std::cell::RefCell<crate::send_morph::Morph>,
-    /// ⌘ (Ctrl elsewhere) as last seen, which flips Queue and Steer.
-    send_alternate: bool,
-    menu: Option<OpenMenu>,
-    add_anchor: AnchorSlot,
-    model_anchor: AnchorSlot,
-    access_anchor: AnchorSlot,
-    account_anchor: AnchorSlot,
-    workspace_anchor: AnchorSlot,
-    git_action_anchor: AnchorSlot,
-    /// Files this session's edit tools changed, across its whole history.
-    session_edits: Vec<String>,
-    session_edits_seen: std::collections::HashSet<String>,
-    /// The hash of the session's latest commit, from any turn.
-    latest_commit: Option<String>,
-    /// Where `session_edits` stand in Git: uncommitted ones show the pill.
-    session_git: monocode_core::git::SessionChanges,
-    /// The session's latest action commit is on no remote yet: the pill offers Push.
-    session_unpushed: bool,
-    session_edits_generation: u64,
-    /// On screen in a tab or pane, so its git pill is worth keeping current.
-    shown: bool,
-    /// Git changed while the session was out of sight.
-    git_actions_stale: bool,
-    branch_anchor: AnchorSlot,
-    context_anchor: AnchorSlot,
-    composer_anchor: AnchorSlot,
-    composer_motion: ComposerMotion,
-    narrow: bool,
-    // A split or review pane sits beside this chat; only then does a narrow
-    // pane rest the composer where it docks.
-    beside_pane: bool,
-    arcade: Option<Entity<crate::arcade::Arcade>>,
-    ink: Option<Entity<crate::ink_field::InkField>>,
-    runner: Option<Entity<crate::composer_runner::Runner>>,
-    cancel: Arc<AtomicBool>,
-    title_cancel: Option<Arc<AtomicBool>>,
-    worktree_name_cancel: Option<Arc<AtomicBool>>,
-    _submission: Subscription,
-    _alternate_submission: Subscription,
-    response_events: Option<Subscription>,
-    response_menu: Option<ResponseMenu>,
-    response_request: Option<(usize, monocode_core::response::TransferKind, Instant)>,
-    /// The armed handoff's brief, while it is still being read.
-    handoff_brief: Option<HandoffBrief>,
-}
-/// The status line of a conversation with nothing to report.
-const READY: &str = "Ready";
-const WAITING_FOR_APPROVAL: &str = "Waiting for approval";
-const WAITING_FOR_ANSWER: &str = "Waiting for your answer";
-
-/// What the reducer needs to know about the turn an update came from.
-struct Run {
-    generation: u64,
-    source_provider: String,
-    source_account: String,
-    worktree_message: String,
-    model_id: Option<String>,
-}
-
-/// How a prompt is sent: the request the turn is built from, and a one-shot
-/// mode that holds for this turn only.
-#[derive(Default)]
-pub(super) struct Launch {
-    request: TurnRequest,
-    mode: Option<Option<input::Command>>,
-    /// The turn is a queued message's own: files in the composer stay there.
-    own_attachments: bool,
-}
-impl Launch {
-    fn remote(action: serde_json::Value) -> Self {
-        Self {
-            request: TurnRequest {
-                remote_action: Some(action),
-                ..Default::default()
-            },
-            ..Default::default()
-        }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Launched {
-    Started,
-    /// Held back until the conversation can take it; it will still run.
-    Deferred,
-    /// Dropped, with the reason in the status.
-    Refused,
-}
-
-/// A handoff brief read once from the rows it was armed with, by whichever
-/// thread asks first.
-#[derive(Clone)]
-struct HandoffBrief(
-    Arc<(
-        Vec<monocode_core::transcript::Row>,
-        std::sync::OnceLock<String>,
-    )>,
-);
-impl HandoffBrief {
-    fn new(rows: Vec<monocode_core::transcript::Row>) -> Self {
-        Self(Arc::new((rows, std::sync::OnceLock::new())))
-    }
-    fn text(&self) -> &str {
-        let (rows, text) = &*self.0;
-        text.get_or_init(|| monocode_core::response::handoff(rows))
-    }
-    fn is(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
-    }
+    git: git_actions::State,
+    response_menu: response_menu::State,
 }
 
 /// Saves a response as a note in the background and reports the outcome on
@@ -337,11 +141,9 @@ fn save_note(
 
 impl Drop for Conversation {
     fn drop(&mut self) {
-        if let Some(cancel) = self.worktree_name_cancel.take() {
-            cancel.store(true, Ordering::Relaxed);
-        }
+        self.turn.cancel_worktree_name();
         if !is_remote_path(&self.summary.cwd) {
-            self.cancel.store(true, Ordering::Relaxed);
+            self.turn.cancel_active();
         }
         self.cancel_title_generation();
     }
@@ -355,24 +157,27 @@ impl Conversation {
         branch: Option<String>,
         cx: &mut Context<Self>,
     ) -> Option<String> {
-        if !self.loaded && self.settings.revision == 0 && self.settings.worktree_cwd != path {
+        if !self.turn.loaded() && self.settings.revision == 0 && self.settings.worktree_cwd != path
+        {
             self.settings.worktree_cwd = path;
-            self.git = self
+            let snapshot = self
                 .settings
                 .worktree_cwd
                 .as_deref()
                 .and_then(crate::git_status::get);
-            self.branch = branch.or_else(|| self.git.as_ref().and_then(|s| s.current.clone()));
+            self.git.set_worktree_snapshot(branch, snapshot);
             self.sync_tool_paths(cx);
             cx.notify();
-        } else if !self.loaded && branch.is_some() && self.branch != branch {
-            self.branch = branch;
+        } else if !self.turn.loaded() && branch.is_some() && self.git.branch() != branch.as_deref()
+        {
+            self.git.set_branch(branch);
             cx.notify();
         }
         self.settings.worktree_cwd.clone()
     }
     pub(crate) fn settings_models(&self) -> Vec<(String, String)> {
-        self.catalog
+        self.accounts
+            .catalog()
             .iter()
             .map(|model| {
                 (
@@ -388,14 +193,12 @@ impl Conversation {
             .collect()
     }
     pub(crate) fn set_classic_layout(&mut self, classic: bool, cx: &mut Context<Self>) {
-        if self.classic_layout != classic {
-            self.classic_layout = classic;
+        if self.composer.set_classic_layout(classic) {
             cx.notify();
         }
     }
     pub(crate) fn set_beside_pane(&mut self, beside: bool, cx: &mut Context<Self>) {
-        if self.beside_pane != beside {
-            self.beside_pane = beside;
+        if self.composer.set_beside_pane(beside) {
             cx.notify();
         }
     }
@@ -412,27 +215,27 @@ impl Conversation {
     /// SessionCardPreview.tsx's compact model/status header and workspace details.
     /// Its latest message is saved as a draft, not sent (`session.draft`).
     pub(crate) fn has_saved_draft(&self) -> bool {
-        if self.loaded {
-            self.follow_ups.state.draft.is_some()
+        if self.turn.loaded() {
+            self.follow_ups.has_draft()
         } else {
-            self.draft_hint
+            self.composer.draft_hint()
         }
     }
     pub(crate) fn archive_shortcut_blocked(&self, cx: &gpui::App) -> bool {
-        self.menu.is_some()
-            || self.response_menu.is_some()
-            || self.git_picker.is_some()
+        self.composer.menu_open()
+            || self.response_menu.is_open()
+            || self.git.picker_open()
             || self.needs_approval()
-            || self.input.read(cx).is_composing()
+            || self.composer.input().read(cx).is_composing()
     }
     pub(crate) fn needs_approval(&self) -> bool {
-        !self.approvals.is_empty() || !self.questions.is_empty()
+        self.turn.has_approvals() || self.turn.has_questions()
     }
     /// What the status line says while a turn waits on the user.
     fn waiting_status(&self) -> Option<&'static str> {
-        if !self.approvals.is_empty() {
+        if self.turn.has_approvals() {
             Some(WAITING_FOR_APPROVAL)
-        } else if !self.questions.is_empty() {
+        } else if self.turn.has_questions() {
             Some(WAITING_FOR_ANSWER)
         } else {
             None
@@ -447,33 +250,116 @@ impl Conversation {
         gone: impl Fn(&Entity<crate::questions::QuestionCard>, &gpui::App) -> bool,
         cx: &mut Context<Self>,
     ) {
-        if let Some((front, _)) = self.questions.front()
-            && gone(front, cx)
-        {
-            self.question_overlay.release(front.clone(), cx);
+        self.turn.dismiss_questions(gone, cx);
+    }
+    pub(crate) fn summary(&self) -> &Session {
+        &self.summary
+    }
+    pub(crate) fn transcript(&self) -> &Entity<TranscriptView> {
+        &self.transcript
+    }
+    pub(crate) fn review(&self) -> &Entity<crate::session_review::SessionReview> {
+        &self.review
+    }
+    pub(crate) fn input(&self) -> &Entity<input::Input> {
+        self.composer.input()
+    }
+    pub(crate) fn settings(&self) -> &Settings {
+        &self.settings
+    }
+    pub(crate) fn is_busy(&self) -> bool {
+        self.turn.busy()
+    }
+    pub(crate) fn app_read_only(&self) -> bool {
+        self.turn.app_read_only()
+    }
+    pub(crate) fn receipts(&self) -> &monocode_core::agent::TurnReceipts {
+        self.turn.receipts()
+    }
+    pub(crate) fn mono_turn(&self) -> u64 {
+        self.mono.turn()
+    }
+    pub(crate) fn submission_generation(&self) -> u64 {
+        self.turn.submission_generation()
+    }
+    pub(crate) fn is_mono_or_orchestrating(&self) -> bool {
+        self.mono.context().is_some()
+            || self.turn.orchestration_plan().is_some()
+            || self.turn.orchestration_progress().is_some()
+    }
+    pub(crate) fn clear_orchestration_plan(&mut self) {
+        self.turn.set_orchestration_plan(None);
+    }
+    pub(crate) fn set_draft_hint(&mut self, hint: bool) {
+        self.composer.set_draft_hint(hint);
+    }
+    pub(crate) fn set_archived(&mut self, archived: bool) {
+        self.summary.archived = archived;
+    }
+    pub(crate) fn set_pinned(&mut self, pinned: bool) {
+        self.summary.pinned = pinned;
+    }
+    pub(crate) fn set_work_item(&mut self, item: Option<monocode_core::session_groups::WorkItem>) {
+        self.summary.work_item = item;
+    }
+    pub(crate) fn apply_remote_summary(&mut self, summary: Session, cx: &mut Context<Self>) {
+        if !self.turn.busy() {
+            if self.summary != summary {
+                self.summary = summary;
+                cx.notify();
+            }
+        } else if self.summary.title != summary.title {
+            // A running turn owns the rest; a host title is metadata.
+            self.summary.title = summary.title;
+            cx.emit(SessionChanged);
+            cx.notify();
         }
-        self.questions.retain(|(card, _)| !gone(card, cx));
+    }
+    #[cfg(test)]
+    pub(crate) fn summary_mut(&mut self) -> &mut Session {
+        &mut self.summary
+    }
+    #[cfg(test)]
+    pub(crate) fn settings_mut(&mut self) -> &mut Settings {
+        &mut self.settings
+    }
+    #[cfg(test)]
+    pub(crate) fn set_busy_for_test(&mut self, busy: bool) {
+        self.turn.set_busy(busy);
+    }
+    #[cfg(test)]
+    pub(crate) fn status_for_test(&self) -> &str {
+        self.turn.status()
+    }
+    #[cfg(test)]
+    pub(crate) fn set_status_for_test(&mut self, status: String) {
+        self.turn.set_status(status);
+    }
+    #[cfg(test)]
+    pub(crate) fn set_mono_for_test(&mut self, mono: Option<monocode_core::agent::MonoContext>) {
+        self.mono.set_context_for_test(mono);
     }
     pub(crate) fn responding(&self) -> bool {
-        self.busy && !self.stopping
+        self.turn.responding()
     }
     pub(crate) fn sidebar_details(&self) -> Option<(SharedString, Option<String>)> {
-        self.loaded
-            .then(|| (self.model_label(), self.branch.clone()))
+        self.turn
+            .loaded()
+            .then(|| (self.model_label(), self.git.branch_cloned()))
     }
     pub(crate) fn preview(&self, done: bool) -> AnyElement {
         let kind = Kind::from_id(&self.summary.provider);
-        let model = self.resolved_model.as_deref().or(self.model.as_deref());
+        let model = self.composer.preview_model();
         let name = self
-            .catalog
+            .accounts
+            .catalog()
             .iter()
             .find(|entry| Some(entry.id.as_str()) == model)
             .map(|entry| model_display_name(kind, &entry.id, &entry.name))
             .unwrap_or_else(|| model_name(kind, model));
         let cwd = self.execution_cwd();
         let directory = monocode_core::util::paths::tilde(cwd);
-        let linked =
-            self.settings.worktree_cwd.is_some() || self.git.as_ref().is_some_and(|git| git.linked);
+        let linked = self.settings.worktree_cwd.is_some() || self.git.is_linked();
         let detail = |label: &'static str, value: String| {
             div()
                 .flex()
@@ -530,11 +416,11 @@ impl Conversation {
                             })
                             .child(if self.needs_approval() {
                                 "Needs approval".to_owned()
-                            } else if self.busy {
+                            } else if self.turn.busy() {
                                 "Working…".to_owned()
                             } else if done {
                                 "Done".to_owned()
-                            } else if self.loading {
+                            } else if self.turn.loading() {
                                 "Loading…".to_owned()
                             } else {
                                 monocode_core::time::relative(
@@ -564,7 +450,7 @@ impl Conversation {
                     .flex()
                     .flex_col()
                     .gap_1p5()
-                    .when_some(self.branch.clone(), |d, branch| {
+                    .when_some(self.git.branch_cloned(), |d, branch| {
                         d.child(detail("Branch", branch))
                     })
                     .child(detail(
@@ -617,9 +503,9 @@ impl Conversation {
             let content = input.read(cx).text().clone();
             let folder = monocode_core::composer::consume_command(&content, "add-to-folder");
             if folder.is_none() {
-                this.folder_selected = false;
+                this.composer.set_folder_selected(false);
             }
-            if !this.folder_selected
+            if !this.composer.folder_selected()
                 && folder == Some("")
                 && content.ends_with(' ')
                 && !input.read(cx).is_composing()
@@ -630,8 +516,7 @@ impl Conversation {
                 this.request_folder(cx);
             }
             let has_value = input.read(cx).has_message_text();
-            if this.draft_has_value != has_value {
-                this.draft_has_value = has_value;
+            if this.composer.set_draft_has_value(has_value) {
                 cx.notify();
             }
             this.open_typed_btw(cx);
@@ -664,9 +549,9 @@ impl Conversation {
         // this session's edits for the commit pill.
         let review_observation = cx.observe(&review, |this, review, cx| {
             let paths = review.read(cx).paths();
-            let known = this.session_edits.len();
+            let known = this.git.session_edits_len();
             this.remember_session_edits(paths);
-            if this.session_edits.len() != known {
+            if this.git.session_edits_len() != known {
                 this.refresh_git_actions(cx);
             }
             cx.notify();
@@ -674,7 +559,7 @@ impl Conversation {
         let transcript = cx.new(|_| {
             let mut view = TranscriptView::new();
             view.identity(&summary.provider, Kind::from_id(&summary.provider).label());
-            view.file_link_base = Some(summary.cwd.clone());
+            view.init_file_link_base(summary.cwd.clone());
             view
         });
         let account = crate::accounts::get(cx)
@@ -698,55 +583,38 @@ impl Conversation {
                 }
             })
         });
+        let initial_model = std::env::var(format!(
+            "MONOCODE_{}_MODEL",
+            summary.provider.to_uppercase()
+        ))
+        .ok();
+        let composer = composer::State::new(
+            input,
+            completion,
+            initial_model,
+            composer::Subscriptions {
+                completion_event,
+                command_removal,
+                draft_observation,
+                submission,
+                alternate_submission,
+            },
+        );
         perf_prompt(cx);
         Self {
             editing_last_turn: Default::default(),
-            btw: None,
-            btw_home: (AnchorSlot::default(), 1.),
-            _btw_observer: None,
+            btw: Default::default(),
             store,
-            mono_turn: 0,
-            submission_generation: 0,
-            mono_ui: mono::ChatState::default(),
+            mono: mono::State::default(),
             transcript,
             review,
             _review_events: review_events,
             _review_observation: review_observation,
-            input,
-            completion,
-            _completion_event: completion_event,
-            _command_removal: command_removal,
-            _draft_observation: draft_observation,
-            _input_focus: None,
-            draft_has_value: false,
-            folder_selected: false,
+            composer,
             follow_ups: Default::default(),
             background: Default::default(),
             changes: Default::default(),
-            attachments: Default::default(),
-            file_drag: false,
-            app_environment: Default::default(),
-            app_read_only: false,
-            planning_orchestration: false,
-            orchestration_plan: None,
-            orchestration_error: None,
-            orchestration_progress: None,
-            status: "Loading conversation…".into(),
-            loaded: false,
-            history_unloaded: false,
-            history_actions: Default::default(),
-            pending_search: None,
-            loading: false,
-            busy: false,
-            stopping: false,
-            notification_cancelled: false,
-            draft_hint: false,
-            model: std::env::var(format!(
-                "MONOCODE_{}_MODEL",
-                summary.provider.to_uppercase()
-            ))
-            .ok(),
-            resolved_model: None,
+            turn: Default::default(),
             settings: Settings {
                 account,
                 access: default_access(cx),
@@ -754,65 +622,10 @@ impl Conversation {
                 ..Default::default()
             },
             project_appearance: Default::default(),
-            mono: None,
-            mono_environment: Default::default(),
-            receipts: Default::default(),
-            delivering: None,
-            classic_layout: false,
-            catalog: Vec::new(),
-            catalog_epoch: 0,
-            account_switching: false,
-            _account_usage: account_usage,
-            _account_tick: account_tick,
-            _limited_watch: None,
-            last_usage_reset_label: None,
-            approvals: Default::default(),
+            accounts: accounts::State::new(account_usage, account_tick),
             approval_ui: Default::default(),
-            questions: Default::default(),
-            question_overlay: Default::default(),
-            controls: None,
-            branch: git.as_ref().and_then(|s| s.current.clone()),
-            git,
-            git_picker: None,
-            git_events: None,
-            preparing_worktree: false,
-            context: None,
-            context_hovered: false,
-            send_morph: Default::default(),
-            send_alternate: false,
-            menu: None,
-            add_anchor: AnchorSlot::default(),
-            model_anchor: AnchorSlot::default(),
-            access_anchor: AnchorSlot::default(),
-            account_anchor: AnchorSlot::default(),
-            workspace_anchor: AnchorSlot::default(),
-            git_action_anchor: AnchorSlot::default(),
-            session_edits: Vec::new(),
-            session_edits_seen: Default::default(),
-            latest_commit: None,
-            session_git: Default::default(),
-            session_unpushed: false,
-            session_edits_generation: 0,
-            shown: false,
-            git_actions_stale: false,
-            branch_anchor: AnchorSlot::default(),
-            context_anchor: AnchorSlot::default(),
-            composer_anchor: AnchorSlot::default(),
-            composer_motion: ComposerMotion::default(),
-            narrow: false,
-            beside_pane: false,
-            arcade: None,
-            ink: None,
-            runner: None,
-            cancel: Arc::new(AtomicBool::new(false)),
-            title_cancel: None,
-            worktree_name_cancel: None,
-            _submission: submission,
-            _alternate_submission: alternate_submission,
-            response_events: None,
-            response_menu: None,
-            response_request: None,
-            handoff_brief: None,
+            git: git_actions::State::new(git),
+            response_menu: Default::default(),
             summary,
             remote_state: remote::State::default(),
             remote_plans: remote_plans::State::default(),
@@ -820,11 +633,11 @@ impl Conversation {
     }
     #[cfg(test)]
     pub(crate) fn empty_canvas_active(&self) -> bool {
-        self.ink.is_some() || self.arcade.is_some()
+        self.composer.empty_canvas_active()
     }
     pub(crate) fn reveal_search(&mut self, row: usize, query: String, cx: &mut Context<Self>) {
-        if !self.loaded || self.history_unloaded {
-            self.pending_search = Some((row, query));
+        if !self.turn.loaded() || self.turn.history_unloaded() {
+            self.turn.set_pending_search((row, query));
             self.load(cx);
             return;
         }
@@ -842,18 +655,18 @@ impl Conversation {
             self.load_remote(cx);
             return;
         }
-        if self.history_unloaded {
+        if self.turn.history_unloaded() {
             self.reload_history(cx);
             return;
         }
-        if self.loaded || self.loading {
+        if self.turn.loaded() || self.turn.loading() {
             return;
         }
-        self.loading = true;
+        self.turn.set_loading(true);
         self.refresh_catalog(cx);
         let store = self.store.clone();
         let id = self.summary.id;
-        let mono = self.mono.is_some();
+        let mono = self.mono.is_active();
         let work = cx.background_executor().spawn(async move {
             let opened = locked(&store).and_then(|s| s.open_conversation(id, !mono));
             opened.map(|opened| {
@@ -871,20 +684,18 @@ impl Conversation {
         cx.spawn(async move |this, cx| {
             let opened = work.await;
             let _ = this.update(cx, |this, cx| {
-                this.loading = false;
+                this.turn.set_loading(false);
                 let (history, edits, settings, receipts, context, follow_ups, before) = match opened
                 {
                     Ok(opened) => opened,
                     Err(error) => {
-                        this.status = error;
+                        this.turn.set_status(error);
                         this.load_git(cx);
                         return;
                     }
                 };
-                this.context = context;
-                this.follow_ups.persisted = follow_ups.revision;
-                this.follow_ups.state = follow_ups;
-                let draft = this.follow_ups.state.draft.clone();
+                this.composer.set_context(context);
+                let draft = this.follow_ups.load(follow_ups);
                 if draft.is_some() {
                     this.summary.has_messages = true;
                 }
@@ -894,7 +705,7 @@ impl Conversation {
                 // historical turn provenance still belongs to the loaded rows.
                 this.transcript
                     .update(cx, |view, _| view.set_turns(receipts.clone()));
-                this.receipts = receipts;
+                this.turn.set_receipts(receipts);
                 if let Some(mut settings) = settings
                     && settings.revision >= this.settings.revision
                 {
@@ -911,7 +722,7 @@ impl Conversation {
                             })
                             .unwrap_or_default();
                     }
-                    this.model = settings.model.clone();
+                    this.composer.set_model(settings.model.clone());
                     this.settings = settings;
                     this.attach_account(cx);
                     this.sync_usage_watch(cx);
@@ -922,9 +733,9 @@ impl Conversation {
                     v.install_prepared_history(history, cx);
                     v.set_history_pager(before, Some(pager));
                 });
-                this.status = "Ready".into();
-                this.loaded = true;
-                if let Some((row, query)) = this.pending_search.take() {
+                this.turn.set_status("Ready");
+                this.turn.set_loaded(true);
+                if let Some((row, query)) = this.turn.take_pending_search() {
                     this.reveal_search(row, query, cx);
                 }
                 this.sync_review(cx);
@@ -932,8 +743,7 @@ impl Conversation {
                 this.pump_follow_ups(cx);
                 // Git can take tens of milliseconds; history shows first.
                 if let Some(git) = crate::git_status::get(this.execution_cwd()) {
-                    this.branch = git.current.clone();
-                    this.git = Some(git);
+                    this.git.set_snapshot(Some(git));
                 }
                 this.load_git(cx);
                 this.mono_flush_external(cx);
@@ -959,7 +769,7 @@ impl Conversation {
             self.defer_edit_transfer(settings, Some(prompt), cx);
             return;
         }
-        if self.needs_history_restore() || self.stopping {
+        if self.needs_history_restore() || self.turn.stopping() {
             self.defer_history_action(
                 move |this, cx| {
                     if this.preserve_new_composer(cx) {
@@ -973,10 +783,11 @@ impl Conversation {
             );
             return;
         }
-        self.loaded = true;
-        self.model = settings.model.clone();
+        self.turn.set_loaded(true);
+        self.composer.set_model(settings.model.clone());
         self.settings = settings;
-        self.input
+        self.composer
+            .input()
             .update(cx, |input, cx| input.set_text(prompt, cx));
         self.send(cx);
     }
@@ -999,15 +810,17 @@ impl Conversation {
         if self.handle_local_command(cx) {
             return;
         }
-        if self.mono.is_some() {
-            if self.attachments.reading || self.input.read(cx).is_composing() {
+        if self.mono.is_active() {
+            if self.composer.attachments().reading || self.composer.input().read(cx).is_composing()
+            {
                 return;
             }
             let text = self
-                .input
+                .composer
+                .input()
                 .update(cx, |input, cx| input.take(cx))
                 .unwrap_or_default();
-            let attachments = std::mem::take(&mut self.attachments.paths);
+            let attachments = self.composer.take_attachment_paths();
             if !text.trim().is_empty() || !attachments.is_empty() {
                 cx.emit(mono::Submitted { text, attachments });
                 cx.notify();
@@ -1015,55 +828,64 @@ impl Conversation {
             return;
         }
         if self.settings.worktree_removed {
-            self.status = "Select a branch or worktree to continue this conversation.".into();
+            self.turn
+                .set_status("Select a branch or worktree to continue this conversation.");
             cx.notify();
             return;
         }
-        if !self.loaded || (self.preparing_worktree && !self.busy && !self.stopping) {
+        if !self.turn.loaded()
+            || (self.turn.preparing_worktree() && !self.turn.busy() && !self.turn.stopping())
+        {
             return;
         }
         if self.draft_active(cx) {
             self.save_message_draft(cx);
             return;
         }
-        if !self.folder_selected
-            && monocode_core::composer::consume_command(self.input.read(cx).text(), "add-to-folder")
-                .is_some()
+        if !self.composer.folder_selected()
+            && monocode_core::composer::consume_command(
+                self.composer.input().read(cx).text(),
+                "add-to-folder",
+            )
+            .is_some()
         {
             self.request_folder(cx);
             return;
         }
-        if self.attachments.reading
-            || (!self.input.read(cx).has_message_text() && self.attachments.is_empty())
+        if self.composer.attachments().reading
+            || (!self.composer.input().read(cx).has_message_text()
+                && self.composer.attachments().is_empty())
         {
             return;
         }
-        if self.input.read(cx).is_composing() {
+        if self.composer.input().read(cx).is_composing() {
             return;
         }
         let raw = self
-            .input
+            .composer
+            .input()
             .update(cx, |i, cx| i.take(cx))
             .unwrap_or_default();
         let raw = monocode_core::composer::consume_command(&raw, "add-to-folder")
             .map(str::to_owned)
             .unwrap_or(raw);
-        self.folder_selected = false;
+        self.composer.set_folder_selected(false);
         let prompt = self.consume_mode_command(raw, cx);
-        if prompt.trim().is_empty() && self.attachments.is_empty() {
+        if prompt.trim().is_empty() && self.composer.attachments().is_empty() {
             return;
         }
-        self.completion
+        self.composer
+            .completion()
             .update(cx, |completion, cx| completion.dismiss(cx));
         let mode = self.turn_mode();
-        if self.settings.pending_provider_switch.is_some() && self.busy {
+        if self.settings.pending_provider_switch.is_some() && self.turn.busy() {
             // Picking a provider only arms the change. Sending is what stops
             // the outgoing provider and commits the handoff.
             self.stop(cx);
         }
         if self.sends_as_follow_up() {
             self.enqueue_follow_up_inverted(prompt, mode, invert, cx);
-            if self.stopping || self.settings.pending_provider_switch.is_some() {
+            if self.turn.stopping() || self.settings.pending_provider_switch.is_some() {
                 // A fresh Send continues the conversation, while older queued
                 // messages remain paused after Stop.
                 self.continue_with_last_follow_up();
@@ -1073,20 +895,21 @@ impl Conversation {
             }
             return;
         }
-        self.planning_orchestration = mode == Some(input::Command::Orchestrator);
-        self.orchestration_plan = None;
-        self.orchestration_error = None;
+        self.turn
+            .set_planning_orchestration(mode == Some(input::Command::Orchestrator));
+        self.turn.set_orchestration_plan(None);
+        self.turn.set_orchestration_error(None);
         self.launch_prompt(prompt, Launch::default(), cx);
-        if self.busy && mode.is_some() {
+        if self.turn.busy() && mode.is_some() {
             self.clear_submitted_mode(cx);
         }
     }
     /// A message sent now joins the follow-ups instead of starting a turn.
     fn sends_as_follow_up(&self) -> bool {
-        self.stopping
-            || self.busy
+        self.turn.stopping()
+            || self.turn.busy()
             || self.settings.pending_provider_switch.is_some()
-            || (!self.follow_ups.state.messages.is_empty() && !self.follow_ups.state.paused)
+            || self.follow_ups.has_active_queue()
     }
     /// The submit icon for a message that will steer or queue, if it will.
     fn follow_up_action(
@@ -1096,16 +919,19 @@ impl Conversation {
     ) -> Option<crate::send_morph::Action> {
         use crate::send_morph::Action;
         // Stop and provider switches send the message as the next turn.
-        if self.mono.is_some()
+        if self.mono.is_active()
             || self.is_remote()
-            || self.stopping
+            || self.turn.stopping()
             || self.settings.pending_provider_switch.is_some()
             || !self.sends_as_follow_up()
         {
             return None;
         }
         Some(
-            if self.busy && self.turn_mode().is_none() && self.steers_follow_up(alternate, cx) {
+            if self.turn.busy()
+                && self.turn_mode().is_none()
+                && self.steers_follow_up(alternate, cx)
+            {
                 Action::Steer
             } else {
                 Action::Queue
@@ -1121,12 +947,12 @@ impl Conversation {
         launch: Launch,
         cx: &mut Context<Self>,
     ) -> Launched {
-        if self.stopping {
+        if self.turn.stopping() {
             let mode = launch.mode.unwrap_or_else(|| self.turn_mode());
-            let composer = std::mem::take(&mut self.attachments.paths);
-            self.attachments.paths = launch.request.attachments;
+            let composer = self.composer.take_attachment_paths();
+            self.composer.attachments_mut().paths = launch.request.attachments;
             self.enqueue_follow_up(prompt, mode, cx);
-            self.attachments.paths = composer;
+            self.composer.attachments_mut().paths = composer;
             self.continue_with_last_follow_up();
             return Launched::Deferred;
         }
@@ -1139,8 +965,9 @@ impl Conversation {
             );
             return Launched::Deferred;
         }
-        if self.account_switching {
-            self.status = "Wait for the account switch to finish.".into();
+        if self.accounts.is_switching() {
+            self.turn
+                .set_status("Wait for the account switch to finish.");
             cx.notify();
             return Launched::Refused;
         }
@@ -1160,9 +987,10 @@ impl Conversation {
         let previous = mode.map(|mode| {
             let previous = self.turn_mode();
             composer_features::set_turn_mode(&mut self.settings, mode);
-            self.planning_orchestration = mode == Some(input::Command::Orchestrator);
-            self.orchestration_plan = None;
-            self.orchestration_error = None;
+            self.turn
+                .set_planning_orchestration(mode == Some(input::Command::Orchestrator));
+            self.turn.set_orchestration_plan(None);
+            self.turn.set_orchestration_error(None);
             previous
         });
         self.start_turn(prompt, request, own_attachments, cx);
@@ -1172,21 +1000,21 @@ impl Conversation {
         Launched::Started
     }
     fn is_ready(&self) -> bool {
-        self.status == READY
+        self.turn.is_ready()
     }
     /// The transport-only form of `text` (selected MCP servers and the like),
     /// when it differs from what the user typed.
     pub(super) fn prepared(&self, text: &str, cx: &gpui::App) -> Option<String> {
-        let prepared = self.completion.read(cx).prepare_prompt(text);
+        let prepared = self.composer.completion().read(cx).prepare_prompt(text);
         (prepared != text).then_some(prepared)
     }
     /// A request carrying this chat's Mono and the bridges it may call, which
     /// every provider run for the chat starts from.
     pub(super) fn bridged_request(&self) -> TurnRequest {
-        let mut environment = self.mono_environment.clone();
-        environment.extend(self.app_environment.clone());
+        let mut environment = self.mono.environment().clone();
+        environment.extend(self.composer.app_environment().clone());
         TurnRequest {
-            mono: self.mono.clone(),
+            mono: self.mono.context().cloned(),
             environment,
             ..Default::default()
         }
@@ -1204,7 +1032,7 @@ impl Conversation {
         let composer: &[std::path::PathBuf] = if own_attachments {
             &[]
         } else {
-            &self.attachments.paths
+            &self.composer.attachments().paths
         };
         let worktree_message = if prompt.trim().is_empty() {
             request
@@ -1230,30 +1058,31 @@ impl Conversation {
             .update(cx, |v, _| v.identity(&self.summary.provider, &model_label));
         self.begin_turn(cx);
         let run = Run {
-            generation: self.submission_generation,
+            generation: self.turn.submission_generation(),
             source_provider: self.summary.provider.clone(),
             source_account: self.settings.account.id.clone(),
             worktree_message,
             model_id: None,
         };
-        self.status = if self.settings.pending_provider_switch.is_some() {
-            "Preparing handoff…"
-        } else {
-            "Connecting…"
-        }
-        .into();
-        self.cancel = Arc::new(AtomicBool::new(false));
+        self.turn
+            .set_status(if self.settings.pending_provider_switch.is_some() {
+                "Preparing handoff…"
+            } else {
+                "Connecting…"
+            });
+        let cancel = self.turn.reset_cancel();
         let summary = self.summary.clone();
         let store = self.store.clone();
-        let cancel = self.cancel.clone();
         // Composer modes reset after Send; the thread grant and running turn's
         // access policy must outlive that reset and edits to the next draft.
         self.settings.operator_enabled |= self.settings.operator;
-        self.app_read_only = self.settings.plan
-            || self.settings.orchestrator
-            || self.settings.access == AccessMode::ReadOnly;
+        self.turn.set_app_read_only(
+            self.settings.plan
+                || self.settings.orchestrator
+                || self.settings.access == AccessMode::ReadOnly,
+        );
         let mut settings = self.settings.clone();
-        let handoff_brief = self.handoff_brief.take();
+        let handoff_brief = self.accounts.take_handoff_brief();
         if let Some(model) = self.model_info() {
             for control in &model.controls {
                 settings
@@ -1268,7 +1097,7 @@ impl Conversation {
             model_id: self
                 .model_info()
                 .map(|model| model.id.clone())
-                .or(self.model.clone()),
+                .or_else(|| self.composer.model_cloned()),
             started_at: Some(monocode_core::time::now_ms()),
             ..Default::default()
         });
@@ -1277,7 +1106,7 @@ impl Conversation {
         }
         request.disable_claude_hooks = !crate::settings::Preferences::claude_hooks_in(cx);
         request.disabled_skill_paths = crate::settings::Preferences::disabled_skills_in(cx);
-        settings.model = self.model.clone();
+        settings.model = self.composer.model_cloned();
         let bridged = self.bridged_request();
         request.mono = bridged.mono;
         request.environment = bridged.environment;
@@ -1291,7 +1120,7 @@ impl Conversation {
         {
             request
                 .attachments
-                .extend(std::mem::take(&mut self.attachments.paths));
+                .extend(self.composer.take_attachment_paths());
         }
         if request
             .remote_action
@@ -1300,11 +1129,12 @@ impl Conversation {
         {
             request.attachments.clear();
         }
-        self.delivering = request.mono_message_id.clone();
-        self.preparing_worktree = settings.new_worktree && settings.worktree_cwd.is_none();
-        if self.preparing_worktree {
-            settings.worktree_base = settings.worktree_base.or(self.branch.clone());
-            self.status = "Creating worktree…".into();
+        self.turn.set_delivering(request.mono_message_id.clone());
+        let preparing = settings.new_worktree && settings.worktree_cwd.is_none();
+        self.turn.set_preparing_worktree(preparing);
+        if preparing {
+            settings.worktree_base = settings.worktree_base.or_else(|| self.git.branch_cloned());
+            self.turn.set_status("Creating worktree…");
         }
         if request.mono.is_none()
             && request
@@ -1325,9 +1155,9 @@ impl Conversation {
             self.save_settings(cx);
         }
         let (controls, control_rx) = std::sync::mpsc::channel();
-        self.controls = Some(controls);
-        self.approvals.clear();
-        self.questions.clear();
+        self.turn.set_controls(controls);
+        self.turn.clear_approvals();
+        self.turn.clear_questions();
         let (tx, rx) = async_channel::bounded(8);
         let mut run = run;
         run.model_id = request
@@ -1335,7 +1165,9 @@ impl Conversation {
             .as_ref()
             .and_then(|turn| turn.model_id.clone())
             .or_else(|| settings.model.clone());
-        let remote = self.is_remote().then(|| self.remote_state.client.clone());
+        let remote = self
+            .is_remote()
+            .then(|| self.remote_state.client().cloned());
         let pending_write = store.pending_write();
         let launch_worker = move |cx: &gpui::App| {
             spawn_worker(cx, move || {
@@ -1389,20 +1221,14 @@ impl Conversation {
         cx.notify();
     }
     fn begin_turn(&mut self, cx: &mut Context<Self>) {
-        self.submission_generation = self.submission_generation.wrapping_add(1);
         if !self.summary.has_messages {
-            self.composer_motion.capture(self.composer_anchor.get());
+            self.composer.capture_motion();
         }
-        self.busy = true;
-        self.stopping = false;
-        self.notification_cancelled = false;
+        self.turn.begin();
         self.review
             .update(cx, |review, cx| review.set_busy(true, cx));
-        self.follow_ups.ready = false;
-        self.mono_turn = self
-            .mono_turn
-            .wrapping_add(1)
-            .max(monocode_core::time::now_ms() & 0xffff_ffff);
+        self.follow_ups.set_ready(false);
+        self.mono.advance_turn();
         self.summary.updated_at = monocode_core::time::now_ms();
         self.transcript.update(cx, |v, cx| v.streaming(true, cx));
         self.summary.has_messages = true;
@@ -1427,7 +1253,7 @@ impl Conversation {
             self.defer_edit_transfer(settings, prompt, cx);
             return;
         }
-        if self.needs_history_restore() || self.stopping {
+        if self.needs_history_restore() || self.turn.stopping() {
             self.defer_history_action(
                 move |this, cx| match prompt {
                     Some(prompt) if this.preserve_new_composer(cx) => {
@@ -1440,27 +1266,26 @@ impl Conversation {
             );
             return;
         }
-        self.model = settings.model.clone();
+        self.composer.set_model(settings.model.clone());
         self.settings = settings;
         self.attach_account(cx);
-        self.loaded = true;
-        self.status = "Ready".into();
+        self.turn.set_loaded(true);
+        self.turn.set_status("Ready");
         self.refresh_catalog(cx);
         self.refresh_git(cx);
         if let Some(prompt) = prompt {
-            self.input.update(cx, |i, cx| i.set_text(prompt, cx));
+            self.composer
+                .input()
+                .update(cx, |i, cx| i.set_text(prompt, cx));
             self.send(cx);
         } else {
             cx.notify();
         }
     }
     fn close_response_menu(&mut self, cx: &mut Context<Self>) {
-        self.response_menu = None;
-        self.response_request = None;
-        self.transcript.update(cx, |view, cx| {
-            view.target_action = None;
-            cx.notify();
-        });
+        self.response_menu.close();
+        self.transcript
+            .update(cx, |view, cx| view.set_target_action(None, cx));
         cx.notify();
     }
     fn response_request(
@@ -1498,23 +1323,18 @@ impl Conversation {
                 );
             }
             ResponseRequest::Target { turn, kind, anchor } => {
-                if self
-                    .response_request
-                    .is_some_and(|(at, k, _)| at == *turn && k == *kind)
-                {
+                if self.response_menu.is_same_request(*turn, *kind) {
                     self.close_response_menu(cx);
                     return;
                 }
                 let turn = *turn;
                 let kind = *kind;
-                let token = Instant::now();
                 let anchor = anchor.clone();
-                self.menu = None;
-                self.git_picker = None;
-                self.response_request = Some((turn, kind, token));
+                self.composer.close_menu();
+                self.git.close_picker();
+                let token = self.response_menu.begin_request(turn, kind);
                 self.transcript.update(cx, |view, cx| {
-                    view.target_action = Some((turn, kind));
-                    cx.notify();
+                    view.set_target_action(Some((turn, kind)), cx)
                 });
                 self.open_response_menu(turn, kind, token, anchor, window, cx);
                 cx.notify();
@@ -1534,8 +1354,7 @@ impl Conversation {
         let from = self
             .transcript
             .read(cx)
-            .turns
-            .get(&turn)
+            .turn_info(turn)
             .map(|t| t.provider.as_str())
             .filter(|s| !s.is_empty())
             .unwrap_or(&self.summary.provider)
@@ -1564,8 +1383,8 @@ impl Conversation {
     ) {
         self.summary = summary;
         self.settings = settings;
-        self.context = None;
-        self.status = "Worktree deleted".into();
+        self.composer.set_context(None);
+        self.turn.set_status("Worktree deleted");
         self.refresh_git(cx);
         cx.emit(SessionChanged);
         cx.notify();
@@ -1587,7 +1406,7 @@ impl Conversation {
     /// The review card follows the checkout and rereads its recorded turn.
     pub(crate) fn sync_review(&mut self, cx: &mut Context<Self>) {
         self.sync_tool_paths(cx);
-        if self.mono.is_some() || self.is_remote() {
+        if self.mono.is_active() || self.is_remote() {
             return;
         }
         self.collect_session_edits(cx);
@@ -1608,8 +1427,7 @@ impl Conversation {
             let git = work.await;
             let _ = this.update(cx, |this, cx| {
                 if this.execution_cwd() == cwd {
-                    this.branch = git.as_ref().and_then(|s| s.current.clone());
-                    this.git = git;
+                    this.git.set_snapshot(git);
                     cx.notify();
                 }
             });
@@ -1617,14 +1435,14 @@ impl Conversation {
         .detach();
     }
     fn prepare_worktree(&mut self, cx: &mut Context<Self>) {
-        self.preparing_worktree = true;
-        self.status = "Creating worktree…".into();
+        self.turn.set_preparing_worktree(true);
+        self.turn.set_status("Creating worktree…");
         let cwd = self.summary.cwd.clone();
         let base = self
             .settings
             .worktree_base
             .clone()
-            .or(self.branch.clone())
+            .or_else(|| self.git.branch_cloned())
             .unwrap_or_else(|| "HEAD".into());
         let id = self.summary.id;
         let work = cx
@@ -1633,23 +1451,22 @@ impl Conversation {
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
-                this.preparing_worktree = false;
+                this.turn.set_preparing_worktree(false);
                 match result {
                     Ok(path) => {
                         this.settings.worktree_cwd = Some(path.to_string_lossy().into_owned());
                         this.settings.new_worktree = false;
                         this.save_settings(cx);
                         this.refresh_git(cx);
-                        if this.follow_ups.state.messages.is_empty() {
+                        if this.follow_ups.is_empty() {
                             this.send(cx);
                         } else {
                             this.pump_follow_ups(cx);
                         }
                     }
                     Err(error) => {
-                        this.status = error.clone();
-                        if let Some(message) = this.follow_ups.state.messages.first() {
-                            let id = message.id.clone();
+                        this.turn.set_status(error.clone());
+                        if let Some(id) = this.follow_ups.first_message_id() {
                             this.fail_follow_up(&id, error, cx);
                         }
                         cx.notify();
@@ -1661,54 +1478,52 @@ impl Conversation {
         cx.notify();
     }
     fn open_git(&mut self, mode: GitMode, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy || self.preparing_worktree {
+        if self.turn.busy() || self.turn.preparing_worktree() {
             return;
         }
-        if self.git_picker.take().is_some() {
-            self.git_events = None;
-            window.focus(&self.input.focus_handle(cx), cx);
+        if self.git.close_picker() {
+            window.focus(&self.composer.input().focus_handle(cx), cx);
             cx.notify();
             return;
         }
-        self.menu = None;
+        self.composer.close_menu();
         let cwd = self.execution_cwd().into();
         let selected = if mode == GitMode::Base {
-            self.settings.worktree_base.clone().or(self.branch.clone())
+            self.settings
+                .worktree_base
+                .clone()
+                .or_else(|| self.git.branch_cloned())
         } else {
-            self.branch.clone()
+            self.git.branch_cloned()
         };
         let picker = cx.new(|cx| GitPicker::new(cwd, mode, selected, cx));
-        self.git_events =
-            Some(
-                cx.subscribe_in(&picker, window, |this, _, event: &GitPicked, window, cx| {
-                    match event {
-                        GitPicked::Changed => {
-                            if this.settings.worktree_removed {
-                                this.settings.worktree_removed = false;
-                                this.settings.worktree_cwd = None;
-                                this.save_settings(cx);
-                            }
-                            this.refresh_git(cx);
-                        }
-                        GitPicked::Base(base) => {
-                            this.settings.worktree_base = Some(base.clone());
-                            this.save_settings(cx);
-                        }
-                        GitPicked::Worktree(path) => {
-                            if !this.use_existing_worktree(path, cx) {
-                                return;
-                            }
-                        }
-                        GitPicked::Dismissed => {}
+        let events = cx.subscribe_in(&picker, window, |this, _, event: &GitPicked, window, cx| {
+            match event {
+                GitPicked::Changed => {
+                    if this.settings.worktree_removed {
+                        this.settings.worktree_removed = false;
+                        this.settings.worktree_cwd = None;
+                        this.save_settings(cx);
                     }
-                    this.git_picker = None;
-                    this.git_events = None;
-                    window.focus(&this.input.focus_handle(cx), cx);
-                    cx.notify();
-                }),
-            );
+                    this.refresh_git(cx);
+                }
+                GitPicked::Base(base) => {
+                    this.settings.worktree_base = Some(base.clone());
+                    this.save_settings(cx);
+                }
+                GitPicked::Worktree(path) => {
+                    if !this.use_existing_worktree(path, cx) {
+                        return;
+                    }
+                }
+                GitPicked::Dismissed => {}
+            }
+            this.git.close_picker();
+            window.focus(&this.composer.input().focus_handle(cx), cx);
+            cx.notify();
+        });
         window.focus(&picker.read(cx).focus(cx), cx);
-        self.git_picker = Some(picker);
+        self.git.open_picker(picker, events);
         cx.notify();
     }
     fn use_existing_worktree(&mut self, path: &str, cx: &mut Context<Self>) -> bool {
@@ -1730,8 +1545,7 @@ impl Conversation {
         }
         let kind = Kind::from_id(&self.summary.provider);
         self.attach_account(cx);
-        self.catalog_epoch += 1;
-        let epoch = self.catalog_epoch;
+        let epoch = self.accounts.bump_catalog_epoch();
         let account = self.settings.account.clone();
         let work = cx.background_executor().spawn({
             let remote_project = self.is_remote().then(|| self.summary.cwd.clone());
@@ -1746,17 +1560,12 @@ impl Conversation {
         cx.spawn(async move |this, cx| {
             if let Ok(models) = work.await {
                 let _ = this.update(cx, |this, cx| {
-                    if Kind::from_id(&this.summary.provider) == kind && this.catalog_epoch == epoch
+                    if Kind::from_id(&this.summary.provider) == kind
+                        && this.accounts.apply_catalog(epoch, models)
                     {
-                        this.catalog = models;
-                        if this.is_remote() && this.model.is_none() {
-                            this.model = this
-                                .catalog
-                                .iter()
-                                .find(|m| m.default)
-                                .or_else(|| this.catalog.first())
-                                .map(|m| m.id.clone());
-                            this.settings.model = this.model.clone();
+                        if this.is_remote() && this.composer.model().is_none() {
+                            this.composer.set_model(this.accounts.default_model_id());
+                            this.settings.model = this.composer.model_cloned();
                             this.save_settings(cx);
                         }
                         cx.emit(SessionChanged);
@@ -1768,23 +1577,16 @@ impl Conversation {
         .detach();
     }
     fn model_info(&self) -> Option<&Model> {
-        match self.model.as_deref().or(self.resolved_model.as_deref()) {
-            Some(id) => self.catalog.iter().find(|m| m.id == id),
-            None => self
-                .catalog
-                .iter()
-                .find(|m| m.default)
-                .or_else(|| self.catalog.first()),
-        }
+        self.accounts.find_model(self.composer.active_model())
     }
     /// A new tab shows the model and access it was created with from its
     /// first frame instead of flipping when the stored settings load.
     pub(crate) fn seed_new_settings(&mut self, settings: Settings, cx: &mut Context<Self>) {
-        if self.loaded || self.settings.revision != 0 {
+        if self.turn.loaded() || self.settings.revision != 0 {
             return;
         }
         if settings.model.is_some() {
-            self.model = settings.model.clone();
+            self.composer.set_model(settings.model.clone());
         }
         self.settings = settings;
         cx.notify();
@@ -1795,7 +1597,7 @@ impl Conversation {
             .unwrap_or_default()
             .as_nanos() as u64;
         let mut settings = self.settings.clone();
-        settings.model = self.model.clone();
+        settings.model = self.composer.model_cloned();
         let id = self.summary.id;
         let provider = self.summary.provider.clone();
         let remote = self.is_remote();
@@ -1901,8 +1703,11 @@ impl Conversation {
                     self.settings.worktree_removed = false;
                     self.settings.new_worktree = true;
                     self.settings.worktree_cwd = None;
-                    self.settings.worktree_base =
-                        self.settings.worktree_base.clone().or(self.branch.clone());
+                    self.settings.worktree_base = self
+                        .settings
+                        .worktree_base
+                        .clone()
+                        .or_else(|| self.git.branch_cloned());
                     self.refresh_git(cx);
                 }
                 "fast" => self.settings.fast = !self.settings.fast,
@@ -2016,7 +1821,7 @@ impl Conversation {
             .unwrap_or_else(|| {
                 model_name(
                     Kind::from_id(&self.summary.provider),
-                    self.model.as_deref().or(self.resolved_model.as_deref()),
+                    self.composer.active_model(),
                 )
             });
         if Kind::from_id(&self.summary.provider) == Kind::Claude {
@@ -2032,10 +1837,11 @@ impl Conversation {
         picked: &ModelPicked,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.editing_last_turn.pending() || self.status == "Preparing handoff…" {
+        if self.editing_last_turn.pending() || self.turn.status() == "Preparing handoff…" {
             return false;
         }
-        let changed_model = self.summary.provider != picked.0.id() || self.model != picked.1;
+        let changed_model =
+            self.summary.provider != picked.0.id() || self.composer.model() != picked.1.as_deref();
         if std::env::var_os("MONOCODE_NATIVE_TRACE").is_some() {
             eprintln!(
                 "native model session={} provider={} model={:?}",
@@ -2047,7 +1853,8 @@ impl Conversation {
         let mut provider_switch: Option<(String, Option<String>)> = None;
         if self.summary.provider != picked.0.id() {
             if self.is_remote() && self.summary.provider_id.is_some() {
-                self.status = "Start a new remote conversation to change provider".into();
+                self.turn
+                    .set_status("Start a new remote conversation to change provider");
                 cx.notify();
                 return false;
             }
@@ -2068,9 +1875,9 @@ impl Conversation {
                 self.summary.provider_id = pending.provider_id;
                 self.settings.pending_provider_switch = None;
                 self.settings.handoff = None;
-                self.handoff_brief = None;
+                self.accounts.clear_handoff_brief();
             } else {
-                let has_history = self.busy
+                let has_history = self.turn.busy()
                     || self
                         .transcript
                         .read(cx)
@@ -2090,20 +1897,18 @@ impl Conversation {
                 }
             }
             self.summary.provider = picked.0.id().into();
-            self.completion.update(cx, |completion, cx| {
+            self.composer.completion().update(cx, |completion, cx| {
                 completion.set_provider(picked.0.id(), cx)
             });
-            self.catalog.clear();
+            self.accounts.clear_catalog();
             if !self.summary.has_messages {
                 self.summary.title = title::placeholder(picked.0);
             }
         }
-        self.model = picked.1.clone();
-        if let Some(context) = &mut self.context {
-            context.window = None;
-        }
+        self.composer.set_model(picked.1.clone());
+        self.composer.clear_context_window();
         let id = self.summary.id;
-        let context = self.context;
+        let context = self.composer.context();
         if provider_switch.is_some() || context.is_some() {
             let task = self.store.write(cx, move |store| {
                 if let Some((provider, restored_id)) = provider_switch {
@@ -2120,20 +1925,20 @@ impl Conversation {
             cx.spawn(async move |this, cx| {
                 if let Err(error) = task.await {
                     let _ = this.update(cx, |this, cx| {
-                        this.status = error;
+                        this.turn.set_status(error);
                         cx.notify();
                     });
                 }
             })
             .detach();
         }
-        self.resolved_model = None;
+        self.composer.set_resolved_model(None);
         self.settings.effort = preferred_effort(&self.summary.provider, cx);
         self.settings.fast = false;
         self.settings.thinking = None;
         self.settings.service_tier = None;
         self.settings.model_settings.clear();
-        if changed_model && self.settings.usage_limit.is_some() && !self.busy {
+        if changed_model && self.settings.usage_limit.is_some() && !self.turn.busy() {
             self.recover_usage_after_model_change(cx);
         }
         self.refresh_catalog(cx);
@@ -2150,7 +1955,7 @@ impl Conversation {
             from: self.summary.provider.clone(),
             model_label: self.model_label().to_string(),
             cwd: self.execution_cwd().to_owned(),
-            model: self.model.clone(),
+            model: self.composer.model_cloned(),
             model_settings: self.settings.model_settings.clone(),
             effort: self.settings.effort.clone(),
             fast: self.settings.fast,
@@ -2165,12 +1970,12 @@ impl Conversation {
     /// transcript off the main thread; a turn launched before it lands waits
     /// for it on its own thread.
     pub(super) fn arm_handoff(&mut self, from: String, cx: &mut Context<Self>) {
-        let brief = HandoffBrief::new(self.transcript.read(cx).source_rows().to_vec());
+        let brief = accounts::HandoffBrief::new(self.transcript.read(cx).source_rows().to_vec());
         self.settings.handoff = Some(monocode_core::agent::Handoff {
             from: from.clone(),
             brief: String::new(),
         });
-        self.handoff_brief = Some(brief.clone());
+        self.accounts.arm_handoff_brief(brief.clone());
         let work = cx.background_executor().spawn({
             let brief = brief.clone();
             async move { brief.text().to_owned() }
@@ -2178,14 +1983,9 @@ impl Conversation {
         cx.spawn(async move |this, cx| {
             let text = work.await;
             let _ = this.update(cx, |this, cx| {
-                if !this
-                    .handoff_brief
-                    .as_ref()
-                    .is_some_and(|pending| pending.is(&brief))
-                {
+                if !this.accounts.finish_handoff_brief(&brief) {
                     return;
                 }
-                this.handoff_brief = None;
                 if let Some(handoff) = &mut this.settings.handoff
                     && handoff.from == from
                     && handoff.brief.is_empty()
@@ -2198,26 +1998,25 @@ impl Conversation {
         .detach();
     }
     fn menu_is(&self, kind: ComposerMenu) -> bool {
-        self.menu.as_ref().is_some_and(|open| open.kind == kind)
+        self.composer.menu_is(kind)
     }
     fn anchor(&self, kind: ComposerMenu) -> &AnchorSlot {
         match kind {
-            ComposerMenu::Add => &self.add_anchor,
-            ComposerMenu::Model | ComposerMenu::Recent => &self.model_anchor,
-            ComposerMenu::Access => &self.access_anchor,
-            ComposerMenu::Account => &self.account_anchor,
-            ComposerMenu::Workspace => &self.workspace_anchor,
-            ComposerMenu::GitActions => &self.git_action_anchor,
+            ComposerMenu::Add => self.composer.add_anchor(),
+            ComposerMenu::Model | ComposerMenu::Recent => self.composer.model_anchor(),
+            ComposerMenu::Access => self.composer.access_anchor(),
+            ComposerMenu::Account => self.composer.account_anchor(),
+            ComposerMenu::Workspace => self.composer.workspace_anchor(),
+            ComposerMenu::GitActions => self.git.action_anchor(),
             ComposerMenu::Setting(ix) => self
-                .mono_ui
-                .setting_anchors
-                .get(ix)
-                .unwrap_or(&self.model_anchor),
+                .mono
+                .setting_anchor(ix)
+                .unwrap_or_else(|| self.composer.model_anchor()),
         }
     }
     fn close_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.menu = None;
-        window.focus(&self.input.focus_handle(cx), cx);
+        self.composer.close_menu();
+        window.focus(&self.composer.input().focus_handle(cx), cx);
         cx.notify();
     }
     fn toggle_menu(&mut self, kind: ComposerMenu, window: &mut Window, cx: &mut Context<Self>) {
@@ -2228,17 +2027,17 @@ impl Conversation {
             self.toggle_mono_models(window, cx);
             return;
         }
-        self.mono_ui.models = None;
-        if self.menu.as_ref().is_some_and(|open| open.kind == kind) {
+        self.mono.close_models();
+        if self.composer.menu_is(kind) {
             self.close_menu(window, cx);
             return;
         }
         // Another menu gives way at once rather than overlapping this one.
-        self.menu = None;
-        self.completion
+        self.composer.close_menu();
+        self.composer
+            .completion()
             .update(cx, |completion, cx| completion.dismiss(cx));
-        self.git_picker = None;
-        self.git_events = None;
+        self.git.close_picker();
         let mut events = Vec::new();
         let (label, items, width, style) = self.menu_items(kind, &mut events, window, cx);
         // The recent models open on the current one.
@@ -2274,15 +2073,11 @@ impl Conversation {
                         return;
                     }
                 }
-                this.menu = None;
+                this.composer.close_menu();
                 cx.notify();
             }),
         );
-        self.menu = Some(OpenMenu {
-            kind,
-            menu,
-            _events: events,
-        });
+        self.composer.open_menu(kind, menu, events);
         cx.notify();
     }
     fn menu_items(
@@ -2396,7 +2191,7 @@ impl Conversation {
                         MenuAction::new("draft", "Draft")
                             .icon("circle-dashed-hi")
                             .description("Save this message without starting the agent")
-                            .disabled(self.busy || self.follow_ups.state.draft.is_some()),
+                            .disabled(self.turn.busy() || self.follow_ups.has_draft()),
                     ]
                     .into_iter()
                     .map(|action| {
@@ -2423,7 +2218,7 @@ impl Conversation {
                         crate::settings::Preferences::hidden_for_cwd_in(&self.summary.cwd, cx);
                     ModelList::new_for(
                         provider,
-                        self.model.clone(),
+                        self.composer.model_cloned(),
                         &self.summary.cwd,
                         self.settings.account.clone(),
                         cx,
@@ -2452,7 +2247,7 @@ impl Conversation {
                     MenuAction::new("model", "Model")
                         .value_image(provider.id())
                         .value(self.model_info().map_or_else(
-                            || model_name(provider, self.model.as_deref()),
+                            || model_name(provider, self.composer.model()),
                             |model| model_display_name(provider, &model.id, &model.name),
                         ))
                         .flyout(Flyout {
@@ -2484,7 +2279,7 @@ impl Conversation {
     /// The model trigger: the composer's model menu.
     #[cfg(test)]
     pub(crate) fn toggle_model_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.mono.is_some() {
+        if self.mono.is_active() {
             self.toggle_mono_models(window, cx);
             return;
         }
@@ -2493,7 +2288,7 @@ impl Conversation {
     /// `App: Switch Model` (Cmd+.): toggles the recent models, as ModelPicker's
     /// hotkey does.
     pub(crate) fn toggle_recent_models(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.mono_ui.models = None;
+        self.mono.close_models();
         self.toggle_menu(ComposerMenu::Recent, window, cx);
     }
     /// Right-clicking the model trigger opens the recent models over any menu.
@@ -2506,7 +2301,7 @@ impl Conversation {
     /// added when it is not among them.
     fn recent_model_items(&self, cx: &gpui::App) -> Vec<MenuItem> {
         let provider = Kind::from_id(&self.summary.provider);
-        let current = (provider, self.model.clone());
+        let current = (provider, self.composer.model_cloned());
         let hidden = crate::settings::Preferences::hidden_for_cwd_in(&self.summary.cwd, cx);
         let mut choices: Vec<(Kind, Option<String>)> = crate::settings::Preferences::recents_in(cx)
             .iter()
@@ -2550,31 +2345,20 @@ impl Conversation {
         if self.cancel_edit_last_turn(cx) {
             return;
         }
-        if self.busy {
+        if self.turn.busy() {
             self.stop(cx);
         }
     }
     fn stop(&mut self, cx: &mut Context<Self>) {
-        if !self.busy || self.stopping {
+        if !self.turn.busy() || self.turn.stopping() {
             return;
         }
-        self.stopping = true;
-        self.busy = false;
-        self.follow_ups.resuming = false;
-        self.follow_ups.continuations.clear();
-        self.notification_cancelled = true;
-        self.cancel.store(true, Ordering::Relaxed);
-        if !self.follow_ups.state.messages.is_empty() {
-            self.follow_ups.state.paused = true;
-            self.follow_ups.requested = None;
+        self.turn.stop_state();
+        if self.follow_ups.pause_on_stop() {
             self.save_follow_ups(cx);
         }
-        self.follow_ups.ready = false;
         self.clear_background();
-        self.approvals.clear();
         self.dismiss_questions(|_, _| true, cx);
-        self.controls = None;
-        self.status = "Ready".into();
         self.transcript
             .update(cx, |view, cx| view.stop_streaming(cx));
         self.review
@@ -2589,41 +2373,44 @@ impl Conversation {
         cx: &mut Context<Self>,
     ) -> Option<Entity<crate::composer_runner::Runner>> {
         // A Mono already signs its turns with its own mascot.
-        if self.mono.is_some() || !crate::settings::Preferences::composer_mascot_in(cx) {
+        if self.mono.is_active() || !crate::settings::Preferences::composer_mascot_in(cx) {
             return None;
         }
-        if self.busy && self.runner.is_none() {
-            let transcript = self.transcript.clone();
-            self.runner = Some(cx.new(|cx| crate::composer_runner::Runner::new(transcript, cx)));
-        }
-        let runner = self.runner.clone()?;
+        let runner = self
+            .composer
+            .get_or_create_runner(self.turn.busy(), &self.transcript, cx)?;
         let name = monocode_core::project_appearance::MASCOTS
             [self.project_appearance.mascot(&self.summary.cwd)];
         let color = self.project_appearance.color(&self.summary.cwd);
-        runner.update(cx, |r, cx| r.configure(self.busy, name, color, cx));
+        runner.update(cx, |r, cx| r.configure(self.turn.busy(), name, color, cx));
         Some(runner)
     }
     fn composer(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let radius = COMPOSER_RADIUS;
         let command = self.mode();
-        self.input
+        self.composer
+            .input()
             .update(cx, |input, cx| input.selected_command(command, cx));
         let runner = self.composer_runner(cx);
         let pills = self.model_and_access_pills("composer-model", "composer-access", cx);
-        let input = self.input.read(cx);
-        let has_value = input.has_message_text() || !self.attachments.is_empty();
-        self.completion.update(cx, |completion, cx| {
+        let input = self.composer.input().read(cx);
+        let has_value = input.has_message_text() || !self.composer.attachments().is_empty();
+        self.composer.completion().update(cx, |completion, cx| {
             completion.set_cwd(self.execution_cwd(), cx)
         });
         let menu: Vec<_> = self
-            .menu
-            .as_ref()
+            .composer
+            .menu()
             .map(|open| {
-                menu_popover(&open.menu, Anchor::Slot(self.anchor(open.kind).clone()), cx)
-                    .side(Side::Top)
-                    .when(open.kind == ComposerMenu::Account, |p| {
-                        p.width(250.).max_height(260.)
-                    })
+                menu_popover(
+                    open.menu(),
+                    Anchor::Slot(self.anchor(open.kind()).clone()),
+                    cx,
+                )
+                .side(Side::Top)
+                .when(open.kind() == ComposerMenu::Account, |p| {
+                    p.width(250.).max_height(260.)
+                })
             })
             .into_iter()
             .collect();
@@ -2633,7 +2420,7 @@ impl Conversation {
             .flex_shrink_0()
             .flex()
             .flex_col()
-            .child(self.composer_anchor.probe())
+            .child(self.composer.anchor().probe())
             .children(menu)
             .children(self.model_list_popover(cx))
             .children(self.orchestration_card(cx))
@@ -2666,18 +2453,18 @@ impl Conversation {
                                 .child(icon("close", 12.))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.settings.handoff = None;
-                                    this.handoff_brief = None;
+                                    this.accounts.clear_handoff_brief();
                                     this.save_settings(cx);
                                     cx.notify();
                                 })),
                         ),
                 )
             })
-            .when_some(self.git_picker.clone(), |d, picker| {
+            .when_some(self.git.picker().cloned(), |d, picker| {
                 let anchor = if picker.read(cx).mode() == GitMode::Worktree {
-                    self.workspace_anchor.clone()
+                    self.composer.workspace_anchor().clone()
                 } else {
-                    self.branch_anchor.clone()
+                    self.composer.branch_anchor().clone()
                 };
                 let weak = cx.entity().downgrade();
                 d.child(
@@ -2687,9 +2474,8 @@ impl Conversation {
                         .height(320.)
                         .on_dismiss(move |window, cx| {
                             let _ = weak.update(cx, |this, cx| {
-                                this.git_picker = None;
-                                this.git_events = None;
-                                window.focus(&this.input.focus_handle(cx), cx);
+                                this.git.close_picker();
+                                window.focus(&this.composer.input().focus_handle(cx), cx);
                                 cx.notify();
                             });
                         })
@@ -2709,21 +2495,25 @@ impl Conversation {
                     .relative()
                     .rounded(px(radius))
                     .border_1()
-                    .border_color(composer_border(self.input.focus_handle(cx).is_focused(window)))
+                    .border_color(composer_border(
+                        self.composer.input().focus_handle(cx).is_focused(window),
+                    ))
                     .shadow(composer_shadow())
-                    .when(self.file_drag, |d| d.border_color(accent_color().opacity(0.6)))
+                    .when(self.composer.file_drag(), |d| {
+                        d.border_color(accent_color().opacity(0.6))
+                    })
                     .flex()
                     .flex_col()
                     .on_mouse_down(
                         MouseButton::Left,
                         // Keep a focus-tracking ancestor from taking focus back.
                         cx.listener(|this, _, window, cx| {
-                            window.focus(&this.input.focus_handle(cx), cx);
+                            window.focus(&this.composer.input().focus_handle(cx), cx);
                             window.prevent_default();
                         }),
                     )
-                    .child(self.completion.read(cx).composer_probe())
-                    .child(self.btw_home.0.probe())
+                    .child(self.composer.completion().read(cx).composer_probe())
+                    .child(self.btw.home_probe())
                     .child(composer_surface(radius))
                     .children(self.attachment_chips(cx))
                     .child(
@@ -2731,7 +2521,7 @@ impl Conversation {
                             .px_3()
                             .pt(px(10.))
                             .pb(px(14.))
-                            .child(self.completion.clone()),
+                            .child(self.composer.completion().clone()),
                     )
                     .child(
                         div()
@@ -2745,7 +2535,7 @@ impl Conversation {
                                 tool_pill("composer-add", "Add files or choose a mode")
                                     .aria_expanded(self.menu_is(ComposerMenu::Add))
                                     .when(self.menu_is(ComposerMenu::Add), |d| d.bg(content(0.2)))
-                                    .child(self.add_anchor.probe())
+                                    .child(self.composer.add_anchor().probe())
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.toggle_menu(ComposerMenu::Add, window, cx)
                                     }))
@@ -2774,8 +2564,7 @@ impl Conversation {
     }
     fn workspace_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let draft = !self.summary.has_messages;
-        let linked =
-            self.git.as_ref().is_some_and(|s| s.linked) || self.settings.worktree_cwd.is_some();
+        let linked = self.git.is_linked() || self.settings.worktree_cwd.is_some();
         let new = draft && self.settings.new_worktree;
         let label = if new {
             "New worktree"
@@ -2784,9 +2573,11 @@ impl Conversation {
         } else {
             "Current checkout"
         };
-        let enabled = !self.busy && !self.preparing_worktree && self.git.is_some();
+        let enabled =
+            !self.turn.busy() && !self.turn.preparing_worktree() && self.git.has_snapshot();
         // Still reading git is not unavailable: don't dim, then brighten.
-        let dimmed = !enabled && (self.loaded || self.busy || self.preparing_worktree);
+        let dimmed =
+            !enabled && (self.turn.loaded() || self.turn.busy() || self.turn.preparing_worktree());
         let workspace = if draft {
             bar_trigger(
                 "composer-workspace",
@@ -2799,7 +2590,7 @@ impl Conversation {
             )
             .aria_label(format!("Workspace {label}"))
             .aria_expanded(self.menu_is(ComposerMenu::Workspace))
-            .child(self.workspace_anchor.probe())
+            .child(self.composer.workspace_anchor().probe())
             .when(dimmed, |d| d.opacity(0.4))
             .on_click(cx.listener(move |this, _, window, cx| {
                 if enabled {
@@ -2831,11 +2622,19 @@ impl Conversation {
                 .into_any_element()
         };
         let branch = if new {
-            self.settings.worktree_base.clone().or(self.branch.clone())
+            self.settings
+                .worktree_base
+                .clone()
+                .or_else(|| self.git.branch_cloned())
         } else {
-            self.branch.clone()
+            self.git.branch_cloned()
         };
-        let show_context = self.context.and_then(|usage| usage.ratio()).is_some() || draft;
+        let show_context = self
+            .composer
+            .context()
+            .and_then(|usage| usage.ratio())
+            .is_some()
+            || draft;
         div()
             .min_w_0()
             .flex()
@@ -2845,7 +2644,7 @@ impl Conversation {
             .px(px(15.))
             .child(workspace)
             .when_some(branch, |d, branch| {
-                let detached = !new && self.git.as_ref().is_some_and(|s| s.detached);
+                let detached = !new && self.git.is_detached();
                 let label = if detached {
                     format!("detached {branch}")
                 } else {
@@ -2859,7 +2658,7 @@ impl Conversation {
                         ))
                         .aria_description(self.execution_cwd().to_owned())
                         .max_w(px(256.))
-                        .child(self.branch_anchor.probe())
+                        .child(self.composer.branch_anchor().probe())
                         .when(dimmed, |d| d.opacity(0.4))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             if enabled {
@@ -2895,8 +2694,8 @@ impl Conversation {
                     })
                     .when(
                         !self.is_ready()
-                            && !self.busy
-                            && !self.loading
+                            && !self.turn.busy()
+                            && !self.turn.loading()
                             && self.settings.usage_limit.is_none(),
                         |d| {
                             d.child(
@@ -2904,12 +2703,12 @@ impl Conversation {
                                     .id("provider-status")
                                     .debug_selector(|| "provider-status".into())
                                     .role(Role::Status)
-                                    .aria_label(self.status.clone())
+                                    .aria_label(self.turn.status().to_owned())
                                     .max_w(px(220.))
                                     .truncate()
                                     .text_size(px(11.))
                                     .text_color(content(0.45))
-                                    .child(self.status.clone()),
+                                    .child(self.turn.status().to_owned()),
                             )
                         },
                     )
@@ -2932,10 +2731,10 @@ impl Conversation {
         let follow_up = (has_value && !draft)
             .then(|| self.follow_up_action(alternate, cx))
             .flatten();
-        let enabled = !self.attachments.reading
-            && (!self.preparing_worktree || self.busy || self.stopping)
-            && (busy || (has_value && self.loaded))
-            && (busy || !draft || (!self.busy && self.follow_ups.state.draft.is_none()));
+        let enabled = !self.composer.attachments().reading
+            && (!self.turn.preparing_worktree() || self.turn.busy() || self.turn.stopping())
+            && (busy || (has_value && self.turn.loaded()))
+            && (busy || !draft || (!self.turn.busy() && !self.follow_ups.has_draft()));
         // Something to send grows the button into a pill naming the action;
         // empty or stopping, it rests as a square.
         use crate::send_morph::Action;
@@ -2949,7 +2748,7 @@ impl Conversation {
             },
             expanded: !busy && has_value,
         };
-        let frame = self.send_morph.borrow_mut().frame(
+        let frame = self.composer.send_morph().borrow_mut().frame(
             face,
             crate::send_morph::expanded_width(face.action.label(), window),
             !cx.reduce_motion(),
@@ -2968,7 +2767,7 @@ impl Conversation {
                     } else {
                         event.modifiers.control
                     };
-                    if std::mem::replace(&mut this.send_alternate, alternate) != alternate
+                    if this.composer.set_send_alternate(alternate)
                         && this.follow_up_action(alternate, cx).is_some()
                     {
                         cx.notify();
@@ -3002,15 +2801,7 @@ impl Conversation {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if arcade && let Some(arcade) = self.arcade.take() {
-            arcade.update(cx, |arcade, cx| arcade.release(window, cx));
-            if arcade.focus_handle(cx).is_focused(window) {
-                window.focus(&self.input.focus_handle(cx), cx);
-            }
-        }
-        if ink {
-            self.ink = None;
-        }
+        self.composer.retire_empty_canvases(arcade, ink, window, cx);
     }
     // EmptySession.tsx: the composer centred under its question, or resting
     // where it will dock once a neighbouring pane squeezes it narrower than
@@ -3024,24 +2815,10 @@ impl Conversation {
             window,
             cx,
         );
-        let canvas_fill: Option<AnyElement> = match fill {
-            crate::settings::EmptySession::Games => Some(
-                self.arcade
-                    .get_or_insert_with(|| cx.new(crate::arcade::Arcade::new))
-                    .clone()
-                    .into_any_element(),
-            ),
-            crate::settings::EmptySession::Ink if !cx.reduce_motion() => Some(
-                self.ink
-                    .get_or_insert_with(|| cx.new(crate::ink_field::InkField::new))
-                    .clone()
-                    .into_any_element(),
-            ),
-            _ => None,
-        };
+        let canvas_fill = self.composer.empty_canvas_fill(fill, cx);
         let this = cx.entity().downgrade();
-        let narrow = self.narrow;
-        let docked = narrow && self.beside_pane;
+        let narrow = self.composer.narrow();
+        let docked = narrow && self.composer.beside_pane();
         self.attachment_drop_target("empty-session", cx)
             .relative()
             .size_full()
@@ -3055,7 +2832,7 @@ impl Conversation {
                         if now != narrow {
                             cx.defer(move |cx| {
                                 let _ = this.update(cx, |this, cx| {
-                                    this.narrow = now;
+                                    this.composer.set_narrow(now);
                                     cx.notify();
                                 });
                             });
@@ -3133,10 +2910,11 @@ fn perf_prompt(cx: &mut Context<Conversation>) {
             if this.summary.provider != claude {
                 this.summary.provider = claude.into();
                 this.summary.provider_id = None;
-                this.model = None;
-                this.completion
+                this.composer.set_model(None);
+                this.composer
+                    .completion()
                     .update(cx, |completion, cx| completion.set_provider(claude, cx));
-                this.catalog.clear();
+                this.accounts.clear_catalog();
             }
             this.launch_prompt(prompt, Launch::default(), cx);
         })
@@ -3179,10 +2957,10 @@ mod composer_motion_tests {
         });
         window
             .update(cx, |c, w, cx| {
-                c.loaded = true;
-                c.status = "Ready".into();
-                w.focus(&c.input.focus_handle(cx), cx);
-                c.input.update(cx, |i, cx| {
+                c.turn.set_loaded(true);
+                c.turn.set_status("Ready");
+                w.focus(&c.composer.input().focus_handle(cx), cx);
+                c.composer.input().update(cx, |i, cx| {
                     i.replace_text_in_range(None, "First message", w, cx)
                 });
                 cx.notify();
@@ -3198,9 +2976,9 @@ mod composer_motion_tests {
     ) -> Bounds<gpui::Pixels> {
         let from = window
             .update(cx, |c, _, cx| {
-                let from = c.composer_anchor.get().unwrap();
+                let from = c.composer.anchor_bounds_for_test().unwrap();
                 // Use the first-send presentation path without a provider request.
-                c.input.update(cx, |i, cx| {
+                c.composer.input().update(cx, |i, cx| {
                     i.take(cx);
                 });
                 c.begin_turn(cx);
@@ -3233,12 +3011,12 @@ mod composer_motion_tests {
                     window
                         .update(visual, |c, _, cx| {
                             c.summary.has_messages = docked;
-                            c.attachments.paths = if attached {
+                            c.composer.attachments_mut().paths = if attached {
                                 vec![std::path::PathBuf::from("/work/notes.txt")]
                             } else {
                                 Vec::new()
                             };
-                            c.input.update(cx, |input, cx| {
+                            c.composer.input().update(cx, |input, cx| {
                                 input.set_text(
                                     "First typed line\nSecond typed line\nThird typed line".into(),
                                     cx,
@@ -3306,8 +3084,8 @@ mod composer_motion_tests {
         let (initial, transcript) = window
             .update(cx, |c, _, cx| {
                 (
-                    c.composer_anchor.get().unwrap(),
-                    c.transcript.read(cx).list.viewport_bounds(),
+                    c.composer.anchor_bounds_for_test().unwrap(),
+                    c.transcript.read(cx).viewport_bounds(),
                 )
             })
             .unwrap();
@@ -3317,7 +3095,8 @@ mod composer_motion_tests {
         );
         window
             .update(cx, |c, _, cx| {
-                c.composer_motion.elapsed(Duration::from_millis(120));
+                c.composer
+                    .advance_motion_for_test(Duration::from_millis(120));
                 cx.notify();
             })
             .unwrap();
@@ -3325,7 +3104,7 @@ mod composer_motion_tests {
         cx.run_until_parked();
         let middle = window
             .update(cx, |c, w, cx| {
-                let bounds = c.composer_anchor.get().unwrap();
+                let bounds = c.composer.anchor_bounds_for_test().unwrap();
                 let painted = w
                     .painted_quads()
                     .into_iter()
@@ -3338,8 +3117,9 @@ mod composer_motion_tests {
                     (painted.bounds.top().0 / w.scale_factor() - f32::from(bounds.top())).abs()
                         < 1.
                 );
-                assert!(c.input.focus_handle(cx).is_focused(w));
-                c.composer_motion.elapsed(Duration::from_millis(480));
+                assert!(c.composer.input().focus_handle(cx).is_focused(w));
+                c.composer
+                    .advance_motion_for_test(Duration::from_millis(480));
                 cx.notify();
                 bounds
             })
@@ -3347,7 +3127,7 @@ mod composer_motion_tests {
         cx.refresh().unwrap();
         cx.run_until_parked();
         let docked = window
-            .update(cx, |c, _, _| c.composer_anchor.get().unwrap())
+            .update(cx, |c, _, _| c.composer.anchor_bounds_for_test().unwrap())
             .unwrap();
         assert!(
             middle.top() > from.top() + px(30.),
@@ -3360,7 +3140,7 @@ mod composer_motion_tests {
         assert!((docked.bottom() - px(694.)).abs() < px(1.));
         assert_eq!(
             window
-                .update(cx, |c, _, cx| c.transcript.read(cx).list.viewport_bounds())
+                .update(cx, |c, _, cx| c.transcript.read(cx).viewport_bounds())
                 .unwrap(),
             transcript,
             "composer motion must not relayout the transcript"
@@ -3377,13 +3157,16 @@ mod composer_motion_tests {
         let from = begin(narrow, cx);
         narrow
             .update(cx, |c, _, _| {
-                assert!((c.composer_anchor.get().unwrap().top() - from.top()).abs() < px(1.));
+                assert!(
+                    (c.composer.anchor_bounds_for_test().unwrap().top() - from.top()).abs()
+                        < px(1.)
+                );
             })
             .unwrap();
         let history = window(cx, 1000.);
         let from = history
             .update(cx, |c, _, cx| {
-                let from = c.composer_anchor.get().unwrap();
+                let from = c.composer.anchor_bounds_for_test().unwrap();
                 c.summary.has_messages = true;
                 cx.notify();
                 from
@@ -3393,7 +3176,7 @@ mod composer_motion_tests {
         cx.run_until_parked();
         history
             .update(cx, |c, _, _| {
-                assert!(c.composer_anchor.get().unwrap().top() > from.top() + px(100.));
+                assert!(c.composer.anchor_bounds_for_test().unwrap().top() > from.top() + px(100.));
             })
             .unwrap();
     }
@@ -3412,7 +3195,11 @@ mod composer_motion_tests {
         let window = window(cx, 1000.);
         window
             .update(cx, |c, w, cx| {
-                let arcade = c.arcade.clone().expect("the games canvas is shown");
+                let arcade = c
+                    .composer
+                    .arcade_for_test()
+                    .cloned()
+                    .expect("the games canvas is shown");
                 arcade.update(cx, |arcade, cx| arcade.take_control(w, cx));
                 assert!(arcade.focus_handle(cx).is_focused(w));
                 c.summary.has_messages = true;
@@ -3423,8 +3210,8 @@ mod composer_motion_tests {
         cx.run_until_parked();
         window
             .update(cx, |c, w, cx| {
-                assert!(c.arcade.is_none() && c.ink.is_none());
-                assert!(c.input.focus_handle(cx).is_focused(w));
+                assert!(!c.composer.empty_canvas_active());
+                assert!(c.composer.input().focus_handle(cx).is_focused(w));
             })
             .unwrap();
     }
@@ -3444,7 +3231,11 @@ mod composer_motion_tests {
         window
             .update(cx, |c, w, cx| {
                 w.blur(cx);
-                let arcade = c.arcade.clone().expect("the games canvas is shown");
+                let arcade = c
+                    .composer
+                    .arcade_for_test()
+                    .cloned()
+                    .expect("the games canvas is shown");
                 arcade.update(cx, |arcade, cx| arcade.take_control(w, cx));
                 c.summary.has_messages = true;
                 cx.notify();
@@ -3454,7 +3245,7 @@ mod composer_motion_tests {
         cx.run_until_parked();
         window
             .update(cx, |c, w, cx| {
-                assert!(c.input.focus_handle(cx).is_focused(w));
+                assert!(c.composer.input().focus_handle(cx).is_focused(w));
             })
             .unwrap();
     }
@@ -3465,7 +3256,7 @@ mod composer_motion_tests {
         let from = begin(window, cx);
         window
             .update(cx, |c, _, _| {
-                assert!(c.composer_anchor.get().unwrap().top() > from.top() + px(100.));
+                assert!(c.composer.anchor_bounds_for_test().unwrap().top() > from.top() + px(100.));
             })
             .unwrap();
     }
@@ -3474,15 +3265,15 @@ impl Render for Conversation {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(test)]
         let _frame_guard = crate::store::frame_lock_guard();
-        if self._input_focus.is_none() {
-            let focus = self.input.focus_handle(cx);
-            self._input_focus = Some([
+        if !self.composer.has_input_focus() {
+            let focus = self.composer.input().focus_handle(cx);
+            self.composer.set_input_focus([
                 cx.on_focus(&focus, window, |_, _, cx| cx.notify()),
                 cx.on_blur(&focus, window, |_, _, cx| cx.notify()),
             ]);
         }
-        if self.response_events.is_none() {
-            self.response_events = Some(cx.subscribe_in(
+        if !self.response_menu.has_events() {
+            self.response_menu.set_events(cx.subscribe_in(
                 &self.transcript,
                 window,
                 |this, _, request: &ResponseRequest, window, cx| {
@@ -3490,7 +3281,7 @@ impl Render for Conversation {
                 },
             ));
         }
-        if self.mono.is_some() {
+        if self.mono.is_active() {
             self.retire_empty_canvases(true, true, window, cx);
             return self.render_mono(window, cx);
         }
@@ -3506,9 +3297,7 @@ impl Render for Conversation {
                     return;
                 }
                 // BtwSheet: Esc anywhere in this pane folds an open sheet away.
-                if let Some(btw) = this.btw.clone()
-                    && btw.update(cx, |btw, cx| btw.dismiss(window, cx))
-                {
+                if this.btw.dismiss(window, cx) {
                     cx.stop_propagation();
                 }
             }))
@@ -3516,15 +3305,7 @@ impl Render for Conversation {
             .flex_col()
             .size_full()
             .min_w_0()
-            .when_some(self.response_menu.as_ref(), |d, menu| {
-                let panel =
-                    menu_popover(&menu.menu, Anchor::Slot(menu.anchor.clone()), cx).side(Side::Top);
-                d.child(
-                    menu.regions
-                        .iter()
-                        .fold(panel, |panel, region| panel.ignore(region.clone())),
-                )
-            })
+            .children(self.response_menu.popover(cx))
             .child({
                 let git = self.git_action_pill(cx);
                 let changes = self.changes_pill(cx);
@@ -3578,25 +3359,25 @@ impl Render for Conversation {
                         div()
                             .w_full()
                             .max_w(px(COMPOSER_COLUMN))
-                            .opacity(self.btw_home.1)
+                            .opacity(self.btw.home_opacity())
                             .flex()
                             .flex_col()
                             .px(px(10.))
                             .pb(px(6.))
                             .child({
                                 let composer = self
-                                    .composer_motion
+                                    .composer
+                                    .motion()
                                     .clone()
                                     .wrap(self.composer(window, cx))
                                     .into_any_element();
-                                let focus = self.input.focus_handle(cx);
-                                let card = self.questions.front().map(|(card, _)| card);
-                                self.question_overlay
-                                    .wrap(composer, card, &focus, window, cx)
+                                let focus = self.composer.input().focus_handle(cx);
+                                let (overlay, card) = self.turn.overlay_front();
+                                overlay.wrap(composer, card, &focus, window, cx)
                             }),
                     ),
             )
-            .when_some(self.btw.as_ref(), |d, sheet| d.child(sheet.clone()))
+            .when_some(self.btw.sheet(), |d, sheet| d.child(sheet.clone()))
             .children(self.remote_plan_reader(cx))
             .into_any()
     }
@@ -3696,9 +3477,9 @@ mod menu_tests {
         window
             .update(cx, |view, _, cx| {
                 view.summary.provider = "codex".into();
-                view.model = Some("gpt-6.1-sol".into());
+                view.composer.set_model(Some("gpt-6.1-sol".into()));
                 view.settings.effort = Some("xhigh".into());
-                view.catalog = vec![Model {
+                view.accounts.set_catalog_for_test(vec![Model {
                     alias_target: None,
                     id: "gpt-6.1-sol".into(),
                     name: "GPT-6.1 Sol".into(),
@@ -3709,7 +3490,7 @@ mod menu_tests {
                     default: true,
                     tiers: Vec::new(),
                     controls: Vec::new(),
-                }];
+                }]);
                 cx.set_global(crate::settings::Preferences::default());
                 cx.notify();
             })
@@ -3720,7 +3501,9 @@ mod menu_tests {
             .debug_bounds("composer-model-effort")
             .expect("combined model picker includes effort");
         let model = window
-            .update(visual, |view, _, _| view.model_anchor.get().unwrap())
+            .update(visual, |view, _, _| {
+                view.composer.model_anchor().get().unwrap()
+            })
             .unwrap();
         assert!(effort.left() > model.left() && effort.right() < model.right());
         window
@@ -3735,7 +3518,7 @@ mod menu_tests {
         window
             .update(visual, |view, _, _| {
                 assert!(
-                    view.mono_ui.setting_anchors[0].get().is_some(),
+                    view.mono.setting_anchor_set_for_test(0),
                     "beside mode paints its effort control"
                 );
             })
@@ -3812,12 +3595,12 @@ mod menu_tests {
         window
             .update(cx, |view, _, _| {
                 view.summary.provider = "codex".into();
-                view.model = Some("gpt-6.1-sol".into());
+                view.composer.set_model(Some("gpt-6.1-sol".into()));
                 view.settings.effort = Some("xhigh".into());
-                view.catalog.clear();
+                view.accounts.clear_catalog();
                 assert_eq!(view.model_label(), "GPT-6.1-Sol");
                 assert_eq!(view.trigger_effort_label().as_deref(), Some("Extra High"));
-                view.catalog.push(Model {
+                view.accounts.push_catalog_for_test(Model {
                     alias_target: None,
                     id: "gpt-6.1-sol".into(),
                     name: "GPT-6.1 Sol".into(),
@@ -3831,11 +3614,11 @@ mod menu_tests {
                 });
                 assert_eq!(view.model_label(), "GPT-6.1 Sol");
                 assert_eq!(view.trigger_effort_label().as_deref(), Some("Extra High"));
-                view.model = None;
+                view.composer.set_model(None);
                 view.settings.effort = None;
                 assert_eq!(view.model_label(), "GPT-6.1 Sol");
                 assert_eq!(view.trigger_effort_label().as_deref(), Some("High"));
-                view.model = Some("gpt-custom-model".into());
+                view.composer.set_model(Some("gpt-custom-model".into()));
                 assert_eq!(view.model_label(), "GPT-custom-model");
                 assert!(
                     view.model_info().is_none(),
@@ -3851,24 +3634,24 @@ mod menu_tests {
         let window = conversation(cx);
         window
             .update(cx, |view, _, cx| {
-                view.loaded = false;
+                view.turn.set_loaded(false);
                 view.settings.revision = 0;
                 view.restore_worktree(Some("/work/feature".into()), None, cx);
                 assert_eq!(
-                    view.transcript.read(cx).file_link_base.as_deref(),
+                    view.transcript.read(cx).file_link_base(),
                     Some("/work/feature")
                 );
                 // History/transfer/workspace refreshes all pass through sync_review.
                 view.settings.worktree_cwd = Some("/work/transferred".into());
                 view.sync_review(cx);
                 assert_eq!(
-                    view.transcript.read(cx).file_link_base.as_deref(),
+                    view.transcript.read(cx).file_link_base(),
                     Some("/work/transferred")
                 );
                 view.settings.worktree_removed = true;
                 view.sync_review(cx);
                 assert_eq!(
-                    view.transcript.read(cx).file_link_base.as_deref(),
+                    view.transcript.read(cx).file_link_base(),
                     Some("/work/monocode")
                 );
             })
@@ -3979,7 +3762,7 @@ mod menu_tests {
                 cx.new(|cx| {
                     let mut c = Conversation::new(summary, store, cx);
                     // The first frame of a tab whose history is still loading.
-                    c.loading = true;
+                    c.turn.set_loading(true);
                     c
                 })
             })
@@ -3988,8 +3771,8 @@ mod menu_tests {
         let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
         window
             .update(visual, |c, _, _| {
-                assert_eq!(c.branch.as_deref(), Some("main"));
-                assert!(c.git.is_some());
+                assert_eq!(c.git.branch(), Some("main"));
+                assert!(c.git.has_snapshot());
             })
             .unwrap();
         visual.refresh().unwrap();
@@ -3997,8 +3780,8 @@ mod menu_tests {
         // Once loaded, a real status (an error here) still shows.
         window
             .update(visual, |c, _, cx| {
-                c.loading = false;
-                c.status = "Couldn't load".into();
+                c.turn.set_loading(false);
+                c.turn.set_status("Couldn't load");
                 cx.notify();
             })
             .unwrap();
@@ -4075,12 +3858,13 @@ mod menu_tests {
         let window = conversation(cx);
         window
             .update(cx, |c, _, cx| {
-                c.attachments.paths = vec![std::path::PathBuf::from("/work/shot.png")];
+                c.composer.attachments_mut().paths =
+                    vec![std::path::PathBuf::from("/work/shot.png")];
                 assert!(c.attachment_chips(cx).is_some());
-                assert_eq!(c.attachments.photo_count(), 1);
-                c.attachments.remove(0);
+                assert_eq!(c.composer.attachments().photo_count(), 1);
+                c.composer.attachments_mut().remove(0);
                 assert!(c.attachment_chips(cx).is_none());
-                assert_eq!(c.attachments.photo_count(), 0);
+                assert_eq!(c.composer.attachments().photo_count(), 0);
             })
             .unwrap();
     }
@@ -4098,7 +3882,9 @@ mod menu_tests {
             .unwrap()
         });
         window
-            .update(cx, |c, w, cx| w.focus(&c.input.focus_handle(cx), cx))
+            .update(cx, |c, w, cx| {
+                w.focus(&c.composer.input().focus_handle(cx), cx)
+            })
             .unwrap();
         cx.run_until_parked();
         window
@@ -4111,7 +3897,9 @@ mod menu_tests {
     }
     fn input_focused(window: WindowHandle<Conversation>, cx: &mut TestAppContext) -> bool {
         window
-            .update(cx, |c, w, cx| c.input.focus_handle(cx).is_focused(w))
+            .update(cx, |c, w, cx| {
+                c.composer.input().focus_handle(cx).is_focused(w)
+            })
             .unwrap()
     }
 
@@ -4174,7 +3962,7 @@ mod menu_tests {
         });
         window
             .update(cx, |c, w, cx| {
-                c.input.update(cx, |input, cx| {
+                c.composer.input().update(cx, |input, cx| {
                     input.set_text("Keep my unsent draft".into(), cx)
                 });
                 c.settings.new_worktree = true;
@@ -4205,7 +3993,7 @@ mod menu_tests {
             .update(visual, |c, _, _| {
                 assert!(c.menu_is(ComposerMenu::Workspace));
                 assert!(
-                    c.git_picker.is_none(),
+                    !c.git.picker_open(),
                     "the submenu never replaces its parent"
                 );
             })
@@ -4223,8 +4011,8 @@ mod menu_tests {
         visual.run_until_parked();
         window
             .update(visual, |c, w, cx| {
-                assert!(c.menu.is_none());
-                assert!(c.input.focus_handle(cx).is_focused(w));
+                assert!(!c.composer.menu_open());
+                assert!(c.composer.input().focus_handle(cx).is_focused(w));
                 assert!(
                     c.settings.new_worktree,
                     "dismissal does not change workspace mode"
@@ -4250,16 +4038,19 @@ mod menu_tests {
         visual.run_until_parked();
         window
             .update(visual, |c, w, cx| {
-                assert!(c.menu.is_none());
+                assert!(!c.composer.menu_open());
                 assert_eq!(c.execution_cwd(), feature);
                 assert_eq!(
-                    c.transcript.read(cx).file_link_base.as_deref(),
+                    c.transcript.read(cx).file_link_base(),
                     Some(feature.as_str())
                 );
                 assert!(!c.settings.new_worktree);
-                assert!(!c.busy);
-                assert_eq!(c.input.read(cx).text().as_ref(), "Keep my unsent draft");
-                assert!(c.input.focus_handle(cx).is_focused(w));
+                assert!(!c.turn.busy());
+                assert_eq!(
+                    c.composer.input().read(cx).text().as_ref(),
+                    "Keep my unsent draft"
+                );
+                assert!(c.composer.input().focus_handle(cx).is_focused(w));
                 assert_eq!(
                     locked(&c.store)
                         .unwrap()
@@ -4283,7 +4074,10 @@ mod menu_tests {
             .update(visual, |c, _, cx| {
                 assert!(c.settings.worktree_cwd.is_none());
                 assert_eq!(c.execution_cwd(), cwd);
-                assert_eq!(c.input.read(cx).text().as_ref(), "Keep my unsent draft");
+                assert_eq!(
+                    c.composer.input().read(cx).text().as_ref(),
+                    "Keep my unsent draft"
+                );
             })
             .unwrap();
     }
@@ -4294,23 +4088,27 @@ mod menu_tests {
         let window = conversation(cx);
         window
             .update(cx, |c, _, cx| {
-                c.input
+                c.composer
+                    .input()
                     .update(cx, |i, cx| i.set_text("Review this".into(), cx));
                 c.toggle_mode(input::Command::Plan, cx);
-                assert_eq!(c.input.read(cx).text(), "/plan Review this");
+                assert_eq!(c.composer.input().read(cx).text(), "/plan Review this");
                 c.toggle_mode(input::Command::Operator, cx);
-                assert_eq!(c.input.read(cx).text(), "/operator Review this");
+                assert_eq!(c.composer.input().read(cx).text(), "/operator Review this");
                 c.toggle_mode(input::Command::Orchestrator, cx);
-                assert_eq!(c.input.read(cx).text(), "/orchestrator Review this");
+                assert_eq!(
+                    c.composer.input().read(cx).text(),
+                    "/orchestrator Review this"
+                );
                 c.toggle_mode(input::Command::Orchestrator, cx);
-                assert_eq!(c.input.read(cx).text(), "Review this");
+                assert_eq!(c.composer.input().read(cx).text(), "Review this");
                 c.toggle_mode(input::Command::Plan, cx);
             })
             .unwrap();
         cx.run_until_parked();
         window
             .update(cx, |c, w, cx| {
-                c.input.update(cx, |i, cx| {
+                c.composer.input().update(cx, |i, cx| {
                     i.select_range(0..i.text().len(), cx);
                     i.replace_text_in_range(None, "/operator New draft", w, cx);
                 });
@@ -4320,9 +4118,11 @@ mod menu_tests {
         window
             .update(cx, |c, _, cx| {
                 assert!(!c.settings.plan);
-                assert_eq!(c.input.read(cx).text(), "/operator New draft");
+                assert_eq!(c.composer.input().read(cx).text(), "/operator New draft");
                 c.enable_mode(input::Command::Operator, cx);
-                c.input.update(cx, |i, cx| i.select_range(1..1, cx));
+                c.composer
+                    .input()
+                    .update(cx, |i, cx| i.select_range(1..1, cx));
             })
             .unwrap();
         cx.simulate_keystrokes(window.into(), "backspace");
@@ -4330,7 +4130,7 @@ mod menu_tests {
         window
             .update(cx, |c, _, cx| {
                 assert!(!c.settings.operator);
-                assert_eq!(c.input.read(cx).text(), "operator New draft");
+                assert_eq!(c.composer.input().read(cx).text(), "operator New draft");
             })
             .unwrap();
     }
@@ -4349,13 +4149,14 @@ mod menu_tests {
                 .update(cx, |view, _, cx| {
                     // An unsupported synthetic provider stops before any CLI I/O.
                     view.summary.provider = "fixture".into();
-                    view.loaded = true;
-                    view.input
+                    view.turn.set_loaded(true);
+                    view.composer
+                        .input()
                         .update(cx, |i, cx| i.set_text("check the composer".into(), cx));
                     view.toggle_mode(mode, cx);
                     view.send(cx);
-                    assert!(view.busy);
-                    assert!(view.input.read(cx).text().is_empty());
+                    assert!(view.turn.busy());
+                    assert!(view.composer.input().read(cx).text().is_empty());
                     assert!(
                         !view.settings.plan
                             && !view.settings.operator
@@ -4372,7 +4173,7 @@ mod menu_tests {
                         .unwrap()
                         .unwrap();
                     assert!(!saved.plan && !saved.operator && !saved.orchestrator);
-                    assert!(view.input.read(cx).text().is_empty());
+                    assert!(view.composer.input().read(cx).text().is_empty());
                 })
                 .unwrap();
         }
@@ -4392,8 +4193,8 @@ mod menu_tests {
         cx.run_until_parked();
         window
             .update(cx, |c, _, _| {
-                assert!(c.menu.is_none());
-                assert_eq!(c.model.as_deref(), Some("sonnet"));
+                assert!(!c.composer.menu_open());
+                assert_eq!(c.composer.model(), Some("sonnet"));
                 // The pill drops the catalog's "Claude " prefix, as React's does.
                 assert_eq!(c.model_label(), "Sonnet");
             })
@@ -4405,8 +4206,8 @@ mod menu_tests {
         cx.run_until_parked();
         window
             .update(cx, |c, _, _| {
-                assert!(c.menu.is_none());
-                assert_eq!(c.model.as_deref(), Some("sonnet"));
+                assert!(!c.composer.menu_open());
+                assert_eq!(c.composer.model(), Some("sonnet"));
             })
             .unwrap();
         assert!(input_focused(window, cx));
@@ -4417,7 +4218,7 @@ mod menu_tests {
         let window = conversation(cx);
         window
             .update(cx, |c, _, cx| {
-                c.model = Some("opus".into());
+                c.composer.set_model(Some("opus".into()));
                 let prefs =
                     crate::settings::Preferences::from(monocode_core::prefs_schema::Preferences {
                         recent_models: [
@@ -4441,7 +4242,7 @@ mod menu_tests {
         let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
         visual.run_until_parked();
         let pill = window
-            .update(visual, |c, _, _| c.model_anchor.get().unwrap())
+            .update(visual, |c, _, _| c.composer.model_anchor().get().unwrap())
             .unwrap()
             .center();
         visual.simulate_event(gpui::MouseDownEvent {
@@ -4479,9 +4280,9 @@ mod menu_tests {
         visual.run_until_parked();
         window
             .update(visual, |c, _, cx| {
-                assert!(c.menu.is_none());
+                assert!(!c.composer.menu_open());
                 assert_eq!(c.summary.provider, "codex");
-                assert_eq!(c.model.as_deref(), Some("gpt-6-luna"));
+                assert_eq!(c.composer.model(), Some("gpt-6-luna"));
                 let recent = &cx.global::<crate::settings::Preferences>().recent_models[0];
                 assert_eq!(recent.model.as_deref(), Some("gpt-6-luna"));
                 // App: Switch Model toggles the same menu.
@@ -4497,7 +4298,7 @@ mod menu_tests {
             .update(visual, |c, w, cx| c.toggle_recent_models(w, cx))
             .unwrap();
         window
-            .update(visual, |c, _, _| assert!(c.menu.is_none()))
+            .update(visual, |c, _, _| assert!(!c.composer.menu_open()))
             .unwrap();
     }
 
@@ -4520,12 +4321,12 @@ mod menu_tests {
         .unwrap();
         cx.run_until_parked();
         window
-            .update(cx, |c, _, _| assert!(c.menu.is_none()))
+            .update(cx, |c, _, _| assert!(!c.composer.menu_open()))
             .unwrap();
         open(window, ComposerMenu::Add, cx);
         open(window, ComposerMenu::Add, cx);
         window
-            .update(cx, |c, _, _| assert!(c.menu.is_none()))
+            .update(cx, |c, _, _| assert!(!c.composer.menu_open()))
             .unwrap();
         assert!(input_focused(window, cx));
     }
@@ -4572,8 +4373,8 @@ mod menu_tests {
         cx.run_until_parked();
         window
             .read_with(cx, |c, _| {
-                assert!(c.loaded);
-                assert!(!c.receipts.is_empty());
+                assert!(c.turn.loaded());
+                assert!(!c.turn.receipts().is_empty());
                 assert!(!c.settings.operator_enabled);
             })
             .unwrap();

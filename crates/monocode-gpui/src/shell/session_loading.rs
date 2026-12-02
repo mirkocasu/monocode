@@ -157,9 +157,9 @@ impl SessionRegistry {
         };
         {
             let chat = view.read(cx);
-            entry.summary = chat.summary.clone();
+            entry.summary = chat.summary().clone();
             entry.draft = chat.has_saved_draft();
-            entry.worktree = Some(chat.settings.worktree_cwd.clone());
+            entry.worktree = Some(chat.settings().worktree_cwd.clone());
             // The sidebar row falls back to these once the live view is gone.
             if let Some((_, branch)) = chat.sidebar_details() {
                 let details = entry.details.get_or_insert_with(Default::default);
@@ -492,8 +492,9 @@ impl Shell {
         let entry = self.sessions.entries.get(&id)?;
         let live = entry.view.as_ref().map(|view| view.read(cx));
         Some(Metadata {
-            summary: live.map_or(&entry.summary, |v| &v.summary),
-            busy: live.is_some_and(|v| v.busy) || entry.remote_mark.is_some_and(|state| state.0),
+            summary: live.map_or(&entry.summary, |v| v.summary()),
+            busy: live.is_some_and(|v| v.is_busy())
+                || entry.remote_mark.is_some_and(|state| state.0),
             live,
             draft: entry.draft,
             remote_waiting: entry.remote_mark.is_some_and(|state| state.1),
@@ -505,7 +506,7 @@ impl Shell {
                 && !s.summary.has_messages
                 && !s.busy
                 && !s.has_saved_draft()
-                && s.live.is_none_or(|v| v.input.read(cx).text().is_empty())
+                && s.live.is_none_or(|v| v.input().read(cx).text().is_empty())
         }) && self.review_state(id, cx).is_none_or(|r| r.tabs.is_empty())
     }
     /// Opening and explicit previews materialize chats; enumerating or scrolling
@@ -556,15 +557,13 @@ impl Shell {
                     || self.renaming.as_ref().is_some_and(|r| {
                         r.target == super::session_groups::RenameTarget::Session(id)
                     });
-                let idle = !chat.busy
+                let idle = !chat.is_busy()
                     && !chat.needs_approval()
                     && !chat.responding()
                     && !chat.external_submission_pending(cx)
                     && chat.available_for_managed_run(cx)
-                    && chat.mono.is_none()
-                    && chat.orchestration_plan.is_none()
-                    && chat.orchestration_progress.is_none()
-                    && chat.settings.usage_limit.is_none();
+                    && !chat.is_mono_or_orchestrating()
+                    && chat.settings().usage_limit.is_none();
                 (!pinned_by_shell && idle).then(|| (id, self.sessions.recency(id), view.clone()))
             })
             .collect();
@@ -589,8 +588,11 @@ impl Shell {
             .live_views()
             .filter_map(|(id, view)| {
                 let chat = view.read(cx);
-                (!shown.contains(&id) && preview != Some(id) && !chat.busy && chat.history_loaded())
-                    .then(|| (id, self.sessions.recency(id), chat.history_weight(cx)))
+                (!shown.contains(&id)
+                    && preview != Some(id)
+                    && !chat.is_busy()
+                    && chat.history_loaded())
+                .then(|| (id, self.sessions.recency(id), chat.history_weight(cx)))
             })
             .collect();
         inactive.sort_unstable_by_key(|&(id, recency, _)| (recency, id));
@@ -1169,7 +1171,7 @@ mod tests {
                 let chat = shell.sessions.view(ids[0]).unwrap().read(cx);
                 assert!(chat.history_loaded());
                 assert_eq!(
-                    chat.transcript.read(cx).source_rows()[0].text,
+                    chat.transcript().read(cx).source_rows()[0].text,
                     "Saved answer 0"
                 );
             })

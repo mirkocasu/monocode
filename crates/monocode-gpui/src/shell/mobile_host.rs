@@ -580,11 +580,11 @@ impl Shell {
                         metadata: monocode_core::store::MobileSessionMetadata {
                             model: view.mobile_model().map(str::to_owned),
                             branch: view.branch_name().map(str::to_owned),
-                            worktree_cwd: view.settings.worktree_cwd.clone(),
-                            worktree_removed: view.settings.worktree_removed,
-                            access: view.settings.access,
+                            worktree_cwd: view.settings().worktree_cwd.clone(),
+                            worktree_removed: view.settings().worktree_removed,
+                            access: view.settings().access,
                         },
-                        busy: view.busy,
+                        busy: view.is_busy(),
                         waiting: match view.mobile_waiting(cx) {
                             Some(crate::conversation::MobileWaiting::Approval) => Some("approval"),
                             Some(crate::conversation::MobileWaiting::Question) => Some("question"),
@@ -661,19 +661,19 @@ impl Shell {
                         let live = manager.open_chat(&mono.id).map(|chat| {
                             let chat = chat.read(cx);
                             let history_loaded = chat.history_loaded();
-                            let rows = chat.transcript.read(cx).source_rows();
+                            let rows = chat.transcript().read(cx).source_rows();
                             let rows_len = rows.len();
                             let last_message = if !history_loaded {
                                 self.mobile
                                     .mono_previews
-                                    .get(&chat.summary.id)
-                                    .filter(|cached| cached.updated_at == chat.summary.updated_at)
+                                    .get(&chat.summary().id)
+                                    .filter(|cached| cached.updated_at == chat.summary().updated_at)
                                     .map(|cached| cached.text.clone())
                                     .unwrap_or_default()
-                            } else if !chat.busy
+                            } else if !chat.is_busy()
                                 && let Some(cached) =
-                                    self.mobile.mono_previews.get(&chat.summary.id)
-                                && cached.updated_at == chat.summary.updated_at
+                                    self.mobile.mono_previews.get(&chat.summary().id)
+                                && cached.updated_at == chat.summary().updated_at
                                 && cached.rows_len == rows_len
                             {
                                 cached.text.clone()
@@ -682,16 +682,16 @@ impl Shell {
                             };
                             LiveMonoSnapshot {
                                 status: chat.mono_status().to_owned(),
-                                busy: chat.busy,
+                                busy: chat.is_busy(),
                                 history_loaded,
                                 rows_len,
-                                harness: chat.summary.provider.clone(),
+                                harness: chat.summary().provider.clone(),
                                 model: mobile_catalog::model_id(
-                                    Kind::from_id(&chat.summary.provider),
+                                    Kind::from_id(&chat.summary().provider),
                                     chat.mobile_model(),
                                 ),
                                 last_message,
-                                last_active_at: chat.summary.updated_at,
+                                last_active_at: chat.summary().updated_at,
                             }
                         });
                         (mono.clone(), live)
@@ -1286,18 +1286,18 @@ impl Shell {
         };
         let snapshot = Snapshot {
             usage_limit: chat.mobile_usage_limit(cx),
-            rows: chat.transcript.read(cx).source_rows(),
-            turns: &chat.receipts,
-            cwd: &chat.summary.cwd,
-            harness: &chat.summary.provider,
+            rows: chat.transcript().read(cx).source_rows(),
+            turns: chat.receipts(),
+            cwd: &chat.summary().cwd,
+            harness: &chat.summary().provider,
             model: chat.mobile_model().map(str::to_owned),
-            busy: chat.busy,
+            busy: chat.is_busy(),
             waiting,
             mono,
             pending: chat.mobile_pending(cx),
             launches: &launches,
             question: chat.mobile_question(cx),
-            history: chat.transcript.read(cx).older_history_cursor(),
+            history: chat.transcript().read(cx).older_history_cursor(),
         };
         Some(f(&snapshot))
     }
@@ -1492,7 +1492,7 @@ impl Shell {
         if watch.observed == Some(view.entity_id()) {
             return;
         }
-        let transcript = view.read(cx).transcript.clone();
+        let transcript = view.read(cx).transcript().clone();
         let watch_id = id.to_owned();
         let watch_id_tx = watch_id.clone();
         let observers = vec![
@@ -2112,7 +2112,7 @@ impl Shell {
     /// A Mono's report, posted to its chat on its own.
     pub(super) fn notify_mobile_post(&mut self, session: i64, body: &str, cx: &mut Context<Self>) {
         if let Some(view) = self.notification_chat(session, cx) {
-            let summary = view.read(cx).summary.clone();
+            let summary = view.read(cx).summary().clone();
             self.notify_mobile(&summary, "monoMessages", body, cx);
         }
     }
@@ -2232,12 +2232,12 @@ impl Shell {
                     Some(view) => {
                         let v = view.read(cx);
                         Ok(ResolvedTarget::Ready {
-                            cwd: v.summary.cwd.clone(),
-                            kind: Kind::from_id(&v.summary.provider),
+                            cwd: v.summary().cwd.clone(),
+                            kind: Kind::from_id(&v.summary().provider),
                             model: v.mobile_model().map(str::to_owned),
                             settings: v.mobile_model_settings(),
-                            access: v.settings.access,
-                            account: Some(v.settings.account.id.clone()),
+                            access: v.settings().access,
+                            account: Some(v.settings().account.id.clone()),
                         })
                     }
                     None => match target {
@@ -2965,9 +2965,9 @@ mod tests {
                 shell.sessions.set_sidebar_hidden(saved, true);
                 assert!(ids(shell, cx).is_empty());
                 shell.sessions.set_sidebar_hidden(saved, false);
-                view.update(cx, |chat, _| chat.summary.archived = true);
+                view.update(cx, |chat, _| chat.set_archived(true));
                 assert!(ids(shell, cx).is_empty());
-                shell.sessions[&blank].update(cx, |chat, _| chat.summary.has_messages = true);
+                shell.sessions[&blank].update(cx, |chat, _| chat.summary_mut().has_messages = true);
                 assert_eq!(
                     ids(shell, cx),
                     vec![blank],
@@ -2998,7 +2998,7 @@ mod tests {
                         None,
                         cx,
                     );
-                    v.settings.usage_limit = Some(monocode_core::usage::Limit {
+                    v.settings_mut().usage_limit = Some(monocode_core::usage::Limit {
                         resets_at: Some(monocode_core::time::now_ms() as i64 + 60_000),
                         resume_at_reset: false,
                     });
@@ -3019,16 +3019,16 @@ mod tests {
             assert_eq!(from_disk["token"], live["token"]);
             let params = json!({"conversationId":conversation, "token":from_disk["token"], "enabled":false});
             shell.mobile_session_command(AppMethod::SessionResumeUsageAtReset, &params, window, cx).unwrap();
-            assert!(!shell.sessions[&id].read(cx).settings.usage_limit.as_ref().unwrap().resume_at_reset);
+            assert!(!shell.sessions[&id].read(cx).settings().usage_limit.as_ref().unwrap().resume_at_reset);
             assert!(shell.mobile_session_command(AppMethod::SessionResumeUsageAtReset, &params, window, cx).unwrap_err().contains("changed"));
             shell.sessions[&id].update(cx, |v, _| {
-                v.settings.usage_limit.as_mut().unwrap().resets_at = None;
-                v.mono = Some(monocode_core::agent::MonoContext { mono: Default::default(), root: "/fixture".into(), executable: "/fixture/binary".into() });
+                v.settings_mut().usage_limit.as_mut().unwrap().resets_at = None;
+                v.set_mono_for_test(Some(monocode_core::agent::MonoContext { mono: Default::default(), root: "/fixture".into(), executable: "/fixture/binary".into() }));
             });
             let token = shell.sessions[&id].read(cx).mobile_usage_limit(cx)["token"].clone();
             let params = json!({"conversationId":conversation, "token":token});
             shell.mobile_session_command(AppMethod::SessionResumeUsage, &params, window, cx).unwrap();
-            assert!(shell.sessions[&id].read(cx).settings.usage_limit.is_none());
+            assert!(shell.sessions[&id].read(cx).settings().usage_limit.is_none());
             assert!(shell.mobile_session_command(AppMethod::SessionResumeUsage, &params, window, cx).unwrap_err().contains("no longer paused"));
             shell.close_pane(id, window, cx);
             shell.forget_session(id, cx);
@@ -3340,7 +3340,7 @@ mod tests {
             .update(cx, |shell, _, cx| {
                 let view = shell.sessions[&saved_id].clone();
                 view.update(cx, |v, cx| {
-                    v.transcript.update(cx, |t, cx| {
+                    v.transcript().update(cx, |t, cx| {
                         let start = t.source_rows().len();
                         t.patch(
                             start,
@@ -3402,7 +3402,7 @@ mod tests {
                 shell.mobile.host = Some(host.clone());
                 for id in [session_a, session_b] {
                     shell.sessions[&id].update(cx, |v, cx| {
-                        v.transcript.update(cx, |t, cx| {
+                        v.transcript().update(cx, |t, cx| {
                             t.patch(
                                 0,
                                 vec![
@@ -3449,7 +3449,7 @@ mod tests {
                     .turns
                     .builds = 0;
                 shell.sessions[&session_a].update(cx, |v, cx| {
-                    v.transcript.update(cx, |t, cx| {
+                    v.transcript().update(cx, |t, cx| {
                         let start = t.source_rows().len();
                         t.patch(
                             start,
