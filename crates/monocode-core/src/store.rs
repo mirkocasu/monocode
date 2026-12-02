@@ -110,6 +110,13 @@ impl Store {
     pub fn database_path(&self) -> &Path {
         &self.path
     }
+    pub fn automations(&mut self) -> Result<crate::automations::Service<'_>, String> {
+        let _ = self.writer()?;
+        self.ensure_once("automations", || {
+            crate::automations::ensure_tables(&self.conn).map_err(|e| e.to_string())
+        })?;
+        Ok(crate::automations::Service::on(&mut self.conn))
+    }
     pub fn data_dir(&self) -> Option<&Path> {
         (self.path != Path::new(":memory:"))
             .then(|| self.path.parent())

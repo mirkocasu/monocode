@@ -718,6 +718,15 @@ impl Service {
         self.adapter(provider).disconnect(url)
     }
     pub fn list(&self, projects: &[PathBuf], state: &ViewState) -> Snapshot {
+        self.list_providers(&Provider::ALL, projects, state)
+    }
+
+    pub fn list_providers(
+        &self,
+        providers: &[Provider],
+        projects: &[PathBuf],
+        state: &ViewState,
+    ) -> Snapshot {
         let mut snapshot = Snapshot::default();
         let request = ListRequest {
             projects,
@@ -729,7 +738,7 @@ impl Service {
                 40
             },
         };
-        for provider in Provider::ALL {
+        for &provider in providers {
             let adapter = self.adapter(provider);
             let status = match adapter.status() {
                 Ok(status) => status,
