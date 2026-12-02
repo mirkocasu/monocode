@@ -458,7 +458,11 @@ pub(crate) fn ensure_tables(conn: &Connection) -> rusqlite::Result<()> {
     }
     if added_status {
         conn.execute(
-            "UPDATE automation_runs SET status = COALESCE(json_extract(run_json, '$.status'), '')
+            "UPDATE automation_runs
+             SET status = CASE
+                 WHEN json_valid(run_json) THEN COALESCE(json_extract(run_json, '$.status'), '')
+                 ELSE ''
+             END
              WHERE status = ''",
             [],
         )?;
@@ -802,7 +806,7 @@ fn list_runs(conn: &Connection, automation_id: &str) -> Result<Vec<AutomationRun
     let mut statement = conn
         .prepare(
             "SELECT run_json FROM automation_runs WHERE automation_id = ?1
-             ORDER BY created_at DESC LIMIT ?2",
+             ORDER BY created_at DESC, rowid DESC LIMIT ?2",
         )
         .map_err(|error| error.to_string())?;
     let rows = statement
@@ -825,7 +829,7 @@ fn trim_history(conn: &Connection, automation_id: &str) -> Result<(), String> {
     let mut statement = conn
         .prepare(
             "SELECT id, status, run_json FROM automation_runs WHERE automation_id = ?1
-             ORDER BY created_at DESC, id DESC",
+             ORDER BY created_at DESC, rowid DESC",
         )
         .map_err(|error| error.to_string())?;
     let rows = statement
@@ -1003,7 +1007,8 @@ impl<'a> Service<'a> {
             .prepare(
                 "SELECT id, run_json FROM automation_runs
                  WHERE (status IN ('pending', 'running')
-                        OR (status = '' AND json_extract(run_json, '$.status') IN ('pending', 'running')))
+                        OR (status = '' AND json_valid(run_json)
+                            AND json_extract(run_json, '$.status') IN ('pending', 'running')))
                    AND created_at <= ?1
                  ORDER BY created_at, id",
             )
@@ -1910,6 +1915,7 @@ mod tests {
 
         let history = service.runs(&automation.id).unwrap();
         assert_eq!(history.len(), 6);
+        assert_eq!(history[0].status, RunStatus::Pending);
         assert_eq!(
             history
                 .iter()
@@ -1965,6 +1971,48 @@ mod tests {
             .iter()
             .any(|d| d.automation.id == healthy.id && d.run.trigger == "scheduled"));
         assert_eq!(service.list().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn migrating_pre_p49_table_with_corrupt_run_json_does_not_fail() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("legacy.sqlite");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE automations (
+               id TEXT PRIMARY KEY,
+               definition_json TEXT NOT NULL,
+               enabled INTEGER NOT NULL,
+               next_run_at INTEGER NOT NULL,
+               updated_at INTEGER NOT NULL
+             );
+             CREATE TABLE automation_runs (
+               id TEXT PRIMARY KEY,
+               automation_id TEXT NOT NULL REFERENCES automations(id) ON DELETE CASCADE,
+               created_at INTEGER NOT NULL,
+               run_json TEXT NOT NULL
+             );",
+        )
+        .unwrap();
+        let mut healthy = Automation::new("/repo".into(), "codex".into(), "model".into());
+        healthy.name = "Healthy".into();
+        healthy.prompt = "Check".into();
+        healthy.triggers = vec![AutomationTrigger::new("time", "daily")];
+        let now = crate::time::now_ms() as i64;
+        healthy.next_run_at = now - 1;
+        write_automation(&conn, &healthy).unwrap();
+        conn.execute(
+            "INSERT INTO automation_runs (id, automation_id, created_at, run_json)
+             VALUES ('corrupt-legacy-run', ?1, ?2, '{not-json')",
+            params![healthy.id, now - 20],
+        )
+        .unwrap();
+        drop(conn);
+
+        let mut service = Service::open(&path).unwrap();
+        let poll = service.poll(Some(now), now).unwrap();
+        assert_eq!(poll.runs.len(), 1);
+        assert_eq!(poll.runs[0].automation.id, healthy.id);
     }
 
     #[test]

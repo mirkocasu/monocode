@@ -549,6 +549,7 @@ impl Automations {
             .expand_mentions(editor.prompt.read(cx).text());
         for trigger in &mut draft.triggers {
             trigger.time = trigger.time.trim().to_string();
+            trigger.actor = "anyone".into();
             if let Some(fields) = editor.fields.iter().find(|f| f.id == trigger.id) {
                 trigger.repo.clear();
                 trigger.repos = fields
@@ -1462,5 +1463,40 @@ mod tests {
                 assert!(!editor.dirty && !editor.edited);
             })
             .unwrap();
+    }
+
+    #[gpui::test]
+    fn saving_legacy_automation_with_hidden_actor_normalizes_it_to_anyone(cx: &mut TestAppContext) {
+        let (window, _) = open(cx);
+        let legacy_id = window
+            .update(cx, |view, _, cx| {
+                let mut legacy = Automation::new("/work/app".into(), "codex".into(), "".into());
+                legacy.name = "Legacy actor".into();
+                legacy.prompt = "Review PR".into();
+                let mut trigger = AutomationTrigger::new("github", "pull_request_opened");
+                trigger.actor = "alice".into();
+                legacy.triggers = vec![trigger];
+                legacy.sync_triggers(monocode_core::time::now_ms() as i64);
+                let id = legacy.id.clone();
+                view.automations.push(legacy);
+                view.select(id.clone(), cx);
+                let collected = view.collected(cx).unwrap();
+                assert_eq!(collected.triggers[0].actor, "anyone");
+                id
+            })
+            .unwrap();
+        let saved = window
+            .update(cx, |view, _, cx| {
+                let draft = view.collected(cx).unwrap();
+                locked(&view.database)
+                    .unwrap()
+                    .automations()
+                    .unwrap()
+                    .upsert(draft)
+                    .unwrap()
+            })
+            .unwrap();
+        assert_eq!(saved.id, legacy_id);
+        assert_eq!(saved.triggers[0].actor, "anyone");
     }
 }
