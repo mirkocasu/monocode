@@ -19,6 +19,7 @@ use super::{
 };
 use crate::theme::*;
 use crate::{
+    commands,
     popover::{Align, Anchor, Side, popover},
     store::locked,
     ui::{AnchorSlot, icon, icon_button, provider_icon},
@@ -1103,9 +1104,9 @@ impl Shell {
             self.sidebar.hovered_space = None;
         }
         let prefs = &self.workspace.preferences;
-        let shortcuts = ["Project: Previous", "Project: Next"]
+        let shortcuts = [&commands::PREVIOUS_PROJECT, &commands::NEXT_PROJECT]
             .into_iter()
-            .filter_map(|command| crate::settings::command_shortcut(prefs, command))
+            .filter_map(|command| command.label(&prefs.keybindings))
             .collect::<Vec<_>>()
             .join(" / ");
         // A short slide in from the side the new spaces come from.

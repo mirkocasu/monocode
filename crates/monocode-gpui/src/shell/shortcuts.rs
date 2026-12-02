@@ -26,14 +26,9 @@ pub(super) struct Shortcuts {
     _native: Option<macos::NativeKeys>,
 }
 
+/// The command table's actions, and Quit, which main binds app-wide.
 fn workspace_action(action: &dyn Action) -> bool {
-    let name = action.name();
-    (name.starts_with("workspace::")
-        && !matches!(
-            name,
-            "workspace::FocusNext" | "workspace::FocusPrevious" | "workspace::DismissMenu"
-        ))
-        || name == "application::Quit"
+    crate::commands::is_command_action(action) || action.name() == "application::Quit"
 }
 
 /// Keymap owns precedence, disabled bindings, physical-key matching and chords.
@@ -184,7 +179,7 @@ mod tests {
                         .preferences
                         .keybindings
                         .insert("App: Toggle Sidebar".into(), binding);
-                    crate::settings::apply_keybindings(&shell.workspace.preferences, cx);
+                    crate::commands::apply(&shell.workspace.preferences.keybindings, cx);
                     window.focus(&orphan, cx);
                 })
                 .unwrap();

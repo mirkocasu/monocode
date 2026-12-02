@@ -155,11 +155,9 @@ impl Controller {
         &mut self,
         prefs: &crate::settings::Preferences,
     ) -> Option<async_channel::Receiver<()>> {
-        let shortcut = match prefs.keybindings.get("App: Quick Composer") {
-            Some(Some(v)) => v.clone(),
-            Some(None) => String::new(),
-            None => "cmd-shift-space".into(),
-        };
+        let shortcut = crate::commands::QUICK_COMPOSER
+            .external_shortcut(&prefs.keybindings)
+            .unwrap_or_default();
         let config = format!("{}:{shortcut}", prefs.quick_composer);
         if self.config == config {
             return None;

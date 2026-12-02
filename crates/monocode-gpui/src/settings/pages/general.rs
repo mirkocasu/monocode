@@ -100,30 +100,29 @@ impl SettingsView {
             ),
         ];
         if cfg!(target_os = "macos") {
-            workspace.push(self.row(
-                Some("quick-composer"),
-                false,
-                "Quick composer",
-                Some(format!(
-                    "Press {} from any app. Return starts a session in the background; ⌘Return opens it. Change the shortcut in Keybindings.",
-                    super::keybindings::quick_composer_label(p)
-                ).into()),
-                self.toggle(
-                    "quick-composer",
-                    "Quick composer",
-                    p.quick_composer,
+            workspace.push(
+                self.row(
+                    Some("quick-composer"),
                     false,
-                    cx,
-                    |this, on, cx| this.update(cx, |p| p.quick_composer = on),
-                )
-                .after(
-                    self.ctx
-                        .quick_error
-                        .iter()
-                        .map(|error| super::super::widgets::note(error.clone()))
-                        .collect(),
+                    "Quick composer",
+                    Some(super::keybindings::quick_composer_note(p).into()),
+                    self.toggle(
+                        "quick-composer",
+                        "Quick composer",
+                        p.quick_composer,
+                        false,
+                        cx,
+                        |this, on, cx| this.update(cx, |p| p.quick_composer = on),
+                    )
+                    .after(
+                        self.ctx
+                            .quick_error
+                            .iter()
+                            .map(|error| super::super::widgets::note(error.clone()))
+                            .collect(),
+                    ),
                 ),
-            ));
+            );
         }
         workspace.push(self.row(
             Some("search-panel"),

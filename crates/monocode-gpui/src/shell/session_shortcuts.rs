@@ -134,7 +134,7 @@ mod tests {
                     .preferences
                     .keybindings
                     .insert("Session: Archive".into(), None);
-                crate::settings::apply_keybindings(&shell.workspace.preferences, cx);
+                crate::commands::apply(&shell.workspace.preferences.keybindings, cx);
             })
             .unwrap();
         cx.simulate_keystrokes(window.into(), &shortcut());
@@ -151,7 +151,7 @@ mod tests {
                     .preferences
                     .keybindings
                     .insert("Session: Archive".into(), Some(format!("{modifier}-alt-a")));
-                crate::settings::apply_keybindings(&shell.workspace.preferences, cx);
+                crate::commands::apply(&shell.workspace.preferences.keybindings, cx);
             })
             .unwrap();
         cx.simulate_keystrokes(window.into(), &shortcut());

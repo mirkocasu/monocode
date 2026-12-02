@@ -489,7 +489,7 @@ impl Shell {
             {
                 self.probe.keymap_reinstalls += 1;
             }
-            crate::settings::apply_keybindings(&self.workspace.preferences, cx);
+            crate::commands::apply(&self.workspace.preferences.keybindings, cx);
         }
         // After the keymap, so the menu shows rebound shortcuts.
         if menu_changed {
@@ -1433,6 +1433,36 @@ mod tests {
             .update(visual, |shell, _, cx| {
                 assert_eq!(shell.workspace.preferences.theme_hue, 360);
                 assert_eq!(cx.global::<crate::settings::Preferences>().theme_hue, 360);
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn title_bar_labels_follow_rebound_and_disabled_shortcuts(cx: &mut TestAppContext) {
+        let (window, _, _) = window(cx);
+        window
+            .update(cx, |shell, _, _| {
+                let keys = &mut shell.workspace.preferences.keybindings;
+                keys.insert("App: Toggle Sidebar".into(), Some("cmd-shift-e".into()));
+                keys.insert("App: Toggle Session Sidebar".into(), None);
+                keys.insert("Pane: Close".into(), Some("alt-shift-w".into()));
+                let shortcut = crate::commands::keys_label("cmd-shift-e");
+                assert_eq!(
+                    shell.toggle_sidebar_label(),
+                    format!("Toggle Sidebar ({shortcut})")
+                );
+                assert_eq!(
+                    shell.toggle_right_panel_label(true),
+                    "Toggle right sidebar (uncommitted changes)"
+                );
+                let close = shell.hinted(
+                    crate::popover::MenuAction::new("close", "Close Tab"),
+                    &crate::commands::CLOSE_PANE,
+                );
+                assert_eq!(
+                    close.shortcut.as_deref(),
+                    Some(crate::commands::keys_label("alt-shift-w").as_str())
+                );
             })
             .unwrap();
     }

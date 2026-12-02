@@ -3,8 +3,8 @@
 //! dropped files and VS Code-style keyboard navigation. Directory reads and
 //! every file operation run off the UI thread.
 use crate::ui::icon;
-use crate::ui::{MOD, SHIFT};
 use crate::{
+    commands,
     file_icons::file_type_icon,
     fs_watch::Touched,
     git_status::{GitChanged, ProjectGit, checkout},
@@ -30,13 +30,6 @@ use std::{
 
 /// Projects whose listings and tree state survive switching away.
 const KEPT_PROJECTS: usize = 8;
-const REVEAL_LABEL: &str = if cfg!(target_os = "macos") {
-    "Reveal in Finder"
-} else if cfg!(target_os = "windows") {
-    "Reveal in File Explorer"
-} else {
-    "Open Containing Folder"
-};
 const ROW: f32 = 30.;
 const ENTRY_FONT_SIZE: f32 = 13.;
 
@@ -1100,42 +1093,37 @@ impl Explorer {
                 && (paste_parent == c.path || paste_parent.starts_with(&format!("{}/", c.path)))
         });
         let root = target.root;
+        let hinted =
+            |item: MenuAction, action: &dyn gpui::Action| match commands::action_hint(action, cx) {
+                Some(keys) => item.shortcut(keys),
+                None => item,
+            };
         let items: Vec<MenuItem> = vec![
             MenuAction::new("new-file", "New File").into(),
             MenuAction::new("new-folder", "New Folder").into(),
             MenuItem::Separator,
-            MenuAction::new("cut", "Cut")
-                .shortcut(format!("{MOD}X"))
-                .disabled(root)
-                .into(),
-            MenuAction::new("copy", "Copy")
-                .shortcut(format!("{MOD}C"))
-                .disabled(root)
-                .into(),
-            MenuAction::new("paste", "Paste")
-                .shortcut(format!("{MOD}V"))
-                .disabled(paste_blocked)
-                .into(),
+            hinted(MenuAction::new("cut", "Cut").disabled(root), &CutEntry).into(),
+            hinted(MenuAction::new("copy", "Copy").disabled(root), &CopyEntry).into(),
+            hinted(
+                MenuAction::new("paste", "Paste").disabled(paste_blocked),
+                &PasteEntry,
+            )
+            .into(),
             MenuAction::new("duplicate", "Duplicate")
                 .disabled(root)
                 .into(),
             MenuItem::Separator,
-            MenuAction::new("copy-path", "Copy Path")
-                .shortcut(format!("{MOD}{SHIFT}C"))
-                .into(),
+            hinted(MenuAction::new("copy-path", "Copy Path"), &CopyPath).into(),
             MenuAction::new("copy-relative-path", "Copy Relative Path").into(),
             MenuItem::Separator,
-            MenuAction::new("rename", "Rename")
-                .shortcut("F2")
-                .disabled(root)
-                .into(),
-            MenuAction::new("delete", "Delete")
-                .shortcut("⌫")
-                .disabled(root)
-                .danger()
-                .into(),
+            hinted(MenuAction::new("rename", "Rename").disabled(root), &Rename).into(),
+            hinted(
+                MenuAction::new("delete", "Delete").disabled(root).danger(),
+                &Delete,
+            )
+            .into(),
             MenuItem::Separator,
-            MenuAction::new("reveal", REVEAL_LABEL).into(),
+            MenuAction::new("reveal", commands::REVEAL_LABEL).into(),
         ];
         self.menu = None;
         let menu = cx.new(|cx| Menu::new("File actions", items, window, cx));
@@ -1717,7 +1705,9 @@ impl Render for Explorer {
                     .child(
                         Self::header_icon(
                             "explorer-search",
-                            format!("Search in files ({MOD}Shift+F)").into(),
+                            commands::FIND_IN_FILES
+                                .titled_in("Search in files", cx)
+                                .into(),
                             "search",
                             true,
                         )

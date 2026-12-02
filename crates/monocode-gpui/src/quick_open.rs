@@ -1,6 +1,6 @@
 //! Cmd+P's project-file search and `>` command palette.
 use crate::ui::icon;
-use crate::{input, search::SearchGate, theme::*};
+use crate::{commands, input, search::SearchGate, theme::*};
 use gpui::{
     Context, Entity, EventEmitter, FocusHandle, Focusable, Role, Subscription, Window, div,
     prelude::*, px,
@@ -23,23 +23,55 @@ pub(crate) enum Command {
     Operator,
     Orchestrator,
 }
-const COMMANDS: &[(Command, &str, &str)] = &[
-    (Command::New, "New conversation", "⌘N"),
-    (Command::Project, "Open project", "⌘O"),
-    (Command::Model, "Switch model", "⌘."),
-    (Command::Settings, "Open settings", "⌘,"),
-    (Command::Sidebar, "Toggle sidebar", "⌘B"),
-    (Command::Panel, "Toggle files and changes", "⌘⇧B"),
-    (Command::Terminal, "Toggle terminal", "⌘J"),
-    (Command::Layout, "Switch workspace layout", "⌘⇧L"),
+const COMMANDS: &[(Command, &str, Option<&commands::Command>)] = &[
+    (
+        Command::New,
+        "New conversation",
+        Some(&commands::NEW_SESSION),
+    ),
+    (
+        Command::Project,
+        "Open project",
+        Some(&commands::OPEN_PROJECT),
+    ),
+    (
+        Command::Model,
+        "Switch model",
+        Some(&commands::SWITCH_MODEL),
+    ),
+    (
+        Command::Settings,
+        "Open settings",
+        Some(&commands::SETTINGS),
+    ),
+    (
+        Command::Sidebar,
+        "Toggle sidebar",
+        Some(&commands::TOGGLE_SIDEBAR),
+    ),
+    (
+        Command::Panel,
+        "Toggle files and changes",
+        Some(&commands::TOGGLE_RIGHT_PANEL),
+    ),
+    (
+        Command::Terminal,
+        "Toggle terminal",
+        Some(&commands::TOGGLE_TERMINAL),
+    ),
+    (
+        Command::Layout,
+        "Switch workspace layout",
+        Some(&commands::TOGGLE_LAYOUT),
+    ),
     (
         Command::WorkspaceStyle,
         "Switch rounded or boxy workspace",
-        "⌘⌥L",
+        Some(&commands::TOGGLE_WORKSPACE_STYLE),
     ),
-    (Command::Plan, "Toggle Plan mode", ""),
-    (Command::Operator, "Toggle Operator", ""),
-    (Command::Orchestrator, "Toggle Orchestrator", ""),
+    (Command::Plan, "Toggle Plan mode", None),
+    (Command::Operator, "Toggle Operator", None),
+    (Command::Orchestrator, "Toggle Orchestrator", None),
 ];
 pub(crate) enum Picked {
     File(String),
@@ -141,11 +173,9 @@ impl QuickOpen {
                             score,
                             Row {
                                 label: (*label).into(),
-                                detail: if cfg!(target_os = "macos") {
-                                    (*hint).into()
-                                } else {
-                                    hint.replace('⌘', "Ctrl+").replace('⇧', "Shift+")
-                                },
+                                detail: hint
+                                    .and_then(|command| command.hint(cx))
+                                    .unwrap_or_default(),
                                 path: None,
                                 command: Some(*command),
                             },

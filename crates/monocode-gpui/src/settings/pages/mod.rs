@@ -17,7 +17,6 @@ pub(super) use appearance::AppearanceState;
 pub(crate) use appearance::{ACCENTS, swatch};
 pub(super) use connections::ConnectionsState;
 pub(super) use keybindings::KeybindingsState;
-pub(crate) use keybindings::command_shortcut;
 pub(super) use mcp::McpState;
 #[cfg(test)]
 pub(super) use mcp::{HEALTH_TTL, McpHealth};

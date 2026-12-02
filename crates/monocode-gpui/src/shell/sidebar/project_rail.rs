@@ -5,6 +5,7 @@ use crate::motion::reorder::{self, Shifts};
 use crate::theme::*;
 use crate::ui::{icon, icon_button};
 use crate::{
+    commands,
     popover::Anchor,
     shell::{MenuTarget, Shell, resize_border},
     ui::{AnchorSlot, titlebar_drag_area},
@@ -540,11 +541,9 @@ impl Shell {
                             .font_weight(FontWeight::NORMAL)
                             .text_size(px(11.))
                             .text_color(content(0.4))
-                            .child(if cfg!(target_os = "macos") {
-                                "⌘,"
-                            } else {
-                                "Ctrl ,"
-                            }),
+                            .children(
+                                commands::SETTINGS.label(&self.workspace.preferences.keybindings),
+                            ),
                     )
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.open_settings(crate::settings::Section::General, window, cx)
@@ -598,11 +597,9 @@ impl Shell {
                                 .text_size(px(11.))
                                 .font_weight(FontWeight::NORMAL)
                                 .text_color(content(0.4))
-                                .child(if cfg!(target_os = "macos") {
-                                    "⌘K"
-                                } else {
-                                    "Ctrl K"
-                                }),
+                                .children(
+                                    commands::SEARCH.label(&self.workspace.preferences.keybindings),
+                                ),
                         )
                         .on_click(cx.listener(|this, _, w, cx| this.open_app_search(w, cx))),
                 )
