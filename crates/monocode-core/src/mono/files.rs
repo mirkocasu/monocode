@@ -96,7 +96,7 @@ pub struct AgentFile {
 pub struct AgentFiles {
     pub id: String,
     pub dir: String,
-    /// Absent until `load_files` seeds the default soul.
+    /// Absent until [`crate::mono::load_files`] seeds the default soul.
     pub soul: Option<String>,
     pub soul_hash: String,
     pub memory: String,
