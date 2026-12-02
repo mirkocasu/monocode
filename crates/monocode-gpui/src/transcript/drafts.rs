@@ -33,22 +33,14 @@ impl TranscriptView {
         }
         self.saved_draft = draft;
         if self.saved_draft.is_none()
-            && let Some(fallback) = self
+            && let Some(chat) = self.mode.chat_mut()
+            && chat.anchor_turn == Some(PromptAnchor::Draft)
+        {
+            chat.anchor_turn = self
                 .source
                 .iter()
                 .rposition(|row| row.is_prompt())
-                .map(PromptAnchor::Prompt)
-            && let Some(chat) = self.mode.chat_mut()
-            && chat.anchor_turn == Some(PromptAnchor::Draft)
-        {
-            chat.anchor_turn = Some(fallback);
-            chat.prompt_rise = None;
-            chat.prompt_rise_pending = false;
-        } else if self.saved_draft.is_none()
-            && let Some(chat) = self.mode.chat_mut()
-            && chat.anchor_turn == Some(PromptAnchor::Draft)
-        {
-            chat.anchor_turn = None;
+                .map(PromptAnchor::Prompt);
             chat.prompt_rise = None;
             chat.prompt_rise_pending = false;
         }

@@ -860,6 +860,33 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_mono_transcript_reports_its_edits_too(cx: &mut TestAppContext) {
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|_| TranscriptView::new())
+            })
+            .unwrap()
+        });
+        let mut call = ToolCall::new("/p/a.rs", "Edit");
+        call.input = serde_json::json!({ "file_path": "/p/a.rs" }).to_string();
+        call.state = ToolState::Completed;
+        window
+            .update(cx, |view, _, cx| {
+                view.mono_mode("cat", 0xe86b5f, "MonoCat", super::super::cards::stub());
+                view.patch(
+                    0,
+                    vec![
+                        row("user", "Edit".into()),
+                        row("tool", serde_json::to_string(&call).unwrap()),
+                    ],
+                    cx,
+                );
+                assert_eq!(view.read_work().paths, ["/p/a.rs"]);
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
     fn a_typed_message_equal_to_a_pill_label_is_not_a_pill_turn(cx: &mut TestAppContext) {
         cx.update(|cx| cx.set_reduce_motion(true));
         let window = cx.update(|cx| {

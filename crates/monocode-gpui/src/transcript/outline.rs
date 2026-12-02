@@ -107,7 +107,7 @@ impl Outline {
 impl TranscriptView {
     #[cfg(test)]
     pub(super) fn outline_prompts_for_test(&self) -> &[usize] {
-        self.outline.prompts.as_slice()
+        &self.outline.prompts
     }
     /// The display rows of the prompt that starts at source index `start`.
     fn prompt_rows(&self, start: usize) -> Option<(usize, usize)> {
@@ -134,11 +134,11 @@ impl TranscriptView {
         if self.mode.chat().is_none() || !self.visible || self.viewport.size.height <= px(0.) {
             return None;
         }
-        let active = self.measure_active(&self.outline);
+        let active = self.measure_active();
         (self.outline.active != active).then_some(active)
     }
-    fn measure_active(&self, outline: &Outline) -> Option<usize> {
-        let prompts = &outline.prompts;
+    fn measure_active(&self) -> Option<usize> {
+        let prompts = &self.outline.prompts;
         let last = *prompts.last()?;
         let scrolled = -f32::from(self.list.scroll_px_offset_for_scrollbar().y);
         let max = f32::from(self.list.max_offset_for_scrollbar().y);
@@ -164,9 +164,6 @@ impl TranscriptView {
     }
     // The rail floats over the rows, so hovering it resizes none of them.
     fn hover_prompt(&mut self, prompt: usize, cx: &mut Context<Self>) {
-        if self.mode.chat().is_none() {
-            return;
-        }
         self.outline.hovered = Some(prompt);
         cx.notify_paint();
         if self.outline.open || self.outline.opening.is_some() {
@@ -220,59 +217,27 @@ impl TranscriptView {
             self.outline.tweens.clear();
             return None;
         }
-        let visible_height = f32::from(self.viewport.size.height);
-        let reduced = cx.reduce_motion();
+        let prompts = &self.outline.prompts;
+        let budget = BAR_STACK_MAX
+            .min((f32::from(self.viewport.size.height) * BAR_STACK_PANE_SHARE).floor());
+        let active_ix = self
+            .outline
+            .active
+            .and_then(|active| prompts.iter().position(|&p| p == active));
+        let (start, end, gap) = bar_stack(prompts.len(), active_ix, budget);
+        let bars: Vec<usize> = prompts[start..end].to_vec();
+        let hover_ix = self
+            .outline
+            .hovered
+            .and_then(|hovered| bars.iter().position(|&p| p == hovered));
         let now = Instant::now();
-        let (bars, active, hover_ix, gap, open, hovered_anchor, labels) = {
-            let prompts = &self.outline.prompts;
-            let budget = BAR_STACK_MAX.min((visible_height * BAR_STACK_PANE_SHARE).floor());
-            let active_ix = self
-                .outline
-                .active
-                .and_then(|active| prompts.iter().position(|&p| p == active));
-            let (start, end, gap) = bar_stack(prompts.len(), active_ix, budget);
-            let bars: Vec<usize> = prompts[start..end].to_vec();
-            let hover_ix = self
-                .outline
-                .hovered
-                .and_then(|hovered| bars.iter().position(|&p| p == hovered));
-            self.outline
-                .tweens
-                .retain(|prompt, _| bars.contains(prompt));
-            self.outline
-                .anchors
-                .retain(|prompt, _| bars.contains(prompt));
-            let labels: Vec<_> = bars
-                .iter()
-                .map(|&prompt| self.outline.label(&self.source, prompt))
-                .collect();
-            let open_anchor = self
-                .outline
-                .open
-                .then(|| {
-                    self.outline
-                        .hovered
-                        .filter(|_| hover_ix.is_some())
-                        .and_then(|hovered| {
-                            self.outline
-                                .anchors
-                                .get(&hovered)
-                                .cloned()
-                                .map(|a| (hovered, a))
-                        })
-                })
-                .flatten();
-            (
-                bars,
-                self.outline.active,
-                hover_ix,
-                gap,
-                self.outline.open,
-                open_anchor,
-                labels,
-            )
-        };
-        let _ = open;
+        let reduced = cx.reduce_motion();
+        self.outline
+            .tweens
+            .retain(|prompt, _| bars.contains(prompt));
+        self.outline
+            .anchors
+            .retain(|prompt, _| bars.contains(prompt));
         let mut animating = false;
         let mut rail = div()
             .id("prompt-outline")
@@ -288,14 +253,14 @@ impl TranscriptView {
                     this.close_outline(cx);
                 }
             }));
-        for (index, (&prompt, label)) in bars.iter().zip(labels).enumerate() {
+        for (index, &prompt) in bars.iter().enumerate() {
             let lift = bar_lift(index, hover_ix);
             let distance = hover_ix.map_or(0, |h| index.abs_diff(h));
             // The pointer owns the fill while it is on the rail. Off the rail,
             // the fill goes back to marking the scroll position.
             let lit = match hover_ix {
                 Some(h) => index == h,
-                None => Some(prompt) == active,
+                None => Some(prompt) == self.outline.active,
             };
             let target = (
                 BAR_WIDTH + (BAR_WIDTH_LIFTED - BAR_WIDTH) * lift,
@@ -305,40 +270,37 @@ impl TranscriptView {
                     BAR_OPACITY_IDLE
                 },
             );
-            let (width, opacity, anchor) = {
-                let tween = self.outline.tweens.entry(prompt).or_insert(Tween {
-                    from: target,
-                    to: target,
-                    start: now,
-                });
-                if tween.to != target {
-                    // The wave reaches the outer bars a beat after the hovered one.
-                    let delay = distance.min(RIPPLE_SPAN) as f32 * RIPPLE_STEP;
-                    *tween = if reduced {
-                        Tween {
-                            from: target,
-                            to: target,
-                            start: now,
-                        }
-                    } else {
-                        Tween {
-                            from: tween.at(now),
-                            to: target,
-                            start: now + Duration::from_secs_f32(delay),
-                        }
-                    };
-                }
-                animating |= !tween.done(now);
-                let (width, opacity) = tween.at(now);
-                let anchor = self.outline.anchors.entry(prompt).or_default().clone();
-                (width, opacity, anchor)
-            };
+            let tween = self.outline.tweens.entry(prompt).or_insert(Tween {
+                from: target,
+                to: target,
+                start: now,
+            });
+            if tween.to != target {
+                // The wave reaches the outer bars a beat after the hovered one.
+                let delay = distance.min(RIPPLE_SPAN) as f32 * RIPPLE_STEP;
+                *tween = if reduced {
+                    Tween {
+                        from: target,
+                        to: target,
+                        start: now,
+                    }
+                } else {
+                    Tween {
+                        from: tween.at(now),
+                        to: target,
+                        start: now + Duration::from_secs_f32(delay),
+                    }
+                };
+            }
+            animating |= !tween.done(now);
+            let (width, opacity) = tween.at(now);
+            let anchor = self.outline.anchors.entry(prompt).or_default().clone();
             rail = rail.child(
                 div()
                     .id(("prompt-bar", prompt))
                     .when(lit, |d| d.debug_selector(|| "prompt-bar-lit".into()))
                     .role(Role::Button)
-                    .aria_label(label)
+                    .aria_label(self.outline.label(&self.source, prompt))
                     .relative()
                     .flex()
                     .w_full()
@@ -365,7 +327,10 @@ impl TranscriptView {
         if animating {
             crate::motion::paint_next_frame(window);
         }
-        if let Some((hovered, anchor)) = hovered_anchor {
+        if self.outline.open
+            && let Some(hovered) = self.outline.hovered.filter(|_| hover_ix.is_some())
+            && let Some(anchor) = self.outline.anchors.get(&hovered)
+        {
             let preview = self.preview(hovered);
             let line = |text: String, alpha: f32| {
                 div()

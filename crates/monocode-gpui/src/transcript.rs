@@ -722,8 +722,6 @@ struct ChatMode {
     side_question: bool,
     chat_layout: bool,
     anchor_prompts: bool,
-    collapse_groups: bool,
-    fold_work: bool,
     anchor_turn: Option<PromptAnchor>,
     prompt_rise: Option<(PromptAnchor, Instant)>,
     prompt_rise_pending: bool,
@@ -733,7 +731,6 @@ struct ChatMode {
     copied_commit: Feedback<String>,
     jump_beside_pill: bool,
     target_action: Option<(usize, monocode_core::response::TransferKind)>,
-    work: crate::session_work::WorkEvidence,
 }
 
 impl Default for ChatMode {
@@ -742,8 +739,6 @@ impl Default for ChatMode {
             side_question: false,
             chat_layout: true,
             anchor_prompts: true,
-            collapse_groups: false,
-            fold_work: true,
             anchor_turn: None,
             prompt_rise: None,
             prompt_rise_pending: false,
@@ -753,7 +748,6 @@ impl Default for ChatMode {
             copied_commit: Feedback::single(),
             jump_beside_pill: false,
             target_action: None,
-            work: Default::default(),
         }
     }
 }
@@ -792,12 +786,6 @@ impl Mode {
     }
     fn is_side_question(&self) -> bool {
         matches!(self, Self::Chat(chat) if chat.side_question)
-    }
-    fn collapse_groups(&self) -> bool {
-        matches!(self, Self::Chat(chat) if chat.collapse_groups)
-    }
-    fn fold_work(&self) -> bool {
-        matches!(self, Self::Chat(chat) if chat.fold_work)
     }
     fn chat(&self) -> Option<&ChatMode> {
         match self {
@@ -843,6 +831,8 @@ pub(crate) struct TranscriptView {
     visual_entrances: HashMap<String, crate::visuals::dither::Motion>,
     /// Visual ids the answers place in their prose.
     placed: HashSet<String>,
+    /// Which source rows changed since the session's edits and commits were read.
+    work: crate::session_work::WorkEvidence,
     history_position: Option<history::HistoryPosition>,
     history_start: usize,
     history_loading: bool,
@@ -892,6 +882,10 @@ pub(crate) struct TranscriptView {
     working_ticks: usize,
     perf_scroll: perf_scroll::PerfScroll,
     smooth_reveal: bool,
+    /// Tool groups open only when clicked, even while running.
+    collapse_groups: bool,
+    /// Finished replies fold their work under "worked for".
+    fold_work: bool,
     search_match: Option<(usize, String)>,
     fence_highlights: fence_highlights::FenceHighlights,
     highlight_epoch: u64,
@@ -1061,10 +1055,7 @@ impl TranscriptView {
     }
     /// The edits and commits in the rows that changed since the last read.
     pub(crate) fn read_work(&mut self) -> crate::session_work::WorkRead {
-        let Some(chat) = self.mode.chat_mut() else {
-            return Default::default();
-        };
-        chat.work.read(&self.source, self.base)
+        self.work.read(&self.source, self.base)
     }
     /// Every loaded row, older pages included, numbered as this view's turns
     /// and response actions are.
@@ -2720,6 +2711,7 @@ impl TranscriptView {
             visuals: crate::visuals::pool::VisualPool::new(crate::visuals::pool::RETAINED),
             visual_entrances: HashMap::new(),
             placed: HashSet::new(),
+            work: Default::default(),
             history_position: None,
             history_start: 0,
             history_loading: false,
@@ -2750,6 +2742,8 @@ impl TranscriptView {
             working_ticks: 0,
             perf_scroll: Default::default(),
             smooth_reveal: true,
+            collapse_groups: false,
+            fold_work: true,
             search_match: None,
             fence_highlights: Default::default(),
             highlight_epoch: 0,
@@ -2808,35 +2802,24 @@ impl TranscriptView {
         p: &crate::settings::Preferences,
         cx: &mut Context<Self>,
     ) {
-        let changed = match &mut self.mode {
-            Mode::Chat(chat) => {
-                let chat_layout =
-                    p.transcript_layout_mode() == crate::settings::TranscriptLayout::Chat;
-                let anchor_prompts = p.anchor_prompts;
-                if chat.chat_layout == chat_layout
-                    && chat.anchor_prompts == anchor_prompts
-                    && self.smooth_reveal == p.paced_reveal
-                    && chat.collapse_groups == p.collapse_tool_groups
-                    && chat.fold_work == p.fold_finished_work
-                {
-                    false
-                } else {
-                    chat.collapse_groups = p.collapse_tool_groups;
-                    chat.fold_work = p.fold_finished_work;
-                    chat.chat_layout = chat_layout;
-                    chat.anchor_prompts = anchor_prompts;
-                    if !chat.anchor_prompts {
-                        chat.anchor_turn = None;
-                    }
-                    true
-                }
-            }
-            Mode::Mono(_) => self.smooth_reveal != p.paced_reveal,
-            Mode::Document(_) | Mode::Activity(_) => false,
-        };
-        if !changed {
+        let chat_layout = p.transcript_layout_mode() == crate::settings::TranscriptLayout::Chat;
+        if self.mode.chat().is_none_or(|chat| {
+            chat.chat_layout == chat_layout && chat.anchor_prompts == p.anchor_prompts
+        }) && self.smooth_reveal == p.paced_reveal
+            && self.collapse_groups == p.collapse_tool_groups
+            && self.fold_work == p.fold_finished_work
+        {
             return;
         }
+        if let Some(chat) = self.mode.chat_mut() {
+            chat.chat_layout = chat_layout;
+            chat.anchor_prompts = p.anchor_prompts;
+            if !chat.anchor_prompts {
+                chat.anchor_turn = None;
+            }
+        }
+        self.collapse_groups = p.collapse_tool_groups;
+        self.fold_work = p.fold_finished_work;
         self.smooth_reveal = p.paced_reveal;
         self.measurements.clear();
         if !self.smooth_reveal {
@@ -3135,9 +3118,7 @@ impl TranscriptView {
             self.placed.clear();
         }
         self.indexed.published.patched(start, patches_visual);
-        if let Some(chat) = self.mode.chat_mut() {
-            chat.work.changed(start);
-        }
+        self.work.changed(start);
         let placed = self.placed.len();
         let mut at = (0..=start.min(self.source.len().saturating_sub(1)))
             .rev()
@@ -3329,7 +3310,7 @@ impl TranscriptView {
             .unwrap_or(self.source.len());
         let is_mono = self.mode.is_mono();
         let is_document = self.mode.is_document_like();
-        let fold_work = self.mode.fold_work();
+        let fold_work = self.fold_work;
         // Advance incoming prose before choosing the displayed block. Its
         // first visible words and the previous block's replacement must be
         // committed together, including after an empty provider placeholder.
@@ -4887,7 +4868,7 @@ impl TranscriptView {
             return div().into_any_element();
         };
         let is_mono = self.mode.is_mono();
-        let fold_work = self.mode.fold_work();
+        let fold_work = self.fold_work;
         let chat_layout = self.mode.is_chat_layout();
         let user = message.role == RowRole::User;
         let stacked = user && is_mono && self.stacks_on_next(message.start);
@@ -5940,7 +5921,7 @@ impl TranscriptView {
     /// Whether a tool group nobody has opened or closed shows its steps: a
     /// running one does, unless groups are set to stay collapsed.
     fn phase_opens(&self, active: bool) -> bool {
-        active && !self.mode.collapse_groups()
+        active && !self.collapse_groups
     }
     fn toggle_phase(&mut self, group: usize, open: bool, cx: &mut Context<Self>) {
         self.phase_toggle = Some(group);
@@ -7701,6 +7682,32 @@ mod scroll_tests {
                 view.list.is_following_tail(),
                 "a newly sent message still resumes following"
             );
+        });
+    }
+
+    #[gpui::test]
+    fn a_mono_transcript_follows_the_tool_group_and_folding_preferences(cx: &mut TestAppContext) {
+        let entity = cx.new(|_| {
+            let mut view = TranscriptView::new();
+            view.mono_mode("cat", 0xe86b5f, "MonoCat", cards::stub());
+            view
+        });
+        entity.update(cx, |view, cx| {
+            assert!(view.phase_opens(true));
+            assert!(view.fold_work, "finished work folds by default");
+            view.apply_preferences(
+                &crate::settings::Preferences::from(monocode_core::prefs_schema::Preferences {
+                    collapse_tool_groups: true,
+                    fold_finished_work: false,
+                    ..Default::default()
+                }),
+                cx,
+            );
+            assert!(
+                !view.phase_opens(true),
+                "a running group stays collapsed when groups are set to"
+            );
+            assert!(!view.fold_work);
         });
     }
 

@@ -245,13 +245,11 @@ impl TranscriptView {
         let mut source = page.rows;
         source.append(&mut Arc::unwrap_or_clone(std::mem::take(&mut self.source)));
         self.source = Arc::new(source);
+        self.work.shifted(k);
         for (turn, info) in page.turns {
             self.turns.entry(turn).or_insert(info);
         }
         self.indexed.prepared_parsers.extend(parsers);
-        if let Some(chat) = self.mode.chat_mut() {
-            chat.work.shifted(k);
-        }
         self.outline.prepended(&self.source, k);
         self.history_start = 0;
         self.rebuild(0, cx);
@@ -433,6 +431,7 @@ impl TranscriptView {
             following: self.list.is_following_tail(),
         });
         self.source = Default::default();
+        self.work.changed(0);
         self.response_prose = HashMap::new();
         self.source_bytes = 0;
         self.history_start = 0;
@@ -443,10 +442,7 @@ impl TranscriptView {
         self.indexed.release();
         self.outline = Default::default();
         match &mut self.mode {
-            Mode::Chat(chat) => {
-                chat.work.changed(0);
-                chat.commit_files.clear();
-            }
+            Mode::Chat(chat) => chat.commit_files.clear(),
             Mode::Mono(mono) => {
                 mono.groups = Default::default();
                 mono.taken = Vec::new();
@@ -493,10 +489,9 @@ impl TranscriptView {
         self.drop_older_history();
         // Reopening also handles a source that became empty in another window.
         self.source = Default::default();
-        match &mut self.mode {
-            Mode::Chat(chat) => chat.work.changed(0),
-            Mode::Mono(mono) => mono.groups.get_mut().clear(),
-            Mode::Document(_) | Mode::Activity(_) => {}
+        self.work.changed(0);
+        if let Some(mono) = self.mode.mono_mut() {
+            mono.groups.get_mut().clear();
         }
         self.response_prose.clear();
         self.indexed.published.clear();
