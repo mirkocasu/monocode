@@ -1923,6 +1923,8 @@ mod tests {
         }
         fn git(&self, args: &[&str]) -> String {
             let result = std::process::Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
                 .args(args)
                 .current_dir(&self.0)
                 .output()
@@ -2132,17 +2134,14 @@ mod tests {
 
     #[gpui::test]
     fn enabling_an_enabled_changes_panel_does_not_reload(cx: &mut gpui::TestAppContext) {
-        let window = cx.update(|cx| {
-            cx.open_window(Default::default(), |window, cx| {
-                let git = cx.new(|cx| ProjectGit::new("~".into(), cx));
-                cx.new(|cx| Changes::new(git, window, cx))
-            })
-            .unwrap()
-        });
+        let (window, git) = open("/nonexistent/monocode-changes-enabled".into(), cx);
+        cx.run_until_parked();
+        set_index(&git, snapshot("feature", &[]), cx);
         window
             .update(cx, |changes, _, cx| {
                 changes.set_enabled(true, cx);
                 let request = changes.pr_request;
+                assert!(request > 0, "showing the panel read its status");
                 changes.set_enabled(true, cx);
                 assert_eq!(request, changes.pr_request);
                 changes.set_enabled(false, cx);

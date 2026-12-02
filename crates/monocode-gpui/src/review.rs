@@ -2085,6 +2085,8 @@ mod tests {
         }
         fn git(&self, args: &[&str]) {
             let result = std::process::Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
                 .args([
                     "-c",
                     "user.name=Test",
