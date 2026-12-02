@@ -1,58 +1,138 @@
 //! A paired phone controls the workspace through the app that owns it. The
 //! host pairs devices, serves the link and checks every request; the app
 //! answers them from its own state. No arbitrary app commands are exposed.
-use super::catalog::{recent_sessions, session_page};
+use super::catalog::{recent_sessions, session_page, Catalog, WorkspaceCatalog};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use monocode_mobile_link::{now, Address, Gate, Identity, WatchSink, PORT, VERSION};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex, OnceLock,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::sync::oneshot;
 
 /// Methods the app answers. Pairing, leaving and the catalog are the host's.
-const APP_METHODS: &[&str] = &[
-    "conversation.read",
-    "conversation.older",
-    "models.list",
-    "accounts.usage",
-    "session.configure",
-    "project.changes",
-    "project.worktrees",
-    "project.files",
-    "project.file",
-    "project.search",
-    "project.fileHighlight",
-    "project.git",
-    "project.gitAction",
-    "session.start",
-    "conversation.send",
-    "session.resumeUsage",
-    "session.resumeUsageAtReset",
-    "session.answerQuestion",
-    "session.keepQuestionOpen",
-    "session.cancel",
-    "session.rename",
-    "session.delete",
-    "session.archive",
-    "mono.document",
-    "mono.profile",
-    "mono.update",
-    "mono.reset",
-    "mono.delete",
-    "mono.create",
-    "mono.file",
-    "mono.saveFile",
-];
-/// Under the phone's own wait, so it hears why rather than timing out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AppMethod {
+    ConversationRead,
+    ConversationOlder,
+    ModelsList,
+    AccountsUsage,
+    SessionConfigure,
+    ProjectChanges,
+    ProjectWorktrees,
+    ProjectFiles,
+    ProjectFile,
+    ProjectSearch,
+    ProjectFileHighlight,
+    ProjectGit,
+    ProjectGitAction,
+    SessionStart,
+    ConversationSend,
+    SessionResumeUsage,
+    SessionResumeUsageAtReset,
+    SessionAnswerQuestion,
+    SessionKeepQuestionOpen,
+    SessionCancel,
+    SessionRename,
+    SessionDelete,
+    SessionArchive,
+    MonoDocument,
+    MonoProfile,
+    MonoUpdate,
+    MonoReset,
+    MonoDelete,
+    MonoCreate,
+    MonoFile,
+    MonoSaveFile,
+}
+
+impl AppMethod {
+    pub const ALL: [Self; 31] = [
+        Self::ConversationRead,
+        Self::ConversationOlder,
+        Self::ModelsList,
+        Self::AccountsUsage,
+        Self::SessionConfigure,
+        Self::ProjectChanges,
+        Self::ProjectWorktrees,
+        Self::ProjectFiles,
+        Self::ProjectFile,
+        Self::ProjectSearch,
+        Self::ProjectFileHighlight,
+        Self::ProjectGit,
+        Self::ProjectGitAction,
+        Self::SessionStart,
+        Self::ConversationSend,
+        Self::SessionResumeUsage,
+        Self::SessionResumeUsageAtReset,
+        Self::SessionAnswerQuestion,
+        Self::SessionKeepQuestionOpen,
+        Self::SessionCancel,
+        Self::SessionRename,
+        Self::SessionDelete,
+        Self::SessionArchive,
+        Self::MonoDocument,
+        Self::MonoProfile,
+        Self::MonoUpdate,
+        Self::MonoReset,
+        Self::MonoDelete,
+        Self::MonoCreate,
+        Self::MonoFile,
+        Self::MonoSaveFile,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ConversationRead => "conversation.read",
+            Self::ConversationOlder => "conversation.older",
+            Self::ModelsList => "models.list",
+            Self::AccountsUsage => "accounts.usage",
+            Self::SessionConfigure => "session.configure",
+            Self::ProjectChanges => "project.changes",
+            Self::ProjectWorktrees => "project.worktrees",
+            Self::ProjectFiles => "project.files",
+            Self::ProjectFile => "project.file",
+            Self::ProjectSearch => "project.search",
+            Self::ProjectFileHighlight => "project.fileHighlight",
+            Self::ProjectGit => "project.git",
+            Self::ProjectGitAction => "project.gitAction",
+            Self::SessionStart => "session.start",
+            Self::ConversationSend => "conversation.send",
+            Self::SessionResumeUsage => "session.resumeUsage",
+            Self::SessionResumeUsageAtReset => "session.resumeUsageAtReset",
+            Self::SessionAnswerQuestion => "session.answerQuestion",
+            Self::SessionKeepQuestionOpen => "session.keepQuestionOpen",
+            Self::SessionCancel => "session.cancel",
+            Self::SessionRename => "session.rename",
+            Self::SessionDelete => "session.delete",
+            Self::SessionArchive => "session.archive",
+            Self::MonoDocument => "mono.document",
+            Self::MonoProfile => "mono.profile",
+            Self::MonoUpdate => "mono.update",
+            Self::MonoReset => "mono.reset",
+            Self::MonoDelete => "mono.delete",
+            Self::MonoCreate => "mono.create",
+            Self::MonoFile => "mono.file",
+            Self::MonoSaveFile => "mono.saveFile",
+        }
+    }
+
+    pub fn parse(method: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|m| m.as_str() == method)
+    }
+}
+
+/// Must stay under `crates/mobile-link/src/transport.rs`'s 30 s handler timeout
+/// so the phone hears why rather than hitting the link's generic timeout.
 const REPLY_WAIT: Duration = Duration::from_secs(25);
+const CATALOG_CACHE_TTL: Duration = Duration::from_secs(2);
 const MAX_PENDING: usize = 16;
 const MAX_WATCHES_PER_DEVICE: usize = 4;
 
@@ -124,12 +204,26 @@ pub struct Invite {
 pub struct Request {
     /// Scoped to the device, stable when the phone retries the same command.
     pub command_id: String,
-    pub method: String,
+    pub method: AppMethod,
     pub params: Value,
     reply: oneshot::Sender<Result<Value, String>>,
 }
 impl Request {
     pub fn reply(self, result: Result<Value, String>) {
+        let _ = self.reply.send(result);
+    }
+}
+
+/// A phone's pull for the current workspace catalog; answered via [`CatalogRequest::reply`].
+pub struct CatalogRequest {
+    reply: oneshot::Sender<Result<Catalog, String>>,
+}
+impl CatalogRequest {
+    pub fn channel() -> (Self, oneshot::Receiver<Result<Catalog, String>>) {
+        let (reply, receive) = oneshot::channel();
+        (Self { reply }, receive)
+    }
+    pub fn reply(self, result: Result<Catalog, String>) {
         let _ = self.reply.send(result);
     }
 }
@@ -156,6 +250,7 @@ impl WatchStart {
 
 pub enum Event {
     Request(Request),
+    Catalog(CatalogRequest),
     Watch(WatchStart),
     WatchStop(String),
 }
@@ -180,12 +275,32 @@ struct Inner {
     identity: Option<Identity>,
     endpoint: Option<quinn::Endpoint>,
     invitations: HashMap<String, Invitation>,
-    catalog: Value,
+    catalog: Arc<Catalog>,
+    catalog_pulled: Option<Instant>,
     watches: HashMap<String, Watcher>,
     router_address: Option<Address>,
     router_status: String,
     router_started: bool,
     error: Option<String>,
+}
+
+struct PendingGuard<'a>(&'a AtomicUsize);
+impl<'a> PendingGuard<'a> {
+    fn acquire(counter: &'a AtomicUsize, max: usize) -> Option<Self> {
+        let prev = counter.fetch_add(1, Ordering::SeqCst);
+        let guard = Self(counter);
+        if prev >= max {
+            drop(guard);
+            None
+        } else {
+            Some(guard)
+        }
+    }
+}
+impl Drop for PendingGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 #[derive(Clone)]
@@ -197,8 +312,11 @@ pub struct MobileHost {
     runtime: Arc<OnceLock<tokio::runtime::Runtime>>,
     /// Serializes keyring access without holding `inner`, which the UI reads.
     identity_load: Arc<Mutex<()>>,
+    /// Serializes config reads/writes to disk without holding `inner`.
+    save_lock: Arc<Mutex<()>>,
     pending: Arc<AtomicUsize>,
     shut_down: Arc<AtomicBool>,
+    catalog_pull: Arc<AtomicBool>,
     router: Arc<super::router::Nudge>,
     /// Signalled when the host drops watches the phone did not close.
     watches_ended: Arc<tokio::sync::Notify>,
@@ -262,7 +380,8 @@ impl MobileHost {
                 identity: None,
                 endpoint: None,
                 invitations: HashMap::new(),
-                catalog: json!({"projects":[],"monos":[],"sessions":[]}),
+                catalog: Arc::default(),
+                catalog_pulled: None,
                 watches: HashMap::new(),
                 router_address: None,
                 router_status: "Off".into(),
@@ -274,8 +393,10 @@ impl MobileHost {
             events,
             runtime: Arc::default(),
             identity_load: Arc::default(),
+            save_lock: Arc::default(),
             pending: Arc::default(),
             shut_down: Arc::default(),
+            catalog_pull: Arc::default(),
             router: Arc::default(),
             watches_ended: Arc::default(),
         };
@@ -298,26 +419,80 @@ impl MobileHost {
     }
 
     pub fn status(&self) -> Status {
-        let Ok(inner) = self.inner.lock() else {
-            return Status::default();
+        let (mut status, router_address, remote_address) = {
+            let Ok(inner) = self.inner.lock() else {
+                return Status::default();
+            };
+            (
+                Status {
+                    enabled: inner.config.enabled,
+                    listening: inner.endpoint.is_some(),
+                    name: String::new(),
+                    fingerprint: inner.identity.as_ref().and_then(|v| v.fingerprint().ok()),
+                    addresses: Vec::new(),
+                    devices: inner.config.devices.clone(),
+                    open_router: inner.config.open_router,
+                    remote_address: inner.config.remote_address.clone(),
+                    router_status: inner.router_status.clone(),
+                    error: inner.error.clone(),
+                },
+                inner.router_address.clone(),
+                inner.config.remote_address.clone(),
+            )
         };
-        Status {
-            enabled: inner.config.enabled,
-            listening: inner.endpoint.is_some(),
-            name: name(),
-            fingerprint: inner.identity.as_ref().and_then(|v| v.fingerprint().ok()),
-            addresses: addresses(&inner),
-            devices: inner.config.devices.clone(),
-            open_router: inner.config.open_router,
-            remote_address: inner.config.remote_address.clone(),
-            router_status: inner.router_status.clone(),
-            error: inner.error.clone(),
-        }
+        status.name = name();
+        status.addresses = addresses(router_address.as_ref(), &remote_address);
+        status
     }
 
-    /// Whether the app should keep its catalog published.
+    /// Whether the app should serve phone requests.
     pub fn enabled(&self) -> bool {
         self.inner.lock().is_ok_and(|inner| inner.config.enabled)
+    }
+
+    /// Enables on-demand catalog pulls from the app on `workspace.list` and
+    /// stale `sessions.list` requests.
+    pub fn enable_catalog_pull(&self) {
+        self.catalog_pull.store(true, Ordering::SeqCst);
+    }
+
+    /// Creates a local watch sink and its [`WatchStart`] request so callers
+    /// can drive the watch pipeline directly without a network peer.
+    pub fn open_watch(
+        &self,
+        conversation_id: impl Into<String>,
+        tail: Option<u64>,
+        from: Option<String>,
+        incremental: bool,
+    ) -> (
+        WatchStart,
+        oneshot::Receiver<Result<(), String>>,
+        tokio::sync::mpsc::Receiver<Value>,
+    ) {
+        let id = uuid::Uuid::new_v4().to_string();
+        let (sink, frames) = tokio::sync::mpsc::channel(64);
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.watches.insert(
+                id.clone(),
+                Watcher {
+                    peer: String::new(),
+                    sink,
+                },
+            );
+        }
+        let (accept, accepted) = oneshot::channel();
+        (
+            WatchStart {
+                id,
+                conversation_id: conversation_id.into(),
+                tail,
+                from,
+                incremental,
+                accept,
+            },
+            accepted,
+            frames,
+        )
     }
 
     pub fn configure(
@@ -331,25 +506,33 @@ impl MobileHost {
             Address::parse(remote_address)?;
         }
         {
-            let mut inner = self.inner.lock().map_err(unavailable)?;
-            let config = Config {
-                enabled,
-                open_router,
-                remote_address: remote_address.into(),
-                devices: inner.config.devices.clone(),
+            let _saving = self.save_lock.lock().map_err(unavailable)?;
+            let config = {
+                let inner = self.inner.lock().map_err(unavailable)?;
+                Config {
+                    enabled,
+                    open_router,
+                    remote_address: remote_address.into(),
+                    devices: inner.config.devices.clone(),
+                }
             };
             self.save(&config)?;
-            inner.config = config;
-            inner.error = None;
+            {
+                let mut inner = self.inner.lock().map_err(unavailable)?;
+                inner.config = config;
+                inner.error = None;
+                if !enabled {
+                    if let Some(endpoint) = inner.endpoint.take() {
+                        endpoint.close(1_u32.into(), b"Mobile access disabled");
+                    }
+                    for key in inner.invitations.keys() {
+                        self.gate.remove(key);
+                    }
+                    inner.invitations.clear();
+                    inner.watches.clear();
+                }
+            }
             if !enabled {
-                if let Some(endpoint) = inner.endpoint.take() {
-                    endpoint.close(1_u32.into(), b"Mobile access disabled");
-                }
-                for key in inner.invitations.keys() {
-                    self.gate.remove(key);
-                }
-                inner.invitations.clear();
-                inner.watches.clear();
                 self.watches_ended.notify_waiters();
             }
         }
@@ -366,20 +549,34 @@ impl MobileHost {
     /// One visible invitation at a time; a new one revokes the last.
     pub fn invite(&self) -> Result<Invite, String> {
         let identity = self.identity()?;
-        let mut inner = self.inner.lock().map_err(unavailable)?;
-        if !inner.config.enabled || inner.endpoint.is_none() {
-            return Err("Enable mobile access first".into());
-        }
-        for key in inner.invitations.keys() {
-            self.gate.remove(key);
-        }
-        inner.invitations.clear();
+        let fingerprint = identity.fingerprint()?;
         let join = Identity::generate()?;
         let key = join.fingerprint()?;
         let expires = now() + 15 * 60;
-        self.gate.allow(key.clone(), Some(expires));
-        inner.invitations.insert(key, Invitation { expires });
-        let invitation = json!({"version":VERSION,"name":name(),"fingerprint":identity.fingerprint()?,"addresses":addresses(&inner),"identity":join,"expires":expires});
+        let (router_address, remote_address) = {
+            let mut inner = self.inner.lock().map_err(unavailable)?;
+            if !inner.config.enabled || inner.endpoint.is_none() {
+                return Err("Enable mobile access first".into());
+            }
+            for old in inner.invitations.keys() {
+                self.gate.remove(old);
+            }
+            inner.invitations.clear();
+            self.gate.allow(key.clone(), Some(expires));
+            inner.invitations.insert(key, Invitation { expires });
+            (
+                inner.router_address.clone(),
+                inner.config.remote_address.clone(),
+            )
+        };
+        let invitation = json!({
+            "version": VERSION,
+            "name": name(),
+            "fingerprint": fingerprint,
+            "addresses": addresses(router_address.as_ref(), &remote_address),
+            "identity": join,
+            "expires": expires,
+        });
         let code =
             URL_SAFE_NO_PAD.encode(serde_json::to_vec(&invitation).map_err(|e| e.to_string())?);
         Ok(Invite {
@@ -398,29 +595,40 @@ impl MobileHost {
     }
 
     pub fn revoke(&self, device_id: &str) -> Result<(), String> {
-        let mut inner = self.inner.lock().map_err(unavailable)?;
-        let mut config = inner.config.clone();
-        if let Some(device) = config.devices.iter().find(|v| v.id == device_id) {
-            self.gate.remove(&device.fingerprint);
-            let peer = device.fingerprint.clone();
-            inner.watches.retain(|_, watch| watch.peer != peer);
+        let _saving = self.save_lock.lock().map_err(unavailable)?;
+        let config = {
+            let inner = self.inner.lock().map_err(unavailable)?;
+            let mut config = inner.config.clone();
+            config.devices.retain(|device| device.id != device_id);
+            config
+        };
+        self.save(&config)?;
+        let removed_peer = {
+            let mut inner = self.inner.lock().map_err(unavailable)?;
+            let peer = inner
+                .config
+                .devices
+                .iter()
+                .find(|v| v.id == device_id)
+                .map(|v| v.fingerprint.clone());
+            if let Some(peer) = &peer {
+                self.gate.remove(peer);
+                inner.watches.retain(|_, watch| &watch.peer != peer);
+            }
+            inner.config = config;
+            peer
+        };
+        if removed_peer.is_some() {
             self.watches_ended.notify_waiters();
         }
-        config.devices.retain(|device| device.id != device_id);
-        self.save(&config)?;
-        inner.config = config;
         Ok(())
     }
 
     /// The app's workspace: `projects`, `monos` and `sessions` (newest first).
-    pub fn publish(&self, catalog: Value) -> Result<(), String> {
-        if !catalog["projects"].is_array()
-            || !catalog["monos"].is_array()
-            || !catalog["sessions"].is_array()
-        {
-            return Err("Invalid mobile catalog".into());
-        }
-        self.inner.lock().map_err(unavailable)?.catalog = catalog;
+    pub fn publish(&self, catalog: Catalog) -> Result<(), String> {
+        let mut inner = self.inner.lock().map_err(unavailable)?;
+        inner.catalog = Arc::new(catalog);
+        inner.catalog_pulled = Some(Instant::now());
         Ok(())
     }
 
@@ -445,22 +653,26 @@ impl MobileHost {
     /// Drops tokens Expo says no longer reach a phone, as when the app was
     /// removed; the phone registers again the next time it connects.
     pub fn forget_push_tokens(&self, tokens: &[String]) -> Result<(), String> {
-        let mut inner = self.inner.lock().map_err(unavailable)?;
-        let mut config = inner.config.clone();
-        let mut changed = false;
-        for device in &mut config.devices {
-            if device
-                .push
-                .as_ref()
-                .is_some_and(|push| tokens.contains(&push.token))
-            {
-                device.push = None;
-                changed = true;
+        let _saving = self.save_lock.lock().map_err(unavailable)?;
+        let (config, changed) = {
+            let inner = self.inner.lock().map_err(unavailable)?;
+            let mut config = inner.config.clone();
+            let mut changed = false;
+            for device in &mut config.devices {
+                if device
+                    .push
+                    .as_ref()
+                    .is_some_and(|push| tokens.contains(&push.token))
+                {
+                    device.push = None;
+                    changed = true;
+                }
             }
-        }
+            (config, changed)
+        };
         if changed {
             self.save(&config)?;
-            inner.config = config;
+            self.inner.lock().map_err(unavailable)?.config = config;
         }
         Ok(())
     }
@@ -591,50 +803,126 @@ impl MobileHost {
         Ok(identity)
     }
 
-    fn enroll(&self, inner: &mut Inner, peer: &str, params: &Value) -> Result<Value, String> {
-        let invitation = inner
-            .invitations
-            .get(peer)
-            .ok_or("Invitation already used or revoked")?;
-        if invitation.expires <= now() {
-            return Err("Invitation expired".into());
-        }
+    fn enroll(&self, peer: &str, params: &Value) -> Result<Value, String> {
+        let _saving = self.save_lock.lock().map_err(unavailable)?;
         let certificate = params["certificate"]
             .as_str()
             .ok_or("Missing device identity")?;
         let proof = params["proof"].as_str().ok_or("Missing device proof")?;
-        let fingerprint = monocode_mobile_link::verify_proof(certificate, peer, proof)?;
-        let name = params["name"]
-            .as_str()
-            .unwrap_or("Phone")
-            .trim()
-            .chars()
-            .take(80)
-            .collect::<String>();
-        let id = uuid::Uuid::new_v4().to_string();
-        let mut config = inner.config.clone();
-        config
-            .devices
-            .retain(|device| device.fingerprint != fingerprint);
-        config.devices.push(Device {
-            id: id.clone(),
-            name,
-            fingerprint: fingerprint.clone(),
-            push: None,
-        });
+        let (config, id, fingerprint, desktop) = {
+            let inner = self.inner.lock().map_err(unavailable)?;
+            if !inner.config.enabled {
+                return Err("Mobile access disabled".into());
+            }
+            let invitation = inner
+                .invitations
+                .get(peer)
+                .ok_or("Invitation already used or revoked")?;
+            if invitation.expires <= now() {
+                return Err("Invitation expired".into());
+            }
+            let fingerprint = monocode_mobile_link::verify_proof(certificate, peer, proof)?;
+            let name = params["name"]
+                .as_str()
+                .unwrap_or("Phone")
+                .trim()
+                .chars()
+                .take(80)
+                .collect::<String>();
+            let id = uuid::Uuid::new_v4().to_string();
+            let mut config = inner.config.clone();
+            config
+                .devices
+                .retain(|device| device.fingerprint != fingerprint);
+            config.devices.push(Device {
+                id: id.clone(),
+                name,
+                fingerprint: fingerprint.clone(),
+                push: None,
+            });
+            let desktop = inner
+                .identity
+                .as_ref()
+                .ok_or("Desktop mobile identity is unavailable")?
+                .fingerprint()?;
+            (config, id, fingerprint, desktop)
+        };
         self.save(&config)?;
-        inner.config = config;
-        inner.invitations.remove(peer);
-        self.gate.remove(peer);
-        self.gate.allow(fingerprint, None);
-        let desktop = inner
-            .identity
-            .as_ref()
-            .ok_or("Desktop mobile identity is unavailable")?
-            .fingerprint()?;
-        Ok(
-            json!({"deviceId":id,"name":self::name(),"fingerprint":desktop,"addresses":addresses(inner)}),
-        )
+        let (router_address, remote_address) = {
+            let mut inner = self.inner.lock().map_err(unavailable)?;
+            inner.config = config;
+            inner.invitations.remove(peer);
+            self.gate.remove(peer);
+            self.gate.allow(fingerprint, None);
+            (
+                inner.router_address.clone(),
+                inner.config.remote_address.clone(),
+            )
+        };
+        Ok(json!({
+            "deviceId": id,
+            "name": self::name(),
+            "fingerprint": desktop,
+            "addresses": addresses(router_address.as_ref(), &remote_address),
+        }))
+    }
+
+    fn device_leave(&self, peer: &str, device_id: &str) -> Result<Value, String> {
+        let _saving = self.save_lock.lock().map_err(unavailable)?;
+        let config = {
+            let inner = self.inner.lock().map_err(unavailable)?;
+            let mut config = inner.config.clone();
+            config.devices.retain(|v| v.id != device_id);
+            config
+        };
+        self.save(&config)?;
+        {
+            let mut inner = self.inner.lock().map_err(unavailable)?;
+            inner.config = config;
+            self.gate.remove(peer);
+            inner.watches.retain(|_, watch| watch.peer != peer);
+        }
+        self.watches_ended.notify_waiters();
+        Ok(Value::Null)
+    }
+
+    fn device_push(&self, device_id: &str, params: &Value) -> Result<Value, String> {
+        let push = push_registration(params)?;
+        let _saving = self.save_lock.lock().map_err(unavailable)?;
+        let config = {
+            let inner = self.inner.lock().map_err(unavailable)?;
+            let mut config = inner.config.clone();
+            if let Some(entry) = config.devices.iter_mut().find(|v| v.id == device_id) {
+                entry.push = push;
+            }
+            config
+        };
+        self.save(&config)?;
+        self.inner.lock().map_err(unavailable)?.config = config;
+        Ok(Value::Null)
+    }
+
+    async fn pull_catalog(&self) -> Result<Arc<Catalog>, String> {
+        let Some(_pending) = PendingGuard::acquire(&self.pending, MAX_PENDING) else {
+            return Err("Desktop is busy; try again".into());
+        };
+        let (reply, receive) = oneshot::channel();
+        if self
+            .events
+            .try_send(Event::Catalog(CatalogRequest { reply }))
+            .is_err()
+        {
+            return Err("Desktop is unavailable".into());
+        }
+        let catalog = tokio::time::timeout(REPLY_WAIT, receive)
+            .await
+            .map_err(|_| "Desktop did not answer".to_string())
+            .and_then(|reply| reply.map_err(|_| "Desktop is unavailable".to_string()))??;
+        let catalog = Arc::new(catalog);
+        let mut inner = self.inner.lock().map_err(unavailable)?;
+        inner.catalog = Arc::clone(&catalog);
+        inner.catalog_pulled = Some(Instant::now());
+        Ok(catalog)
     }
 
     async fn handle(&self, peer: &str, request: Value) -> Result<Value, String> {
@@ -646,70 +934,80 @@ impl MobileHost {
         if !params.is_object() {
             return Err("Invalid mobile parameters".into());
         }
+        if method == "device.enroll" {
+            return self.enroll(peer, &params);
+        }
         let device = {
-            let mut inner = self.inner.lock().map_err(unavailable)?;
+            let inner = self.inner.lock().map_err(unavailable)?;
             if !inner.config.enabled {
                 return Err("Mobile access disabled".into());
             }
-            if method == "device.enroll" {
-                return self.enroll(&mut inner, peer, &params);
-            }
-            let device = inner
+            inner
                 .config
                 .devices
                 .iter()
                 .find(|device| device.fingerprint == peer)
                 .ok_or("Device revoked or not paired")?
-                .clone();
-            match method {
-                "device.leave" => {
-                    let mut config = inner.config.clone();
-                    config.devices.retain(|v| v.id != device.id);
-                    self.save(&config)?;
-                    inner.config = config;
-                    self.gate.remove(peer);
-                    inner.watches.retain(|_, watch| watch.peer != peer);
-                    self.watches_ended.notify_waiters();
-                    return Ok(Value::Null);
-                }
-                "workspace.list" => {
-                    let mut catalog = inner.catalog.clone();
-                    catalog["sessions"] = json!(recent_sessions(&catalog["sessions"]));
-                    catalog["addresses"] = json!(addresses(&inner));
-                    return Ok(catalog);
-                }
-                "sessions.list" => return Ok(session_page(&inner.catalog["sessions"], &params)),
-                "device.push" => {
-                    let push = push_registration(&params)?;
-                    let mut config = inner.config.clone();
-                    if let Some(entry) = config.devices.iter_mut().find(|v| v.id == device.id) {
-                        entry.push = push;
-                    }
-                    self.save(&config)?;
-                    inner.config = config;
-                    return Ok(Value::Null);
-                }
-                _ => {}
-            }
-            if !APP_METHODS.contains(&method) {
-                return Err("Unsupported mobile operation".into());
-            }
-            device
+                .clone()
         };
+        match method {
+            "device.leave" => return self.device_leave(peer, &device.id),
+            "device.push" => return self.device_push(&device.id, &params),
+            "workspace.list" => {
+                let catalog = if self.catalog_pull.load(Ordering::SeqCst) {
+                    self.pull_catalog().await?
+                } else {
+                    Arc::clone(&self.inner.lock().map_err(unavailable)?.catalog)
+                };
+                let (router_address, remote_address) = {
+                    let inner = self.inner.lock().map_err(unavailable)?;
+                    (
+                        inner.router_address.clone(),
+                        inner.config.remote_address.clone(),
+                    )
+                };
+                let response = WorkspaceCatalog {
+                    projects: &catalog.projects,
+                    monos: &catalog.monos,
+                    sessions: recent_sessions(&catalog.sessions),
+                    addresses: addresses(router_address.as_ref(), &remote_address),
+                    mono_tools: catalog.mono_tools,
+                    push: catalog.push,
+                    mono_files: catalog.mono_files,
+                };
+                return serde_json::to_value(response).map_err(|e| e.to_string());
+            }
+            "sessions.list" => {
+                let stale = self
+                    .inner
+                    .lock()
+                    .map_err(unavailable)?
+                    .catalog_pulled
+                    .is_none_or(|at| at.elapsed() > CATALOG_CACHE_TTL);
+                let catalog = if self.catalog_pull.load(Ordering::SeqCst) && stale {
+                    self.pull_catalog().await?
+                } else {
+                    Arc::clone(&self.inner.lock().map_err(unavailable)?.catalog)
+                };
+                return serde_json::to_value(session_page(&catalog.sessions, &params))
+                    .map_err(|e| e.to_string());
+            }
+            _ => {}
+        }
+        let method = AppMethod::parse(method).ok_or("Unsupported mobile operation")?;
         let command_id = request["id"]
             .as_str()
             .filter(|id| !id.is_empty() && id.len() <= 128)
             .ok_or("Missing command ID")?;
-        if self.pending.fetch_add(1, Ordering::SeqCst) >= MAX_PENDING {
-            self.pending.fetch_sub(1, Ordering::SeqCst);
+        let Some(_pending) = PendingGuard::acquire(&self.pending, MAX_PENDING) else {
             return Err("Desktop is busy; try again".into());
-        }
+        };
         let (reply, receive) = oneshot::channel();
         let sent = self
             .events
             .try_send(Event::Request(Request {
                 command_id: format!("{}:{command_id}", device.id),
-                method: method.into(),
+                method,
                 params,
                 reply,
             }))
@@ -722,7 +1020,6 @@ impl MobileHost {
         } else {
             Err("Desktop is unavailable".to_string())
         };
-        self.pending.fetch_sub(1, Ordering::SeqCst);
         let response = response?;
         if !self.gate.admits(peer) {
             return Err("Device revoked".into());
@@ -870,8 +1167,8 @@ fn keyring_account(path: &Path) -> String {
     format!("desktop:{}", path.display())
 }
 
-fn addresses(inner: &Inner) -> Vec<Address> {
-    let mut result: Vec<Address> = if_addrs::get_if_addrs()
+fn addresses(router_address: Option<&Address>, remote_address: &str) -> Vec<Address> {
+    let interfaces = if_addrs::get_if_addrs()
         .unwrap_or_default()
         .into_iter()
         .filter_map(|interface| {
@@ -887,16 +1184,29 @@ fn addresses(inner: &Inner) -> Vec<Address> {
                     port: PORT,
                 })
             }
-        })
-        .collect();
-    if let Some(address) = &inner.router_address {
-        result.insert(0, address.clone());
+        });
+    dedup_addresses(
+        Address::parse(remote_address).ok(),
+        router_address.cloned(),
+        interfaces,
+    )
+}
+
+fn dedup_addresses(
+    remote: Option<Address>,
+    router: Option<Address>,
+    interfaces: impl IntoIterator<Item = Address>,
+) -> Vec<Address> {
+    let mut result = Vec::new();
+    let mut seen = HashSet::new();
+    for address in remote.into_iter().chain(router).chain(interfaces) {
+        if seen.insert((address.host.clone(), address.port)) {
+            result.push(address);
+            if result.len() == 16 {
+                break;
+            }
+        }
     }
-    if let Ok(address) = Address::parse(&inner.config.remote_address) {
-        result.insert(0, address);
-    }
-    result.dedup();
-    result.truncate(16);
     result
 }
 
@@ -982,8 +1292,7 @@ mod tests {
         let (host, _events, join, phone) = fixture();
         let key = join.fingerprint().unwrap();
         let params = json!({"certificate":phone.certificate,"proof":phone.proof(&key).unwrap(),"name":"iPhone"});
-        let mut inner = host.inner.lock().unwrap();
-        host.enroll(&mut inner, &key, &params).unwrap();
+        host.enroll(&key, &params).unwrap();
         let mode = std::fs::metadata(&host.path).unwrap().permissions().mode() & 0o777;
         std::fs::remove_dir_all(host.path.parent().unwrap()).unwrap();
         assert_eq!(mode, 0o600);
@@ -994,15 +1303,14 @@ mod tests {
         let (host, _events, join, phone) = fixture();
         let key = join.fingerprint().unwrap();
         let params = json!({"certificate":phone.certificate,"proof":phone.proof(&key).unwrap(),"name":"iPhone"});
-        let mut inner = host.inner.lock().unwrap();
-        let result = host.enroll(&mut inner, &key, &params).unwrap();
+        let result = host.enroll(&key, &params).unwrap();
         assert!(result["deviceId"].is_string());
         assert!(!host.gate.admits(&key));
         assert!(host.gate.admits(&phone.fingerprint().unwrap()));
-        assert!(host.enroll(&mut inner, &key, &params).is_err());
+        assert!(host.enroll(&key, &params).is_err());
         let saved = std::fs::read_to_string(&host.path).unwrap();
         assert!(!saved.contains("privateKey") && !saved.contains(&phone.private_key));
-        assert_eq!(inner.config.devices.len(), 1);
+        assert_eq!(host.inner.lock().unwrap().config.devices.len(), 1);
         std::fs::remove_dir_all(host.path.parent().unwrap()).unwrap();
     }
 
@@ -1010,22 +1318,23 @@ mod tests {
     fn invalid_proof_or_expiration_does_not_consume_an_invitation_or_enroll_a_device() {
         let (host, _events, join, phone) = fixture();
         let key = join.fingerprint().unwrap();
-        let mut inner = host.inner.lock().unwrap();
         let params = json!({"certificate":phone.certificate,"proof":phone.proof("different-invitation").unwrap()});
-        assert!(host.enroll(&mut inner, &key, &params).is_err());
-        assert!(inner.config.devices.is_empty() && inner.invitations.contains_key(&key));
-        inner.invitations.get_mut(&key).unwrap().expires = now() - 1;
+        assert!(host.enroll(&key, &params).is_err());
+        {
+            let mut inner = host.inner.lock().unwrap();
+            assert!(inner.config.devices.is_empty() && inner.invitations.contains_key(&key));
+            inner.invitations.get_mut(&key).unwrap().expires = now() - 1;
+        }
         let params = json!({"certificate":phone.certificate,"proof":phone.proof(&key).unwrap()});
-        assert!(host.enroll(&mut inner, &key, &params).is_err());
-        assert!(inner.config.devices.is_empty() && !host.path.exists());
+        assert!(host.enroll(&key, &params).is_err());
+        assert!(host.inner.lock().unwrap().config.devices.is_empty() && !host.path.exists());
     }
 
     fn paired() -> (MobileHost, async_channel::Receiver<Event>, String) {
         let (host, events, join, phone) = fixture();
         let key = join.fingerprint().unwrap();
         let params = json!({"certificate":phone.certificate,"proof":phone.proof(&key).unwrap()});
-        host.enroll(&mut host.inner.lock().unwrap(), &key, &params)
-            .unwrap();
+        host.enroll(&key, &params).unwrap();
         (host, events, phone.fingerprint().unwrap())
     }
 
@@ -1033,7 +1342,10 @@ mod tests {
     async fn usage_continuation_commands_reach_the_desktop_with_their_state_tokens() {
         let (host, events, peer) = paired();
         let answering = tokio::spawn(async move {
-            for method in ["session.resumeUsage", "session.resumeUsageAtReset"] {
+            for method in [
+                AppMethod::SessionResumeUsage,
+                AppMethod::SessionResumeUsageAtReset,
+            ] {
                 let Ok(Event::Request(request)) = events.recv().await else {
                     panic!("expected a request");
                 };
@@ -1057,7 +1369,7 @@ mod tests {
                 panic!("expected a request");
             };
             assert!(request.command_id.ends_with(":c1"));
-            assert_eq!(request.method, "session.cancel");
+            assert_eq!(request.method, AppMethod::SessionCancel);
             request.reply(Ok(json!({"sessionId":"s"})));
         });
         let result = host
@@ -1085,10 +1397,20 @@ mod tests {
 
     #[tokio::test]
     async fn the_catalog_answers_workspace_polls_without_the_app() {
+        use super::super::catalog::{CatalogProject, CatalogSession};
         let (host, _events, peer) = paired();
-        host.publish(
-            json!({"projects":[{"id":"p"}],"monos":[],"sessions":[{"id":"s","projectId":"p"}]}),
-        )
+        host.publish(Catalog {
+            projects: vec![CatalogProject {
+                id: "p".into(),
+                ..Default::default()
+            }],
+            sessions: vec![CatalogSession {
+                id: "s".into(),
+                project_id: "p".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
         .unwrap();
         let catalog = host
             .handle(
@@ -1099,8 +1421,110 @@ mod tests {
             .unwrap();
         assert_eq!(catalog["sessions"][0]["id"], "s");
         assert!(catalog["addresses"].is_array());
-        assert!(host.publish(json!({"projects":[]})).is_err());
         std::fs::remove_dir_all(host.path.parent().unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn workspace_list_pulls_catalog_from_app_when_enabled() {
+        use super::super::catalog::CatalogProject;
+        let (host, events, peer) = paired();
+        host.enable_catalog_pull();
+        let responder = tokio::spawn(async move {
+            let Ok(Event::Catalog(request)) = events.recv().await else {
+                panic!("expected a catalog pull");
+            };
+            request.reply(Ok(Catalog {
+                projects: vec![CatalogProject {
+                    id: "pulled".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }));
+        });
+        let catalog = host
+            .handle(
+                &peer,
+                json!({"version":VERSION,"id":"c","method":"workspace.list","params":{}}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(catalog["projects"][0]["id"], "pulled");
+        responder.await.unwrap();
+        std::fs::remove_dir_all(host.path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn every_app_method_roundtrips_through_parse_and_wire_name() {
+        let mut seen = HashSet::new();
+        for method in AppMethod::ALL {
+            assert!(seen.insert(method.as_str()));
+            assert_eq!(AppMethod::parse(method.as_str()), Some(method));
+        }
+        assert_eq!(AppMethod::parse("shell.exec"), None);
+    }
+
+    #[tokio::test]
+    async fn dropping_an_in_flight_request_releases_its_pending_slot() {
+        let (host, events, peer) = paired();
+        let dropped = tokio::time::timeout(
+            Duration::from_millis(10),
+            host.handle(
+                &peer,
+                json!({"version":VERSION,"id":"c1","method":"session.cancel","params":{"conversationId":"s"}}),
+            ),
+        )
+        .await;
+        assert!(dropped.is_err());
+        assert_eq!(host.pending.load(Ordering::SeqCst), 0);
+        let _ = events.try_recv();
+        std::fs::remove_dir_all(host.path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn failed_revoke_keeps_device_in_gate_and_config() {
+        let (host, _events, join, phone) = fixture();
+        let key = join.fingerprint().unwrap();
+        let params = json!({"certificate":phone.certificate,"proof":phone.proof(&key).unwrap()});
+        let device_id = host.enroll(&key, &params).unwrap()["deviceId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let fp = phone.fingerprint().unwrap();
+        assert!(host.gate.admits(&fp));
+        // Replace the settings file with a directory so save() fails.
+        std::fs::remove_file(&host.path).unwrap();
+        std::fs::create_dir(&host.path).unwrap();
+        assert!(host.revoke(&device_id).is_err());
+        assert!(host.gate.admits(&fp));
+        assert_eq!(host.status().devices.len(), 1);
+        std::fs::remove_dir_all(host.path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn duplicate_remote_or_router_addresses_are_removed_preserving_order() {
+        let addr = |host: &str| Address {
+            host: host.into(),
+            port: PORT,
+        };
+        let deduped = dedup_addresses(
+            Some(addr("100.64.0.1")),
+            Some(addr("1.2.3.4")),
+            [
+                addr("192.168.1.10"),
+                addr("100.64.0.1"),
+                addr("1.2.3.4"),
+                addr("10.0.0.5"),
+            ],
+        );
+        assert_eq!(
+            deduped,
+            vec![
+                addr("100.64.0.1"),
+                addr("1.2.3.4"),
+                addr("192.168.1.10"),
+                addr("10.0.0.5"),
+            ]
+        );
     }
 
     #[tokio::test]

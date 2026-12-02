@@ -25,6 +25,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub const MAX_NAME_LEN: usize = 40;
 pub const COLORS_MONO: [u32; 9] = [
     COLORS[1], COLORS[2], COLORS[3], COLORS[4], COLORS[5], COLORS[6], COLORS[7], COLORS[8],
     0x8b63e9,
@@ -219,8 +220,25 @@ impl Mono {
             _ => Err("This Mono has several projects; include project with its path".into()),
         }
     }
+    pub fn set_name(&mut self, name: &str) {
+        self.name = clean_name(name);
+    }
+    pub fn set_mascot(&mut self, mascot: &str) -> Result<(), String> {
+        if !MASCOTS.contains(&mascot) {
+            return Err("Unknown mascot".into());
+        }
+        self.mascot = mascot.into();
+        Ok(())
+    }
+    pub fn set_color(&mut self, color: u32) -> Result<(), String> {
+        if color > 0xffffff {
+            return Err("Unknown colour".into());
+        }
+        self.color = color;
+        Ok(())
+    }
     pub fn normalize(&mut self) {
-        self.name = self.name.trim().chars().take(40).collect();
+        self.name = clean_name(&self.name);
         if !MASCOTS.contains(&self.mascot.as_str()) {
             self.mascot = MASCOTS[0].into();
         }
@@ -231,6 +249,10 @@ impl Mono {
         self.projects
             .retain(|p| !p.trim().is_empty() && seen.insert(crate::util::paths::path_key(p)));
     }
+}
+
+pub fn clean_name(name: &str) -> String {
+    name.trim().chars().take(MAX_NAME_LEN).collect()
 }
 /// The turn of a Mono's chat or habit run that started a launch: the session
 /// that ran it and the Mono's turn counter then. Launches of one origin are

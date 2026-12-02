@@ -7,7 +7,9 @@ pub mod notify;
 mod router;
 pub mod watch;
 
+pub use catalog::{Catalog, CatalogMono, CatalogProject, CatalogSession, SessionPage};
 pub use host::{
-    Device, Event, Invite, MobileHost, Push, PushRegistration, Request, Status, WatchStart,
+    AppMethod, CatalogRequest, Device, Event, Invite, MobileHost, Push, PushRegistration, Request,
+    Status, WatchStart,
 };
 pub use monocode_mobile_link::Address;
