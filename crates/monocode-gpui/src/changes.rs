@@ -1,4 +1,4 @@
-//! GitChangesPanel.tsx in the inset layout: the Changes header with branch
+//! The Changes panel of the inset layout: the Changes header with branch
 //! actions, the commit box, sync and pull-request actions, and the staged
 //! and unstaged files as a list or a tree. Every Git call runs off-thread,
 //! one mutation at a time per checkout.
@@ -105,8 +105,8 @@ struct ChangeDir {
     files: Vec<usize>,
     status: Option<FileStatus>,
 }
-/// buildChangeTree / sortChangeDir: folders first, names compared as
-/// `localeCompare` roughly does, and a status shared by every descendant.
+/// Folders first, names compared the way a file manager sorts them, and a
+/// status shared by every descendant.
 fn build_tree(files: &[ChangedFile], members: &[usize]) -> ChangeDir {
     let mut root = ChangeDir::default();
     for &ix in members {
@@ -816,7 +816,8 @@ impl Changes {
             cx,
         );
     }
-    /// generatePrContent, `gh pr create`, then the browser.
+    /// Writes the pull request's text, runs `gh pr create`, then opens the
+    /// browser.
     fn open_created_pr(
         &mut self,
         (preferred, chosen): HarnessChoice,

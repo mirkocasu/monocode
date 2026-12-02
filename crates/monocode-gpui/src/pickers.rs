@@ -1,6 +1,6 @@
-// The pickers that open as flyouts beside a menu row: ModelPicker.tsx's
-// ModelFlyout and SearchableProjectPicker.tsx's ProjectPickerPopover. Each
-// owns a search field; arrows and Enter in it move and pick in the list.
+// The pickers that open as flyouts beside a menu row: the model flyout and the
+// project picker. Each owns a search field; arrows and Enter in it move and
+// pick in the list.
 use crate::ui::{icon, provider_icon};
 use crate::{input, theme::*};
 use gpui::{
@@ -42,7 +42,7 @@ pub(crate) fn cached_model_name(kind: Kind, id: Option<&str>) -> SharedString {
     id.and_then(|id| catalog::cached_name(kind, id).map(|name| model_display_name(kind, id, &name)))
         .unwrap_or_else(|| model_name(kind, id))
 }
-/// saveRecentModelChoice: the pick moves to the front of the six recents.
+/// The pick moves to the front of the six recents.
 pub(crate) fn remember_model(kind: Kind, model: Option<String>, cx: &mut gpui::App) {
     crate::settings::Preferences::update(cx, |prefs| {
         let choice = crate::settings::ModelChoice {
@@ -550,7 +550,7 @@ impl ModelTab {
 /// The model the next turn uses; `None` is the provider's default.
 pub(crate) struct ModelPicked(pub Kind, pub Option<String>);
 
-/// ModelFlyout: providers down a rail on the left, a search field over the
+/// The model flyout: providers down a rail on the left, a search field over the
 /// selected provider's models on the right. Switching providers is available
 /// between turns.
 pub(crate) struct ModelList {
@@ -565,7 +565,7 @@ pub(crate) struct ModelList {
     missing: Vec<Kind>,
     switch_allowed: bool,
     hidden: Vec<String>,
-    /// QuickModelSelector.tsx: providers as tabs above the search and list.
+    /// Providers as tabs above the search and list.
     quick: bool,
     tab: ModelTab,
     tab_dirty: bool,
@@ -696,8 +696,8 @@ impl ModelList {
         self.switch_allowed = allowed;
         self
     }
-    /// Like the Tauri picker, hide providers whose CLI isn't installed once the
-    /// probe settles. The session's own provider always stays.
+    /// Hide providers whose CLI isn't installed once the probe settles. The
+    /// session's own provider always stays.
     fn probe_installed(&mut self, cx: &mut Context<Self>) {
         if cfg!(test) || self.remote_project.is_some() {
             return;
@@ -1527,7 +1527,7 @@ pub(crate) struct PickerMono {
     pub color: u32,
 }
 
-/// ProjectPickerPopover: a search field over the projects, the current one
+/// The project picker: a search field over the projects, the current one
 /// first and checked, and "New project" at the foot.
 pub(crate) struct ProjectPicker {
     appearance:

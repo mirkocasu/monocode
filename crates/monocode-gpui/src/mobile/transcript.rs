@@ -1,13 +1,12 @@
-//! The phone's transcript (mobileTranscript.ts): turns the desktop has
-//! already grouped and folded as `TranscriptView` does, so the phone and the
-//! desktop follow one set of rules. Pure: rows and turn provenance in, the
-//! phone's `Turn` JSON (mobile/src/features/workspace/types.ts) out.
+//! The phone's transcript: turns the desktop has already grouped and folded as
+//! `TranscriptView` does, so the phone and the desktop follow one set of
+//! rules. Pure: rows and turn provenance in, the phone's `Turn` JSON out.
 //!
-//! Known gaps against the React port, because native rows do not carry them:
-//! approvals are not persisted, so no "Waiting for approval on desktop" notice
-//! (the live header still says `waiting`); there are no Mono habits, operator
-//! prompts or background-task labels; and assignment wrappers stay in user
-//! text, as the desktop shows them.
+//! Known gaps, because native rows do not carry them: approvals are not
+//! persisted, so only the live ones (`Source::pending`) get a "Waiting for
+//! approval on desktop" notice; there are no Mono habits, operator prompts or
+//! background-task labels; and assignment wrappers stay in user text, as the
+//! desktop shows them.
 use crate::activity::Kind;
 pub(crate) use crate::notifications::approvals::PendingInput as Pending;
 use crate::transcript::{self as desk, Presented, attachments, dates, phases, projection};
@@ -62,7 +61,7 @@ struct Run {
 }
 
 /// A turn as the phone shows it: one run, or a Mono's run and the completion
-/// runs that continue it (groupMonoChatTurns).
+/// runs that continue it.
 struct Turn {
     runs: Vec<Run>,
 }
@@ -385,7 +384,7 @@ pub(crate) fn last_message_text(rows: &[Row]) -> String {
     joined(&rows[at..end])
 }
 
-/// mobileMessages: the last 200 user and assistant messages.
+/// The last 200 user and assistant messages.
 pub(crate) fn messages(rows: &[Row]) -> Vec<Value> {
     let mut out: Vec<Value> = messages_in(rows, 0, rows.len())
         .filter(|&(at, _)| matches!(rows[at].role, RowRole::User | RowRole::Assistant))
@@ -468,7 +467,7 @@ fn mono_card(rows: &[Row], at: usize, end: usize) -> Option<Value> {
         _ => None,
     }
 }
-/// ArtifactCard: a document the Mono wrote, opened in the phone's reader.
+/// A document the Mono wrote, opened in the phone's reader.
 fn document_item(value: &Value, id: &str) -> Option<Value> {
     Some(json!({
         "type": "document",
@@ -597,12 +596,12 @@ fn tool_label(call: &ToolCall, cwd: &str) -> String {
     }
 }
 
-/// toolCategory, by the action `activity::summary` sorts calls by.
+/// A call's kind, by the action `activity::summary` sorts calls by.
 fn work_kind(call: &ToolCall) -> Kind {
     Kind::of_action(&call.summary().0)
 }
 
-/// dominantCountedWorkKind: ties go to the kind that changed the most.
+/// The kind with the most calls; ties go to the kind that changed the most.
 fn dominant_kind(calls: &[Arc<Presented>]) -> Kind {
     Kind::dominant(|kind| {
         calls
@@ -919,7 +918,7 @@ fn mono_turn(source: &Source, turn: &Turn, live: bool, name: &str) -> Value {
             if *role == RowRole::Assistant {
                 let text = joined(&rows[at..end]);
                 if let Some(emoji) = projection::reaction(&text) {
-                    // MonoReactionBadge: the emoji sits on the message it answers.
+                    // The emoji sits on the message it answers.
                     let prompt = projection::reaction_target(rows, at);
                     if let Some(&item) = prompt.and_then(|p| by_row.get(&p)) {
                         items[item]["reaction"] = emoji.into();
@@ -931,7 +930,7 @@ fn mono_turn(source: &Source, turn: &Turn, live: bool, name: &str) -> Value {
                     continue;
                 }
                 has_prose = true;
-                // groupMonoTurnItems (mono_prose_hidden on the desktop): a
+                // As `mono_prose_hidden` does on the desktop: a
                 // direct reply keeps its opening sentence once it's whole;
                 // other prose said while working stays in the activity
                 // trail, as does all of it while the run is live.
@@ -959,7 +958,7 @@ fn mono_turn(source: &Source, turn: &Turn, live: bool, name: &str) -> Value {
         if !run_live {
             items.extend(run_documents(rows, run));
         }
-        // LaunchedSessionCard: the sessions the run started, under its
+        // The sessions the run started, under its
         // reply once it settles, as the desktop's chat shows them.
         if !run_live {
             let sessions: Vec<Value> = desk::run_launches(rows, run.prompt, run.end, |id| {

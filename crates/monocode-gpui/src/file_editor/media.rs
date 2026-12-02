@@ -1,6 +1,6 @@
-//! BinaryFileView's image canvas, PDF reader and native video player. No file
-//! is executed as HTML; playback is paused when its tab leaves the visible
-//! workspace.
+//! The binary file view: an image canvas, a PDF reader and a native video
+//! player. No file is executed as HTML; playback is paused when its tab leaves
+//! the visible workspace.
 use super::file_actions;
 use super::*;
 use crate::motion::zoom;

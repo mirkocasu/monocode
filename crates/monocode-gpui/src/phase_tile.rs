@@ -1,8 +1,8 @@
 //! A transcript tile that folds something open: a work phase ("Ran 5
 //! commands") or a reply's "worked for" header. Hovering pushes its mark out
 //! to the right as the expand chevron slides in from the left, and an open
-//! fold keeps the chevron. The tile animates by itself, so a hover redraws
-//! this tile, not the transcript.
+//! fold keeps the chevron. The tile animates by itself, so hover state lives
+//! in this tile and not in the transcript.
 use crate::tab_tile;
 use crate::tab_tile::{provider_glyph, provider_tile};
 use crate::ui::icon;

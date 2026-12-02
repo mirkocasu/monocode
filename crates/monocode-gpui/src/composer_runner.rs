@@ -1,4 +1,5 @@
-//! ComposerRunner's original physics, using the shared project pixel art.
+//! The runner above the composer: arcade physics stepped on a fixed tick, drawn
+//! with the shared project pixel art.
 use crate::js_service::{ArcadeEngine, RunnerStep};
 use crate::transcript::TranscriptView;
 use crate::ui::AnchorSlot;

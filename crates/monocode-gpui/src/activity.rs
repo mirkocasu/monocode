@@ -1,4 +1,5 @@
-//! Direct presentation port of AgentTranscript's ActivityPhaseGroup and PhaseStep.
+//! The activity phase group and its steps: how a turn's tool calls are grouped,
+//! titled and drawn.
 use crate::transcript::Presented;
 use gpui::{AnyElement, prelude::*};
 use monocode_core::tool::{ToolAction, ToolState};
@@ -230,13 +231,14 @@ pub(crate) fn summary(tools: &[Arc<Presented>], live: bool) -> (String, Kind) {
         })
         .collect::<Vec<String>>()
         .join(" · ");
-    // React breaks equal call counts towards edit, run, agent, then research.
+    // Equal call counts go to edit, run, agent, then research, in that order.
     (
         title,
         Kind::dominant(|kind| counts[kind as usize]).unwrap_or(Kind::Other),
     )
 }
-/// CSS .zen-phase-step: left 6px spine, 8px quarter curve, 20px content inset.
+/// A phase step's rail: a spine 6px from the left, an 8px quarter curve and a
+/// 20px content inset.
 pub(crate) fn rail(last: bool) -> impl IntoElement {
     rail_from(6., last, true, 0.)
 }

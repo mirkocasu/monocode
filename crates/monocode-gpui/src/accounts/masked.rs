@@ -1,4 +1,4 @@
-//! CSS filter blur for account identities. Each paint stage needs its own layer:
+//! A blur for account identities. Each paint stage needs its own layer:
 //! GPUI batches a layer's quads before its glyphs regardless of insertion order.
 use crate::theme::*;
 use gpui::{

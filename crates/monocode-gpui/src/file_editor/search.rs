@@ -1,4 +1,5 @@
-//! editorSearch.ts's two-row Find/Replace panel, using the same query engine.
+//! The two-row Find and Replace panel, matching with the query engine of
+//! `file_editor::analysis`.
 use super::*;
 use crate::file_editor::analysis::{SearchMatch, SearchResult};
 

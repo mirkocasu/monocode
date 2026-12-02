@@ -1,4 +1,4 @@
-//! ReminderNotices.tsx. Persistence and opening sessions belong to the host.
+//! The reminder notices. Persistence and opening sessions belong to the host.
 use crate::ui::AnchorSlot;
 use crate::ui::icon;
 use crate::{

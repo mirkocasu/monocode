@@ -1,7 +1,7 @@
-//! The Tauri editor's CodeMirror/Lezer analysis, without a web view. The bundled
-//! parsers and editorLint.ts run in a bounded interpreter off the UI thread,
-//! on the lanes of `crate::js_service`. Languages with a Tree-sitter grammar
-//! are analysed natively by `file_editor::syntax`.
+//! CodeMirror/Lezer analysis without a web view. The bundled parsers and the
+//! linter run in a bounded interpreter off the UI thread, on the lanes of
+//! `crate::js_service`. Languages with a Tree-sitter grammar are analysed
+//! natively by `file_editor::syntax`.
 use super::limits;
 use crate::{
     js_service::{ANALYSIS, EDITOR, FORMAT},
@@ -534,8 +534,7 @@ mod parity_tests {
         );
         assert_eq!(analysis.folds.len(), 200);
     }
-    /// About half a megabyte of TSX: the size of the web app's shell, which a
-    /// fixed time budget used to cut short.
+    /// About half a megabyte of TSX, which a fixed time budget used to cut short.
     fn large_tsx() -> String {
         (0..900)
             .map(|i| {

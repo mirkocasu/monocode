@@ -21,7 +21,7 @@ pub(crate) use disclosure::DisclosureMotion;
 pub(crate) use ease::{bezier, cubic_out, ease_out, lerp, quad_out};
 pub(crate) use tween::Tween;
 
-/// `--motion-duration`: tab slots, modals and the sidebar's tool tabs.
+/// Tab slots, modals and the sidebar's tool tabs.
 pub(crate) const MOTION: Duration = Duration::from_millis(200);
 /// How long typing in a search box rests before the search runs.
 pub(crate) const DEBOUNCE: Duration = Duration::from_millis(200);

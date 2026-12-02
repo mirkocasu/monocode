@@ -1,5 +1,5 @@
-//! useComposerDockMotion.ts: move the first submitted composer's painted surface
-//! from its empty-session slot to the dock, without moving the transcript layout.
+//! Moves the first submitted composer's painted surface from its empty-session
+//! slot to the dock, without moving the transcript layout.
 use gpui::{
     AnyElement, App, Bounds, Element, ElementId, GlobalElementId, InspectorElementId, IntoElement,
     LayoutId, Pixels, Point, Window, point, px,

@@ -11,8 +11,7 @@ use std::{collections::HashMap, hash::Hash, time::Duration, time::Instant};
 
 /// How far the pointer travels before a press becomes a drag.
 pub(crate) const THRESHOLD: Pixels = px(4.);
-/// `--motion-reorder-duration`: a neighbour stepping aside or a dropped item
-/// settling.
+/// A neighbour stepping aside or a dropped item settling.
 pub(crate) const DURATION: Duration = Duration::from_millis(160);
 
 /// The slot nearest to `offset`, and `offset` held between the first and last

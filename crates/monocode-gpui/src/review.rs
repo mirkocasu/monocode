@@ -1,7 +1,7 @@
-//! The file pane a review opens beside the chat (FilePane.tsx with
-//! SurfaceTabs.tsx), holding files, Changes and commit tabs. WorkingTreeDiff.tsx and
-//! CommitDiff.tsx load their files four at a time off the UI thread and
-//! build each diff there too; the view only lays out rows.
+//! The file pane a review opens beside the chat, holding files, Changes and
+//! commit tabs. The working tree and commit diffs load their files four at a
+//! time off the UI thread and build each diff there too; the view only lays
+//! out rows.
 use crate::ui::icon;
 use crate::{
     diff_view::{DiffEvent, DiffFile, DiffNotice, DiffView},
@@ -60,7 +60,7 @@ pub(crate) enum ReviewTab {
         short_sha: String,
         subject: String,
     },
-    /// SessionChangesDiff: a session's recorded turn, focused on one file.
+    /// A session's recorded turn, focused on one file.
     Session {
         cwd: String,
         session: i64,
@@ -68,7 +68,7 @@ pub(crate) enum ReviewTab {
     },
 }
 impl ReviewTab {
-    /// SurfaceTabs's `surfaceTabPresentation`.
+    /// The tab's title.
     pub(crate) fn label(&self) -> String {
         match self {
             Self::File { path, .. } => std::path::Path::new(path)
@@ -323,7 +323,7 @@ impl Drop for ReviewPane {
     }
 }
 
-/// workingTreeDiffEntries: staged entries first, or just one side.
+/// Staged entries first, or just one side.
 fn entries(files: &[ChangedFile], staged: Option<bool>) -> Vec<(String, bool, &ChangedFile)> {
     let kinds: &[bool] = match staged {
         Some(true) => &[true],
@@ -341,7 +341,7 @@ fn entries(files: &[ChangedFile], staged: Option<bool>) -> Vec<(String, bool, &C
     out
 }
 
-/// SessionChangesDiff's list: the recorded turn's files, as a commit lists them.
+/// The recorded turn's files, as a commit lists them.
 type Listed = (Vec<ChangedFile>, Option<HashMap<String, FileDiffVersion>>);
 fn session_files(cwd: &str, session: i64) -> Result<Listed, String> {
     let store = monocode_core::checkpoint::store().ok_or("Session changes are unavailable")?;
@@ -514,7 +514,7 @@ impl ReviewPane {
             _events: events,
         }
     }
-    /// openChangesTab / openCommitTab: an existing tab takes the new focus.
+    /// An existing tab takes the new focus.
     pub(crate) fn open(&mut self, tab: ReviewTab, cx: &mut Context<Self>) {
         self.remember_body_focus(cx);
         self.tab_drag = None;
@@ -1322,7 +1322,7 @@ impl ReviewPane {
         })
         .detach();
     }
-    /// WorkingTreeDiff's and CommitDiff's file models.
+    /// Publishes the active source's files to the diff view.
     fn publish(&mut self, cx: &mut Context<Self>) {
         self.publish_queued = false;
         self.published_at = Some(cx.background_executor().now());
@@ -1644,7 +1644,7 @@ impl ReviewPane {
         cx.notify();
     }
 
-    /// SurfaceTabs: `h-9` strip of `w-56` tabs with a close button each.
+    /// A 36px strip of 224px tabs with a close button each.
     fn tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let animate = cx
             .try_global::<crate::settings::Preferences>()
@@ -1661,7 +1661,7 @@ impl ReviewPane {
         let mut live: Vec<Option<AnyElement>> =
             self.tab_elements(cx).into_iter().map(Some).collect();
         let keys: Vec<u64> = self.sources.iter().map(|s| s.id).collect();
-        // TabWidthMotion: `w-56 min-w-28` eases in from nothing, or out to it.
+        // The slot eases in from nothing, or out to it.
         let slot = |open: f32| {
             div()
                 .h_full()
@@ -1942,7 +1942,7 @@ impl Render for ReviewPane {
         {
             window.focus(&self.focus, cx);
         }
-        // PaneTree's reveal: the files fade in once the pane has arrived.
+        // The files fade in once the pane has arrived.
         if cx.reduce_motion() {
             self.revealed = None;
         }

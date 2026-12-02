@@ -1,4 +1,4 @@
-//! The composer's searchable BranchPicker and existing-worktree list.
+//! The composer's searchable branch picker and existing-worktree list.
 use crate::ui::icon;
 use crate::{input, popover, theme::*};
 use gpui::{
@@ -266,7 +266,7 @@ impl GitPicker {
     pub(crate) fn mode(&self) -> Mode {
         self.mode
     }
-    /// WorkspacePicker's submenu contains available linked copies; the parent
+    /// The workspace submenu contains available linked copies; the parent
     /// already offers the project folder through Current checkout.
     pub(crate) fn existing_worktrees(mut self) -> Self {
         self.existing_only = true;

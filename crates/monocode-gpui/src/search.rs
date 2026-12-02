@@ -1,5 +1,5 @@
-//! Global search, as the original full page (SearchView.tsx) or, when the
-//! `search_panel` preference is on, a floating command panel.
+//! Global search, as a full page or, when the `search_panel` preference is on,
+//! a floating command panel.
 use crate::ui::{icon, provider_icon};
 use crate::{
     input::{self, Input},
@@ -103,7 +103,7 @@ pub(crate) struct SearchView {
     logos: HashMap<String, String>,
     classic: bool,
     original_header: Option<f32>,
-    /// Floating command panel; otherwise the original full page.
+    /// Floating command panel; otherwise the full page.
     panel: bool,
     index: Option<Arc<ProjectIndex>>,
     file_hits: Vec<Hit>,
@@ -229,8 +229,8 @@ impl SearchView {
         self.classic = classic;
         cx.notify();
     }
-    /// Original SearchView owns a native title strip and reserves the leading
-    /// space occupied by the shared window navigation above its compact rail.
+    /// The full page owns a native title strip and reserves the leading space
+    /// occupied by the shared window navigation above its compact rail.
     pub(crate) fn set_original_header(&mut self, inset: Option<f32>, cx: &mut Context<Self>) {
         if self.original_header == inset {
             return;
@@ -916,7 +916,7 @@ impl Render for SearchView {
     }
 }
 impl SearchView {
-    /// The original page: a title-strip field, scope tabs and full-height rows.
+    /// The full page: a title-strip field, scope tabs and full-height rows.
     fn render_page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let rows: Vec<_> = self
             .hits

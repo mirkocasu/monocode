@@ -1,4 +1,4 @@
-/// A CSS `cubic-bezier(x1, y1, x2, y2)` solved for `t` in `0..=1`.
+/// A `cubic-bezier(x1, y1, x2, y2)` curve solved for `t` in `0..=1`.
 pub(crate) fn bezier(t: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> f32 {
     if t <= 0. {
         return 0.;
@@ -21,7 +21,7 @@ pub(crate) fn bezier(t: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> f32 {
     f((low + high) * 0.5, y1, y2)
 }
 
-/// `--motion-ease-out`, `cubic-bezier(0.22, 1, 0.36, 1)`.
+/// The standard ease-out, `cubic-bezier(0.22, 1, 0.36, 1)`.
 pub(crate) fn ease_out(t: f32) -> f32 {
     bezier(t, 0.22, 1., 0.36, 1.)
 }

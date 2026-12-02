@@ -1,6 +1,5 @@
-// Anchored popovers and menus, ported from src/shared/ui/Popover.tsx, its
-// placement math in src/shared/lib/popover.ts, and the row/keyboard model of
-// src/features/files/ui/ExplorerMenu.tsx.
+// Anchored popovers and menus: placement against an anchor with viewport
+// flipping, and the row and keyboard model the menus share.
 use crate::theme::*;
 use crate::ui::AnchorSlot;
 use crate::ui::{icon, provider_icon};
@@ -234,7 +233,7 @@ impl Anchor {
 
 type Dismiss = Rc<dyn Fn(&mut Window, &mut App)>;
 
-// Popover.tsx / .popover-open: 170ms, cubic-bezier(.16, 1, .3, 1),
+// The entrance is 170ms on cubic-bezier(.16, 1, .3, 1),
 // fading and travelling 8px from the resolved anchor side. The whole card
 // moves together so content cannot slide inside its frame. Dismissal is immediate.
 const MENU_IN: f32 = 0.17;
@@ -259,11 +258,9 @@ fn entrance_offset(side: Side, progress: f32) -> Point<Pixels> {
 }
 
 /// A menu, dropdown or flyout drawn above everything else in the window,
-/// placed against its anchor with viewport flipping (Popover.tsx's
-/// placement). The glass frame, 10% border and shadow follow the React
-/// component; the whole card fades and slides from the anchored edge.
-/// Pressing outside it (and outside its anchor)
-/// dismisses it, and that press reaches nothing else.
+/// placed against its anchor with viewport flipping. The whole card fades
+/// and slides from the anchored edge. Pressing outside it (and outside its
+/// anchor) dismisses it, and that press reaches nothing else.
 #[derive(IntoElement)]
 pub(crate) struct Popover {
     id: ElementId,
@@ -352,7 +349,6 @@ impl Popover {
         self.options.max_height = Some(height);
         self
     }
-    /// The content's own padding, the caller's `className="p-…"`.
     pub(crate) fn padding(mut self, padding: f32) -> Self {
         self.padding = padding;
         self
@@ -635,29 +631,29 @@ pub(crate) fn bind(cx: &mut App) {
     ]);
 }
 
-/// Which React menu a [`Menu`] draws like. Each has its own row metrics.
+/// Which kind of menu a [`Menu`] draws. Each has its own row metrics.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum MenuStyle {
-    /// ExplorerMenu: tab and session context menus, and every submenu.
+    /// Tab and session context menus, and every submenu.
     Explorer,
-    /// TabGroupMenu: the project context menu. Icons at 55%, hover only.
+    /// The project context menu. Icons at 55%, hover only.
     Group,
-    /// SidebarWorktreeSwitcher: the sidebar project header's menu.
+    /// The sidebar project header's menu.
     Switcher,
     /// The composer's plus menu: an icon, title and one-line hint per row.
     Composer,
-    /// AccessPicker: like Composer, with a medium title, wrapping hint and
-    /// the selected row filled instead of checked.
+    /// Like Composer, with a medium title, wrapping hint and the selected
+    /// row filled instead of checked.
     Access,
-    /// ModelPicker's main menu: a setting per row, its value on the right.
+    /// The model picker's main menu: a setting per row, its value on the right.
     Settings,
-    /// GitChangesPanel's branch and commit popovers: `text-[12px]` rows at
-    /// a 10% hover, disabled rows at 40%.
+    /// The Changes panel's branch and commit popovers: 12px rows at a 10%
+    /// hover, disabled rows at 40%.
     Git,
-    /// SessionFiltersMenu's 228px card and compact checkbox rows.
+    /// The session filters' 228px card and compact checkbox rows.
     Filter,
-    /// ModelPicker's recent models: 40px rows of harness icon, model name
-    /// over its harness, and a muted check on the current one.
+    /// The picker's recent models: 40px rows of harness icon, model name over
+    /// its harness, and a muted check on the current one.
     Recent,
 }
 impl MenuStyle {
@@ -804,7 +800,7 @@ pub(crate) enum MenuItem {
     Header(SharedString),
     Separator,
     Action(Box<MenuAction>),
-    /// A footnote paragraph, like AccessPicker's busy note.
+    /// A footnote paragraph, like the access picker's busy note.
     Note(SharedString),
 }
 impl From<MenuAction> for MenuItem {
@@ -825,7 +821,7 @@ const MENU_WIDTH: f32 = 228.;
 /// Content-sized menus never shrink below this.
 const MENU_MIN_WIDTH: f32 = 160.;
 
-/// ExplorerMenu and its siblings: takes focus on open, highlights under the
+/// A menu: takes focus on open, highlights under the
 /// pointer and with the arrow keys, and opens one level of submenu or flyout.
 /// Picking or dismissing returns focus to wherever it was before.
 pub(crate) struct Menu {
@@ -1701,7 +1697,7 @@ mod tests {
         assert_eq!(entrance(0., false), 0.);
         assert_eq!(entrance(MENU_IN, false), 1.);
         assert_eq!(entrance(0., true), 1.);
-        // CSS cubic-bezier(.16, 1, .3, 1) is already about 97% done halfway.
+        // cubic-bezier(.16, 1, .3, 1) is already about 97% done halfway.
         assert!((entrance(MENU_IN / 2., false) - 0.972).abs() < 0.002);
         for (side, from) in [
             (Side::Bottom, point(px(0.), px(-8.))),

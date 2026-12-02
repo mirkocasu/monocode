@@ -1,12 +1,10 @@
 //! A paired phone's project pages: worktrees, files, search, file reading with
-//! syntax colours, changes and the commit sheet's Git actions. Ports of the
-//! project handlers in mobileWorkspace.ts, mobileHighlight.ts and the Tauri
-//! `mobile_list_dir` / `mobile_read_text_file` commands, replying with the same
-//! JSON the phone (mobile/src/features/workspace/types.ts) reads.
+//! syntax colours, changes and the commit sheet's Git actions, replying with
+//! the JSON the phone reads.
 //!
-//! Everything here blocks: callers run it on a background executor. Deduping
-//! and timing out Git actions is the caller's job, as is telling the Changes
-//! panel that Git changed after an action.
+//! Everything here blocks: callers run it on a background executor. This
+//! module neither dedupes nor times out Git actions, and does not tell the
+//! Changes panel that Git changed after one; the caller does.
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -29,7 +27,7 @@ use crate::syntax::{LineHighlighter, Syntax, SyntaxKind};
 // Roots and worktrees
 
 /// The project's checkout, or one of its other worktrees when the phone names
-/// one, checked against the project's list rather than trusted (mobileWorktree).
+/// one, checked against the project's list rather than trusted.
 pub(crate) fn resolve_root(cwd: &Path, worktree: Option<&str>) -> Result<PathBuf, String> {
     let Some(wanted) = worktree else {
         return Ok(cwd.to_path_buf());
@@ -130,7 +128,7 @@ fn search_with_cancel(root: &Path, query: &str, cancel: &AtomicBool) -> Result<V
 const MOBILE_FILE_BYTES: usize = 1024 * 1024;
 
 /// One text file of a working copy, by its path relative to the root or as a
-/// transcript names it (`Composer.tsx`, `app.ts:12`), with the path it was
+/// transcript names it (`Composer.rs`, `app.rs:12`), with the path it was
 /// found at and its syntax colours. A large file comes plain with a
 /// background highlight's ID for `file_highlight`.
 pub(crate) fn file(root: &Path, relative: &str) -> Result<Value, String> {
@@ -180,7 +178,7 @@ fn read_text(path: &Path) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|_| "File is not valid UTF-8.".into())
 }
 
-/// resolveOpenablePath, minimally: a reference as a transcript writes it,
+/// A reference as a transcript writes it,
 /// without its `:line[:col]` or `#L` suffix, matched exactly, then by a unique
 /// suffix, then by file name against the project index. Relative to `root`.
 fn resolve_openable(root: &Path, href: &str) -> Option<String> {
@@ -375,8 +373,7 @@ pub(crate) fn git_action(
         .as_array()
         .map(|paths| paths.iter().filter_map(Value::as_str).collect::<Vec<_>>())
         .unwrap_or_default();
-    // The React app recorded pushes and pull requests as inbox self-activity;
-    // the native inbox has no such record yet, so that is skipped here.
+    // Pushes and pull requests are not recorded as inbox self-activity.
     match params["action"].as_str().unwrap_or_default() {
         "stage" => crate::git_status::mutate(root, || {
             paths
@@ -431,7 +428,7 @@ pub(crate) fn git_action(
     }
 }
 
-/// createMobilePr: the Changes panel's generated title and body (or the
+/// The Changes panel's generated title and body (or the
 /// commits, when no provider can write them), then `gh pr create`.
 fn create_pr_url(
     root: &Path,
@@ -441,7 +438,7 @@ fn create_pr_url(
 }
 
 // ---------------------------------------------------------------------------
-// Highlighting (mobileHighlight.ts)
+// Highlighting
 
 /// Past this, highlighting at once would hold up the reply for too long;
 /// larger files are highlighted in the background instead.

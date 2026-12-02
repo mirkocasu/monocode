@@ -1,4 +1,4 @@
-//! Native counterpart of HarnessUpdateNotice.tsx. The parent positions this
+//! The notice that a provider CLI has an update. The parent positions this
 //! entity in the shared top-right notification stack.
 use crate::theme::*;
 use crate::ui::{icon, provider_icon};

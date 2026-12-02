@@ -1,5 +1,5 @@
-// ResourcePressureNotice.tsx: a footer chip while the machine is under
-// pressure, opening the running work MonoCode owns so it can be stopped.
+// A footer chip while the machine is under pressure, opening the running work
+// MonoCode owns so it can be stopped.
 use crate::schedule::{self, Next, Rule};
 use crate::theme::*;
 use crate::ui::AnchorSlot;
@@ -314,7 +314,6 @@ impl ResourceMonitor {
                     cx.stop_propagation();
                 }
             }))
-            // Modal.tsx's header.
             .child(
                 div()
                     .flex_shrink_0()

@@ -1,5 +1,5 @@
-//! GitHistoryGraph.tsx's standalone History tab: its toolbar, search and
-//! 44px rows with the swimlane graph painted per row.
+//! The standalone History tab: its toolbar, search and 44px rows with the
+//! swimlane graph painted per row.
 use crate::ui::icon;
 use crate::{
     git_graph::{self, GraphCommit, NodeKind, Row, RowGraph, SWIMLANE_WIDTH},
@@ -103,7 +103,7 @@ pub(crate) struct History {
     cwd: String,
     enabled: bool,
     items: Vec<Item>,
-    /// historyByCwd: a revisit opens on the last read.
+    /// A revisit opens on the last read.
     cache: HashMap<String, Vec<HistoryCommit>>,
     request: u64,
     loading: bool,
@@ -170,7 +170,6 @@ impl History {
             self.load(cx);
         }
     }
-    /// The window came back into focus.
     pub(crate) fn resume(&mut self, cx: &mut Context<Self>) {
         if self.enabled {
             self.load(cx);
@@ -577,7 +576,7 @@ impl History {
     }
 }
 
-/// HistoryToolbar's 24px actions: 50% ink, 5% hover.
+/// The toolbar's 24px actions: 50% ink, 5% hover.
 fn header_action(
     id: &'static str,
     label: &'static str,

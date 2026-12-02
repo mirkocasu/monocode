@@ -1,5 +1,5 @@
-//! Composer.tsx's file mention: the `@` is drawn as the file's icon, with a
-//! little air before the path. The editor keeps the original `@` byte.
+//! A file mention: the `@` is drawn as the file's icon, with a little air
+//! before the path. The editor keeps the original `@` byte.
 use super::*;
 
 // An em blank for the icon and a thin one for the gap replace the `@` when

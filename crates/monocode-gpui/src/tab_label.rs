@@ -1,4 +1,4 @@
-//! TabLabel.tsx: leave short labels clear and fade the last 40px only on overflow.
+//! Leaves short labels clear and fades the last 40px only on overflow.
 use gpui::{
     App, Bounds, ContentMask, Pixels, ShapedLine, SharedString, TextAlign, TextRun, Window, canvas,
     prelude::*, px,

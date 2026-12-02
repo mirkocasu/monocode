@@ -82,8 +82,8 @@ pub(crate) enum Action {
     },
 }
 
-/// Mirrors useInputNotifications: coalesce each update per session, retain
-/// unannounced requests, and forget resolved keys. Mark before policy checks.
+/// Coalesces each update per session, retains unannounced requests and
+/// forgets resolved keys. Mark before policy checks.
 #[derive(Default)]
 pub(crate) struct InputAnnouncements {
     notified: HashSet<InputKey>,

@@ -22,7 +22,7 @@ use std::{
 pub(crate) fn fail(error: String, window: &mut Window, cx: &mut App) {
     drop(window.prompt(PromptLevel::Warning, &error, None, &["OK"], cx));
 }
-/// confirmNative: Tauri's `ask` with the OK label it was given.
+/// A native confirmation with the OK label it was given.
 pub(crate) fn confirm(
     message: String,
     ok: &'static str,
@@ -65,7 +65,7 @@ pub(crate) type TextHarness = (Kind, PathBuf, Option<String>);
 /// pick_text_harness's arguments.
 pub(crate) type HarnessChoice = (Kind, Option<(Kind, Option<String>)>);
 
-/// pickTextHarness: `chosen` (the background model picked in Settings) when
+/// `chosen` (the background model picked in Settings) when
 /// installed, else `preferred`, then Claude Code, then Codex on their default
 /// models.
 pub(crate) fn pick_text_harness(
@@ -81,7 +81,7 @@ pub(crate) fn pick_text_harness(
         })
 }
 
-/// generateCommitMessage: a message for the staged changes, written by a
+/// A message for the staged changes, written by a
 /// read-only turn of `kind`. Blocking.
 pub(crate) fn generate_commit_message(
     harness: TextHarness,
@@ -112,8 +112,8 @@ pub(crate) fn generate_commit_message(
     })
 }
 
-/// generatePrContent, falling back to the commits, then `gh pr create`; the
-/// new pull request's URL. Blocking.
+/// Writes the pull request's text (the commits when no provider can), runs
+/// `gh pr create`, and returns the new pull request's URL. Blocking.
 pub(crate) fn create_pr_blocking(
     harness: Option<TextHarness>,
     cwd: &std::path::Path,
@@ -143,8 +143,7 @@ pub(crate) fn create_pr_blocking(
     scm::pr_create(cwd, &title, &body, &range.base, &range.head)
 }
 
-/// A read-only one-shot turn, as the React text harness runs: the final
-/// assistant message's text.
+/// A read-only one-shot turn: the final assistant message's text.
 fn text_prompt(
     (kind, binary, model): TextHarness,
     cwd: PathBuf,

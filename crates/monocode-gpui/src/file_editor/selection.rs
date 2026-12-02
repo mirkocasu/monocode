@@ -1,4 +1,4 @@
-//! EditorSelectionMenu + editorSelection.ts: share a compact file/line reference.
+//! The selection menu: shares a compact file and line reference.
 use super::{FileEditor, FileEvent};
 use crate::ui::AnchorSlot;
 use crate::ui::icon;
