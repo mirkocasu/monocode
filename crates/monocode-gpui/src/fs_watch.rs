@@ -6,6 +6,7 @@
 //! the checkout's `.gitignore` names and Git's object store never wake a
 //! reader. Paths are judged relative to the watched root, so a checkout that
 //! itself lives under a folder named `target` is watched like any other.
+use monocode_core::files::IGNORED_BUILD_DIRS;
 use notify::{
     EventKind, RecursiveMode, Watcher,
     event::{CreateKind, ModifyKind},
@@ -16,18 +17,6 @@ use std::{
     sync::{Arc, Mutex, RwLock},
 };
 
-/// Folders whose churn never changes what Git status shows, besides what the
-/// checkout's own `.gitignore` names.
-const IGNORED_DIRS: &[&str] = &[
-    "node_modules",
-    "target",
-    ".next",
-    ".turbo",
-    ".cache",
-    "__pycache__",
-    ".venv",
-    "DerivedData",
-];
 /// Parts of a Git directory that change without changing status.
 const IGNORED_GIT_DIRS: &[&str] = &["objects", "logs", "lfs", "hooks"];
 
@@ -80,12 +69,23 @@ struct Filter {
     git_dirs: Vec<PathBuf>,
     ignored: RwLock<Ignored>,
 }
-/// Directory names a `.gitignore` excludes. Only plain names and `/name`
-/// anchors count: anything Git would still list stays watched.
-#[derive(Default)]
+/// Directory names ignored by the shared build-folder list or `.gitignore`.
+/// Only plain names and `/name` anchors count: anything negated or holding
+/// tracked files stays watched.
 struct Ignored {
     anywhere: HashSet<String>,
     top: HashSet<String>,
+}
+impl Default for Ignored {
+    fn default() -> Self {
+        Self {
+            anywhere: IGNORED_BUILD_DIRS
+                .iter()
+                .map(|&name| name.to_owned())
+                .collect(),
+            top: HashSet::new(),
+        }
+    }
 }
 impl Ignored {
     fn parse(text: &str) -> Self {
@@ -137,9 +137,7 @@ impl Ignored {
         }
     }
     fn names(&self, name: &str, top: bool) -> bool {
-        IGNORED_DIRS.contains(&name)
-            || self.anywhere.contains(name)
-            || (top && self.top.contains(name))
+        self.anywhere.contains(name) || (top && self.top.contains(name))
     }
 }
 
@@ -164,22 +162,40 @@ impl Filter {
         filter.reload_ignored();
         filter
     }
+    fn is_root_gitignore(&self, path: &Path) -> bool {
+        self.roots
+            .iter()
+            .any(|root| path == root.join(".gitignore"))
+    }
     fn reload_ignored(&self) {
-        let Some((root, text)) = self.roots.iter().find_map(|root| {
-            std::fs::read_to_string(root.join(".gitignore"))
-                .ok()
-                .map(|text| (root, text))
-        }) else {
-            *self.ignored.write().unwrap_or_else(|e| e.into_inner()) = Ignored::default();
-            return;
-        };
-        let mut ignored = Ignored::parse(&text);
-        if !ignored.is_empty() {
+        let mut ignored = self
+            .roots
+            .iter()
+            .find_map(|root| std::fs::read_to_string(root.join(".gitignore")).ok())
+            .map(|text| Ignored::parse(&text))
+            .unwrap_or_default();
+        if !ignored.is_empty()
+            && let Some(root) = self.roots.iter().find(|root| root.exists())
+        {
             let tracked = monocode_core::util::git::git(root)
                 .args(["ls-files", "-c", "-i", "--exclude-standard", "-z"])
                 .text()
                 .unwrap_or_default();
             ignored.keep_tracked(&tracked);
+            let build_globs: Vec<String> = IGNORED_BUILD_DIRS
+                .iter()
+                .filter(|&&name| ignored.anywhere.contains(name))
+                .map(|name| format!(":(glob)**/{name}/**"))
+                .collect();
+            if !build_globs.is_empty() {
+                let tracked = monocode_core::util::git::git(root)
+                    .default_pathspecs()
+                    .args(["ls-files", "-c", "-z", "--"])
+                    .args(&build_globs)
+                    .text()
+                    .unwrap_or_default();
+                ignored.keep_tracked(&tracked);
+            }
         }
         *self.ignored.write().unwrap_or_else(|e| e.into_inner()) = ignored;
     }
@@ -311,7 +327,7 @@ fn watch_with(
                     }
                     let mut seen = Touched::default();
                     for path in &event.paths {
-                        if path.file_name().is_some_and(|name| name == ".gitignore") {
+                        if filter.is_root_gitignore(path) {
                             filter.reload_ignored();
                         }
                         if let Some(touch) = filter.classify(path, &event.kind) {
@@ -553,6 +569,45 @@ mod tests {
             "Git lists edits to a tracked file in an ignored folder"
         );
         assert!(touch(&filter, &format!("{root}/out/app"), edit()).is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn shared_build_folders_stay_quiet_unless_tracked_or_negated() {
+        let dir = std::env::temp_dir().join(format!("monocode-fs-shared-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("target")).unwrap();
+        std::fs::create_dir_all(dir.join(".svelte-kit")).unwrap();
+        std::fs::create_dir_all(dir.join("node_modules/pkg")).unwrap();
+        std::fs::write(dir.join(".gitignore"), "!DerivedData\n").unwrap();
+        std::fs::write(dir.join("target/kept.txt"), "tracked\n").unwrap();
+        std::fs::write(dir.join("node_modules/pkg/.gitignore"), "*\n").unwrap();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&dir)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+        };
+        git(&["init", "-q"]);
+        git(&["add", "-f", ".gitignore", "target/kept.txt"]);
+        let root = dir.to_string_lossy().into_owned();
+        let filter = Filter::new(&dir, &[]);
+        assert!(
+            touch(&filter, &format!("{root}/.svelte-kit/out.js"), edit()).is_none(),
+            "shared build folders from core stay ignored without a .gitignore entry"
+        );
+        assert!(
+            touch(&filter, &format!("{root}/DerivedData/Build/app"), edit()).is_some(),
+            "a negated build folder name in .gitignore stays watched"
+        );
+        assert!(
+            touch(&filter, &format!("{root}/target/kept.txt"), edit()).is_some(),
+            "a tracked file inside a shared build folder stays watched"
+        );
+        assert!(!filter.is_root_gitignore(&dir.join("node_modules/pkg/.gitignore")));
+        assert!(filter.is_root_gitignore(&dir.join(".gitignore")));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

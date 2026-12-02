@@ -357,11 +357,11 @@ impl GitPicker {
                 self.error = None;
                 let cwd = self.cwd.clone();
                 let work = cx.background_executor().spawn(async move {
-                    let result = match choice {
-                        Choice::Branch(branch) => git::checkout(&cwd, &branch),
-                        Choice::Create(name) => git::create_branch(&cwd, &name),
+                    let result = crate::git_status::mutate(&cwd, || match &choice {
+                        Choice::Branch(branch) => git::checkout(&cwd, branch),
+                        Choice::Create(name) => git::create_branch(&cwd, name),
                         _ => unreachable!(),
-                    };
+                    });
                     // The list this menu opened on may still count as fresh;
                     // the chat rereads its branch right after.
                     crate::git_status::invalidate(&cwd.to_string_lossy());

@@ -40,6 +40,7 @@ pub(crate) fn is_linked(tree: &Worktree) -> bool {
 #[derive(Default)]
 struct Entry {
     used: u64,
+    generation: u64,
     snapshot: Option<Snapshot>,
     /// When `snapshot` was read from Git, if it was read rather than set.
     read_at: Option<Instant>,
@@ -86,10 +87,16 @@ impl Memory {
     fn index(&mut self, cwd: &str) -> Option<Arc<DiffIndex>> {
         self.entries.get(&path_key(cwd))?.index.clone()
     }
+    fn generation(&self, cwd: &str) -> u64 {
+        self.entries
+            .get(&path_key(cwd))
+            .map_or(0, |entry| entry.generation)
+    }
     fn invalidate(&mut self, cwd: &str) {
-        if let Some(entry) = self.entries.get_mut(&path_key(cwd)) {
-            entry.read_at = None;
-        }
+        let entry = self.entry(cwd);
+        entry.read_at = None;
+        entry.generation = entry.generation.wrapping_add(1);
+        self.trim();
     }
     fn trim(&mut self) {
         let oldest = |entries: &HashMap<String, Entry>, wanted: fn(&Entry) -> bool| {
@@ -163,18 +170,33 @@ pub(crate) fn load(cwd: &Path) -> Result<Snapshot, String> {
 }
 fn load_with(
     cwd: &Path,
-    read: impl FnOnce(&Path) -> Result<Snapshot, String>,
+    mut read: impl FnMut(&Path) -> Result<Snapshot, String>,
 ) -> Result<Snapshot, String> {
     let name = cwd.to_string_lossy();
     let gate = gate(&path_key(&name));
     let _turn = gate.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(state) = with(|memory| memory.fresh(&name)).flatten() {
-        return Ok(state);
+    loop {
+        let state = with(|memory| memory.fresh(&name).ok_or_else(|| memory.generation(&name)));
+        let generation = match state {
+            Some(Ok(state)) => return Ok(state),
+            Some(Err(generation)) => Some(generation),
+            None => None,
+        };
+        // Failure leaves the last successful list intact.
+        let state = read(cwd)?;
+        let invalidated = with(|memory| {
+            if generation.is_some_and(|before| memory.generation(&name) != before) {
+                true
+            } else {
+                memory.remember(&name, &state, true);
+                false
+            }
+        })
+        .unwrap_or(false);
+        if !invalidated {
+            return Ok(state);
+        }
     }
-    // Failure leaves the last successful list intact.
-    let state = read(cwd)?;
-    with(|memory| memory.remember(&name, &state, true));
-    Ok(state)
 }
 fn gate(key: &str) -> Arc<Mutex<()>> {
     static GATES: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
@@ -339,6 +361,36 @@ mod tests {
         assert_eq!(
             get("/registry-test/failure").unwrap().current.as_deref(),
             Some("main")
+        );
+    }
+    #[test]
+    fn invalidation_during_a_read_discards_the_stale_snapshot() {
+        let cwd = Path::new("/registry-test/invalidate-mid-read");
+        let reads = AtomicUsize::new(0);
+        let state = load_with(cwd, |_| {
+            let attempt = reads.fetch_add(1, Ordering::SeqCst);
+            if attempt == 0 {
+                invalidate("/registry-test/invalidate-mid-read");
+                Ok(Snapshot {
+                    current: Some("before".into()),
+                    ..Default::default()
+                })
+            } else {
+                Ok(Snapshot {
+                    current: Some("after".into()),
+                    ..Default::default()
+                })
+            }
+        })
+        .unwrap();
+        assert_eq!(state.current.as_deref(), Some("after"));
+        assert_eq!(reads.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            get("/registry-test/invalidate-mid-read")
+                .unwrap()
+                .current
+                .as_deref(),
+            Some("after")
         );
     }
 }

@@ -214,6 +214,9 @@ impl ProjectGit {
     pub(crate) fn stats(&self) -> Option<DiffStats> {
         self.index.as_deref().map(stats_of)
     }
+    fn watched(&self) -> bool {
+        self.watcher.is_some() && !self.unwatched
+    }
     /// Nothing shows this checkout any more: unlike losing focus, this also
     /// lets the watch go, so a hidden surface holds no watcher. Turning
     /// polling on again watches anew and reads.
@@ -353,7 +356,7 @@ impl ProjectGit {
     /// A watched checkout is read when the watcher saw something; one that
     /// cannot be watched is read again on focus once its snapshot is 30s old.
     pub(crate) fn resume(&mut self, cx: &mut Context<Self>) {
-        let stale = if self.watcher.is_some() && !self.unwatched {
+        let stale = if self.watched() {
             self.touched.any() || self.stats_loaded.is_none()
         } else {
             self.stats_loaded
@@ -373,7 +376,7 @@ impl ProjectGit {
     /// turn did; otherwise (no watch, or a window out of focus that still
     /// shows the status) the turn's end is the signal to read.
     pub(crate) fn nudge(&mut self, cx: &mut Context<Self>) {
-        if self.watcher.is_none() || self.unwatched || !self.active {
+        if !self.watched() || !self.active {
             self.reload(cx);
         }
     }
@@ -447,6 +450,9 @@ impl ProjectGit {
         let versions = versions.map(Arc::new);
         if self.index.as_deref() != Some(&next) || self.versions != versions {
             event.status = true;
+            // With no watch to say that files appeared or vanished, a new
+            // status is the only sign of it.
+            event.entries |= !self.watched();
             if let Some(old) = &self.index
                 && refs_moved(old, &next)
             {
@@ -457,7 +463,9 @@ impl ProjectGit {
             self.versions = versions;
             changed = true;
         }
-        if let Some(index) = &self.index {
+        if event.status
+            && let Some(index) = &self.index
+        {
             registry::remember_index(&self.project, index.clone());
         }
         if event.refs {
@@ -559,6 +567,45 @@ pub(crate) mod tests {
         }
     }
 
+    /// Stands in for the watch a real window would have started.
+    fn watch_stand_in(git: &gpui::Entity<ProjectGit>, cx: &mut gpui::TestAppContext) {
+        git.update(cx, |git, cx| {
+            git.watcher = Some(cx.spawn(async move |_, _| {}))
+        });
+    }
+
+    #[gpui::test]
+    fn without_a_watch_a_new_status_relists_folders(cx: &mut gpui::TestAppContext) {
+        let (git, events) = settled("/work/polled", cx);
+        read(&git, Touched::default(), on_branch("main", 1), cx);
+        read(&git, Touched::default(), on_branch("main", 2), cx);
+        assert_eq!(
+            events.borrow().last().copied(),
+            Some(GitChanged {
+                status: true,
+                entries: true,
+                ..Default::default()
+            }),
+            "nothing else tells the Explorer that a file appeared"
+        );
+        watch_stand_in(&git, cx);
+        read(&git, Touched::default(), on_branch("main", 3), cx);
+        assert_eq!(
+            events.borrow().last().copied(),
+            Some(GitChanged {
+                status: true,
+                ..Default::default()
+            }),
+            "a watch reports new files itself"
+        );
+        git.update(cx, |git, _| git.unwatched = true);
+        read(&git, Touched::default(), on_branch("main", 4), cx);
+        assert!(
+            events.borrow().last().is_some_and(|event| event.entries),
+            "a watch that could not start reports nothing"
+        );
+    }
+
     #[gpui::test]
     fn a_failed_first_read_is_kept_until_one_works(cx: &mut gpui::TestAppContext) {
         let (git, events) = settled("/work/failing", cx);
@@ -582,6 +629,7 @@ pub(crate) mod tests {
     #[gpui::test]
     fn the_first_snapshot_is_announced_like_any_other(cx: &mut gpui::TestAppContext) {
         let (git, events) = settled("/work/first", cx);
+        watch_stand_in(&git, cx);
         git.update(cx, |git, _| git.index = None);
         read(&git, Touched::default(), on_branch("main", 2), cx);
         assert_eq!(
@@ -597,6 +645,7 @@ pub(crate) mod tests {
     #[gpui::test]
     fn an_event_says_what_changed(cx: &mut gpui::TestAppContext) {
         let (git, events) = settled("/work/payload", cx);
+        watch_stand_in(&git, cx);
         read(&git, Touched::default(), on_branch("main", 2), cx);
         events.borrow_mut().clear();
 
