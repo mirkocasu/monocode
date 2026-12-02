@@ -32,6 +32,95 @@ use monocode_core::{provider::Kind, util::paths::basename};
 use session_groups::local_reminder_label;
 use std::collections::HashSet;
 
+/// The sidebar's own state: the session list and rails, the classic
+/// project rail and sidebar tabs, the spaces bar, the hover preview's timers
+/// and the anchors its rows and folders leave for menus.
+pub(super) struct Sidebar {
+    list: sidebar_list::SidebarList,
+    /// The sidebar rails under orchestrators and /operator threads.
+    rails: rails::Rails,
+    project_rail_list: project_rail::ProjectRailList,
+    project_rail_drag: Option<project_rail::ProjectRailDrag>,
+    project_rail_stats: project_rail::ProjectRailStats,
+    classic_tabs: classic_sidebar::WorkspaceTabs,
+    classic_session_search: gpui::Entity<crate::input::Input>,
+    classic_worktree_picker: Option<classic_sidebar::WorktreePicker>,
+    session_row_bounds: std::collections::HashMap<i64, AnchorSlot>,
+    folder_bounds: std::collections::HashMap<String, AnchorSlot>,
+    skip_folder_click: bool,
+    filter_anchor: AnchorSlot,
+    spaces_start: usize,
+    /// The spaces bar's short nudge after a chevron pages it.
+    spaces_nudge: Option<(f32, crate::motion::Tween)>,
+    /// The space under the pointer, whose name and shortcuts show above it.
+    hovered_space: Option<String>,
+    space_anchor: AnchorSlot,
+    space_reorder: space_reorder::SpaceReorder,
+    session_hover: Option<i64>,
+    preview_open: Option<gpui::Task<()>>,
+    preview_close: Option<gpui::Task<()>>,
+    last_scroll: Option<std::time::Instant>,
+    peek_close: Option<gpui::Task<()>>,
+}
+
+impl Sidebar {
+    pub(super) fn new(
+        classic_session_search: gpui::Entity<crate::input::Input>,
+        cx: &mut Context<Shell>,
+    ) -> Self {
+        Self {
+            list: sidebar_list::SidebarList::new(cx),
+            rails: Default::default(),
+            project_rail_list: project_rail::ProjectRailList::new(cx),
+            project_rail_drag: None,
+            project_rail_stats: Default::default(),
+            classic_tabs: Default::default(),
+            classic_session_search,
+            classic_worktree_picker: None,
+            session_row_bounds: std::collections::HashMap::new(),
+            folder_bounds: std::collections::HashMap::new(),
+            skip_folder_click: false,
+            filter_anchor: AnchorSlot::default(),
+            spaces_start: 0,
+            spaces_nudge: None,
+            hovered_space: None,
+            space_anchor: AnchorSlot::default(),
+            space_reorder: Default::default(),
+            session_hover: None,
+            preview_open: None,
+            preview_close: None,
+            last_scroll: None,
+            peek_close: None,
+        }
+    }
+    /// The rows are rebuilt from the sessions before the next draw.
+    pub(super) fn invalidate_structure(&self) {
+        self.list.invalidate_structure();
+    }
+    pub(super) fn classic_tabs_animating(&self, now: std::time::Instant) -> bool {
+        self.classic_tabs.animating(now)
+    }
+    pub(super) fn worktree_picker_open(&self) -> bool {
+        self.classic_worktree_picker.is_some()
+    }
+    pub(super) fn clear_classic_search(&self, cx: &mut App) {
+        self.classic_session_search
+            .update(cx, |input, cx| input.set_text(String::new(), cx));
+    }
+    #[cfg(test)]
+    pub(super) fn set_spaces_nudge(&mut self, nudge: Option<(f32, crate::motion::Tween)>) {
+        self.spaces_nudge = nudge;
+    }
+    #[cfg(test)]
+    pub(super) fn spaces_nudging(&self) -> bool {
+        self.spaces_nudge.is_some()
+    }
+    #[cfg(test)]
+    pub(super) fn preview_closing(&self) -> bool {
+        self.preview_close.is_some()
+    }
+}
+
 /// Spaces shown at once by the project spaces bar.
 pub(super) const VISIBLE_SPACES: usize = 5;
 pub(super) const SPACES_NUDGE: std::time::Duration = crate::motion::MOTION;
@@ -45,35 +134,36 @@ pub(super) struct SessionPreview {
 
 impl Shell {
     pub(super) fn close_preview(&mut self, cx: &mut Context<Self>) {
-        self.preview_open = None;
-        self.preview_close = None;
+        self.sidebar.preview_open = None;
+        self.sidebar.preview_close = None;
         if self.session_preview.take().is_some() {
             self.sidebar_frame.update(cx, |_, cx| cx.notify());
         }
     }
     pub(super) fn sidebar_scrolled(&mut self, cx: &mut Context<Self>) {
-        self.sidebar_last_scroll = Some(std::time::Instant::now());
+        self.sidebar.last_scroll = Some(std::time::Instant::now());
         self.close_preview(cx);
-        if let Some(id) = self.session_hover
-            && let Some(anchor) = self.session_row_bounds.get(&id).cloned()
+        if let Some(id) = self.sidebar.session_hover
+            && let Some(anchor) = self.sidebar.session_row_bounds.get(&id).cloned()
         {
             self.schedule_preview(id, anchor, cx);
         }
     }
     pub(super) fn schedule_preview(&mut self, id: i64, anchor: AnchorSlot, cx: &mut Context<Self>) {
-        if self.menu.is_some() || self.classic_worktree_picker.is_some() {
+        if self.menu.is_some() || self.sidebar.classic_worktree_picker.is_some() {
             return;
         }
         let settle = std::time::Duration::from_millis(180);
         let delay = self
-            .sidebar_last_scroll
+            .sidebar
+            .last_scroll
             .map(|last| settle.saturating_sub(last.elapsed()))
             .unwrap_or_default()
             + std::time::Duration::from_millis(120);
-        self.preview_open = Some(cx.spawn(async move |this, cx| {
+        self.sidebar.preview_open = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(delay).await;
             let Ok(Some(store)) = this.update_in(cx, |this, window, cx| {
-                if this.session_hover != Some(id)
+                if this.sidebar.session_hover != Some(id)
                     || this.menu.is_some()
                     || !this.sessions.contains(id)
                     || !anchor
@@ -123,17 +213,17 @@ impl Shell {
         if self.deleting.contains(&id) {
             return;
         }
-        let previous = self.session_hover;
+        let previous = self.sidebar.session_hover;
         if hovered {
-            self.session_hover = Some(id);
-        } else if self.session_hover == Some(id) {
-            self.session_hover = None;
+            self.sidebar.session_hover = Some(id);
+        } else if self.sidebar.session_hover == Some(id) {
+            self.sidebar.session_hover = None;
         }
-        if previous != self.session_hover {
+        if previous != self.sidebar.session_hover {
             self.sidebar_frame.update(cx, |_, cx| cx.notify());
         }
         if hovered && compact {
-            self.preview_close = None;
+            self.sidebar.preview_close = None;
             if self
                 .session_preview
                 .as_ref()
@@ -145,13 +235,13 @@ impl Shell {
         } else {
             // A row's leave can arrive after the next row's enter. Do not
             // cancel that newer hover, or metadata loading for an open card.
-            if self.session_hover.is_none()
+            if self.sidebar.session_hover.is_none()
                 && self
                     .session_preview
                     .as_ref()
                     .is_none_or(|preview| preview.id != id)
             {
-                self.preview_open = None;
+                self.sidebar.preview_open = None;
             }
             if self
                 .session_preview
@@ -171,10 +261,10 @@ impl Shell {
                 .get()
                 .is_some_and(|bounds| bounds.contains(&window.mouse_position()))
         }) {
-            self.preview_close = None;
+            self.sidebar.preview_close = None;
             return;
         }
-        self.preview_close = Some(cx.spawn(async move |this, cx| {
+        self.sidebar.preview_close = Some(cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(std::time::Duration::from_millis(120))
                 .await;
@@ -254,11 +344,12 @@ impl Shell {
                 && !self.mono_active(cx)
                 && !self.app_view_open());
         let anchor = self
+            .sidebar
             .session_row_bounds
             .get(&id)
             .cloned()
             .unwrap_or_default();
-        self.sidebar_list.track_anchor(anchor.clone());
+        self.sidebar.list.track_anchor(anchor.clone());
         let draft = session.has_saved_draft();
         let (model, branch, workspace_label) = if compact {
             (SharedString::default(), None, String::new())
@@ -619,7 +710,7 @@ impl Shell {
         cx: &Context<Self>,
     ) -> AnyElement {
         let detailed = !compact;
-        if self.session_hover == Some(id) {
+        if self.sidebar.session_hover == Some(id) {
             return self.session_archive_button(id, session, cx);
         }
         div()
@@ -709,7 +800,7 @@ impl Shell {
             .iter()
             .filter_map(|&id| {
                 #[cfg(test)]
-                self.sidebar_list.count_listable_check();
+                self.sidebar.list.count_listable_check();
                 let summary = self.session_metadata(id, cx)?.summary;
                 (summary.cwd == self.workspace.project
                     && summary.has_messages
@@ -967,10 +1058,10 @@ impl Shell {
     /// Pages the spaces bar just far enough to show `path`.
     pub(super) fn reveal_space(&mut self, path: &str) {
         if let Some(ix) = self.workspace.projects().iter().position(|p| p == path) {
-            if ix < self.spaces_start {
-                self.spaces_start = ix;
-            } else if ix >= self.spaces_start + VISIBLE_SPACES {
-                self.spaces_start = ix + 1 - VISIBLE_SPACES;
+            if ix < self.sidebar.spaces_start {
+                self.sidebar.spaces_start = ix;
+            } else if ix >= self.sidebar.spaces_start + VISIBLE_SPACES {
+                self.sidebar.spaces_start = ix + 1 - VISIBLE_SPACES;
             }
         }
     }
@@ -978,19 +1069,24 @@ impl Shell {
     /// True while the spaces bar is sliding; an expired nudge is dropped here,
     /// so a sidebar that no longer draws the bar cannot keep asking for frames.
     pub(super) fn spaces_nudging(&mut self, now: std::time::Instant) -> bool {
-        if self.spaces_nudge.is_some_and(|(_, nudge)| nudge.done(now)) {
-            self.spaces_nudge = None;
+        if self
+            .sidebar
+            .spaces_nudge
+            .is_some_and(|(_, nudge)| nudge.done(now))
+        {
+            self.sidebar.spaces_nudge = None;
         }
-        self.spaces_nudge.is_some()
+        self.sidebar.spaces_nudge.is_some()
     }
 
     pub(super) fn project_spaces(&mut self, cx: &mut Context<Self>) -> AnyElement {
         // Sidebar.tsx's ProjectSpacesBar: five equal spaces, paged by chevrons.
         let shown = self.workspace.projects().len().min(VISIBLE_SPACES);
         let last = self.workspace.projects().len().saturating_sub(shown);
-        self.spaces_start = self.spaces_start.min(last);
-        let first = self.spaces_start;
+        self.sidebar.spaces_start = self.sidebar.spaces_start.min(last);
+        let first = self.sidebar.spaces_start;
         let projects: Vec<_> = self
+            .sidebar
             .space_reorder
             .order(self.workspace.projects())
             .into_iter()
@@ -999,11 +1095,12 @@ impl Shell {
             .take(shown)
             .collect();
         if self
+            .sidebar
             .hovered_space
             .as_ref()
             .is_some_and(|hovered| !projects.iter().any(|(_, path)| path == hovered))
         {
-            self.hovered_space = None;
+            self.sidebar.hovered_space = None;
         }
         let prefs = &self.workspace.preferences;
         let shortcuts = ["Project: Previous", "Project: Next"]
@@ -1013,7 +1110,10 @@ impl Shell {
             .join(" / ");
         // A short slide in from the side the new spaces come from.
         let now = crate::motion::now(cx);
-        let (nudge_x, nudge_opacity) = match self.spaces_nudge.filter(|_| self.spaces_nudging(now))
+        let (nudge_x, nudge_opacity) = match self
+            .sidebar
+            .spaces_nudge
+            .filter(|_| self.spaces_nudging(now))
         {
             Some((direction, nudge)) => {
                 let eased = nudge.at(now).0;
@@ -1021,10 +1121,10 @@ impl Shell {
             }
             None => (0., 1.),
         };
-        let tooltip = self.hovered_space.clone().map(|path| {
+        let tooltip = self.sidebar.hovered_space.clone().map(|path| {
             popover(
                 "project-space-tooltip",
-                Anchor::Slot(self.space_anchor.clone()),
+                Anchor::Slot(self.sidebar.space_anchor.clone()),
             )
             .side(Side::Top)
             .align(Align::Center)
@@ -1066,8 +1166,8 @@ impl Shell {
                     .size(px(20.))
                     .opacity(if first == 0 { 0.3 } else { 1. })
                     .on_click(cx.listener(|this, _, _, cx| {
-                        if this.spaces_start > 0 {
-                            this.spaces_start -= 1;
+                        if this.sidebar.spaces_start > 0 {
+                            this.sidebar.spaces_start -= 1;
                             this.nudge_spaces(-1., cx);
                         }
                     })),
@@ -1082,12 +1182,12 @@ impl Shell {
                     .flex()
                     .items_center()
                     .gap_1()
-                    .child(self.space_reorder.strip.probe())
+                    .child(self.sidebar.space_reorder.strip.probe())
                     .children(projects.into_iter().map(|(ix, path)| {
                         let active = path == self.workspace.project;
-                        let hovered = self.hovered_space.as_ref() == Some(&path);
-                        let dragging = self.space_reorder.dragging(&path);
-                        let offset = self.space_reorder.offset(&path, ix, first);
+                        let hovered = self.sidebar.hovered_space.as_ref() == Some(&path);
+                        let dragging = self.sidebar.space_reorder.dragging(&path);
+                        let offset = self.sidebar.space_reorder.offset(&path, ix, first);
                         div()
                             .id(("project-space", ix))
                             .debug_selector(move || format!("project-space-{ix}"))
@@ -1111,14 +1211,14 @@ impl Shell {
                             .when(dragging, |d| d.cursor(CursorStyle::ClosedHand))
                             .hover(|s| s.opacity(1.).bg(content(if active { 0.1 } else { 0.05 })))
                             .child(self.project_mark(&path, 12., cx))
-                            .when(hovered, |d| d.child(self.space_anchor.probe()))
+                            .when(hovered, |d| d.child(self.sidebar.space_anchor.probe()))
                             .on_hover({
                                 let path = path.clone();
                                 cx.listener(move |this, hovered: &bool, _, cx| {
                                     if *hovered {
-                                        this.hovered_space = Some(path.clone());
-                                    } else if this.hovered_space.as_ref() == Some(&path) {
-                                        this.hovered_space = None;
+                                        this.sidebar.hovered_space = Some(path.clone());
+                                    } else if this.sidebar.hovered_space.as_ref() == Some(&path) {
+                                        this.sidebar.hovered_space = None;
                                     } else {
                                         return;
                                     }
@@ -1144,11 +1244,11 @@ impl Shell {
                                 })
                             })
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                if this.space_reorder.take_click() {
+                                if this.sidebar.space_reorder.take_click() {
                                     return;
                                 }
                                 // The tip steps aside once a space is clicked.
-                                this.hovered_space = None;
+                                this.sidebar.hovered_space = None;
                                 this.select_project(path.clone(), window, cx)
                             }))
                     })),
@@ -1158,8 +1258,8 @@ impl Shell {
                     .size(px(20.))
                     .opacity(if first >= last { 0.3 } else { 1. })
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if this.spaces_start < last {
-                            this.spaces_start += 1;
+                        if this.sidebar.spaces_start < last {
+                            this.sidebar.spaces_start += 1;
                             this.nudge_spaces(1., cx);
                         }
                     })),
@@ -1173,7 +1273,7 @@ impl Shell {
             crate::motion::bezier(t, 0.32, 0.72, 0., 1.)
         }
         if !cx.reduce_motion() {
-            self.spaces_nudge = Some((
+            self.sidebar.spaces_nudge = Some((
                 direction,
                 crate::motion::Tween::eased(
                     0.,

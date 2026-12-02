@@ -179,9 +179,12 @@ impl Shell {
             seen.insert(id);
             let open = self.rail_open(id, &rail, cx);
             let reduced = cx.reduce_motion();
-            match self.rails.motions.get(&id).copied() {
+            match self.sidebar.rails.motions.get(&id).copied() {
                 None => {
-                    self.rails.motions.insert(id, Motion::settled(open, now));
+                    self.sidebar
+                        .rails
+                        .motions
+                        .insert(id, Motion::settled(open, now));
                 }
                 Some(motion) if motion.open != open => {
                     let motion = if reduced {
@@ -189,29 +192,33 @@ impl Shell {
                     } else {
                         Motion::new(open, motion.value(now), now)
                     };
-                    self.rails.motions.insert(id, motion);
+                    self.sidebar.rails.motions.insert(id, motion);
                 }
                 _ => {}
             }
         }
-        self.rails.motions.retain(|id, _| seen.contains(id));
-        self.rails.open_tasks.retain(|(lead, session, title)| {
-            self.sessions
-                .orchestration_summary(*lead)
-                .is_some_and(|summary| {
-                    summary
-                        .tasks
-                        .iter()
-                        .any(|task| task.session == *session && task.title == *title)
-                })
-        });
-        self.rails.started = started;
-        self.rails.children = children;
+        self.sidebar.rails.motions.retain(|id, _| seen.contains(id));
+        self.sidebar
+            .rails
+            .open_tasks
+            .retain(|(lead, session, title)| {
+                self.sessions
+                    .orchestration_summary(*lead)
+                    .is_some_and(|summary| {
+                        summary
+                            .tasks
+                            .iter()
+                            .any(|task| task.session == *session && task.title == *title)
+                    })
+            });
+        self.sidebar.rails.started = started;
+        self.sidebar.rails.children = children;
     }
     /// Whether a rail is still growing or folding: the sidebar draws its next
     /// frame without listing its rows again.
     pub(in crate::shell) fn rails_moving(&self, now: std::time::Instant) -> bool {
-        self.rails
+        self.sidebar
+            .rails
             .motions
             .values()
             .any(|motion| !motion.tween.done(now))
@@ -235,7 +242,7 @@ impl Shell {
         if self.layout_mode().is_classic() {
             return self.classic_session_card_at_depth(id, nested, false, cx);
         }
-        let Some(rail) = self.rail(id, &self.rails.started) else {
+        let Some(rail) = self.rail(id, &self.sidebar.rails.started) else {
             return if nested {
                 self.session_row_with(id, true, None, cx)
             } else {
@@ -243,8 +250,13 @@ impl Shell {
             };
         };
         let now = crate::motion::now(cx);
-        let progress = self.rails.motions.get(&id).map_or(0., |m| m.value(now));
-        let open = self.rails.motions.get(&id).is_some_and(|m| m.open);
+        let progress = self
+            .sidebar
+            .rails
+            .motions
+            .get(&id)
+            .map_or(0., |m| m.value(now));
+        let open = self.sidebar.rails.motions.get(&id).is_some_and(|m| m.open);
         let row = self.session_row_with(id, nested, Some((&rail, open)), cx);
         if progress <= 0. {
             return row;
@@ -298,9 +310,10 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let rail = self
-            .rail(id, &self.rails.started)
+            .rail(id, &self.sidebar.rails.started)
             .filter(|rail| matches!(rail, Rail::Agents(_)));
         let open = self
+            .sidebar
             .rails
             .motions
             .get(&id)
@@ -490,7 +503,7 @@ impl Shell {
                             .child(
                                 div()
                                     .size(px(20.))
-                                    .when(self.session_hover == Some(id), |d| {
+                                    .when(self.sidebar.session_hover == Some(id), |d| {
                                         d.child(self.session_archive_button(id, &session, cx))
                                     }),
                             )
@@ -514,11 +527,12 @@ impl Shell {
                     ),
             );
         let anchor = self
+            .sidebar
             .session_row_bounds
             .get(&id)
             .cloned()
             .unwrap_or_default();
-        self.sidebar_list.track_anchor(anchor.clone());
+        self.sidebar.list.track_anchor(anchor.clone());
         let mut selected_fill = crate::theme::accent_color();
         selected_fill.a = 0.15;
         div()
@@ -790,7 +804,7 @@ impl Shell {
                                 .is_some_and(|v| v.read(cx).needs_approval())
                         });
                         let key = open_task(lead, task);
-                        let open = self.rails.open_tasks.contains(&key) || needs_input;
+                        let open = self.sidebar.rails.open_tasks.contains(&key) || needs_input;
                         let label = task.label(summary, needs_input);
                         let working = summary.live && task.status == "running" && !needs_input;
                         let alert =
@@ -912,8 +926,8 @@ impl Shell {
                             )
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                if !this.rails.open_tasks.remove(&key) {
-                                    this.rails.open_tasks.insert(key.clone());
+                                if !this.sidebar.rails.open_tasks.remove(&key) {
+                                    this.sidebar.rails.open_tasks.insert(key.clone());
                                 }
                                 this.notify_sidebar(cx);
                             }));
@@ -1104,11 +1118,11 @@ mod tests {
         window
             .read_with(cx, |shell, _| {
                 assert_eq!(shell.workspace.active, Some(other));
-                assert!(shell.rails.open_tasks.is_empty());
+                assert!(shell.sidebar.rails.open_tasks.is_empty());
             })
             .unwrap();
         let opening = window
-            .read_with(cx, |shell, _| shell.rails.motions[&other])
+            .read_with(cx, |shell, _| shell.sidebar.rails.motions[&other])
             .unwrap();
         // A motion that starts at the click, rather than one already settled.
         assert!(
@@ -1119,14 +1133,16 @@ mod tests {
         settle(window, cx);
         let agent = bounds(cx, format!("rail-agent-{other}-0")).expect("its agents show");
         window
-            .read_with(cx, |shell, _| assert!(shell.rails.open_tasks.is_empty()))
+            .read_with(cx, |shell, _| {
+                assert!(shell.sidebar.rails.open_tasks.is_empty())
+            })
             .unwrap();
         cx.simulate_click(agent.center(), Default::default());
         cx.run_until_parked();
         window
             .read_with(cx, |shell, _| {
                 assert!(
-                    shell.rails.open_tasks.contains(&(
+                    shell.sidebar.rails.open_tasks.contains(&(
                         other,
                         Some(worker),
                         "Write the tests".into()
@@ -1141,7 +1157,7 @@ mod tests {
         cx.run_until_parked();
         window
             .read_with(cx, |shell, _| {
-                assert!(shell.rails.open_tasks.is_empty(), "and closes them")
+                assert!(shell.sidebar.rails.open_tasks.is_empty(), "and closes them")
             })
             .unwrap();
         assert!(
@@ -1212,7 +1228,7 @@ mod tests {
                 assert!(shell.rails_moving(crate::motion::now(cx)), "the rail grows");
                 (
                     shell.sidebar_frame.clone(),
-                    shell.sidebar_list.structural_rebuilds,
+                    shell.sidebar.list.structural_rebuilds,
                 )
             })
             .unwrap();
@@ -1231,7 +1247,7 @@ mod tests {
         assert!(sidebar.read_with(cx, |view, _| view.renders) >= renders + 3);
         window
             .read_with(cx, |shell, _| {
-                assert_eq!(shell.sidebar_list.structural_rebuilds, rebuilds)
+                assert_eq!(shell.sidebar.list.structural_rebuilds, rebuilds)
             })
             .unwrap();
     }
@@ -1242,7 +1258,7 @@ mod tests {
         let cx = &mut cx;
         let open = |cx: &mut VisualTestContext| {
             window
-                .read_with(cx, |shell, _| shell.rails.motions[&other].open)
+                .read_with(cx, |shell, _| shell.sidebar.rails.motions[&other].open)
                 .unwrap()
         };
         assert!(!open(cx));
@@ -1284,6 +1300,7 @@ mod tests {
                     },
                 );
                 shell
+                    .sidebar
                     .rails
                     .open_tasks
                     .insert((lead, Some(8), "Fix the bug".into()));
@@ -1298,6 +1315,7 @@ mod tests {
                 shell.sync_rails(&[lead], cx);
                 assert!(
                     shell
+                        .sidebar
                         .rails
                         .open_tasks
                         .contains(&(lead, Some(8), "Fix the bug".into())),
@@ -1311,7 +1329,7 @@ mod tests {
                     },
                 );
                 shell.sync_rails(&[lead], cx);
-                assert!(shell.rails.open_tasks.is_empty());
+                assert!(shell.sidebar.rails.open_tasks.is_empty());
             })
             .unwrap();
     }

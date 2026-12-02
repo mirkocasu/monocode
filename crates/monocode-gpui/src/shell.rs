@@ -42,8 +42,7 @@ use crate::ui::{icon, icon_button, icon_button_enabled};
 use monocode_core::util::paths::is_remote_path;
 use panes::{DragSource, PaneDrag, PaneMotion, PaneTarget, SashDrag};
 use sidebar::{
-    SessionPreview, classic_sidebar, project_rail, rails, session_folders, session_groups,
-    sidebar_list, sidebar_peek, space_reorder,
+    SessionPreview, classic_sidebar, project_rail, session_folders, session_groups, sidebar_peek,
 };
 #[cfg(test)]
 use tabs::SELECTED_TAB_MIN_WIDTH;
@@ -52,7 +51,6 @@ mod worktrees;
 
 use crate::{
     conversation::{Conversation, SessionChanged, Transfer},
-    input,
     motion::slide::PaneSlide,
     notes::Notes,
     pane_layout::{Edge, SplitDir},
@@ -165,7 +163,7 @@ impl Render for Chrome {
                     let sidebar = shell.sidebar(cx);
                     let now = crate::motion::now(cx);
                     if shell.spaces_nudging(now)
-                        || shell.classic_tabs.animating(now)
+                        || shell.sidebar.classic_tabs_animating(now)
                         || shell.rails_moving(now)
                     {
                         window.request_animation_frame();
@@ -393,23 +391,14 @@ pub(crate) struct Shell {
     app_bridge: Option<monocode_core::mono::bridge::Server>,
     mobile: mobile_host::Mobile,
     app_ledger: monocode_core::app_access::ledger::Ledger,
-    /// The sidebar rails under orchestrators and /operator threads.
-    rails: rails::Rails,
     usage_footer: Entity<UsageFooter>,
     /// The footer's high-usage chip and its running-work dialog.
     resources: Entity<ResourceMonitor>,
     sidebar_frame: Entity<Chrome>,
     projects_frame: Entity<Chrome>,
-    project_rail_list: project_rail::ProjectRailList,
-    project_rail_drag: Option<project_rail::ProjectRailDrag>,
-    space_reorder: space_reorder::SpaceReorder,
-    project_rail_stats: project_rail::ProjectRailStats,
     project_resize: Option<(Pixels, f32)>,
     classic_sidebar_tab: classic_sidebar::ClassicSidebarTab,
-    classic_tabs: classic_sidebar::WorkspaceTabs,
-    classic_session_search: Entity<input::Input>,
-    classic_worktree_picker: Option<classic_sidebar::WorktreePicker>,
-    sidebar_list: sidebar_list::SidebarList,
+    sidebar: sidebar::Sidebar,
     sidebar_slide: Option<PaneSlide>,
     sidebar_fraction: f32,
     /// Settings' own nav collapse, apart from the project sidebar's saved
@@ -418,7 +407,6 @@ pub(crate) struct Shell {
     /// The collapsed inset sidebar peeking out over the workspace.
     sidebar_peek: Option<sidebar_peek::SidebarPeek>,
     peek_animating: bool,
-    peek_close: Option<gpui::Task<()>>,
     peek_toggle_bounds: AnchorSlot,
     /// useTrafficLightsVisible: fullscreen hides the native buttons, so the
     /// title bar takes their room back.
@@ -465,13 +453,9 @@ pub(crate) struct Shell {
     selection_anchor: Option<i64>,
     context_selection: bool,
     sidebar_target: Option<session_groups::RenameTarget>,
-    session_row_bounds: HashMap<i64, AnchorSlot>,
-    folder_bounds: HashMap<String, AnchorSlot>,
     sidebar_drop: Option<session_groups::ListDrop>,
     drop_targets: Option<session_groups::DropTargets>,
     folder_drag: Option<session_groups::FolderDrag>,
-    skip_folder_click: bool,
-    filter_anchor: AnchorSlot,
     folder_picker: Option<session_folders::Open>,
     pending_folder: Option<(i64, AnchorSlot)>,
     notes: Option<Entity<Notes>>,
@@ -493,11 +477,7 @@ pub(crate) struct Shell {
     focus: FocusHandle,
     sidebar_focus: FocusHandle,
     query: String,
-    session_hover: Option<i64>,
     session_preview: Option<SessionPreview>,
-    preview_close: Option<gpui::Task<()>>,
-    preview_open: Option<gpui::Task<()>>,
-    sidebar_last_scroll: Option<std::time::Instant>,
     /// A colour blend is waiting for the next frame to step.
     theme_stepping: bool,
     #[cfg(test)]
@@ -526,12 +506,6 @@ pub(crate) struct Shell {
     new_tab_task: Option<gpui::Task<()>>,
     worktree_focus: HashMap<String, crate::worktree_switcher::WorktreeFocus>,
     worktree_returns: HashMap<(String, String), i64>,
-    spaces_start: usize,
-    /// The spaces bar's short nudge after a chevron pages it.
-    spaces_nudge: Option<(f32, crate::motion::Tween)>,
-    /// The space under the pointer, whose name and shortcuts show above it.
-    hovered_space: Option<String>,
-    space_anchor: AnchorSlot,
     error: Option<String>,
     resize: Option<(Pixels, f32)>,
     pub(crate) git: Entity<crate::git_status::ProjectGit>,
@@ -742,27 +716,18 @@ impl Shell {
                 256,
                 monocode_core::store::keys::operator_receipt,
             ),
-            rails: Default::default(),
             usage_footer: cx.new(|cx| UsageFooter::new(active_kind, cx)),
             resources,
             sidebar_frame,
             projects_frame,
-            project_rail_list: project_rail::ProjectRailList::new(cx),
-            project_rail_drag: None,
-            space_reorder: Default::default(),
-            project_rail_stats: Default::default(),
             project_resize: None,
             classic_sidebar_tab,
-            classic_tabs: Default::default(),
-            classic_session_search,
-            classic_worktree_picker: None,
-            sidebar_list: sidebar_list::SidebarList::new(cx),
+            sidebar: sidebar::Sidebar::new(classic_session_search, cx),
             sidebar_slide: None,
             sidebar_fraction: if workspace.sidebar_visible { 1. } else { 0. },
             settings_nav_visible: true,
             sidebar_peek: None,
             peek_animating: false,
-            peek_close: None,
             peek_toggle_bounds: AnchorSlot::default(),
             fullscreen: false,
             window_controls: 0.,
@@ -798,13 +763,9 @@ impl Shell {
             selection_anchor: None,
             context_selection: false,
             sidebar_target: None,
-            session_row_bounds: HashMap::new(),
-            folder_bounds: HashMap::new(),
             sidebar_drop: None,
             drop_targets: None,
             folder_drag: None,
-            skip_folder_click: false,
-            filter_anchor: AnchorSlot::default(),
             folder_picker: None,
             pending_folder: None,
             notes: None,
@@ -826,11 +787,7 @@ impl Shell {
             focus: cx.focus_handle(),
             sidebar_focus: cx.focus_handle(),
             query: String::new(),
-            session_hover: None,
             session_preview: None,
-            preview_close: None,
-            preview_open: None,
-            sidebar_last_scroll: None,
             theme_stepping: false,
             #[cfg(test)]
             probe: Default::default(),
@@ -853,10 +810,6 @@ impl Shell {
             new_tab_task: None,
             worktree_focus,
             worktree_returns: HashMap::new(),
-            spaces_start: 0,
-            spaces_nudge: None,
-            hovered_space: None,
-            space_anchor: AnchorSlot::default(),
             error: None,
             resize: None,
             git,
@@ -1404,7 +1357,7 @@ impl Shell {
     /// The sidebar's sessions, folders, order or filters changed: list its
     /// rows again before drawing it.
     fn notify_sidebar(&self, cx: &mut Context<Self>) {
-        self.sidebar_list.invalidate_structure();
+        self.sidebar.invalidate_structure();
         self.repaint_sidebar(cx);
     }
     /// Draws the sidebar again with the rows it lists, for what its cards
@@ -1413,7 +1366,7 @@ impl Shell {
         self.sidebar_frame.update(cx, |_, cx| cx.notify());
     }
     fn invalidate_chrome(&self, cx: &mut Context<Self>) {
-        self.sidebar_list.invalidate_structure();
+        self.sidebar.invalidate_structure();
         self.repaint_chrome(cx);
     }
     /// [`Self::repaint_sidebar`] for the sidebar, tab strip and project rail.
@@ -4575,6 +4528,7 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::input;
     use crate::pane_layout::Rect;
     use gpui::{EntityInputHandler, TestAppContext, WindowHandle};
     use monocode_core::store::Store;
@@ -4849,7 +4803,7 @@ mod tests {
             .update(cx, |shell, _, _| {
                 assert!(shell.session_preview.is_some());
                 assert!(
-                    shell.preview_close.is_none(),
+                    !shell.sidebar.preview_closing(),
                     "entering the card cancels the close timer"
                 );
             })
@@ -7575,7 +7529,7 @@ mod tests {
             .update(cx, |shell, w, cx| {
                 shell.open(id, w, cx);
                 shell.workspace.set_classic_layout(true);
-                shell.spaces_nudge = Some((
+                shell.sidebar.set_spaces_nudge(Some((
                     1.,
                     crate::motion::Tween::new(
                         0.,
@@ -7583,7 +7537,7 @@ mod tests {
                         crate::motion::now(cx) - std::time::Duration::from_secs(1),
                         sidebar::SPACES_NUDGE,
                     ),
-                ));
+                )));
                 shell.invalidate_chrome(cx);
             })
             .unwrap();
@@ -7602,7 +7556,7 @@ mod tests {
         })
         .unwrap();
         window
-            .update(cx, |shell, _, _| assert!(shell.spaces_nudge.is_none()))
+            .update(cx, |shell, _, _| assert!(!shell.sidebar.spaces_nudging()))
             .unwrap();
     }
 

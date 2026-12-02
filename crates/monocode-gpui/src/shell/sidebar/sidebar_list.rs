@@ -69,7 +69,7 @@ impl SidebarList {
                 shell.sidebar_scrolled(cx);
                 // Historical rows are retained as cheap IDs, but hit targets
                 // only belong to the viewport that was actually laid out.
-                shell.sidebar_list.clear_bounds();
+                shell.sidebar.list.clear_bounds();
                 shell.sidebar_frame.update(cx, |_, cx| cx.notify());
             });
         });
@@ -250,24 +250,26 @@ impl Shell {
     pub(in crate::shell) fn refresh_sidebar_structure(&mut self, cx: &mut Context<Self>) {
         let scope = self.sidebar_scope();
         let minute = monocode_core::time::now_ms() / 60_000;
-        if self.sidebar_list.structure_dirty.replace(false)
-            || self.sidebar_list.scope != scope
-            || self.sidebar_list.indexed_minute != minute
+        if self.sidebar.list.structure_dirty.replace(false)
+            || self.sidebar.list.scope != scope
+            || self.sidebar.list.indexed_minute != minute
         {
             // Date/time expiry refreshes membership without resetting the
             // project scope or scroll anchor.
-            self.sidebar_list.indexed_minute = minute;
+            self.sidebar.list.indexed_minute = minute;
             #[cfg(test)]
             {
-                self.sidebar_list.structural_rebuilds += 1;
+                self.sidebar.list.structural_rebuilds += 1;
             }
             let ids = self.sidebar_session_ids(cx);
             self.sync_rails(&ids, cx);
             let entries = self.session_entries(&ids, cx);
             let listed: HashSet<_> = ids.iter().copied().collect();
-            self.session_row_bounds.retain(|id, _| listed.contains(id));
+            self.sidebar
+                .session_row_bounds
+                .retain(|id, _| listed.contains(id));
             for id in ids {
-                self.session_row_bounds.entry(id).or_default();
+                self.sidebar.session_row_bounds.entry(id).or_default();
             }
             let folders: HashSet<_> = entries
                 .iter()
@@ -276,14 +278,16 @@ impl Shell {
                     _ => None,
                 })
                 .collect();
-            self.folder_bounds.retain(|id, _| folders.contains(id));
+            self.sidebar
+                .folder_bounds
+                .retain(|id, _| folders.contains(id));
             for id in folders {
-                self.folder_bounds.entry(id).or_default();
+                self.sidebar.folder_bounds.entry(id).or_default();
             }
             self.prepare_sidebar_list(&entries, cx);
         }
         self.sync_sidebar_list_visibility();
-        self.sidebar_list.clear_bounds();
+        self.sidebar.list.clear_bounds();
     }
 
     fn sidebar_scope(&self) -> String {
@@ -321,7 +325,7 @@ impl Shell {
                     rows.extend(
                         sessions
                             .iter()
-                            .filter(|id| !self.rails.children.contains(id))
+                            .filter(|id| !self.sidebar.rails.children.contains(id))
                             .map(|id| Row::Session(*id)),
                     );
                     rows.push(Row::Gap);
@@ -345,7 +349,7 @@ impl Shell {
                 let members: Vec<_> = members
                     .iter()
                     .copied()
-                    .filter(|id| !self.rails.children.contains(id))
+                    .filter(|id| !self.sidebar.rails.children.contains(id))
                     .collect();
                 rows.extend(
                     members
@@ -368,7 +372,7 @@ impl Shell {
             let Entry::Session(id) = entry else {
                 continue;
             };
-            if self.rails.children.contains(id) {
+            if self.sidebar.rails.children.contains(id) {
                 continue;
             }
             let Some(meta) = self.session_metadata(*id, cx) else {
@@ -391,7 +395,7 @@ impl Shell {
                 rows.push(Row::Empty);
             }
         }
-        self.sidebar_list.update(self.sidebar_scope(), rows);
+        self.sidebar.list.update(self.sidebar_scope(), rows);
     }
 
     fn prepare_classic_sidebar_list(&mut self, entries: &[Entry]) {
@@ -445,22 +449,22 @@ impl Shell {
             rows.push(Row::Empty);
         }
         rows.push(Row::ClassicGap(40));
-        self.sidebar_list.update(self.sidebar_scope(), rows);
+        self.sidebar.list.update(self.sidebar_scope(), rows);
     }
 
     fn sync_sidebar_list_visibility(&mut self) {
         // Open rails have variable height. Remeasure only materialized rows,
         // rather than scanning every session in the project every frame.
-        for ix in self.sidebar_list.visible_rows.borrow_mut().drain(..) {
+        for ix in self.sidebar.list.visible_rows.borrow_mut().drain(..) {
             if let Some(
                 Row::Session(id)
                 | Row::GroupedSession { id, .. }
                 | Row::ClassicGroupMember { id, .. },
-            ) = self.sidebar_list.rows.get(ix)
-                && (self.rails.started.contains_key(id)
+            ) = self.sidebar.list.rows.get(ix)
+                && (self.sidebar.rails.started.contains_key(id)
                     || self.sessions.orchestration_summary(*id).is_some())
             {
-                self.sidebar_list.state.remeasure_items(ix..ix + 1);
+                self.sidebar.list.state.remeasure_items(ix..ix + 1);
             }
         }
     }
@@ -474,20 +478,20 @@ impl Shell {
             .min_h_0()
             .overflow_hidden()
             .child(sidebar_edge_mask(
-                self.sidebar_list.state.clone(),
+                self.sidebar.list.state.clone(),
                 !self.layout_mode().is_classic(),
                 !self.layout_mode().squared(),
                 true,
             ))
             .child(
                 list(
-                    self.sidebar_list.state.clone(),
+                    self.sidebar.list.state.clone(),
                     cx.processor(|this, ix, _, cx| this.sidebar_list_row(ix, cx)),
                 )
                 .size_full(),
             )
             .child(sidebar_edge_mask(
-                self.sidebar_list.state.clone(),
+                self.sidebar.list.state.clone(),
                 !self.layout_mode().is_classic(),
                 !self.layout_mode().squared(),
                 false,
@@ -496,10 +500,10 @@ impl Shell {
     }
 
     fn sidebar_list_row(&mut self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
-        let Some(row) = self.sidebar_list.rows.get(ix).cloned() else {
+        let Some(row) = self.sidebar.list.rows.get(ix).cloned() else {
             return div().into_any();
         };
-        self.sidebar_list.visible_rows.borrow_mut().push(ix);
+        self.sidebar.list.visible_rows.borrow_mut().push(ix);
         let content = match row {
             Row::Navigation => return self.sidebar_navigation(cx),
             Row::Monos => {
@@ -517,9 +521,9 @@ impl Shell {
             Row::Folders => section_label("Folders").into_any(),
             Row::Group(entry) => {
                 if let Entry::Folder { id, .. } = &entry
-                    && let Some(anchor) = self.folder_bounds.get(id)
+                    && let Some(anchor) = self.sidebar.folder_bounds.get(id)
                 {
-                    self.sidebar_list.track_anchor(anchor.clone());
+                    self.sidebar.list.track_anchor(anchor.clone());
                 }
                 self.sidebar_group_header(&entry, cx)
             }
@@ -665,7 +669,7 @@ impl Shell {
             *value = !*value;
         }
         self.close_preview(cx);
-        self.sidebar_list.remeasure();
+        self.sidebar.list.remeasure();
         self.invalidate_chrome(cx);
         self.save(cx);
         cx.notify();
@@ -806,14 +810,14 @@ impl Shell {
             }))
             .when(active, |d| d.bg(content(0.1)))
             .relative()
-            .child(self.filter_anchor.probe())
+            .child(self.sidebar.filter_anchor.probe())
             .on_click(cx.listener(|this, _, window, cx| {
                 if this.menu_open(&MenuTarget::SessionFilter) {
                     this.close_menu(cx);
                 } else {
                     this.open_menu(
                         MenuTarget::SessionFilter,
-                        Anchor::Slot(this.filter_anchor.clone()),
+                        Anchor::Slot(this.sidebar.filter_anchor.clone()),
                         window,
                         cx,
                     );
@@ -856,7 +860,8 @@ mod tests {
                 shell.invalidate_chrome(cx);
                 shell.refresh_sidebar_structure(cx);
                 let members: Vec<_> = shell
-                    .sidebar_list
+                    .sidebar
+                    .list
                     .rows
                     .iter()
                     .filter_map(|row| match row {
@@ -1271,7 +1276,7 @@ mod tests {
             .unwrap();
         let counts = |visual: &mut gpui::VisualTestContext| {
             let rebuilds = window
-                .read_with(visual, |shell, _| shell.sidebar_list.structural_rebuilds)
+                .read_with(visual, |shell, _| shell.sidebar.list.structural_rebuilds)
                 .unwrap();
             (rebuilds, sidebar.read_with(visual, |view, _| view.renders))
         };
@@ -1362,7 +1367,7 @@ mod tests {
                 assert!(shell.live_tick.is_some(), "the card counts the seconds");
                 (
                     shell.sidebar_frame.clone(),
-                    shell.sidebar_list.structural_rebuilds,
+                    shell.sidebar.list.structural_rebuilds,
                 )
             })
             .unwrap();
@@ -1374,7 +1379,7 @@ mod tests {
         assert!(sidebar.read_with(visual, |view, _| view.renders) > renders);
         window
             .read_with(visual, |shell, _| {
-                assert_eq!(shell.sidebar_list.structural_rebuilds, rebuilds)
+                assert_eq!(shell.sidebar.list.structural_rebuilds, rebuilds)
             })
             .unwrap();
     }
@@ -1385,11 +1390,11 @@ mod tests {
         window
             .update(cx, |shell, _, cx| {
                 shell.refresh_sidebar_structure(cx);
-                shell.sidebar_list.listable_checks.set(0);
-                shell.sidebar_list.invalidate_structure();
+                shell.sidebar.list.listable_checks.set(0);
+                shell.sidebar.list.invalidate_structure();
                 shell.refresh_sidebar_structure(cx);
                 assert_eq!(
-                    shell.sidebar_list.listable_checks.get(),
+                    shell.sidebar.list.listable_checks.get(),
                     shell.order.len(),
                     "each session of the history is checked once per rebuild"
                 );
@@ -1403,34 +1408,34 @@ mod tests {
         window
             .update(cx, |shell, _, cx| {
                 shell.refresh_sidebar_structure(cx);
-                let rebuilds = shell.sidebar_list.structural_rebuilds;
+                let rebuilds = shell.sidebar.list.structural_rebuilds;
                 for _ in 0..100 {
                     // This is the path used by scroll/hover redraws: visible
                     // cards refresh, while membership/order stays cached.
                     shell.refresh_sidebar_structure(cx);
                 }
-                assert_eq!(shell.sidebar_list.structural_rebuilds, rebuilds);
-                shell.sidebar_list.invalidate_structure();
+                assert_eq!(shell.sidebar.list.structural_rebuilds, rebuilds);
+                shell.sidebar.list.invalidate_structure();
                 shell.refresh_sidebar_structure(cx);
-                assert_eq!(shell.sidebar_list.structural_rebuilds, rebuilds + 1);
+                assert_eq!(shell.sidebar.list.structural_rebuilds, rebuilds + 1);
                 // Time expiry is a content refresh, not navigation: retain
                 // the user's position instead of snapping back to the active row.
-                shell.sidebar_list.state.scroll_to(gpui::ListOffset {
+                shell.sidebar.list.state.scroll_to(gpui::ListOffset {
                     item_ix: 1,
                     offset_in_item: px(5.),
                 });
-                let offset = shell.sidebar_list.state.logical_scroll_top();
-                shell.sidebar_list.indexed_minute = 0;
+                let offset = shell.sidebar.list.state.logical_scroll_top();
+                shell.sidebar.list.indexed_minute = 0;
                 shell.refresh_sidebar_structure(cx);
-                let refreshed = shell.sidebar_list.state.logical_scroll_top();
+                let refreshed = shell.sidebar.list.state.logical_scroll_top();
                 assert_eq!(refreshed.item_ix, offset.item_ix);
                 assert_eq!(refreshed.offset_in_item, offset.offset_in_item);
-                assert_eq!(shell.sidebar_list.structural_rebuilds, rebuilds + 2);
+                assert_eq!(shell.sidebar.list.structural_rebuilds, rebuilds + 2);
                 // Scope changes are also detected without a notification hook.
                 shell.query.push_str("unmatched-session-query");
                 shell.refresh_sidebar_structure(cx);
-                assert_eq!(shell.sidebar_list.structural_rebuilds, rebuilds + 3);
-                assert!(shell.sidebar_list.rows.contains(&super::Row::Empty));
+                assert_eq!(shell.sidebar.list.structural_rebuilds, rebuilds + 3);
+                assert!(shell.sidebar.list.rows.contains(&super::Row::Empty));
             })
             .unwrap();
     }
@@ -1469,6 +1474,7 @@ mod tests {
         window
             .update(cx, |shell, _, cx| {
                 let laid_out = shell
+                    .sidebar
                     .session_row_bounds
                     .values()
                     .filter(|slot| slot.get().is_some())
@@ -1486,9 +1492,9 @@ mod tests {
                     laid_out < 80,
                     "off-screen session cards should not be laid out: {laid_out}"
                 );
-                assert!(shell.session_row_bounds[&first].get().is_some());
-                assert!(shell.session_row_bounds[&last].get().is_none());
-                shell.sidebar_list.state.scroll_to_end();
+                assert!(shell.sidebar.session_row_bounds[&first].get().is_some());
+                assert!(shell.sidebar.session_row_bounds[&last].get().is_none());
+                shell.sidebar.list.state.scroll_to_end();
                 shell.sidebar_frame.update(cx, |_, cx| cx.notify());
             })
             .unwrap();
@@ -1496,11 +1502,11 @@ mod tests {
         window
             .update(cx, |shell, _, cx| {
                 assert!(
-                    shell.session_row_bounds[&first].get().is_none(),
+                    shell.sidebar.session_row_bounds[&first].get().is_none(),
                     "scrolled-away cards cannot remain hit targets"
                 );
                 assert!(
-                    shell.session_row_bounds[&last].get().is_some(),
+                    shell.sidebar.session_row_bounds[&last].get().is_some(),
                     "the oldest conversation is reachable"
                 );
                 let members = shell.sidebar_session_ids(cx);
@@ -1523,6 +1529,7 @@ mod tests {
         window
             .update(cx, |shell, _, _| {
                 let laid_out = shell
+                    .sidebar
                     .session_row_bounds
                     .values()
                     .filter(|slot| slot.get().is_some())
@@ -1531,14 +1538,14 @@ mod tests {
                     laid_out > 0 && laid_out < 80,
                     "expanded folders must also be virtualized: {laid_out}"
                 );
-                shell.sidebar_list.state.scroll_to_end();
+                shell.sidebar.list.state.scroll_to_end();
             })
             .unwrap();
         cx.refresh().unwrap();
         let offset = window
             .update(cx, |shell, window, cx| {
                 // Resolve scroll_to_end's end sentinel before checking selection.
-                let offset = shell.sidebar_list.state.logical_scroll_top();
+                let offset = shell.sidebar.list.state.logical_scroll_top();
                 shell.open(second, window, cx);
                 offset
             })
@@ -1548,12 +1555,12 @@ mod tests {
             .update(cx, |shell, _, _| {
                 // Like the Tauri sidebar, selecting a session (e.g. from a
                 // title tab) leaves the user's scroll position alone.
-                let after = shell.sidebar_list.state.logical_scroll_top();
+                let after = shell.sidebar.list.state.logical_scroll_top();
                 assert_eq!(
                     (after.item_ix, after.offset_in_item),
                     (offset.item_ix, offset.offset_in_item)
                 );
-                assert!(shell.session_row_bounds[&second].get().is_none());
+                assert!(shell.sidebar.session_row_bounds[&second].get().is_none());
             })
             .unwrap();
     }

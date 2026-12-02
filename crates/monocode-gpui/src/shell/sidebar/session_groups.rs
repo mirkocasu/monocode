@@ -205,7 +205,8 @@ impl Shell {
         let target = if self.sidebar_focus.is_focused(window) {
             self.sidebar_target.clone()
         } else {
-            self.session_hover
+            self.sidebar
+                .session_hover
                 .or(self.workspace.active)
                 .map(RenameTarget::Session)
         };
@@ -253,14 +254,14 @@ impl Shell {
         if let Some(folder) = targets
             .folders
             .iter()
-            .find(|id| over(self.folder_bounds.get(*id)))
+            .find(|id| over(self.sidebar.folder_bounds.get(*id)))
         {
             return Some(ListDrop::Folder(folder.clone()));
         }
         targets
             .rows
             .iter()
-            .find(|(id, _)| over(self.session_row_bounds.get(id)))
+            .find(|(id, _)| over(self.sidebar.session_row_bounds.get(id)))
             .map(|(id, folder)| match folder {
                 Some(folder) => ListDrop::Folder(folder.clone()),
                 None => ListDrop::Session(*id),
@@ -303,7 +304,7 @@ impl Shell {
         if !drag.active && delta.x.as_f32().hypot(delta.y.as_f32()) < 5. {
             return;
         }
-        let over = self.folder_bounds.iter().find_map(|(id, slot)| {
+        let over = self.sidebar.folder_bounds.iter().find_map(|(id, slot)| {
             slot.get()
                 .filter(|b| b.contains(&event.position))
                 .map(|_| id.clone())
@@ -313,7 +314,7 @@ impl Shell {
         }
         drag.active = true;
         drag.over = over;
-        self.skip_folder_click = true;
+        self.sidebar.skip_folder_click = true;
         self.repaint_sidebar(cx);
     }
     pub(in crate::shell) fn finish_folder_drag(&mut self, cx: &mut Context<Self>) {
@@ -458,13 +459,13 @@ impl Shell {
             self.selected_sessions.clear();
             self.selected_sessions.insert(id);
             // Selected sessions keep their rails open.
-            self.sidebar_list.invalidate_structure();
+            self.sidebar.list.invalidate_structure();
         }
     }
     pub(in crate::shell) fn clear_context_selection(&mut self) {
         if std::mem::take(&mut self.context_selection) {
             self.selected_sessions.clear();
-            self.sidebar_list.invalidate_structure();
+            self.sidebar.list.invalidate_structure();
         }
     }
     pub(in crate::shell) fn select_sidebar_session(
@@ -936,7 +937,7 @@ impl Shell {
             .is_some_and(|preview| preview.id == id)
         {
             self.session_preview = None;
-            self.preview_close = None;
+            self.sidebar.preview_close = None;
         }
         self.stop_orchestration_for_delete(id, cx);
         self.notification_state
@@ -945,7 +946,7 @@ impl Shell {
         self.sessions.forget(id);
         self.order.retain(|s| *s != id);
         self.selected_sessions.remove(&id);
-        self.session_row_bounds.remove(&id);
+        self.sidebar.session_row_bounds.remove(&id);
         self.backgrounds.remove(&id);
         self.tabs.forget_pane(id);
         self.archiving.remove(&id);
@@ -956,8 +957,8 @@ impl Shell {
         self.workspace.project_focus.retain(|_, s| *s != id);
         self.history
             .prune(&self.workspace.open_sessions(), self.workspace.active);
-        if self.session_hover == Some(id) {
-            self.session_hover = None;
+        if self.sidebar.session_hover == Some(id) {
+            self.sidebar.session_hover = None;
         }
         if self
             .renaming
@@ -1346,7 +1347,7 @@ impl Shell {
         let drag_key = key.strip_prefix("folder:").map(str::to_string);
         let bounds = drag_key
             .as_ref()
-            .and_then(|id| self.folder_bounds.get(id))
+            .and_then(|id| self.sidebar.folder_bounds.get(id))
             .cloned();
         let drop_target = drag_key.as_ref().is_some_and(|id| {
             self.sidebar_drop == Some(ListDrop::Folder(id.clone()))
@@ -1453,7 +1454,7 @@ impl Shell {
                 d.on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, event: &MouseDownEvent, _, _| {
-                        this.skip_folder_click = false;
+                        this.sidebar.skip_folder_click = false;
                         this.folder_drag = Some(FolderDrag {
                             id: id.clone(),
                             start: event.position,
@@ -1464,7 +1465,7 @@ impl Shell {
                 )
             })
             .on_click(cx.listener(move |this, _, window, cx| {
-                if std::mem::take(&mut this.skip_folder_click) {
+                if std::mem::take(&mut this.sidebar.skip_folder_click) {
                     return;
                 }
                 this.sidebar_target = toggle_key
@@ -1528,7 +1529,7 @@ impl Shell {
         let folder_id = key.strip_prefix("folder:").map(str::to_owned);
         let bounds = folder_id
             .as_ref()
-            .and_then(|id| self.folder_bounds.get(id))
+            .and_then(|id| self.sidebar.folder_bounds.get(id))
             .cloned();
         let drop_target = folder_id.as_ref().is_some_and(|id| {
             self.sidebar_drop == Some(ListDrop::Folder(id.clone()))
@@ -1643,7 +1644,7 @@ impl Shell {
                 d.on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, event: &MouseDownEvent, _, _| {
-                        this.skip_folder_click = false;
+                        this.sidebar.skip_folder_click = false;
                         this.folder_drag = Some(FolderDrag {
                             id: id.clone(),
                             start: event.position,
@@ -1654,7 +1655,7 @@ impl Shell {
                 )
             })
             .on_click(cx.listener(move |this, _, window, cx| {
-                if std::mem::take(&mut this.skip_folder_click) {
+                if std::mem::take(&mut this.sidebar.skip_folder_click) {
                     return;
                 }
                 this.sidebar_target = toggle_key

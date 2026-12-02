@@ -82,7 +82,7 @@ impl Shell {
     }
 
     pub(in crate::shell) fn set_peek(&mut self, open: bool, cx: &mut Context<Self>) {
-        self.peek_close = None;
+        self.sidebar.peek_close = None;
         if open && !self.peek_available() {
             return;
         }
@@ -102,7 +102,7 @@ impl Shell {
 
     /// Drops the peek at once, as when the sidebar docks or the layout changes.
     pub(in crate::shell) fn drop_peek(&mut self) {
-        self.peek_close = None;
+        self.sidebar.peek_close = None;
         self.sidebar_peek = None;
         self.peek_animating = false;
     }
@@ -114,13 +114,13 @@ impl Shell {
     }
 
     fn schedule_peek_close(&mut self, cx: &mut Context<Self>) {
-        if self.peek_close.is_some() {
+        if self.sidebar.peek_close.is_some() {
             return;
         }
-        self.peek_close = Some(cx.spawn(async move |this, cx| {
+        self.sidebar.peek_close = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(PEEK_CLOSE_DELAY).await;
             let _ = this.update(cx, |this, cx| {
-                this.peek_close = None;
+                this.sidebar.peek_close = None;
                 this.set_peek(false, cx);
             });
         }));
@@ -161,7 +161,7 @@ impl Shell {
             return;
         }
         if self.peek_held(event.position) || event.pressed_button.is_some() {
-            self.peek_close = None;
+            self.sidebar.peek_close = None;
         } else {
             self.schedule_peek_close(cx);
         }

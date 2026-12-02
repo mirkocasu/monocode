@@ -59,8 +59,7 @@ impl Shell {
         self.drop_peek();
         if !layout.is_classic() && !self.query.is_empty() {
             self.query.clear();
-            self.classic_session_search
-                .update(cx, |input, cx| input.set_text(String::new(), cx));
+            self.sidebar.clear_classic_search(cx);
         }
         self.sync_right_panel(cx);
         self.fit_sidebar(cx);

@@ -345,6 +345,7 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::input;
     use gpui::TestAppContext;
     #[gpui::test]
     fn app_search_restores_draft_and_opens_cross_project_result(cx: &mut TestAppContext) {
