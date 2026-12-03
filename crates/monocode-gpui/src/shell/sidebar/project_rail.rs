@@ -41,7 +41,11 @@ enum ProjectRailRow {
 pub(in crate::shell) struct ProjectRailList {
     state: ListState,
     rows: Vec<ProjectRailRow>,
+    /// The workspace revision and Monos setting the rows were built from.
+    built_for: Option<(u64, bool)>,
     monos: usize,
+    #[cfg(test)]
+    builds: usize,
     bounds: HashMap<String, AnchorSlot>,
     group_bounds: HashMap<String, AnchorSlot>,
     shifts: Shifts<String>,
@@ -69,7 +73,10 @@ impl ProjectRailList {
         Self {
             state,
             rows: Vec::new(),
+            built_for: None,
             monos: 0,
+            #[cfg(test)]
+            builds: 0,
             bounds: HashMap::new(),
             group_bounds: HashMap::new(),
             shifts: Shifts::default(),
@@ -93,7 +100,12 @@ impl ProjectRailList {
         self.group_bounds
             .retain(|name, _| groups.contains(name.as_str()));
     }
-    fn update(&mut self, rows: Vec<ProjectRailRow>, monos: usize) {
+    fn set_rows(&mut self, rows: Vec<ProjectRailRow>, built_for: (u64, bool)) {
+        self.built_for = Some(built_for);
+        #[cfg(test)]
+        {
+            self.builds += 1;
+        }
         if self.rows != rows {
             let prefix = self
                 .rows
@@ -114,6 +126,8 @@ impl ProjectRailList {
             self.rows = rows;
             self.prune_bounds();
         }
+    }
+    fn set_monos(&mut self, monos: usize) {
         // The global Mono roster is one naturally sized item, not a project
         // card. Its row count can change without the project list changing.
         if std::mem::replace(&mut self.monos, monos) != monos
@@ -343,6 +357,21 @@ impl Shell {
             .into_any_element()
     }
     fn prepare_project_rail(&mut self, cx: &App) {
+        let built_for = (
+            self.workspace.rail_revision(),
+            self.workspace.preferences.monos,
+        );
+        if self.sidebar.project_rail_list.built_for != Some(built_for) {
+            let rows = self.project_rail_rows();
+            self.sidebar.project_rail_list.set_rows(rows, built_for);
+        }
+        let monos = self
+            .monos
+            .as_ref()
+            .map_or(0, |monos| monos.read(cx).count());
+        self.sidebar.project_rail_list.set_monos(monos);
+    }
+    fn project_rail_rows(&self) -> Vec<ProjectRailRow> {
         let mut rows = Vec::new();
         if self.workspace.preferences.monos {
             rows.push(ProjectRailRow::Monos);
@@ -407,11 +436,7 @@ impl Shell {
             rows.push(ProjectRailRow::Empty);
         }
         rows.push(ProjectRailRow::Gap);
-        let monos = self
-            .monos
-            .as_ref()
-            .map_or(0, |monos| monos.read(cx).count());
-        self.sidebar.project_rail_list.update(rows, monos);
+        rows
     }
     fn project_rail_list_row(&mut self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
         let Some(row) = self.sidebar.project_rail_list.rows.get(ix).cloned() else {
@@ -649,7 +674,7 @@ impl Shell {
             .is_some_and(|v| v.read(cx).unread_count() > 0);
         let tabs = ClassicSidebarTab::normalize(&self.workspace.classic_sidebar_tab_order);
         let mono_rail =
-            if self.workspace.project_rail_monos_pinned && self.workspace.preferences.monos {
+            if self.workspace.preferences.rail_monos_pinned && self.workspace.preferences.monos {
                 self.monos
                     .clone()
                     .filter(|m| m.read(cx).has_monos())
@@ -2189,5 +2214,92 @@ mod tests {
                 assert!(shell.sessions.is_live(active));
             })
             .unwrap();
+    }
+
+    #[gpui::test]
+    fn the_collapsed_rail_shows_the_monos_while_the_pin_setting_is_on(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let (window, _, _) = crate::shell::tests::window(cx);
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        visual.simulate_resize(size(px(1500.), px(900.)));
+        let id = window
+            .update(visual, |shell, _, cx| {
+                shell.workspace.set_classic_layout(true);
+                shell.workspace.project_rail_open = false;
+                shell.layout_changed(cx);
+                shell.mono_manager().update(cx, |monos, cx| {
+                    let id = monos
+                        .create_test_mono(vec![shell.workspace.project.clone()])
+                        .id
+                        .clone();
+                    cx.notify();
+                    id
+                })
+            })
+            .unwrap();
+        let selector: &'static str = Box::leak(format!("mono-rail-{id}").into_boxed_str());
+        for pinned in [false, true, false] {
+            window
+                .update(visual, |shell, _, cx| {
+                    shell.update_preferences(cx, |prefs| {
+                        prefs.monos = true;
+                        prefs.rail_monos_pinned = pinned;
+                    });
+                })
+                .unwrap();
+            visual.run_until_parked();
+            visual.refresh().unwrap();
+            assert!(visual.debug_bounds("rail-current-project").is_some());
+            assert_eq!(visual.debug_bounds(selector).is_some(), pinned);
+        }
+    }
+
+    #[gpui::test]
+    fn the_rail_rebuilds_its_rows_only_when_the_projects_change(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let (window, _, _) = crate::shell::tests::window(cx);
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        visual.simulate_resize(size(px(1500.), px(900.)));
+        window
+            .update(visual, |shell, _, cx| {
+                shell.workspace.set_classic_layout(true);
+                shell.workspace.project_rail_open = true;
+                shell.layout_changed(cx);
+            })
+            .unwrap();
+        visual.run_until_parked();
+        let rerender = |visual: &mut VisualTestContext| {
+            window
+                .update(visual, |shell, _, cx| {
+                    shell.projects_frame.update(cx, |_, cx| cx.notify())
+                })
+                .unwrap();
+            visual.run_until_parked();
+            visual.refresh().unwrap();
+        };
+        let builds = |visual: &mut VisualTestContext| {
+            window
+                .read_with(visual, |shell, _| shell.sidebar.project_rail_list.builds)
+                .unwrap()
+        };
+        let first = builds(visual);
+        assert!(first > 0, "the open rail built its rows");
+        rerender(visual);
+        rerender(visual);
+        assert_eq!(builds(visual), first);
+        window
+            .update(visual, |shell, _, _| {
+                shell.workspace.add_project("/rail/new")
+            })
+            .unwrap();
+        rerender(visual);
+        assert_eq!(builds(visual), first + 1);
+        window
+            .update(visual, |shell, _, cx| {
+                shell.toggle_project_rail_pin("/rail/new", cx)
+            })
+            .unwrap();
+        rerender(visual);
+        assert_eq!(builds(visual), first + 2);
     }
 }

@@ -141,17 +141,38 @@ mod tests {
     }
 
     #[gpui::test]
-    fn the_shell_receives_the_restored_workspace_instead_of_restoring_it(cx: &mut TestAppContext) {
+    fn the_shell_keeps_the_workspace_it_receives(cx: &mut TestAppContext) {
         let store = Database::new(Store::open(Path::new(":memory:")).unwrap());
-        crate::workspace::RESTORES.with(|count| count.set(0));
+        let mut workspace = Workspace::restore(None, &[], "/work/project");
+        workspace.add_project("/carried/over");
+        let metadata = sidebar_metadata(&store, &workspace);
         let window = cx.update(|cx| {
+            let services = install(&store, &workspace.preferences, None, false, cx);
             cx.open_window(Default::default(), |window, cx| {
-                cx.new(|cx| Shell::new(store, Vec::new(), "/work/project".into(), None, window, cx))
+                cx.new(|cx| {
+                    Shell::new_with_metadata(
+                        store,
+                        Vec::new(),
+                        workspace,
+                        metadata,
+                        services,
+                        window,
+                        cx,
+                    )
+                })
             })
             .unwrap()
         });
-        let restores = crate::workspace::RESTORES.with(|count| count.get());
-        assert_eq!(restores, 1, "startup restores the saved workspace once");
-        window.update(cx, |_, _, _| {}).unwrap();
+        window
+            .update(cx, |shell, _, _| {
+                assert!(
+                    shell
+                        .workspace
+                        .projects()
+                        .iter()
+                        .any(|p| p == "/carried/over")
+                );
+            })
+            .unwrap();
     }
 }

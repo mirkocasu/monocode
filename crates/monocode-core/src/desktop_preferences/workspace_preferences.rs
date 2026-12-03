@@ -557,9 +557,6 @@ impl DesktopPreferences {
         }
         let tabs = ["sessions", "files", "changes"];
         let read = |key: &str| self.json(&format!("monocode.{key}")).cloned();
-        if let Some(pinned) = self.flag("railMonosPinned") {
-            target.insert("project_rail_monos_pinned".into(), json!(pinned));
-        }
         let empty = |target: &Map<String, Value>, field: &str| {
             target.get(field).is_none_or(|value| {
                 value.as_array().is_some_and(Vec::is_empty)
@@ -1090,7 +1087,7 @@ mod tests {
         ]);
         let mut workspace = json!({});
         source.apply_workspace(&mut workspace);
-        assert_eq!(workspace["project_rail_monos_pinned"], true);
+        assert!(workspace.get("project_rail_monos_pinned").is_none());
         assert_eq!(
             workspace["classic_sidebar_tab_order"],
             json!(["files", "sessions"])
@@ -1109,12 +1106,12 @@ mod tests {
     }
 
     #[test]
-    fn the_rail_monos_pin_reads_the_same_in_the_workspace_and_the_preference() {
+    fn the_desktop_rail_monos_pin_is_imported_as_the_preference_only() {
         for (value, expected) in [("1", true), ("true", true), ("0", false)] {
             let mut workspace = json!({});
             source(&[("monocode.railMonosPinned", value)]).apply_workspace(&mut workspace);
             assert_eq!(workspace["preferences"]["rail_monos_pinned"], expected);
-            assert_eq!(workspace["project_rail_monos_pinned"], expected, "{value}");
+            assert!(workspace.get("project_rail_monos_pinned").is_none());
         }
     }
 

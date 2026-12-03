@@ -721,11 +721,7 @@ impl Shell {
                     }
                 }
             }
-            "delete" => {
-                for id in ids {
-                    self.delete_session(id, window, cx);
-                }
-            }
+            "delete" => self.confirm_delete_sessions(ids, window, cx),
             _ => {}
         }
     }
@@ -2637,6 +2633,13 @@ mod tests {
                 });
                 shell.open(a, w, cx);
                 shell.run_menu(MenuTarget::Session(a), "delete", None, w, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.simulate_prompt_answer("Delete");
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, w, cx| {
                 shell.open(a, w, cx);
                 assert_ne!(
                     shell.workspace.active,
@@ -2780,6 +2783,44 @@ mod tests {
             .read_with(visual, |shell, _| {
                 assert!(!shell.sessions.contains(a));
                 assert!(!shell.sessions.contains(b));
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn the_menu_deletes_a_multi_selection_only_after_confirmation(cx: &mut TestAppContext) {
+        let (window, a, b) = setup(cx);
+        window
+            .update(cx, |shell, window, cx| {
+                shell.selected_sessions = HashSet::from([a, b]);
+                shell.run_menu(MenuTarget::Session(a), "delete", None, window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .read_with(cx, |shell, _| {
+                assert!(shell.sessions.contains(a) && shell.sessions.contains(b));
+            })
+            .unwrap();
+        assert!(cx.has_pending_prompt());
+        cx.simulate_prompt_answer("Cancel");
+        cx.run_until_parked();
+        window
+            .read_with(cx, |shell, _| {
+                assert!(shell.sessions.contains(a) && shell.sessions.contains(b));
+            })
+            .unwrap();
+        window
+            .update(cx, |shell, window, cx| {
+                shell.run_menu(MenuTarget::Session(a), "delete", None, window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.simulate_prompt_answer("Delete");
+        cx.run_until_parked();
+        window
+            .read_with(cx, |shell, _| {
+                assert!(!shell.sessions.contains(a) && !shell.sessions.contains(b));
             })
             .unwrap();
     }
