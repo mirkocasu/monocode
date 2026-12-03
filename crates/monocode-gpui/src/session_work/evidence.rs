@@ -1,9 +1,9 @@
 use monocode_core::{
     tool::{ToolAction, ToolCall, ToolState},
     transcript::{
-        Role, Row,
+        Role, Row, decode_tool,
         git_report::{self, Report, Run},
-        tool_calls, {decode_tool, message_text},
+        message_text, tool_calls,
     },
 };
 
@@ -134,7 +134,6 @@ impl WorkEvidence {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use monocode_core::tool::ToolCall;
 
     fn tool(id: &str, name: &str, input: serde_json::Value, output: &str) -> Row {
         let mut call = ToolCall::new(id, name);

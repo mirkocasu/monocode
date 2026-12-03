@@ -25,7 +25,7 @@ pub(crate) const ATTACHMENT_BYTES: usize = 64 << 20;
 pub(crate) const MARKDOWN_ROWS: usize = 128;
 pub(crate) const MARKDOWN_BYTES: usize = 2 << 20;
 
-/// Highlighted code fences kept per transcript.
+/// Highlighted code fences kept per transcript or Markdown page.
 pub(crate) const FENCE_ITEMS: usize = 100;
 pub(crate) const FENCE_BYTES: usize = 500_000;
 

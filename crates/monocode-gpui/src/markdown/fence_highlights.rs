@@ -196,7 +196,7 @@ pub(crate) fn highlight_task(cx: &App, fence: &Fence) -> Task<Option<Arc<Highlig
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::syntax::{HighlightRequest, Syntax, highlight};
+    use crate::syntax::highlight;
 
     fn prose(row: usize, n: usize) -> (usize, usize) {
         (row, n)
