@@ -1521,6 +1521,43 @@ fn a_heartbeat_waiting_for_the_inbox_holds_up_no_habit(cx: &mut TestAppContext) 
     });
 }
 
+#[gpui::test]
+fn a_prepared_heartbeat_waits_for_a_busy_mono_and_is_dropped_once_heartbeats_are_off(
+    cx: &mut TestAppContext,
+) {
+    let s = setup(cx);
+    let now = monocode_core::time::now_ms();
+    s.manager.update(cx, |m, cx| {
+        hold_runs(m);
+        // Prepared while a habit ran; the user then wrote to the Mono.
+        m.scheduler.beat_ready = Some((s.id.clone(), "Check for follow-ups".into()));
+        m.roster.get_mut(&s.id).unwrap().outbox.push(Message {
+            id: "queued".into(),
+            text: "Are you there?".into(),
+            sent_at: None,
+            internal: false,
+            error: None,
+            attachments: Vec::new(),
+        });
+        m.check_habits(now, cx);
+    });
+    cx.run_until_parked();
+    s.manager.update(cx, |m, cx| {
+        assert_eq!(m.scheduler.active_run, None, "the Mono's chat goes first");
+        assert!(m.scheduler.beat_ready.is_some());
+        let mono = m.roster.get_mut(&s.id).unwrap();
+        mono.outbox.clear();
+        mono.heartbeat_minutes = 0;
+        m.check_habits(now, cx);
+    });
+    cx.run_until_parked();
+    s.manager.read_with(cx, |m, _| {
+        assert!(m.error.is_none(), "{:?}", m.error);
+        assert_eq!(m.scheduler.active_run, None, "heartbeats were turned off");
+        assert_eq!(m.scheduler.beat_ready, None);
+    });
+}
+
 fn call(
     s: &Setup,
     request: &str,

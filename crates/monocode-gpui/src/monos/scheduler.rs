@@ -1586,20 +1586,41 @@ impl Monos {
             .data
             .monos
             .iter()
-            .filter(|m| m.heartbeat_minutes > 0 && m.session_id.is_some() && m.outbox.is_empty())
-            .filter(|m| {
-                !self
-                    .roster
-                    .chats
-                    .get(&m.id)
-                    .is_some_and(|v| v.read(cx).is_busy())
-            })
-            .filter(|m| !self.roster.inflight.contains_key(&m.id))
+            .filter(|m| self.may_beat(m, cx))
             .map(|m| HeartbeatCandidate {
                 mono: m.clone(),
                 skip: Arc::clone(&skip),
             })
             .collect()
+    }
+    /// Whether a heartbeat for `m` may run now: heartbeats are on and its chat
+    /// has nothing of its own under way.
+    fn may_beat(&self, m: &Mono, cx: &App) -> bool {
+        m.heartbeat_minutes > 0
+            && m.session_id.is_some()
+            && m.outbox.is_empty()
+            && !self
+                .roster
+                .chats
+                .get(&m.id)
+                .is_some_and(|v| v.read(cx).is_busy())
+            && !self.roster.inflight.contains_key(&m.id)
+    }
+    /// Starts a prepared heartbeat if its Mono may still beat. One whose Mono
+    /// is busy waits for a later pass; one whose Mono stopped beating is
+    /// dropped.
+    fn start_prepared_heartbeat(&mut self, id: String, text: String, cx: &mut Context<Self>) {
+        let Some(mono) = self.roster.get(&id) else {
+            return;
+        };
+        if mono.heartbeat_minutes == 0 || mono.session_id.is_none() {
+            return;
+        }
+        if self.may_beat(mono, cx) {
+            self.start_heartbeat(&id, text, cx);
+        } else {
+            self.scheduler.beat_ready = Some((id, text));
+        }
     }
     /// A quiet heartbeat leaves nothing behind: no hidden session, no history.
     fn discard_quiet_heartbeat(&mut self, mono: &str, session: i64, cx: &mut Context<Self>) {
@@ -1740,7 +1761,7 @@ impl Monos {
     /// Habits go first: a heartbeat runs once a pass found no habit due.
     fn heartbeat(&mut self, now: u64, cx: &mut Context<Self>) {
         if let Some((id, text)) = self.scheduler.beat_ready.take() {
-            self.start_heartbeat(&id, text, cx);
+            self.start_prepared_heartbeat(id, text, cx);
             return;
         }
         if self.scheduler.beating {
@@ -1805,14 +1826,14 @@ impl Monos {
             let _ = this.update(cx, |this, cx| {
                 this.scheduler.beating = false;
                 match result {
-                    Ok(Some(beat)) => {
+                    Ok(Some((id, text))) => {
                         if this.scheduler.scheduling
                             || this.scheduler.active_run.is_some()
                             || this.scheduler.finishing > 0
                         {
-                            this.scheduler.beat_ready = Some(beat);
+                            this.scheduler.beat_ready = Some((id, text));
                         } else {
-                            this.start_heartbeat(&beat.0, beat.1, cx);
+                            this.start_prepared_heartbeat(id, text, cx);
                         }
                     }
                     Ok(None) => (),
