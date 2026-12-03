@@ -1231,15 +1231,17 @@ impl Store {
         let revision =
             HistoryRevision::of_hashes(cached_blocks.len(), cached_blocks.iter().map(|b| b.hash));
         self.shared.snapshots.borrow_mut().insert(id, revision);
-        self.shared.block_cache.borrow_mut().insert(
-            id,
-            CachedSessionBlocks {
-                raw_json: raw,
-                blocks: cached_blocks,
-                revision,
-                work_stamp_absent: false,
-            },
-        );
+        if !self.shared.read_only {
+            self.shared.block_cache.borrow_mut().insert(
+                id,
+                CachedSessionBlocks {
+                    raw_json: raw,
+                    blocks: cached_blocks,
+                    revision,
+                    work_stamp_absent: false,
+                },
+            );
+        }
         Ok(Transcript { rows })
     }
     pub(super) fn open_conversation_local(
@@ -1319,15 +1321,17 @@ impl Store {
                 cached_blocks.iter().map(|b| b.hash),
             );
             self.shared.snapshots.borrow_mut().insert(id, revision);
-            self.shared.block_cache.borrow_mut().insert(
-                id,
-                CachedSessionBlocks {
-                    raw_json: raw,
-                    blocks: cached_blocks,
-                    revision,
-                    work_stamp_absent: false,
-                },
-            );
+            if !self.shared.read_only {
+                self.shared.block_cache.borrow_mut().insert(
+                    id,
+                    CachedSessionBlocks {
+                        raw_json: raw,
+                        blocks: cached_blocks,
+                        revision,
+                        work_stamp_absent: false,
+                    },
+                );
+            }
             blob_blocks = blocks;
             before = None;
         }

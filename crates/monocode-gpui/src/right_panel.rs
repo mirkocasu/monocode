@@ -413,6 +413,10 @@ impl RightPanel {
     pub(crate) fn set_tab_width(&mut self, width: f32, cx: &mut Context<Self>) {
         self.tabs.update(cx, |tabs, cx| tabs.set_width(width, cx));
     }
+    #[cfg(test)]
+    pub(crate) fn is_shown(&self) -> bool {
+        self.shown
+    }
     /// The panes read and poll only while their tab is on screen.
     pub(crate) fn set_shown(&mut self, shown: bool, cx: &mut Context<Self>) {
         if self.shown == shown {

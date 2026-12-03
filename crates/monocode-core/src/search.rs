@@ -2,7 +2,7 @@
 //! identities, and per-scope ordering and limits.
 pub mod project;
 use crate::{
-    files::{IndexedFile, ProjectFile, ProjectIndex},
+    files::{IndexedFile, ProjectIndex},
     store::Session,
     transcript::{message_end, message_text, Role, Row},
 };
@@ -152,6 +152,10 @@ impl FuzzyQuery {
             tokens,
             ascii_tokens,
         }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tokens.is_empty()
     }
 
     pub fn score(&self, text: &str) -> Option<i64> {
@@ -468,8 +472,17 @@ fn rank_top_files<'a, T>(
     winners.into_iter().map(|w| (w.item, w.score)).collect()
 }
 
+fn score_file<'a>(file: &'a IndexedFile, fq: &FuzzyQuery) -> Option<(i64, &'a str)> {
+    let score = fq
+        .score_prelowercased(file.name(), file.name_lower())
+        .map(|s| s + 400)
+        .or_else(|| fq.score_prelowercased(file.relative(), file.relative_lower()))?;
+    Some((score, file.relative()))
+}
+
 /// Rank files from the shared per-root index using the single unified fuzzy
 /// ranker, keeping only the top `limit` winners without sorting all candidates.
+/// An empty query lists files alphabetically.
 pub fn rank_files<'a>(
     index: &'a ProjectIndex,
     query: &str,
@@ -477,23 +490,16 @@ pub fn rank_files<'a>(
     cancel: Option<&AtomicBool>,
 ) -> Vec<&'a IndexedFile> {
     let fq = FuzzyQuery::new(query);
-    rank_top_files(
-        index.files(),
-        &fq,
-        limit,
-        cancel,
-        |f, fq| {
-            let s = fq
-                .score_prelowercased(f.name(), f.name_lower())
-                .map(|s| s + 400)
-                .or_else(|| fq.score_prelowercased(f.relative(), f.relative_lower()))?;
-            Some((s, f.relative()))
-        },
-        |_| 0,
-    )
-    .into_iter()
-    .map(|(file, _)| file)
-    .collect()
+    if fq.is_empty() {
+        let mut files: Vec<_> = index.files().iter().collect();
+        files.sort_unstable_by(|a, b| a.relative().cmp(b.relative()));
+        files.truncate(limit);
+        return files;
+    }
+    rank_top_files(index.files(), &fq, limit, cancel, score_file, |_| 0)
+        .into_iter()
+        .map(|(file, _)| file)
+        .collect()
 }
 
 /// Build search [`Hit`]s for the top `limit` matching files in `index`.
@@ -506,20 +512,9 @@ pub fn file_hits(
 ) -> Vec<Hit> {
     let fq = FuzzyQuery::new(query);
     let recent = recent_boosts(recent, Some(index.root()));
-    rank_top_files(
-        index.files(),
-        &fq,
-        limit,
-        cancel,
-        |f, fq| {
-            let s = fq
-                .score_prelowercased(f.name(), f.name_lower())
-                .map(|s| s + 400)
-                .or_else(|| fq.score_prelowercased(f.relative(), f.relative_lower()))?;
-            Some((s, f.relative()))
-        },
-        |f| recent.get(f.relative()).copied().unwrap_or(0),
-    )
+    rank_top_files(index.files(), &fq, limit, cancel, score_file, |f| {
+        recent.get(f.relative()).copied().unwrap_or(0)
+    })
     .into_iter()
     .map(|(f, score)| {
         let path = index.full_path(f);
@@ -544,42 +539,6 @@ pub fn file_hits(
     .collect()
 }
 
-pub fn filenames(files: &[ProjectFile], query: &str, recent: &[String]) -> Vec<Hit> {
-    let fq = FuzzyQuery::new(query);
-    let recent = recent_boosts(recent, None);
-    rank_top_files(
-        files,
-        &fq,
-        40,
-        None,
-        |f, fq| {
-            let s = fq
-                .score(&f.name)
-                .map(|s| s + 400)
-                .or_else(|| fq.score(&f.relative))?;
-            Some((s, f.relative.as_str()))
-        },
-        |f| recent.get(f.path.as_str()).copied().unwrap_or(0),
-    )
-    .into_iter()
-    .map(|(f, score)| Hit {
-        id: format!("file:{}", f.path),
-        target: Target::File {
-            path: f.path.clone(),
-            location: None,
-        },
-        title: f.name.clone(),
-        meta: f.relative.clone(),
-        provider: String::new(),
-        highlights: fq
-            .score_with_ranges(&f.name)
-            .map(|(_, h)| h)
-            .unwrap_or_default(),
-        score,
-        updated_at: 0,
-    })
-    .collect()
-}
 /// A search regex, counted in tests so they can see how often one is built.
 pub(crate) fn compile(pattern: &str, case_insensitive: bool) -> Option<regex::Regex> {
     #[cfg(test)]

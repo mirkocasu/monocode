@@ -236,6 +236,7 @@ impl IndexCache {
             entry.used = self.clock;
             entry.index.clone()
         } else {
+            entry.index = None;
             None
         }
     }
@@ -253,6 +254,7 @@ impl IndexCache {
 
     fn invalidate(&mut self, key: &str) {
         let entry = self.entry_mut(key);
+        entry.index = None;
         entry.loaded_at = None;
         entry.generation = entry.generation.wrapping_add(1);
         self.trim();
@@ -779,6 +781,7 @@ mod tests {
         let first = project_index(root_str, None).unwrap();
         let second = project_index(root_str, None).unwrap();
         assert!(Arc::ptr_eq(&first, &second));
+        drop(second);
         assert!(is_index_current(root_str, &first));
         assert!(cached_project_index(root_str).is_some());
 
@@ -811,6 +814,11 @@ mod tests {
         invalidate_project_index(root_str);
         assert!(!is_index_current(root_str, &first));
         assert!(cached_project_index(root_str).is_none());
+        assert_eq!(
+            Arc::strong_count(&first),
+            1,
+            "the cache must not keep an invalidated index alive"
+        );
 
         let refreshed = project_index(root_str, None).unwrap();
         assert!(!Arc::ptr_eq(&first, &refreshed));

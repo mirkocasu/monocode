@@ -426,6 +426,7 @@ impl Shell {
                 || a.default_access != b.default_access
                 || a.provider_efforts != b.provider_efforts
         });
+        let monos_toggled = old.is_some() && changed(|a, b| a.monos != b.monos);
         let keybindings_changed = changed(|a, b| a.keybindings != b.keybindings);
         let menu_changed = changed(|a, b| {
             a.keybindings != b.keybindings
@@ -483,6 +484,10 @@ impl Shell {
             }
             let prefs = self.workspace.preferences.clone();
             monos.update(cx, |m, cx| m.set_preferences(prefs, cx));
+        }
+        // Turning Monos off closes the open one, which uncovers the workspace.
+        if monos_toggled {
+            self.reconcile_navigation(cx);
         }
         if keybindings_changed {
             #[cfg(test)]
@@ -1462,6 +1467,36 @@ mod tests {
                 assert_eq!(
                     close.shortcut.as_deref(),
                     Some(crate::commands::keys_label("alt-shift-w").as_str())
+                );
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn turning_monos_off_resyncs_the_right_panel_the_open_mono_had_hidden(cx: &mut TestAppContext) {
+        let (window, _, _) = window(cx);
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+        window
+            .update(visual, |shell, w, cx| {
+                shell.update_preferences(cx, |p| p.monos = true);
+                shell.workspace.set_classic_layout(false);
+                shell.workspace.right_panel_open = true;
+                shell.ensure_right_panel(w, cx);
+                shell.sync_right_panel(cx);
+                let project = shell.workspace.project.clone();
+                shell.mono_manager().update(cx, |monos, cx| {
+                    let id = monos.create_test_mono(vec![project]).id.clone();
+                    monos.open(&id, w, cx);
+                });
+                assert!(shell.mono_active(cx));
+                shell.sync_right_panel(cx);
+                assert!(!shell.right_panel.as_ref().unwrap().read(cx).is_shown());
+                shell.update_preferences(cx, |p| p.monos = false);
+                assert!(!shell.mono_active(cx));
+                assert!(
+                    shell.right_panel.as_ref().unwrap().read(cx).is_shown(),
+                    "the panel the Mono hid shows again"
                 );
             })
             .unwrap();

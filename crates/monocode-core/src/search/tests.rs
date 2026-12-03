@@ -1,5 +1,6 @@
 use super::*;
 use crate::{
+    files::ProjectFile,
     store::Store,
     transcript::{Role, Row, Transcript},
 };
@@ -179,7 +180,11 @@ fn fuzzy_tokens_filename_priority_and_utf8_ranges_match_react() {
             relative: "search.rs".into(),
         },
     ];
-    assert_eq!(filenames(&files, "search", &[])[0].title, "search.rs");
+    let index = ProjectIndex::from_project_files("/a", files);
+    assert_eq!(
+        file_hits(&index, "search", &[], 40, None)[0].title,
+        "search.rs"
+    );
     let preview = snippet(
         &format!("{}café needle{}", "🙂 ".repeat(90), " end".repeat(90)),
         &LiteralMatcher::new("CAFÉ needle"),
@@ -274,7 +279,7 @@ fn quick_open_search_and_completion_rank_identically_and_respect_limit_and_cance
         }
     })
     .collect();
-    let index = ProjectIndex::from_project_files("/repo", raw.clone());
+    let index = ProjectIndex::from_project_files("/repo", raw);
 
     for query in ["search", "sv", "srch rs", "café", "İ", "Σ"] {
         let ranked: Vec<&str> = rank_files(&index, query, 40, None)
@@ -285,15 +290,10 @@ fn quick_open_search_and_completion_rank_identically_and_respect_limit_and_cance
             .into_iter()
             .map(|h| h.meta)
             .collect();
-        let legacy: Vec<String> = filenames(&raw, query, &[])
-            .into_iter()
-            .map(|h| h.meta)
-            .collect();
         assert_eq!(ranked.len(), hits.len(), "query={query}");
         for (a, b) in ranked.iter().zip(hits.iter()) {
             assert_eq!(*a, b.as_str(), "query={query}");
         }
-        assert_eq!(hits, legacy, "query={query}");
     }
 
     assert_eq!(rank_files(&index, "search", 5, None).len(), 5);
@@ -309,4 +309,21 @@ fn quick_open_search_and_completion_rank_identically_and_respect_limit_and_cance
         FuzzyQuery::new("İ").score_prelowercased("İstanbul", "i\u{307}stanbul"),
         fuzzy("İ", "İstanbul").map(|(s, _)| s)
     );
+}
+
+#[test]
+fn an_empty_file_query_lists_alphabetically_not_by_path_length() {
+    let files = ["zeta.rs", "src/deep/alpha.rs", "src/beta.rs", "a/b/c/d.rs"]
+        .map(|relative| ProjectFile {
+            name: relative.rsplit('/').next().unwrap().into(),
+            path: format!("/repo/{relative}"),
+            relative: relative.into(),
+        })
+        .to_vec();
+    let index = ProjectIndex::from_project_files("/repo", files);
+    let listed: Vec<&str> = rank_files(&index, "  ", 3, None)
+        .into_iter()
+        .map(IndexedFile::relative)
+        .collect();
+    assert_eq!(listed, ["a/b/c/d.rs", "src/beta.rs", "src/deep/alpha.rs"]);
 }
