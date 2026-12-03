@@ -614,11 +614,17 @@ fn a_provider_pick_reads_the_handoff_brief_off_the_main_thread(cx: &mut TestAppC
             view.summary.provider = "codex".into();
             view.transcript
                 .update(cx, |transcript, cx| transcript.patch(0, rows.clone(), cx));
+            let shown = view.transcript.read(cx).history_snapshot();
+            let holders = Arc::strong_count(&shown);
             assert!(view.apply_model_pick(&ModelPicked(Kind::Claude, None), cx));
             let handoff = view.settings.handoff.as_ref().unwrap();
             assert_eq!(handoff.from, "codex");
             assert!(handoff.brief.is_empty(), "not read inside the click");
             assert!(view.accounts.has_handoff_brief_for_test());
+            assert!(
+                Arc::strong_count(&shown) > holders,
+                "the brief shares the transcript's rows instead of copying them"
+            );
         })
         .unwrap();
     cx.run_until_parked();
