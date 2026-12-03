@@ -635,6 +635,29 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_tracker_fetch_keeps_the_teams_and_projects_to_hide() {
+        let option = |id: &str| model::OptionRow {
+            id: id.into(),
+            ..Default::default()
+        };
+        let mut previous = connected(&["linear", "jira"]);
+        previous.linear_teams = vec![option("web")];
+        previous.jira_projects = vec![option("10001")];
+        let mut failed = connected(&["linear", "jira"]);
+        failed
+            .errors
+            .insert(Provider::Linear, "rate limited".into());
+        let merged = merge(&previous, failed);
+        assert_eq!(merged.linear_teams, [option("web")]);
+        assert!(merged.jira_projects.is_empty(), "Jira answered");
+
+        let mut answered = connected(&["linear"]);
+        answered.linear_teams = vec![option("mobile")];
+        let merged = merge(&previous, answered);
+        assert_eq!(merged.linear_teams, [option("mobile")]);
+    }
+
+    #[test]
     fn a_refresh_keeps_the_order_core_gave_it_unless_old_rows_came_back() {
         let mut fresh = connected(&["github"]);
         fresh.items = vec![
