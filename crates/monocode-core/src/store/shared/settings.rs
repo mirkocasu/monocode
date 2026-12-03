@@ -154,6 +154,43 @@ pub(super) fn remove(conn: &Connection, exact: &str, prefix: &str) -> Result<(),
     Ok(())
 }
 
+/// Removes the keys under `prefix` whose value `stale` accepts, and returns
+/// how many went. A key rewritten since it was read is kept.
+pub(super) fn remove_where(
+    conn: &Connection,
+    prefix: &str,
+    mut stale: impl FnMut(&str) -> bool,
+) -> Result<usize, String> {
+    let mut found = Vec::new();
+    {
+        let mut query =
+            sql(conn.prepare("SELECT key,value FROM settings WHERE key>=?1 AND key<?2"))?;
+        let mut rows = sql(query.query(params![prefix, prefix_end(prefix)]))?;
+        while let Some(row) = sql(rows.next())? {
+            let value: String = sql(row.get(1))?;
+            if stale(&value) {
+                found.push((sql(row.get::<_, String>(0))?, value));
+            }
+        }
+    }
+    if found.is_empty() {
+        return Ok(0);
+    }
+    let tx = sql(Transaction::new_unchecked(
+        conn,
+        TransactionBehavior::Immediate,
+    ))?;
+    let mut removed = 0;
+    {
+        let mut delete = sql(tx.prepare("DELETE FROM settings WHERE key=?1 AND value=?2"))?;
+        for (key, value) in &found {
+            removed += sql(delete.execute(params![key, value]))?;
+        }
+    }
+    sql(tx.commit())?;
+    Ok(removed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -10,7 +10,9 @@ use crate::{
     theme::*,
     ui::{AnchorSlot, icon},
 };
-use gpui::{AnyElement, Context, Entity, Role, Subscription, Window, div, prelude::*, px, rgb};
+use gpui::{
+    AnyElement, App, Context, Entity, Role, Subscription, Window, div, prelude::*, px, rgb,
+};
 use monocode_core::{mono::Mono, provider::Kind};
 use std::{
     collections::{HashMap, HashSet},
@@ -75,6 +77,13 @@ impl ProjectChanges {
     #[cfg(test)]
     pub(super) fn surface_roots(&self) -> Vec<String> {
         self.surfaces.keys().map(|(_, root)| root.clone()).collect()
+    }
+    #[cfg(test)]
+    pub(super) fn surface_changes(&self, root: &str) -> Option<Entity<crate::changes::Changes>> {
+        self.surfaces
+            .iter()
+            .find(|((_, r), _)| r == root)
+            .map(|(_, surface)| surface.changes.clone())
     }
     #[cfg(test)]
     pub(super) fn watching(&self) -> bool {
@@ -366,17 +375,36 @@ impl Monos {
         cx: &mut Context<Self>,
     ) {
         let projects = self.surfaces.project_changes.projects(mono);
-        // Checkouts that left this Mono take their models with them.
+        let selected = self.surfaces.project_changes.selected_root(mono, &projects);
+        // Checkouts that left this Mono take their models with them. Another
+        // checkout's surface stays only while it holds a commit in progress or
+        // the review page shows it.
         let roots: HashSet<&str> = projects
             .iter()
             .flat_map(|p| &p.checkouts)
             .map(|c| c.root.as_str())
             .collect();
+        let shown = self
+            .surfaces
+            .overview
+            .review
+            .as_ref()
+            .map(Entity::entity_id);
+        let app: &App = cx;
         self.surfaces
             .project_changes
             .surfaces
-            .retain(|(m, r), _| m != &mono.id || roots.contains(r.as_str()));
-        let Some(root) = self.surfaces.project_changes.selected_root(mono, &projects) else {
+            .retain(|(m, r), surface| {
+                let reviewed = surface
+                    .review
+                    .as_ref()
+                    .is_some_and(|review| Some(review.entity_id()) == shown);
+                m != &mono.id
+                    || selected.as_ref() == Some(r)
+                    || roots.contains(r.as_str())
+                        && (reviewed || surface.changes.read(app).holds_work(app))
+            });
+        let Some(root) = selected else {
             self.pause_changes(cx);
             return;
         };

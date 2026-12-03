@@ -1,6 +1,6 @@
 use super::Monos;
 use crate::conversation::Conversation;
-use gpui::{Context, Entity, WeakEntity};
+use gpui::{Context, Entity, Subscription, WeakEntity};
 use monocode_core::mono::{Message, Mono, Roster};
 use std::collections::{HashMap, HashSet};
 
@@ -31,6 +31,8 @@ pub(super) struct State {
     pub(super) data: Roster,
     pub(super) active: Option<String>,
     pub(super) chats: HashMap<String, Entity<Conversation>>,
+    /// What each open chat's events drive, dropped with the chat.
+    chat_observations: HashMap<String, Vec<Subscription>>,
     pub(super) loading_chats: HashSet<String>,
     /// Bumped when a Mono's chat is replaced, so a load begun before is dropped.
     pub(super) chat_loads: HashMap<String, u64>,
@@ -51,6 +53,7 @@ impl State {
             data,
             active,
             chats: HashMap::new(),
+            chat_observations: HashMap::new(),
             loading_chats: HashSet::new(),
             chat_loads: HashMap::new(),
             writes: Writes::default(),
@@ -58,6 +61,26 @@ impl State {
             failed_reports: HashSet::new(),
             inflight: HashMap::new(),
         }
+    }
+
+    pub(super) fn insert_chat(
+        &mut self,
+        id: String,
+        view: Entity<Conversation>,
+        observations: Vec<Subscription>,
+    ) {
+        self.chat_observations.insert(id.clone(), observations);
+        self.chats.insert(id, view);
+    }
+
+    pub(super) fn remove_chat(&mut self, id: &str) -> Option<Entity<Conversation>> {
+        self.chat_observations.remove(id);
+        self.chats.remove(id)
+    }
+
+    #[cfg(test)]
+    pub(super) fn chat_observation_count(&self) -> usize {
+        self.chat_observations.values().map(Vec::len).sum()
     }
 
     pub(super) fn get(&self, id: &str) -> Option<&Mono> {

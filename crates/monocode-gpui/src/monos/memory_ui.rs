@@ -186,24 +186,19 @@ impl Monos {
         });
         if self.surfaces.editor.field_blurs.insert(editor.entity_id()) {
             let (mono, row, field) = (mono.id.clone(), original.map(str::to_owned), key.clone());
-            self.observations.push(cx.subscribe(
-                &editor,
-                move |this, _, _: &input::Submitted, cx| {
-                    this.commit_memory_input(&mono, &field, row.as_deref(), false, cx)
-                },
-            ));
+            let submitted = cx.subscribe(&editor, move |this, _, _: &input::Submitted, cx| {
+                this.commit_memory_input(&mono, &field, row.as_deref(), false, cx)
+            });
+            self.surfaces.editor.observe_field(&editor, submitted);
             let (mono, row, field) = (
                 self.roster.active.clone().unwrap_or_default(),
                 original.map(str::to_owned),
                 key.clone(),
             );
-            self.observations.push(cx.on_blur(
-                &editor.focus_handle(cx),
-                window,
-                move |this, _, cx| {
-                    this.commit_memory_input(&mono, &field, row.as_deref(), true, cx)
-                },
-            ));
+            let blur = cx.on_blur(&editor.focus_handle(cx), window, move |this, _, cx| {
+                this.commit_memory_input(&mono, &field, row.as_deref(), true, cx)
+            });
+            self.surfaces.editor.observe_field(&editor, blur);
         }
         div()
             .id(SharedString::from(format!("memory-editor-{key:?}")))

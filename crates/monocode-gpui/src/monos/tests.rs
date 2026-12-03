@@ -395,7 +395,7 @@ fn unload_chat(s: &Setup, provider: &str, settings: &Settings, cx: &mut TestAppC
     db.configure_agent(s.session, provider, settings).unwrap();
     drop(db);
     s.manager.update(cx, |m, _| {
-        m.roster.chats.remove(&s.id);
+        m.roster.remove_chat(&s.id);
     });
 }
 
@@ -643,6 +643,13 @@ fn a_checkout_that_left_the_mono_lets_its_changes_surface_go(cx: &mut TestAppCon
     });
     visual.run_until_parked();
     visual.refresh().unwrap();
+    // A commit message in progress keeps the unselected checkout's surface.
+    s.manager
+        .read_with(visual, |m, _| {
+            m.surfaces.project_changes.surface_changes(&s.project)
+        })
+        .unwrap()
+        .update(visual, |c, cx| c.write_message("Half-written commit", cx));
     s.window
         .update(visual, |_, window, cx| {
             s.manager.update(cx, |m, cx| {
@@ -664,6 +671,148 @@ fn a_checkout_that_left_the_mono_lets_its_changes_surface_go(cx: &mut TestAppCon
         roots(visual),
         [other],
         "the removed project's Git model, list and review are not kept"
+    );
+}
+
+#[gpui::test]
+fn switching_checkouts_keeps_only_the_one_with_a_commit_message(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    let other = s.root.join("other-project");
+    std::fs::create_dir_all(&other).unwrap();
+    let other = other.to_string_lossy().into_owned();
+    let visual = &mut gpui::VisualTestContext::from_window(s.window.into(), cx);
+    s.manager.update(visual, |m, cx| {
+        m.roster.get_mut(&s.id).unwrap().projects = vec![s.project.clone(), other.clone()];
+        m.select_overview(OverviewTab::Changes, cx);
+    });
+    visual.run_until_parked();
+    visual.refresh().unwrap();
+    let select = |root: &str, visual: &mut gpui::VisualTestContext| {
+        s.window
+            .update(visual, |_, window, cx| {
+                s.manager.update(cx, |m, cx| {
+                    m.select_change_project(&s.id, root, root, window, cx);
+                });
+            })
+            .unwrap();
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+        let mut roots = s
+            .manager
+            .read_with(visual, |m, _| m.surfaces.project_changes.surface_roots());
+        roots.sort();
+        roots
+    };
+    assert_eq!(select(&other, visual), std::slice::from_ref(&other));
+    assert_eq!(select(&s.project, visual), std::slice::from_ref(&s.project));
+    let changes = s
+        .manager
+        .read_with(visual, |m, _| {
+            m.surfaces.project_changes.surface_changes(&s.project)
+        })
+        .unwrap();
+    changes.update(visual, |c, cx| c.write_message("Half-written commit", cx));
+    let mut both = vec![s.project.clone(), other.clone()];
+    both.sort();
+    assert_eq!(
+        select(&other, visual),
+        both,
+        "a checkout with a commit message in progress keeps it"
+    );
+    assert_eq!(
+        s.manager.read_with(visual, |m, _| {
+            m.surfaces
+                .project_changes
+                .surface_changes(&s.project)
+                .map(|c| c.entity_id())
+        }),
+        Some(changes.entity_id())
+    );
+}
+
+#[gpui::test]
+fn expired_app_receipts_are_deleted_on_the_first_tick_and_then_daily(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    let expired = json!(["f", {"Ok": 1}, 1]).to_string();
+    let live = json!(["f", {"Ok": 2}, monocode_core::time::now_ms()]).to_string();
+    let key = |request: &str| monocode_core::store::keys::app_receipt(s.session, request);
+    let stored = |request: &str| s.store.lock().unwrap().setting(&key(request)).unwrap();
+    let save = |request: &str, value: &str| {
+        s.store
+            .lock()
+            .unwrap()
+            .save_setting(&key(request), value)
+            .unwrap()
+    };
+    save("first", &expired);
+    save("live", &live);
+    s.manager.update(cx, |m, cx| m.tick(cx));
+    cx.run_until_parked();
+    assert_eq!(stored("first"), None);
+    assert_eq!(stored("live"), Some(live.clone()));
+    save("second", &expired);
+    s.manager.update(cx, |m, cx| m.tick(cx));
+    cx.run_until_parked();
+    assert_eq!(
+        stored("second"),
+        Some(expired.clone()),
+        "receipts are swept once a day, not every tick"
+    );
+    let now = cx.executor().now();
+    s.manager.update(cx, |m, cx| {
+        let due = m.host.receipts_due.unwrap();
+        assert_eq!(due - now, Duration::from_secs(24 * 60 * 60));
+        m.host.receipts_due = Some(now);
+        m.tick(cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(stored("second"), None);
+    assert_eq!(stored("live"), Some(live));
+}
+
+#[gpui::test]
+fn removing_a_mono_lets_its_chat_and_subscriptions_go(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    let visual = &mut gpui::VisualTestContext::from_window(s.window.into(), cx);
+    visual.refresh().unwrap();
+    let chat_baseline = s
+        .manager
+        .read_with(visual, |m, _| m.roster.chat_observation_count());
+    let mut after = Vec::new();
+    for _ in 0..2 {
+        s.window
+            .update(visual, |_, window, cx| {
+                s.manager
+                    .update(cx, |m, cx| m.create(vec![s.project.clone()], window, cx))
+            })
+            .unwrap();
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+        let (id, chat) = s.manager.read_with(visual, |m, _| {
+            let id = m.active_id().unwrap().to_owned();
+            let chat = m.open_chat(&id).unwrap().downgrade();
+            (id, chat)
+        });
+        assert!(
+            s.manager
+                .read_with(visual, |m, _| m.roster.chat_observation_count())
+                > chat_baseline
+        );
+        s.manager.update(visual, |m, cx| m.remove_mono(&id, cx));
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+        assert!(
+            chat.upgrade().is_none(),
+            "the removed Mono's chat is released"
+        );
+        s.manager.read_with(visual, |m, _| {
+            assert_eq!(m.roster.chat_observation_count(), chat_baseline);
+            after.push(m.subscription_count());
+        });
+    }
+    assert_eq!(
+        after[0], after[1],
+        "adding and removing a Mono leaves nothing behind"
     );
 }
 
@@ -1025,7 +1174,7 @@ fn clearing_a_conversation_while_it_loads_keeps_it_cleared(cx: &mut TestAppConte
     let s = setup(cx);
     cx.run_until_parked();
     s.manager.update(cx, |m, cx| {
-        m.roster.chats.remove(&s.id);
+        m.roster.remove_chat(&s.id);
         m.ensure_chat(&s.id, cx);
         m.clear_conversation(&s.id, cx);
     });
@@ -1046,7 +1195,7 @@ fn clearing_a_conversation_while_its_first_chat_is_made_leaves_no_stray_session(
     let sessions = |s: &Setup| s.store.lock().unwrap().sessions().unwrap().len();
     let before = sessions(&s);
     s.manager.update(cx, |m, cx| {
-        m.roster.chats.remove(&s.id);
+        m.roster.remove_chat(&s.id);
         m.roster.get_mut(&s.id).unwrap().session_id = None;
         m.ensure_chat(&s.id, cx);
         m.clear_conversation(&s.id, cx);

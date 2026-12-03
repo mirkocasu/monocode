@@ -978,14 +978,14 @@ impl Monos {
             f
         });
         if key == Field::Name {
-            self.observations
-                .push(cx.subscribe(&field, |this, input, _: &input::Changed, cx| {
-                    let name = monocode_core::mono::clean_name(input.read(cx).text());
-                    this.rename(name, cx);
-                }));
+            let changed = cx.subscribe(&field, |this, input, _: &input::Changed, cx| {
+                let name = monocode_core::mono::clean_name(input.read(cx).text());
+                this.rename(name, cx);
+            });
+            self.surfaces.editor.observe_field(&field, changed);
         } else if key.read_by_page() {
-            self.observations
-                .push(cx.subscribe(&field, |_, _, _: &input::Changed, cx| cx.notify()));
+            let changed = cx.subscribe(&field, |_, _, _: &input::Changed, cx| cx.notify());
+            self.surfaces.editor.observe_field(&field, changed);
         }
         self.surfaces.editor.fields.insert(key, field.clone());
         field

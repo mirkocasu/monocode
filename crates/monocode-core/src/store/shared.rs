@@ -802,6 +802,15 @@ impl Store {
         self.writer()?;
         settings::put(&self.shared.sidecar, key, value)
     }
+    /// Removes the settings under `prefix` whose value `stale` accepts.
+    pub fn forget_settings_where(
+        &self,
+        prefix: &str,
+        stale: impl FnMut(&str) -> bool,
+    ) -> Result<usize, String> {
+        self.writer()?;
+        settings::remove_where(&self.shared.sidecar, prefix, stale)
+    }
     pub(super) fn forget_settings(&self, exact: &str, prefix: &str) -> Result<(), String> {
         self.writer()?;
         settings::remove(&self.shared.sidecar, exact, prefix)
