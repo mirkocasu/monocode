@@ -57,6 +57,9 @@ pub(crate) trait Outside: Send + Sync {
     ) -> Option<String>;
     fn git_status(&self, cwd: &Path) -> Result<Snapshot, String>;
     fn github_star(&self) -> StarStatus;
+    /// Runs the provider CLI's browser sign-in for one account and waits for it.
+    fn sign_in(&self, kind: Kind, profile: &Profile, cancel: Arc<AtomicBool>)
+    -> Result<(), String>;
 }
 
 struct Live;
@@ -140,6 +143,19 @@ impl Outside for Live {
     fn github_star(&self) -> StarStatus {
         github_star::status_blocking()
     }
+    fn sign_in(
+        &self,
+        kind: Kind,
+        profile: &Profile,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<(), String> {
+        monocode_core::accounts::authenticate(
+            kind,
+            profile,
+            monocode_core::accounts::AuthAction::SignIn,
+            cancel,
+        )
+    }
 }
 
 struct Installed(Arc<dyn Outside>);
@@ -183,6 +199,8 @@ pub(crate) mod fake {
         pub missing: Vec<Kind>,
         pub skills: Vec<DiscoveredSkill>,
         pub commands: Vec<NativeCommand>,
+        /// What a sign-in answers; `None` means it succeeds.
+        pub sign_in_error: Option<String>,
         /// The seam methods asked so far, in order.
         pub asked: std::sync::Mutex<Vec<&'static str>>,
     }
@@ -264,6 +282,10 @@ pub(crate) mod fake {
         }
         fn github_star(&self) -> StarStatus {
             StarStatus::Unavailable
+        }
+        fn sign_in(&self, _: Kind, _: &Profile, _: Arc<AtomicBool>) -> Result<(), String> {
+            self.ask("sign_in");
+            self.sign_in_error.clone().map_or(Ok(()), Err)
         }
     }
 }

@@ -416,6 +416,64 @@ mod tests {
     }
 
     #[gpui::test]
+    fn sign_in_goes_through_the_outside_seam_and_never_starts_a_cli_without_it(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let open = |cx: &mut gpui::TestAppContext| {
+            let store = crate::store::Database::new(
+                monocode_core::store::Store::open(Path::new(":memory:")).unwrap(),
+            );
+            cx.update(|cx| {
+                cx.open_window(Default::default(), |_, cx| {
+                    cx.new(|cx| {
+                        Accounts::new(PathBuf::from("/fixture"), Book::default(), store, cx)
+                    })
+                })
+                .unwrap()
+            })
+        };
+        let signin = |window: &gpui::WindowHandle<Accounts>, cx: &mut gpui::TestAppContext| {
+            window
+                .read_with(cx, |accounts, cx| {
+                    let signin = accounts.data.read(cx).signin.as_ref();
+                    signin.map(|s| (s.complete, s.error.clone()))
+                })
+                .unwrap()
+        };
+
+        let window = open(cx);
+        window
+            .update(cx, |accounts, _, cx| {
+                accounts.begin_auth(Kind::Codex, accounts::DEFAULT, None, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            signin(&window, cx),
+            Some((false, None)),
+            "no seam: the sign-in waits"
+        );
+
+        let fake = Arc::new(crate::outside::fake::Fake {
+            sign_in_error: Some("Codex sign-in exited unexpectedly".into()),
+            ..Default::default()
+        });
+        cx.update(|cx| crate::outside::install(fake.clone(), cx));
+        let window = open(cx);
+        window
+            .update(cx, |accounts, _, cx| {
+                accounts.begin_auth(Kind::Codex, accounts::DEFAULT, None, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(fake.asked("sign_in"), 1);
+        assert_eq!(
+            signin(&window, cx),
+            Some((false, Some("Codex sign-in exited unexpectedly".into())))
+        );
+    }
+
+    #[gpui::test]
     fn clear_footer_auth_keeps_inflight_signin_and_begin_auth_opens_modal_over_editor(
         cx: &mut gpui::TestAppContext,
     ) {
