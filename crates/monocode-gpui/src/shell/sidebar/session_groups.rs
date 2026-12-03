@@ -359,13 +359,23 @@ impl Shell {
         cx: &mut Context<Self>,
         change: impl FnOnce(&mut Groups),
     ) {
+        let task = self.change_project_groups(project, cx, change);
+        self.report_write_failure("save folders", task, cx);
+    }
+    /// [`Self::update_project_groups`] for a caller that answers for the write
+    /// itself.
+    pub(in crate::shell) fn change_project_groups(
+        &mut self,
+        project: &str,
+        cx: &mut Context<Self>,
+        change: impl FnOnce(&mut Groups),
+    ) -> gpui::Task<Result<(), String>> {
         let groups = self.groups.entry(project.to_owned()).or_default();
         change(groups);
         let groups = groups.clone();
         let project = project.to_owned();
-        self.store_write("save folders", cx, move |store| {
-            store.save_groups(&project, &groups)
-        });
+        self.store
+            .write(cx, move |store| store.save_groups(&project, &groups))
     }
     pub(in crate::shell) fn store_write(
         &mut self,

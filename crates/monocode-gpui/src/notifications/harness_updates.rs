@@ -34,7 +34,7 @@ impl HarnessUpdates {
             checking: false,
             generation: 0,
         };
-        if harness_updates::claim_launch_check() {
+        if crate::outside::live(cx) && harness_updates::claim_launch_check() {
             this.check_now(hidden, cx);
         }
         this
@@ -298,5 +298,20 @@ impl Render for HarnessUpdates {
                 ),
             )
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[gpui::test]
+    fn a_context_that_is_not_live_checks_nothing_at_launch(cx: &mut gpui::TestAppContext) {
+        let updates = cx.new(|cx| HarnessUpdates::new(Vec::new(), cx));
+        assert!(!updates.read_with(cx, |updates, _| updates.checking));
+        assert!(
+            harness_updates::claim_launch_check(),
+            "the launch check is left for the live app"
+        );
     }
 }
