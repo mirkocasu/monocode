@@ -1,10 +1,11 @@
 use crate::ui::secondary_button;
 use crate::ui::{icon, provider_icon};
 use crate::{
-    settings::{SettingsView, management::Target, widgets::note},
+    settings::{Section, SettingsView, data::Part, management::Target, widgets::note},
     theme::*,
 };
-use gpui::{AnyElement, Context, SharedString, Task, div, prelude::*, px};
+use gpui::{AnyElement, App, Context, SharedString, Task, div, prelude::*, px};
+use monocode_core::accounts::Profile;
 use monocode_core::mcp::{Provider, Scope, ServerHealth};
 use std::{
     collections::HashMap,
@@ -18,10 +19,13 @@ pub(in crate::settings) struct McpState {
     pub(in crate::settings) health: Option<Task<()>>,
     pub(in crate::settings) health_cache: Option<McpHealth>,
     pub(in crate::settings) filter: String,
+    /// The Claude and Codex accounts the selected project's servers were
+    /// found with.
+    pub(in crate::settings) accounts: (Profile, Profile),
 }
 
 impl McpState {
-    pub(in crate::settings) fn new() -> Self {
+    pub(in crate::settings) fn new(accounts: (Profile, Profile)) -> Self {
         Self {
             show_all: false,
             remove_scopes: HashMap::new(),
@@ -29,8 +33,15 @@ impl McpState {
             health: None,
             health_cache: None,
             filter: "all".into(),
+            accounts,
         }
     }
+}
+
+/// The Claude and Codex accounts `project` runs with.
+pub(in crate::settings) fn mcp_profiles(cx: &App, project: &str) -> (Profile, Profile) {
+    let accounts = crate::accounts::mcp_accounts(cx, project);
+    (accounts.claude, accounts.codex)
 }
 
 /// How long one `claude mcp list` answer stands for the next.
@@ -39,6 +50,8 @@ pub(in crate::settings) const HEALTH_TTL: Duration = Duration::from_secs(120);
 /// Claude's last answer about a project's servers.
 pub(in crate::settings) struct McpHealth {
     pub cwd: String,
+    /// The Claude account it ran with.
+    pub account: Profile,
     pub at: Instant,
     pub result: Result<Vec<ServerHealth>, String>,
 }
@@ -335,18 +348,25 @@ impl SettingsView {
     /// Shows Claude's view of its servers for the selected project. A fresh
     /// answer is reused: `claude mcp list` starts every stdio server it checks.
     pub(crate) fn mcp_health(&mut self, cx: &mut Context<Self>) {
+        let accounts = crate::accounts::mcp_accounts(cx, &self.discovery.selected_project);
         if self.mcp.health_cache.as_ref().is_some_and(|cache| {
-            cache.cwd == self.discovery.selected_project && cache.at.elapsed() < HEALTH_TTL
+            cache.cwd == self.discovery.selected_project
+                && cache.account == accounts.claude
+                && cache.at.elapsed() < HEALTH_TTL
         }) {
             self.apply_mcp_health();
             return;
         }
-        if self.mcp.health.is_some() {
+        if self.mcp.health.is_some() || !self.discovery.reads_machine {
             return;
+        }
+        #[cfg(test)]
+        {
+            self.discovery.machine_asks += 1;
         }
         let cwd = self.discovery.selected_project.clone();
         let expected = cwd.clone();
-        let accounts = crate::accounts::mcp_accounts(cx, &cwd);
+        let account = accounts.claude.clone();
         let work = cx
             .background_executor()
             .spawn(async move { monocode_core::mcp::claude_health(&cwd, &accounts) });
@@ -359,6 +379,7 @@ impl SettingsView {
                 }
                 this.mcp.health_cache = Some(McpHealth {
                     cwd: expected,
+                    account,
                     at: Instant::now(),
                     result,
                 });
@@ -366,6 +387,26 @@ impl SettingsView {
                 cx.notify();
             });
         }));
+    }
+    /// A project's servers live in its accounts' configs, so a switch of
+    /// account while Settings is open finds them, and asks Claude, again.
+    pub(in crate::settings) fn mcp_accounts_changed(&mut self, cx: &mut Context<Self>) {
+        let accounts = mcp_profiles(cx, &self.discovery.selected_project);
+        if accounts == self.mcp.accounts {
+            return;
+        }
+        self.mcp.accounts = accounts;
+        self.mcp.health = None;
+        self.discovery.discovered.remove(&Part::Mcp);
+        if self.discovery.discovering == Some(Part::Mcp) {
+            self.discovery.discovering = None;
+            self.discovery.task = None;
+        }
+        if self.section == Section::Mcp {
+            self.discover_page(cx);
+            self.mcp_health(cx);
+        }
+        cx.notify();
     }
     fn apply_mcp_health(&mut self) {
         let Some(cache) = &self.mcp.health_cache else {

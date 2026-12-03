@@ -600,11 +600,7 @@ impl SettingsView {
                             .is_none_or(|old| (old.size.width >= px(768.)) != split);
                         surface.set(Some(bounds));
                         if changed {
-                            let view = view.clone();
-                            window.on_next_frame(move |_, cx| {
-                                let _ = view.update(cx, |_, cx| cx.notify());
-                            });
-                            window.request_animation_frame();
+                            crate::frame::after_paint(&view, window, |_, cx| cx.notify());
                         }
                     },
                     |_, _, _, _| {},

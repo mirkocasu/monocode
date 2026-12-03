@@ -17,9 +17,9 @@ pub(super) use appearance::AppearanceState;
 pub(crate) use appearance::{ACCENTS, swatch};
 pub(super) use connections::ConnectionsState;
 pub(super) use keybindings::KeybindingsState;
-pub(super) use mcp::McpState;
 #[cfg(test)]
 pub(super) use mcp::{HEALTH_TTL, McpHealth};
+pub(super) use mcp::{McpState, mcp_profiles};
 pub(super) use mobile::MobileState;
 pub(super) use providers::ProvidersState;
 pub(super) use skills::SkillsState;
@@ -52,6 +52,7 @@ impl SettingsView {
         if self.section == Section::Providers {
             self.providers.poll = None;
             self.providers.accounts = None;
+            self.providers.usage.clear();
         }
     }
     pub(super) fn page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
