@@ -111,26 +111,45 @@ struct Entry {
     woken: bool,
 }
 
+/// Cadences that are whole multiples of this fall due on one shared grid of
+/// it, so jobs that run together wake the main thread once.
+const GRID: Duration = Duration::from_millis(500);
+
 #[derive(Default)]
 struct Queue {
     entries: Vec<Entry>,
     next_id: u64,
     seen: Option<Visibility>,
     changed_at: Option<Instant>,
+    /// Where the grid starts.
+    epoch: Option<Instant>,
 }
 impl Queue {
     fn add(&mut self, period: Duration, rule: Rule, now: Instant) -> JobId {
         self.next_id += 1;
         let id = JobId(self.next_id);
+        self.epoch.get_or_insert(now);
+        let due = self.on_grid(now + period, period);
         self.entries.push(Entry {
             id,
             period,
             rule,
-            due: Some(now + period),
+            due: Some(due),
             running: false,
             woken: false,
         });
         id
+    }
+    /// `at` moved to the nearest grid point, when `period` keeps to the grid.
+    fn on_grid(&self, at: Instant, period: Duration) -> Instant {
+        let grid = GRID.as_nanos();
+        let Some(epoch) = self.epoch else { return at };
+        if period.is_zero() || !period.as_nanos().is_multiple_of(grid) {
+            return at;
+        }
+        let offset = at.saturating_duration_since(epoch).as_nanos();
+        let steps = (offset + grid / 2) / grid;
+        epoch + Duration::from_nanos((steps * grid) as u64)
     }
     fn entry(&mut self, id: JobId) -> Option<&mut Entry> {
         self.entries.iter_mut().find(|slot| slot.id == id)
@@ -189,10 +208,14 @@ impl Queue {
             self.cancel(id);
             return;
         }
+        let Some(period) = self.entry(id).map(|slot| slot.period) else {
+            return;
+        };
+        let every = self.on_grid(now + period, period);
         let Some(slot) = self.entry(id) else { return };
         slot.running = false;
         slot.due = match next {
-            Next::Every => Some(now + slot.period),
+            Next::Every => Some(every),
             Next::After(wait) => Some(now + wait),
             Next::Idle | Next::Done => None,
         };
@@ -221,7 +244,7 @@ struct Scheduler {
 impl Global for Scheduler {}
 
 /// Runs `job` every `period` while the app's visibility allows `rule`. The
-/// first run is one period from now.
+/// first run is one period from now, give or take half a [`GRID`] step.
 pub(crate) fn every_app(
     cx: &mut App,
     period: Duration,
@@ -531,6 +554,39 @@ mod tests {
         queue.take_due(t0 + SECOND * 5);
         queue.finish(id, Next::Done, t0 + SECOND * 5);
         assert!(!queue.contains(id));
+    }
+
+    #[test]
+    fn periodic_jobs_wake_with_the_beat_instead_of_on_their_own() {
+        let t0 = start_of_time();
+        let mut queue = Queue::default();
+        queue.observe(Visibility::Active, t0);
+        let beat = queue.add(SECOND / 2, Rule::Always, t0);
+        let mut others = Vec::new();
+        for (seconds, registered_ms) in [(3, 7), (3, 8), (5, 130), (10, 260), (30, 410)] {
+            let at = t0 + Duration::from_millis(registered_ms);
+            others.push(queue.add(SECOND * seconds, Rule::Always, at));
+        }
+        let (mut wakes, mut beats, mut runs) = (0, 0, 0);
+        while let Some(at) = queue.next_wake()
+            && at < t0 + SECOND * 60
+        {
+            wakes += 1;
+            // Timers fire a little late, and the jobs take a while.
+            let now = at + Duration::from_millis(3);
+            let due = queue.take_due(now);
+            let done = now + Duration::from_millis(2);
+            for (id, _) in due {
+                if id == beat {
+                    beats += 1;
+                } else {
+                    runs += 1;
+                }
+                queue.finish(id, Next::Every, done);
+            }
+        }
+        assert_eq!(runs, 19 + 19 + 11 + 5 + 1, "every job keeps its cadence");
+        assert_eq!(wakes, beats, "no job wakes the main thread on its own");
     }
 
     struct Probe {
