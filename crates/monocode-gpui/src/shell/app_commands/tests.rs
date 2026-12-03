@@ -368,6 +368,56 @@ fn operator_launches_can_build_nested_splits(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn operator_folder_moves_validate_before_changing_groups_and_persist(cx: &mut TestAppContext) {
+    let (window, _, caller) = setup(cx);
+    let child = launch(window, caller, "folder-child", json!({}), cx);
+    let moved = |name: &'static str, input, cx: &mut TestAppContext| {
+        call(window, caller, name, "folders.move", input, cx)
+    };
+    assert_eq!(
+        moved("missing", json!({"sessionId":child,"folderId":"nope"}), cx),
+        Err("Folder not found".into())
+    );
+    assert!(
+        moved(
+            "both",
+            json!({"sessionId":child,"folderId":"a","newFolderName":"b"}),
+            cx
+        )
+        .is_err()
+    );
+    let created = moved(
+        "new",
+        json!({"sessionId":child,"newFolderName":"Review"}),
+        cx,
+    )
+    .unwrap();
+    assert_eq!(created["folderName"], "Review");
+    let folder = created["folderId"].as_str().unwrap().to_owned();
+    let again = moved("existing", json!({"sessionId":child,"folderId":folder}), cx).unwrap();
+    assert_eq!(again["folderName"], "Review");
+    window
+        .update(cx, |shell, _, _| {
+            let (cwd, groups) = shell
+                .groups
+                .iter()
+                .find(|(_, groups)| !groups.folders.is_empty())
+                .unwrap();
+            assert_eq!(groups.folders.len(), 1, "the refused moves created none");
+            assert_eq!(
+                groups.folder_of(child).map(|f| f.id.as_str()),
+                Some(folder.as_str())
+            );
+            let saved = locked(&shell.store).unwrap().groups(cwd).unwrap();
+            assert_eq!(
+                saved.folder_of(child).map(|f| f.id.as_str()),
+                Some(folder.as_str())
+            );
+        })
+        .unwrap();
+}
+
+#[gpui::test]
 fn operator_archive_delete_and_folder_actions_settle_after_persistence(cx: &mut TestAppContext) {
     let (window, _, caller) = setup(cx);
     let archived = launch(window, caller, "archive-child", json!({}), cx);

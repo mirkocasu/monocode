@@ -255,6 +255,7 @@ impl Inbox {
                 snapshot: Snapshot::default(),
                 unread: 0,
                 item_index: HashMap::new(),
+                rows: Vec::new(),
                 linked: vec![],
                 search,
                 selected: None,
@@ -345,18 +346,18 @@ impl Inbox {
             self.service.cwd = cwd.clone();
             self.actions.start_project = cwd;
             if switched {
-                let visible = self.visible_items(cx);
+                let visible = self.visible_indices(cx);
                 if self
                     .list
                     .selected
                     .as_ref()
-                    .is_some_and(|key| !visible.iter().any(|item| &item.key() == key))
+                    .is_some_and(|key| !visible.iter().any(|&ix| &self.list.rows[ix].key == key))
                 {
                     self.deselect(cx);
                     if self.active
-                        && let Some(item) = visible.first()
+                        && let Some(key) = self.first_visible_key(cx)
                     {
-                        self.select(item.key(), cx);
+                        self.select(key, cx);
                     }
                 }
             }
@@ -372,8 +373,8 @@ impl Inbox {
         if active {
             if let Some(item) = self.item() {
                 self.mark_seen(&item, cx);
-            } else if let Some(item) = self.visible_items(cx).first() {
-                self.select(item.key(), cx);
+            } else if let Some(key) = self.first_visible_key(cx) {
+                self.select(key, cx);
             }
         }
         cx.notify();
@@ -1294,6 +1295,53 @@ mod tests {
     }
 
     #[gpui::test]
+    fn row_data_is_derived_once_per_snapshot_and_per_link_change(cx: &mut TestAppContext) {
+        let window = open(cx);
+        window
+            .update(cx, |inbox, _, cx| {
+                let derivations = || list::DERIVATIONS.with(|count| count.get());
+                let before = derivations();
+                inbox.set_snapshot(
+                    Snapshot {
+                        items: vec![item("github", 7, ""), item("github", 8, "")],
+                        ..Default::default()
+                    },
+                    cx,
+                );
+                for _ in 0..5 {
+                    assert_eq!(inbox.visible_indices(cx), [0, 1]);
+                    assert_eq!(
+                        inbox.first_visible_key(cx),
+                        Some(item("github", 7, "").key())
+                    );
+                }
+                assert_eq!(derivations() - before, 1, "reading rows derives nothing");
+                assert!(inbox.list.rows.iter().all(|row| row.sessions == 0));
+                inbox.set_linked(vec![Linked {
+                    id: 1,
+                    title: "Session".into(),
+                    work: WorkItem {
+                        kind: "pr".into(),
+                        repo: "acme/app".into(),
+                        number: 8,
+                        url: String::new(),
+                    },
+                }]);
+                assert_eq!(derivations() - before, 2);
+                assert_eq!(
+                    inbox
+                        .list
+                        .rows
+                        .iter()
+                        .map(|row| row.sessions)
+                        .collect::<Vec<_>>(),
+                    [0, 1]
+                );
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
     fn related_threads_come_from_the_linked_sessions_only(cx: &mut TestAppContext) {
         let window = open(cx);
         window
@@ -1308,7 +1356,7 @@ mod tests {
                         url: String::new(),
                     },
                 };
-                inbox.list.linked = vec![link(1, 7), link(2, 8)];
+                inbox.set_linked(vec![link(1, 7), link(2, 8)]);
                 let related = inbox.related_sessions(&item("github", 7, ""));
                 assert_eq!(related.iter().map(|l| l.id).collect::<Vec<_>>(), [1]);
             })

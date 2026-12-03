@@ -472,6 +472,23 @@ impl Seen {
             self.seeded = true;
         }
     }
+    /// Takes over the marks `other` holds that this one lacks or has older.
+    /// A mark at or below `pruned_through` that this one no longer has was
+    /// pruned here on purpose and stays gone.
+    fn absorb(&mut self, other: Seen) {
+        let pruned = self.pruned_through;
+        self.seeded |= other.seeded;
+        self.pruned_through = pruned.max(other.pruned_through);
+        for (key, at) in other.items {
+            match self.items.get_mut(&key) {
+                Some(mine) => *mine = (*mine).max(at),
+                None if at > pruned => {
+                    self.items.insert(key, at);
+                }
+                None => {}
+            }
+        }
+    }
     /// Whether anything was dropped. Only the providers that answered `fetched`
     /// lose marks: one that failed or is signed out listed nothing, and its
     /// old items come back read once it answers again.
@@ -610,11 +627,17 @@ impl ViewState {
             .unwrap_or_default();
         state
     }
+    /// Another native window may have marked items read since this one
+    /// loaded, so their marks are kept: the saved state is not replaced by
+    /// this one's copy of them.
     pub fn save(&self, store: &Store) -> Result<(), String> {
-        store.save_setting(
-            "native-inbox-state",
-            &serde_json::to_string(self).map_err(|e| e.to_string())?,
-        )
+        store.update_setting("native-inbox-state", |stored| {
+            let mut state = self.clone();
+            if let Some(other) = stored.and_then(|s| serde_json::from_str::<ViewState>(&s).ok()) {
+                state.seen.absorb(other.seen);
+            }
+            serde_json::to_string(&state).map_err(|e| e.to_string())
+        })
     }
 }
 #[derive(Clone, Debug, Default)]
@@ -625,6 +648,11 @@ pub struct Snapshot {
     pub linear_teams: Vec<OptionRow>,
     pub jira_projects: Vec<OptionRow>,
 }
+/// The order every list of items shows: newest first, equal times by title.
+pub fn sort_newest_first(items: &mut [Item]) {
+    items.sort_by_cached_key(|item| (std::cmp::Reverse(item.updated_ms()), item.title.clone()));
+}
+
 impl Snapshot {
     /// Whether `provider` was connected and answered without an error.
     pub fn answered(&self, provider: Provider) -> bool {
@@ -766,18 +794,9 @@ impl Service {
                 }
             }
         }
-        let mut keyed: Vec<(i64, Item)> = snapshot
-            .items
-            .drain(..)
-            .map(|item| (item.updated_ms(), item))
-            .collect();
-        keyed.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.title.cmp(&b.1.title)));
+        sort_newest_first(&mut snapshot.items);
         let mut seen = HashSet::new();
-        snapshot.items = keyed
-            .into_iter()
-            .map(|(_, item)| item)
-            .filter(|i| seen.insert(i.key()))
-            .collect();
+        snapshot.items.retain(|item| seen.insert(item.key()));
         snapshot
     }
     pub fn details(&self, item: &Item) -> Result<Details, String> {
@@ -1216,5 +1235,56 @@ mod notification_tests {
         assert!(service.checks(&gitlab).is_err());
         assert!(service.action(&gitlab, "merge").is_err());
         assert!(service.diff(&item(1, LINEAR)).is_err());
+    }
+
+    #[test]
+    fn saving_the_view_state_keeps_the_marks_another_window_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("monocode.db");
+        let one = Store::open(&path).unwrap();
+        let two = Store::open(&path).unwrap();
+        let mut first = ViewState::default();
+        first.seen.seeded = true;
+        first.seen.mark(&item(1, GITHUB));
+        first.save(&one).unwrap();
+        let mut second = ViewState::default();
+        second.seen.mark(&item(2, GITHUB));
+        second.save(&two).unwrap();
+
+        let saved = ViewState::load(&one);
+        assert!(saved.seen.seeded);
+        assert_eq!(
+            saved.seen.items.keys().cloned().collect::<Vec<_>>(),
+            [item(1, GITHUB).key(), item(2, GITHUB).key()]
+        );
+    }
+
+    #[test]
+    fn a_mark_pruned_here_is_not_brought_back_by_the_saved_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("monocode.db")).unwrap();
+        let mut old = ViewState::default();
+        old.seen.items.insert("github:1".into(), 100);
+        old.seen.items.insert("github:2".into(), 900);
+        old.save(&store).unwrap();
+
+        let mut pruned = ViewState::default();
+        pruned.seen.pruned_through = 100;
+        pruned.save(&store).unwrap();
+        let saved = ViewState::load(&store);
+        assert_eq!(saved.seen.items.keys().collect::<Vec<_>>(), ["github:2"]);
+    }
+
+    #[test]
+    fn items_sort_newest_first_with_equal_times_by_title() {
+        let mut items = vec![item(1, GITHUB), item(2, GITHUB), item(3, GITHUB)];
+        items[0].updated_at = "2026-10-21T09:00:00Z".into();
+        items[1].title = "b".into();
+        items[2].title = "a".into();
+        sort_newest_first(&mut items);
+        assert_eq!(
+            items.iter().map(|i| i.number).collect::<Vec<_>>(),
+            [3, 2, 1]
+        );
     }
 }

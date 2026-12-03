@@ -76,6 +76,23 @@ impl From<Store> for Database {
     }
 }
 
+#[cfg(test)]
+impl Database {
+    /// Makes `locked` fail, as it does once a holder of the store panicked,
+    /// until [`Self::mend`].
+    pub(crate) fn poison(&self) {
+        let store = self.inner.store.clone();
+        let _ = std::thread::spawn(move || {
+            let _held = store.lock();
+            std::panic::resume_unwind(Box::new("poisoned for the test"));
+        })
+        .join();
+    }
+    pub(crate) fn mend(&self) {
+        self.inner.store.clear_poison();
+    }
+}
+
 impl Database {
     pub(crate) fn new(store: Store) -> Self {
         let read_cache = store.read_cache().clone();

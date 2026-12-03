@@ -181,6 +181,13 @@ pub mod control {
             .iter()
             .find_map(|key| controls.get(*key).map(String::as_str))
     }
+    /// The service tier kept under either spelling, the first of
+    /// [`SERVICE_TIER_KEYS`] that is present.
+    pub fn stored_service_tier(controls: &HashMap<String, String>) -> Option<&str> {
+        SERVICE_TIER_KEYS
+            .iter()
+            .find_map(|key| controls.get(*key).map(String::as_str))
+    }
     /// Moves `controls` to `effort`. A control the provider's catalog keeps
     /// its effort under takes the new level, since some providers read it only
     /// there (OpenCode's variant); every other spelling is dropped so no stale
@@ -672,6 +679,20 @@ mod tests {
         assert_eq!(control::effort_label("default"), "Default");
         assert_eq!(control::effort_label("ultrathink"), "Ultrathink");
         assert_eq!(control::effort_label("custom-tier"), "custom-tier");
+    }
+
+    #[test]
+    fn the_service_tier_is_read_under_either_spelling() {
+        let stored = |key: &str| HashMap::from([(key.to_owned(), "priority".to_owned())]);
+        assert_eq!(
+            control::stored_service_tier(&stored("serviceTier")),
+            Some("priority")
+        );
+        assert_eq!(
+            control::stored_service_tier(&stored("service_tier")),
+            Some("priority")
+        );
+        assert_eq!(control::stored_service_tier(&stored("fast")), None);
     }
 
     #[test]

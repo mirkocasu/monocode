@@ -194,7 +194,7 @@ mod tests {
         App, AssetSource, Bounds, Context, Entity, Focusable, Render, TestAppContext, Window,
         WindowBounds, WindowHandle, WindowOptions, point, size,
     };
-    use monocode_core::inbox::{self as model, Details, Item, Provider, Thread};
+    use monocode_core::inbox::{self as model, Details, Item, Provider, Snapshot, Thread};
     use std::path::PathBuf;
 
     struct Fixture {
@@ -224,7 +224,7 @@ mod tests {
                     monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap(),
                 );
                 let mut view = Inbox::new(store, cx.new(|_| InboxService::default()), vec![], PathBuf::from("/private/tmp/inbox-regression"), window, cx);
-                view.list.snapshot.items = vec![item.clone()];
+                view.set_snapshot(Snapshot { items: vec![item.clone()], ..Default::default() }, cx);
                 view.list.selected = Some(item.key());
                 view.detail.details = Some(Details { body: "Description".into(), ..Default::default() });
                 let comments = (0..100).map(|ix| model::Comment {
@@ -326,7 +326,13 @@ mod tests {
                     };
                     // Keep the list fetch queued instead of reaching real providers.
                     inbox.list.loading = true;
-                    inbox.list.snapshot.items = vec![item(1, &a), item(2, &b)];
+                    inbox.set_snapshot(
+                        Snapshot {
+                            items: vec![item(1, &a), item(2, &b)],
+                            ..Default::default()
+                        },
+                        cx,
+                    );
                     inbox.set_context(vec![a.clone(), b.clone()], a.clone(), cx);
                     inbox.list.selected = Some(item(1, &a).key());
                     inbox.detail.details = Some(Details {
@@ -350,9 +356,9 @@ mod tests {
                     assert_ne!(inbox.fetch_scope(), scope, "a fetch made for A is stale");
                     assert_eq!(
                         inbox
-                            .visible_items(cx)
+                            .visible_indices(cx)
                             .iter()
-                            .map(Item::key)
+                            .map(|&ix| inbox.list.rows[ix].key.clone())
                             .collect::<Vec<_>>(),
                         vec![item(2, &b).key()]
                     );
@@ -466,7 +472,7 @@ mod tests {
                 fixture.inbox.update(cx, |inbox, cx| {
                     inbox.list.state.source = Provider::Linear;
                     inbox.list.state.filters = model::Filters::default();
-                    inbox.list.snapshot.items = ["web", "mobile"]
+                    let items = ["web", "mobile"]
                         .into_iter()
                         .map(|team| Item {
                             provider: Provider::Linear,
@@ -475,22 +481,28 @@ mod tests {
                             ..Default::default()
                         })
                         .collect();
+                    inbox.set_snapshot(
+                        Snapshot {
+                            items,
+                            ..Default::default()
+                        },
+                        cx,
+                    );
                     let visible_teams = |inbox: &Inbox, cx: &App| {
                         inbox
-                            .visible_items(cx)
+                            .visible_indices(cx)
                             .into_iter()
-                            .map(|item| item.team_id)
+                            .map(|ix| inbox.list.snapshot.items[ix].team_id.clone())
                             .collect::<Vec<_>>()
                     };
                     assert_eq!(visible_teams(inbox, cx), ["web", "mobile"]);
                     toggle(&mut inbox.list.state.hidden_linear_teams, "web".into());
                     assert_eq!(visible_teams(inbox, cx), ["mobile"]);
-                    let mobile = inbox.visible_items(cx).remove(0);
-                    inbox.list.selected = Some(mobile.key());
+                    inbox.list.selected = inbox.first_visible_key(cx);
                     inbox.filters_changed(false, cx);
                     assert_eq!(inbox.item().map(|item| item.team_id), Some("mobile".into()));
                     toggle(&mut inbox.list.state.hidden_linear_teams, "mobile".into());
-                    assert!(inbox.visible_items(cx).is_empty());
+                    assert!(inbox.visible_indices(cx).is_empty());
                     inbox.filters_changed(false, cx);
                     assert!(inbox.item().is_none());
                     toggle(&mut inbox.list.state.hidden_linear_teams, "web".into());
@@ -527,7 +539,7 @@ mod tests {
                             cx,
                         );
                         let source = inbox.list.state.source;
-                        inbox.list.snapshot.items = (1..=300)
+                        let items = (1..=300)
                             .map(|number| Item {
                                 provider: source,
                                 kind: "issue".into(),
@@ -538,6 +550,13 @@ mod tests {
                                 ..Default::default()
                             })
                             .collect();
+                        inbox.set_snapshot(
+                            Snapshot {
+                                items,
+                                ..Default::default()
+                            },
+                            cx,
+                        );
                         inbox
                     })
                 },

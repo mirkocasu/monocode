@@ -32,6 +32,9 @@ pub(super) struct State {
     pub(super) snapshot: Snapshot,
     pub(super) unread: usize,
     pub(super) item_index: HashMap<String, usize>,
+    /// What each row shows that is derived from its item, one per item of the
+    /// snapshot, in the same order.
+    pub(super) rows: Vec<RowData>,
     pub(super) linked: Vec<Linked>,
     pub(super) search: Entity<Input>,
     pub(super) selected: Option<String>,
@@ -45,6 +48,16 @@ pub(super) struct State {
     /// The fetch scope of the rows and when, on the wall clock, their fetch
     /// began.
     pub(super) fetched: Option<(String, u64)>,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static DERIVATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(super) struct RowData {
+    pub(super) key: String,
+    pub(super) sessions: usize,
 }
 
 pub(super) fn open_refresh_due(loading: bool, answered: bool, since_refresh: Duration) -> bool {
@@ -118,9 +131,7 @@ pub(super) fn merge(previous: &Snapshot, mut fresh: Snapshot) -> Snapshot {
         kept |= fresh.items.len() > before;
     }
     if kept {
-        fresh
-            .items
-            .sort_by_cached_key(|item| std::cmp::Reverse(item.updated_ms()));
+        model::sort_newest_first(&mut fresh.items);
     }
     fresh
 }
@@ -231,7 +242,7 @@ impl Inbox {
                 }
                 match linked {
                     Ok(linked) => {
-                        this.list.linked = linked;
+                        this.set_linked(linked);
                         this.sessions_error = None;
                     }
                     Err(error) => {
@@ -262,9 +273,9 @@ impl Inbox {
                 }
                 if this.active
                     && this.list.selected.is_none()
-                    && let Some(item) = this.visible_items(cx).first()
+                    && let Some(key) = this.first_visible_key(cx)
                 {
-                    this.select(item.key(), cx);
+                    this.select(key, cx);
                 }
                 if std::mem::take(&mut this.list.refresh_queued) {
                     this.refresh(cx);
@@ -277,14 +288,35 @@ impl Inbox {
     }
 
     pub(super) fn set_snapshot(&mut self, snapshot: Snapshot, cx: &mut Context<Self>) {
-        self.list.item_index = snapshot
+        self.list.snapshot = snapshot;
+        self.derive_rows();
+        self.recount_unread(cx);
+    }
+
+    pub(super) fn set_linked(&mut self, linked: Vec<Linked>) {
+        self.list.linked = linked;
+        self.derive_rows();
+    }
+
+    fn derive_rows(&mut self) {
+        #[cfg(test)]
+        DERIVATIONS.with(|count| count.set(count.get() + 1));
+        let rows = self
+            .list
+            .snapshot
             .items
             .iter()
+            .map(|item| RowData {
+                key: item.key(),
+                sessions: self.related_sessions(item).len(),
+            })
+            .collect::<Vec<_>>();
+        self.list.item_index = rows
+            .iter()
             .enumerate()
-            .map(|(ix, item)| (item.key(), ix))
+            .map(|(ix, row)| (row.key.clone(), ix))
             .collect();
-        self.list.snapshot = snapshot;
-        self.recount_unread(cx);
+        self.list.rows = rows;
     }
 
     /// The rows a Mono heartbeat for `projects` would fetch itself, with the
@@ -345,12 +377,6 @@ impl Inbox {
         )
     }
 
-    pub(super) fn visible_items(&self, cx: &App) -> Vec<Item> {
-        self.visible_indices(cx)
-            .into_iter()
-            .map(|ix| self.list.snapshot.items[ix].clone())
-            .collect()
-    }
     /// Positions in `snapshot.items` of the items the filters and search let through.
     pub(super) fn visible_indices(&self, cx: &App) -> Vec<usize> {
         let matcher = self
@@ -365,6 +391,10 @@ impl Inbox {
             .filter(|(_, item)| matcher.matches(item))
             .map(|(ix, _)| ix)
             .collect()
+    }
+    pub(super) fn first_visible_key(&self, cx: &App) -> Option<String> {
+        let ix = *self.visible_indices(cx).first()?;
+        Some(self.list.rows[ix].key.clone())
     }
     pub(super) fn item(&self) -> Option<Item> {
         let key = self.list.selected.as_ref()?;
@@ -407,8 +437,8 @@ impl Inbox {
         self.list
             .search
             .update(cx, |input, cx| input.set_text(String::new(), cx));
-        if let Some(item) = self.visible_items(cx).first() {
-            self.select(item.key(), cx);
+        if let Some(key) = self.first_visible_key(cx) {
+            self.select(key, cx);
         }
         self.save(cx);
         cx.notify();
@@ -611,10 +641,10 @@ impl Inbox {
                             cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
                                 visible[range]
                                     .iter()
-                                    .filter_map(|&ix| this.list.snapshot.items.get(ix))
+                                    .filter_map(|&ix| Some((ix, this.list.snapshot.items.get(ix)?)))
                                     // The gap between rows, under each row: rows keep one height.
-                                    .map(|item| {
-                                        div().w_full().pb(px(2.)).child(this.list_row(item, cx))
+                                    .map(|(ix, item)| {
+                                        div().w_full().pb(px(2.)).child(this.list_row(ix, item, cx))
                                     })
                                     .collect()
                             }),
@@ -650,11 +680,12 @@ impl Inbox {
             .into_any_element()
     }
 
-    fn list_row(&self, item: &Item, cx: &mut Context<Self>) -> AnyElement {
-        let key = item.key();
+    fn list_row(&self, ix: usize, item: &Item, cx: &mut Context<Self>) -> AnyElement {
+        let RowData { key, sessions } = &self.list.rows[ix];
+        let key = key.clone();
+        let sessions = *sessions;
         let active = self.list.selected.as_ref() == Some(&key);
         let unread = self.list.state.seen.unseen(item);
-        let sessions = self.related_sessions(item).len();
         let tracker = item.provider.is_tracker();
         let kind = if item.kind == "pr" {
             sentence(item.provider.change_request())
@@ -779,8 +810,8 @@ impl Inbox {
     }
     pub(super) fn filters_changed(&mut self, refetch: bool, cx: &mut Context<Self>) {
         self.save(cx);
-        if let Some(item) = self.visible_items(cx).first() {
-            self.select(item.key(), cx);
+        if let Some(key) = self.first_visible_key(cx) {
+            self.select(key, cx);
         } else {
             self.deselect(cx);
         }

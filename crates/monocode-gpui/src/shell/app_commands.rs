@@ -26,7 +26,6 @@ type Placement = Option<(i64, Edge)>;
 enum Effect {
     None,
     Start(Box<(Session, Settings, bool, bool, Placement)>),
-    Groups(String, monocode_core::session_groups::Groups),
     Archive(i64),
 }
 /// Whether two spellings of a project path name the same project.
@@ -92,9 +91,6 @@ impl Shell {
                                 view.update(cx, |v, cx| v.install_app_launch(settings, !draft, cx));
                             }
                             this.app_place_launch(id, placement, reveal, window, cx);
-                        }
-                        Effect::Groups(project, groups) => {
-                            this.groups.insert(project, groups);
                         }
                         Effect::Archive(id) => {
                             if let Some(summary) = this.sessions.summary_mut(id) {
@@ -541,7 +537,6 @@ impl Shell {
             {
                 Err(e) => Err(e),
                 Ok(id) => {
-                    let mut groups = self.groups.get(&project).cloned().unwrap_or_default();
                     let folder = app::optional_text(&input, "folderId", 256);
                     let name = app::optional_text(&input, "newFolderName", 100);
                     match folder.and_then(|f| name.map(|n| (f, n))) {
@@ -549,36 +544,46 @@ impl Shell {
                         Ok((folder, name)) => {
                             if folder.is_some() == name.is_some() {
                                 Err("Supply exactly one of folderId or newFolderName".into())
+                            } else if folder.as_ref().is_some_and(|folder| {
+                                self.groups
+                                    .get(&project)
+                                    .is_none_or(|groups| groups.folder(folder).is_none())
+                            }) {
+                                Err("Folder not found".into())
                             } else {
-                                let folder = if let Some(name) = name {
-                                    let folder = groups
-                                        .create_folder(&[id], monocode_core::util::ids::new_id())
-                                        .unwrap();
-                                    groups.rename_folder(&folder, &name);
-                                    folder
-                                } else {
-                                    folder.unwrap()
-                                };
-                                if groups.folder(&folder).is_none() {
-                                    Err("Folder not found".into())
-                                } else {
+                                let mut placed = None;
+                                let write = self.change_project_groups(&project, cx, |groups| {
+                                    let folder = match name {
+                                        Some(name) => {
+                                            let folder = groups
+                                                .create_folder(
+                                                    &[id],
+                                                    monocode_core::util::ids::new_id(),
+                                                )
+                                                .unwrap();
+                                            groups.rename_folder(&folder, &name);
+                                            folder
+                                        }
+                                        None => folder.unwrap(),
+                                    };
                                     groups.add_to_folder(&folder, id);
                                     let name = groups.folder(&folder).unwrap().name.clone();
-                                    self.app_background(
-                                        call,
-                                        move |store| {
-                                            locked(&store)?.save_groups(&project, &groups)?;
-                                            let value = json!({
-                                                "sessionId": id,
-                                                "folderId": folder,
-                                                "folderName": name,
-                                            });
-                                            Ok((value, Effect::Groups(project, groups)))
-                                        },
-                                        cx,
-                                    );
-                                    return;
-                                }
+                                    placed = Some(json!({
+                                        "sessionId": id,
+                                        "folderId": folder,
+                                        "folderName": name,
+                                    }));
+                                });
+                                self.invalidate_chrome(cx);
+                                cx.notify();
+                                cx.spawn(async move |this, cx| {
+                                    let result = write.await.map(|()| placed.unwrap());
+                                    let _ = this.update(cx, |this, cx| {
+                                        this.finish_app_call(call, result, cx)
+                                    });
+                                })
+                                .detach();
+                                return;
                             }
                         }
                     }

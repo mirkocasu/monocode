@@ -2,6 +2,7 @@
 use super::Shell;
 use crate::{store::locked, workspace::TitleTab};
 use gpui::Context;
+use monocode_core::agent::control;
 use monocode_core::automations::{self, DueAutomationRun, RunStatus};
 use monocode_core::provider::Kind;
 use std::{
@@ -272,7 +273,7 @@ impl Shell {
                 .values()
                 .cloned()
                 .collect::<Vec<_>>();
-            items.sort_by_key(|item| std::cmp::Reverse(item.updated_ms()));
+            monocode_core::inbox::sort_newest_first(&mut items);
             self.automation_state.event_retries = items
                 .into_iter()
                 .take(500)
@@ -439,18 +440,13 @@ impl Shell {
             &automation.cwd,
             cx,
         );
-        let effort = monocode_core::agent::control::EFFORT_KEYS
-            .into_iter()
-            .find_map(|key| automation.model_settings.get(key).cloned());
+        let effort = control::stored_effort(&automation.model_settings).map(str::to_owned);
         let fast = automation
             .model_settings
             .get("fast")
             .is_some_and(|value| value == "true");
-        let service_tier = automation
-            .model_settings
-            .get("serviceTier")
-            .or_else(|| automation.model_settings.get("service_tier"))
-            .cloned();
+        let service_tier =
+            control::stored_service_tier(&automation.model_settings).map(str::to_owned);
         let thinking = automation
             .model_settings
             .get("thinking")
@@ -594,11 +590,9 @@ impl Shell {
                             cx,
                         );
                         if !due.automation.session_folder_id.is_empty() {
-                            this.groups
-                                .entry(due.automation.cwd.clone())
-                                .or_default()
-                                .add_to_folder(&due.automation.session_folder_id, id);
-                            this.persist_automation_folder(&due.automation.cwd, cx);
+                            this.update_project_groups(&due.automation.cwd, cx, |groups| {
+                                groups.add_to_folder(&due.automation.session_folder_id, id)
+                            });
                         }
                         // Background runs append a tab without changing the focused project.
                         this.workspace.ensure_tab(id);
@@ -708,23 +702,6 @@ impl Shell {
             });
         }));
     }
-
-    fn persist_automation_folder(&mut self, cwd: &str, cx: &mut Context<Self>) {
-        let cwd = cwd.to_string();
-        let groups = self.groups.get(&cwd).cloned().unwrap_or_default();
-        let task = self
-            .store
-            .write(cx, move |store| store.save_groups(&cwd, &groups));
-        cx.spawn(async move |this, cx| {
-            if let Err(error) = task.await {
-                let _ = this.update(cx, |this, cx| {
-                    this.error = Some(error);
-                    cx.notify();
-                });
-            }
-        })
-        .detach();
-    }
 }
 
 fn automation_work_item(
@@ -765,6 +742,59 @@ mod tests {
         assert!(!state.is_new_init_failure("locked"));
         assert!(state.is_new_init_failure("disk full"));
         assert!(!state.is_new_init_failure("disk full"));
+    }
+
+    #[gpui::test]
+    fn initialization_that_fails_reports_once_and_is_retried_by_the_next_poll(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (window, _, _) = window(cx);
+        cx.run_until_parked();
+        let attempt = |cx: &mut gpui::TestAppContext| {
+            window
+                .update(cx, |shell, _, cx| shell.poll_automations(cx))
+                .unwrap();
+            cx.run_until_parked();
+        };
+        window
+            .update(cx, |shell, _, _| {
+                assert!(shell.automation_state.initialized);
+                shell.automation_state.initialized = false;
+                shell.error = None;
+                shell.store.poison();
+            })
+            .unwrap();
+
+        attempt(cx);
+        let banner = window
+            .update(cx, |shell, _, _| {
+                let banner = shell.error.take();
+                assert!(!shell.automation_state.initialized);
+                assert!(!shell.automation_state.initializing);
+                banner
+            })
+            .unwrap();
+        assert!(
+            banner.is_some_and(|banner| banner.starts_with("Could not open automations: ")),
+            "the failure is shown"
+        );
+
+        attempt(cx);
+        window
+            .update(cx, |shell, _, _| {
+                assert!(shell.error.is_none(), "the same failure is not shown again");
+                assert!(!shell.automation_state.initialized);
+                shell.store.mend();
+            })
+            .unwrap();
+
+        attempt(cx);
+        window
+            .update(cx, |shell, _, _| {
+                assert!(shell.automation_state.initialized, "the poll retried");
+                assert!(shell.error.is_none());
+            })
+            .unwrap();
     }
 
     #[gpui::test]

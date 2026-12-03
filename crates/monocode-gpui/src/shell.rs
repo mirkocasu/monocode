@@ -7303,6 +7303,12 @@ mod tests {
         state.open(b.id);
         let saved = serde_json::to_string(&state).unwrap();
         let store = Database::new(store);
+        cx.update(|cx| {
+            assert!(
+                crate::outside::get(cx).is_none() && !crate::outside::live(cx),
+                "shell tests reach no provider CLI, git or network"
+            );
+        });
         let window = cx.update(|cx| {
             cx.open_window(Default::default(), |window, cx| {
                 cx.new(|cx| {
