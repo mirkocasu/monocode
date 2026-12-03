@@ -6385,11 +6385,9 @@ mod scroll_tests {
     fn scrolling_away_and_back_shows_and_hides_the_jump_button_without_more_input(
         cx: &mut TestAppContext,
     ) {
-        // Too narrow for the prompt rail, whose easing would draw more frames.
-        let window = three_long_turns(cx, 800.);
+        let window = three_long_turns(cx, 1000.);
         let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
         display_frames(visual);
-        assert!(visual.debug_bounds("prompt-outline").is_none());
         assert!(visual.debug_bounds("jump-to-bottom").is_none());
         scroll_to_top(visual, window);
         assert!(
@@ -6407,23 +6405,48 @@ mod scroll_tests {
     fn scrolling_moves_the_rail_mark_without_more_input(cx: &mut TestAppContext) {
         let window = three_long_turns(cx, 1000.);
         let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
-        // The rail's bars ease for 200ms even with reduced motion, and the
-        // frames they draw would cover for a missing one.
-        let rail_at_rest = |visual: &mut gpui::VisualTestContext| {
-            display_frames(visual);
-            std::thread::sleep(std::time::Duration::from_millis(250));
-            display_frames(visual);
-        };
-        rail_at_rest(visual);
+        display_frames(visual);
         let newest = visual.debug_bounds("prompt-bar-lit").unwrap();
         scroll_to_top(visual, window);
         assert!(
             visual.debug_bounds("prompt-bar-lit").unwrap().top() < newest.top(),
             "the rail marks the first prompt"
         );
-        rail_at_rest(visual);
         scroll_to_end(visual, window);
         assert_eq!(visual.debug_bounds("prompt-bar-lit").unwrap(), newest);
+    }
+
+    #[gpui::test]
+    fn the_rail_mark_moves_without_asking_for_frames_under_reduced_motion(cx: &mut TestAppContext) {
+        let window = three_long_turns(cx, 1000.);
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        display_frames(visual);
+        let newest = visual.debug_bounds("prompt-bar-lit").unwrap();
+        window
+            .update(visual, |view, _, cx| {
+                view.list.scroll_to(ListOffset {
+                    item_ix: 0,
+                    offset_in_item: px(0.),
+                });
+                cx.notify();
+            })
+            .unwrap();
+        visual.run_until_parked();
+        assert_eq!(
+            visual.update(|window, cx| window.simulate_next_frame(cx)),
+            1,
+            "the rail reads the scroll position once the list has laid out"
+        );
+        visual.run_until_parked();
+        assert!(
+            visual.debug_bounds("prompt-bar-lit").unwrap().top() < newest.top(),
+            "the rail marks the first prompt"
+        );
+        assert_eq!(
+            visual.update(|window, cx| window.simulate_next_frame(cx)),
+            0,
+            "the bars jump to their new look and draw no more frames"
+        );
     }
 
     #[gpui::test]
