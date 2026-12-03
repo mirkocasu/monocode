@@ -291,20 +291,23 @@ fn build_mobile_models_payload(
     accounts: Vec<Value>,
     selected: serde_json::Map<String, Value>,
     profiles: Vec<(Kind, monocode_core::accounts::Profile)>,
+    outside: Option<&dyn crate::outside::Outside>,
 ) -> Value {
     let account = account.filter(|_| monocode_core::accounts::supports_profiles(kind));
     let harnesses: Vec<Kind> = profiles
         .iter()
         .map(|(k, _)| *k)
         .filter(|k| !hidden.iter().any(|h| h == k.id()))
-        .filter(|k| monocode_core::provider::resolve(*k).is_some())
+        .filter(|k| outside.is_some_and(|outside| outside.binary(*k).is_some()))
         .collect();
     let mut current_model = mobile_catalog::model_id(kind, model.as_deref());
     let models: Vec<Value> = profiles
         .iter()
         .filter(|(k, _)| harnesses.contains(k))
         .flat_map(|(k, profile)| {
-            let rows = monocode_core::catalog::models_for_blocking(*k, profile).unwrap_or_default();
+            let rows = outside
+                .and_then(|outside| outside.models(*k, profile).ok())
+                .unwrap_or_default();
             if *k == kind {
                 current_model = mobile_catalog::current_model_id(kind, model.as_deref(), &rows);
             }
@@ -1092,12 +1095,19 @@ impl Shell {
                 let chosen = cx
                     .try_global::<crate::settings::Preferences>()
                     .and_then(|p| p.background_text_model());
+                let outside = crate::outside::get(cx);
                 cx.background_executor()
                     .spawn(async move {
                         let cwd = PathBuf::from(cwd);
                         let outcome = project::resolve_root(&cwd, params["worktreePath"].as_str())
                             .and_then(|root| {
-                                project::git_action(&root, &params, chosen, task_cancel)
+                                project::git_action(
+                                    &root,
+                                    &params,
+                                    outside.as_deref(),
+                                    chosen,
+                                    task_cancel,
+                                )
                             });
                         slot.set(outcome);
                     })
@@ -2306,10 +2316,19 @@ impl Shell {
                 account,
             } => {
                 let (hidden, accounts, selected, profiles) = mobile_models_context(self, &cwd, cx);
+                let outside = crate::outside::get(cx);
                 let work = cx.background_executor().spawn(async move {
                     Ok(build_mobile_models_payload(
-                        kind, model, settings, access, account, hidden, accounts, selected,
+                        kind,
+                        model,
+                        settings,
+                        access,
+                        account,
+                        hidden,
+                        accounts,
+                        selected,
                         profiles,
+                        outside.as_deref(),
                     ))
                 });
                 cx.spawn(async move |_, _| request.reply(work.await))
@@ -2317,6 +2336,7 @@ impl Shell {
             }
             ResolvedTarget::SavedSession { id, cwd, kind } => {
                 let (hidden, accounts, selected, profiles) = mobile_models_context(self, &cwd, cx);
+                let outside = crate::outside::get(cx);
                 let work = cx.background_executor().spawn(async move {
                     let settings = store.read(|s| s.agent_settings(id))?.unwrap_or_default();
                     Ok(build_mobile_models_payload(
@@ -2329,6 +2349,7 @@ impl Shell {
                         accounts,
                         selected,
                         profiles,
+                        outside.as_deref(),
                     ))
                 });
                 cx.spawn(async move |_, _| request.reply(work.await))
@@ -2352,8 +2373,13 @@ impl Shell {
                         Ok(loaded) => loaded,
                         Err(error) => return request.reply(Err(error)),
                     };
-                    let Ok((hidden, accounts, selected, profiles)) =
-                        this.read_with(cx, |this, cx| mobile_models_context(this, &cwd, cx))
+                    let Ok(((hidden, accounts, selected, profiles), outside)) =
+                        this.read_with(cx, |this, cx| {
+                            (
+                                mobile_models_context(this, &cwd, cx),
+                                crate::outside::get(cx),
+                            )
+                        })
                     else {
                         return request.reply(Err("Window unavailable".into()));
                     };
@@ -2370,6 +2396,7 @@ impl Shell {
                                 accounts,
                                 selected,
                                 profiles,
+                                outside.as_deref(),
                             )
                         })
                         .await;
@@ -3109,6 +3136,55 @@ mod tests {
         assert_eq!(remote["canAutoResume"], false);
         saved.settings.usage_limit = None;
         assert!(saved_snapshot(&saved).usage_limit.is_null());
+    }
+
+    fn models_payload(outside: Option<&dyn crate::outside::Outside>) -> Value {
+        build_mobile_models_payload(
+            Kind::Claude,
+            None,
+            HashMap::new(),
+            AccessMode::default(),
+            None,
+            Vec::new(),
+            Vec::new(),
+            serde_json::Map::new(),
+            Kind::ALL.map(|k| (k, Default::default())).to_vec(),
+            outside,
+        )
+    }
+
+    #[test]
+    fn the_phone_is_offered_the_harnesses_and_models_the_seam_finds() {
+        let model = monocode_core::catalog::Model {
+            alias_target: None,
+            id: "fake-model".into(),
+            name: "Fake".into(),
+            efforts: vec![],
+            default_effort: None,
+            fast: false,
+            thinking: false,
+            default: true,
+            tiers: vec![],
+            controls: vec![],
+        };
+        let fake = crate::outside::fake::Fake {
+            missing: vec![Kind::Cursor],
+            models: vec![model],
+            ..Default::default()
+        };
+        let payload = models_payload(Some(&fake));
+        let harnesses = payload["harnesses"].as_array().unwrap();
+        assert_eq!(harnesses.len(), Kind::ALL.len() - 1);
+        assert!(harnesses.iter().all(|h| h["id"] != Kind::Cursor.id()));
+        assert_eq!(payload["models"].as_array().unwrap().len(), harnesses.len());
+        assert_eq!(fake.asked("models"), harnesses.len());
+    }
+
+    #[test]
+    fn the_phone_is_offered_nothing_without_a_seam() {
+        let payload = models_payload(None);
+        assert!(payload["harnesses"].as_array().unwrap().is_empty());
+        assert!(payload["models"].as_array().unwrap().is_empty());
     }
 
     #[test]

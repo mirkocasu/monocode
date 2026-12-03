@@ -10,11 +10,8 @@ fn transfer(rows: &[Row]) -> Option<ToolCall> {
         .find(ToolCall::is_handoff)
 }
 
-#[test]
-fn a_provider_switch_shows_its_transfer_before_the_new_provider_answers() {
-    let fixture = Fixture::new("handoff");
-    let binary = fixture.mock_provider(
-        r#"import json, sys
+/// A Codex app-server that starts a thread and answers "Answer" to one turn.
+const ANSWERS_ONCE: &str = r#"import json, sys
 def send(value):
     print(json.dumps(value), flush=True)
 for line in sys.stdin:
@@ -29,8 +26,12 @@ for line in sys.stdin:
         send({'method': 'item/agentMessage/delta', 'params': {'itemId': 'answer', 'delta': 'Answer'}})
         send({'method': 'turn/completed', 'params': {'turn': {'status': 'completed'}}})
         break
-"#,
-    );
+"#;
+
+#[test]
+fn a_provider_switch_shows_its_transfer_before_the_new_provider_answers() {
+    let fixture = Fixture::new("handoff");
+    let binary = fixture.mock_provider(ANSWERS_ONCE);
     let store = Store::open(&fixture.0.join("sessions.db")).unwrap();
     let summary = store.create("codex", fixture.0.to_str().unwrap()).unwrap();
     let session = summary.id;
@@ -61,7 +62,7 @@ for line in sys.stdin:
             worker_store,
             Arc::new(AtomicBool::new(false)),
             updates,
-            |_| Some(binary),
+            |_| Some(binary.clone()),
         );
     });
     let mut running_seen = false;
@@ -93,20 +94,21 @@ for line in sys.stdin:
     assert!(saved.rows.iter().any(|row| row.text == "Answer"));
 }
 
+fn edit(state: ToolState) -> Row {
+    let mut tool = ToolCall::new("edit", "Edit");
+    tool.state = state;
+    tool.input = r#"{"file_path":"/repo/a.rs"}"#.into();
+    Row {
+        role: RowRole::Tool,
+        text: serde_json::to_string(&tool).unwrap(),
+        first: true,
+        sent_at: None,
+        action: None,
+    }
+}
+
 #[test]
 fn only_a_finished_edit_earns_the_outgoing_recap() {
-    let edit = |state| {
-        let mut tool = ToolCall::new("edit", "Edit");
-        tool.state = state;
-        tool.input = r#"{"file_path":"/repo/a.rs"}"#.into();
-        Row {
-            role: RowRole::Tool,
-            text: serde_json::to_string(&tool).unwrap(),
-            first: true,
-            sent_at: None,
-            action: None,
-        }
-    };
     assert!(!handoff::has_edits(&[]));
     assert!(!handoff::has_edits(&[edit(ToolState::Failed)]));
     assert!(!handoff::has_edits(&[edit(ToolState::Cancelled)]));
@@ -115,4 +117,74 @@ fn only_a_finished_edit_earns_the_outgoing_recap() {
         edit(ToolState::Failed),
         edit(ToolState::Completed)
     ]));
+}
+
+#[test]
+fn the_outgoing_provider_is_found_through_the_seam_the_turn_uses() {
+    let fixture = Fixture::new("handoff-seam");
+    let binary = fixture.mock_provider(ANSWERS_ONCE);
+    let store = Store::open(&fixture.0.join("sessions.db")).unwrap();
+    let summary = store.create("codex", fixture.0.to_str().unwrap()).unwrap();
+    store
+        .write_rows(summary.id, 0, &[edit(ToolState::Completed)])
+        .unwrap();
+    let store = Database::new(store);
+    let (updates, receive) = async_channel::bounded(64);
+    let (_controls, control_rx) = std::sync::mpsc::channel();
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let resolve_asked = asked.clone();
+    let worker = std::thread::spawn(move || {
+        run_turn_using(
+            TurnInput {
+                summary,
+                prompt: "Carry on".into(),
+                launch: TurnRequest {
+                    text_only: true,
+                    ..Default::default()
+                },
+                settings: Settings {
+                    pending_provider_switch: Some(monocode_core::agent::ProviderSwitch {
+                        from: "claude".into(),
+                        provider_id: Some("outgoing-session".into()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            },
+            control_rx,
+            store,
+            Arc::new(AtomicBool::new(false)),
+            updates,
+            move |kind| {
+                resolve_asked.lock().unwrap().push(kind);
+                (kind == Kind::Codex).then(|| binary.clone())
+            },
+        );
+    });
+    while !receive
+        .recv_blocking()
+        .expect("Runtime closed before its final update")
+        .finished()
+    {}
+    worker.join().unwrap();
+    assert_eq!(*asked.lock().unwrap(), [Kind::Claude, Kind::Codex]);
+}
+
+#[test]
+fn a_switch_without_edits_never_asks_for_the_outgoing_provider() {
+    let source = monocode_core::agent::ProviderSwitch {
+        from: "claude".into(),
+        provider_id: Some("outgoing-session".into()),
+        ..Default::default()
+    };
+    handoff::prepare(
+        1,
+        &source,
+        "/repo",
+        "Carry on",
+        &[],
+        None,
+        Arc::new(AtomicBool::new(false)),
+        &|_| panic!("no recap, no lookup"),
+    );
 }

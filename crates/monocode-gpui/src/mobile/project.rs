@@ -371,6 +371,7 @@ pub(crate) fn git(root: &Path) -> Result<Value, String> {
 pub(crate) fn git_action(
     root: &Path,
     params: &Value,
+    outside: Option<&dyn crate::outside::Outside>,
     chosen: Option<(Kind, Option<String>)>,
     cancel: Arc<AtomicBool>,
 ) -> Result<Value, String> {
@@ -384,7 +385,7 @@ pub(crate) fn git_action(
         .as_str()
         .and_then(Kind::parse)
         .unwrap_or(Kind::Claude);
-    let harness = || crate::git_actions::pick_text_harness(preferred, chosen.clone());
+    let harness = || crate::git_actions::pick_text_harness(outside, preferred, chosen.clone());
     let paths = params["paths"]
         .as_array()
         .map(|paths| paths.iter().filter_map(Value::as_str).collect::<Vec<_>>())
@@ -1017,11 +1018,27 @@ mod tests {
         assert_eq!(status["canGenerate"], true);
 
         let cancel = Arc::new(AtomicBool::new(false));
-        git_action(root, &json!({ "action": "stageAll" }), None, cancel.clone()).unwrap();
+        git_action(
+            root,
+            &json!({ "action": "stageAll" }),
+            None,
+            None,
+            cancel.clone(),
+        )
+        .unwrap();
         assert_eq!(changes(root, None).unwrap()["files"][0]["staged"], true);
-        assert!(git_action(root, &json!({ "action": "nope" }), None, cancel).is_err());
+        assert!(git_action(root, &json!({ "action": "nope" }), None, None, cancel).is_err());
         let cancelled = Arc::new(AtomicBool::new(true));
-        assert!(git_action(root, &json!({ "action": "stageAll" }), None, cancelled).is_err());
+        assert!(
+            git_action(
+                root,
+                &json!({ "action": "stageAll" }),
+                None,
+                None,
+                cancelled
+            )
+            .is_err()
+        );
         assert!(resolve_root(root, Some("/not/a/worktree")).is_err());
         assert_eq!(worktrees(root).unwrap()["worktrees"], json!([]));
     }

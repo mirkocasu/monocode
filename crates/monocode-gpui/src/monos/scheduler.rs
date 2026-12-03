@@ -144,21 +144,15 @@ fn claim_habit(
     )
 }
 /// How a habit or heartbeat run reaches outside the app. Tests swap these so
-/// a run neither probes a provider's model catalog, nor starts a provider
-/// turn, nor asks the inbox providers.
+/// a run neither starts a provider turn nor asks the inbox providers.
 #[derive(Clone, Copy)]
 pub(super) struct RunHooks {
-    pub(super) models:
-        fn(Kind, &monocode_core::accounts::Profile) -> Vec<monocode_core::catalog::Model>,
     pub(super) dispatch: fn(&mut Conversation, &Message, &mut Context<Conversation>) -> bool,
     pub(super) inbox: fn(&Database, &Mono) -> InboxFetch,
 }
 impl Default for RunHooks {
     fn default() -> Self {
         Self {
-            models: |kind, account| {
-                monocode_core::catalog::models_for_blocking(kind, account).unwrap_or_default()
-            },
             dispatch: Conversation::mono_dispatch,
             inbox: fetch_inbox,
         }
@@ -1896,6 +1890,7 @@ impl Monos {
             .and_then(Kind::parse)
             .unwrap_or(Kind::Codex);
         let hooks = self.scheduler.run_hooks;
+        let outside = crate::outside::get(cx);
         let store = self.store.clone();
         let target = id.to_string();
         let habit_id = habit.clone();
@@ -1919,7 +1914,8 @@ impl Monos {
             if triage && inherited.usage_limit.is_none() {
                 // The catalog is cached for a few minutes; a miss keeps the Mono's model.
                 let models = Kind::parse(&provider)
-                    .map(|kind| (hooks.models)(kind, &inherited.account))
+                    .zip(outside)
+                    .and_then(|(kind, outside)| outside.models(kind, &inherited.account).ok())
                     .unwrap_or_default();
                 if let Some((model, effort)) =
                     heartbeat::model(&provider, inherited.model.as_deref(), &models)

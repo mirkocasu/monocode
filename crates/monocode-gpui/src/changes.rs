@@ -718,6 +718,7 @@ impl Changes {
             return;
         }
         let (preferred, chosen) = self.text_harness(cx);
+        let outside = crate::outside::get(cx);
         let cancel = Arc::new(AtomicBool::new(false));
         self.generate_cancel = Some(cancel.clone());
         self.busy = Some("generate".into());
@@ -725,7 +726,7 @@ impl Changes {
         let cwd = PathBuf::from(&self.cwd);
         let flag = cancel.clone();
         let work = cx.background_executor().spawn(async move {
-            let Some(harness) = pick_text_harness(preferred, chosen) else {
+            let Some(harness) = pick_text_harness(outside.as_deref(), preferred, chosen) else {
                 return Err("No provider CLI is installed to write a commit message.".to_owned());
             };
             generate_commit_message(harness, cwd, flag)
@@ -875,9 +876,13 @@ impl Changes {
         self.busy = Some("pr".into());
         cx.notify();
         let cwd = PathBuf::from(&self.cwd);
-        let work = cx
-            .background_executor()
-            .spawn(async move { create_pr_blocking(pick_text_harness(preferred, chosen), &cwd) });
+        let outside = crate::outside::get(cx);
+        let work = cx.background_executor().spawn(async move {
+            create_pr_blocking(
+                pick_text_harness(outside.as_deref(), preferred, chosen),
+                &cwd,
+            )
+        });
         cx.spawn_in(window, async move |this, cx| {
             let result = work.await;
             let _ = this.update_in(cx, |this, window, cx| {

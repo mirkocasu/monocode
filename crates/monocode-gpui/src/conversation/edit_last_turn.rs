@@ -241,7 +241,7 @@ impl Conversation {
             return true;
         }
         let kind = Kind::from_id(&self.summary.provider);
-        let Some(binary) = provider::resolve(kind) else {
+        let Some(binary) = crate::outside::get(cx).and_then(|outside| outside.binary(kind)) else {
             self.turn.set_status(format!(
                 "{} executable was not found; edited prompt preserved",
                 kind.label()
@@ -404,6 +404,43 @@ mod tests {
                 transcript.rows
             );
         });
+    }
+    #[gpui::test]
+    fn an_edited_prompt_is_preserved_when_the_seam_has_no_provider(cx: &mut TestAppContext) {
+        let fake = std::sync::Arc::new(crate::outside::fake::Fake {
+            missing: vec![monocode_core::provider::Kind::Codex],
+            ..Default::default()
+        });
+        cx.update(|cx| crate::outside::install(fake.clone(), cx));
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let mut session = store.create("codex", "/project").unwrap();
+        store.provider_id(session.id, "thread").unwrap();
+        session.provider_id = Some("thread".into());
+        let mut transcript = Transcript::default();
+        transcript.begin(RowRole::User);
+        transcript.append("Original");
+        transcript.begin(RowRole::Assistant);
+        transcript.append("Answer");
+        store.write_rows(session.id, 0, &transcript.rows).unwrap();
+        let edit = store
+            .prepare_edit_last_turn(session.id, &transcript.rows, Some("turn"))
+            .unwrap();
+        let chat = cx.new(|cx| Conversation::new(session, Database::new(store), cx));
+        chat.update(cx, |chat, cx| {
+            chat.turn.set_loaded(true);
+            chat.transcript
+                .update(cx, |view, cx| view.patch(0, transcript.rows.clone(), cx));
+            chat.composer
+                .input()
+                .update(cx, |input, cx| input.set_text("Edited".into(), cx));
+            chat.editing_last_turn.prepared = Some(edit);
+            assert!(chat.submit_edited(cx));
+            assert_eq!(
+                chat.turn.status(),
+                "Codex executable was not found; edited prompt preserved"
+            );
+        });
+        assert_eq!(fake.asked("binary"), 1);
     }
     #[gpui::test]
     fn newer_composer_and_saved_draft_survive_interrupted_edit_recovery(cx: &mut TestAppContext) {

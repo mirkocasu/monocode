@@ -175,6 +175,7 @@ impl Conversation {
         self.composer
             .completion()
             .update(cx, |completion, cx| completion.dismiss(cx));
+        let outside = crate::outside::get(cx);
         let work = cx.background_executor().spawn(async move {
             let mut commands = None;
             let cancelled = cancel.clone();
@@ -186,7 +187,9 @@ impl Conversation {
                     }
                     db.write_rows(session, compact_start, &compact_rows)?;
                 }
-                let binary = provider::resolve(kind).ok_or_else(|| kind.unavailable_hint())?;
+                let binary = outside
+                    .and_then(|outside| outside.binary(kind))
+                    .ok_or_else(|| kind.unavailable_hint())?;
                 let request = Request {
                     owner: None,
                     kind,
@@ -382,10 +385,13 @@ mod tests {
         let state = |view: &Conversation, cx: &gpui::App| {
             tool_call(view.transcript.read(cx).source_rows(), 0).map(|call| call.state)
         };
-        monocode_core::cli::configure(&std::collections::HashMap::from([(
-            "codex".to_owned(),
-            "/nonexistent/codex".to_owned(),
-        )]));
+        let fake = std::sync::Arc::new(crate::outside::fake::Fake {
+            missing: vec![monocode_core::provider::Kind::Codex],
+            ..Default::default()
+        });
+        window
+            .update(visual, |_, _, cx| crate::outside::install(fake.clone(), cx))
+            .unwrap();
         window
             .update(visual, |view, _, cx| {
                 view.compact_context(cx);
@@ -394,7 +400,7 @@ mod tests {
             })
             .unwrap();
         visual.run_until_parked();
-        monocode_core::cli::configure(&std::collections::HashMap::new());
+        assert_eq!(fake.asked("binary"), 1);
         window
             .update(visual, |view, _, cx| {
                 assert_eq!(state(view, cx), Some(ToolState::Failed));

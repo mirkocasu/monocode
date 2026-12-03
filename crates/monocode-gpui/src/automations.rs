@@ -724,9 +724,12 @@ impl Automations {
         let profile = crate::accounts::get(cx)
             .map(|a| a.read(cx).selected(kind, &editor.draft.cwd))
             .unwrap_or_default();
-        let work = cx
-            .background_executor()
-            .spawn(async move { monocode_core::catalog::models_for_blocking(kind, &profile) });
+        let outside = crate::outside::get(cx);
+        let work = cx.background_executor().spawn(async move {
+            outside
+                .ok_or_else(|| "Models are unavailable".to_owned())?
+                .models(kind, &profile)
+        });
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
@@ -1350,6 +1353,50 @@ mod tests {
                         .is_some_and(|error| error.starts_with("Session folders could not be read"))
                 );
             })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn the_editor_takes_a_models_controls_from_the_seam(cx: &mut TestAppContext) {
+        let fake = std::sync::Arc::new(crate::outside::fake::Fake {
+            models: vec![monocode_core::catalog::Model {
+                alias_target: None,
+                id: "fake-model".into(),
+                name: "Fake".into(),
+                efforts: vec!["low".into(), "high".into()],
+                default_effort: Some("high".into()),
+                fast: false,
+                thinking: false,
+                default: true,
+                tiers: vec![],
+                controls: vec![],
+            }],
+            ..Default::default()
+        });
+        cx.update(|cx| crate::outside::install(fake.clone(), cx));
+        let (window, saved) = open(cx);
+        window
+            .update(cx, |view, _, cx| view.select(saved[0].id.clone(), cx))
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, _| {
+                assert_eq!(view.model_controls.len(), 1);
+                assert_eq!(view.model_controls[0].current, "high");
+            })
+            .unwrap();
+        assert_eq!(fake.asked("models"), 1);
+    }
+
+    #[gpui::test]
+    fn the_editor_has_no_model_controls_without_a_seam(cx: &mut TestAppContext) {
+        let (window, saved) = open(cx);
+        window
+            .update(cx, |view, _, cx| view.select(saved[0].id.clone(), cx))
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, _| assert!(view.model_controls.is_empty()))
             .unwrap();
     }
 

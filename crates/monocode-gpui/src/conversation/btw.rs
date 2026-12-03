@@ -781,6 +781,7 @@ impl Btw {
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel.insert(id.clone(), cancel.clone());
         let store = self.store.clone();
+        let outside = crate::outside::get(cx);
         let (tx, rx) = async_channel::bounded(16);
         cx.background_executor().spawn(async move {
             let result = (|| {
@@ -792,7 +793,7 @@ impl Btw {
                     let data_dir = store.data_dir().map(std::path::Path::to_path_buf);
                     settings.account.attach_root(data_dir.as_deref());
                 }
-                let binary = provider::resolve(provider).ok_or_else(|| provider.unavailable_hint())?;
+                let binary = outside.and_then(|outside| outside.binary(provider)).ok_or_else(|| provider.unavailable_hint())?;
                 provider::run(Request { kind:provider, binary, cwd:cwd.into(), prompt, provider_id:None, model, settings, turn, owner:None }, cancel.clone(), |events| {
                     for event in events {
                         match event {
@@ -2142,6 +2143,46 @@ mod tests {
             .filter(|row| row.role == RowRole::Assistant)
             .map(|row| row.text.as_str())
             .collect()
+    }
+
+    #[gpui::test]
+    fn a_side_question_asks_the_seam_for_its_provider(cx: &mut TestAppContext) {
+        let fake = Arc::new(crate::outside::fake::Fake {
+            missing: vec![Kind::Codex],
+            ..Default::default()
+        });
+        cx.update(|cx| crate::outside::install(fake.clone(), cx));
+        let btw = new_sheet(cx);
+        btw.update(cx, |btw, cx| {
+            btw.new_thread(cx);
+            btw.run(cx);
+        });
+        cx.run_until_parked();
+        btw.read_with(cx, |btw, _| {
+            let thread = btw.active().unwrap();
+            assert_eq!(
+                thread.error.as_deref(),
+                Some(Kind::Codex.unavailable_hint().as_str())
+            );
+        });
+        assert_eq!(fake.asked("binary"), 1);
+    }
+
+    #[gpui::test]
+    fn a_side_question_without_a_seam_finds_no_provider(cx: &mut TestAppContext) {
+        let btw = new_sheet(cx);
+        btw.update(cx, |btw, cx| {
+            btw.new_thread(cx);
+            btw.run(cx);
+        });
+        cx.run_until_parked();
+        btw.read_with(cx, |btw, _| {
+            let thread = btw.active().unwrap();
+            assert_eq!(
+                thread.error.as_deref(),
+                Some(Kind::Codex.unavailable_hint().as_str())
+            );
+        });
     }
 
     #[gpui::test]

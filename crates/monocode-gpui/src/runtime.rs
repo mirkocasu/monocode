@@ -79,7 +79,7 @@ pub(crate) fn run_turn(
     store: Database,
     cancel: Arc<AtomicBool>,
     tx: async_channel::Sender<Update>,
-    resolve_binary: impl FnOnce(Kind) -> Option<std::path::PathBuf>,
+    resolve_binary: impl Fn(Kind) -> Option<std::path::PathBuf>,
 ) {
     run_turn_using(
         TurnInput {
@@ -102,7 +102,7 @@ fn run_turn_using(
     store: Database,
     cancel: Arc<AtomicBool>,
     tx: async_channel::Sender<Update>,
-    resolve_binary: impl FnOnce(Kind) -> Option<std::path::PathBuf>,
+    resolve_binary: impl Fn(Kind) -> Option<std::path::PathBuf>,
 ) {
     let TurnInput {
         summary,
@@ -272,6 +272,7 @@ fn run_turn_using(
                 &transcript.rows[..turn_start],
                 root,
                 cancel.clone(),
+                &resolve_binary,
             );
             transfer.state = if cancel.load(Ordering::Relaxed) {
                 monocode_core::tool::ToolState::Cancelled

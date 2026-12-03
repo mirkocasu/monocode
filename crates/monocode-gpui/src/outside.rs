@@ -9,9 +9,11 @@ use monocode_core::{
     catalog::{self, Model, RemoteCatalog},
     git::{Snapshot, naming},
     github_star::{self, StarStatus},
-    provider::{self, Kind},
+    mcp::{self, McpConnection},
+    provider::{self, Kind, NativeCommand, Request},
     session_groups::{self, WorkItem},
     session_title::{self, GeneratedTitle, TextModel, WorkItemHint},
+    skills::{self, DiscoveredSkill},
 };
 use std::{
     path::{Path, PathBuf},
@@ -23,6 +25,20 @@ pub(crate) trait Outside: Send + Sync {
     fn remote_models(&self, project: &str, kind: Kind) -> Result<Vec<Model>, String>;
     fn remote_catalog(&self, project: &str) -> Result<RemoteCatalog, String>;
     fn binary(&self, kind: Kind) -> Option<PathBuf>;
+    fn skills(&self, cwd: &str, disabled: Option<Vec<String>>) -> Vec<DiscoveredSkill>;
+    fn mcp_discover(
+        &self,
+        cwd: &str,
+        accounts: &mcp::Accounts,
+    ) -> Result<Vec<McpConnection>, String>;
+    /// The slash commands a Pi-family provider offers; empty when its binary is
+    /// not installed.
+    fn commands(
+        &self,
+        kind: Kind,
+        cwd: &Path,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<Vec<NativeCommand>, String>;
     fn title(
         &self,
         text: TextModel,
@@ -57,6 +73,40 @@ impl Outside for Live {
     }
     fn binary(&self, kind: Kind) -> Option<PathBuf> {
         provider::resolve(kind)
+    }
+    fn skills(&self, cwd: &str, disabled: Option<Vec<String>>) -> Vec<DiscoveredSkill> {
+        skills::list_skills(cwd.into(), disabled).unwrap_or_default()
+    }
+    fn mcp_discover(
+        &self,
+        cwd: &str,
+        accounts: &mcp::Accounts,
+    ) -> Result<Vec<McpConnection>, String> {
+        mcp::discover(cwd, accounts)
+    }
+    fn commands(
+        &self,
+        kind: Kind,
+        cwd: &Path,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<Vec<NativeCommand>, String> {
+        let Some(binary) = provider::resolve(kind) else {
+            return Ok(Vec::new());
+        };
+        provider::discover_commands(
+            Request {
+                owner: None,
+                kind,
+                binary,
+                cwd: cwd.into(),
+                prompt: String::new(),
+                provider_id: None,
+                model: None,
+                settings: Default::default(),
+                turn: Default::default(),
+            },
+            cancel,
+        )
     }
     fn title(
         &self,
@@ -131,10 +181,29 @@ pub(crate) mod fake {
         pub work_item: Option<WorkItem>,
         pub branch: Option<String>,
         pub missing: Vec<Kind>,
+        pub skills: Vec<DiscoveredSkill>,
+        pub commands: Vec<NativeCommand>,
+        /// The seam methods asked so far, in order.
+        pub asked: std::sync::Mutex<Vec<&'static str>>,
+    }
+
+    impl Fake {
+        pub(crate) fn asked(&self, method: &str) -> usize {
+            self.asked
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|asked| **asked == method)
+                .count()
+        }
+        fn ask(&self, method: &'static str) {
+            self.asked.lock().unwrap().push(method);
+        }
     }
 
     impl Outside for Fake {
         fn models(&self, _: Kind, _: &Profile) -> Result<Vec<Model>, String> {
+            self.ask("models");
             Ok(self.models.clone())
         }
         fn remote_models(&self, _: &str, _: Kind) -> Result<Vec<Model>, String> {
@@ -144,7 +213,25 @@ pub(crate) mod fake {
             Err("no remote host".into())
         }
         fn binary(&self, kind: Kind) -> Option<PathBuf> {
+            self.ask("binary");
             (!self.missing.contains(&kind)).then(|| PathBuf::from("/fake").join(kind.id()))
+        }
+        fn skills(&self, _: &str, _: Option<Vec<String>>) -> Vec<DiscoveredSkill> {
+            self.ask("skills");
+            self.skills.clone()
+        }
+        fn mcp_discover(&self, _: &str, _: &mcp::Accounts) -> Result<Vec<McpConnection>, String> {
+            self.ask("mcp_discover");
+            Ok(Vec::new())
+        }
+        fn commands(
+            &self,
+            _: Kind,
+            _: &Path,
+            _: Arc<AtomicBool>,
+        ) -> Result<Vec<NativeCommand>, String> {
+            self.ask("commands");
+            Ok(self.commands.clone())
         }
         fn title(
             &self,
