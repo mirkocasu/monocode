@@ -653,7 +653,7 @@ mod tests {
     }
 
     #[gpui::test]
-    #[should_panic]
+    #[should_panic(expected = "image_memory::Caches")]
     fn an_image_drawn_before_the_caches_are_installed_is_a_setup_error(cx: &mut TestAppContext) {
         let scratch = crate::shell::scratch_dir::ScratchDir::new("image-memory");
         let path = png_file(&scratch, 8, 8);
