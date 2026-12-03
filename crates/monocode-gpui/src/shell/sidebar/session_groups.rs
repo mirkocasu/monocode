@@ -6,7 +6,6 @@ use crate::{
     input,
     popover::{Anchor, MenuAction, MenuItem, popover},
     shell::{MenuTarget, Shell},
-    store::{Database, locked},
     ui::AnchorSlot,
 };
 use chrono::{Local, NaiveDateTime, TimeZone};
@@ -374,25 +373,29 @@ impl Shell {
         cx: &mut Context<Self>,
         write: impl FnOnce(&mut monocode_core::store::Store) -> Result<(), String> + Send + 'static,
     ) {
-        self.chained_write(what, cx, move |store| write(&mut *locked(&store)?));
+        let task = self.store.write(cx, write);
+        self.report_write_failure(what, task, cx);
     }
-    /// A write that may be a host's to make: it takes the store only for the
-    /// local half, never across the call to the host.
+    /// A write of the sessions `ids` that may be a host's to make: it takes the
+    /// store only for the local half, never across the call to the host.
     pub(in crate::shell) fn remote_write(
         &mut self,
         what: &'static str,
+        ids: &[i64],
         cx: &mut Context<Self>,
         write: impl FnOnce(&RemoteSessions) -> Result<(), String> + Send + 'static,
     ) {
-        self.chained_write(what, cx, move |store| write(&store.remote()));
+        let task = self
+            .store
+            .write_sessions_db(cx, ids, move |store| write(&store.remote()));
+        self.report_write_failure(what, task, cx);
     }
-    fn chained_write(
+    fn report_write_failure(
         &mut self,
         what: &'static str,
+        task: gpui::Task<Result<(), String>>,
         cx: &mut Context<Self>,
-        write: impl FnOnce(Database) -> Result<(), String> + Send + 'static,
     ) {
-        let task = self.store.write_db(cx, write);
         cx.spawn(async move |this, cx| {
             if let Err(error) = task.await {
                 let _ = this.update(cx, |this, cx| {
@@ -655,7 +658,10 @@ impl Shell {
                         view.update(cx, |s, _| s.set_pinned(pinned));
                     }
                 }
-                self.remote_write("pin the session", cx, move |s| s.set_pinned(&ids, pinned));
+                let sessions = ids.clone();
+                self.remote_write("pin the session", &sessions, cx, move |s| {
+                    s.set_pinned(&ids, pinned)
+                });
                 self.invalidate_chrome(cx);
             }
             "rename" => self.start_rename(RenameTarget::Session(id), window, cx),
@@ -896,7 +902,7 @@ impl Shell {
             return;
         }
         self.invalidate_chrome(cx);
-        let task = self.store.write_db(cx, move |store| {
+        let task = self.store.write_sessions_db(cx, &[id], move |store| {
             let recordings = store.remote().delete(id)?;
             recordings.forget();
             Ok(())
@@ -1048,7 +1054,7 @@ impl Shell {
                                 s.rename(name.clone(), cx);
                             });
                         }
-                        self.remote_write("rename the session", cx, move |s| {
+                        self.remote_write("rename the session", &[id], cx, move |s| {
                             s.set_title(id, &name)
                         });
                     }
@@ -1845,7 +1851,7 @@ impl Shell {
         {
             self.ensure_linked_polling(cx);
         }
-        self.remote_write("link the session", cx, move |s| {
+        self.remote_write("link the session", &[id], cx, move |s| {
             s.set_work_item(id, item.as_ref())
         });
         self.invalidate_chrome(cx);

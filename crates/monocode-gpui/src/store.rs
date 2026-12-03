@@ -1,13 +1,14 @@
-//! GPUI handle over `monocode_core::store::Store`: serializes UI-initiated
-//! writes on a background queue, serves main-thread lookups from `ReadCache`,
-//! and keeps file-backed reads and search off the writer mutex.
+//! GPUI handle over `monocode_core::store::Store`: orders UI-initiated writes
+//! on background queues (one per session, plus one for the rest), serves
+//! main-thread lookups from `ReadCache`, and keeps file-backed reads and
+//! search off the writer mutex.
 use monocode_core::{
     desktop_preferences::DesktopPreferences,
     search::Hit,
     store::{ReadCache, Store, thread_folder_session_id, threads_root_for},
 };
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, atomic::AtomicBool},
 };
@@ -20,7 +21,7 @@ pub(crate) struct Database {
 struct DatabaseInner {
     store: Arc<Mutex<Store>>,
     read_cache: Arc<ReadCache>,
-    writer: Mutex<Option<async_channel::Receiver<()>>>,
+    writes: Mutex<WriteQueue>,
     search_reader: Mutex<Option<Store>>,
     read_store: Mutex<Option<Store>>,
     path: PathBuf,
@@ -85,7 +86,7 @@ impl Database {
             inner: Arc::new(DatabaseInner {
                 store: Arc::new(Mutex::new(store)),
                 read_cache,
-                writer: Mutex::new(None),
+                writes: Mutex::default(),
                 search_reader: Mutex::new(None),
                 read_store: Mutex::new(None),
                 path,
@@ -127,57 +128,70 @@ impl Database {
         self.inner.read_cache.apply_notes_to_turn(text)
     }
 
-    /// Runs a store mutation on the serialized background writer queue, so
-    /// UI-initiated writes preserve order without blocking the UI thread.
+    /// Runs a store mutation that names no session on the background writer,
+    /// after the other such writes queued before it, without blocking the UI
+    /// thread.
     pub(crate) fn write<T: Send + 'static>(
         &self,
         cx: &gpui::App,
         op: impl FnOnce(&mut Store) -> Result<T, String> + Send + 'static,
     ) -> gpui::Task<Result<T, String>> {
-        self.write_db(cx, move |db| op(&mut *locked(&db)?))
+        self.queue(cx, &[], move |db| op(&mut *locked(&db)?))
     }
 
-    /// Runs a multi-step write (such as `RemoteSessions` operations that drop the
-    /// store lock around network I/O) in FIFO order behind prior queued writes.
-    pub(crate) fn write_db<T: Send + 'static>(
+    /// Runs a mutation of one session's data after that session's earlier
+    /// writes and the session-less writes queued before it. Other sessions'
+    /// writes, such as a slow round trip to a host, do not hold it up.
+    pub(crate) fn write_session<T: Send + 'static>(
         &self,
         cx: &gpui::App,
+        id: i64,
+        op: impl FnOnce(&mut Store) -> Result<T, String> + Send + 'static,
+    ) -> gpui::Task<Result<T, String>> {
+        self.queue(cx, &[id], move |db| op(&mut *locked(&db)?))
+    }
+
+    /// Like `write_session` for every session in `ids`, for multi-step writes
+    /// such as `RemoteSessions` operations that drop the store lock around
+    /// network I/O.
+    pub(crate) fn write_sessions_db<T: Send + 'static>(
+        &self,
+        cx: &gpui::App,
+        ids: &[i64],
+        op: impl FnOnce(Database) -> Result<T, String> + Send + 'static,
+    ) -> gpui::Task<Result<T, String>> {
+        self.queue(cx, ids, op)
+    }
+
+    fn queue<T: Send + 'static>(
+        &self,
+        cx: &gpui::App,
+        ids: &[i64],
         op: impl FnOnce(Database) -> Result<T, String> + Send + 'static,
     ) -> gpui::Task<Result<T, String>> {
         let db = self.clone();
-        let (done_tx, done_rx) = async_channel::bounded::<()>(1);
-        let prev = self
-            .inner
-            .writer
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .replace(done_rx);
+        let (after, done) = self.writes().push(ids);
         cx.background_executor().spawn(async move {
-            if let Some(prev) = prev {
-                let _ = prev.recv().await;
-            }
+            after.wait().await;
             let result = op(db);
-            drop(done_tx);
+            drop(done);
             result
         })
     }
 
     /// Resolves once all writes currently queued on this database have finished.
     pub(crate) fn flush_writes(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
-        let prev = self.pending_write();
-        async move {
-            if let Some(prev) = prev {
-                let _ = prev.recv().await;
-            }
-        }
+        self.writes().all().wait()
     }
 
-    pub(crate) fn pending_write(&self) -> Option<async_channel::Receiver<()>> {
-        self.inner
-            .writer
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+    /// The queued writes a turn of session `id` must see land before it
+    /// starts: the session's own and the session-less ones.
+    pub(crate) fn pending_session_writes(&self, id: i64) -> PendingWrites {
+        self.writes().before(&[id])
+    }
+
+    fn writes(&self) -> MutexGuard<'_, WriteQueue> {
+        self.inner.writes.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub(crate) fn app_start_session(
@@ -279,6 +293,84 @@ impl Database {
     pub(crate) fn lock(&self) -> std::sync::LockResult<MutexGuard<'_, Store>> {
         self.inner.store.lock()
     }
+
+    /// Stands for a write of `ids` (session-less when empty) that is still
+    /// running, such as a host that has not answered yet, until the returned
+    /// sender is dropped.
+    #[cfg(test)]
+    pub(crate) fn hold_writes(&self, ids: &[i64]) -> async_channel::Sender<()> {
+        self.writes().push(ids).1
+    }
+}
+
+/// The tails of the write queues: each entry closes when its write finishes.
+/// A write waits for the tail of every session it names and for the
+/// session-less tail, then becomes the new tail of each.
+#[derive(Default)]
+struct WriteQueue {
+    shared: Option<async_channel::Receiver<()>>,
+    sessions: HashMap<i64, async_channel::Receiver<()>>,
+}
+
+impl WriteQueue {
+    fn push(&mut self, ids: &[i64]) -> (PendingWrites, async_channel::Sender<()>) {
+        let after = self.before(ids);
+        let (done, tail) = async_channel::bounded(1);
+        if ids.is_empty() {
+            self.shared = Some(tail);
+        } else {
+            for &id in ids {
+                self.sessions.insert(id, tail.clone());
+            }
+        }
+        (after, done)
+    }
+
+    fn before(&mut self, ids: &[i64]) -> PendingWrites {
+        self.prune();
+        let mut tails: Vec<_> = self.shared.iter().cloned().collect();
+        for id in ids {
+            if let Some(tail) = self.sessions.get(id)
+                && !tails.iter().any(|known| known.same_channel(tail))
+            {
+                tails.push(tail.clone());
+            }
+        }
+        PendingWrites(tails)
+    }
+
+    fn all(&mut self) -> PendingWrites {
+        self.prune();
+        PendingWrites(
+            self.shared
+                .iter()
+                .chain(self.sessions.values())
+                .cloned()
+                .collect(),
+        )
+    }
+
+    fn prune(&mut self) {
+        if self.shared.as_ref().is_some_and(|tail| tail.is_closed()) {
+            self.shared = None;
+        }
+        self.sessions.retain(|_, tail| !tail.is_closed());
+    }
+}
+
+/// Writes queued before some point that have not finished yet.
+pub(crate) struct PendingWrites(Vec<async_channel::Receiver<()>>);
+
+impl PendingWrites {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) async fn wait(self) {
+        for tail in self.0 {
+            let _ = tail.recv().await;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -317,6 +409,85 @@ mod tests {
             locked(&db).unwrap().setting("fifo-key").unwrap().as_deref(),
             Some("3")
         );
+    }
+
+    #[gpui::test]
+    fn a_session_write_waits_only_for_its_own_session_and_earlier_shared_writes(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let db = Database::new(Store::open(Path::new(":memory:")).unwrap());
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let record = |name: &'static str| {
+            let order = order.clone();
+            move |_: &mut Store| {
+                order.lock().unwrap().push(name);
+                Ok(())
+            }
+        };
+        let slow_host = db.hold_writes(&[1]);
+        cx.update(|cx| {
+            db.write_session(cx, 1, record("a1")).detach();
+            db.write_session(cx, 2, record("b1")).detach();
+            db.write(cx, record("shared")).detach();
+            db.write_session(cx, 1, record("a2")).detach();
+        });
+        cx.run_until_parked();
+        assert_eq!(*order.lock().unwrap(), vec!["b1", "shared"]);
+        assert!(db.pending_session_writes(2).is_empty());
+        assert!(!db.pending_session_writes(1).is_empty());
+
+        let shared_host = db.hold_writes(&[]);
+        cx.update(|cx| db.write_session(cx, 2, record("b2")).detach());
+        cx.run_until_parked();
+        assert_eq!(*order.lock().unwrap(), vec!["b1", "shared"]);
+        assert!(!db.pending_session_writes(2).is_empty());
+
+        drop(shared_host);
+        cx.run_until_parked();
+        assert_eq!(*order.lock().unwrap(), vec!["b1", "shared", "b2"]);
+
+        drop(slow_host);
+        cx.run_until_parked();
+        assert_eq!(
+            *order.lock().unwrap(),
+            vec!["b1", "shared", "b2", "a1", "a2"]
+        );
+        assert!(db.pending_session_writes(1).is_empty());
+    }
+
+    #[gpui::test]
+    fn a_write_of_several_sessions_waits_for_each(cx: &mut gpui::TestAppContext) {
+        let db = Database::new(Store::open(Path::new(":memory:")).unwrap());
+        let ran = Arc::new(AtomicBool::new(false));
+        let slow_host = db.hold_writes(&[1]);
+        cx.update(|cx| {
+            let ran = ran.clone();
+            db.write_sessions_db(cx, &[2, 1, 2], move |_| {
+                ran.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            })
+            .detach();
+        });
+        cx.run_until_parked();
+        assert!(!ran.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!db.pending_session_writes(2).is_empty());
+        drop(slow_host);
+        cx.run_until_parked();
+        assert!(ran.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(db.pending_session_writes(2).is_empty());
+    }
+
+    #[gpui::test]
+    fn finished_writes_leave_no_queue_entries_behind(cx: &mut gpui::TestAppContext) {
+        let db = Database::new(Store::open(Path::new(":memory:")).unwrap());
+        cx.update(|cx| {
+            for id in 0..100 {
+                db.write_session(cx, id, |_| Ok(())).detach();
+            }
+        });
+        cx.run_until_parked();
+        cx.update(|cx| db.write(cx, |_| Ok(())).detach());
+        assert_eq!(db.writes().sessions.len(), 0);
     }
 
     #[test]

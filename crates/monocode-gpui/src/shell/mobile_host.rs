@@ -1801,7 +1801,9 @@ impl Shell {
                 if let Some(view) = self.sessions.view(id).cloned() {
                     view.update(cx, |v, cx| v.rename(title.clone(), cx));
                 }
-                self.remote_write("rename the session", cx, move |s| s.set_title(id, &title));
+                self.remote_write("rename the session", &[id], cx, move |s| {
+                    s.set_title(id, &title)
+                });
                 self.invalidate_chrome(cx);
                 cx.notify();
                 Ok(reply)
