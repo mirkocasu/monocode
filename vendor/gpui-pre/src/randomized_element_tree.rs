@@ -1645,23 +1645,38 @@ mod tests {
             .expect("randomized tree window should remain open until the case completes");
     }
 
-    #[gpui::property_test(config = ProptestConfig {
+    // `#[gpui::property_test]` hands the released proptest macro a string
+    // `proptest_path`, which it rejects, so the harness is spelled out here.
+    #[proptest::property_test(config = ProptestConfig {
         cases: 4,
         ..Default::default()
     })]
-    fn randomized_element_tree_matches_full_render(cx: &mut TestAppContext, seed: u64) {
-        for topology in 0..4 {
-            let topology_seed = (seed & !3) | topology;
-            let config = RandomizedElementTreeConfig::new(topology_seed, ELEMENT_COUNT)
-                .with_entity_density(0.2)
-                .with_handler_density(0.2);
-            run_render_equivalence_case(cx, config);
-        }
-        run_render_equivalence_case(
-            cx,
-            RandomizedElementTreeConfig::new(seed, 0)
-                .with_entity_density(0.2)
-                .with_handler_density(0.2),
+    fn randomized_element_tree_matches_full_render(seed: u64) {
+        crate::run_test_once(
+            seed,
+            Box::new(move |dispatcher| {
+                let mut cx = TestAppContext::build(
+                    dispatcher.clone(),
+                    Some("randomized_element_tree_matches_full_render"),
+                );
+                for topology in 0..4 {
+                    let topology_seed = (seed & !3) | topology;
+                    let config = RandomizedElementTreeConfig::new(topology_seed, ELEMENT_COUNT)
+                        .with_entity_density(0.2)
+                        .with_handler_density(0.2);
+                    run_render_equivalence_case(&mut cx, config);
+                }
+                run_render_equivalence_case(
+                    &mut cx,
+                    RandomizedElementTreeConfig::new(seed, 0)
+                        .with_entity_density(0.2)
+                        .with_handler_density(0.2),
+                );
+                dispatcher.run_until_parked();
+                cx.executor().forbid_parking();
+                cx.quit();
+                dispatcher.run_until_parked();
+            }),
         );
     }
 
