@@ -57,6 +57,8 @@ impl Conversation {
         let needed_approval = this.needs_approval();
         let incoming_notification_input =
             !stopping && (!update.approvals.is_empty() || !update.questions.is_empty());
+        let resolved_notification_input =
+            !update.approvals_resolved.is_empty() || !update.questions_resolved.is_empty();
         let mono_queue_changed = this.mono.is_active()
             && (update.turn_ready
                 || update.delivered.is_some()
@@ -194,7 +196,6 @@ impl Conversation {
                 {
                     return;
                 }
-                let before = this.needs_approval();
                 let decision = reply
                     .answers
                     .clone()
@@ -216,9 +217,7 @@ impl Conversation {
                     this.turn.release_question_overlay(card, cx);
                 }
                 this.turn.set_status(this.turn_status());
-                if before != this.needs_approval() {
-                    cx.emit(SessionChanged::Marks);
-                }
+                cx.emit(SessionChanged::Marks);
                 cx.notify();
             });
             let keep_open = cx.subscribe(
@@ -293,6 +292,7 @@ impl Conversation {
             this.mono_flush_external(cx);
             cx.emit(SessionChanged::Busy);
         } else if incoming_notification_input
+            || resolved_notification_input
             || mono_queue_changed
             || needed_approval != this.needs_approval()
         {

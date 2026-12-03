@@ -342,6 +342,86 @@ fn question() -> monocode_core::agent::Question {
     }
 }
 
+fn marks_seen(
+    cx: &mut TestAppContext,
+    view: &gpui::Entity<Conversation>,
+) -> (Arc<Mutex<usize>>, gpui::Subscription) {
+    let marks = Arc::new(Mutex::new(0));
+    let count = marks.clone();
+    let subscription = cx.update(|cx| {
+        cx.subscribe(view, move |_, event: &SessionChanged, _| {
+            if matches!(event, SessionChanged::Marks) {
+                *count.lock().unwrap() += 1;
+            }
+        })
+    });
+    (marks, subscription)
+}
+
+#[gpui::test]
+fn a_request_resolved_by_the_host_tells_observers_even_when_another_waits(cx: &mut TestAppContext) {
+    let window = conversation(cx);
+    let view = window.root(cx).unwrap();
+    let (marks, _subscription) = marks_seen(cx, &view);
+    let approval = |id: &str| monocode_core::agent::Approval {
+        id: id.into(),
+        title: id.into(),
+        detail: String::new(),
+        can_remember: false,
+    };
+    window
+        .update(cx, |view, _, cx| {
+            view.turn.set_busy(true);
+            view.turn.push_approval(approval("first"));
+            view.turn.push_approval(approval("second"));
+            let mut run = run_of(view);
+            let update = Update {
+                approvals_resolved: vec!["second".into()],
+                ..Update::status("Working…")
+            };
+            view.apply_update(update, &mut run, cx);
+            assert_eq!(view.turn.approvals().len(), 1);
+        })
+        .unwrap();
+    assert_eq!(*marks.lock().unwrap(), 1);
+}
+
+#[gpui::test]
+fn answering_one_of_two_questions_tells_observers(cx: &mut TestAppContext) {
+    let window = conversation(cx);
+    let view = window.root(cx).unwrap();
+    let (marks, _subscription) = marks_seen(cx, &view);
+    let (controls, _decisions) = std::sync::mpsc::channel();
+    window
+        .update(cx, |view, _, cx| {
+            view.turn.set_busy(true);
+            view.turn.set_controls(controls);
+            let mut run = run_of(view);
+            let mut second = question();
+            second.id = "second".into();
+            let update = Update {
+                questions: vec![question(), second],
+                ..Update::status("Working…")
+            };
+            view.apply_update(update, &mut run, cx);
+        })
+        .unwrap();
+    let before = *marks.lock().unwrap();
+    let front = window
+        .update(cx, |view, _, _| view.turn.front_question().unwrap().clone())
+        .unwrap();
+    front.update(cx, |_, cx| {
+        cx.emit(crate::questions::Answered {
+            id: "q".into(),
+            answers: None,
+        })
+    });
+    assert_eq!(*marks.lock().unwrap(), before + 1);
+    window
+        .update(cx, |view, _, _| assert_eq!(view.turn.questions().len(), 1))
+        .unwrap();
+}
+
 #[gpui::test]
 fn composer_modes_exclude_each_other(cx: &mut TestAppContext) {
     use input::Command::{Draft, Operator, Orchestrator, Plan};
