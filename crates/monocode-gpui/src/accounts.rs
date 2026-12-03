@@ -11,7 +11,7 @@ use gpui::{
     App, Context, Entity, EventEmitter, Focusable, Global, Subscription, Window, prelude::*,
 };
 use monocode_core::{
-    accounts::{self, Account, AuthAction, Book, Profile},
+    accounts::{self, Account, Book, Profile},
     provider::Kind,
     usage::{self, FetchError, Snapshot},
 };
@@ -1042,8 +1042,14 @@ impl AccountData {
             error: None,
             adding,
         });
+        // Without the outside world (unit tests) the sign-in stays waiting, as it
+        // would while the browser flow is open.
+        let Some(outside) = crate::outside::get(cx) else {
+            cx.notify();
+            return true;
+        };
         let work = cx.background_executor().spawn(async move {
-            let result = accounts::authenticate(kind, &profile, AuthAction::SignIn, cancel);
+            let result = outside.sign_in(kind, &profile, cancel);
             monocode_core::catalog::invalidate(kind, &profile);
             result
         });
