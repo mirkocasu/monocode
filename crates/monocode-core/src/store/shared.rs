@@ -1302,7 +1302,7 @@ impl Store {
                 .snapshots
                 .borrow_mut()
                 .insert(id, HistoryRevision(digest.finalize().into()));
-            before = self.history_cursor(id)?;
+            before = self.history_cursor(id).ok().flatten();
         } else {
             let raw: String = sql(self.conn.query_row(
                 "SELECT blocks_json FROM sessions WHERE id=?1",
@@ -1353,12 +1353,16 @@ impl Store {
             &blob_blocks,
             draft_hint.as_ref().map(|(at, b)| (*at, b)),
         )?;
-        let mut settings = self.agent_settings(id)?;
+        // Sidecars are best-effort: a bad one must not hide the history.
+        let mut settings = self.agent_settings(id).unwrap_or_else(|error| {
+            eprintln!("Cannot read the settings of session {id}: {error}");
+            None
+        });
         if let Some(settings) = settings.as_mut() {
             settings.operator_enabled |= operator;
         }
-        let context = self.context_usage(id)?;
-        let _ = self.edit_recovery_reason(id)?;
+        let context = self.context_usage(id).ok().flatten();
+        let _ = self.edit_recovery_reason(id);
         let edits = if include_edits {
             self.restored_session_edits(id, &rows)?
         } else {

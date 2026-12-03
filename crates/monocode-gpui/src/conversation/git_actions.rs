@@ -128,12 +128,16 @@ impl Conversation {
         if !work.paths.is_empty() {
             // Every path read is saved, even one the review or the opened
             // window already showed: only the saved set outlives the window.
-            let (store, session, paths) = (self.store.clone(), self.summary.id, work.paths.clone());
-            cx.background_executor()
-                .spawn(async move {
-                    let _ = locked(&store).and_then(|s| s.add_session_edits(session, &paths));
-                })
-                .detach();
+            // Remote and Mono chats never restore one.
+            if !self.is_remote() && !self.mono.is_active() {
+                let (store, session, paths) =
+                    (self.store.clone(), self.summary.id, work.paths.clone());
+                cx.background_executor()
+                    .spawn(async move {
+                        let _ = locked(&store).and_then(|s| s.add_session_edits(session, &paths));
+                    })
+                    .detach();
+            }
             self.remember_session_edits(work.paths);
         }
         if let Some(commit) = work.commit {
@@ -793,6 +797,48 @@ mod tests {
             Some(vec![own]),
             "the saved set outlives the window, so it holds every edit row read"
         );
+    }
+
+    #[gpui::test]
+    fn a_mono_chat_saves_no_session_edits(cx: &mut TestAppContext) {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let mut summary = store.create("codex", "/fixture").unwrap();
+        summary.provider = "fixture".into();
+        let session = summary.id;
+        let store = Database::new(store);
+        let view = cx.new(|cx| {
+            let mut view = Conversation::new(summary, store.clone(), cx);
+            view.turn.set_loaded(true);
+            view.mono
+                .set_context_for_test(Some(monocode_core::agent::MonoContext {
+                    mono: Default::default(),
+                    root: "/fixture".into(),
+                    executable: "/fixture/binary".into(),
+                }));
+            view
+        });
+        let mut edit = ToolCall::new("edit", "Edit");
+        edit.state = ToolState::Completed;
+        edit.input = serde_json::json!({ "file_path": "/fixture/own.rs" }).to_string();
+        view.update(cx, |view, cx| {
+            view.transcript.update(cx, |transcript, cx| {
+                transcript.patch(
+                    0,
+                    vec![Row {
+                        role: "tool".into(),
+                        text: serde_json::to_string(&edit).unwrap(),
+                        first: true,
+                        sent_at: None,
+                        action: None,
+                    }],
+                    cx,
+                )
+            });
+            view.refresh_git_actions(cx);
+            assert_eq!(view.git.session_edits, ["/fixture/own.rs"]);
+        });
+        cx.run_until_parked();
+        assert_eq!(store.lock().unwrap().session_edits(session).unwrap(), None);
     }
 
     #[gpui::test]

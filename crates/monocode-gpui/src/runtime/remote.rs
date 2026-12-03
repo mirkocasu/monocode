@@ -202,7 +202,7 @@ fn dispatch_outbox(
 
 /// How many polls, 750 ms apart, the observer waits for a run the host has
 /// accepted to show itself before it reports the turn as over.
-const RUN_START_POLLS: u32 = 40;
+const RUN_START_POLLS: u32 = if cfg!(test) { 3 } else { 40 };
 /// Waits one poll interval, ending early for a Stop that is yet to be sent.
 /// False when the receiver is gone and observation should end.
 fn pause(tx: &async_channel::Sender<Update>, cancel: &AtomicBool, stopping: bool) -> bool {
@@ -670,6 +670,7 @@ pub(crate) fn run_with_client(
         let mut seen_questions = HashSet::new();
         let mut last_revision = None;
         let mut last_running = false;
+        let mut last_starting = false;
         let mut current_question = None;
         let mut waits_left = RUN_START_POLLS;
         let mut control_commands = Vec::<Value>::new();
@@ -692,11 +693,13 @@ pub(crate) fn run_with_client(
                 && waits_left > 0
                 && run_starts_at.is_some_and(|at| revision.is_none_or(|seen| seen < at));
             // The host bumps the revision on every change, so a poll that finds
-            // the same one has nothing to publish, store or project.
+            // the same one has nothing to publish, store or project. A wait that
+            // ends without a run still owes the view its final update.
             if revision.is_none()
                 || revision != last_revision
                 || running != last_running
                 || starting
+                || last_starting
             {
                 let current_approvals = approvals(snapshot);
                 current_question = question(snapshot);
@@ -771,6 +774,7 @@ pub(crate) fn run_with_client(
                 last_revision = revision;
                 last_running = running;
             }
+            last_starting = starting;
             if starting {
                 waits_left -= 1;
                 if !pause(&tx, &cancel, false) {
