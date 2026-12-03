@@ -129,47 +129,45 @@ impl Shell {
             pane.set_window_active(window_active, cx);
             pane
         });
-        self.observations.push(cx.subscribe(
-            &review,
-            move |this, review, event: &ReviewEvent, cx| {
-                let Some(id) = this
-                    .reviews
-                    .iter()
-                    .find_map(|(id, pane)| (pane == &review).then_some(*id))
-                else {
-                    return;
-                };
-                match event {
-                    ReviewEvent::Changed => {
-                        let state = review.read(cx).state().clone();
-                        // A closed last tab never comes back as an empty pane.
-                        if state.tabs.is_empty() {
-                            return;
-                        }
-                        this.workspace.set_review(id, state);
-                        this.repaint_chrome(cx);
-                        this.save(cx);
+        cx.subscribe(&review, move |this, review, event: &ReviewEvent, cx| {
+            let Some(id) = this
+                .reviews
+                .iter()
+                .find_map(|(id, pane)| (pane == &review).then_some(*id))
+            else {
+                return;
+            };
+            match event {
+                ReviewEvent::Changed => {
+                    let state = review.read(cx).state().clone();
+                    // A closed last tab never comes back as an empty pane.
+                    if state.tabs.is_empty() {
+                        return;
                     }
-                    ReviewEvent::Comment(text) => {
-                        let owner = this.workspace.session_for_pane(id);
-                        this.add_to_chat(owner, text, cx);
-                    }
-                    ReviewEvent::Empty => this.close_review(id, cx),
-                    ReviewEvent::DragPane(position) => {
-                        this.tabs.cancel_drag();
-                        this.pane_drag = Some(PaneDrag {
-                            source: DragSource::Review(id),
-                            start: *position,
-                            position: *position,
-                            active: false,
-                            over: None,
-                            insert: None,
-                        });
-                    }
+                    this.workspace.set_review(id, state);
+                    this.repaint_chrome(cx);
+                    this.save(cx);
                 }
-                cx.notify();
-            },
-        ));
+                ReviewEvent::Comment(text) => {
+                    let owner = this.workspace.session_for_pane(id);
+                    this.add_to_chat(owner, text, cx);
+                }
+                ReviewEvent::Empty => this.close_review(id, cx),
+                ReviewEvent::DragPane(position) => {
+                    this.tabs.cancel_drag();
+                    this.pane_drag = Some(PaneDrag {
+                        source: DragSource::Review(id),
+                        start: *position,
+                        position: *position,
+                        active: false,
+                        over: None,
+                        insert: None,
+                    });
+                }
+            }
+            cx.notify();
+        })
+        .detach();
         self.reviews.insert(id, review.clone());
         review
     }
@@ -1175,5 +1173,35 @@ mod tests {
                 })
                 .unwrap();
         }
+    }
+
+    #[gpui::test]
+    fn review_panes_leave_no_subscriptions_behind(cx: &mut TestAppContext) {
+        let (window, _, _) = window(cx);
+        let baseline = window
+            .update(cx, |shell, _, _| shell.observations.len())
+            .unwrap();
+        let panes = window
+            .update(cx, |shell, _, cx| {
+                (0..10)
+                    .map(|n| {
+                        let id = 9_000 + n;
+                        let review = shell.make_review(id, Default::default(), cx);
+                        shell.reviews.remove(&id);
+                        review.downgrade()
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, _, _| {
+                assert_eq!(shell.observations.len(), baseline);
+            })
+            .unwrap();
+        assert!(
+            panes.iter().all(|pane| pane.upgrade().is_none()),
+            "a closed pane is freed"
+        );
     }
 }
