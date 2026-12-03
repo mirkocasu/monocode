@@ -618,7 +618,7 @@ impl State {
             .and_then(|message| self.roles.get(message))
             .is_some_and(|role| role != "assistant");
         let streamed =
-            !key.is_empty() && self.protocol.emitted.get(&key).map_or(0, String::len) == before;
+            !key.is_empty() && self.protocol.shown.get(&key).map_or(0, shown::Shown::len) == before;
         if hidden && !child {
             return;
         }
@@ -628,11 +628,7 @@ impl State {
         } else if kind == "text" {
             self.protocol.text(id, delta, false, events);
         } else {
-            self.protocol
-                .emitted
-                .entry(key)
-                .or_default()
-                .push_str(delta);
+            self.protocol.shown.entry(key).or_default().push(delta);
             if !delta.is_empty() {
                 events.push(Event::Reasoning(delta.into()));
             }
@@ -711,12 +707,11 @@ impl State {
                 .text(id, part["text"].as_str().unwrap_or(""), true, events);
         } else if kind == "reasoning" {
             let key = format!("reasoning-{id}");
-            let previous = self.protocol.emitted.entry(key).or_default();
-            let delta = snapshot_remainder(previous, part["text"].as_str().unwrap_or(""));
+            let shown = self.protocol.shown.entry(key).or_default();
+            let delta = shown.remainder(part["text"].as_str().unwrap_or(""));
             if !delta.is_empty() {
-                let delta = delta.to_owned();
-                previous.push_str(&delta);
-                events.push(Event::Reasoning(delta));
+                shown.push(delta);
+                events.push(Event::Reasoning(delta.into()));
             }
         } else if kind == "tool" {
             let call = part["callID"].as_str().unwrap_or(id);

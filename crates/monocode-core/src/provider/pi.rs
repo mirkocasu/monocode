@@ -1,6 +1,7 @@
 //! Pi/omp's NDJSON RPC. Kept separate from JSON-RPC: acknowledgements are not
 //! turn completion, and retries/compaction can outlive an individual agent_end.
 use super::*;
+use std::borrow::Cow;
 
 #[derive(Default)]
 pub(super) struct State {
@@ -544,10 +545,10 @@ impl Protocol {
                     return Ok(events);
                 }
                 if let Some(input) = v.get("args").or_else(|| v.get("arguments")) {
-                    let input = input
-                        .as_str()
-                        .and_then(|s| serde_json::from_str::<Value>(s).ok())
-                        .unwrap_or_else(|| input.clone());
+                    let input = match input.as_str().and_then(|s| serde_json::from_str(s).ok()) {
+                        Some(parsed) => Cow::Owned(parsed),
+                        None => Cow::Borrowed(input),
+                    };
                     let previous = self.pi.args.entry(id.into()).or_insert_with(|| json!({}));
                     let mut changed = tool.input.is_empty();
                     if let (Some(previous), Some(next)) =
@@ -834,6 +835,26 @@ mod tests {
         }
         assert_eq!(p.tools["t"].input.as_ptr(), built);
         assert_eq!(p.tools["t"].output, "c");
+    }
+    #[test]
+    fn string_and_object_args_merge_by_key_to_the_same_json() {
+        let mut p = protocol(Kind::Pi);
+        let mut out = Vec::new();
+        p.frame(json!({"type":"tool_execution_start","toolCallId":"t","toolName":"edit","args":"{\"path\":\"file\",\"lines\":[1,2]}"}),&mut out).unwrap();
+        p.frame(json!({"type":"tool_execution_update","toolCallId":"t","args":{"offset":2,"path":"file"}}),&mut out).unwrap();
+        let merged = json!({"path":"file","lines":[1,2],"offset":2});
+        assert_eq!(
+            p.tools["t"].input,
+            serde_json::to_string_pretty(&merged).unwrap()
+        );
+        let built = p.tools["t"].input.as_ptr();
+        p.frame(
+            json!({"type":"tool_execution_update","toolCallId":"t","args":"{\"offset\":2}"}),
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(p.tools["t"].input.as_ptr(), built);
+        assert_eq!(p.pi.args["t"], merged);
     }
     #[test]
     fn tool_events_merge_input_and_keep_terminal_errors() {

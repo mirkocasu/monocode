@@ -5,6 +5,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# Provider tracing on stderr behind MONOCODE_NATIVE_TRACE; the app's `dev`
+# feature turns it on.
+trace = []
+
 [dependencies]
 serde.workspace = true
 # Stored floats must reload exactly, or saved revisions stop matching.

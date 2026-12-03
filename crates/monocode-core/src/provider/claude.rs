@@ -10,6 +10,7 @@ pub(super) struct State {
     pub message: usize,
     /// Streaming tool id and its partial input JSON, by content block index.
     pub tools: HashMap<u64, (String, PartialObject)>,
+    pub blocks: super::shown::Blocks,
 }
 
 /// A JSON object that arrives in pieces. It notices where the object closes
@@ -173,6 +174,7 @@ impl Protocol {
                 if e["type"] == "message_start" {
                     self.claude.message += 1;
                     self.claude.tools.clear();
+                    self.claude.blocks.clear();
                 }
                 if e["type"] == "content_block_start" && e["content_block"]["type"] == "tool_use" {
                     let block = &e["content_block"];
@@ -208,12 +210,11 @@ impl Protocol {
                     ));
                 }
                 if e["type"] == "content_block_delta" && e["delta"]["type"] == "text_delta" {
-                    self.text(
-                        &self.claude.message.to_string(),
-                        e["delta"]["text"].as_str().unwrap_or(""),
-                        false,
-                        &mut events,
-                    );
+                    let text = e["delta"]["text"].as_str().unwrap_or("");
+                    self.claude
+                        .blocks
+                        .stream(e["index"].as_u64().unwrap_or(0), text);
+                    self.text(&self.claude.message.to_string(), text, false, &mut events);
                 }
             }
             "assistant" => {
@@ -250,12 +251,9 @@ impl Protocol {
                     .filter(|b| b["type"] == "text")
                     .filter_map(|b| b["text"].as_str())
                 {
-                    if !self
-                        .emitted
-                        .get(&key)
-                        .is_some_and(|seen| seen.contains(text))
-                    {
+                    if !text.is_empty() && !self.claude.blocks.contains(text) {
                         self.text(&key, text, true, &mut events);
+                        self.claude.blocks.frame(text);
                     }
                 }
             }
