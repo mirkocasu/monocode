@@ -945,6 +945,10 @@ impl<'a> Service<'a> {
         let now = crate::time::now_ms() as i64;
         validate_automation(&automation, now)?;
         normalize_triggers(&mut automation.triggers);
+        self.store(automation, now)
+    }
+
+    fn store(&mut self, mut automation: Automation, now: i64) -> Result<Automation, String> {
         automation.name = automation.name.trim().to_string();
         automation.session_folder_id = automation.session_folder_id.trim().to_string();
         automation.worktree_cwd = if automation.workspace_mode == "existing" {
@@ -1366,8 +1370,9 @@ impl Service<'_> {
     pub fn set_enabled(&mut self, id: &str, enabled: bool) -> Result<Automation, String> {
         let mut automation = get(self.db.conn(), id)?.ok_or("Automation not found.")?;
         automation.enabled = enabled;
-        automation.sync_triggers(crate::time::now_ms() as i64);
-        self.upsert(automation)
+        let now = crate::time::now_ms() as i64;
+        automation.sync_triggers(now);
+        self.store(automation, now)
     }
 
     /// Runs optional startup recovery and claims all due time triggers in a
@@ -1768,6 +1773,24 @@ mod tests {
         draft.sync_triggers(crate::time::now_ms() as i64);
         let err = service.upsert(draft).unwrap_err();
         assert!(err.contains("actor"), "{err}");
+    }
+
+    #[test]
+    fn toggling_an_automation_saved_with_a_trigger_actor_still_works() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut service = Service::open(&directory.path().join("sessions.sqlite")).unwrap();
+        let mut legacy = save(
+            &mut service,
+            vec![AutomationTrigger::new("github", "pull_request_opened")],
+        );
+        legacy.triggers[0].actor = "someone".into();
+        write_automation(service.db.conn(), &legacy).unwrap();
+
+        let disabled = service.set_enabled(&legacy.id, false).unwrap();
+        assert!(!disabled.enabled);
+        let enabled = service.set_enabled(&legacy.id, true).unwrap();
+        assert!(enabled.enabled);
+        assert_eq!(enabled.triggers[0].actor, "someone");
     }
 
     #[test]
