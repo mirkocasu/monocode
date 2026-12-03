@@ -22,7 +22,7 @@ pub fn run_remote_command(command: Command, args: Value) -> Result<Value, String
     })
 }
 
-fn run_with(
+pub(crate) fn run_with(
     command: Command,
     args: Value,
     request: impl FnOnce(&str, Value) -> Result<Value, String>,
@@ -37,6 +37,11 @@ fn run_with(
 pub(crate) fn command<T: DeserializeOwned>(command: Command, args: Value) -> Result<T, String> {
     serde_json::from_value(run_remote_command(command, args)?)
         .map_err(|error| format!("Invalid remote workspace response: {error}"))
+}
+
+/// Whether `error` came from a host too old to know the command it was asked.
+pub(crate) fn host_outdated(error: &str) -> bool {
+    error == OUTDATED
 }
 
 fn workspace_error(error: String) -> String {

@@ -4,6 +4,7 @@ use super::*;
 use crate::util::limits::MAX_TEXT_FILE_BYTES;
 use crate::util::run::Keep;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::{collections::HashMap, io::Read, path::Path, sync::Arc};
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
@@ -97,28 +98,7 @@ pub fn file_diff_versions(
     snapshot: &DiffIndex,
 ) -> Result<HashMap<String, FileDiffVersion>, String> {
     if remote_workspace::is_remote(cwd) {
-        // The host exposes no index object IDs. Fingerprint the bounded diff
-        // contents so equal line counts cannot hide an external host edit.
-        use sha2::{Digest, Sha256};
-        let mut versions = HashMap::new();
-        for file in &snapshot.files {
-            for staged in [true, false] {
-                if if staged { !file.staged } else { !file.unstaged } {
-                    continue;
-                }
-                let diff = file_diff(cwd, &file.relative, staged)?;
-                let bytes = serde_json::to_vec(&diff).map_err(|error| error.to_string())?;
-                versions.insert(
-                    diff_id(staged, &file.relative),
-                    FileDiffVersion {
-                        index: format!("{:x}", Sha256::digest(bytes)),
-                        head: snapshot.head.clone(),
-                        disk: None,
-                    },
-                );
-            }
-        }
-        return Ok(versions);
+        return remote_versions(cwd, snapshot, remote_workspace::run_remote_command);
     }
     let root = expand_home(cwd);
     let listing = index_listing(&root, snapshot)?;
@@ -172,6 +152,89 @@ pub fn file_diff_versions(
         }
     }
     Ok(versions)
+}
+
+/// The most sides one fingerprint request names; the host refuses more
+/// (MAX_FINGERPRINTS in host/workspace-commands.ts).
+const FINGERPRINTS_PER_CALL: usize = 500;
+
+/// The host exposes no index object IDs. It fingerprints each side's bounded
+/// diff contents instead, so equal line counts cannot hide an external host
+/// edit. A host that predates the batched request is asked once per side.
+fn remote_versions(
+    cwd: &Path,
+    snapshot: &DiffIndex,
+    run: impl Fn(remote_workspace::Command, Value) -> Result<Value, String>,
+) -> Result<HashMap<String, FileDiffVersion>, String> {
+    let sides: Vec<(bool, &str)> = snapshot
+        .files
+        .iter()
+        .flat_map(|file| {
+            [(true, file.staged), (false, file.unstaged)]
+                .into_iter()
+                .filter(|(_, changed)| *changed)
+                .map(|(staged, _)| (staged, file.relative.as_str()))
+        })
+        .collect();
+    let mut fingerprints = Vec::with_capacity(sides.len());
+    for chunk in sides.chunks(FINGERPRINTS_PER_CALL) {
+        let files: Vec<Value> = chunk
+            .iter()
+            .map(|(staged, relative)| json!({"relative":relative,"staged":staged}))
+            .collect();
+        match run(
+            remote_workspace::Command::GitDiffFingerprints,
+            json!({"cwd":cwd,"files":files}),
+        ) {
+            Ok(reply) => {
+                let reply: Vec<String> = serde_json::from_value(reply)
+                    .map_err(|error| format!("Invalid remote workspace response: {error}"))?;
+                if reply.len() != chunk.len() {
+                    return Err("Invalid remote workspace response".into());
+                }
+                fingerprints.extend(reply);
+            }
+            Err(error) if remote_workspace::host_outdated(&error) => {
+                fingerprints = sides
+                    .iter()
+                    .map(|&(staged, relative)| side_fingerprint(cwd, relative, staged, &run))
+                    .collect::<Result<_, _>>()?;
+                break;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(sides
+        .into_iter()
+        .zip(fingerprints)
+        .map(|((staged, relative), index)| {
+            (
+                diff_id(staged, relative),
+                FileDiffVersion {
+                    index,
+                    head: snapshot.head.clone(),
+                    disk: None,
+                },
+            )
+        })
+        .collect())
+}
+
+fn side_fingerprint(
+    cwd: &Path,
+    relative: &str,
+    staged: bool,
+    run: &impl Fn(remote_workspace::Command, Value) -> Result<Value, String>,
+) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    let diff = run(
+        remote_workspace::Command::GitFileDiff,
+        json!({"cwd":cwd,"relative":relative,"staged":staged}),
+    )?;
+    let diff: FileDiff = serde_json::from_value(diff)
+        .map_err(|error| format!("Invalid remote workspace response: {error}"))?;
+    let bytes = serde_json::to_vec(&diff).map_err(|error| error.to_string())?;
+    Ok(format!("{:x}", Sha256::digest(bytes)))
 }
 
 /// Past this many changed files one listing of the whole index costs less
@@ -490,4 +553,165 @@ fn hash_object(root: &Path, relative: &str, contents: &[u8]) -> Result<String, S
         return Err("git hash-object returned an invalid hash".into());
     }
     Ok(hash)
+}
+
+#[cfg(test)]
+mod remote_tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    fn changed(relative: &str, staged: bool, unstaged: bool) -> ChangedFile {
+        ChangedFile {
+            path: format!("remote://linux/code/{relative}"),
+            relative: relative.into(),
+            status: "modified".into(),
+            additions: 1,
+            deletions: 0,
+            staged,
+            unstaged,
+        }
+    }
+
+    fn snapshot() -> DiffIndex {
+        DiffIndex {
+            head: Some("abc".into()),
+            files: vec![
+                changed("a.txt", true, true),
+                changed("b.txt", false, true),
+                changed("c.txt", true, false),
+            ],
+            ..Default::default()
+        }
+    }
+
+    /// Runs commands against a fake host that answers with `host` and
+    /// records each request it gets.
+    fn versions_from(
+        snapshot: &DiffIndex,
+        host: impl Fn(&Value) -> Result<Value, String>,
+    ) -> (Result<HashMap<String, FileDiffVersion>, String>, Vec<Value>) {
+        let requests = RefCell::new(Vec::new());
+        let versions = remote_versions(
+            Path::new("remote://linux/code"),
+            snapshot,
+            |command, args| {
+                remote_workspace::run_with(command, args, |environment, params| {
+                    assert_eq!(environment, "linux");
+                    requests.borrow_mut().push(params.clone());
+                    host(&params)
+                })
+            },
+        );
+        (versions, requests.into_inner())
+    }
+
+    #[test]
+    fn a_settle_fingerprints_every_changed_side_in_one_host_request() {
+        let (versions, requests) = versions_from(&snapshot(), |_| {
+            Ok(json!(["a-staged", "a-unstaged", "b-unstaged", "c-staged"]))
+        });
+        assert_eq!(
+            requests,
+            vec![
+                json!({"command":"git_diff_fingerprints","args":{"cwd":"/code","files":[
+                    {"relative":"a.txt","staged":true},
+                    {"relative":"a.txt","staged":false},
+                    {"relative":"b.txt","staged":false},
+                    {"relative":"c.txt","staged":true},
+                ]}})
+            ]
+        );
+        let versions = versions.unwrap();
+        assert_eq!(versions.len(), 4);
+        for (id, fingerprint) in [
+            ("staged:a.txt", "a-staged"),
+            ("unstaged:a.txt", "a-unstaged"),
+            ("unstaged:b.txt", "b-unstaged"),
+            ("staged:c.txt", "c-staged"),
+        ] {
+            assert_eq!(
+                versions[id],
+                FileDiffVersion {
+                    index: fingerprint.into(),
+                    head: Some("abc".into()),
+                    disk: None,
+                },
+                "{id}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_clean_checkout_asks_the_host_nothing() {
+        let (versions, requests) =
+            versions_from(&DiffIndex::default(), |_| panic!("no request expected"));
+        assert!(versions.unwrap().is_empty());
+        assert!(requests.is_empty());
+    }
+
+    #[test]
+    fn an_older_host_is_asked_for_each_side_and_keeps_the_old_fingerprints() {
+        let diff = |relative: &str, staged: bool| {
+            json!({"path":relative,"relative":relative,"status":"modified",
+                "original":"old\n","current":if staged { "staged\n" } else { "edited\n" },
+                "binary":false,"tooLarge":false})
+        };
+        let (versions, requests) = versions_from(&snapshot(), |params| {
+            match params["command"].as_str().unwrap() {
+                "git_diff_fingerprints" => {
+                    Err("Host rejected request: Unsupported workspace command".into())
+                }
+                "git_file_diff" => {
+                    let args = &params["args"];
+                    Ok(diff(
+                        args["relative"].as_str().unwrap(),
+                        args["staged"].as_bool().unwrap(),
+                    ))
+                }
+                other => panic!("unexpected {other}"),
+            }
+        });
+        let commands: Vec<_> = requests
+            .iter()
+            .map(|r| r["command"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            commands,
+            [
+                "git_diff_fingerprints",
+                "git_file_diff",
+                "git_file_diff",
+                "git_file_diff",
+                "git_file_diff"
+            ]
+        );
+        let versions = versions.unwrap();
+        assert_eq!(versions.len(), 4);
+        let expected = |relative: &str, staged: bool| {
+            use sha2::{Digest, Sha256};
+            let qualified = remote_workspace::Command::GitFileDiff.qualify(
+                "linux",
+                "/code",
+                diff(relative, staged),
+            );
+            let diff: FileDiff = serde_json::from_value(qualified).unwrap();
+            format!("{:x}", Sha256::digest(serde_json::to_vec(&diff).unwrap()))
+        };
+        assert_eq!(versions["staged:a.txt"].index, expected("a.txt", true));
+        assert_eq!(versions["unstaged:a.txt"].index, expected("a.txt", false));
+        assert_ne!(
+            versions["staged:a.txt"].index,
+            versions["unstaged:a.txt"].index
+        );
+        assert_eq!(versions["staged:c.txt"].head.as_deref(), Some("abc"));
+    }
+
+    #[test]
+    fn other_host_failures_do_not_fall_back_to_one_request_per_side() {
+        let (versions, requests) = versions_from(&snapshot(), |_| Err("Host disconnected".into()));
+        assert_eq!(versions.unwrap_err(), "Host disconnected");
+        assert_eq!(requests.len(), 1);
+        let (versions, _) = versions_from(&snapshot(), |_| Ok(json!(["only-one"])));
+        assert!(versions.is_err(), "a reply must name every side");
+    }
 }

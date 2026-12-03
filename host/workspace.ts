@@ -705,10 +705,11 @@ export async function hostFileDiff(
   root: string,
   input: unknown,
   staged: boolean,
+  known?: GitDiffIndex,
 ): Promise<GitFileDiff> {
   const path = workspacePath(root, input);
   const relativePath = relative(root, path).split(sep).join("/");
-  const index = await hostGitIndex(root);
+  const index = known ?? (await hostGitIndex(root));
   const file = index.files.find((entry) => entry.relative === relativePath);
   if (!file) throw new Error("File has no uncommitted changes");
   const original = await gitBlob(
