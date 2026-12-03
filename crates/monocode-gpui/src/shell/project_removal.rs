@@ -228,7 +228,10 @@ mod tests {
                 shell.workspace.collapsed.insert(path.clone());
                 shell.archive_project(&path, w, cx);
                 assert!(!shell.workspace.projects().contains(&path));
-                assert_eq!(shell.workspace.archived_projects(), [path.clone()]);
+                assert_eq!(
+                    shell.workspace.archived_projects(),
+                    std::slice::from_ref(&path)
+                );
                 assert_eq!(shell.project_label(&path, cx), "Side");
                 assert_eq!(
                     shell.workspace.project_rail_assignments().get(&path),
@@ -256,7 +259,13 @@ mod tests {
                 shell.delete_project(&path, w, cx);
                 assert!(!shell.workspace.projects().contains(&path));
                 assert_ne!(shell.project_label(&path, cx), "Side");
-                assert!(shell.workspace.project_rail_assignments().get(&path).is_none());
+                assert!(
+                    shell
+                        .workspace
+                        .project_rail_assignments()
+                        .get(&path)
+                        .is_none()
+                );
                 assert!(!shell.workspace.collapsed.contains(&path));
             })
             .unwrap();
