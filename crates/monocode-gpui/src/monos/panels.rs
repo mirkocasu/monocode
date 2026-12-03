@@ -2212,6 +2212,7 @@ impl Monos {
             .id(id)
             .role(Role::Switch)
             .aria_label(label)
+            .aria_disabled(disabled)
             .aria_toggled(if on {
                 gpui::Toggled::True
             } else {
