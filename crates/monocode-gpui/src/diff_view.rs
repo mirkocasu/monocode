@@ -172,7 +172,7 @@ fn build_body(file: &DiffFile, message: Option<String>, stageable: bool) -> Body
                 if line.kind == LineKind::Hunk {
                     rows.push(Row {
                         file: 0,
-                        kind: RowKind::Hunk(line.text.clone().into()),
+                        kind: RowKind::Hunk(line.text.as_str().to_owned().into()),
                         height: HUNK,
                     });
                     continue;
@@ -1811,7 +1811,7 @@ mod tests {
     fn syntax_colours_follow_the_theme_and_plain_code_keeps_its_ink() {
         let original = "fn main() {\n    let name = \"a\";\n}\n";
         let current = "fn main() {\n    let name = \"b\";\n}\n";
-        let unified = diff::build_unified_file(original, current, usize::MAX);
+        let unified = diff::build_unified_file(&original.into(), &current.into(), usize::MAX);
         let tokens = highlight_file("src/main.rs", &unified.blocks).unwrap();
         let (block, line) = unified
             .blocks
@@ -1884,7 +1884,11 @@ mod tests {
         let current = original
             .replace("line 80\n", "changed 80\n")
             .replace("line 150\n", "changed 150\n");
-        let unified = diff::build_unified_file(&original, &current, usize::MAX);
+        let unified = diff::build_unified_file(
+            &original.as_str().into(),
+            &current.as_str().into(),
+            usize::MAX,
+        );
         let mut model = file("overview", &original, &current);
         model.blocks = Arc::new(unified.blocks);
         let window = cx.update(|cx| {
@@ -1955,7 +1959,7 @@ mod tests {
             .unwrap();
     }
     fn file(id: &str, original: &str, current: &str) -> DiffFile {
-        let unified = diff::build_unified_file(original, current, 3);
+        let unified = diff::build_unified_file(&original.into(), &current.into(), 3);
         DiffFile {
             id: id.to_owned().into(),
             path: format!("/r/{id}"),

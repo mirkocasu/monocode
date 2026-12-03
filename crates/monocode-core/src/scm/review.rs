@@ -4,7 +4,7 @@ use super::*;
 use crate::util::limits::MAX_TEXT_FILE_BYTES;
 use crate::util::run::Keep;
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, io::Read, path::Path};
+use std::{collections::HashMap, io::Read, path::Path, sync::Arc};
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
 #[serde(rename_all = "camelCase")]
@@ -12,8 +12,9 @@ pub struct FileDiff {
     pub path: String,
     pub relative: String,
     pub status: String,
-    pub original: String,
-    pub current: String,
+    /// Shared with the review's diff lines, which are ranges of it.
+    pub original: Arc<str>,
+    pub current: Arc<str>,
     pub binary: bool,
     pub too_large: bool,
 }
@@ -357,10 +358,10 @@ impl Side {
             Self::TooLarge { binary } => *binary,
         }
     }
-    fn text(self) -> String {
+    fn text(self) -> Arc<str> {
         match self {
-            Self::Bytes(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
-            Self::Missing | Self::TooLarge { .. } => String::new(),
+            Self::Bytes(bytes) => String::from_utf8_lossy(&bytes).as_ref().into(),
+            Self::Missing | Self::TooLarge { .. } => Arc::default(),
         }
     }
 }
@@ -431,7 +432,7 @@ fn text_diff(
     let too_large =
         matches!(original, Side::TooLarge { .. }) || matches!(current, Side::TooLarge { .. });
     let (original, current) = if binary || too_large {
-        (String::new(), String::new())
+        (Arc::default(), Arc::default())
     } else {
         (original.text(), current.text())
     };

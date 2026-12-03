@@ -1137,7 +1137,7 @@ fn paths_keep_their_spaces_and_arrows() {
     assert_eq!(staged, ["a => b.txt", "notes.md "]);
     let diff = file_diff(dir, " lead.txt", false).unwrap();
     assert_eq!(
-        (diff.original.as_str(), diff.current.as_str()),
+        (diff.original.as_ref(), diff.current.as_ref()),
         ("base\n", "edited\n")
     );
 }
@@ -1247,7 +1247,7 @@ fn file_diff_reads_each_side_and_flags_binary() {
     std::fs::write(dir.path().join("bin.dat"), [0u8, 1, 2]).unwrap();
     let unstaged = file_diff(dir.path(), "a.txt", false).unwrap();
     assert_eq!(
-        (unstaged.original.as_str(), unstaged.current.as_str()),
+        (unstaged.original.as_ref(), unstaged.current.as_ref()),
         ("one\ntwo\n", "one\nTWO\n")
     );
     assert_eq!(unstaged.status, "modified");
@@ -1257,7 +1257,7 @@ fn file_diff_reads_each_side_and_flags_binary() {
     );
     let fresh = file_diff(dir.path(), "new.txt", false).unwrap();
     assert_eq!(
-        (fresh.status.as_str(), fresh.original.as_str()),
+        (fresh.status.as_str(), fresh.original.as_ref()),
         ("untracked", "")
     );
     assert!(file_diff(dir.path(), "bin.dat", false).unwrap().binary);
@@ -1267,13 +1267,31 @@ fn file_diff_reads_each_side_and_flags_binary() {
     std::fs::write(dir.path().join("a.txt"), "one\nTWO\nthree\n").unwrap();
     let staged = file_diff(dir.path(), "a.txt", true).unwrap();
     assert_eq!(
-        (staged.original.as_str(), staged.current.as_str()),
+        (staged.original.as_ref(), staged.current.as_ref()),
         ("one\ntwo\n", "one\nTWO\n")
     );
     assert_eq!(
-        file_diff(dir.path(), "a.txt", false).unwrap().original,
+        file_diff(dir.path(), "a.txt", false)
+            .unwrap()
+            .original
+            .as_ref(),
         "one\nTWO\n"
     );
+}
+
+#[test]
+fn a_file_diff_keeps_its_wire_format() {
+    let wire = r#"{"path":"/r/a.txt","relative":"a.txt","status":"modified","original":"one\r\n","current":"","binary":false,"tooLarge":true}"#;
+    let diff: FileDiff = serde_json::from_str(wire).unwrap();
+    assert_eq!(
+        (
+            diff.original.as_ref(),
+            diff.current.as_ref(),
+            diff.too_large
+        ),
+        ("one\r\n", "", true)
+    );
+    assert_eq!(serde_json::to_string(&diff).unwrap(), wire);
 }
 
 #[test]
@@ -1283,7 +1301,10 @@ fn stage_contents_stages_a_partial_file_only() {
     std::fs::write(dir.path().join("a.txt"), "ONE\nTWO\n").unwrap();
     stage_contents(dir.path(), "a.txt", b"ONE\ntwo\n").unwrap();
     assert_eq!(
-        file_diff(dir.path(), "a.txt", true).unwrap().current,
+        file_diff(dir.path(), "a.txt", true)
+            .unwrap()
+            .current
+            .as_ref(),
         "ONE\ntwo\n"
     );
     assert_eq!(
@@ -1321,12 +1342,12 @@ fn commit_files_and_diffs_include_the_root_commit() {
     );
     let diff = commit_file_diff(dir.path(), &head, "a.txt").unwrap();
     assert_eq!(
-        (diff.original.as_str(), diff.current.as_str()),
+        (diff.original.as_ref(), diff.current.as_ref()),
         ("one\n", "one\ntwo\n")
     );
     let first = commit_file_diff(dir.path(), &root, "a.txt").unwrap();
     assert_eq!(
-        (first.status.as_str(), first.original.as_str()),
+        (first.status.as_str(), first.original.as_ref()),
         ("added", "")
     );
     assert_eq!(commit_files(dir.path(), &root).unwrap().len(), 1);
@@ -1358,7 +1379,7 @@ fn commit_files_in_a_nested_workspace_stay_inside_it() {
     );
     let diff = commit_file_diff(&workspace, &head, "src/a.rs").unwrap();
     assert_eq!(
-        (diff.original.as_str(), diff.current.as_str()),
+        (diff.original.as_ref(), diff.current.as_ref()),
         ("one\n", "one\ntwo\n")
     );
 }
@@ -1396,21 +1417,21 @@ fn a_tracked_symlink_diffs_as_its_target_path() {
     let link = file_diff(dir, "config", false).unwrap();
     assert_eq!(
         (
-            link.original.as_str(),
-            link.current.as_str(),
+            link.original.as_ref(),
+            link.current.as_ref(),
             link.status.as_str()
         ),
         ("shared/config", "shared/config", "modified")
     );
     let folder = file_diff(dir, "folder", false).unwrap();
     assert_eq!(
-        (folder.current.as_str(), folder.status.as_str()),
+        (folder.current.as_ref(), folder.status.as_str()),
         ("shared", "modified")
     );
     std::fs::remove_file(dir.join("config")).unwrap();
     std::os::unix::fs::symlink("shared/other", dir.join("config")).unwrap();
     assert_eq!(
-        file_diff(dir, "config", false).unwrap().current,
+        file_diff(dir, "config", false).unwrap().current.as_ref(),
         "shared/other"
     );
 }

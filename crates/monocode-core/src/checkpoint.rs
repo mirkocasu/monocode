@@ -615,8 +615,8 @@ impl Store {
             path: path_to_js(&root.join(&relative)),
             relative,
             status: change.status,
-            original,
-            current,
+            original: original.into(),
+            current: current.into(),
             binary,
             too_large,
         }))

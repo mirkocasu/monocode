@@ -2,7 +2,7 @@
 use crate::diff_view::{DiffFile, DiffNotice};
 use gpui::SharedString;
 use monocode_core::{
-    diff::{Block, Line, LineKind},
+    diff::{Block, Line, LineKind, Text},
     inbox::Diff,
 };
 use std::sync::Arc;
@@ -43,7 +43,9 @@ fn hunk_start(value: &str) -> u32 {
         .and_then(|v| v.parse().ok())
         .unwrap_or(1)
 }
+/// The lines are ranges of one copy of the section.
 fn blocks(section: &str) -> Vec<Block> {
+    let section: Arc<str> = section.into();
     let (mut old, mut new) = (0, 0);
     let mut lines = vec![];
     let mut in_hunk = false;
@@ -55,7 +57,7 @@ fn blocks(section: &str) -> Vec<Block> {
             in_hunk = true;
             lines.push(Line {
                 kind: LineKind::Hunk,
-                text: raw.into(),
+                text: Text::within(&section, raw),
                 old_number: None,
                 new_number: None,
                 chunk: None,
@@ -86,7 +88,7 @@ fn blocks(section: &str) -> Vec<Block> {
         };
         lines.push(Line {
             kind,
-            text: raw[1..].into(),
+            text: Text::within(&section, &raw[1..]),
             old_number,
             new_number,
             chunk: None,
@@ -198,6 +200,28 @@ mod tests {
                 (LineKind::Context, Some(21), Some(22)),
             ],
             "numbering restarts at each header and skips the no-newline marker"
+        );
+        let texts: Vec<_> = lines.iter().map(|line| line.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            [
+                "@@ -3,3 +3,3 @@ fn main",
+                "keep",
+                "old",
+                "new",
+                "tail",
+                "@@ -20,2 +20,3 @@",
+                "ctx",
+                "added",
+                "ctx2"
+            ]
+        );
+        let (first, last) = (&lines[0].text, &lines[8].text);
+        let span = (last.as_ptr() as usize + last.len()).wrapping_sub(first.as_ptr() as usize);
+        assert_eq!(
+            span,
+            diff.patch.find("ctx2").unwrap() + 4 - diff.patch.find("@@ -3").unwrap(),
+            "the lines are ranges of one copy of the section, not one allocation each"
         );
     }
 
