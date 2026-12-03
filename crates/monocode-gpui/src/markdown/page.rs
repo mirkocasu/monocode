@@ -3,12 +3,15 @@
 use super::*;
 use crate::syntax::{HighlightRequest, Syntax};
 use crate::ui::Feedback;
-use gpui::{Context, ListAlignment, ListState, Render, Window, list};
+use gpui::{Context, ListAlignment, ListState, Render, Window, canvas, list};
 use std::collections::{HashMap, HashSet};
 
 const CODE_COPIED: std::time::Duration = std::time::Duration::from_millis(1500);
 const TOP_INSET: f32 = 20.;
 const BOTTOM_INSET: f32 = 32.;
+/// How far content fades out at the pane's top and bottom edges.
+const FADE_TOP: f32 = 24.;
+const FADE_BOTTOM: f32 = 40.;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Slot(usize);
@@ -137,6 +140,20 @@ impl Page {
     }
 }
 
+/// One boundary of the mask that fades the rows out at the pane's edges.
+fn fade(begin: bool) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            crate::ui::paint_edge_fade(bounds, begin, FADE_TOP, FADE_BOTTOM, window)
+        },
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+}
+
 impl Render for Page {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let diagrams = mermaid::generation(cx);
@@ -159,6 +176,7 @@ impl Render for Page {
                     set_link_menu_base(&this.base, window, cx);
                 }),
             )
+            .child(fade(true))
             .child(
                 list(
                     self.list.clone(),
@@ -167,6 +185,7 @@ impl Render for Page {
                 .pt(px(TOP_INSET))
                 .size_full(),
             )
+            .child(fade(false))
     }
 }
 
@@ -224,5 +243,33 @@ mod tests {
                 assert!(!page.copied.is_shown(&1));
             })
             .unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    fn a_page_fades_its_rows_out_at_both_edges(cx: &mut TestAppContext) {
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|_| Page::new("# Title\n\nSome prose.", None))
+            })
+            .unwrap()
+        });
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        visual.simulate_resize(gpui::size(px(900.), px(600.)));
+        visual.run_until_parked();
+        let fade = gpui_apple::metal_renderer::Marker::EdgeFade {
+            top: FADE_TOP * visual.update(|window, _| window.scale_factor()),
+            bottom: FADE_BOTTOM * visual.update(|window, _| window.scale_factor()),
+        };
+        let markers = visual.update(|window, _| {
+            window
+                .painted_quads()
+                .into_iter()
+                .filter(|quad| {
+                    quad.border_color == fade.color(true) || quad.border_color == fade.color(false)
+                })
+                .count()
+        });
+        assert_eq!(markers, 2);
     }
 }
