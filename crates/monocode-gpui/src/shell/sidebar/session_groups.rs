@@ -5,7 +5,7 @@ use crate::ui::icon;
 use crate::{
     input,
     popover::{Anchor, MenuAction, MenuItem, popover},
-    shell::{MenuTarget, Shell},
+    shell::{MenuTarget, Shell, remote_sessions::RemoteEdit},
     ui::AnchorSlot,
 };
 use chrono::{Local, NaiveDateTime, TimeZone};
@@ -385,9 +385,10 @@ impl Shell {
         cx: &mut Context<Self>,
         write: impl FnOnce(&RemoteSessions) -> Result<(), String> + Send + 'static,
     ) {
-        let task = self
-            .store
-            .write_sessions_db(cx, ids, move |store| write(&store.remote()));
+        let connections = self.remote.clone();
+        let task = self.store.write_sessions_db(cx, ids, move |store| {
+            write(&store.remote_through(connections))
+        });
         self.report_write_failure(what, task, cx);
     }
     fn report_write_failure(
@@ -650,18 +651,7 @@ impl Shell {
                     self.session_metadata(*id, cx)
                         .is_some_and(|m| m.summary.pinned)
                 });
-                for id in &ids {
-                    if let Some(summary) = self.sessions.summary_mut(*id) {
-                        summary.pinned = pinned;
-                    }
-                    if let Some(view) = self.sessions.view(*id).cloned() {
-                        view.update(cx, |s, _| s.set_pinned(pinned));
-                    }
-                }
-                let sessions = ids.clone();
-                self.remote_write("pin the session", &sessions, cx, move |s| {
-                    s.set_pinned(&ids, pinned)
-                });
+                self.remote_edit("pin the session", &ids, RemoteEdit::Pinned(pinned), cx);
                 self.invalidate_chrome(cx);
             }
             "rename" => self.start_rename(RenameTarget::Session(id), window, cx),
@@ -1045,18 +1035,8 @@ impl Shell {
                         .session_metadata(id, cx)
                         .is_some_and(|m| m.summary.title != name)
                     {
-                        if let Some(summary) = self.sessions.summary_mut(id) {
-                            summary.title = name.clone();
-                        }
+                        self.remote_edit("rename the session", &[id], RemoteEdit::Title(name), cx);
                         self.sync_reminder_notices(cx);
-                        if let Some(session) = self.sessions.view(id).cloned() {
-                            session.update(cx, |s, cx| {
-                                s.rename(name.clone(), cx);
-                            });
-                        }
-                        self.remote_write("rename the session", &[id], cx, move |s| {
-                            s.set_title(id, &name)
-                        });
                     }
                 }
                 RenameTarget::Folder(folder) => {

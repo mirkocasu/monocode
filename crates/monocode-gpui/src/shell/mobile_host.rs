@@ -1795,15 +1795,12 @@ impl Shell {
                     return Err("Enter a title under 200 characters".into());
                 }
                 let id = *id;
-                if let Some(summary) = self.sessions.summary_mut(id) {
-                    summary.title = title.clone();
-                }
-                if let Some(view) = self.sessions.view(id).cloned() {
-                    view.update(cx, |v, cx| v.rename(title.clone(), cx));
-                }
-                self.remote_write("rename the session", &[id], cx, move |s| {
-                    s.set_title(id, &title)
-                });
+                self.remote_edit(
+                    "rename the session",
+                    &[id],
+                    super::remote_sessions::RemoteEdit::Title(title),
+                    cx,
+                );
                 self.invalidate_chrome(cx);
                 cx.notify();
                 Ok(reply)

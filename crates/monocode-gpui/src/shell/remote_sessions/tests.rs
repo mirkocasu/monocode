@@ -17,6 +17,23 @@ struct HostState {
     rows: Vec<Value>,
     requests: Vec<Value>,
     refusing: bool,
+    refusing_updates: bool,
+    /// Updates taken but not yet in the rows a listing reads.
+    held: Option<Vec<Value>>,
+}
+
+impl HostState {
+    fn apply(&mut self, update: &Value) {
+        for row in &mut self.rows {
+            if row["id"] == update["sessionId"] {
+                for key in ["title", "pinned"] {
+                    if let Some(value) = update.get(key) {
+                        row[key] = value.clone();
+                    }
+                }
+            }
+        }
+    }
 }
 
 struct FakeHost {
@@ -91,11 +108,29 @@ impl FakeHost {
                     }
                     "sessions.list" if state.refusing => json!({"error":"The host is busy"}),
                     "sessions.list" => json!({"result":state.rows.clone()}),
+                    "sessions.update" if state.refusing_updates => {
+                        json!({"error":"The host is read-only"})
+                    }
+                    "sessions.update" => {
+                        let update = request["params"].clone();
+                        match &mut state.held {
+                            Some(held) => held.push(update),
+                            None => state.apply(&update),
+                        }
+                        json!({"result":{}})
+                    }
                     other => json!({"error":format!("not served: {other}")}),
                 }
                 .to_string();
                 drop(state);
-                write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\
+                     Content-Type: application/json\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+                .unwrap();
             }
         });
         let client = Arc::new(monocode_core::remote::Connections::new(&directory));
@@ -119,6 +154,20 @@ impl FakeHost {
     }
     fn refuse_lists(&self, refusing: bool) {
         self.state.lock().unwrap().refusing = refusing;
+    }
+    fn refuse_updates(&self) {
+        self.state.lock().unwrap().refusing_updates = true;
+    }
+    /// Takes updates without listing them yet, like a listing read just
+    /// before the host took them.
+    fn hold_updates(&self) {
+        self.state.lock().unwrap().held = Some(Vec::new());
+    }
+    fn release_updates(&self) {
+        let mut state = self.state.lock().unwrap();
+        for update in state.held.take().unwrap_or_default() {
+            state.apply(&update);
+        }
     }
     fn sent(&self, method: &str) -> usize {
         self.state
@@ -456,4 +505,79 @@ fn pruning_untabbed_removed_remote_session_forgets_all_registry_state(cx: &mut T
         assert!(!shell.sessions.is_unseen_finished(extra));
         assert!(!shell.order.contains(&extra));
     });
+}
+
+fn pinned(ui: &Ui, cx: &mut TestAppContext) -> bool {
+    read(ui, cx, |shell, cx| {
+        let shown = shell.session_metadata(ui.chat, cx).unwrap().summary.pinned;
+        let row = shell.sessions.summary(ui.chat).unwrap().pinned;
+        assert_eq!(shown, row, "the view and the sidebar row agree");
+        shown
+    })
+}
+
+fn pin(ui: &Ui, cx: &mut TestAppContext) {
+    ui.window
+        .update(cx, |shell, window, cx| {
+            shell.run_session_menu(ui.chat, "pin", window, cx)
+        })
+        .unwrap();
+}
+
+#[gpui::test]
+fn a_pin_survives_a_listing_read_before_the_host_took_it(cx: &mut TestAppContext) {
+    let host = FakeHost::new(vec![host_row("chat", "New chat")]);
+    let ui = open(cx, &host);
+    host.hold_updates();
+    pin(&ui, cx);
+    assert!(pinned(&ui, cx));
+    refresh(&ui, cx);
+    assert_eq!(host.sent("sessions.update"), 1);
+    assert!(pinned(&ui, cx), "a stale listing must not unpin it");
+    host.release_updates();
+    refresh(&ui, cx);
+    assert!(pinned(&ui, cx));
+    // The host has it now, so its listings are believed again.
+    host.set("chat", "pinned", json!(false));
+    refresh(&ui, cx);
+    assert!(!pinned(&ui, cx), "another desktop's unpin shows");
+    read(&ui, cx, |shell, _| assert!(shell.error.is_none()));
+}
+
+#[gpui::test]
+fn a_rename_survives_a_listing_read_before_the_host_took_it(cx: &mut TestAppContext) {
+    let host = FakeHost::new(vec![host_row("chat", "New chat")]);
+    let ui = open(cx, &host);
+    host.hold_updates();
+    read(&ui, cx, |shell, cx| {
+        shell.remote_edit(
+            "rename the session",
+            &[ui.chat],
+            super::RemoteEdit::Title("Mine".into()),
+            cx,
+        )
+    });
+    refresh(&ui, cx);
+    assert_eq!(surfaces(&ui, cx), ["Mine"; 3]);
+    host.release_updates();
+    refresh(&ui, cx);
+    host.set("chat", "title", json!("Named elsewhere"));
+    refresh(&ui, cx);
+    assert_eq!(surfaces(&ui, cx), ["Named elsewhere"; 3]);
+}
+
+#[gpui::test]
+fn a_pin_the_host_refuses_comes_back_off_with_the_error(cx: &mut TestAppContext) {
+    let host = FakeHost::new(vec![host_row("chat", "New chat")]);
+    let ui = open(cx, &host);
+    host.refuse_updates();
+    pin(&ui, cx);
+    cx.run_until_parked();
+    assert!(!pinned(&ui, cx));
+    read(&ui, cx, |shell, _| {
+        let error = shell.error.clone().unwrap_or_default();
+        assert!(error.starts_with("Could not pin the session"), "{error}");
+    });
+    refresh(&ui, cx);
+    assert!(!pinned(&ui, cx));
 }

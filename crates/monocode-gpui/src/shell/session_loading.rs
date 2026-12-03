@@ -85,6 +85,7 @@ pub(super) struct SessionRegistry {
     pending_details: HashMap<i64, monocode_core::store::MobileSessionMetadata>,
     pending_orchestration_summaries: HashMap<i64, monocode_core::orchestration::Summary>,
     pending_started_by: HashMap<i64, i64>,
+    pub(super) unechoed: super::remote_sessions::UnechoedEdits,
 }
 
 impl SessionRegistry {
@@ -104,6 +105,7 @@ impl SessionRegistry {
             pending_details: metadata.details,
             pending_orchestration_summaries: metadata.orchestrations,
             pending_started_by: metadata.started_by,
+            unechoed: Default::default(),
         };
         (registry, metadata.groups, metadata.reminders)
     }
@@ -186,6 +188,7 @@ impl SessionRegistry {
         self.pending_details.remove(&id);
         self.pending_orchestration_summaries.remove(&id);
         self.pending_started_by.remove(&id);
+        self.unechoed.forget(id);
         for entry in self.entries.values_mut() {
             if entry.started_by == Some(id) {
                 entry.started_by = None;
