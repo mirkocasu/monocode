@@ -203,7 +203,8 @@ impl Store {
                 })
                 .collect::<Vec<_>>();
             let encoded = encode(&messages)?;
-            self.patch(
+            // The sidecar state below keeps the queue where the schema has no column for it.
+            self.patch_available(
                 id,
                 &[
                     ("queued_messages_json", json!(encoded)),

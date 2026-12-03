@@ -83,11 +83,14 @@ enum Refresh {
 }
 
 const MAX_BLOCK_CACHE: usize = 8;
+/// The encoded histories kept for tail merges, all sessions together. The
+/// newest one stays even when it alone is larger.
+const MAX_BLOCK_CACHE_BYTES: usize = 16 << 20;
 
-#[derive(Clone)]
+/// One source block as a write needs it: its stored JSON, not a parsed copy.
+/// Only the tail a write merges into is parsed again.
 struct CachedBlock {
-    value: Value,
-    json: Option<String>,
+    json: String,
     rows_len: usize,
     hash: [u8; 32],
     is_user: bool,
@@ -96,83 +99,88 @@ struct CachedBlock {
 }
 
 impl CachedBlock {
-    fn from_loaded(value: Value, rows_len: usize) -> Self {
-        let hash = HistoryRevision::block_hash(&value);
-        let is_user = desktop_contract::is_user(&value);
-        let is_draft = desktop_contract::is_draft(&value);
-        let is_work_candidate = crate::mono::work::is_candidate(&value);
-        Self {
-            value,
-            json: None,
-            rows_len,
-            hash,
-            is_user,
-            is_draft,
-            is_work_candidate,
-        }
-    }
-
-    fn from_value(value: Value) -> Result<Self, String> {
-        let json = encode(&value)?;
-        let rows_len = blocks::project_block(&value)?.len();
-        let hash = HistoryRevision::block_hash(&value);
-        let is_user = desktop_contract::is_user(&value);
-        let is_draft = desktop_contract::is_draft(&value);
-        let is_work_candidate = crate::mono::work::is_candidate(&value);
+    fn new(value: &Value, rows_len: usize) -> Result<Self, String> {
         Ok(Self {
-            value,
-            json: Some(json),
+            json: encode(value)?,
             rows_len,
-            hash,
-            is_user,
-            is_draft,
-            is_work_candidate,
+            hash: HistoryRevision::block_hash(value),
+            is_user: desktop_contract::is_user(value),
+            is_draft: desktop_contract::is_draft(value),
+            is_work_candidate: crate::mono::work::is_candidate(value),
         })
     }
 
-    fn ensure_json(&mut self) -> Result<&str, String> {
-        if self.json.is_none() {
-            self.json = Some(encode(&self.value)?);
-        }
-        Ok(self.json.as_deref().unwrap())
+    fn from_value(value: &Value) -> Result<Self, String> {
+        Self::new(value, blocks::project_block(value)?.len())
     }
 }
 
-#[derive(Clone)]
 struct CachedSessionBlocks {
-    raw_json: String,
     blocks: Vec<CachedBlock>,
     revision: HistoryRevision,
     work_stamp_absent: bool,
+}
+
+impl CachedSessionBlocks {
+    fn bytes(&self) -> usize {
+        self.blocks.iter().map(|b| b.json.len()).sum()
+    }
+
+    /// Whether `raw` is exactly these blocks as a write stores them, so the
+    /// database needs no parse to tell another window's edit apart.
+    fn stored_as(&self, raw: &str) -> bool {
+        let Some(mut rest) = raw.strip_prefix('[') else {
+            return false;
+        };
+        for (ix, block) in self.blocks.iter().enumerate() {
+            if ix > 0 {
+                let Some(next) = rest.strip_prefix(',') else {
+                    return false;
+                };
+                rest = next;
+            }
+            let Some(next) = rest.strip_prefix(block.json.as_str()) else {
+                return false;
+            };
+            rest = next;
+        }
+        rest == "]"
+    }
 }
 
 #[derive(Default)]
 struct BlockCache {
     entries: HashMap<i64, CachedSessionBlocks>,
     order: Vec<i64>,
+    bytes: usize,
 }
 
 impl BlockCache {
-    fn get(&mut self, id: i64) -> Option<CachedSessionBlocks> {
-        let entry = self.entries.get(&id)?.clone();
+    /// Moves the entry out for a write, which puts it back once it commits.
+    fn take(&mut self, id: i64) -> Option<CachedSessionBlocks> {
         self.order.retain(|&existing| existing != id);
-        self.order.push(id);
+        let entry = self.entries.remove(&id)?;
+        self.bytes -= entry.bytes();
         Some(entry)
     }
 
     fn insert(&mut self, id: i64, entry: CachedSessionBlocks) {
-        self.order.retain(|&existing| existing != id);
+        self.remove(id);
+        self.bytes += entry.bytes();
         self.order.push(id);
         self.entries.insert(id, entry);
-        while self.order.len() > MAX_BLOCK_CACHE {
+        while self.order.len() > MAX_BLOCK_CACHE
+            || (self.order.len() > 1 && self.bytes > MAX_BLOCK_CACHE_BYTES)
+        {
             let oldest = self.order.remove(0);
-            self.entries.remove(&oldest);
+            if let Some(entry) = self.entries.remove(&oldest) {
+                self.bytes -= entry.bytes();
+            }
         }
     }
 
     fn remove(&mut self, id: i64) {
-        self.order.retain(|&existing| existing != id);
-        self.entries.remove(&id);
+        self.take(id);
     }
 }
 
@@ -703,6 +711,9 @@ impl Store {
     }
     /// Notes the queue as this write leaves it, for the next queue write to check.
     pub(super) fn remember_queue(&self, id: i64, encoded: String) {
+        if !self.has_column("queued_messages_json") {
+            return;
+        }
         self.shared
             .pending
             .borrow_mut()
@@ -1235,27 +1246,49 @@ impl Store {
             .set(self.shared.full_block_parses.get() + 1);
         let blocks: Vec<Value> = parse(&raw)?;
         let mut rows = Vec::new();
-        let mut cached_blocks = Vec::with_capacity(blocks.len());
-        for block in blocks {
-            let block_rows = blocks::project_block(&block)?;
-            cached_blocks.push(CachedBlock::from_loaded(block, block_rows.len()));
-            rows.extend(block_rows);
+        let mut block_rows = Vec::with_capacity(blocks.len());
+        for block in &blocks {
+            let projected = blocks::project_block(block)?;
+            block_rows.push(projected.len());
+            rows.extend(projected);
         }
+        self.remember_blocks(id, &raw, &blocks, &block_rows)?;
+        Ok(Transcript { rows })
+    }
+    /// Notes the revision of a whole history just read, and keeps it for the
+    /// next streamed write when that write could reuse it as stored.
+    fn remember_blocks(
+        &self,
+        id: i64,
+        raw: &str,
+        blocks: &[Value],
+        block_rows: &[usize],
+    ) -> Result<(), String> {
+        if self.shared.read_only {
+            let revision = HistoryRevision::of(blocks);
+            self.shared.snapshots.borrow_mut().insert(id, revision);
+            return Ok(());
+        }
+        let cached_blocks: Vec<CachedBlock> = blocks
+            .iter()
+            .zip(block_rows)
+            .map(|(block, rows)| CachedBlock::new(block, *rows))
+            .collect::<Result<_, _>>()?;
         let revision =
             HistoryRevision::of_hashes(cached_blocks.len(), cached_blocks.iter().map(|b| b.hash));
         self.shared.snapshots.borrow_mut().insert(id, revision);
-        if !self.shared.read_only {
-            self.shared.block_cache.borrow_mut().insert(
-                id,
-                CachedSessionBlocks {
-                    raw_json: raw,
-                    blocks: cached_blocks,
-                    revision,
-                    work_stamp_absent: false,
-                },
-            );
+        let cached = CachedSessionBlocks {
+            blocks: cached_blocks,
+            revision,
+            work_stamp_absent: false,
+        };
+        let mut cache = self.shared.block_cache.borrow_mut();
+        if cached.stored_as(raw) {
+            cache.insert(id, cached);
+        } else {
+            cache.remove(id);
         }
-        Ok(Transcript { rows })
+        Ok(())
     }
     pub(super) fn open_conversation_local(
         &self,
@@ -1314,37 +1347,22 @@ impl Store {
                 .full_block_parses
                 .set(self.shared.full_block_parses.get() + 1);
             let blocks: Vec<Value> = parse(&raw)?;
-            let mut cached_blocks = Vec::with_capacity(blocks.len());
+            let mut block_rows = Vec::with_capacity(blocks.len());
             for block in &blocks {
                 operator |= Self::block_is_operator(block);
                 if draft_hint.is_none() && block["draft"] == true {
                     draft_hint = Some((rows.len(), block.clone()));
                 }
-                let block_rows = blocks::project_block(block)?;
+                let projected = blocks::project_block(block)?;
                 if let Some((turn, info)) =
-                    Self::turn_receipt_from_block(block, &block_rows, rows.len(), &mut root_turn)
+                    Self::turn_receipt_from_block(block, &projected, rows.len(), &mut root_turn)
                 {
                     receipts.insert(turn, info);
                 }
-                cached_blocks.push(CachedBlock::from_loaded(block.clone(), block_rows.len()));
-                rows.extend(block_rows);
+                block_rows.push(projected.len());
+                rows.extend(projected);
             }
-            let revision = HistoryRevision::of_hashes(
-                cached_blocks.len(),
-                cached_blocks.iter().map(|b| b.hash),
-            );
-            self.shared.snapshots.borrow_mut().insert(id, revision);
-            if !self.shared.read_only {
-                self.shared.block_cache.borrow_mut().insert(
-                    id,
-                    CachedSessionBlocks {
-                        raw_json: raw,
-                        blocks: cached_blocks,
-                        revision,
-                        work_stamp_absent: false,
-                    },
-                );
-            }
+            self.remember_blocks(id, &raw, &blocks, &block_rows)?;
             blob_blocks = blocks;
             before = None;
         }
@@ -1561,8 +1579,8 @@ impl Store {
                 .shared
                 .block_cache
                 .borrow_mut()
-                .get(id)
-                .filter(|c| c.raw_json == raw);
+                .take(id)
+                .filter(|c| c.stored_as(&raw));
             let Some(mut cached) = cached else {
                 #[cfg(test)]
                 self.shared
@@ -1585,7 +1603,7 @@ impl Store {
                 let mut next = blocks::merge(&current, start, rows)?;
                 self.restore_card_sessions(&mut next[current.len()..]);
                 let mut cached_blocks = Vec::with_capacity(next.len());
-                for block in next {
+                for block in &next {
                     cached_blocks.push(CachedBlock::from_value(block)?);
                 }
                 return self.commit_cached_blob(id, cached_blocks, !rows.is_empty(), false);
@@ -1615,8 +1633,8 @@ impl Store {
             }
             let tail_values: Vec<Value> = cached.blocks[prefix_blocks..]
                 .iter()
-                .map(|b| b.value.clone())
-                .collect();
+                .map(|b| parse(&b.json))
+                .collect::<Result<_, _>>()?;
             #[cfg(test)]
             self.shared
                 .merged_blocks_count
@@ -1624,13 +1642,13 @@ impl Store {
             let mut merged_tail = blocks::merge(&tail_values, start - prefix_rows, rows)?;
             self.restore_card_sessions(&mut merged_tail[tail_values.len()..]);
             let had_work = cached.blocks.iter().any(|b| b.is_work_candidate);
-            let old_tail = cached.blocks.split_off(prefix_blocks);
-            for (ix, val) in merged_tail.into_iter().enumerate() {
-                if let Some(old) = old_tail.get(ix).filter(|old| old.value == val) {
-                    cached.blocks.push(old.clone());
-                } else {
-                    cached.blocks.push(CachedBlock::from_value(val)?);
-                }
+            let mut old_tail = cached.blocks.split_off(prefix_blocks).into_iter();
+            for (ix, val) in merged_tail.iter().enumerate() {
+                let old = old_tail.next().filter(|_| tail_values.get(ix) == Some(val));
+                cached.blocks.push(match old {
+                    Some(old) => old,
+                    None => CachedBlock::from_value(val)?,
+                });
             }
             self.commit_cached_blob(
                 id,
@@ -1643,28 +1661,26 @@ impl Store {
     fn commit_cached_blob(
         &self,
         id: i64,
-        mut blocks: Vec<CachedBlock>,
+        blocks: Vec<CachedBlock>,
         bump_updated_at: bool,
         skip_work_stamp_if_empty: bool,
     ) -> Result<(), String> {
-        let mut total_len = 2 + blocks.len().saturating_sub(1);
-        for block in &mut blocks {
-            total_len += block.ensure_json()?.len();
-        }
+        let total_len =
+            2 + blocks.len().saturating_sub(1) + blocks.iter().map(|b| b.json.len()).sum::<usize>();
         let mut encoded = String::with_capacity(total_len);
         encoded.push('[');
         for (ix, block) in blocks.iter().enumerate() {
             if ix > 0 {
                 encoded.push(',');
             }
-            encoded.push_str(block.json.as_deref().unwrap());
+            encoded.push_str(&block.json);
         }
         encoded.push(']');
         let has_user = blocks.iter().any(|b| b.is_user);
         let is_draft = blocks.iter().any(|b| b.is_draft);
         let has_work = blocks.iter().any(|b| b.is_work_candidate);
         let revision = HistoryRevision::of_hashes(blocks.len(), blocks.iter().map(|b| b.hash));
-        self.patch(id, &[("blocks_json", json!(encoded))])?;
+        self.patch(id, &[("blocks_json", Value::String(encoded))])?;
         self.patch_available(
             id,
             &[
@@ -1687,7 +1703,7 @@ impl Store {
             let work: String = blocks
                 .iter()
                 .filter(|b| b.is_work_candidate)
-                .map(|b| b.json.as_deref().unwrap())
+                .map(|b| b.json.as_str())
                 .collect();
             let key = keys::work_stamp(id);
             let previous = self.setting(&key)?.unwrap_or_default();
@@ -1700,7 +1716,6 @@ impl Store {
         self.shared.pending.borrow_mut().push(Refresh::CachedBlocks(
             id,
             CachedSessionBlocks {
-                raw_json: encoded,
                 blocks,
                 revision,
                 work_stamp_absent,
