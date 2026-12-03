@@ -1,6 +1,5 @@
 use super::*;
 use serde_json::json;
-use std::time::Instant;
 
 fn runtime(source: &str) -> VisualRuntime {
     VisualRuntime::new(source).unwrap()
@@ -342,22 +341,4 @@ fn layouts_expose_their_children_and_other_nodes_have_none() {
     let counts: Vec<usize> = tree.children().iter().map(|c| c.children().len()).collect();
     assert_eq!(counts, [1, 0, 2]);
     assert!(tree.children()[0].children()[0].children().is_empty());
-}
-
-#[test]
-fn waiting_to_be_scheduled_is_not_charged_to_the_time_budget() {
-    let before = thread_cpu_time();
-    std::thread::sleep(Duration::from_millis(120));
-    assert!(
-        thread_cpu_time() - before < Duration::from_millis(60),
-        "a sleeping thread uses no CPU time"
-    );
-    let before = thread_cpu_time();
-    let started = Instant::now();
-    while thread_cpu_time() - before < Duration::from_millis(20)
-        && started.elapsed() < Duration::from_secs(30)
-    {
-        std::hint::black_box(0);
-    }
-    assert!(thread_cpu_time() - before >= Duration::from_millis(20));
 }

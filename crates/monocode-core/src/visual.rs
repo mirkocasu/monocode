@@ -6,6 +6,7 @@
 mod model;
 pub use model::*;
 
+use crate::util::clock::thread_cpu_time;
 use rquickjs::{Context, Function, Object, Persistent, Runtime};
 use std::{cell::Cell, rc::Rc, sync::Arc, time::Duration};
 
@@ -13,24 +14,6 @@ use std::{cell::Cell, rc::Rc, sync::Arc, time::Duration};
 pub const MEMORY_LIMIT_BYTES: usize = 16 * 1024 * 1024;
 const TREE_BYTES: usize = 1024 * 1024;
 const CALL_DEADLINE: Duration = Duration::from_millis(60);
-
-/// CPU time the calling thread has used. The time budget is charged in CPU
-/// time so a call that a busy machine preempted is not cut short for waiting.
-fn thread_cpu_time() -> Duration {
-    #[cfg(unix)]
-    {
-        let mut now = libc::timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
-        // SAFETY: `now` is a valid timespec for the call to fill in.
-        if unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut now) } == 0 {
-            return Duration::new(now.tv_sec as u64, now.tv_nsec as u32);
-        }
-    }
-    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    START.get_or_init(std::time::Instant::now).elapsed()
-}
 
 /// An isolated program. Keep it alive to preserve state between native events.
 /// Field order ensures all persistent JS values are dropped before their VM.

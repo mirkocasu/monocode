@@ -1,4 +1,5 @@
 //! Leaf helpers shared across core. Nothing here depends on a feature module.
+pub mod clock;
 pub mod color;
 pub mod env;
 pub mod fsx;
