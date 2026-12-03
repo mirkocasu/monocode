@@ -1,6 +1,7 @@
 //! The idempotency rule of app calls, the same for Operator threads and Monos:
 //! a request id replays its result when the input is the same, is refused when
 //! it differs, and only calls that change something leave a durable receipt.
+use crate::store::keys;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -134,6 +135,18 @@ pub fn parse_receipt(raw: &str, now: u64) -> Result<Option<Receipt>, String> {
     }))
 }
 
+/// Deletes the stored receipts, of Operator threads and Monos, that are past
+/// their lifetime. One that cannot be read stays: a lookup reports it rather
+/// than running its call again.
+pub fn forget_expired(store: &crate::store::Store, now: u64) -> Result<usize, String> {
+    let mut removed = 0;
+    for prefix in [keys::APP_RECEIPT, keys::OPERATOR_RECEIPT] {
+        removed += store
+            .forget_settings_where(prefix, |raw| matches!(parse_receipt(raw, now), Ok(None)))?;
+    }
+    Ok(removed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -198,5 +211,42 @@ mod tests {
         assert!(parse_receipt(&legacy, u64::MAX).unwrap().is_some());
         assert!(parse_receipt("not json", 0).is_err());
         assert_eq!(ledger.receipt_key(1, "r"), "receipt:1:r");
+    }
+
+    #[test]
+    fn expired_receipts_leave_the_store_and_the_rest_stay() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(&dir.path().join("monocode.db")).unwrap();
+        let mut ledger = ledger();
+        let day = 24 * 60 * 60 * 1000;
+        let old = ledger
+            .settle(1, "old", "f", &Ok(json!(1)), false, day)
+            .unwrap();
+        let live = ledger
+            .settle(1, "live", "f", &Ok(json!(2)), false, RECEIPT_LIFETIME_MS)
+            .unwrap();
+        let legacy = json!(["f", {"Ok": 3}]).to_string();
+        let rows = [
+            (keys::app_receipt(1, "old"), old.clone()),
+            (keys::operator_receipt(2, "old"), old),
+            (keys::app_receipt(1, "live"), live),
+            (keys::app_receipt(1, "legacy"), legacy),
+            (keys::app_receipt(1, "unreadable"), "not json".to_string()),
+            ("workspace".to_string(), "saved tabs".to_string()),
+        ];
+        for (key, value) in &rows {
+            store.save_setting(key, value).unwrap();
+        }
+        let now = day + RECEIPT_LIFETIME_MS + 1;
+        assert_eq!(forget_expired(&store, now).unwrap(), 2);
+        for (key, value) in &rows {
+            let kept = store.setting(key).unwrap();
+            if key.ends_with(&crate::util::ids::content_hash("old")) {
+                assert_eq!(kept, None, "{key} expired");
+            } else {
+                assert_eq!(kept.as_ref(), Some(value), "{key} stays");
+            }
+        }
+        assert_eq!(forget_expired(&store, now).unwrap(), 0);
     }
 }

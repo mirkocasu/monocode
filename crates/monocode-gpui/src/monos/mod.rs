@@ -36,7 +36,7 @@ use crate::{
 };
 use gpui::{
     AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, MouseButton, Role,
-    SharedString, Subscription, WeakEntity, Window, div, prelude::*, px, rgb,
+    SharedString, WeakEntity, Window, div, prelude::*, px, rgb,
 };
 use monocode_core::transcript::Role as RowRole;
 use monocode_core::{
@@ -114,7 +114,6 @@ pub(crate) struct Monos {
     store: Database,
     root: PathBuf,
     prefs: crate::settings::Preferences,
-    observations: Vec<Subscription>,
     error: Option<String>,
     roster: roster::State,
     scheduler: scheduler::State,
@@ -228,6 +227,13 @@ impl Monos {
                 (mono.id.clone(), mono.session_id, native, document.cloned())
             })
         })
+    }
+    /// The subscriptions held for chats, fields and habit runs.
+    #[cfg(test)]
+    pub(crate) fn subscription_count(&self) -> usize {
+        self.roster.chat_observation_count()
+            + self.surfaces.editor.field_observation_count()
+            + self.scheduler.running.len()
     }
     #[cfg(test)]
     pub(crate) fn status_syncs(&self) -> usize {
@@ -401,7 +407,6 @@ impl Monos {
             store,
             root,
             prefs,
-            observations: Vec::new(),
             error: roster_error,
             roster: roster::State::new(roster, None),
             scheduler: scheduler::State::default(),
@@ -775,8 +780,9 @@ impl Monos {
                     }
                     view.load(cx);
                 });
+                let mut observations = Vec::new();
                 let source = id.clone();
-                this.observations.push(cx.subscribe(
+                observations.push(cx.subscribe(
                     &view,
                     move |this, _, event: &MonoSubmitted, cx| {
                         this.enqueue(
@@ -793,14 +799,11 @@ impl Monos {
                     },
                 ));
                 let source = id.clone();
-                this.observations.push(cx.subscribe(
-                    &view,
-                    move |this, _, _: &SessionChanged, cx| {
-                        this.chat_changed(&source, cx);
-                    },
-                ));
+                observations.push(cx.subscribe(&view, move |this, _, _: &SessionChanged, cx| {
+                    this.chat_changed(&source, cx);
+                }));
                 let source = id.clone();
-                this.observations.push(cx.subscribe(
+                observations.push(cx.subscribe(
                     &view,
                     move |this, _, _: &crate::conversation::UsageResumed, cx| {
                         let empty = this.roster.get(&source).is_none_or(|m| m.outbox.is_empty());
@@ -825,27 +828,26 @@ impl Monos {
                 ));
                 let source = id.clone();
                 let mut shown = None;
-                this.observations
-                    .push(cx.observe(&view, move |this, view, cx| {
-                        // A chat notifies on every streamed update. The Monos show
-                        // its status and rows, and a running turn's steps while
-                        // the Activity tab is open.
-                        let chat = view.read(cx);
-                        let seen = (
-                            MonoStatus::of(Some(&view), cx),
-                            chat.is_busy(),
-                            chat.mono_rows(cx).len(),
-                        );
-                        if this.roster.active.as_ref() == Some(&source)
-                            && (shown.replace(seen) != Some(seen)
-                                || this.surfaces.overview.tab == OverviewTab::Activity)
-                        {
-                            cx.notify();
-                        }
-                        this.dispatch(&source, cx);
-                    }));
+                observations.push(cx.observe(&view, move |this, view, cx| {
+                    // A chat notifies on every streamed update. The Monos show
+                    // its status and rows, and a running turn's steps while
+                    // the Activity tab is open.
+                    let chat = view.read(cx);
+                    let seen = (
+                        MonoStatus::of(Some(&view), cx),
+                        chat.is_busy(),
+                        chat.mono_rows(cx).len(),
+                    );
+                    if this.roster.active.as_ref() == Some(&source)
+                        && (shown.replace(seen) != Some(seen)
+                            || this.surfaces.overview.tab == OverviewTab::Activity)
+                    {
+                        cx.notify();
+                    }
+                    this.dispatch(&source, cx);
+                }));
                 let source = id.clone();
-                this.observations.push(cx.subscribe(
+                observations.push(cx.subscribe(
                     &view,
                     move |this, _, event: &crate::conversation::MonoQueueChanged, cx| {
                         this.queue_changed(&source, &event.id, event.remove, cx)
@@ -854,7 +856,7 @@ impl Monos {
                 let transcript = view.read(cx).transcript().clone();
                 let target = view.clone();
                 let source = id.clone();
-                this.observations.push(cx.subscribe(
+                observations.push(cx.subscribe(
                     &transcript,
                     move |this, transcript, event: &crate::transcript::MonoResponseAction, cx| {
                         match event {
@@ -885,13 +887,13 @@ impl Monos {
                     },
                 ));
                 let source = id.clone();
-                this.observations.push(cx.subscribe(
+                observations.push(cx.subscribe(
                     &transcript,
                     move |this, _, event: &crate::transcript::CardAction, cx| {
                         this.card_action(&source, &event.0, cx)
                     },
                 ));
-                this.roster.chats.insert(id.clone(), view);
+                this.roster.insert_chat(id.clone(), view, observations);
                 if let Some(handle) = this.parent_window {
                     let owner = cx.weak_entity();
                     let id = id.clone();
@@ -1123,8 +1125,7 @@ impl Monos {
                 .update(cx, |details, cx| details.reset(cx));
             self.surfaces
                 .editor
-                .fields
-                .retain(|k, _| matches!(k, Field::File(_)));
+                .retain_fields(|k| matches!(k, Field::File(_)));
             self.surfaces.editor.files = None;
             self.surfaces.overview.activity = None;
             self.surfaces.overview.activity_turn = None;

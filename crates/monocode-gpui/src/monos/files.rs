@@ -30,10 +30,8 @@ impl Monos {
                 let mono = this.roster.get_mut(&id).ok_or("Mono no longer exists")?;
                 mono.name.clear();
                 let key = format!("{id}:SOUL.md");
-                this.surfaces
-                    .editor
-                    .fields
-                    .remove(&Field::File(key.clone()));
+                let soul = Field::File(key.clone());
+                this.surfaces.editor.retain_fields(|field| field != &soul);
                 this.surfaces.editor.file_versions.remove(&key);
                 if this.roster.active.as_deref() == Some(&id) {
                     this.surfaces.editor.files = Some(files);
@@ -154,11 +152,10 @@ impl Monos {
             .collect::<Vec<_>>();
         for field in fields {
             if self.surfaces.editor.field_blurs.insert(field.entity_id()) {
-                self.observations.push(cx.on_blur(
-                    &field.focus_handle(cx),
-                    window,
-                    |this, _, cx| this.save_open_file(cx),
-                ));
+                let blur = cx.on_blur(&field.focus_handle(cx), window, |this, _, cx| {
+                    this.save_open_file(cx)
+                });
+                self.surfaces.editor.observe_field(&field, blur);
             }
         }
     }
@@ -266,7 +263,7 @@ impl Monos {
     }
     /// Starts the Mono's chat afresh, once confirmed here or on the phone.
     pub(super) fn clear_conversation(&mut self, id: &str, cx: &mut Context<Self>) {
-        if let Some(view) = self.roster.chats.remove(id) {
+        if let Some(view) = self.roster.remove_chat(id) {
             view.update(cx, |v, cx| v.stop_if_busy(cx));
         }
         // A load still on its way would bring the old conversation back.
@@ -299,7 +296,7 @@ impl Monos {
     }
     /// Takes the Mono off the roster, once confirmed here or on the phone.
     pub(super) fn remove_mono(&mut self, id: &str, cx: &mut Context<Self>) {
-        if let Some(view) = self.roster.chats.remove(id) {
+        if let Some(view) = self.roster.remove_chat(id) {
             view.update(cx, |v, cx| v.stop_if_busy(cx));
         }
         for run in self.scheduler.running.values().filter(|r| r.mono == id) {
@@ -321,7 +318,7 @@ impl Monos {
             .editor
             .file_versions
             .retain(|key, _| !key.starts_with(&files));
-        self.surfaces.editor.fields.retain(|key, _| match key {
+        self.surfaces.editor.retain_fields(|key| match key {
             Field::File(key) => !key.starts_with(&files),
             Field::MemoryEdit(mono, _) => mono != id,
             _ => true,

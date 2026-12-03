@@ -29,6 +29,8 @@ pub(super) struct State {
     pub(super) _bridge_task: Option<gpui::Task<()>>,
     pub(super) completion_work: HashSet<(String, mono::Origin)>,
     pub(super) ledger: monocode_core::app_access::ledger::Ledger,
+    /// When expired receipts are next deleted from the store.
+    pub(super) receipts_due: Option<std::time::Instant>,
 }
 
 impl State {
@@ -44,6 +46,7 @@ impl State {
                 1024,
                 monocode_core::store::keys::app_receipt,
             ),
+            receipts_due: None,
         }
     }
 
@@ -94,7 +97,27 @@ fn folder_color(color: u32) -> Option<usize> {
         .position(|c| *c == color)
         .or(mono::COLORS_MONO.contains(&color).then_some(PURPLE))
 }
+/// How often expired receipts are deleted from the store.
+const RECEIPT_SWEEP: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 impl Monos {
+    /// Deletes expired app receipts on the first call and then once a day.
+    pub(super) fn sweep_receipts(&mut self, cx: &mut Context<Self>) {
+        let now = cx.background_executor().now();
+        if self.host.receipts_due.is_some_and(|due| now < due) {
+            return;
+        }
+        self.host.receipts_due = Some(now + RECEIPT_SWEEP);
+        let store = self.store.clone();
+        cx.background_executor()
+            .spawn(async move {
+                let swept =
+                    locked(&store).and_then(|db| app::ledger::forget_expired(&db, now_ms()));
+                if let Err(error) = swept {
+                    eprintln!("Cannot delete expired app receipts: {error}");
+                }
+            })
+            .detach();
+    }
     fn app_caller(&self, call: &Call) -> Result<Mono, String> {
         let mono = self
             .roster

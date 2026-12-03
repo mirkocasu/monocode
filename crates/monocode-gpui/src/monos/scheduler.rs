@@ -15,8 +15,8 @@ use crate::{
     ui::{AnchorSlot, icon},
 };
 use gpui::{
-    AnyElement, App, Context, Entity, Focusable, Role, SharedString, Window, div, prelude::*, px,
-    rgb,
+    AnyElement, App, Context, Entity, Focusable, Role, SharedString, Subscription, Window, div,
+    prelude::*, px, rgb,
 };
 use monocode_core::{
     agent::{AccessMode, Settings},
@@ -44,6 +44,7 @@ pub(super) struct RunningHabit {
     pub(super) waiting_since: Option<u64>,
     pub(super) cards: Vec<serde_json::Value>,
     pub(super) mailbox: Vec<String>,
+    _changed: Subscription,
 }
 
 #[derive(Default)]
@@ -675,8 +676,7 @@ impl Monos {
     pub(super) fn clear_habit_fields(&mut self) {
         self.surfaces
             .editor
-            .fields
-            .retain(|key, _| !matches!(key, Field::Habit(_)));
+            .retain_fields(|key| !matches!(key, Field::Habit(_)));
         self.scheduler.ui.error = None;
         self.scheduler.ui.revision = self.scheduler.ui.revision.wrapping_add(1);
     }
@@ -1039,10 +1039,10 @@ impl Monos {
                 f.set_line_height(20.);
             });
             for field in [&name, &instructions] {
-                self.observations
-                    .push(cx.subscribe(field, |this, _, _: &input::Submitted, cx| {
-                        this.save_habit(cx)
-                    }));
+                let submitted = cx.subscribe(field, |this, _, _: &input::Submitted, cx| {
+                    this.save_habit(cx)
+                });
+                self.surfaces.editor.observe_field(field, submitted);
             }
         }
         for (key, text) in [
@@ -1570,6 +1570,7 @@ impl Monos {
         self.surface(work, cx);
     }
     pub(super) fn tick(&mut self, cx: &mut Context<Self>) {
+        self.sweep_receipts(cx);
         if !self.prefs.monos {
             return;
         }
@@ -1798,11 +1799,10 @@ impl Monos {
                             v.install_transfer(settings, None, cx);
                             v.configure_mono(mono, root, env, cx);
                         });
-                        this.observations.push(
-                            cx.subscribe(&view, move |this, _, _: &SessionChanged, cx| {
+                        let changed = cx
+                            .subscribe(&view, move |this, _, _: &SessionChanged, cx| {
                                 this.habit_changed(session, cx)
-                            }),
-                        );
+                            });
                         this.scheduler.running.insert(
                             session,
                             RunningHabit {
@@ -1815,6 +1815,7 @@ impl Monos {
                                 waiting_since: None,
                                 cards: Vec::new(),
                                 mailbox: Vec::new(),
+                                _changed: changed,
                             },
                         );
                         this.scheduler.active_run = Some(session);

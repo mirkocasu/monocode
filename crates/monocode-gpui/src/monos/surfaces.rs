@@ -12,7 +12,7 @@ use crate::{
     popover::{Anchor, Menu},
     ui::AnchorSlot,
 };
-use gpui::{Context, Entity, FocusHandle, Pixels, Point, Subscription, Task};
+use gpui::{Context, Entity, EntityId, FocusHandle, Pixels, Point, Subscription, Task};
 use monocode_core::mono::files::AgentFiles;
 use std::{
     collections::{HashMap, HashSet},
@@ -58,11 +58,35 @@ pub(super) struct EditorState {
     pub(super) memory_edit: Option<String>,
     pub(super) memory_adding: bool,
     pub(super) memory_pending: HashSet<Field>,
-    pub(super) field_blurs: HashSet<gpui::EntityId>,
+    pub(super) field_blurs: HashSet<EntityId>,
+    /// What each field's events drive, dropped with the field.
+    field_observations: HashMap<EntityId, Vec<Subscription>>,
     pub(super) file_versions: HashMap<String, (String, String)>,
     pub(super) saving_files: HashSet<String>,
     pub(super) file_load_revision: u64,
     pub(super) files: Option<AgentFiles>,
+}
+
+impl EditorState {
+    pub(super) fn observe_field(&mut self, field: &Entity<Input>, subscription: Subscription) {
+        self.field_observations
+            .entry(field.entity_id())
+            .or_default()
+            .push(subscription);
+    }
+
+    /// Keeps the fields `keep` accepts; the others go with their subscriptions.
+    pub(super) fn retain_fields(&mut self, mut keep: impl FnMut(&Field) -> bool) {
+        self.fields.retain(|key, _| keep(key));
+        let live: HashSet<EntityId> = self.fields.values().map(Entity::entity_id).collect();
+        self.field_blurs.retain(|id| live.contains(id));
+        self.field_observations.retain(|id, _| live.contains(id));
+    }
+
+    #[cfg(test)]
+    pub(super) fn field_observation_count(&self) -> usize {
+        self.field_observations.values().map(Vec::len).sum()
+    }
 }
 
 /// Document view caches (markdown, legacy HTML and native visuals) and work metadata cache.
@@ -148,6 +172,7 @@ impl State {
                 memory_adding: false,
                 memory_pending: HashSet::new(),
                 field_blurs: HashSet::new(),
+                field_observations: HashMap::new(),
                 file_versions: HashMap::new(),
                 saving_files: HashSet::new(),
                 file_load_revision: 0,

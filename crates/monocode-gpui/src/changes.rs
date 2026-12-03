@@ -332,6 +332,18 @@ impl Changes {
             }
         }
     }
+    /// Whether closing the view would lose something: a commit message being
+    /// written or amended, or a git action still running.
+    pub(crate) fn holds_work(&self, cx: &App) -> bool {
+        self.busy.is_some()
+            || self.amend.is_some()
+            || !self.message.read(cx).text().trim().is_empty()
+    }
+    #[cfg(test)]
+    pub(crate) fn write_message(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.message
+            .update(cx, |m, cx| m.set_text(text.to_owned(), cx));
+    }
     pub(crate) fn resume(&mut self, cx: &mut Context<Self>) {
         if self.enabled {
             self.refresh_pr(cx);
