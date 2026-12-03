@@ -284,3 +284,57 @@ it.skipIf(process.platform === "win32")(
     ).rejects.toThrow();
   },
 );
+
+it("fingerprints each changed side by its diff contents in one call", async () => {
+  const { commands, repo } = fixture();
+  const a = repo("a");
+  a.write("chosen.txt", "staged\n");
+  a.git("add", "chosen.txt");
+  a.write("chosen.txt", "working\n");
+  a.write("other.txt", "edited\n");
+  const sides = [
+    { relative: "chosen.txt", staged: true },
+    { relative: "chosen.txt", staged: false },
+    { relative: "other.txt", staged: false },
+  ];
+  const fingerprints = () =>
+    commands.run("git_diff_fingerprints", { cwd: a.cwd, files: sides }) as Promise<string[]>;
+  const first = await fingerprints();
+  expect(first).toHaveLength(3);
+  for (const fingerprint of first) expect(fingerprint).toMatch(/^[0-9a-f]{64}$/);
+  expect(new Set(first).size).toBe(3);
+  expect(await fingerprints()).toEqual(first);
+
+  a.write("other.txt", "edited again\n");
+  const edited = await fingerprints();
+  expect(edited[2]).not.toBe(first[2]);
+  expect(edited.slice(0, 2)).toEqual(first.slice(0, 2));
+
+  a.write("chosen.txt", "staged\n");
+  a.git("add", "chosen.txt");
+  a.write("chosen.txt", "working\n");
+  const restaged = await fingerprints();
+  expect(restaged[0]).toBe(first[0]);
+  a.write("chosen.txt", "working too\n");
+  const unstagedEdit = await fingerprints();
+  expect(unstagedEdit[0]).toBe(first[0]);
+  expect(unstagedEdit[1]).not.toBe(first[1]);
+});
+
+it("refuses fingerprint requests outside the checkout or above the bound", async () => {
+  const { commands, repo } = fixture();
+  const a = repo("a");
+  a.write("chosen.txt", "edited\n");
+  await expect(
+    commands.run("git_diff_fingerprints", {
+      cwd: a.cwd,
+      files: [{ relative: "../escape.txt", staged: false }],
+    }),
+  ).rejects.toThrow();
+  await expect(
+    commands.run("git_diff_fingerprints", {
+      cwd: a.cwd,
+      files: Array.from({ length: 501 }, () => ({ relative: "chosen.txt", staged: false })),
+    }),
+  ).rejects.toThrow("Too many files");
+});

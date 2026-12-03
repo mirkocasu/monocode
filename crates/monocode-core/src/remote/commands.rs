@@ -59,6 +59,7 @@ commands! {
     GitDiffFiles => "git_diff_files", RelativeFiles;
     GitDiffStats => "git_diff_stats", Plain;
     GitFileDiff => "git_file_diff", RelativeEntry;
+    GitDiffFingerprints => "git_diff_fingerprints", Plain;
     GitStageContents => "git_stage_contents", Plain;
     GitStageFile => "git_stage_file", Plain;
     GitUnstageFile => "git_unstage_file", Plain;
