@@ -135,11 +135,18 @@ pub(crate) struct Workspace {
     classic_layout: bool,
     new_layout_boxy: bool,
     pub project_rail_open: bool,
-    pub project_rail_monos_pinned: bool,
+    /// Read from snapshots saved before the pin lived in the preferences;
+    /// `restore` moves it there and it is never written back.
+    #[serde(rename = "project_rail_monos_pinned", skip_serializing)]
+    legacy_rail_monos_pinned: bool,
     project_rail_width: f32,
     project_rail_pinned: HashSet<String>,
     project_rail_groups: Vec<ProjectRailGroup>,
     project_rail_assignments: HashMap<String, String>,
+    /// Changes whenever the projects, pins, groups or assignments do, so the
+    /// rail rebuilds its rows only then.
+    #[serde(skip)]
+    rail_revision: u64,
     pub classic_sidebar_tabs: HashMap<String, String>,
     pub classic_sidebar_tab_order: Vec<String>,
     pub new_layout_prompt_dismissed: bool,
@@ -493,11 +500,12 @@ impl Default for Workspace {
             // Fresh installs start on the boxy frame; saved choices are kept.
             new_layout_boxy: true,
             project_rail_open: true,
-            project_rail_monos_pinned: false,
+            legacy_rail_monos_pinned: false,
             project_rail_width: PROJECT_RAIL_WIDTH_DEFAULT,
             project_rail_pinned: HashSet::new(),
             project_rail_groups: Vec::new(),
             project_rail_assignments: HashMap::new(),
+            rail_revision: 0,
             classic_sidebar_tabs: HashMap::new(),
             classic_sidebar_tab_order: Vec::new(),
             new_layout_prompt_dismissed: false,
@@ -510,11 +518,6 @@ impl Default for Workspace {
         }
     }
 }
-#[cfg(test)]
-thread_local! {
-    pub(crate) static RESTORES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
 pub(crate) enum TabLeafIds<'a> {
     Single(std::iter::Once<i64>),
     Tree(LeafIds<'a>),
@@ -656,6 +659,9 @@ impl Workspace {
     }
     pub fn project_rail_assignments(&self) -> &HashMap<String, String> {
         &self.project_rail_assignments
+    }
+    pub fn rail_revision(&self) -> u64 {
+        self.rail_revision
     }
     pub fn tabs(&self) -> &[i64] {
         &self.tabs
@@ -828,8 +834,6 @@ impl Workspace {
     }
 
     pub fn restore(saved: Option<&str>, sessions: &[(i64, String)], cwd: &str) -> Self {
-        #[cfg(test)]
-        RESTORES.with(|count| count.set(count.get() + 1));
         let mut state = saved
             .and_then(|s| serde_json::from_str::<Self>(s).ok())
             .unwrap_or_default();
@@ -844,6 +848,7 @@ impl Workspace {
         state.settle_mono_panes();
         state.prune_terminal_panes();
         state.normalize_title_order();
+        state.migrate_legacy_sidecar(sessions);
         state.restore_active_and_focus(saved.is_none(), sessions, cwd);
         state.clamp_widths();
         state
@@ -852,6 +857,9 @@ impl Workspace {
         state.restore_docks();
         state.add_project(cwd);
         state.add_project(&state.project.clone());
+        if std::mem::take(&mut state.legacy_rail_monos_pinned) {
+            state.preferences.rail_monos_pinned = true;
+        }
         state
     }
     fn clamp_widths(&mut self) {
@@ -921,7 +929,9 @@ impl Workspace {
             dock.clamp_size((4000., 4000.));
         }
     }
-    fn restore_active_and_focus(&mut self, fresh: bool, sessions: &[(i64, String)], cwd: &str) {
+    /// An old native sidecar could focus an internal session folder. It must
+    /// not restore that folder as a remembered user project.
+    fn migrate_legacy_sidecar(&mut self, sessions: &[(i64, String)]) {
         if self
             .desktop_project_preferences
             .as_ref()
@@ -933,10 +943,10 @@ impl Workspace {
                 })
             })
         {
-            // An old native sidecar could focus an internal session folder.
-            // It must not restore that folder as a remembered user project.
             self.active = None;
         }
+    }
+    fn restore_active_and_focus(&mut self, fresh: bool, sessions: &[(i64, String)], cwd: &str) {
         if self.active.is_none_or(|id| self.tab_of(id).is_none()) {
             self.active = self
                 .project_focus
@@ -988,6 +998,7 @@ impl Workspace {
         self.archived_projects.retain(|p| p != path);
         if !self.projects.iter().any(|p| p == path) {
             self.projects.push(path.into());
+            self.rail_revision += 1;
         }
     }
     pub fn archive_project(&mut self, path: &str) {
@@ -995,6 +1006,7 @@ impl Workspace {
         self.archived_projects.insert(0, path.to_owned());
     }
     pub fn remove_from_rail(&mut self, path: &str) {
+        self.rail_revision += 1;
         self.projects.retain(|p| p != path);
         self.project_rail_pinned.remove(path);
     }
@@ -1002,6 +1014,7 @@ impl Workspace {
         self.remove_from_rail(path);
         self.archived_projects.retain(|p| p != path);
         self.project_rail_assignments.remove(path);
+        self.rail_revision += 1;
         self.project_appearance.remove(path);
         self.project_focus.remove(path);
         self.collapsed.remove(path);
@@ -1009,17 +1022,21 @@ impl Workspace {
     #[cfg(test)]
     pub fn set_projects(&mut self, projects: Vec<String>) {
         self.projects = projects;
+        self.rail_revision += 1;
     }
     #[cfg(test)]
     pub fn retain_projects(&mut self, f: impl FnMut(&String) -> bool) {
         self.projects.retain(f);
+        self.rail_revision += 1;
     }
     pub fn toggle_project_rail_pin(&mut self, path: &str) {
+        self.rail_revision += 1;
         if !self.project_rail_pinned.remove(path) {
             self.project_rail_pinned.insert(path.into());
         }
     }
     pub fn assign_project_rail_group(&mut self, path: &str, group: Option<&str>) {
+        self.rail_revision += 1;
         match group {
             None => {
                 self.project_rail_assignments.remove(path);
@@ -1032,21 +1049,25 @@ impl Workspace {
     }
     pub fn create_project_rail_group(&mut self, path: Option<&str>, group: ProjectRailGroup) {
         let id = group.id.clone();
+        self.rail_revision += 1;
         self.project_rail_groups.push(group);
         if let Some(path) = path {
             self.project_rail_assignments.insert(path.into(), id);
         }
     }
     pub fn delete_project_rail_group(&mut self, id: &str) {
+        self.rail_revision += 1;
         self.project_rail_groups.retain(|g| g.id != id);
         self.project_rail_assignments.retain(|_, group| group != id);
     }
     pub fn toggle_project_rail_group_collapsed(&mut self, id: &str) {
+        self.rail_revision += 1;
         if let Some(group) = self.project_rail_groups.iter_mut().find(|g| g.id == id) {
             group.collapsed = !group.collapsed;
         }
     }
     pub fn update_project_rail_group(&mut self, id: &str, f: impl FnOnce(&mut ProjectRailGroup)) {
+        self.rail_revision += 1;
         if let Some(group) = self.project_rail_groups.iter_mut().find(|g| g.id == id) {
             f(group);
         }
@@ -1056,6 +1077,7 @@ impl Workspace {
         subset: &HashSet<String>,
         reordered: Vec<String>,
     ) {
+        self.rail_revision += 1;
         let groups: HashMap<_, _> = self
             .project_rail_groups
             .iter()
@@ -1072,6 +1094,7 @@ impl Workspace {
         }
     }
     pub fn reorder_project_subset(&mut self, subset: &HashSet<String>, reordered: Vec<String>) {
+        self.rail_revision += 1;
         let mut order = reordered.into_iter();
         for path in &mut self.projects {
             if subset.contains(path.as_str())
@@ -1084,10 +1107,12 @@ impl Workspace {
     #[cfg(test)]
     pub fn set_project_rail_groups(&mut self, groups: Vec<ProjectRailGroup>) {
         self.project_rail_groups = groups;
+        self.rail_revision += 1;
     }
     #[cfg(test)]
     pub fn set_project_rail_assignments(&mut self, assignments: HashMap<String, String>) {
         self.project_rail_assignments = assignments;
+        self.rail_revision += 1;
     }
     /// The rail group a project is listed under. Assignments to deleted
     /// groups leave the project in the ungrouped list.
@@ -1154,6 +1179,7 @@ impl Workspace {
         }
         let project = self.projects.remove(from);
         self.projects.insert(to, project);
+        self.rail_revision += 1;
         true
     }
     /// Moves a project one place along what the layout shows, staying inside
@@ -2200,8 +2226,20 @@ mod tests {
     fn desktop_snapshot_translation_deserializes_and_retains_unported_metadata() {
         let source = serde_json::json!({
             "projectCwd":"/work", "activeTabId":"tab",
-            "tabs":[{"id":"tab", "focusedId":"b", "groupId":"assigned", "editorPanes":[], "layout":{"type":"split", "dir":"down", "children":[{"type":"leaf","id":"a"},{"type":"leaf","id":"b"}], "sizes":[0.4,0.6]}}],
-            "projectTerminals":[{"projectPath":"/work", "side":"bottom", "size":240, "open":false, "pane":{"activeFileId":"term", "files":[{"id":"term", "terminal":true, "cwd":"/work/sub"}]}}]
+            "tabs":[{
+                "id":"tab", "focusedId":"b", "groupId":"assigned", "editorPanes":[],
+                "layout":{
+                    "type":"split", "dir":"down", "sizes":[0.4,0.6],
+                    "children":[{"type":"leaf","id":"a"},{"type":"leaf","id":"b"}]
+                }
+            }],
+            "projectTerminals":[{
+                "projectPath":"/work", "side":"bottom", "size":240, "open":false,
+                "pane":{
+                    "activeFileId":"term",
+                    "files":[{"id":"term", "terminal":true, "cwd":"/work/sub"}]
+                }
+            }]
         });
         let mapped =
             monocode_core::desktop_preferences::workspace_from_snapshot(&source, |id| match id {
@@ -2305,7 +2343,7 @@ mod tests {
             restored.preferences.default_provider.as_deref(),
             Some("claude")
         );
-        assert!(restored.project_rail_monos_pinned);
+        assert!(restored.preferences.rail_monos_pinned);
         assert_eq!(restored.projects, ["/other", "/work"]);
         assert_eq!(restored.right_panel_width, 300.);
         assert_eq!(
@@ -2316,12 +2354,37 @@ mod tests {
     }
 
     #[test]
+    fn an_old_snapshot_with_the_workspace_rail_pin_moves_it_into_the_preferences() {
+        let saved = serde_json::json!({"project_rail_monos_pinned": true}).to_string();
+        let restored = Workspace::restore(Some(&saved), &[], "/work");
+        assert!(restored.preferences.rail_monos_pinned);
+        let resaved = serde_json::to_string(&restored).unwrap();
+        assert!(!resaved.contains("project_rail_monos_pinned"));
+        let mut again = serde_json::from_str::<serde_json::Value>(&resaved).unwrap();
+        again["preferences"]["rail_monos_pinned"] = false.into();
+        let restored = Workspace::restore(Some(&again.to_string()), &[], "/work");
+        assert!(!restored.preferences.rail_monos_pinned);
+    }
+
+    #[test]
     fn the_desktop_snapshot_comes_back_unchanged_from_a_restore() {
         let source = serde_json::json!({
             "projectCwd":"/work", "activeTabId":"tab",
-            "tabs":[{"id":"tab", "focusedId":"b", "layout":{"type":"split", "dir":"right", "children":[{"type":"leaf","id":"a"},{"type":"leaf","id":"b"}], "sizes":[0.25,0.75]}}],
+            "tabs":[{
+                "id":"tab", "focusedId":"b",
+                "layout":{
+                    "type":"split", "dir":"right", "sizes":[0.25,0.75],
+                    "children":[{"type":"leaf","id":"a"},{"type":"leaf","id":"b"}]
+                }
+            }],
             "projectReturnTargets":[{"projectPath":"/work", "tabId":"tab"}],
-            "projectTerminals":[{"projectPath":"/work", "side":"left", "size":360, "open":true, "pane":{"activeFileId":"term", "files":[{"id":"term", "terminal":true, "cwd":"/work/sub"}]}}]
+            "projectTerminals":[{
+                "projectPath":"/work", "side":"left", "size":360, "open":true,
+                "pane":{
+                    "activeFileId":"term",
+                    "files":[{"id":"term", "terminal":true, "cwd":"/work/sub"}]
+                }
+            }]
         });
         let mapped =
             monocode_core::desktop_preferences::workspace_from_snapshot(&source, |id| match id {
