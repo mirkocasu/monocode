@@ -1090,9 +1090,12 @@ mod tests {
             })
             .detach();
         });
+        // Resets half a minute past a whole minute, so the countdown, which
+        // reads whole minutes off the wall clock, stays the same while the
+        // test runs.
         limited_view.update(cx, |v, cx| {
             v.settings.usage_limit = Some(Limit {
-                resets_at: Some(monocode_core::time::now_ms() as i64 + 1_800_000),
+                resets_at: Some(monocode_core::time::now_ms() as i64 + 1_830_000),
                 resume_at_reset: false,
             });
             v.sync_usage_watch(cx);
@@ -1114,7 +1117,7 @@ mod tests {
         );
         limited_view.update(cx, |v, _| {
             v.settings.usage_limit.as_mut().unwrap().resets_at =
-                Some(monocode_core::time::now_ms() as i64 + 1_200_000);
+                Some(monocode_core::time::now_ms() as i64 + 1_230_000);
         });
         data.update(cx, |_, cx| {
             cx.emit(crate::accounts::UsageTick);
