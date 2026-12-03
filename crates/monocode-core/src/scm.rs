@@ -148,6 +148,31 @@ pub fn diff_index(cwd: &Path) -> Result<DiffIndex, String> {
         .unwrap_or_default())
 }
 
+/// [`diff_index`] for a caller that keeps its last one: the upstream and
+/// remote reads run again only when `refs_moved` says HEAD or a ref may have
+/// changed, or when HEAD or the branch differ from `previous`. Otherwise
+/// they are carried over from `previous`, so a settle after a worktree edit
+/// costs what [`diff_files`] does.
+pub fn refresh_index(
+    cwd: &Path,
+    previous: Option<&DiffIndex>,
+    refs_moved: bool,
+) -> Result<DiffIndex, String> {
+    let Some(previous) = previous.filter(|_| !refs_moved) else {
+        return diff_index(cwd);
+    };
+    let mut index = diff_files(cwd)?;
+    if (&index.branch, &index.head) != (&previous.branch, &previous.head) {
+        if remote_workspace::is_remote(cwd) {
+            return diff_index(cwd);
+        }
+        sync_for(&expand_home(cwd)).apply(&mut index);
+    } else {
+        Sync::of(previous).apply(&mut index);
+    }
+    Ok(index)
+}
+
 /// Recent commits for the Graph view: HEAD, upstream, and the default branch.
 /// Newest first, with parent SHAs for the graph.
 pub fn history(cwd: &Path, limit: Option<u32>) -> Result<History, String> {
@@ -1246,6 +1271,17 @@ struct Sync {
 }
 
 impl Sync {
+    fn of(index: &DiffIndex) -> Self {
+        Self {
+            remote: index.remote.clone(),
+            upstream: index.upstream.clone(),
+            default_branch: index.default_branch.clone(),
+            ahead: index.ahead,
+            behind: index.behind,
+            ahead_of_default: index.ahead_of_default,
+            head_pushed: index.head_pushed,
+        }
+    }
     fn apply(self, index: &mut DiffIndex) {
         index.remote = self.remote;
         index.upstream = self.upstream;
