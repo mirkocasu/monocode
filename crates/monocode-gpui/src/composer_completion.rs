@@ -645,27 +645,15 @@ impl Completion {
         let cwd = self.cwd.clone();
         let generation = self.generation;
         let cancel = self.load_gate.token();
+        let outside = crate::outside::get(cx);
         let work = cx.background_executor().spawn(async move {
             if cancel.load(Ordering::Relaxed) {
                 return Err(monocode_core::provider::STOPPED.into());
             }
-            let Some(binary) = monocode_core::provider::resolve(provider) else {
+            let Some(outside) = outside else {
                 return Ok(Vec::new());
             };
-            monocode_core::provider::discover_commands(
-                monocode_core::provider::Request {
-                    owner: None,
-                    kind: provider,
-                    binary,
-                    cwd: cwd.into(),
-                    prompt: String::new(),
-                    provider_id: None,
-                    model: None,
-                    settings: Default::default(),
-                    turn: Default::default(),
-                },
-                cancel,
-            )
+            outside.commands(provider, std::path::Path::new(&cwd), cancel)
         });
         cx.spawn(async move |this, cx| {
             let result = work.await;
@@ -698,14 +686,19 @@ impl Completion {
         let disabled = self.disabled_paths.clone();
         let store = self.store.clone();
         let accounts = crate::accounts::mcp_accounts(cx, &cwd);
+        let outside = crate::outside::get(cx);
         let work = cx.background_executor().spawn(async move {
             let notes = store
                 .and_then(|s| s.read(|s| s.list_notes()).ok())
                 .unwrap_or_default();
-            let skills =
-                monocode_core::skills::list_skills(cwd.clone(), Some(disabled)).unwrap_or_default();
+            let skills = outside
+                .as_ref()
+                .map(|outside| outside.skills(&cwd, Some(disabled)))
+                .unwrap_or_default();
             let index = monocode_core::files::project_index(&cwd, Some(&cancel));
-            let mcp = monocode_core::mcp::discover(&cwd, &accounts).unwrap_or_default();
+            let mcp = outside
+                .and_then(|outside| outside.mcp_discover(&cwd, &accounts).ok())
+                .unwrap_or_default();
             (skills, index, notes, mcp)
         });
         cx.spawn(async move |this, cx| {
@@ -1359,6 +1352,69 @@ mod tests {
             .unwrap();
         cx.run_until_parked();
         window
+    }
+    fn command(name: &str) -> monocode_core::provider::NativeCommand {
+        monocode_core::provider::NativeCommand {
+            name: name.into(),
+            description: String::new(),
+            invocation: name.into(),
+            source: monocode_core::provider::Kind::Pi,
+            origin: None,
+            aliases: Vec::new(),
+            input_hint: None,
+            subcommands: Vec::new(),
+        }
+    }
+    #[gpui::test]
+    fn skills_mcp_and_commands_are_discovered_through_the_seam(cx: &mut TestAppContext) {
+        let fake = Arc::new(crate::outside::fake::Fake {
+            skills: vec![DiscoveredSkill {
+                name: "review".into(),
+                description: String::new(),
+                path: "/fake/review/SKILL.md".into(),
+                scope: "user".into(),
+                source: "claude".into(),
+            }],
+            commands: vec![command("fake-command")],
+            ..Default::default()
+        });
+        cx.update(|cx| crate::outside::install(fake.clone(), cx));
+        let window = window(cx);
+        window
+            .update(cx, |view, _, cx| {
+                view.provider = monocode_core::provider::Kind::Pi;
+                view.load(cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, _| {
+                assert_eq!(view.skills.len(), 1);
+                assert_eq!(view.skills[0].name, "review");
+                assert_eq!(view.native_commands, vec![command("fake-command")]);
+            })
+            .unwrap();
+        assert_eq!(fake.asked("skills"), 1);
+        assert_eq!(fake.asked("mcp_discover"), 1);
+        assert_eq!(fake.asked("commands"), 1);
+    }
+    #[gpui::test]
+    fn without_a_seam_discovery_finds_nothing(cx: &mut TestAppContext) {
+        let window = window(cx);
+        window
+            .update(cx, |view, _, cx| {
+                view.provider = monocode_core::provider::Kind::Pi;
+                view.load(cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, _| {
+                assert!(view.skills.is_empty());
+                assert!(view.mcp.is_empty());
+                assert!(view.native_commands.is_empty());
+            })
+            .unwrap();
     }
     #[gpui::test]
     fn bare_slash_prioritizes_local_modes_and_typing_filters_skills(cx: &mut TestAppContext) {

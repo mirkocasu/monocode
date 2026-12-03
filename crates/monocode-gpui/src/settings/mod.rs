@@ -437,9 +437,10 @@ impl SettingsView {
         let cwd = self.discovery.selected_project.clone();
         let accounts = crate::accounts::mcp_accounts(cx, &cwd);
         self.discovery.discovering = Some(part);
+        let outside = crate::outside::get(cx);
         let work = cx
             .background_executor()
-            .spawn(async move { data::discover(&cwd, part, &accounts) });
+            .spawn(async move { data::discover(outside.as_deref(), &cwd, part, &accounts) });
         self.discovery.task = Some(cx.spawn(async move |this, cx| {
             let found = work.await;
             let _ = this.update(cx, |this, cx| {

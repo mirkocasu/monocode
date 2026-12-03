@@ -385,7 +385,6 @@ fn setup(cx: &mut TestAppContext) -> Setup {
 /// Runs reach no provider: no catalog probe, no turn, no inbox.
 fn hold_runs(m: &mut Monos) {
     m.scheduler.run_hooks = scheduler::RunHooks {
-        models: |_, _| Vec::new(),
         dispatch: |_, _, _| false,
         inbox: |_, _| Box::pin(async { Vec::new() }),
     };
@@ -453,6 +452,72 @@ fn runs_of_a_mono_whose_chat_is_not_loaded_use_its_stored_settings(cx: &mut Test
             .read(cx);
         assert_eq!(run.summary().provider, "claude");
         assert_eq!(run.settings().access, AccessMode::Supervised);
+        assert_eq!(run.settings().model.as_deref(), Some("stored-model"));
+    });
+}
+
+#[gpui::test]
+fn a_heartbeat_picks_its_triage_model_from_the_seams_catalog(cx: &mut TestAppContext) {
+    static DISPATCHED_WITH: Mutex<Option<(Option<String>, Option<String>)>> = Mutex::new(None);
+    let haiku = monocode_core::catalog::Model {
+        alias_target: None,
+        id: "haiku".into(),
+        name: "Haiku".into(),
+        efforts: vec!["low".into()],
+        default_effort: None,
+        fast: false,
+        thinking: false,
+        default: false,
+        tiers: vec![],
+        controls: vec![],
+    };
+    let fake = Arc::new(crate::outside::fake::Fake {
+        models: vec![haiku],
+        ..Default::default()
+    });
+    let s = setup(cx);
+    cx.update(|cx| crate::outside::install(fake.clone(), cx));
+    let stored = Settings {
+        model: Some("stored-model".into()),
+        revision: 1_000,
+        ..Default::default()
+    };
+    unload_chat(&s, "claude", &stored, cx);
+    s.manager.update(cx, |m, cx| {
+        hold_runs(m);
+        m.scheduler.run_hooks.dispatch = |view, _, _| {
+            let settings = view.settings();
+            *DISPATCHED_WITH.lock().unwrap() =
+                Some((settings.model.clone(), settings.effort.clone()));
+            false
+        };
+        m.start_heartbeat(&s.id, "Check for follow-ups".into(), cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        *DISPATCHED_WITH.lock().unwrap(),
+        Some((Some("haiku".into()), Some("low".into())))
+    );
+}
+
+#[gpui::test]
+fn a_heartbeat_keeps_the_monos_model_when_no_seam_answers(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    let stored = Settings {
+        model: Some("stored-model".into()),
+        revision: 1_000,
+        ..Default::default()
+    };
+    unload_chat(&s, "claude", &stored, cx);
+    s.manager.update(cx, |m, cx| {
+        hold_runs(m);
+        m.start_heartbeat(&s.id, "Check for follow-ups".into(), cx);
+    });
+    cx.run_until_parked();
+    s.manager.read_with(cx, |m, cx| {
+        let run = m.scheduler.running[&m.scheduler.active_run.unwrap()]
+            .view
+            .read(cx);
         assert_eq!(run.settings().model.as_deref(), Some("stored-model"));
     });
 }

@@ -136,9 +136,13 @@ impl Conversation {
             .try_global::<crate::settings::Preferences>()
             .map(|prefs| prefs.hidden_for(&self.summary.cwd))
             .unwrap_or_default();
+        let outside = crate::outside::get(cx);
         let work = cx.background_executor().spawn(async move {
+            let Some(outside) = outside else {
+                return Ok(Vec::new());
+            };
             if let Some(project) = remote {
-                return catalog::remote_catalog_blocking(&project).map(|mut catalog| {
+                return outside.remote_catalog(&project).map(|mut catalog| {
                     catalog
                         .providers
                         .into_iter()
@@ -158,7 +162,7 @@ impl Conversation {
             Ok(Kind::ALL
                 .into_iter()
                 .filter(|provider| !hidden.iter().any(|id| id == provider.id()))
-                .filter(|provider| monocode_core::provider::resolve(*provider).is_some())
+                .filter(|provider| outside.binary(*provider).is_some())
                 .map(|provider| (provider, None))
                 .collect::<Catalogs>())
         });
@@ -456,7 +460,7 @@ mod tests {
         store::Store,
         transcript::Role as RowRole,
     };
-    use std::{collections::HashSet, path::Path, time::Instant};
+    use std::{collections::HashSet, path::Path, sync::Arc, time::Instant};
 
     fn conversation(cx: &mut TestAppContext) -> WindowHandle<Conversation> {
         let store = Store::open(Path::new(":memory:")).unwrap();
@@ -578,6 +582,75 @@ mod tests {
         cx.run_until_parked();
         window
             .update(cx, |view, _, _| assert!(view.response_menu.menu.is_none()))
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn response_picker_offers_the_providers_the_seam_finds(cx: &mut TestAppContext) {
+        let fake = Arc::new(crate::outside::fake::Fake {
+            missing: vec![Kind::Cursor],
+            ..Default::default()
+        });
+        cx.update(|cx| crate::outside::install(fake.clone(), cx));
+        let window = conversation(cx);
+        window
+            .update(cx, |view, window, cx| {
+                let token = view
+                    .response_menu
+                    .begin_request(1, TransferKind::SecondOpinion);
+                view.open_response_menu(
+                    1,
+                    TransferKind::SecondOpinion,
+                    token,
+                    AnchorSlot::default(),
+                    window,
+                    cx,
+                );
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, _| {
+                let offered: HashSet<Kind> = view
+                    .response_menu
+                    .menu
+                    .as_ref()
+                    .unwrap()
+                    .models
+                    .keys()
+                    .copied()
+                    .collect();
+                assert!(offered.contains(&Kind::Claude));
+                assert!(!offered.contains(&Kind::Cursor));
+                assert_eq!(offered.len(), Kind::ALL.len() - 1);
+            })
+            .unwrap();
+        assert_eq!(fake.asked("binary"), Kind::ALL.len());
+    }
+
+    #[gpui::test]
+    fn response_picker_offers_no_provider_without_a_seam(cx: &mut TestAppContext) {
+        let window = conversation(cx);
+        window
+            .update(cx, |view, window, cx| {
+                let token = view
+                    .response_menu
+                    .begin_request(1, TransferKind::SecondOpinion);
+                view.open_response_menu(
+                    1,
+                    TransferKind::SecondOpinion,
+                    token,
+                    AnchorSlot::default(),
+                    window,
+                    cx,
+                );
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, _| {
+                assert!(view.response_menu.menu.as_ref().unwrap().models.is_empty());
+            })
             .unwrap();
     }
 

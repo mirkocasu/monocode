@@ -2,7 +2,7 @@
 //! checkout besides reading it: the questions asked before something is
 //! lost, and the commit, push and pull request steps with the provider that
 //! writes their text. Nothing here is a view.
-use crate::git_status::FileStatus;
+use crate::{git_status::FileStatus, outside::Outside};
 use gpui::{App, PromptLevel, Window};
 use monocode_core::{
     agent::{AccessMode, Settings},
@@ -69,15 +69,17 @@ pub(crate) type HarnessChoice = (Kind, Option<(Kind, Option<String>)>);
 /// installed, else `preferred`, then Claude Code, then Codex on their default
 /// models.
 pub(crate) fn pick_text_harness(
+    outside: Option<&dyn Outside>,
     preferred: Kind,
     chosen: Option<(Kind, Option<String>)>,
 ) -> Option<TextHarness> {
+    let binary = |kind| outside?.binary(kind);
     chosen
-        .and_then(|(kind, model)| provider::resolve(kind).map(|binary| (kind, binary, model)))
+        .and_then(|(kind, model)| binary(kind).map(|binary| (kind, binary, model)))
         .or_else(|| {
             [preferred, Kind::Claude, Kind::Codex]
                 .into_iter()
-                .find_map(|kind| provider::resolve(kind).map(|binary| (kind, binary, None)))
+                .find_map(|kind| binary(kind).map(|binary| (kind, binary, None)))
         })
 }
 
@@ -194,4 +196,35 @@ pub(crate) fn commit_and_push(
         scm::push(root)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::outside::fake::Fake;
+
+    #[test]
+    fn the_text_harness_is_found_through_the_seam() {
+        let fake = Fake {
+            missing: vec![Kind::Claude],
+            ..Default::default()
+        };
+        let harness = pick_text_harness(Some(&fake), Kind::Claude, None).unwrap();
+        assert_eq!(harness.0, Kind::Codex);
+        assert_eq!(harness.1, PathBuf::from("/fake/codex"));
+        assert_eq!(fake.asked("binary"), 3);
+
+        let chosen = Some((Kind::Pi, Some("small".to_owned())));
+        let harness = pick_text_harness(Some(&fake), Kind::Claude, chosen).unwrap();
+        assert_eq!(
+            harness,
+            (Kind::Pi, PathBuf::from("/fake/pi"), Some("small".into()))
+        );
+    }
+
+    #[test]
+    fn without_a_seam_no_provider_is_installed() {
+        assert!(pick_text_harness(None, Kind::Claude, None).is_none());
+        assert!(pick_text_harness(None, Kind::Claude, Some((Kind::Codex, None))).is_none());
+    }
 }

@@ -10,6 +10,10 @@ pub(super) fn has_edits(rows: &[Row]) -> bool {
     !edited_paths(rows).is_empty()
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "The turn worker's inputs, passed through as they stand"
+)]
 pub(super) fn prepare(
     session: i64,
     source: &ProviderSwitch,
@@ -18,6 +22,7 @@ pub(super) fn prepare(
     rows: &[Row],
     root: Option<std::path::PathBuf>,
     user_cancel: Arc<AtomicBool>,
+    resolve_binary: &dyn Fn(Kind) -> Option<std::path::PathBuf>,
 ) -> Handoff {
     let kind = Kind::from_id(&source.from);
     let cwd = if source.cwd.is_empty() {
@@ -32,7 +37,7 @@ pub(super) fn prepare(
         && source.provider_id.is_some()
         && has_edits
         && !user_cancel.load(Ordering::Relaxed)
-        && let Some(binary) = provider::resolve(kind)
+        && let Some(binary) = resolve_binary(kind)
     {
         let cancel = Arc::new(AtomicBool::new(false));
         let timer_cancel = cancel.clone();

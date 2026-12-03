@@ -1273,7 +1273,7 @@ impl Conversation {
                         store,
                         cancel,
                         tx,
-                        |kind| outside?.binary(kind),
+                        move |kind| outside.as_ref()?.binary(kind),
                     );
                 }
             });

@@ -1,8 +1,6 @@
 //! Settings discovery runs on a worker; rendering never probes CLIs or Git.
-use monocode_core::{
-    git, mcp,
-    provider::{self, Kind},
-};
+use crate::outside::Outside;
+use monocode_core::{git, mcp, provider::Kind};
 use std::path::{Path, PathBuf};
 #[derive(Clone, Debug)]
 pub(super) struct Skill {
@@ -108,16 +106,23 @@ impl Discovery {
         }
     }
 }
-pub(super) fn discover(cwd: &str, part: Part, accounts: &mcp::Accounts) -> Found {
+/// What the page lists, asked of `outside`; without one nothing is found.
+pub(super) fn discover(
+    outside: Option<&dyn Outside>,
+    cwd: &str,
+    part: Part,
+    accounts: &mcp::Accounts,
+) -> Found {
     match part {
         Part::Binaries => Found::Binaries(
             Kind::ALL
                 .into_iter()
-                .map(|k| (k, provider::resolve(k)))
+                .map(|k| (k, outside.and_then(|outside| outside.binary(k))))
                 .collect(),
         ),
         Part::Skills => Found::Skills(
-            monocode_core::skills::list_skills(cwd.into(), None)
+            outside
+                .map(|outside| outside.skills(cwd, None))
                 .unwrap_or_default()
                 .into_iter()
                 .map(|s| Skill {
@@ -129,23 +134,30 @@ pub(super) fn discover(cwd: &str, part: Part, accounts: &mcp::Accounts) -> Found
                 })
                 .collect(),
         ),
-        Part::Mcp => Found::Mcp(mcp::discover(cwd, accounts).map(|servers| {
-            servers
-                .into_iter()
-                .map(|s| McpServer {
-                    name: s.name,
-                    provider: s.provider,
-                    scope: s.scope,
-                    path: s.config_path.into(),
-                    transport: s.transport,
-                    status: if s.enabled {
-                        McpStatus::Configured
-                    } else {
-                        McpStatus::Disabled
-                    },
-                })
-                .collect()
-        })),
+        Part::Mcp => Found::Mcp(
+            outside
+                .map_or_else(
+                    || Ok(Vec::new()),
+                    |outside| outside.mcp_discover(cwd, accounts),
+                )
+                .map(|servers| {
+                    servers
+                        .into_iter()
+                        .map(|s| McpServer {
+                            name: s.name,
+                            provider: s.provider,
+                            scope: s.scope,
+                            path: s.config_path.into(),
+                            transport: s.transport,
+                            status: if s.enabled {
+                                McpStatus::Configured
+                            } else {
+                                McpStatus::Disabled
+                            },
+                        })
+                        .collect()
+                }),
+        ),
         Part::Worktrees => Found::Worktrees(worktrees(cwd)),
     }
 }
@@ -179,4 +191,69 @@ fn worktrees(cwd: &str) -> ResultTrees {
         Err(e) => found.error = Some(e),
     }
     found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::outside::fake::Fake;
+    use monocode_core::skills::DiscoveredSkill;
+
+    fn skill(name: &str) -> DiscoveredSkill {
+        DiscoveredSkill {
+            name: name.into(),
+            description: String::new(),
+            path: format!("/fake/{name}/SKILL.md"),
+            scope: "user".into(),
+            source: "claude".into(),
+        }
+    }
+
+    #[test]
+    fn every_page_part_is_asked_of_the_seam() {
+        let fake = Fake {
+            missing: vec![Kind::Pi],
+            skills: vec![skill("review")],
+            ..Default::default()
+        };
+        let accounts = mcp::Accounts::default();
+        let Found::Binaries(binaries) = discover(Some(&fake), "/p", Part::Binaries, &accounts)
+        else {
+            panic!("binaries");
+        };
+        assert!(
+            binaries
+                .iter()
+                .all(|(kind, binary)| binary.is_some() == (*kind != Kind::Pi))
+        );
+        let Found::Skills(skills) = discover(Some(&fake), "/p", Part::Skills, &accounts) else {
+            panic!("skills");
+        };
+        assert_eq!(skills.len(), 1);
+        assert_eq!(skills[0].name, "review");
+        let Found::Mcp(Ok(servers)) = discover(Some(&fake), "/p", Part::Mcp, &accounts) else {
+            panic!("mcp");
+        };
+        assert!(servers.is_empty());
+        assert_eq!(fake.asked("skills"), 1);
+        assert_eq!(fake.asked("mcp_discover"), 1);
+        assert_eq!(fake.asked("binary"), Kind::ALL.len());
+    }
+
+    #[test]
+    fn without_a_seam_nothing_is_found() {
+        let accounts = mcp::Accounts::default();
+        let Found::Binaries(binaries) = discover(None, "/p", Part::Binaries, &accounts) else {
+            panic!("binaries");
+        };
+        assert!(binaries.iter().all(|(_, binary)| binary.is_none()));
+        let Found::Skills(skills) = discover(None, "/p", Part::Skills, &accounts) else {
+            panic!("skills");
+        };
+        assert!(skills.is_empty());
+        assert!(matches!(
+            discover(None, "/p", Part::Mcp, &accounts),
+            Found::Mcp(Ok(servers)) if servers.is_empty()
+        ));
+    }
 }

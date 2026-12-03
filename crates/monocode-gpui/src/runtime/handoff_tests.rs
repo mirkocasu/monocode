@@ -61,7 +61,7 @@ for line in sys.stdin:
             worker_store,
             Arc::new(AtomicBool::new(false)),
             updates,
-            |_| Some(binary),
+            |_| Some(binary.clone()),
         );
     });
     let mut running_seen = false;
@@ -93,20 +93,21 @@ for line in sys.stdin:
     assert!(saved.rows.iter().any(|row| row.text == "Answer"));
 }
 
+fn edit(state: ToolState) -> Row {
+    let mut tool = ToolCall::new("edit", "Edit");
+    tool.state = state;
+    tool.input = r#"{"file_path":"/repo/a.rs"}"#.into();
+    Row {
+        role: RowRole::Tool,
+        text: serde_json::to_string(&tool).unwrap(),
+        first: true,
+        sent_at: None,
+        action: None,
+    }
+}
+
 #[test]
 fn only_a_finished_edit_earns_the_outgoing_recap() {
-    let edit = |state| {
-        let mut tool = ToolCall::new("edit", "Edit");
-        tool.state = state;
-        tool.input = r#"{"file_path":"/repo/a.rs"}"#.into();
-        Row {
-            role: RowRole::Tool,
-            text: serde_json::to_string(&tool).unwrap(),
-            first: true,
-            sent_at: None,
-            action: None,
-        }
-    };
     assert!(!handoff::has_edits(&[]));
     assert!(!handoff::has_edits(&[edit(ToolState::Failed)]));
     assert!(!handoff::has_edits(&[edit(ToolState::Cancelled)]));
@@ -115,4 +116,48 @@ fn only_a_finished_edit_earns_the_outgoing_recap() {
         edit(ToolState::Failed),
         edit(ToolState::Completed)
     ]));
+}
+
+#[test]
+fn the_outgoing_provider_is_found_through_the_seam_the_turn_uses() {
+    let source = monocode_core::agent::ProviderSwitch {
+        from: "claude".into(),
+        provider_id: Some("outgoing-session".into()),
+        ..Default::default()
+    };
+    let asked = std::cell::RefCell::new(Vec::new());
+    let handoff = handoff::prepare(
+        1,
+        &source,
+        "/repo",
+        "Carry on",
+        &[edit(ToolState::Completed)],
+        None,
+        Arc::new(AtomicBool::new(false)),
+        &|kind| {
+            asked.borrow_mut().push(kind);
+            None
+        },
+    );
+    assert_eq!(*asked.borrow(), [Kind::Claude]);
+    assert_eq!(handoff.from, "claude");
+}
+
+#[test]
+fn a_switch_without_edits_never_asks_for_the_outgoing_provider() {
+    let source = monocode_core::agent::ProviderSwitch {
+        from: "claude".into(),
+        provider_id: Some("outgoing-session".into()),
+        ..Default::default()
+    };
+    handoff::prepare(
+        1,
+        &source,
+        "/repo",
+        "Carry on",
+        &[],
+        None,
+        Arc::new(AtomicBool::new(false)),
+        &|_| panic!("no recap, no lookup"),
+    );
 }
