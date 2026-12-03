@@ -8,7 +8,10 @@ use objc2::{
 use objc2_app_kit::{NSView, NSWindowOrderingMode};
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString, NSURL};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use std::{cell::RefCell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 
 #[link(name = "AVKit", kind = "framework")]
 unsafe extern "C" {}
@@ -37,12 +40,22 @@ struct Hosted {
 pub(super) struct Video {
     path: String,
     host: Rc<RefCell<Option<Hosted>>>,
+    covered: Rc<Cell<bool>>,
 }
 impl Video {
     pub(super) fn new(path: String) -> Self {
         Self {
             path,
             host: Rc::new(RefCell::new(None)),
+            covered: Rc::new(Cell::new(false)),
+        }
+    }
+    /// An overlay drawn by GPUI is above the player's NSView only if the view
+    /// is out of the way. Playback carries on underneath.
+    pub(super) fn set_covered(&self, covered: bool) {
+        self.covered.set(covered);
+        if covered && let Some(host) = self.host.borrow().as_ref() {
+            host.clip.setHidden(true);
         }
     }
     pub(super) fn pause(&self) {
@@ -83,6 +96,7 @@ impl Video {
     pub(super) fn element(&self) -> AnyElement {
         let host = self.host.clone();
         let path = self.path.clone();
+        let covered = self.covered.clone();
         canvas(|_, _, _| {}, move |bounds, _, window, _| {
             let Ok(handle) = HasWindowHandle::window_handle(window) else { return; };
             let RawWindowHandle::AppKit(handle) = handle.as_raw() else { return; };
@@ -92,7 +106,7 @@ impl Video {
             let clipped = bounds.intersect(&window.content_mask().bounds).map(|v| v * zoom);
             let bounds = bounds.map(|v| v * zoom);
             let mut host = host.borrow_mut();
-            if clipped.size.width <= gpui::px(0.) || clipped.size.height <= gpui::px(0.) {
+            if covered.get() || clipped.size.width <= gpui::px(0.) || clipped.size.height <= gpui::px(0.) {
                 if let Some(host) = host.as_ref() { host.clip.setHidden(true); }
                 return;
             }

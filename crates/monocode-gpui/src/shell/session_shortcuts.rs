@@ -38,7 +38,7 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use crate::{
-        input,
+        accounts, input,
         popover::Anchor,
         shell::{MenuTarget, Shell, bind_keys},
         store::locked,
@@ -47,6 +47,7 @@ mod tests {
     use gpui::prelude::*;
     use gpui::{Context, Window, px};
     use gpui::{KeyUpEvent, Keystroke, TestAppContext};
+    use monocode_core::provider::Kind;
 
     fn shortcut() -> String {
         format!(
@@ -301,5 +302,65 @@ mod tests {
                 assert!(shell.sessions.summary(active).unwrap().archived)
             })
             .unwrap();
+    }
+
+    #[gpui::test]
+    fn archive_shortcut_does_nothing_under_the_accounts_modals(cx: &mut TestAppContext) {
+        setup(cx);
+        let (window, _, active) = super::super::tests::window(cx);
+        window
+            .update(cx, |shell, window, cx| shell.open(active, window, cx))
+            .unwrap();
+        let ui = cx.update(|cx| crate::accounts::ui(cx).expect("accounts are installed"));
+        let archive = |cx: &mut TestAppContext| {
+            window
+                .update(cx, |shell, window, cx| {
+                    shell.archive_active_session(window, cx)
+                })
+                .unwrap();
+            cx.run_until_parked();
+        };
+        let archived = |cx: &mut TestAppContext| {
+            window
+                .update(cx, |shell, _, cx| {
+                    shell.sessions[&active].read(cx).summary().archived
+                })
+                .unwrap()
+        };
+
+        window
+            .update(cx, |_, _, cx| {
+                ui.update(cx, |ui, cx| ui.open_modal_for_test(cx))
+            })
+            .unwrap();
+        cx.run_until_parked();
+        archive(cx);
+        assert!(!archived(cx), "archived under the sign-in modal");
+
+        window
+            .update(cx, |_, w, cx| {
+                let data = accounts::get(cx).expect("accounts are installed");
+                data.update(cx, |data, cx| data.cancel_auth(cx));
+                ui.update(cx, |ui, cx| {
+                    ui.open_picker(
+                        Kind::Codex,
+                        monocode_core::accounts::DEFAULT,
+                        "/p",
+                        None,
+                        w,
+                        cx,
+                    )
+                })
+            })
+            .unwrap();
+        cx.run_until_parked();
+        archive(cx);
+        assert!(!archived(cx), "archived under the account picker");
+
+        window
+            .update(cx, |_, _, cx| ui.update(cx, |ui, cx| ui.close_picker(cx)))
+            .unwrap();
+        archive(cx);
+        assert!(archived(cx), "the picker must not stay open once closed");
     }
 }

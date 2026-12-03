@@ -25,7 +25,7 @@ impl Shell {
         position: Point<Pixels>,
         cx: &App,
     ) -> Option<(PaneTarget, Edge)> {
-        if !self.mono_active(cx) || self.app_view_open() {
+        if !self.mono_drawn(cx) {
             return None;
         }
         let bounds = self.panes.mono_bounds.get()?;

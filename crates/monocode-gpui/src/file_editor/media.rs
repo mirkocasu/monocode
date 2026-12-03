@@ -122,6 +122,21 @@ fn checker_tiles(viewport: Bounds<gpui::Pixels>) -> impl Iterator<Item = Bounds<
     })
 }
 
+/// Whether an overlay is drawn over the workspace. Native players sit above
+/// everything GPUI draws, so they step aside while it is set.
+#[derive(Default)]
+struct Covered(bool);
+impl gpui::Global for Covered {}
+
+pub(crate) fn set_covered(covered: bool, cx: &mut App) {
+    if is_covered(cx) != covered {
+        cx.set_global(Covered(covered));
+    }
+}
+pub(crate) fn is_covered(cx: &App) -> bool {
+    cx.try_global::<Covered>().is_some_and(|state| state.0)
+}
+
 pub(super) enum MediaEvent {
     Retry,
     /// Revealing the file failed.
@@ -149,6 +164,8 @@ pub(super) struct MediaPreview {
     stating: bool,
     /// The job waiting for a video's metadata.
     metadata: Option<schedule::JobId>,
+    covered: bool,
+    _covered: Option<Subscription>,
     _source: Option<Arc<document::TemporaryMedia>>,
 }
 enum Kind {
@@ -221,6 +238,8 @@ impl MediaPreview {
             pdf_watch: None,
             stating: false,
             metadata: None,
+            covered: false,
+            _covered: None,
             _source: None,
         }
     }
@@ -330,6 +349,12 @@ impl MediaPreview {
         let mut this = Self::new(path, kind, bytes, format, cx);
         this.modified = modified;
         this._source = source;
+        this.covered = is_covered(cx);
+        #[cfg(target_os = "macos")]
+        if let Kind::Video { player, .. } = &this.kind {
+            player.set_covered(this.covered);
+        }
+        this._covered = Some(cx.observe_global::<Covered>(Self::follow_covered));
         #[cfg(target_os = "macos")]
         {
             this.metadata = Some(schedule::every(
@@ -340,6 +365,22 @@ impl MediaPreview {
             ));
         }
         this
+    }
+    fn follow_covered(&mut self, cx: &mut Context<Self>) {
+        let covered = is_covered(cx);
+        if self.covered == covered {
+            return;
+        }
+        self.covered = covered;
+        #[cfg(target_os = "macos")]
+        if let Kind::Video { player, .. } = &self.kind {
+            player.set_covered(covered);
+        }
+        cx.notify();
+    }
+    #[cfg(test)]
+    pub(super) fn covered(&self) -> bool {
+        self.covered
     }
     /// The player's size, length and whether it failed, until it knows them.
     #[cfg(target_os = "macos")]
@@ -875,6 +916,24 @@ mod tests {
         };
         let size = decoded.as_ref()?.size(0);
         Some((size.width.0 as u32, size.height.0 as u32))
+    }
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    fn a_video_follows_whether_an_overlay_covers_it(cx: &mut TestAppContext) {
+        let video = |cx: &mut TestAppContext| {
+            cx.new(|cx| MediaPreview::video("/tmp/clip.mp4".into(), 1, None, None, cx))
+        };
+        let preview = video(cx);
+        preview.read_with(cx, |m, _| assert!(!m.covered()));
+        cx.update(|cx| set_covered(true, cx));
+        cx.run_until_parked();
+        preview.read_with(cx, |m, _| assert!(m.covered()));
+        let late = video(cx);
+        late.read_with(cx, |m, _| assert!(m.covered(), "starts covered"));
+        cx.update(|cx| set_covered(false, cx));
+        cx.run_until_parked();
+        preview.read_with(cx, |m, _| assert!(!m.covered()));
+        late.read_with(cx, |m, _| assert!(!m.covered()));
     }
     #[gpui::test]
     fn a_full_page_screenshot_is_decoded_within_the_atlas_limit(cx: &mut TestAppContext) {

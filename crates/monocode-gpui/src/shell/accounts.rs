@@ -50,6 +50,8 @@ impl Shell {
         }
         if let Some(ui) = crate::accounts::ui(cx) {
             self.observations
+                .push(cx.observe(&ui, |this, _, cx| this.sync_covered(cx)));
+            self.observations
                 .push(cx.subscribe(&ui, |_, _, event: &AccountUiEvent, cx| {
                     if matches!(event, AccountUiEvent::Manage) {
                         cx.spawn(async move |this, cx| {

@@ -131,6 +131,13 @@ impl Shell {
         self.sync_terminals(cx);
         self.sync_reviews(cx);
         self.sync_panel_chrome(cx);
+        self.sync_covered(cx);
+    }
+
+    /// Native views sit above what GPUI draws, so they need to know when an
+    /// overlay is over them.
+    pub(super) fn sync_covered(&self, cx: &mut Context<Self>) {
+        crate::file_editor::set_covered(self.overlay_drawn(cx), cx);
     }
 
     /// What the window says about its size and chrome. Layout reads these, so

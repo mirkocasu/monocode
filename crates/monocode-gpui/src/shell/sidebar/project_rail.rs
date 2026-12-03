@@ -667,7 +667,7 @@ impl Shell {
     }
     fn project_rail_compact_actions(&mut self, cx: &mut Context<Self>) -> AnyElement {
         use classic_sidebar::ClassicSidebarTab;
-        let workspace_active = !self.app_view_open() && !self.mono_active(cx);
+        let workspace_active = self.session_nav_current(cx);
         let inbox_unread = self
             .inbox
             .as_ref()
@@ -1119,8 +1119,7 @@ impl Shell {
             .iter()
             .position(|p| p == &path)
             .unwrap_or(ix);
-        let selected =
-            self.workspace.project == path && !self.app_view_open() && !self.mono_active(cx);
+        let selected = self.workspace.project == path && self.session_nav_current(cx);
         let label = self.project_label(&path, cx);
         let tooltip = label.clone();
         let menu_path = path.clone();

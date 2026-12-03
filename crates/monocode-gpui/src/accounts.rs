@@ -1097,15 +1097,20 @@ impl AccountData {
         let profile = self.profile(&account.id);
         let store = self.store.clone();
         let id = account.id.clone();
+        let cancelled = request.clone();
+        let added = account.clone();
         let work = cx.background_executor().spawn(async move {
             let save = (|| {
                 let store = locked(&store)?;
+                if cancelled.load(Ordering::Relaxed) {
+                    return Ok(None);
+                }
                 let mut book = store.provider_accounts()?;
                 if !book.exists(kind, &account.id) {
                     book.accounts.push(account);
                 }
                 store.save_provider_accounts(&book)?;
-                Ok::<_, String>(book)
+                Ok::<_, String>(Some(book))
             })();
             if let Err(error) = save {
                 let _ = profile.remove_credentials(kind);
@@ -1121,7 +1126,14 @@ impl AccountData {
                     Arc::ptr_eq(&s.cancel, &request) && !s.cancel.load(Ordering::Relaxed)
                 });
                 match result {
-                    Ok(book) => {
+                    Ok(None) => {}
+                    Ok(Some(book)) if request.load(Ordering::Relaxed) => {
+                        // Cancelled after the save began: the credentials went
+                        // with the cancel, so the account must not stay.
+                        this.apply_loaded_book(book, None, cx);
+                        this.remove_account(added, cx);
+                    }
+                    Ok(Some(book)) => {
                         this.apply_loaded_book(book, None, cx);
                         if still_active && let Some(signin) = &mut this.signin {
                             signin.complete = true;
@@ -1336,6 +1348,34 @@ impl Accounts {
 
     pub(crate) fn has_modal_auth(&self, cx: &App) -> bool {
         self.modal_auth && self.data.read(cx).signin.is_some()
+    }
+
+    /// The sign-in modal or the usage footer's account picker holds the
+    /// keyboard over the workspace.
+    pub(crate) fn modal_open(&self, cx: &App) -> bool {
+        self.has_modal_auth(cx) || self.picker.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_modal_for_test(&mut self, cx: &mut Context<Self>) {
+        self.data.update(cx, |data, _| {
+            data.signin = Some(SignIn {
+                kind: Kind::Codex,
+                profile: data.profile(accounts::DEFAULT),
+                cancel: Arc::new(AtomicBool::new(false)),
+                complete: false,
+                error: None,
+                adding: None,
+            });
+        });
+        self.modal_auth = true;
+        cx.notify();
+    }
+
+    pub(crate) fn close_picker(&mut self, cx: &mut Context<Self>) {
+        if self.picker.take().is_some() {
+            cx.notify();
+        }
     }
 
     pub(crate) fn has_footer_auth(&self, kind: Kind, id: &str, cx: &App) -> bool {
@@ -1884,6 +1924,83 @@ mod tests {
                     .is_some_and(|s| !s.complete && s.error.is_some())
             );
         });
+    }
+
+    /// A signed-in new account whose save to the book has been started.
+    fn add_account_in_flight(
+        cx: &mut gpui::TestAppContext,
+    ) -> (TempDir, Database, Entity<AccountData>, Account) {
+        let dir = TempDir::new();
+        let store = Database::new(
+            monocode_core::store::Store::open(&dir.path().join("monocode.db")).unwrap(),
+        );
+        cx.update(|cx| install(store.clone(), cx));
+        let data = cx.update(|cx| get(cx).unwrap());
+        let account = Account {
+            id: "cancelled-account".into(),
+            provider: "codex".into(),
+            label: "Cancelled".into(),
+        };
+        data.update(cx, |data, cx| {
+            let cancel = Arc::new(AtomicBool::new(false));
+            data.signin = Some(SignIn {
+                kind: Kind::Codex,
+                profile: data.profile(&account.id),
+                cancel: cancel.clone(),
+                complete: false,
+                error: None,
+                adding: Some(account.clone()),
+            });
+            data.finish_add_account(Kind::Codex, account.clone(), cancel, cx);
+        });
+        (dir, store, data, account)
+    }
+
+    fn assert_not_added(
+        cx: &mut gpui::TestAppContext,
+        store: &Database,
+        data: &Entity<AccountData>,
+        account: &Account,
+    ) {
+        data.read_with(cx, |data, _| {
+            assert!(!data.exists(Kind::Codex, &account.id));
+            assert!(!data.working());
+        });
+        assert!(
+            !locked(store)
+                .unwrap()
+                .provider_accounts()
+                .unwrap()
+                .exists(Kind::Codex, &account.id),
+            "a cancelled sign-in must not leave an account without credentials"
+        );
+    }
+
+    #[gpui::test]
+    fn cancelling_while_an_added_account_is_saved_leaves_the_book_unchanged(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (_dir, store, data, account) = add_account_in_flight(cx);
+        data.update(cx, |data, cx| data.cancel_auth(cx));
+        cx.run_until_parked();
+        assert_not_added(cx, &store, &data, &account);
+    }
+
+    #[gpui::test]
+    fn cancelling_after_an_added_account_was_saved_removes_it_again(cx: &mut gpui::TestAppContext) {
+        let (_dir, store, data, account) = add_account_in_flight(cx);
+        while cx.dispatcher.tick(true) {}
+        assert!(
+            locked(&store)
+                .unwrap()
+                .provider_accounts()
+                .unwrap()
+                .exists(Kind::Codex, &account.id),
+            "the save finished before the cancel"
+        );
+        data.update(cx, |data, cx| data.cancel_auth(cx));
+        cx.run_until_parked();
+        assert_not_added(cx, &store, &data, &account);
     }
 
     #[gpui::test]
