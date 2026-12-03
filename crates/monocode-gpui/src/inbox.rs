@@ -46,6 +46,12 @@ pub(crate) fn bind(cx: &mut App) {
 /// How long a change to the view state waits, so a run of them is one write.
 const SAVE_DELAY: Duration = Duration::from_millis(400);
 
+/// Whether the Inbox has ever been fed by a provider, so it is worth polling
+/// before anyone opens it.
+pub(crate) fn used_before(store: &Database) -> bool {
+    locked(store).is_ok_and(|db| ViewState::load(&db).seen.seeded)
+}
+
 pub(crate) enum Event {
     Close,
     /// How many items are unread changed; the shell marks the Inbox with it.
@@ -547,6 +553,19 @@ mod tests {
         );
     }
 
+    #[test]
+    fn an_inbox_nobody_fed_is_not_polled_before_it_is_opened() {
+        let store =
+            Database::new(monocode_core::store::Store::open(Path::new(":memory:")).unwrap());
+        assert!(!used_before(&store));
+        let mut state = ViewState::default();
+        state
+            .seen
+            .seed(&[item("github", 1, "2026-01-01T00:00:00Z")]);
+        state.save(&locked(&store).unwrap()).unwrap();
+        assert!(used_before(&store));
+    }
+
     fn item(provider: &str, number: i64, updated: &str) -> Item {
         Item {
             provider: Provider::parse(provider).unwrap(),
@@ -632,6 +651,29 @@ mod tests {
             merged.errors.is_empty() && merged.items.is_empty(),
             "without gh installed it is gone, not offline"
         );
+    }
+
+    #[test]
+    fn a_failed_tracker_fetch_keeps_the_teams_and_projects_to_hide() {
+        let option = |id: &str| model::OptionRow {
+            id: id.into(),
+            ..Default::default()
+        };
+        let mut previous = connected(&["linear", "jira"]);
+        previous.linear_teams = vec![option("web")];
+        previous.jira_projects = vec![option("10001")];
+        let mut failed = connected(&["linear", "jira"]);
+        failed
+            .errors
+            .insert(Provider::Linear, "rate limited".into());
+        let merged = merge(&previous, failed);
+        assert_eq!(merged.linear_teams, [option("web")]);
+        assert!(merged.jira_projects.is_empty(), "Jira answered");
+
+        let mut answered = connected(&["linear"]);
+        answered.linear_teams = vec![option("mobile")];
+        let merged = merge(&previous, answered);
+        assert_eq!(merged.linear_teams, [option("mobile")]);
     }
 
     #[test]

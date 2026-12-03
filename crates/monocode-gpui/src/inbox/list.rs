@@ -91,6 +91,14 @@ pub(super) fn merge(previous: &Snapshot, mut fresh: Snapshot) -> Snapshot {
             .entry(Provider::GitHub)
             .or_insert_with(|| "GitHub could not be reached. Showing the last items.".into());
     }
+    // The teams and projects to hide come with the issues, so a failed fetch
+    // would otherwise leave the filter menu without the ones already hidden.
+    if fresh.errors.contains_key(&Provider::Linear) && fresh.linear_teams.is_empty() {
+        fresh.linear_teams = previous.linear_teams.clone();
+    }
+    if fresh.errors.contains_key(&Provider::Jira) && fresh.jira_projects.is_empty() {
+        fresh.jira_projects = previous.jira_projects.clone();
+    }
     let mut kept = false;
     for provider in fresh.errors.keys() {
         let before = fresh.items.len();

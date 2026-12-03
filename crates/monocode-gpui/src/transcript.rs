@@ -253,7 +253,6 @@ impl UiRow {
 const HISTORY_LEAD_ROWS: usize = 16;
 const TOP_INSET: f32 = 20.;
 const BOTTOM_INSET: f32 = 40.;
-#[cfg(target_os = "macos")]
 const TOP_FADE: f32 = 24.;
 /// The user bubble's text size and maximum width (36rem). Measurement, line
 /// counting and render share these.
@@ -6186,18 +6185,7 @@ pub(crate) fn floating_surface() -> impl IntoElement {
 }
 
 fn paint_edge_fade(bounds: Bounds<Pixels>, begin: bool, window: &mut Window) {
-    #[cfg(target_os = "macos")]
-    window.paint_quad(
-        gpui_apple::metal_renderer::Marker::EdgeFade {
-            top: TOP_FADE * window.scale_factor(),
-            bottom: BOTTOM_INSET * window.scale_factor(),
-        }
-        .quad(begin, bounds),
-    );
-    // A color overlay cannot mask text without tinting the pane and creating
-    // a seam above the composer. Only the Metal backend supports a real mask.
-    #[cfg(not(target_os = "macos"))]
-    let _ = (bounds, begin, window);
+    crate::ui::paint_edge_fade(bounds, begin, TOP_FADE, BOTTOM_INSET, window);
 }
 
 #[cfg(test)]
