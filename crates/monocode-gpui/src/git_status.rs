@@ -312,6 +312,7 @@ impl ProjectGit {
     fn start_watching(&mut self, cx: &mut Context<Self>) {
         self.read_unless_reading(cx);
         let project = PathBuf::from(&self.project);
+        let live = crate::outside::live(cx);
         self.watcher = Some(cx.spawn(async move |this, cx| {
             let watch = cx
                 .background_executor()
@@ -320,16 +321,26 @@ impl ProjectGit {
                         .into_iter()
                         .filter(|dir| !dir.starts_with(&project))
                         .collect();
-                    fs_watch::watch(&project, &outside)
+                    if live {
+                        fs_watch::watch(&project, &outside).map(Some)
+                    } else {
+                        fs_watch::watchable(&project, &outside).then_some(None)
+                    }
                 })
                 .await;
-            let Some((watch, changes)) = watch else {
+            let Some(watch) = watch else {
                 let _ = this.update(cx, |this, cx| {
                     this.unwatched = true;
                     if this.active {
                         this.start_timer(cx);
                     }
                 });
+                return;
+            };
+            // Without live threads (the test executor, which no other thread
+            // may wake), a watchable checkout counts as watched and reports
+            // no change.
+            let Some((watch, changes)) = watch else {
                 return;
             };
             while changes.recv().await.is_ok() {
@@ -743,6 +754,27 @@ pub(crate) mod tests {
                 shown,
                 &registry::index("/work/shared-one").unwrap()
             ));
+        });
+    }
+
+    #[gpui::test]
+    fn without_live_threads_a_watched_checkout_wakes_nothing_from_another_thread(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = crate::shell::scratch_dir::ScratchDir::new("git-quiet-watch");
+        let git = cx.new(|cx| ProjectGit::new(dir.to_string_lossy().into_owned(), cx));
+        git.update(cx, |git, cx| git.set_polling(true, cx));
+        cx.run_until_parked();
+        git.read_with(cx, |git, _| {
+            assert!(git.watched(), "a folder that exists counts as watched")
+        });
+        std::fs::write(dir.join("added.txt"), "added").unwrap();
+        // Long enough for FSEvents to deliver the write; a watcher thread
+        // waking the test executor fails the test when it ends.
+        std::thread::sleep(Duration::from_millis(500));
+        cx.run_until_parked();
+        git.read_with(cx, |git, _| {
+            assert!(!git.unwatched, "the checkout is not polled instead");
         });
     }
 
