@@ -23,6 +23,9 @@ use std::{
 /// Rows fetched this recently are as good as new ones when the Inbox is
 /// opened.
 const OPEN_FRESH: Duration = Duration::from_secs(20);
+/// A Mono heartbeat reads rows at most this old instead of fetching its own:
+/// the poll period of an Inbox nobody is looking at.
+const HEARTBEAT_FRESH: Duration = Duration::from_secs(300);
 
 pub(super) struct State {
     pub(super) state: ViewState,
@@ -39,6 +42,9 @@ pub(super) struct State {
     pub(super) resize_start: Option<(f32, f32)>,
     pub(super) refresh_queued: bool,
     pub(super) last_refresh: Instant,
+    /// The fetch scope of the rows and when, on the wall clock, their fetch
+    /// began.
+    pub(super) fetched: Option<(String, u64)>,
 }
 
 pub(super) fn open_refresh_due(loading: bool, answered: bool, since_refresh: Duration) -> bool {
@@ -187,6 +193,7 @@ impl Inbox {
         }
         self.list.loading = true;
         self.list.last_refresh = Instant::now();
+        let started = monocode_core::time::now_ms();
         let service = self.service.clone();
         let state = self.list.state.clone();
         let projects = self.projects.clone();
@@ -214,6 +221,7 @@ impl Inbox {
                 let snapshot = merge(&this.list.snapshot, snapshot);
                 this.list.state.seen.seed(&snapshot.items);
                 this.set_snapshot(snapshot, cx);
+                this.list.fetched = Some((scope, started));
                 this.connections_service.update(cx, |connections, cx| {
                     connections.record(&this.list.snapshot, cx)
                 });
@@ -277,6 +285,54 @@ impl Inbox {
             .collect();
         self.list.snapshot = snapshot;
         self.recount_unread(cx);
+    }
+
+    /// The rows a Mono heartbeat for `projects` would fetch itself, with the
+    /// wall-clock time the fetch that found them began. None unless the last
+    /// fetch asked the same question: every open item, not only the user's,
+    /// from providers that all answered, at most [`HEARTBEAT_FRESH`] ago and
+    /// after `since`. A repository checked out twice gives its rows to the
+    /// first checkout in fetch order, so the Mono's projects must come first.
+    pub(crate) fn heartbeat_items(
+        &self,
+        projects: &[String],
+        since: u64,
+    ) -> Option<(Vec<Item>, u64)> {
+        let (scope, fetched) = self.list.fetched.as_ref()?;
+        let filters = &self.list.state.filters;
+        let age = monocode_core::time::now_ms().saturating_sub(*fetched);
+        if *scope != self.fetch_scope()
+            || filters.assigned_to_me
+            || filters.fetch_state() != "open"
+            || *fetched <= since
+            || age > HEARTBEAT_FRESH.as_millis() as u64
+            || self.list.snapshot.errors.keys().any(|p| !p.is_tracker())
+        {
+            return None;
+        }
+        let key = |path: &str| monocode_core::files::path_key(path);
+        let wanted: std::collections::HashSet<String> = projects.iter().map(|p| key(p)).collect();
+        let mut ordered: Vec<&PathBuf> = self.projects.iter().collect();
+        ordered.sort_by_key(|project| **project != self.service.cwd);
+        let mut first = Vec::new();
+        for project in ordered {
+            let project = key(&project.to_string_lossy());
+            if !first.contains(&project) {
+                first.push(project);
+            }
+        }
+        if first.len() < wanted.len() || !first[..wanted.len()].iter().all(|p| wanted.contains(p)) {
+            return None;
+        }
+        let items = self
+            .list
+            .snapshot
+            .items
+            .iter()
+            .filter(|item| !item.provider.is_tracker() && wanted.contains(&key(&item.project_path)))
+            .cloned()
+            .collect();
+        Some((items, *fetched))
     }
 
     /// Rows are assigned to the active checkout, so a fetch made for another

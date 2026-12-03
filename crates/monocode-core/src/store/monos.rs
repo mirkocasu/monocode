@@ -1,5 +1,8 @@
-use super::{Session, Store};
-use crate::transcript::Row;
+use super::{
+    shared::{blocks, parse, sql},
+    Session, Store,
+};
+use crate::transcript::{Role, Row};
 use rusqlite::OptionalExtension;
 
 impl Store {
@@ -103,9 +106,48 @@ impl Store {
             .optional()
             .map_err(|e| e.to_string())
     }
-    /// The transcript from its `turns`-th last user prompt on, for a recap.
+    /// The transcript from its `turns`-th last user prompt on, for a recap,
+    /// within an indexed Mono's window as [`Store::load`] would read it.
+    /// Blocks are read newest first until enough prompts were seen. Unlike
+    /// [`Store::load`] this records nothing about the session: a recap must
+    /// not vouch for a copy an open conversation is about to save.
     pub fn recent_turns(&self, session: i64, turns: usize) -> Result<Vec<Row>, String> {
-        let rows = self.load(session)?.rows;
+        if let Some(remote) = self.remote_session(session)? {
+            return match remote.session_id {
+                Some(_) => Err(super::HOST_OWNED.into()),
+                None => Ok(Vec::new()),
+            };
+        }
+        let original = self.persisted_session_id(session)?;
+        let indexed = self.is_indexed(&original)?;
+        let mut query = sql(self.conn.prepare(if indexed {
+            "SELECT block_json FROM mono_blocks WHERE session_id=?1 AND seq>=?2 ORDER BY seq DESC"
+        } else {
+            // Blocks that are not objects project to no rows.
+            "SELECT each.value FROM sessions, json_each(sessions.blocks_json) AS each
+             WHERE sessions.id=?1 AND each.type='object' ORDER BY each.key DESC"
+        }))?;
+        let mut records = if indexed {
+            let from = self.window_start(session, &original)?;
+            sql(query.query(rusqlite::params![original, from]))?
+        } else {
+            sql(query.query([&original]))?
+        };
+        let mut newest_first = Vec::new();
+        let mut prompts = 0;
+        while prompts < turns.max(1) {
+            let Some(record) = sql(records.next())? else {
+                break;
+            };
+            let block: serde_json::Value = parse(&sql(record.get::<_, String>(0))?)?;
+            let rows = blocks::project(std::slice::from_ref(&block))?;
+            prompts += rows
+                .iter()
+                .filter(|row| row.role == Role::User && row.first)
+                .count();
+            newest_first.push(rows);
+        }
+        let rows: Vec<Row> = newest_first.into_iter().rev().flatten().collect();
         let skip = rows.len() - crate::mono::recap::last_turns(&rows, turns).len();
         Ok(rows.into_iter().skip(skip).collect())
     }
@@ -336,6 +378,145 @@ mod tests {
         );
         let empty = store.create("codex", "/project").unwrap();
         assert!(store.recent_turns(empty.id, 2).unwrap().is_empty());
+    }
+
+    /// A long history with tool steps, drafts and internal notes between the
+    /// prompts, as a blob or as an indexed Mono.
+    fn long_session(store: &Store, indexed: bool) -> (i64, String) {
+        use serde_json::json;
+        let id = store.create("codex", "/project").unwrap().id;
+        let original = store.persisted_session_id(id).unwrap();
+        if indexed {
+            super::super::desktop_contract::tests::create_mono_tables(&store.conn);
+            store
+                .conn
+                .execute("INSERT INTO mono_transcripts VALUES(?1)", [&original])
+                .unwrap();
+        }
+        let blocks = (0..60)
+            .flat_map(|turn| {
+                [
+                    json!({"id":format!("ask-{turn}"),"role":"user","text":format!("Ask {turn}"),"sentAt":turn}),
+                    json!({"id":format!("note-{turn}"),"role":"assistant","internal":true,"text":"hidden"}),
+                    json!({"id":format!("step-{turn}"),"role":"assistant","text":format!("Looking {turn}")}),
+                    json!({"id":format!("reply-{turn}"),"role":"assistant","text":format!("Reply {turn} café")}),
+                ]
+            })
+            .chain([json!({"id":"draft","role":"user","draft":true,"text":"unsent"})])
+            .collect::<Vec<_>>();
+        store.store_blocks(id, &blocks).unwrap();
+        (id, original)
+    }
+
+    #[test]
+    fn recent_turns_match_the_tail_of_a_full_load() {
+        for indexed in [false, true] {
+            let store = Store::open(Path::new(":memory:")).unwrap();
+            let (id, _) = long_session(&store, indexed);
+            let full = store.load(id).unwrap().rows;
+            for turns in [0, 1, 2, 5, 59, 60, 200] {
+                assert_eq!(
+                    store.recent_turns(id, turns).unwrap(),
+                    crate::mono::recap::last_turns(&full, turns),
+                    "indexed: {indexed}, turns: {turns}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_recap_of_a_stored_history_does_not_parse_all_of_it() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let (id, _) = long_session(&store, false);
+        store.shared.full_block_parses.set(0);
+        assert_eq!(store.recent_turns(id, 2).unwrap()[0].text, "Ask 58");
+        assert_eq!(store.shared.full_block_parses.get(), 0);
+
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let (id, original) = long_session(&store, true);
+        // Older blocks are never read: one that cannot be parsed is no matter.
+        store
+            .conn
+            .execute(
+                "UPDATE mono_blocks SET block_json='{' WHERE session_id=?1 AND seq=200",
+                [&original],
+            )
+            .unwrap();
+        assert!(store.load(id).is_err());
+        assert_eq!(store.recent_turns(id, 2).unwrap()[0].text, "Ask 58");
+    }
+
+    #[test]
+    fn a_recap_skips_stored_blocks_that_are_not_objects_as_a_load_does() {
+        use serde_json::json;
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let id = store.create("codex", "/project").unwrap().id;
+        let blocks = [
+            json!({"id":"ask","role":"user","text":"Ask"}),
+            json!("stray"),
+            json!(7),
+            json!({"id":"reply","role":"assistant","text":"Done"}),
+        ];
+        store.store_blocks(id, &blocks).unwrap();
+        let full = store.load(id).unwrap().rows;
+        assert_eq!(full.len(), 2);
+        assert_eq!(store.recent_turns(id, 1).unwrap(), full);
+    }
+
+    #[test]
+    fn a_recap_of_an_indexed_mono_stops_where_its_window_starts() {
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("monocode.db");
+        let id = {
+            let store = Store::open(&path).unwrap();
+            let id = store.create("codex", "/project").unwrap().id;
+            let original = store.persisted_session_id(id).unwrap();
+            super::super::desktop_contract::tests::create_mono_tables(&store.conn);
+            store
+                .conn
+                .execute("INSERT INTO mono_transcripts VALUES(?1)", [&original])
+                .unwrap();
+            // Two prompts, then more habit reports than a window holds turns.
+            let blocks = (0..2)
+                .flat_map(|turn| {
+                    [
+                        json!({"id":format!("ask-{turn}"),"role":"user","text":format!("Ask {turn}")}),
+                        json!({"id":format!("reply-{turn}"),"role":"assistant","text":"Done"}),
+                    ]
+                })
+                .chain((0..super::super::PAGE_TURNS).map(|run| {
+                    json!({"id":format!("habit-{run}"),"role":"assistant","text":format!("Report {run}"),"monoHabit":{"at":run}})
+                }))
+                .collect::<Vec<_>>();
+            store.store_blocks(id, &blocks).unwrap();
+            id
+        };
+        let store = Store::open(&path).unwrap();
+        let recap = store.recent_turns(id, 2).unwrap();
+        let window = store.load(id).unwrap().rows;
+        assert_eq!(recap, crate::mono::recap::last_turns(&window, 2));
+        assert_eq!(recap[0].text, "Report 0");
+    }
+
+    #[test]
+    fn a_recap_does_not_hide_a_change_from_another_window() {
+        for indexed in [false, true] {
+            let store = Store::open(Path::new(":memory:")).unwrap();
+            let (id, original) = long_session(&store, indexed);
+            let mut open = store.load(id).unwrap();
+            let edit = if indexed {
+                "UPDATE mono_blocks SET block_json=json_set(block_json,'$.text','Edited') WHERE session_id=?1 AND seq=1"
+            } else {
+                "UPDATE sessions SET blocks_json=json_set(blocks_json,'$[0].text','Edited') WHERE id=?1"
+            };
+            store.conn.execute(edit, [&original]).unwrap();
+            store.recent_turns(id, 2).unwrap();
+            let from = open.begin(Role::User);
+            open.append("Continue");
+            let error = store.write_rows(id, from, &open.rows[from..]).unwrap_err();
+            assert!(error.contains("changed in another window"), "{error}");
+        }
     }
     #[test]
     fn hidden_mono_summary_preserves_original_session_and_provider() {

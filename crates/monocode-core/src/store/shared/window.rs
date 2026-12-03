@@ -32,11 +32,17 @@ impl Store {
         if !self.is_indexed(original)? {
             return Ok(None);
         }
-        let windows = &self.shared.windows;
-        if let Some(from) = windows.borrow().get(&id) {
-            return Ok(Some(*from));
+        let from = self.window_start(id, original)?;
+        self.shared.windows.borrow_mut().insert(id, from);
+        Ok(Some(from))
+    }
+    /// Where an indexed Mono's window starts, or would start if it were read
+    /// now, without choosing it.
+    pub(in crate::store) fn window_start(&self, id: i64, original: &str) -> Result<i64, String> {
+        if let Some(from) = self.shared.windows.borrow().get(&id) {
+            return Ok(*from);
         }
-        let from = if self.has_table("mono_turns")? {
+        Ok(if self.has_table("mono_turns")? {
             sql(self
                 .conn
                 .query_row(
@@ -48,9 +54,7 @@ impl Store {
             .unwrap_or(0)
         } else {
             0
-        };
-        windows.borrow_mut().insert(id, from);
-        Ok(Some(from))
+        })
     }
     pub(super) fn indexed_blocks(
         &self,

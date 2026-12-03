@@ -382,11 +382,12 @@ fn setup(cx: &mut TestAppContext) -> Setup {
     }
 }
 
-/// Runs reach no provider: no catalog probe, no turn.
+/// Runs reach no provider: no catalog probe, no turn, no inbox.
 fn hold_runs(m: &mut Monos) {
     m.scheduler.run_hooks = scheduler::RunHooks {
         models: |_, _| Vec::new(),
         dispatch: |_, _, _| false,
+        inbox: |_, _| Box::pin(async { Vec::new() }),
     };
 }
 /// The Mono's chat as the store has it while the chat isn't loaded.
@@ -1409,6 +1410,152 @@ fn a_habit_left_claimed_by_a_failed_write_is_recovered_by_the_next_pass(cx: &mut
     let saved = habits::load(&s.root, &s.id).unwrap();
     assert_eq!(saved[0].running_since, None);
     assert_eq!(saved[0].last_outcome, Some(habits::Outcome::Interrupted));
+}
+
+#[gpui::test]
+fn a_heartbeat_waiting_for_the_inbox_holds_up_no_habit(cx: &mut TestAppContext) {
+    use monocode_core::mono::heartbeat;
+    let s = setup(cx);
+    let now = monocode_core::time::now_ms();
+    let later = now + 2 * heartbeat::IDLE_MS;
+    let seeded = now - 1_000;
+    heartbeat::update(&s.root, &s.id, |state| state.last_run_at = seeded).unwrap();
+    // A session of the Mono's project, left alone by `later`.
+    let left = s
+        .store
+        .lock()
+        .unwrap()
+        .create("codex", &s.project)
+        .unwrap()
+        .id;
+    let mut rows = monocode_core::transcript::Transcript::default();
+    rows.begin(monocode_core::transcript::Role::User);
+    rows.append("lets do option B");
+    s.store
+        .lock()
+        .unwrap()
+        .write_rows(left, 0, &rows.rows)
+        .unwrap();
+    let handle: gpui::AnyWindowHandle = s.window.into();
+    handle
+        .update(cx, |_, w, cx| {
+            s.manager
+                .update(cx, |m, cx| m.create(vec![s.project.clone()], w, cx))
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let other = cx.update(|cx| s.manager.read(cx).current().unwrap().id.clone());
+    assert_ne!(other, s.id);
+    s.manager.update(cx, |m, cx| {
+        hold_runs(m);
+        m.scheduler.run_hooks.inbox = |_, _| Box::pin(std::future::pending());
+        // Only the first Mono beats; the second one has a habit due.
+        m.roster.get_mut(&other).unwrap().heartbeat_minutes = 0;
+        m.check_habits(later, cx);
+    });
+    cx.run_until_parked();
+    s.manager.read_with(cx, |m, _| {
+        assert!(m.scheduler.beating, "the heartbeat waits for its inbox");
+        assert!(!m.scheduler.scheduling);
+        assert_eq!(m.scheduler.active_run, None);
+    });
+    let mut habit = Habit::new(
+        "Triage".into(),
+        "Look at the builds".into(),
+        habits::Schedule::default(),
+        later,
+    )
+    .unwrap();
+    habit.next_run_at = later - 1_000;
+    habits::update(&s.root, &other, |all| {
+        all.push(habit.clone());
+        Ok(())
+    })
+    .unwrap();
+    s.manager.update(cx, |m, cx| m.check_habits(later, cx));
+    cx.run_until_parked();
+    s.manager.read_with(cx, |m, _| {
+        assert!(m.error.is_none(), "{:?}", m.error);
+        let run = &m.scheduler.running[&m.scheduler.active_run.expect("the habit runs")];
+        assert_eq!(
+            (run.mono.as_str(), run.habit.as_deref()),
+            (other.as_str(), Some(habit.id.as_str()))
+        );
+    });
+
+    // Past its deadline the heartbeat goes ahead without inbox lines, and
+    // waits for the habit before it runs.
+    cx.executor().advance_clock(Duration::from_secs(61));
+    cx.run_until_parked();
+    let state = heartbeat::load(&s.root, &s.id).unwrap();
+    assert_eq!(state.last_run_at, later);
+    assert_eq!(
+        state.inbox_since(),
+        seeded,
+        "the inbox is read from where it stopped"
+    );
+    let habit_run = s.manager.update(cx, |m, cx| {
+        assert!(!m.scheduler.beating);
+        let (mono, text) = m
+            .scheduler
+            .beat_ready
+            .clone()
+            .expect("a heartbeat is ready");
+        assert_eq!(mono, s.id);
+        assert!(text.contains("lets do option B"), "{text}");
+        // As when the habit's run ends.
+        let habit_run = m.scheduler.active_run.take().unwrap();
+        m.check_habits(monocode_core::time::now_ms(), cx);
+        habit_run
+    });
+    cx.run_until_parked();
+    s.manager.read_with(cx, |m, _| {
+        assert_eq!(m.scheduler.beat_ready, None);
+        let run = m.scheduler.active_run.expect("the heartbeat runs");
+        assert_ne!(run, habit_run);
+        let run = &m.scheduler.running[&run];
+        assert_eq!(
+            (run.mono.as_str(), run.habit.as_deref()),
+            (s.id.as_str(), None)
+        );
+    });
+}
+
+#[gpui::test]
+fn a_prepared_heartbeat_waits_for_a_busy_mono_and_is_dropped_once_heartbeats_are_off(
+    cx: &mut TestAppContext,
+) {
+    let s = setup(cx);
+    let now = monocode_core::time::now_ms();
+    s.manager.update(cx, |m, cx| {
+        hold_runs(m);
+        // Prepared while a habit ran; the user then wrote to the Mono.
+        m.scheduler.beat_ready = Some((s.id.clone(), "Check for follow-ups".into()));
+        m.roster.get_mut(&s.id).unwrap().outbox.push(Message {
+            id: "queued".into(),
+            text: "Are you there?".into(),
+            sent_at: None,
+            internal: false,
+            error: None,
+            attachments: Vec::new(),
+        });
+        m.check_habits(now, cx);
+    });
+    cx.run_until_parked();
+    s.manager.update(cx, |m, cx| {
+        assert_eq!(m.scheduler.active_run, None, "the Mono's chat goes first");
+        assert!(m.scheduler.beat_ready.is_some());
+        let mono = m.roster.get_mut(&s.id).unwrap();
+        mono.outbox.clear();
+        mono.heartbeat_minutes = 0;
+        m.check_habits(now, cx);
+    });
+    cx.run_until_parked();
+    s.manager.read_with(cx, |m, _| {
+        assert!(m.error.is_none(), "{:?}", m.error);
+        assert_eq!(m.scheduler.active_run, None, "heartbeats were turned off");
+        assert_eq!(m.scheduler.beat_ready, None);
+    });
 }
 
 fn call(
