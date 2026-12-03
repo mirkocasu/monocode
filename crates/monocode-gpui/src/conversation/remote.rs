@@ -20,8 +20,13 @@ pub(super) struct State {
     rejected: Option<Value>,
     snapshot: Option<Value>,
     capabilities: std::collections::HashSet<String>,
+    /// The host has accepted this conversation as one of its sessions.
+    bound: bool,
 }
 impl State {
+    pub(super) fn bound(&self) -> bool {
+        self.bound
+    }
     pub(super) fn client(&self) -> Option<&Arc<monocode_core::remote::Connections>> {
         self.client.as_ref()
     }
@@ -198,6 +203,7 @@ impl Conversation {
                             .and_then(|rejected| rejected["error"].as_str().map(str::to_owned));
                         changed |= error != this.remote_state.error;
                         this.remote_state.online = true;
+                        this.remote_state.bound = remote.session_id.is_some();
                         this.remote_state.error = error;
                         this.remote_state.rejected = remote.rejected;
                         let pending = !remote.outbox.is_empty()

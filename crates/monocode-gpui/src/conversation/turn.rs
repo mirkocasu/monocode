@@ -38,6 +38,17 @@ pub(super) struct Launch {
 }
 
 impl Launch {
+    /// A queued follow-up can stand in for this launch: it carries the text,
+    /// mode and files, and nothing else of the request.
+    pub(super) fn is_queueable(&self) -> bool {
+        let request = &self.request;
+        request.remote_action.is_none()
+            && request.prepared_prompt.is_none()
+            && request.action.is_none()
+            && request.mono_message_id.is_none()
+            && request.mono_sent_at.is_none()
+            && !request.internal_message
+    }
     pub(super) fn remote(action: serde_json::Value) -> Self {
         Self {
             request: TurnRequest {

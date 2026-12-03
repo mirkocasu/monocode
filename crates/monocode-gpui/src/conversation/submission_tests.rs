@@ -641,7 +641,7 @@ fn a_turn_launched_early_reads_the_same_handoff_brief() {
         sent_at: None,
         action: None,
     }];
-    let brief = accounts::HandoffBrief::new(rows.clone());
+    let brief = accounts::HandoffBrief::new(std::sync::Arc::new(rows.clone()), 0);
     let launched = brief.clone();
     let turn = std::thread::spawn(move || launched.text().to_owned());
     assert_eq!(
@@ -964,4 +964,136 @@ fn saving_the_follow_up_queue_says_only_the_queue_changed(cx: &mut TestAppContex
         .unwrap();
     cx.run_until_parked();
     assert_eq!(seen.lock().unwrap().as_slice(), [SessionChanged::Queue]);
+}
+
+#[gpui::test]
+fn the_disabled_skills_reach_the_turn_request(cx: &mut TestAppContext) {
+    let window = conversation(cx);
+    cx.update(|cx| {
+        cx.set_global(crate::settings::Preferences::default());
+        crate::settings::Preferences::update(cx, |p| {
+            p.disabled_skill_paths = vec!["/skills/slow/SKILL.md".into()]
+        });
+    });
+    window
+        .update(cx, |view, _, cx| {
+            let mut request = monocode_core::agent::TurnRequest::default();
+            view.equip_request(&mut request, cx);
+            assert_eq!(request.disabled_skill_paths, ["/skills/slow/SKILL.md"]);
+        })
+        .unwrap();
+}
+
+#[gpui::test]
+fn a_launch_that_arrives_while_stopping_keeps_its_whole_request(cx: &mut TestAppContext) {
+    let window = conversation(cx);
+    window
+        .update(cx, |view, _, cx| {
+            view.turn.set_stopping(true);
+            let launch = super::Launch {
+                request: monocode_core::agent::TurnRequest {
+                    mono_message_id: Some("mono-note".into()),
+                    internal_message: true,
+                    prepared_prompt: Some("Context\nReport".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            assert!(matches!(
+                view.launch_prompt("Report".into(), launch, cx),
+                Launched::Deferred
+            ));
+            assert!(view.follow_ups.is_empty(), "no plain message stands in");
+            assert!(!view.turn.busy());
+            view.turn.set_stopping(false);
+            view.run_history_actions(cx);
+            assert!(view.turn.busy());
+            assert_eq!(view.turn.delivering(), Some("mono-note"));
+            let rows = view.transcript.read(cx).source_rows();
+            let prompt = rows.iter().find(|row| row.is_prompt()).unwrap();
+            assert_eq!(prompt.role, RowRole::MonoSystem);
+        })
+        .unwrap();
+}
+
+#[gpui::test]
+fn a_plain_launch_that_arrives_while_stopping_still_queues(cx: &mut TestAppContext) {
+    let window = conversation(cx);
+    window
+        .update(cx, |view, _, cx| {
+            view.turn.set_stopping(true);
+            assert!(matches!(
+                view.launch_prompt("After the stop".into(), Default::default(), cx),
+                Launched::Deferred
+            ));
+            assert_eq!(view.follow_ups.messages_for_test().len(), 1);
+            assert_eq!(
+                view.follow_ups.messages_for_test()[0].text,
+                "After the stop"
+            );
+        })
+        .unwrap();
+}
+
+#[gpui::test]
+fn a_restored_handoff_without_its_brief_reads_it_again(cx: &mut TestAppContext) {
+    let store = Store::open(Path::new(":memory:")).unwrap();
+    let summary = store.create("codex", "/missing/handoff-project").unwrap();
+    let rows = vec![
+        monocode_core::transcript::Row {
+            role: RowRole::User,
+            text: "Fix the parser".into(),
+            first: true,
+            sent_at: None,
+            action: None,
+        },
+        monocode_core::transcript::Row {
+            role: RowRole::Assistant,
+            text: "The parser now accepts trailing commas.".into(),
+            first: true,
+            sent_at: None,
+            action: None,
+        },
+    ];
+    store.write_rows(summary.id, 0, &rows).unwrap();
+    let saved = monocode_core::agent::Settings {
+        handoff: Some(monocode_core::agent::Handoff {
+            from: "claude".into(),
+            brief: String::new(),
+        }),
+        ..Default::default()
+    };
+    store.configure_agent(summary.id, "codex", &saved).unwrap();
+    let database = Database::new(store);
+    cx.update(|cx| cx.set_global(crate::settings::Preferences::default()));
+    let view = cx.update(|cx| cx.new(|cx| Conversation::new(summary, database, cx)));
+    view.update(cx, |view, cx| view.load(cx));
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let handoff = view.read(cx).settings.handoff.clone().unwrap();
+        assert_eq!(handoff.from, "claude");
+        assert_eq!(handoff.brief, monocode_core::response::handoff(&rows));
+    });
+}
+
+#[test]
+fn a_handoff_brief_reads_only_the_window_it_was_armed_with() {
+    let row = |role, text: &str| monocode_core::transcript::Row {
+        role,
+        text: text.into(),
+        first: true,
+        sent_at: None,
+        action: None,
+    };
+    let all = Arc::new(vec![
+        row(RowRole::User, "An older question"),
+        row(RowRole::Assistant, "An older answer"),
+        row(RowRole::User, "Fix the parser"),
+        row(
+            RowRole::Assistant,
+            "The parser now accepts trailing commas.",
+        ),
+    ]);
+    let brief = accounts::HandoffBrief::new(all.clone(), 2);
+    assert_eq!(brief.text(), monocode_core::response::handoff(&all[2..]));
 }
