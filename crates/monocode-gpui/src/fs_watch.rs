@@ -291,6 +291,17 @@ pub(crate) fn watch(
     watch_with(root, git_dirs, cfg!(target_os = "linux"))
 }
 
+/// Whether [`watch`] would find anything to watch, without starting it.
+pub(crate) fn watchable(root: &Path, git_dirs: &[PathBuf]) -> bool {
+    watched_roots(root, git_dirs).next().is_some()
+}
+
+fn watched_roots<'a>(root: &'a Path, git_dirs: &'a [PathBuf]) -> impl Iterator<Item = &'a Path> {
+    std::iter::once(root)
+        .chain(git_dirs.iter().map(PathBuf::as_path))
+        .filter(|root| root.exists())
+}
+
 fn watch_with(
     root: &Path,
     git_dirs: &[PathBuf],
@@ -350,16 +361,15 @@ fn watch_with(
         .ok()?
     };
     let mut watching = false;
-    let roots = std::iter::once(root.to_path_buf()).chain(git_dirs.iter().cloned());
-    for root in roots.filter(|root| root.exists()) {
+    for root in watched_roots(root, git_dirs) {
         if per_directory {
-            for directory in watched_dirs(&root, &filter) {
+            for directory in watched_dirs(root, &filter) {
                 watching |= watcher
                     .watch(&directory, RecursiveMode::NonRecursive)
                     .is_ok();
             }
         } else {
-            watching |= watcher.watch(&root, RecursiveMode::Recursive).is_ok();
+            watching |= watcher.watch(root, RecursiveMode::Recursive).is_ok();
         }
     }
     if !watching {

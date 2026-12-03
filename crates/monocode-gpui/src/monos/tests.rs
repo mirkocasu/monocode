@@ -1,6 +1,7 @@
 use super::panels::HabitField;
 use super::*;
 use crate::input;
+use crate::shell::scratch_dir::ScratchDir;
 use gpui::{AppContext, Entity};
 use gpui::{TestAppContext, WindowHandle};
 use monocode_core::mono::habits::Habit;
@@ -17,6 +18,11 @@ struct Setup {
     root: PathBuf,
     store: Database,
 }
+/// The test folders, removed with the app: after the work a test leaves
+/// pending has run on them.
+#[derive(Default)]
+struct Folders(Vec<ScratchDir>);
+impl gpui::Global for Folders {}
 
 #[gpui::test]
 fn missing_document_uses_error_cards_without_moving_content(cx: &mut TestAppContext) {
@@ -333,16 +339,10 @@ fn detail_pages_slide_over_the_overview_and_back_without_recreating_content(
     }
 }
 fn setup(cx: &mut TestAppContext) -> Setup {
-    // Not removed afterwards: the shell's git watchers are still running when
-    // the test ends, and the folder's removal reaches them on the fsevents
-    // thread, which the test scheduler rejects as nondeterministic.
-    let dir = std::env::temp_dir().join(format!(
-        "native-monos-{}",
-        monocode_core::util::ids::new_id()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = ScratchDir::new("native-monos");
     let project = dir.to_string_lossy().to_string();
     let store = Database::new(Store::open(&dir.join("native.sqlite")).unwrap());
+    cx.update(|cx| cx.default_global::<Folders>().0.push(dir));
     let db = store.clone();
     let cwd = project.clone();
     let window = cx.update(|cx| {
