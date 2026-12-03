@@ -340,17 +340,6 @@ impl Transcript {
     }
 }
 
-/// Tokens append verbatim. Completed snapshots contribute only missing suffixes.
-pub fn snapshot_remainder<'a>(already: &str, snapshot: &'a str) -> &'a str {
-    if let Some(suffix) = snapshot.strip_prefix(already) {
-        suffix
-    } else if already.starts_with(snapshot) {
-        ""
-    } else {
-        snapshot
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -386,9 +375,6 @@ mod tests {
         t.append("\n");
         assert_eq!(t.rows[0], prefix);
         assert_eq!(t.rows[1].text, "\n\n");
-        assert_eq!(snapshot_remainder("Hello", "Hello world"), " world");
-        assert_eq!(snapshot_remainder("Hello world", "Hello"), "");
-        assert_eq!(snapshot_remainder("Hello", "Hello"), "");
     }
     #[test]
     fn a_tool_row_split_across_chunks_reads_back_whole() {

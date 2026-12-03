@@ -445,10 +445,11 @@ fn parked(wire: Wire, mut protocol: Protocol) -> Option<Entry> {
         return None;
     }
     let key = key(&protocol.request);
-    protocol.emitted.clear();
+    protocol.shown.clear();
     protocol.tools.clear();
     protocol.active_compaction = None;
     protocol.claude.tools.clear();
+    protocol.claude.blocks.clear();
     protocol.request.prompt.clear();
     protocol.request.turn.attachments.clear();
     process::attribute(wire.child.id(), None);

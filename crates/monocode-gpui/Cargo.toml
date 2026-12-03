@@ -57,7 +57,7 @@ embed-resource = "3"
 [features]
 # Measurement hooks and sample data for local runs. Release builds leave
 # them out: scripts/perf builds with `--features dev`.
-dev = []
+dev = ["monocode-core/trace"]
 
 [dev-dependencies]
 gpui = { package = "gpui-pre", version = "=0.3.9", default-features = false, features = ["test-support"] }

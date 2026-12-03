@@ -3,8 +3,8 @@
 use crate::agent::{
     AccessMode, Approval, Control, Decision, Effort, Settings, TurnMetrics, TurnRequest,
 };
+use crate::process;
 use crate::tool::{ToolCall, ToolState};
-use crate::{process, transcript::snapshot_remainder};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -68,11 +68,21 @@ pub fn forget_session(kind: Kind, provider_id: &str, account_id: &str, cwd: &Pat
 }
 mod questions;
 mod rewind;
+mod shown;
 mod tasks;
 pub use rewind::{rewind_last_turn, supports_rewind, RewindError};
 #[cfg(all(test, unix))]
 mod text_tests;
 pub use kind::{Facts, Kind, VisualTools, Wire};
+
+/// Provider launch and frame tracing on stderr, for local diagnosis. Builds
+/// without the `trace` feature never read the switch.
+fn tracing() -> bool {
+    #[cfg(feature = "trace")]
+    return std::env::var_os("MONOCODE_NATIVE_TRACE").is_some();
+    #[cfg(not(feature = "trace"))]
+    false
+}
 
 /// What a provider run fails with once the caller cancelled it.
 pub const STOPPED: &str = "Stopped";
@@ -358,7 +368,7 @@ struct Protocol {
     follow_up_ready: bool,
     steering: HashMap<String, (crate::follow_up::Message, Instant)>,
     request: Request,
-    emitted: HashMap<String, String>,
+    shown: HashMap<String, shown::Shown>,
     begun: bool,
     done: bool,
     tools: HashMap<String, ToolCall>,
@@ -387,7 +397,7 @@ impl Protocol {
             interrupt_id: None,
             follow_up_ready: false,
             steering: HashMap::new(),
-            emitted: HashMap::new(),
+            shown: HashMap::new(),
             begun: false,
             done: false,
             tools: HashMap::new(),
@@ -406,17 +416,19 @@ impl Protocol {
         }
     }
     fn text(&mut self, key: &str, text: &str, snapshot: bool, events: &mut Vec<Event>) {
-        let text = match self.emitted.get(key) {
-            Some(already) if snapshot => snapshot_remainder(already, text),
+        let text = match self.shown.get(key) {
+            Some(shown) if snapshot => shown.remainder(text),
             _ => text,
         };
         if text.is_empty() {
             return;
         }
-        match self.emitted.get_mut(key) {
-            Some(already) => already.push_str(text),
+        match self.shown.get_mut(key) {
+            Some(shown) => shown.push(text),
             None => {
-                self.emitted.insert(key.to_owned(), text.to_owned());
+                let mut shown = shown::Shown::default();
+                shown.push(text);
+                self.shown.insert(key.to_owned(), shown);
             }
         }
         let text = text.to_owned();
@@ -741,7 +753,7 @@ fn run_operation(
         (request.kind == Kind::Claude && request.provider_id.is_none() && !request.turn.text_only)
             .then(lifecycle::claude_session_id);
     #[cfg(unix)]
-    if std::env::var_os("MONOCODE_NATIVE_TRACE").is_some() {
+    if tracing() {
         unsafe {
             let mut signals = std::mem::zeroed();
             libc::pthread_sigmask(libc::SIG_SETMASK, std::ptr::null(), &mut signals);
@@ -944,7 +956,7 @@ fn run_operation(
             )?;
         }
         let started = Instant::now();
-        let trace = std::env::var_os("MONOCODE_NATIVE_TRACE").is_some();
+        let trace = tracing();
         let mut ready_emitted = false;
         let mut interrupted = false;
         loop {
@@ -1576,6 +1588,136 @@ mod tests {
             }
         }
         assert_eq!(shown, "Looking.Found it.");
+    }
+    fn shown_text(p: &mut Protocol, frames: impl IntoIterator<Item = Value>) -> String {
+        let mut out = Vec::new();
+        let mut shown = String::new();
+        for frame in frames {
+            for event in p.frame(frame, &mut out).unwrap() {
+                if let Event::Text(text) = event {
+                    shown.push_str(&text);
+                }
+            }
+        }
+        shown
+    }
+    fn long_answer() -> (String, Vec<String>) {
+        let answer = "A paragraph of the streamed answer, é漢字🙂.\n".repeat(200);
+        let chars: Vec<char> = answer.chars().collect();
+        let pieces = chars.chunks(7).map(|c| c.iter().collect()).collect();
+        (answer, pieces)
+    }
+    #[test]
+    fn codex_resent_and_lagging_snapshots_of_a_long_answer_add_only_new_text() {
+        let (answer, pieces) = long_answer();
+        let completed = |id: &str, text: &str| json!({"method":"item/completed","params":{"item":{"type":"agentMessage","id":id,"text":text}}});
+        let mut p = protocol(Kind::Codex);
+        let shown = shown_text(
+            &mut p,
+            pieces
+                .iter()
+                .map(|delta| json!({"method":"item/agentMessage/delta","params":{"itemId":"a","delta":delta}}))
+                .chain([
+                    completed("a", answer.trim_end()),
+                    completed("a", &answer[..answer.floor_char_boundary(answer.len() - 40)]),
+                    completed("a", &answer),
+                    completed("a", &format!("{answer}Done.")),
+                    completed("b", "Next."),
+                ]),
+        );
+        assert_eq!(shown, format!("{answer}Done.Next."));
+        assert!(p.shown["a"].kept_bytes() <= 4096);
+    }
+    #[test]
+    fn claude_long_blocks_resent_by_frames_are_shown_once() {
+        let (answer, pieces) = long_answer();
+        let delta = |index: u64, text: &str| json!({"type":"stream_event","event":{"type":"content_block_delta","index":index,"delta":{"type":"text_delta","text":text}}});
+        let block = |content: Value| json!({"type":"assistant","message":{"content":[content]}});
+        let text = |text: &str| json!({"type":"text","text":text});
+        let mut p = protocol(Kind::Claude);
+        let shown = shown_text(
+            &mut p,
+            [json!({"type":"stream_event","event":{"type":"message_start"}})]
+                .into_iter()
+                .chain(pieces.iter().map(|piece| delta(0, piece)))
+                .chain([
+                    block(text(&answer)),
+                    block(json!({"type":"tool_use","id":"t","name":"Read","input":{}})),
+                    delta(2, "Found it."),
+                    block(text("Found it.")),
+                    json!({"type":"assistant","message":{"content":[text(&answer), text("Found it."), text("Done.")]}}),
+                    block(text("Done.")),
+                ]),
+        );
+        assert_eq!(shown, format!("{answer}Found it.Done."));
+    }
+    #[test]
+    fn claude_an_unstreamed_block_inside_an_earlier_one_is_still_shown() {
+        let block = |text: &str| json!({"type":"assistant","message":{"content":[{"type":"text","text":text}]}});
+        let mut p = protocol(Kind::Claude);
+        let shown = shown_text(
+            &mut p,
+            [
+                block("Run the tests again."),
+                block("tests"),
+                block("Run the tests again."),
+            ],
+        );
+        assert_eq!(shown, "Run the tests again.tests");
+    }
+    #[test]
+    fn pi_message_end_after_a_long_stream_adds_only_its_new_text() {
+        let (answer, pieces) = long_answer();
+        let end = json!({"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":format!("{answer}!")}]}});
+        let mut p = protocol(Kind::Pi);
+        let shown = shown_text(
+            &mut p,
+            [json!({"type":"message_start","message":{"role":"assistant"}})]
+                .into_iter()
+                .chain(pieces.iter().map(|delta| json!({"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":delta}})))
+                .chain([end.clone(), end]),
+        );
+        assert_eq!(shown, format!("{answer}!"));
+    }
+    #[test]
+    fn acp_whole_messages_append_and_a_resent_message_adds_nothing() {
+        let (answer, pieces) = long_answer();
+        let mut p = protocol(Kind::Cursor);
+        let mut events = Vec::new();
+        p.text("acp-0", "First answer. ", true, &mut events);
+        p.text("acp-0", "OK", true, &mut events);
+        for piece in &pieces {
+            p.text("acp-1", piece, false, &mut events);
+        }
+        p.text("acp-1", &answer, true, &mut events);
+        let shown: String = events
+            .into_iter()
+            .filter_map(|event| match event {
+                Event::Text(text) => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(shown, format!("First answer. OK{answer}"));
+    }
+    #[test]
+    fn the_trace_switch_needs_the_trace_feature() {
+        const PROBE: &str = "MONOCODE_TRACE_PROBE";
+        if std::env::var_os(PROBE).is_some() {
+            assert_eq!(tracing(), cfg!(feature = "trace"));
+            return;
+        }
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "provider::tests::the_trace_switch_needs_the_trace_feature",
+            ])
+            .env("MONOCODE_NATIVE_TRACE", "1")
+            .env(PROBE, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{stdout}");
+        assert!(stdout.contains("1 passed"), "{stdout}");
     }
 }
 
