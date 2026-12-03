@@ -122,9 +122,11 @@ impl Shell {
     ) -> Entity<crate::review::ReviewPane> {
         use crate::review::ReviewEvent;
         let git = self.git.clone();
+        let window_active = self.window_active;
         let review = cx.new(|cx| {
             let mut pane = crate::review::ReviewPane::new(git, state, cx);
             pane.pane_draggable = true;
+            pane.set_window_active(window_active, cx);
             pane
         });
         self.observations.push(cx.subscribe(

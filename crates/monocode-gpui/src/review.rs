@@ -284,6 +284,9 @@ pub(crate) struct ReviewPane {
     /// The checkout of an open Changes tab that is not the shared model's:
     /// its own model, so the tab follows edits there too.
     foreign: Option<(String, Entity<ProjectGit>, Subscription)>,
+    /// The window has focus: the foreign checkout reads its changes as they
+    /// come only then, like the shared model.
+    window_active: bool,
     focus: FocusHandle,
     /// Bodies replaced before the next paint may still own keyboard focus.
     retiring_focus: Vec<FocusHandle>,
@@ -400,6 +403,7 @@ impl ReviewPane {
         let mut this = Self {
             git,
             foreign: None,
+            window_active: true,
             focus: cx.focus_handle(),
             retiring_focus: Vec::new(),
             state: ReviewState {
@@ -863,6 +867,14 @@ impl ReviewPane {
     pub(crate) fn state(&self) -> &ReviewState {
         &self.state
     }
+    #[cfg(test)]
+    pub(crate) fn visible(&self) -> bool {
+        self.visible
+    }
+    #[cfg(test)]
+    pub(crate) fn foreign_git(&self) -> Option<Entity<ProjectGit>> {
+        self.foreign.as_ref().map(|(_, git, _)| git.clone())
+    }
     pub(crate) fn set_chat_hidden(&mut self, hidden: bool, cx: &mut Context<Self>) {
         if self.state.chat_hidden != hidden {
             self.state.chat_hidden = hidden;
@@ -960,6 +972,15 @@ impl ReviewPane {
             .filter(|(foreign, ..)| path_key(foreign) == key)
             .map(|(_, git, _)| git.clone())
     }
+    pub(crate) fn set_window_active(&mut self, active: bool, cx: &mut Context<Self>) {
+        if self.window_active == active {
+            return;
+        }
+        self.window_active = active;
+        if let Some((_, git, _)) = &self.foreign {
+            git.update(cx, |git, cx| git.set_polling(active, cx));
+        }
+    }
     fn sync_foreign(&mut self, cx: &mut Context<Self>) {
         let wanted = match self.sources.get(self.state.active).map(|s| &s.tab) {
             Some(ReviewTab::Changes { cwd, .. })
@@ -976,7 +997,8 @@ impl ReviewPane {
         }
         self.foreign = wanted.map(|cwd| {
             let git = cx.new(|cx| ProjectGit::new(cwd.clone(), cx));
-            git.update(cx, |git, cx| git.set_polling(true, cx));
+            let active = self.window_active;
+            git.update(cx, |git, cx| git.set_polling(active, cx));
             let events = cx.subscribe(&git, |this, _, changed: &GitChanged, cx| {
                 if changed.status {
                     this.refresh(cx);

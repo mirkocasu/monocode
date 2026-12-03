@@ -1002,6 +1002,56 @@ fn listing_changes_costs_two_git_runs_and_sync_reads_each_base_once() {
 }
 
 #[test]
+fn a_refresh_reads_the_upstream_again_only_when_refs_or_head_moved() {
+    let (repo, origin) = (tmp(), tmp());
+    let repo = repo.path();
+    assert!(init_git_commit(repo, &[("a.txt", "alpha\n")]));
+    with_origin(repo, origin.path());
+    let first = refresh_index(repo, None, false).unwrap();
+    assert_eq!(first.upstream.as_deref(), Some("origin/main"));
+    assert!(first.head_pushed);
+
+    std::fs::write(repo.join("a.txt"), "edited\n").unwrap();
+    let before = crate::util::run::spawned();
+    let edited = refresh_index(repo, Some(&first), false).unwrap();
+    assert_eq!(
+        crate::util::run::spawned() - before,
+        2,
+        "a worktree edit runs no remote, upstream or ahead/behind read"
+    );
+    assert_eq!(edited.files.len(), 1);
+    assert_eq!(
+        (edited.upstream.as_deref(), edited.head_pushed),
+        (Some("origin/main"), true),
+        "the last upstream reading is kept"
+    );
+
+    let before = crate::util::run::spawned();
+    let moved = refresh_index(repo, Some(&edited), true).unwrap();
+    assert!(
+        crate::util::run::spawned() - before > 2,
+        "a ref change reads them"
+    );
+    assert_eq!(moved.upstream.as_deref(), Some("origin/main"));
+
+    stage_file(repo, "a.txt").unwrap();
+    commit(repo, "second", false).unwrap();
+    let committed = refresh_index(repo, Some(&moved), false).unwrap();
+    assert_eq!(
+        (
+            committed.ahead,
+            committed.ahead_of_default,
+            committed.head_pushed
+        ),
+        (1, 1, false),
+        "a new HEAD reads where it stands, whatever the caller saw"
+    );
+    push(repo).unwrap();
+    let pushed = refresh_index(repo, Some(&committed), true).unwrap();
+    assert_eq!((pushed.ahead, pushed.head_pushed), (0, true));
+}
+
+#[test]
 fn discard_all_restores_every_tracked_file_in_one_git_run() {
     let dir = tmp();
     let dir = dir.path();

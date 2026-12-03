@@ -398,11 +398,8 @@ pub(crate) struct Shell {
     right_resize_hovered: bool,
     right_slide: Option<PaneSlide>,
     reviews: HashMap<i64, Entity<crate::review::ReviewPane>>,
-    /// Review panes placed in the frame being built, and in the one before.
-    /// A pane that leaves the frame hides its editors: a native video view
-    /// would otherwise stay over the next session, and hidden files would
-    /// keep polling the disk.
-    mounted_reviews: HashSet<i64>,
+    /// Review panes beside the sessions on screen, as `sync_reviews` last
+    /// found them.
     shown_reviews: HashSet<i64>,
     /// A review sliding in or out: its session and pane.
     review_slide: Option<(i64, PaneSlide, Entity<crate::review::ReviewPane>)>,
@@ -702,7 +699,6 @@ impl Shell {
             right_resize_hovered: false,
             right_slide: None,
             reviews: HashMap::new(),
-            mounted_reviews: HashSet::new(),
             shown_reviews: HashSet::new(),
             review_slide: None,
             pending_review: None,
@@ -803,8 +799,14 @@ impl Shell {
         let mut mono_chrome = monos.read(cx).overview_chrome();
         let mut mono_error = monos.read(cx).error().map(str::to_owned);
         let mut mono_session = monos.read(cx).routed_session();
+        let mut mono_shown = monos.read(cx).has_active();
         this.observations
             .push(cx.observe(&monos, move |this, monos, cx| {
+                let shown = monos.read(cx).has_active();
+                if shown != mono_shown {
+                    mono_shown = shown;
+                    this.sync_git_polling(cx);
+                }
                 let session = monos.read(cx).routed_session();
                 if session != mono_session {
                     mono_session = session;
@@ -1882,6 +1884,17 @@ impl Shell {
             cx.notify();
         }
         any
+    }
+    /// The shared status reads changes as they come while the window has
+    /// focus and no Mono covers the sessions. Review panes reading another
+    /// checkout follow the window too.
+    pub(super) fn sync_git_polling(&mut self, cx: &mut Context<Self>) {
+        let shown = self.window_active && !self.mono_active(cx);
+        self.git.update(cx, |git, cx| git.set_polling(shown, cx));
+        let active = self.window_active;
+        for review in self.reviews.values() {
+            review.update(cx, |review, cx| review.set_window_active(active, cx));
+        }
     }
     fn resume_git(&mut self, cx: &mut Context<Self>) {
         self.git.update(cx, |git, cx| git.resume(cx));
@@ -3800,23 +3813,10 @@ impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(test)]
         let _frame_guard = crate::store::frame_lock_guard();
-        self.mounted_reviews.clear();
-        let frame = self.render_frame(window, cx).into_any_element();
-        self.hide_unmounted_reviews(cx);
-        frame
+        self.render_frame(window, cx)
     }
 }
 impl Shell {
-    /// Review panes shown by the previous frame and absent from this one
-    /// (another session, project or app view took their place).
-    fn hide_unmounted_reviews(&mut self, cx: &mut Context<Self>) {
-        for id in self.shown_reviews.difference(&self.mounted_reviews) {
-            if let Some(review) = self.reviews.get(id) {
-                review.update(cx, |review, cx| review.hide_editors(cx));
-            }
-        }
-        self.shown_reviews.clone_from(&self.mounted_reviews);
-    }
     fn render_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if let Some(id) = self.pending_composer_focus.take()
             && self.active_session() == Some(id)
@@ -8559,6 +8559,96 @@ mod tests {
             })
             .unwrap();
     }
+    #[gpui::test]
+    fn drawing_a_review_leaves_its_visibility_to_the_shells_sync(cx: &mut TestAppContext) {
+        let (window, _, b) = window(cx);
+        let cx = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        let review = window
+            .update(cx, |shell, w, cx| {
+                shell.open(b, w, cx);
+                shell.open_review(
+                    crate::review::ReviewTab::Commit {
+                        cwd: "/work/monocode".into(),
+                        sha: "abcdef1".into(),
+                        short_sha: "abcdef1".into(),
+                        subject: "Fix".into(),
+                    },
+                    w,
+                    cx,
+                );
+                shell.reviews[&b].clone()
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(review.read_with(cx, |r, _| r.visible()));
+        review.update(cx, |r, cx| r.set_visible(false, cx));
+        for _ in 0..2 {
+            cx.refresh().unwrap();
+            cx.run_until_parked();
+        }
+        assert!(
+            !review.read_with(cx, |r, _| r.visible()),
+            "a drawn frame changes no pane's visibility"
+        );
+        window.update(cx, |_, _, cx| cx.notify()).unwrap();
+        cx.run_until_parked();
+        assert!(review.read_with(cx, |r, _| r.visible()));
+
+        window
+            .update(cx, |shell, w, cx| {
+                shell.open_settings(crate::settings::Section::General, w, cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(
+            !window
+                .update(cx, |shell, _, _| shell.shown_reviews.contains(&b))
+                .unwrap(),
+            "a page over the workspace leaves no review on screen"
+        );
+    }
+
+    #[gpui::test]
+    fn the_status_and_a_reviews_own_checkout_read_changes_only_while_the_window_has_focus(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, _, b) = window(cx);
+        let cx = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        let (git, review) = window
+            .update(cx, |shell, w, cx| {
+                shell.open(b, w, cx);
+                shell.open_review(
+                    crate::review::ReviewTab::Changes {
+                        cwd: "/work/elsewhere".into(),
+                        path: None,
+                        staged: None,
+                    },
+                    w,
+                    cx,
+                );
+                (shell.git.clone(), shell.reviews[&b].clone())
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let polling = |cx: &mut gpui::VisualTestContext| {
+            let foreign = review
+                .read_with(cx, |r, _| r.foreign_git())
+                .expect("the tab reads its own checkout");
+            (
+                git.read_with(cx, |git, _| git.polling()),
+                foreign.read_with(cx, |git, _| git.polling()),
+            )
+        };
+        assert_eq!(polling(cx), (true, true));
+        cx.deactivate_window();
+        assert_eq!(polling(cx), (false, false), "out of focus nothing reads");
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        assert_eq!(polling(cx), (true, true));
+    }
+
     #[gpui::test]
     fn closing_the_last_review_tab_removes_the_pane(cx: &mut TestAppContext) {
         let (window, _, b) = window(cx);

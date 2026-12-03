@@ -42,9 +42,11 @@ impl Shell {
         self.observations
             .extend(crate::schedule::follow_window(window, cx));
         self.window_active = window.is_window_active();
+        self.sync_git_polling(cx);
         self.observations
             .push(cx.observe_window_activation(window, |this, window, cx| {
                 this.window_active = window.is_window_active();
+                this.sync_git_polling(cx);
                 this.refresh_notification_permission(cx);
                 if !this.window_active {
                     this.close_preview(cx);
@@ -127,10 +129,7 @@ impl Shell {
         self.refit_sidebar_to_room(window, cx);
         self.ensure_right_panel(window, cx);
         self.sync_terminals(cx);
-        let poll_git = self.window_active && !self.mono_active(cx);
-        self.git.update(cx, |git, cx| {
-            git.set_polling(poll_git && git.available(), cx)
-        });
+        self.sync_reviews(cx);
         self.sync_panel_chrome(cx);
     }
 

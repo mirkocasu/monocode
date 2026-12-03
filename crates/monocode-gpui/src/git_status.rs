@@ -11,6 +11,7 @@ mod queue;
 mod registry;
 
 use crate::fs_watch::{self, Touched};
+use crate::schedule::{self, JobId, Next, Rule};
 use gpui::{Context, EventEmitter, Hsla, Task, rgb};
 use monocode_core::scm::{self, DiffIndex, DiffStats};
 use std::{
@@ -23,7 +24,8 @@ use std::{
 pub(crate) use queue::mutate;
 pub(crate) use registry::{get, invalidate, is_linked, load, remember, worktree_label};
 
-/// Without a file watcher, an active window's status polls on this interval.
+/// Without a file watcher, a shown status polls on this interval while the
+/// app has focus.
 const POLL: Duration = Duration::from_secs(2);
 /// A remote checkout costs a host round trip per changed file each time, and
 /// has no watcher to fall back from.
@@ -178,12 +180,21 @@ pub(crate) struct ProjectGit {
     watcher: Option<Task<()>>,
     /// The checkout cannot be watched: it is polled while the window is active.
     unwatched: bool,
-    timer: Option<Task<()>>,
+    /// Polls an unwatched checkout; idle otherwise.
+    poll: JobId,
+    /// When the last read began, on the executor's clock.
+    read_at: Option<Instant>,
+    /// The next read also reads the upstream: the snapshot shown is of
+    /// another checkout, or another model's.
+    sync_due: bool,
 }
 impl EventEmitter<GitChanged> for ProjectGit {}
 
 impl ProjectGit {
     pub(crate) fn new(project: String, cx: &mut Context<Self>) -> Self {
+        let poll = schedule::every(cx, POLL, Rule::Active, |this: &mut Self, _, cx| {
+            this.poll(cx)
+        });
         let mut this = Self {
             project: String::new(),
             index: None,
@@ -197,7 +208,9 @@ impl ProjectGit {
             touched: Touched::default(),
             watcher: None,
             unwatched: false,
-            timer: None,
+            poll,
+            read_at: None,
+            sync_due: true,
         };
         this.set_project(project, cx);
         this
@@ -220,7 +233,6 @@ impl ProjectGit {
     pub(crate) fn stop_watching(&mut self) {
         self.active = false;
         self.watcher = None;
-        self.timer = None;
         self.unwatched = false;
     }
     /// The diff inputs of every changed file, once a read has returned them.
@@ -248,6 +260,7 @@ impl ProjectGit {
         self.versions = None;
         self.error = None;
         self.touched = Touched::default();
+        self.sync_due = true;
         // A read under way is of the previous checkout and will be dropped.
         self.pending |= self.in_flight;
         cx.emit(GitChanged {
@@ -257,7 +270,6 @@ impl ProjectGit {
         cx.notify();
         self.warm_choices(cx);
         self.watcher = None;
-        self.timer = None;
         self.unwatched = false;
         if self.active && self.available() {
             // Watch the new checkout instead; this reads it straight away.
@@ -270,14 +282,13 @@ impl ProjectGit {
     /// checkout or its Git directory changes on disk. A checkout that cannot
     /// be watched is polled every 2s instead. The watch outlives the window
     /// losing focus: what changes meanwhile is read when it returns, and only
-    /// then.
+    /// then. Asked of no checkout ("~"), it waits for one.
     pub(crate) fn set_polling(&mut self, polling: bool, cx: &mut Context<Self>) {
         if polling == self.active {
             return;
         }
         self.active = polling;
-        if !polling {
-            self.timer = None;
+        if !polling || !self.available() {
             return;
         }
         if self.watcher.is_none() {
@@ -332,15 +343,25 @@ impl ProjectGit {
         }));
     }
     fn start_timer(&mut self, cx: &mut Context<Self>) {
+        schedule::wake(self.poll, cx);
+    }
+    /// An unwatched checkout is read once its last read is an interval old;
+    /// the scheduler runs this only while the app has focus.
+    fn poll(&mut self, cx: &mut Context<Self>) -> Next {
+        if !(self.active && self.unwatched && self.available()) {
+            return Next::Idle;
+        }
         let interval = poll_interval(&self.project);
-        self.timer = Some(cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(interval).await;
-                if this.update(cx, |this, cx| this.reload(cx)).is_err() {
-                    return;
-                }
-            }
-        }));
+        let now = cx.background_executor().now();
+        if let Some(wait) = self
+            .read_at
+            .map(|at| (at + interval).saturating_duration_since(now))
+            .filter(|wait| !wait.is_zero())
+        {
+            return Next::After(wait);
+        }
+        self.reload(cx);
+        Next::After(interval)
     }
     /// The watcher reported changes: read them now, or when the window
     /// returns.
@@ -405,11 +426,15 @@ impl ProjectGit {
             return;
         }
         self.in_flight = true;
+        self.read_at = Some(cx.background_executor().now());
         let carried = std::mem::take(&mut self.touched);
+        let sync = self.wants_sync(carried);
+        self.sync_due = false;
+        let previous = self.index.clone();
         let project = self.project.clone();
         let path = PathBuf::from(&project);
         let work = cx.background_executor().spawn(async move {
-            let index = scm::diff_index(&path)?;
+            let index = scm::refresh_index(&path, previous.as_deref(), sync)?;
             let versions = scm::file_diff_versions(&path, &index).ok();
             Ok::<_, String>((index, versions))
         });
@@ -428,6 +453,12 @@ impl ProjectGit {
             });
         })
         .detach();
+    }
+    /// Whether a read also asks where HEAD stands against the upstream: only
+    /// when a ref may have moved, which a checkout nobody watches cannot
+    /// tell.
+    fn wants_sync(&self, carried: Touched) -> bool {
+        self.sync_due || carried.refs || !self.watched()
     }
     fn read(
         &mut self,
@@ -487,6 +518,10 @@ impl ProjectGit {
     }
     pub(crate) fn has_changes(&self) -> bool {
         self.index.as_ref().is_some_and(|i| !i.files.is_empty())
+    }
+    #[cfg(test)]
+    pub(crate) fn polling(&self) -> bool {
+        self.active
     }
 }
 
@@ -825,6 +860,138 @@ pub(crate) mod tests {
             assert!(git.watcher.is_some(), "showing it again watches anew");
             assert!(git.in_flight, "and reads what it missed");
         });
+    }
+
+    #[gpui::test]
+    fn a_settle_reads_the_upstream_again_only_after_a_ref_moved(cx: &mut gpui::TestAppContext) {
+        let dir = std::env::temp_dir().join(format!(
+            "monocode-git-settle-{}",
+            monocode_core::util::ids::new_id()
+        ));
+        let (repo, origin) = (dir.join("repo"), dir.join("origin"));
+        std::fs::create_dir_all(&repo).unwrap();
+        let run = |cwd: &std::path::Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+                .args([
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "init.defaultBranch=main",
+                ])
+                .args(args)
+                .current_dir(cwd)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run(&dir, &["init", "--bare", "origin"]);
+        run(&repo, &["init"]);
+        std::fs::write(repo.join("a.txt"), "base\n").unwrap();
+        run(&repo, &["add", "."]);
+        run(&repo, &["commit", "-m", "base"]);
+        run(
+            &repo,
+            &["remote", "add", "origin", &origin.to_string_lossy()],
+        );
+        run(&repo, &["push", "-u", "origin", "main"]);
+        let upstream = |git: &gpui::Entity<ProjectGit>, cx: &mut gpui::TestAppContext| {
+            git.read_with(cx, |git, _| git.index.as_ref().unwrap().upstream.clone())
+        };
+        let (git, _) = settled(&repo.to_string_lossy(), cx);
+        watch_stand_in(&git, cx);
+        assert_eq!(upstream(&git, cx).as_deref(), Some("origin/main"));
+
+        run(&repo, &["branch", "--unset-upstream"]);
+        std::fs::write(repo.join("a.txt"), "edited\n").unwrap();
+        let edit = Touched {
+            content: true,
+            ..Default::default()
+        };
+        git.update(cx, |git, cx| git.changed(edit, cx));
+        cx.run_until_parked();
+        git.read_with(cx, |git, _| assert!(git.has_changes()));
+        assert_eq!(
+            upstream(&git, cx).as_deref(),
+            Some("origin/main"),
+            "a worktree edit reads no upstream"
+        );
+
+        let moved = Touched {
+            refs: true,
+            ..Default::default()
+        };
+        git.update(cx, |git, cx| git.changed(moved, cx));
+        cx.run_until_parked();
+        assert_eq!(upstream(&git, cx), None, "a ref change reads it again");
+
+        run(&repo, &["branch", "--set-upstream-to=origin/main"]);
+        git.update(cx, |git, cx| {
+            git.unwatched = true;
+            git.changed(edit, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            upstream(&git, cx).as_deref(),
+            Some("origin/main"),
+            "without a watch nothing says a ref moved, so every read asks"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct Window {
+        _watch: Vec<gpui::Subscription>,
+    }
+    impl gpui::Render for Window {
+        fn render(
+            &mut self,
+            _: &mut gpui::Window,
+            _: &mut Context<Self>,
+        ) -> impl gpui::IntoElement {
+            gpui::div()
+        }
+    }
+
+    #[gpui::test]
+    fn an_unwatched_checkout_is_polled_only_while_the_app_has_focus(cx: &mut gpui::TestAppContext) {
+        let (_, cx) = cx.add_window_view(|window, cx| Window {
+            _watch: schedule::follow_window(window, cx).into(),
+        });
+        cx.update(|window, _| window.activate_window());
+        let git = cx.new(|cx| ProjectGit::new("/work/unwatched".into(), cx));
+        git.update(cx, |git, cx| {
+            git.watcher = Some(cx.spawn(async move |_, _| {}));
+            git.unwatched = true;
+            git.set_polling(true, cx);
+        });
+        cx.run_until_parked();
+        let read_at = |cx: &mut gpui::VisualTestContext| git.read_with(cx, |git, _| git.read_at);
+        let first = read_at(cx);
+        cx.executor().advance_clock(POLL);
+        cx.run_until_parked();
+        let polled = read_at(cx);
+        assert!(polled > first, "an interval later it reads again");
+
+        cx.deactivate_window();
+        cx.executor().advance_clock(POLL * 10);
+        cx.run_until_parked();
+        assert_eq!(read_at(cx), polled, "out of focus nothing polls");
+
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        assert!(read_at(cx) > polled, "focus coming back reads at once");
+
+        git.update(cx, |git, _| git.stop_watching());
+        let stopped = read_at(cx);
+        cx.executor().advance_clock(POLL * 10);
+        cx.run_until_parked();
+        assert_eq!(read_at(cx), stopped, "nothing shows it: nothing polls");
     }
 
     #[test]

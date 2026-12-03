@@ -22,7 +22,7 @@ use gpui::{
     Point, Role, StyleRefinement, Window, div, px,
 };
 use monocode_core::provider::Kind;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// What a pane drop carries: a split pane by its header, a title tab
 /// pulled down out of the strip, or a sidebar session.
@@ -356,6 +356,8 @@ impl Shell {
                 let (t, done) = motion.slide.at(crate::motion::now(cx));
                 if done {
                     self.panes.motion = None;
+                    // The panes that rode out leave the frame.
+                    cx.defer_in(window, |this, window, cx| this.sync(window, cx));
                     None
                 } else {
                     window.request_animation_frame();
@@ -600,21 +602,22 @@ impl Shell {
             .filter(|(sid, _, _)| *sid == id)
             .map(|(_, slide, review)| {
                 let (width, done) = slide.at(now);
-                (width, done, slide.opening(), review.clone())
+                (width, done, review.clone())
             });
         // A completed close must use the same surface as the next frame.
         // Keeping the removed review here would retain its collapsing header
         // and change the layout again on the following redraw.
         let sliding = match sliding {
-            Some((_, true, _, _)) => {
+            Some((_, true, _)) => {
                 self.review_slide = None;
+                cx.defer_in(window, |this, window, cx| this.sync(window, cx));
                 None
             }
             sliding => sliding,
         };
         let review = sliding
             .as_ref()
-            .map(|(_, _, _, review)| review.clone())
+            .map(|(_, _, review)| review.clone())
             .or_else(|| self.review_for(id, cx));
         if let Some(chat) = &chat {
             let beside = in_split || review.is_some();
@@ -635,20 +638,13 @@ impl Shell {
             let state = review.read(cx).state();
             (state.ratio, state.chat_hidden)
         };
-        let (ratio, deferred) = match sliding {
-            Some((width, _, opening, _)) => {
+        let ratio = match sliding {
+            Some((width, _, _)) => {
                 window.request_animation_frame();
-                (width, opening)
+                width
             }
-            None => (state_ratio, false),
+            None => state_ratio,
         };
-        self.mounted_reviews.insert(id);
-        // Mount the body once the pane has arrived; cold file reads and diff
-        // construction cannot compete with its opening frames.
-        review.update(cx, |r, cx| {
-            r.set_visible(true, cx);
-            r.set_deferred(deferred, cx);
-        });
         let header = if in_split {
             1.
         } else if state_ratio > 0. {
@@ -776,6 +772,66 @@ impl Shell {
                 )
             })
             .into_any_element()
+    }
+    /// The review panes beside the sessions on screen are visible, and their
+    /// bodies wait while they slide in: cold file reads and diff
+    /// construction cannot compete with the opening frames. A pane that left
+    /// the screen hides its editors: a native video view would otherwise
+    /// stay over the next session, and hidden files would keep polling the
+    /// disk. Render only places the panes.
+    pub(super) fn sync_reviews(&mut self, cx: &mut Context<Self>) {
+        let now = crate::motion::now(cx);
+        let mut shown = HashSet::new();
+        for id in self.session_surfaces(now, cx) {
+            if !matches!(
+                self.workspace.pane_kind(id),
+                PaneKind::Session | PaneKind::Review
+            ) {
+                continue;
+            }
+            let sliding = self
+                .review_slide
+                .as_ref()
+                .filter(|(sid, slide, _)| *sid == id && !slide.at(now).1)
+                .map(|(_, slide, review)| (review.clone(), slide.opening()));
+            let Some((review, deferred)) =
+                sliding.or_else(|| Some((self.review_for(id, cx)?, false)))
+            else {
+                continue;
+            };
+            shown.insert(id);
+            review.update(cx, |r, cx| {
+                r.set_visible(true, cx);
+                r.set_deferred(deferred, cx);
+            });
+        }
+        for id in self.shown_reviews.difference(&shown) {
+            if let Some(review) = self.reviews.get(id) {
+                review.update(cx, |review, cx| review.hide_editors(cx));
+            }
+        }
+        self.shown_reviews = shown;
+    }
+    /// The panes [`Self::workspace_body`] draws: none while a page or a Mono
+    /// covers the workspace.
+    fn session_surfaces(&self, now: std::time::Instant, cx: &App) -> Vec<i64> {
+        if self.workspace_covered(cx) {
+            return Vec::new();
+        }
+        let Some(id) = self.workspace.active else {
+            return Vec::new();
+        };
+        let tab = self.workspace.tab_of(id).unwrap_or(id);
+        let motion = self.panes.motion.as_ref().filter(|m| m.tab == tab);
+        let layout = self.workspace.layout(tab);
+        if !layout.is_split() && motion.is_none() {
+            return vec![id];
+        }
+        let mut ids: Vec<i64> = layout.leaves().iter().map(|leaf| leaf.id).collect();
+        if let Some(motion) = motion.filter(|m| !m.slide.at(now).1) {
+            ids.extend(motion.leaving.iter().map(|(leaf, ..)| leaf.id));
+        }
+        ids
     }
     pub(super) fn drag_review(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
         if !self.review_drag {
