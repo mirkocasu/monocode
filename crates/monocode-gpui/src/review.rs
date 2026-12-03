@@ -243,21 +243,12 @@ impl ReviewCache {
         {
             return;
         }
+        // The unified lines are ranges of these texts.
         let bytes = view_bytes
             + source
                 .loaded
                 .values()
-                .map(|loaded| {
-                    loaded.diff.original.len()
-                        + loaded.diff.current.len()
-                        + loaded.unified.as_ref().map_or(0, |blocks| {
-                            blocks
-                                .iter()
-                                .flat_map(|b| b.lines())
-                                .map(|l| l.text.len())
-                                .sum::<usize>()
-                        })
-                })
+                .map(|loaded| loaded.diff.original.len() + loaded.diff.current.len())
                 .sum::<usize>();
         self.sources.retain(|s| !source.tab.reuses(&s.tab));
         if bytes > MAX_CACHED_BYTES {
@@ -2337,9 +2328,64 @@ mod tests {
         reopened.read_with(cx, |pane, _| {
             let source = &pane.sources[0];
             assert!(!Arc::ptr_eq(&a, &source.loaded["unstaged:a.txt"]));
-            assert_eq!(source.loaded["unstaged:a.txt"].diff.current, "edit2\n");
+            assert_eq!(&*source.loaded["unstaged:a.txt"].diff.current, "edit2\n");
             assert!(Arc::ptr_eq(&b, &source.loaded["unstaged:b.txt"]));
             assert!(source.loaded.contains_key("unstaged:new.txt"));
+        });
+    }
+
+    #[gpui::test]
+    fn a_closed_tab_counts_each_diffs_text_once(cx: &mut gpui::TestAppContext) {
+        let repo = Repo::new();
+        let edited: String = (0..2000).map(|i| format!("line {i}\n")).collect();
+        std::fs::write(repo.0.join("a.txt"), &edited).unwrap();
+        let cwd = repo.cwd();
+        let git = cx.new(|cx| ProjectGit::new(cwd.clone(), cx));
+        cx.run_until_parked();
+        let tab = ReviewTab::Changes {
+            cwd,
+            path: None,
+            staged: None,
+        };
+        let pane = cx.new(|cx| ReviewPane::new(git, Default::default(), cx));
+        pane.update(cx, |pane, cx| {
+            pane.open(tab.clone(), cx);
+            pane.set_visible(true, cx);
+        });
+        cx.run_until_parked();
+        let loaded = pane.read_with(cx, |pane, _| pane.sources[0].loaded.clone());
+        let a = &loaded["unstaged:a.txt"];
+        assert_eq!(&*a.diff.current, edited);
+        let within = |source: &str, text: &str| {
+            let (at, start) = (text.as_ptr() as usize, source.as_ptr() as usize);
+            at >= start && at + text.len() <= start + source.len()
+        };
+        let lines: Vec<_> = a
+            .unified
+            .iter()
+            .flat_map(|b| b.iter())
+            .flat_map(|b| b.lines())
+            .collect();
+        assert_eq!(lines.len(), 2001);
+        assert!(
+            lines
+                .iter()
+                .all(|l| within(&a.diff.original, &l.text) || within(&a.diff.current, &l.text)),
+            "the diff's lines are ranges of its text, not copies"
+        );
+        let text: usize = loaded
+            .values()
+            .map(|l| l.diff.original.len() + l.diff.current.len())
+            .sum();
+        pane.update(cx, |pane, cx| {
+            pane.cache_closed(cx);
+            let view = pane.sources[0].view.read(cx).retained_bytes();
+            let cache = cx.default_global::<ReviewCache>();
+            assert_eq!(
+                cache.take(&tab).map(|s| s.bytes),
+                Some(view + text),
+                "the text counts once, not again for its lines"
+            );
         });
     }
 
@@ -2498,7 +2544,7 @@ mod tests {
                 Arc::new(Loaded {
                     version: None,
                     diff: Arc::new(FileDiff {
-                        current: "x".repeat(MAX_CACHED_BYTES + 1),
+                        current: "x".repeat(MAX_CACHED_BYTES + 1).into(),
                         ..Default::default()
                     }),
                     unified: None,
@@ -2520,8 +2566,14 @@ mod tests {
     fn a_closed_tab_counts_the_memory_its_view_keeps(cx: &mut gpui::TestAppContext) {
         let git = cx.new(|cx| ProjectGit::new("~".into(), cx));
         let pane = cx.new(|cx| ReviewPane::new(git, Default::default(), cx));
-        let original: String = (0..2000).map(|i| format!("old {i}\n")).collect();
-        let current: String = (0..2000).map(|i| format!("new {i}\n")).collect();
+        let original: Arc<str> = (0..2000)
+            .map(|i| format!("old {i}\n"))
+            .collect::<String>()
+            .into();
+        let current: Arc<str> = (0..2000)
+            .map(|i| format!("new {i}\n"))
+            .collect::<String>()
+            .into();
         let unified = diff::build_unified_file(&original, &current, 3);
         let file = DiffFile {
             id: "unstaged:a.txt".into(),

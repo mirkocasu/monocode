@@ -310,7 +310,7 @@ fn diff_line_json(line: &Line, runs: Option<Runs>) -> Value {
     };
     let mut value = json!({
         "kind": kind,
-        "text": line.text,
+        "text": line.text.as_str(),
         "oldNumber": line.old_number,
         "newNumber": line.new_number,
     });
@@ -703,7 +703,7 @@ fn highlight_diff(
                 _ => line_at(&after, line.new_number),
             }?;
             let spelled: String = runs.iter().map(|(text, _)| text.as_str()).collect();
-            (spelled == line.text).then_some(runs)
+            (spelled == *line.text).then_some(runs)
         })
         .collect();
     Some((palette, runs))

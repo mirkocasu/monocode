@@ -78,8 +78,8 @@ fn records_shell_changes_and_preserves_the_index_head_and_saved_result() {
     // later contents as though they were this turn's result.
     let reopened = Store::new(f.dir.join("checkpoints"));
     let diff = reopened.file_diff("session", f.cwd(), "a.txt").unwrap();
-    assert_eq!(diff.original, "user change\n");
-    assert_eq!(diff.current, "user change\nagent change\n");
+    assert_eq!(diff.original.as_ref(), "user change\n");
+    assert_eq!(diff.current.as_ref(), "user change\nagent change\n");
     let status = reopened.status("session", f.cwd()).unwrap();
     assert!(status.files[0].exact);
     assert!(!status.files[0].undoable);
@@ -111,8 +111,8 @@ fn pending_work_carries_into_later_turns_until_kept_undone_or_committed() {
         [("a.txt", 2, 1), ("new.txt", 1, 0)]
     );
     let diff = f.store.file_diff("session", f.cwd(), "a.txt").unwrap();
-    assert_eq!(diff.original, "original\n");
-    assert_eq!(diff.current, "first turn\nsecond turn\n");
+    assert_eq!(diff.original.as_ref(), "original\n");
+    assert_eq!(diff.current.as_ref(), "first turn\nsecond turn\n");
     assert!(status.files.iter().all(|file| file.undoable));
 
     // Undo reverts the whole session, including files from earlier turns.
@@ -212,8 +212,8 @@ fn continuing_an_unfinished_turn_preserves_its_baseline_and_edit_evidence() {
     assert_eq!(status.files[0].relative, "a.txt");
     assert!(!status.files[0].undoable);
     let diff = reopened.file_diff("session", f.cwd(), "a.txt").unwrap();
-    assert_eq!(diff.original, "original\n");
-    assert_eq!(diff.current, "session edit\n");
+    assert_eq!(diff.original.as_ref(), "original\n");
+    assert_eq!(diff.current.as_ref(), "session edit\n");
 }
 
 #[test]
@@ -238,7 +238,11 @@ fn overlapping_turns_keep_exact_diffs_but_cannot_restore_shared_work() {
         assert!(!status.files[0].undoable);
         assert!(f.store.undo(id, f.cwd(), None).is_err());
         assert_eq!(
-            f.store.file_diff(id, f.cwd(), "a.txt").unwrap().current,
+            f.store
+                .file_diff(id, f.cwd(), "a.txt")
+                .unwrap()
+                .current
+                .as_ref(),
             "top edited by a\n\nbottom edited by b\n"
         );
     }
@@ -341,7 +345,8 @@ fn shared_turns_only_review_files_with_their_own_successful_edit_events() {
         reopened
             .file_diff("reader", f.cwd(), "a.txt")
             .unwrap()
-            .current,
+            .current
+            .as_ref(),
         "edited by the writer\n"
     );
 }
@@ -532,7 +537,11 @@ fn records_empty_binary_and_unusual_paths_without_the_old_file_limit() {
             .binary
     );
     assert_eq!(
-        f.store.file_diff("session", f.cwd(), path).unwrap().current,
+        f.store
+            .file_diff("session", f.cwd(), path)
+            .unwrap()
+            .current
+            .as_ref(),
         "new\n"
     );
 }
@@ -550,8 +559,8 @@ fn commits_during_the_turn_clear_review_but_preserve_the_recorded_diff() {
         .is_empty());
     assert!(f.store.status("session", f.cwd()).unwrap().files.is_empty());
     let diff = f.store.file_diff("session", f.cwd(), "a.txt").unwrap();
-    assert_eq!(diff.original, "original\n");
-    assert_eq!(diff.current, "committed during the turn\n");
+    assert_eq!(diff.original.as_ref(), "original\n");
+    assert_eq!(diff.current.as_ref(), "committed during the turn\n");
 }
 
 #[test]
@@ -573,7 +582,8 @@ fn commits_after_the_turn_clear_modified_created_and_deleted_files() {
         f.store
             .file_diff("session", f.cwd(), "a.txt")
             .unwrap()
-            .current,
+            .current
+            .as_ref(),
         "agent change\n"
     );
     assert!(f.dir.join("checkpoints/session/turns/first.json").exists());
@@ -649,7 +659,8 @@ fn committed_results_do_not_reappear_after_later_edits_or_restarts() {
         reopened
             .file_diff("session", f.cwd(), "a.txt")
             .unwrap()
-            .current,
+            .current
+            .as_ref(),
         "agent change\n"
     );
 }
@@ -838,8 +849,8 @@ fn preserves_literal_paths_and_records_modes_and_symlinks_safely() {
     assert!(link.exact);
     assert!(!link.undoable);
     let diff = f.store.file_diff("session", f.cwd(), path).unwrap();
-    assert_eq!(diff.original, "baseline\n");
-    assert_eq!(diff.current, "changed\n");
+    assert_eq!(diff.original.as_ref(), "baseline\n");
+    assert_eq!(diff.current.as_ref(), "changed\n");
     f.store.undo("session", f.cwd(), Some(path)).unwrap();
     assert_eq!(
         std::fs::read_to_string(f.repo.join(path)).unwrap(),
@@ -866,7 +877,11 @@ fn checkpoints_scope_nested_workspaces_and_repositories_without_head() {
     assert_eq!(status.files.len(), 1);
     assert_eq!(status.files[0].relative, "a.txt");
     assert_eq!(
-        f.store.file_diff("nested", cwd, "a.txt").unwrap().current,
+        f.store
+            .file_diff("nested", cwd, "a.txt")
+            .unwrap()
+            .current
+            .as_ref(),
         "nested\nchanged\n"
     );
     f.store.undo("nested", cwd, None).unwrap();
