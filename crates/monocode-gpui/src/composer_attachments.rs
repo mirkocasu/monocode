@@ -110,16 +110,26 @@ impl Attachments {
             }
             let root = dir()?;
             std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
-            for image in images {
-                let path = root.join(format!(
-                    "pasted-{}.{}",
-                    monocode_core::util::ids::new_id(),
-                    image.format().extension()
-                ));
-                std::fs::write(&path, image.bytes()).map_err(|e| e.to_string())?;
-                all.push(path);
+            let mut written = Vec::new();
+            let stored = (|| {
+                for image in images {
+                    let path = root.join(format!(
+                        "pasted-{}.{}",
+                        monocode_core::util::ids::new_id(),
+                        image.format().extension()
+                    ));
+                    std::fs::write(&path, image.bytes()).map_err(|e| e.to_string())?;
+                    written.push(path.clone());
+                    all.push(path);
+                }
+                validate_attachments(&all)
+            })();
+            if let Err(error) = stored {
+                for path in written {
+                    let _ = std::fs::remove_file(path);
+                }
+                return Err(error);
             }
-            validate_attachments(&all)?;
             Ok(all.split_off(existing))
         });
         cx.spawn(async move |this, cx| {
@@ -228,5 +238,37 @@ mod tests {
             );
         });
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[gpui::test]
+    fn a_pasted_image_the_limits_reject_leaves_no_file(cx: &mut TestAppContext) {
+        let dir = crate::shell::scratch_dir::ScratchDir::new("attachments-rejected");
+        let full = dir.join("full.bin");
+        std::fs::File::create(&full)
+            .unwrap()
+            .set_len(MAX_EMBED_BYTES)
+            .unwrap();
+        let staging = dir.join("staging");
+        let composer = cx.new(|_| Composer {
+            attachments: Attachments {
+                paths: vec![full],
+                ..Default::default()
+            },
+        });
+        let clipboard =
+            ClipboardItem::new_image(&Image::from_bytes(gpui::ImageFormat::Png, b"png".to_vec()));
+        composer.update(cx, |c, cx| {
+            let target = staging.clone();
+            assert!(
+                c.attachments
+                    .paste(clipboard, move || Ok(target), field, cx)
+            );
+        });
+        cx.run_until_parked();
+        composer.read_with(cx, |c, _| {
+            assert_eq!(c.attachments.paths.len(), 1);
+            assert!(c.attachments.error.is_some());
+        });
+        assert_eq!(std::fs::read_dir(&staging).unwrap().count(), 0);
     }
 }
