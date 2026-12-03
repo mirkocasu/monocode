@@ -123,6 +123,7 @@ mod tests {
     fn an_avatar_loads_into_the_bounded_cache_and_shows_its_initial_until_then(
         cx: &mut TestAppContext,
     ) {
+        cx.update(crate::image_memory::init);
         let window = cx.add_window(|_, _| Surface);
         cx.run_until_parked();
         window.update(cx, |_, _, cx| cx.notify()).unwrap();

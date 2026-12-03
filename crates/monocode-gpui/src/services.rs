@@ -50,9 +50,9 @@ pub(crate) fn reconfigure(prefs: &Preferences) {
 
 /// The services that need the running app: what it reaches outside (providers,
 /// `git`, the network, real threads; tests stay isolated from all of it), the
-/// data folder, the shared accounts, the remote transport (shut down on quit),
-/// the preferences and the glyph rasterizer. Tests pass no rasterizer and get
-/// titles without particles.
+/// data folder, the bounded image caches, the shared accounts, the remote
+/// transport (shut down on quit), the preferences and the glyph rasterizer.
+/// Tests pass no rasterizer and get titles without particles.
 pub(crate) fn install(
     store: &Database,
     prefs: &Preferences,
@@ -67,6 +67,7 @@ pub(crate) fn install(
     if let Some(dir) = &store_dir {
         cx.set_global(DataDir(dir.clone()));
     }
+    crate::image_memory::init(cx);
     crate::accounts::install(store.clone(), cx);
     let remote_dir = store_dir.unwrap_or_else(|| {
         std::env::temp_dir().join(format!("monocode-remote-{}", std::process::id()))
@@ -135,6 +136,7 @@ mod tests {
             install(&store, &prefs, None, false, cx);
             assert!(monocode_core::remote::default_connections().is_ok());
             assert!(crate::accounts::get(cx).is_some());
+            let _image_caches = crate::image_memory::images(cx);
             assert!(cx.try_global::<Preferences>().is_some());
             assert!(cx.try_global::<GlyphRaster>().is_none());
         });

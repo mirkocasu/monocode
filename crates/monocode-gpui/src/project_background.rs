@@ -51,20 +51,63 @@ impl Asset for BackgroundTexture {
         request: TextureRequest,
         cx: &mut App,
     ) -> impl std::future::Future<Output = Self::Output> + Send + 'static {
-        // The widest and tallest display at Retina scale; scaled display modes
-        // draw windows at twice their logical size.
-        let screen = cx
-            .displays()
-            .iter()
-            .fold((0, 0), |(width, height), display| {
-                let size = display.bounds().size;
-                (
-                    width.max((size.width.as_f32() * 2.).ceil() as u32),
-                    height.max((size.height.as_f32() * 2.).ceil() as u32),
-                )
-            });
+        let screen = screen_pixels(
+            cx.displays()
+                .iter()
+                .map(|display| (display.bounds().size, display_scale(display.id()))),
+        );
         prepare_texture(request, screen)
     }
+}
+/// The widest and tallest display in device pixels, each at its own scale.
+fn screen_pixels(displays: impl IntoIterator<Item = (gpui::Size<Pixels>, f32)>) -> (u32, u32) {
+    displays
+        .into_iter()
+        .fold((0, 0), |(width, height), (size, scale)| {
+            (
+                width.max((size.width.as_f32() * scale).ceil() as u32),
+                height.max((size.height.as_f32() * scale).ceil() as u32),
+            )
+        })
+}
+/// Device pixels per point of a display. GPUI does not report it per
+/// display; Core Graphics does, through the display's current mode, whose
+/// pixel width is twice its point width in HiDPI and scaled modes.
+#[cfg(target_os = "macos")]
+fn display_scale(display: gpui::DisplayId) -> f32 {
+    use std::ffi::c_void;
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGDisplayCopyDisplayMode(display: u32) -> *mut c_void;
+        fn CGDisplayModeGetWidth(mode: *mut c_void) -> usize;
+        fn CGDisplayModeGetPixelWidth(mode: *mut c_void) -> usize;
+        fn CGDisplayModeRelease(mode: *mut c_void);
+    }
+    let Ok(id) = u32::try_from(u64::from(display)) else {
+        return 2.;
+    };
+    // SAFETY: the mode is checked for null and released once.
+    unsafe {
+        let mode = CGDisplayCopyDisplayMode(id);
+        if mode.is_null() {
+            return 2.;
+        }
+        let (points, pixels) = (
+            CGDisplayModeGetWidth(mode),
+            CGDisplayModeGetPixelWidth(mode),
+        );
+        CGDisplayModeRelease(mode);
+        if points == 0 || pixels == 0 {
+            return 2.;
+        }
+        pixels as f32 / points as f32
+    }
+}
+/// Elsewhere display bounds come without a scale; assume Retina-like 2x, which
+/// covers every scale up to it.
+#[cfg(not(target_os = "macos"))]
+fn display_scale(_: gpui::DisplayId) -> f32 {
+    2.
 }
 /// The smallest size that still covers `screen` at full resolution, when the
 /// artwork is larger. The view cover-crops it, so pixels past the screen are
@@ -403,6 +446,19 @@ impl Render for ProjectBackground {
 mod tests {
     use super::*;
     use gpui::{TestAppContext, point, size};
+
+    #[test]
+    fn each_display_is_covered_at_its_own_scale() {
+        let display = |width: f32, height: f32| gpui::size(px(width), px(height));
+        // A 1x external display needs its points, not twice them.
+        assert_eq!(screen_pixels([(display(1920., 1080.), 1.)]), (1920, 1080));
+        assert_eq!(screen_pixels([(display(1440., 900.), 2.)]), (2880, 1800));
+        assert_eq!(
+            screen_pixels([(display(2560., 1440.), 1.), (display(1512., 982.), 2.)]),
+            (3024, 1964)
+        );
+        assert_eq!(screen_pixels([]), (0, 0));
+    }
 
     #[test]
     fn textures_shrink_only_to_still_cover_the_largest_screen() {
