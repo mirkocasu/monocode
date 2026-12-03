@@ -122,6 +122,27 @@ fn checker_tiles(viewport: Bounds<gpui::Pixels>) -> impl Iterator<Item = Bounds<
     })
 }
 
+/// How long the zoom or the pane size must hold still before an image is
+/// decoded again for its new size on screen.
+const RESIZE_SETTLE: Duration = Duration::from_millis(250);
+
+/// The longest side to decode an image at: the device pixels it covers on
+/// screen, never more than the file holds or the atlas can place.
+fn decode_side(width: u32, height: u32, scale: f32, device_scale: f32) -> u32 {
+    let longest = width.max(height);
+    let limit = crate::image_memory::ATLAS_MAX_SIDE;
+    if longest == 0 {
+        return limit;
+    }
+    let shown = (longest as f64 * scale as f64 * device_scale as f64).round() as u32;
+    shown.clamp(1, longest).min(limit)
+}
+/// Whether a decode made `decoded` pixels long shows `wanted` badly enough to
+/// decode again: blurred when too small, wasteful past twice the size.
+fn needs_redecode(decoded: u32, wanted: u32) -> bool {
+    wanted > decoded || wanted.saturating_mul(2) < decoded
+}
+
 /// Whether an overlay is drawn over the workspace. Native players sit above
 /// everything GPUI draws, so they step aside while it is set.
 #[derive(Default)]
@@ -155,6 +176,8 @@ pub(super) struct MediaPreview {
     bounds: AnchorSlot,
     scroll: ScrollHandle,
     pointer: Option<Point<gpui::Pixels>>,
+    /// Device pixels per GPUI pixel, as of the last frame that drew the image.
+    device_scale: Option<f32>,
     visible: bool,
     failed: bool,
     /// Closes a hidden PDF's document after a while.
@@ -177,6 +200,11 @@ enum Kind {
         decoded: Option<Arc<RenderImage>>,
         /// Bumped per image so a slow decode cannot replace a newer one.
         decode: u64,
+        /// The longest side the shown or pending decode was made for; zero
+        /// while there is neither.
+        side: u32,
+        /// Decodes again once a zoom or resize has settled.
+        resize: Option<Task<()>>,
         menu: Option<(Point<gpui::Pixels>, Entity<Menu>, Subscription)>,
         /// The checkerboard behind the image, at the scale it was drawn for.
         checker: Option<(f32, Arc<RenderImage>)>,
@@ -232,6 +260,7 @@ impl MediaPreview {
             bounds: Default::default(),
             scroll: Default::default(),
             pointer: None,
+            device_scale: None,
             visible: true,
             failed: false,
             _poll: None,
@@ -248,6 +277,8 @@ impl MediaPreview {
             image: file.image.clone(),
             decoded: None,
             decode: 0,
+            side: 0,
+            resize: None,
             menu: None,
             checker: None,
         };
@@ -258,28 +289,77 @@ impl MediaPreview {
     /// Shows a rewritten image in place: the reader's zoom and position
     /// survive, and the previous pixels stay up until the new ones decode.
     pub(super) fn replace_image(&mut self, file: ImageFile, cx: &mut Context<Self>) {
-        let Kind::Image { image, .. } = &mut self.kind else {
+        let Kind::Image { image, side, .. } = &mut self.kind else {
             return;
         };
         *image = file.image.clone();
+        *side = 0;
         self.width = file.width;
         self.height = file.height;
         self.size = file.size;
         self.format = file.format.into();
-        self.decode_image(cx);
+        self.fit_decode(cx);
     }
-    /// Decodes the image on screen, no larger than the sprite atlas can hold.
-    fn decode_image(&mut self, cx: &mut Context<Self>) {
-        let Kind::Image { image, decode, .. } = &mut self.kind else {
+    /// The longest side the image covers on screen, once a frame has
+    /// measured the pane.
+    fn wanted_side(&self) -> Option<u32> {
+        let device_scale = self.device_scale?;
+        self.bounds.get()?;
+        Some(decode_side(
+            self.width,
+            self.height,
+            self.scale(),
+            device_scale,
+        ))
+    }
+    /// Keeps the decode at the size on screen: at once when nothing is
+    /// decoded, once the zoom or the pane has settled when the shown pixels
+    /// no longer match.
+    fn fit_decode(&mut self, cx: &mut Context<Self>) {
+        let Some(wanted) = self.wanted_side() else {
+            return;
+        };
+        let Kind::Image { side, resize, .. } = &mut self.kind else {
+            return;
+        };
+        if *side == 0 {
+            *resize = None;
+            self.decode_image(wanted, cx);
+        } else if !needs_redecode(*side, wanted) {
+            *resize = None;
+        } else {
+            *resize = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(RESIZE_SETTLE).await;
+                let _ = this.update(cx, |this, cx| {
+                    if let Kind::Image { resize, .. } = &mut this.kind {
+                        *resize = None;
+                    }
+                    if let Some(wanted) = this.wanted_side() {
+                        this.decode_image(wanted, cx);
+                    }
+                });
+            }));
+        }
+    }
+    /// Decodes the image no longer than `max_side` on its longest side.
+    fn decode_image(&mut self, max_side: u32, cx: &mut Context<Self>) {
+        let Kind::Image {
+            image,
+            decode,
+            side,
+            ..
+        } = &mut self.kind
+        else {
             return;
         };
         *decode += 1;
+        *side = max_side;
         let decode = *decode;
         let image = image.clone();
         let renderer = cx.svg_renderer();
-        let work = cx.background_executor().spawn(async move {
-            crate::image_memory::decode(&image, renderer, crate::image_memory::ATLAS_MAX_SIDE)
-        });
+        let work = cx
+            .background_executor()
+            .spawn(async move { crate::image_memory::decode(&image, renderer, max_side) });
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
@@ -452,11 +532,17 @@ impl MediaPreview {
     /// image stays to decode again when the tab returns.
     fn release_decode(&mut self, cx: &mut Context<Self>) {
         if let Kind::Image {
-            decoded, decode, ..
+            decoded,
+            decode,
+            side,
+            resize,
+            ..
         } = &mut self.kind
         {
             // A decode still running must not bring the pixels back.
             *decode += 1;
+            *side = 0;
+            *resize = None;
             if let Some(old) = decoded.take() {
                 crate::image_memory::release([old], cx);
             }
@@ -464,7 +550,7 @@ impl MediaPreview {
     }
     fn restore_decode(&mut self, cx: &mut Context<Self>) {
         if matches!(&self.kind, Kind::Image { decoded: None, .. }) {
-            self.decode_image(cx);
+            self.fit_decode(cx);
         }
     }
     fn scale(&self) -> f32 {
@@ -512,6 +598,7 @@ impl MediaPreview {
             });
         }
         if previous != self.zoom {
+            self.fit_decode(cx);
             cx.notify();
         }
     }
@@ -615,6 +702,7 @@ impl MediaPreview {
         let bounds = self.bounds.clone();
         let viewport_scroll = self.scroll.clone();
         let entity = cx.entity().downgrade();
+        let drawn_scale = self.device_scale;
         let scale = self.scale();
         let view_size = self
             .bounds
@@ -642,9 +730,14 @@ impl MediaPreview {
                     |_, _, _| {},
                     move |_, _, w, _| {
                         let b = viewport_scroll.bounds();
-                        if bounds.get() != Some(b) {
+                        let device_scale = w.scale_factor();
+                        if bounds.get() != Some(b) || drawn_scale != Some(device_scale) {
                             bounds.set(Some(b));
-                            crate::frame::after_paint(&entity, w, |_, cx| cx.notify());
+                            crate::frame::after_paint(&entity, w, move |this, cx| {
+                                this.device_scale = Some(device_scale);
+                                this.fit_decode(cx);
+                                cx.notify();
+                            });
                         }
                         for tile in checker_tiles(b) {
                             let _ = w.paint_image(
@@ -935,15 +1028,124 @@ mod tests {
         preview.read_with(cx, |m, _| assert!(!m.covered()));
         late.read_with(cx, |m, _| assert!(!m.covered()));
     }
+    /// A preview drawn in a 400 × 300 window, at the test platform's 2x.
+    fn shown(file: ImageFile, cx: &mut TestAppContext) -> gpui::WindowHandle<MediaPreview> {
+        let window = cx.update(|cx| {
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(px(0.), px(0.)),
+                        size(px(400.), px(300.)),
+                    ))),
+                    ..Default::default()
+                },
+                |_, cx| cx.new(|cx| MediaPreview::image("/tmp/shown.png".into(), file, cx)),
+            )
+            .unwrap()
+        });
+        next_frame(window, cx);
+        window
+    }
+    /// Delivers the frame after the last draw, which tests have no loop for.
+    fn next_frame(window: gpui::WindowHandle<MediaPreview>, cx: &mut TestAppContext) {
+        cx.run_until_parked();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.simulate_next_frame(cx)
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
+    fn decodes(preview: &MediaPreview) -> u64 {
+        match &preview.kind {
+            Kind::Image { decode, .. } => *decode,
+            _ => 0,
+        }
+    }
+    #[test]
+    fn images_decode_at_the_device_pixels_they_cover_on_screen() {
+        // Fitted small, on a Retina display.
+        assert_eq!(decode_side(6000, 4000, 0.2, 2.), 2400);
+        // The same on a 1x display needs half the pixels.
+        assert_eq!(decode_side(6000, 4000, 0.2, 1.), 1200);
+        // Zoomed past the file's own pixels: never upscaled.
+        assert_eq!(decode_side(6000, 4000, 1., 2.), 6000);
+        assert_eq!(decode_side(800, 400, 4., 2.), 800);
+        // Never past what the atlas can place.
+        let limit = crate::image_memory::ATLAS_MAX_SIDE;
+        assert_eq!(decode_side(40, limit + 600, 16., 2.), limit);
+        assert_eq!(decode_side(0, 0, 1., 2.), limit);
+        assert_eq!(decode_side(4000, 3000, 0.0001, 1.), 1);
+        assert!(needs_redecode(1000, 1001), "zoomed in: too few pixels");
+        assert!(!needs_redecode(1000, 500), "zoomed out a step: kept");
+        assert!(needs_redecode(1000, 499), "zoomed far out: given back");
+    }
+    #[gpui::test]
+    fn a_large_photo_is_decoded_for_the_pane_not_at_full_resolution(cx: &mut TestAppContext) {
+        let bytes = encoded_png(2000, 1000);
+        let window = shown(png(&bytes, 2000, 1000, 1), cx);
+        let (width, height) = window
+            .read_with(cx, |m, _| decoded_size(m))
+            .unwrap()
+            .unwrap();
+        // The pane is 400 points wide, drawn at 2x.
+        assert!(
+            width <= 800,
+            "decoded {width} pixels wide for an 800 px pane"
+        );
+        assert_eq!(width, height * 2, "the aspect ratio is kept");
+    }
+    #[gpui::test]
+    fn a_zoom_decodes_again_once_it_settles(cx: &mut TestAppContext) {
+        let bytes = encoded_png(2000, 1000);
+        let window = shown(png(&bytes, 2000, 1000, 1), cx);
+        let (fitted, before) = window
+            .read_with(cx, |m, _| (decoded_size(m).unwrap().0, decodes(m)))
+            .unwrap();
+        // Three steps in quick succession, as a wheel or a pinch gives them.
+        for zoom in [0.5, 0.75, 1.] {
+            window
+                .update(cx, |m, _, cx| m.zoom_at(Some(zoom), None, cx))
+                .unwrap();
+            cx.executor().advance_clock(RESIZE_SETTLE / 2);
+            cx.run_until_parked();
+        }
+        window
+            .read_with(cx, |m, _| {
+                assert_eq!(decoded_size(m).unwrap().0, fitted, "still settling");
+            })
+            .unwrap();
+        cx.executor().advance_clock(RESIZE_SETTLE);
+        cx.run_until_parked();
+        window
+            .read_with(cx, |m, _| {
+                assert_eq!(decoded_size(m), Some((2000, 1000)));
+                assert_eq!(decodes(m), before + 1, "one decode for the whole gesture");
+            })
+            .unwrap();
+        // Back to fit: the full-size decode is given back for a small one.
+        window
+            .update(cx, |m, _, cx| m.zoom_at(None, None, cx))
+            .unwrap();
+        cx.executor().advance_clock(RESIZE_SETTLE);
+        cx.run_until_parked();
+        window
+            .read_with(cx, |m, _| assert_eq!(decoded_size(m).unwrap().0, fitted))
+            .unwrap();
+    }
     #[gpui::test]
     fn a_full_page_screenshot_is_decoded_within_the_atlas_limit(cx: &mut TestAppContext) {
         let limit = crate::image_memory::ATLAS_MAX_SIDE;
         let tall = encoded_png(40, limit + 600);
-        let preview = cx.new(|cx| {
-            MediaPreview::image("/tmp/tall.png".into(), png(&tall, 40, limit + 600, 1), cx)
-        });
+        let window = shown(png(&tall, 40, limit + 600, 1), cx);
+        window
+            .update(cx, |m, _, cx| m.zoom_at(Some(zoom::IMAGE.max), None, cx))
+            .unwrap();
+        cx.executor().advance_clock(RESIZE_SETTLE);
         cx.run_until_parked();
-        let (width, height) = preview.read_with(cx, |m, _| decoded_size(m)).unwrap();
+        let (width, height) = window
+            .read_with(cx, |m, _| decoded_size(m))
+            .unwrap()
+            .unwrap();
         assert_eq!(height, limit);
         assert!((1..40).contains(&width), "the aspect ratio is kept");
     }
@@ -953,32 +1155,44 @@ mod tests {
     ) {
         let good = encoded_png(8, 8);
         let truncated = &good[..good.len() / 2];
-        let preview =
-            cx.new(|cx| MediaPreview::image("/tmp/cut.png".into(), png(truncated, 8, 8, 1), cx));
+        let window = shown(png(truncated, 8, 8, 1), cx);
+        window
+            .read_with(cx, |m, _| {
+                assert!(m.failed && decoded_size(m).is_none());
+            })
+            .unwrap();
+        window
+            .update(cx, |m, _, cx| m.replace_image(png(&good, 8, 8, 2), cx))
+            .unwrap();
         cx.run_until_parked();
-        preview.read_with(cx, |m, _| {
-            assert!(m.failed && decoded_size(m).is_none());
-        });
-        preview.update(cx, |m, cx| m.replace_image(png(&good, 8, 8, 2), cx));
-        cx.run_until_parked();
-        preview.read_with(cx, |m, _| {
-            assert!(!m.failed);
-            assert_eq!(decoded_size(m), Some((8, 8)));
-        });
+        window
+            .read_with(cx, |m, _| {
+                assert!(!m.failed);
+                assert_eq!(decoded_size(m), Some((8, 8)));
+            })
+            .unwrap();
     }
     #[gpui::test]
     fn a_hidden_image_gives_back_its_pixels_and_decodes_again_when_shown(cx: &mut TestAppContext) {
         let bytes = encoded_png(16, 16);
-        let preview =
-            cx.new(|cx| MediaPreview::image("/tmp/hide.png".into(), png(&bytes, 16, 16, 1), cx));
+        let window = shown(png(&bytes, 16, 16, 1), cx);
+        window
+            .read_with(cx, |m, _| assert!(decoded_size(m).is_some()))
+            .unwrap();
+        window
+            .update(cx, |m, _, cx| m.set_visible(false, cx))
+            .unwrap();
         cx.run_until_parked();
-        preview.read_with(cx, |m, _| assert!(decoded_size(m).is_some()));
-        preview.update(cx, |m, cx| m.set_visible(false, cx));
+        window
+            .read_with(cx, |m, _| assert!(decoded_size(m).is_none() && !m.failed))
+            .unwrap();
+        window
+            .update(cx, |m, _, cx| m.set_visible(true, cx))
+            .unwrap();
         cx.run_until_parked();
-        preview.read_with(cx, |m, _| assert!(decoded_size(m).is_none() && !m.failed));
-        preview.update(cx, |m, cx| m.set_visible(true, cx));
-        cx.run_until_parked();
-        preview.read_with(cx, |m, _| assert_eq!(decoded_size(m), Some((16, 16))));
+        window
+            .read_with(cx, |m, _| assert_eq!(decoded_size(m), Some((16, 16))))
+            .unwrap();
     }
     #[test]
     fn the_checkerboard_is_a_few_sprites_of_alternating_squares() {
@@ -1159,7 +1373,7 @@ mod tests {
             )
             .unwrap()
         });
-        cx.run_until_parked();
+        next_frame(window, cx);
         let fit = window.update(cx, |m, _, _| m.scale()).unwrap();
         assert!(fit < 1.);
         // Fitted: a larger rewrite is fitted again, not shown at full size.

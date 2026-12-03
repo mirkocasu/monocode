@@ -221,6 +221,7 @@ mod tests {
 
     #[gpui::test]
     fn clearing_empties_the_sprite_atlas(cx: &mut TestAppContext) {
+        cx.update(crate::image_memory::init);
         let image = pixel();
         let window = cx.add_empty_window();
         window.draw(point(px(0.), px(0.)), size(px(10.), px(10.)), |_, _| {

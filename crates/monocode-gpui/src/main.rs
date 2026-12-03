@@ -422,7 +422,6 @@ fn main() {
         .run(move |cx: &mut App| {
             #[cfg(debug_assertions)]
             dev_reload::install(cx);
-            image_memory::init(cx);
             let services =
                 services::install(&db, &workspace.preferences, Some(title_raster), true, cx);
             #[cfg(target_os = "macos")]

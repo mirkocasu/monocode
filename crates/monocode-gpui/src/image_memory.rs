@@ -7,12 +7,11 @@ use crate::memory_policy::{
     CONTENT_BYTES, CONTENT_SIDE, PREVIEW_BYTES, PREVIEW_SIDE, THUMBNAIL_BYTES, THUMBNAIL_SIDE,
 };
 use gpui::{
-    App, AppContext, Asset, Context, Entity, EntityId, Image, ImageAssetLoader, ImageCache,
+    App, AppContext, Asset, Context, Entity, EntityId, Global, Image, ImageAssetLoader, ImageCache,
     ImageCacheError, ImageSource, Img, RenderImage, Resource, SvgRenderer, SvgSize, Task,
     WeakEntity, Window, img,
 };
 use std::{
-    cell::RefCell,
     collections::{HashMap, HashSet},
     future::Future,
     pin::Pin,
@@ -29,12 +28,15 @@ const ERROR_TTL: Duration = Duration::from_secs(10);
 /// likely on screen, and evicting one only makes its view load it again.
 const KEEP_RECENT: Duration = Duration::from_secs(2);
 
+/// The bounded caches every image site draws through, in the app and in tests
+/// alike. Installed once by [`init`]; there is no other image policy to fall
+/// back to.
 struct Caches {
     thumbnails: Entity<BoundedImages>,
     previews: Entity<BoundedImages>,
     images: Entity<BoundedImages>,
 }
-thread_local! { static CACHES: RefCell<Option<Caches>> = const { RefCell::new(None) }; }
+impl Global for Caches {}
 
 pub(crate) fn init(cx: &mut App) {
     let caches = Caches {
@@ -42,43 +44,39 @@ pub(crate) fn init(cx: &mut App) {
         previews: BoundedImages::new(PREVIEW_SIDE, PREVIEW_BYTES, cx),
         images: BoundedImages::new(CONTENT_SIDE, CONTENT_BYTES, cx),
     };
-    CACHES.with(|slot| *slot.borrow_mut() = Some(caches));
+    cx.set_global(caches);
 }
 
-fn with_cache(source: impl Into<ImageSource>, pick: fn(&Caches) -> &Entity<BoundedImages>) -> Img {
-    let image = img(source);
-    // Tests that never call `init` draw through GPUI's own cache.
-    CACHES.with(|slot| match slot.borrow().as_ref() {
-        Some(caches) => image.image_cache(pick(caches)),
-        None => image,
-    })
+/// `img` whose file or URL loads through the cache `pick` names. The cache is
+/// looked up when the image is laid out, where the app is at hand.
+fn cached(source: impl Into<ImageSource>, pick: fn(&Caches) -> &Entity<BoundedImages>) -> Img {
+    match source.into() {
+        ImageSource::Resource(resource) => img(move |window: &mut Window, cx: &mut App| {
+            let cache = pick(cx.global::<Caches>()).clone();
+            cache.update(cx, |cache, cx| cache.load(&resource, window, cx))
+        }),
+        source => img(source),
+    }
 }
 /// `img` for icon-sized artwork; the decode is shrunk to 128px.
 pub(crate) fn thumbnail(source: impl Into<ImageSource>) -> Img {
-    with_cache(source, |c| &c.thumbnails)
+    cached(source, |c| &c.thumbnails)
 }
 /// `img` for previews a few hundred points across; the decode is shrunk to 1024px.
 pub(crate) fn preview(source: impl Into<ImageSource>) -> Img {
-    with_cache(source, |c| &c.previews)
+    cached(source, |c| &c.previews)
 }
 /// `img` for content images, kept within the shared budget.
 pub(crate) fn image(source: impl Into<ImageSource>) -> Img {
-    with_cache(source, |c| &c.images)
+    cached(source, |c| &c.images)
 }
 /// The content cache, for images whose bytes come from somewhere GPUI cannot load.
-pub(crate) fn images(cx: &mut App) -> Entity<BoundedImages> {
-    cache(|c| &c.images, cx)
+pub(crate) fn images(cx: &App) -> Entity<BoundedImages> {
+    cx.global::<Caches>().images.clone()
 }
 /// The icon-sized cache, for artwork whose bytes come from somewhere GPUI cannot load.
-pub(crate) fn thumbnails(cx: &mut App) -> Entity<BoundedImages> {
-    cache(|c| &c.thumbnails, cx)
-}
-fn cache(pick: fn(&Caches) -> &Entity<BoundedImages>, cx: &mut App) -> Entity<BoundedImages> {
-    if let Some(cache) = CACHES.with(|slot| slot.borrow().as_ref().map(|c| pick(c).clone())) {
-        return cache;
-    }
-    init(cx);
-    cache(pick, cx)
+pub(crate) fn thumbnails(cx: &App) -> Entity<BoundedImages> {
+    cx.global::<Caches>().thumbnails.clone()
 }
 
 type Loaded = Result<Arc<RenderImage>, ImageCacheError>;
@@ -289,16 +287,13 @@ impl BoundedImages {
 
 /// Make room under pressure: every cache gives back down to half its budget.
 pub(crate) fn relieve(cx: &mut App) {
-    let caches = CACHES.with(|slot| {
-        slot.borrow().as_ref().map(|caches| {
-            [
-                caches.thumbnails.clone(),
-                caches.previews.clone(),
-                caches.images.clone(),
-            ]
-        })
-    });
-    for cache in caches.into_iter().flatten() {
+    let caches = cx.global::<Caches>();
+    let caches = [
+        caches.thumbnails.clone(),
+        caches.previews.clone(),
+        caches.images.clone(),
+    ];
+    for cache in caches {
         cache.update(cx, |cache, cx| cache.trim_to(cache.budget / 2, cx));
     }
 }
@@ -407,7 +402,7 @@ pub(crate) fn fit(image: Arc<RenderImage>, max_side: u32) -> Arc<RenderImage> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::{IntoElement, TestAppContext, point, px};
+    use gpui::{IntoElement, Styled, TestAppContext, point, px};
     use std::{cell::Cell, rc::Rc};
 
     fn solid(width: u32, height: u32) -> Arc<RenderImage> {
@@ -607,6 +602,63 @@ mod tests {
         request(&cache, 9, view, || Ok(solid(8, 8)), cx);
         cx.run_until_parked();
         cache.update(cx, |cache, _| assert_eq!(cache.entries.len(), 1));
+    }
+
+    fn png_file(dir: &std::path::Path, width: u32, height: u32) -> std::path::PathBuf {
+        let path = dir.join(format!("{width}x{height}.png"));
+        image::RgbaImage::from_pixel(width, height, image::Rgba([9, 9, 9, 255]))
+            .save(&path)
+            .unwrap();
+        path
+    }
+
+    /// A view drawing one image file the way the app's views do.
+    struct Shows(std::path::PathBuf, fn(std::path::PathBuf) -> Img);
+    impl gpui::Render for Shows {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            (self.1)(self.0.clone()).size(px(32.))
+        }
+    }
+    fn show(
+        path: &std::path::Path,
+        pick: fn(std::path::PathBuf) -> Img,
+        cx: &mut TestAppContext,
+    ) -> gpui::WindowHandle<Shows> {
+        let path = path.to_owned();
+        cx.update(|cx| cx.open_window(Default::default(), |_, cx| cx.new(|_| Shows(path, pick))))
+            .unwrap()
+    }
+
+    #[gpui::test]
+    fn a_drawn_thumbnail_decodes_into_the_bounded_cache_not_gpuis(cx: &mut TestAppContext) {
+        let scratch = crate::shell::scratch_dir::ScratchDir::new("image-memory");
+        let path = png_file(&scratch, 600, 300);
+        cx.update(init);
+        show(&path, thumbnail, cx);
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let cache = thumbnails(cx);
+            let cache = cache.read(cx);
+            assert_eq!(cache.len(), 1);
+            let Some(Entry::Ready {
+                result: Ok(image), ..
+            }) = cache.entries.values().next()
+            else {
+                panic!("the thumbnail is loaded");
+            };
+            let size = image.size(0);
+            assert_eq!((size.width.0, size.height.0), (128, 64));
+            assert!(!ImageSource::from(path.clone()).is_asset_cached(cx));
+        });
+    }
+
+    #[gpui::test]
+    #[should_panic]
+    fn an_image_drawn_before_the_caches_are_installed_is_a_setup_error(cx: &mut TestAppContext) {
+        let scratch = crate::shell::scratch_dir::ScratchDir::new("image-memory");
+        let path = png_file(&scratch, 8, 8);
+        show(&path, image, cx);
+        cx.run_until_parked();
     }
 
     #[gpui::test]

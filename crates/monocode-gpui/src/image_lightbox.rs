@@ -3,9 +3,9 @@ use crate::motion::zoom;
 use crate::theme::{black, white};
 use crate::ui::icon;
 use gpui::{
-    App, Bounds, BoxShadow, Context, CursorStyle, Entity, EventEmitter, FocusHandle, Image,
-    ImageFormat, ImgResourceLoader, KeyBinding, MouseButton, Pixels, Point, RenderImage, Role,
-    SharedString, Size, Window, actions, canvas, div, img, point, prelude::*, px, size,
+    App, Asset, Bounds, BoxShadow, Context, CursorStyle, Entity, EventEmitter, FocusHandle, Image,
+    ImageAssetLoader, ImageFormat, KeyBinding, MouseButton, Pixels, Point, RenderImage, Resource,
+    Role, SharedString, Size, Task, Window, actions, canvas, div, img, point, prelude::*, px, size,
 };
 use std::{path::PathBuf, sync::Arc, time::Instant};
 
@@ -86,9 +86,31 @@ fn fitted_size(natural: Size<Pixels>, viewport: Size<Pixels>) -> Size<Pixels> {
     size(natural.width * ratio, natural.height * ratio)
 }
 
+/// Decodes the image off the UI thread, no larger than the atlas can place.
+fn load(source: &Source, cx: &mut App) -> Task<Option<Arc<RenderImage>>> {
+    let max_side = crate::image_memory::ATLAS_MAX_SIDE;
+    match source {
+        Source::Path(path) => {
+            let read = ImageAssetLoader::load(Resource::from(path.clone()), cx);
+            cx.background_executor().spawn(async move {
+                let image = read.await.ok()?;
+                Some(crate::image_memory::fit(image, max_side))
+            })
+        }
+        Source::Embedded { data, mime } => {
+            let data = data.clone();
+            let format = ImageFormat::from_mime_type(mime).unwrap_or(ImageFormat::Png);
+            let renderer = cx.svg_renderer();
+            cx.background_executor().spawn(async move {
+                let bytes = monocode_core::composer::decode_image_data(&data).ok()?;
+                crate::image_memory::decode(&Image::from_bytes(format, bytes), renderer, max_side)
+            })
+        }
+    }
+}
+
 pub(crate) struct Closed;
 pub(crate) struct ImageLightbox {
-    source: Source,
     alt: SharedString,
     image: Option<Arc<RenderImage>>,
     failed: bool,
@@ -107,41 +129,25 @@ impl ImageLightbox {
         let restore = window.focused(cx);
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
-        if let Source::Embedded { data, mime } = &open.source {
-            let data = data.clone();
-            let format = ImageFormat::from_mime_type(mime).unwrap_or(ImageFormat::Png);
-            let renderer = cx.svg_renderer();
-            let work = cx.background_executor().spawn(async move {
-                let bytes = monocode_core::composer::decode_image_data(&data).ok()?;
-                crate::image_memory::decode(
-                    &Image::from_bytes(format, bytes),
-                    renderer,
-                    crate::image_memory::ATLAS_MAX_SIDE,
-                )
+        let work = load(&open.source, cx);
+        cx.spawn(async move |this, cx| {
+            let image = work.await;
+            let _ = this.update(cx, |this, cx| {
+                this.failed = image.is_none();
+                this.image = image;
+                cx.notify();
             });
-            cx.spawn(async move |this, cx| {
-                let image = work.await;
-                let _ = this.update(cx, |this, cx| {
-                    this.failed = image.is_none();
-                    this.image = image;
-                    cx.notify();
-                });
-            })
-            .detach();
-        }
-        // GPUI keeps decoded files and atlas sprites until told; closing the
-        // preview must give back the full-resolution copy.
+        })
+        .detach();
+        // The decode is the lightbox's own, outside GPUI's asset cache, so
+        // closing the preview gives back its pixels and sprite.
         cx.on_release(|this, cx| {
             if let Some(image) = this.image.take() {
                 crate::image_memory::release([image], cx);
             }
-            if let Source::Path(path) = &this.source {
-                cx.remove_asset::<ImgResourceLoader>(&path.clone().into());
-            }
         })
         .detach();
         Self {
-            source: open.source,
             alt: open.alt,
             image: None,
             failed: false,
@@ -227,21 +233,6 @@ impl ImageLightbox {
 
 impl Render for ImageLightbox {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.image.is_none()
-            && !self.failed
-            && let Source::Path(path) = &self.source
-            && let Some(result) = window.use_asset::<ImgResourceLoader>(&path.clone().into(), cx)
-        {
-            match result {
-                Ok(image) => {
-                    self.image = Some(crate::image_memory::fit(
-                        image,
-                        crate::image_memory::ATLAS_MAX_SIDE,
-                    ))
-                }
-                Err(_) => self.failed = true,
-            }
-        }
         self.viewport = window.viewport_size();
         if let Some(image) = &self.image {
             let natural = image.size(0);
@@ -547,9 +538,11 @@ mod tests {
     }
 
     fn open_lightbox(cx: &mut TestAppContext) -> gpui::WindowHandle<ImageLightbox> {
+        use base64::Engine;
         cx.update(bind);
         let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1200"><rect width="1600" height="1200" fill="#4da3f5"/></svg>"##;
-        cx.update(|cx| {
+        let data = base64::engine::general_purpose::STANDARD.encode(svg);
+        let window = cx.update(|cx| {
             cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(Bounds::new(
@@ -560,25 +553,58 @@ mod tests {
                 },
                 |window, cx| {
                     cx.new(|cx| {
-                        let mut preview = ImageLightbox::new(
+                        ImageLightbox::new(
                             Open {
-                                source: Source::Path("unused.png".into()),
+                                source: Source::Embedded {
+                                    data: format!("data:image/svg+xml;base64,{data}").into(),
+                                    mime: "image/svg+xml".into(),
+                                },
                                 alt: "Test image".into(),
                             },
                             window,
                             cx,
-                        );
-                        preview.image = Some(
-                            Image::from_bytes(ImageFormat::Svg, svg.to_vec())
-                                .to_image_data(cx.svg_renderer())
-                                .unwrap(),
-                        );
-                        preview
+                        )
                     })
                 },
             )
             .unwrap()
-        })
+        });
+        cx.run_until_parked();
+        window
+    }
+
+    #[gpui::test]
+    fn an_oversized_file_is_fitted_off_the_ui_thread_and_kept_once(cx: &mut TestAppContext) {
+        let scratch = crate::shell::scratch_dir::ScratchDir::new("lightbox");
+        let limit = crate::image_memory::ATLAS_MAX_SIDE;
+        let path = scratch.join("tall.png");
+        image::RgbaImage::new(40, limit + 600).save(&path).unwrap();
+        let window = cx.update(|cx| {
+            cx.open_window(WindowOptions::default(), |window, cx| {
+                cx.new(|cx| {
+                    ImageLightbox::new(
+                        Open {
+                            source: Source::Path(path.clone()),
+                            alt: "Tall".into(),
+                        },
+                        window,
+                        cx,
+                    )
+                })
+            })
+            .unwrap()
+        });
+        // The decode and the fit finish without another frame: render does
+        // no image work.
+        cx.run_until_parked();
+        window
+            .read_with(cx, |lightbox, cx| {
+                let image = lightbox.image.as_ref().expect("decoded in the background");
+                assert_eq!(image.size(0).height.0 as u32, limit);
+                // Only the fitted copy is kept, not GPUI's full-size decode too.
+                assert!(!gpui::ImageSource::from(path.clone()).is_asset_cached(cx));
+            })
+            .unwrap();
     }
 
     fn command_key() -> &'static str {
