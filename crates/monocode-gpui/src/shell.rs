@@ -493,7 +493,9 @@ impl Shell {
                 .flatten();
             let quit_state = quit_state.clone();
             let store = quit_store.clone();
+            let queued_writes = store.flush_writes();
             cx.background_executor().spawn(async move {
+                queued_writes.await;
                 let state = match snapshot {
                     Some(snapshot) => {
                         let Ok(state) = serde_json::to_string(&snapshot) else {
@@ -4433,6 +4435,31 @@ mod tests {
                 assert_eq!(restored.window.bounds(cx).get_bounds().size, dimensions);
             })
             .unwrap();
+    }
+    #[gpui::test]
+    fn quitting_waits_for_writes_queued_off_the_main_thread(cx: &mut TestAppContext) {
+        let (window, _, _) = window(cx);
+        let store = window
+            .read_with(cx, |shell, _| shell.store.clone())
+            .unwrap();
+        cx.update(|cx| {
+            for step in 0..30 {
+                store
+                    .write(cx, move |store| {
+                        store.save_setting("queued-before-quit", &step.to_string())
+                    })
+                    .detach();
+            }
+        });
+        cx.update(|cx| cx.shutdown());
+        assert_eq!(
+            locked(&store)
+                .unwrap()
+                .setting("queued-before-quit")
+                .unwrap()
+                .as_deref(),
+            Some("29")
+        );
     }
     #[gpui::test]
     fn window_state_preserves_fullscreen_when_backend_bounds_report_windowed(
