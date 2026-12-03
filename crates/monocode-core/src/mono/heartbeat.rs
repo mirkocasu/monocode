@@ -34,6 +34,14 @@ pub struct State {
     pub recent: Vec<String>,
     /// Model runs in a row that found nothing; the interval backs off.
     pub quiet_streak: u32,
+    /// How far the last heartbeat's inbox lines reached when that was short of
+    /// `last_run_at`: it read the Inbox's last fetch, or its own fetch ran out
+    /// of time. Zero when they reached the cursor.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub inbox_through: u64,
+}
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 /// The state is a cursor and a list of recent proposals: one that cannot be
 /// read starts over, as on a first launch, rather than stopping heartbeats.
@@ -64,6 +72,18 @@ pub fn update<T>(root: &Path, id: &str, change: impl Fn(&mut State) -> T) -> Res
     Err("Heartbeat state kept changing; try again".into())
 }
 impl State {
+    /// Where the next heartbeat's inbox lines start.
+    pub fn inbox_since(&self) -> u64 {
+        match self.inbox_through {
+            0 => self.last_run_at,
+            through => through.min(self.last_run_at),
+        }
+    }
+    /// Moves the cursor to `now`, with the inbox read up to `inbox`.
+    pub fn advance(&mut self, now: u64, inbox: u64) {
+        self.last_run_at = now;
+        self.inbox_through = if inbox >= now { 0 } else { inbox };
+    }
     pub fn remember(&mut self, report: &str) {
         self.recent.insert(0, clip(report, 300));
         self.recent.truncate(MAX_RECENT);
@@ -672,6 +692,38 @@ mod tests {
         let lines = changed_inbox(&items, &["/repo".into()], 0, now);
         assert_eq!(lines.len(), 1);
         assert!(lines[0].contains("github item"));
+    }
+
+    #[test]
+    fn an_item_newer_than_the_inbox_a_heartbeat_read_is_raised_by_the_next_one() {
+        let at = |time: &str| crate::inbox::timestamp_ms(&format!("2026-10-29T{time}Z")) as u64;
+        let pr = crate::inbox::Item {
+            provider: crate::inbox::Provider::GitHub,
+            title: "Fix the build".into(),
+            project_path: "/repo".into(),
+            updated_at: "2026-10-29T10:02:00Z".into(),
+            ..Default::default()
+        };
+        let projects = ["/repo".to_string()];
+        let mut state = State {
+            last_run_at: at("09:00:00"),
+            ..State::default()
+        };
+        // The first heartbeat read the Inbox's fetch of 10:00, before the PR moved.
+        assert_eq!(state.inbox_since(), at("09:00:00"));
+        state.advance(at("10:05:00"), at("10:00:00"));
+        assert_eq!(state.last_run_at, at("10:05:00"));
+        let next = changed_inbox(
+            std::slice::from_ref(&pr),
+            &projects,
+            state.inbox_since(),
+            at("10:40:00"),
+        );
+        assert_eq!(next.len(), 1, "the PR moved after the fetch it read");
+        state.advance(at("10:40:00"), at("10:40:00"));
+        assert_eq!(state.inbox_since(), at("10:40:00"));
+        let text = serde_json::to_string(&state).unwrap();
+        assert!(!text.contains("inboxThrough"), "{text}");
     }
 
     #[test]

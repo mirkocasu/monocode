@@ -352,6 +352,19 @@ impl Shell {
         self.show_app_view(AppView::Inbox, window, cx);
     }
 
+    /// See [`inbox::Inbox::heartbeat_items`]; None while no Inbox exists.
+    pub(crate) fn inbox_for_heartbeat(
+        &self,
+        projects: &[String],
+        since: u64,
+        cx: &App,
+    ) -> Option<(Vec<monocode_core::inbox::Item>, u64)> {
+        self.inbox
+            .as_ref()?
+            .read(cx)
+            .heartbeat_items(projects, since)
+    }
+
     pub(super) fn ensure_background_inbox(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.inbox.is_none() {
             let projects = self.workspace.projects().iter().map(Into::into).collect();

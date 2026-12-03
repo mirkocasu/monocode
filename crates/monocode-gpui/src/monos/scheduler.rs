@@ -20,6 +20,7 @@ use gpui::{
 };
 use monocode_core::{
     agent::{AccessMode, Settings},
+    inbox,
     mono::{
         self, Message, Mono,
         habits::{self, Habit, Outcome, Run, Schedule},
@@ -30,7 +31,9 @@ use monocode_core::{
 };
 use std::{
     collections::{HashMap, HashSet},
+    pin::Pin,
     sync::Arc,
+    time::Duration,
 };
 
 pub(super) struct RunningHabit {
@@ -58,17 +61,19 @@ pub(super) struct State {
     pub(super) run_hooks: RunHooks,
     /// The minute the clock labels were last drawn for.
     pub(super) clock_minute: u64,
+    /// A pass claiming due habits is under way.
     pub(super) scheduling: bool,
+    /// A heartbeat is being prepared. Habits are still claimed meanwhile: its
+    /// inbox fetch may take a minute.
+    pub(super) beating: bool,
+    /// A prepared heartbeat waiting for the current run to end.
+    pub(super) beat_ready: Option<(String, String)>,
     /// Whether a scheduling pass has recorded the runs the last process left
     /// unfinished. Only that first pass may: later, a claimed habit is one
     /// this app or the desktop app sharing habits.json is running.
     pub(super) recovered: bool,
 }
 
-enum Claimed {
-    Habit(Box<Habit>),
-    Heartbeat(String),
-}
 /// What a worker needs to decide whether a Mono's heartbeat is due.
 pub(super) struct HeartbeatCandidate {
     mono: Mono,
@@ -139,12 +144,14 @@ fn claim_habit(
     )
 }
 /// How a habit or heartbeat run reaches outside the app. Tests swap these so
-/// a run neither probes a provider's model catalog nor starts a provider turn.
+/// a run neither probes a provider's model catalog, nor starts a provider
+/// turn, nor asks the inbox providers.
 #[derive(Clone, Copy)]
 pub(super) struct RunHooks {
     pub(super) models:
         fn(Kind, &monocode_core::accounts::Profile) -> Vec<monocode_core::catalog::Model>,
     pub(super) dispatch: fn(&mut Conversation, &Message, &mut Context<Conversation>) -> bool,
+    pub(super) inbox: fn(&Database, &Mono) -> InboxFetch,
 }
 impl Default for RunHooks {
     fn default() -> Self {
@@ -153,29 +160,45 @@ impl Default for RunHooks {
                 monocode_core::catalog::models_for_blocking(kind, account).unwrap_or_default()
             },
             dispatch: Conversation::mono_dispatch,
+            inbox: fetch_inbox,
         }
     }
 }
+pub(super) type InboxFetch = Pin<Box<dyn Future<Output = Vec<inbox::Item>> + Send>>;
+/// How long a heartbeat waits for its own inbox fetch before it goes ahead
+/// without inbox lines. The next heartbeat reads the inbox from where this
+/// one could not.
+const INBOX_DEADLINE: Duration = Duration::from_secs(60);
 /// The user's inbox across the Mono's projects. Fetched without holding the
 /// database or reading the Inbox UI's filters: providers are network calls.
-fn fetch_inbox(store: &Database, mono: &Mono) -> Vec<monocode_core::inbox::Item> {
-    let Some(data_dir) = locked(store)
-        .ok()
-        .and_then(|db| db.data_dir().map(std::path::Path::to_path_buf))
-    else {
-        return Vec::new();
-    };
-    heartbeat::fetch_inbox(&data_dir, &mono.projects)
+fn fetch_inbox(store: &Database, mono: &Mono) -> InboxFetch {
+    let store = store.clone();
+    let projects = mono.projects.clone();
+    Box::pin(async move {
+        let Some(data_dir) = locked(&store)
+            .ok()
+            .and_then(|db| db.data_dir().map(std::path::Path::to_path_buf))
+        else {
+            return Vec::new();
+        };
+        heartbeat::fetch_inbox(&data_dir, &projects)
+    })
 }
-/// Runs on a worker. Advances the cursor whenever a heartbeat is due, even when
-/// nothing changed, so a quiet Mono costs no model call.
-fn prepare_heartbeat(
+/// What a due heartbeat found before it reads the inbox.
+struct Gathered {
+    state: heartbeat::State,
+    rows: Vec<monocode_core::transcript::Row>,
+    sessions: Vec<heartbeat::SessionLead>,
+    notes: Vec<heartbeat::NoteLead>,
+}
+/// Runs on a worker. None when no heartbeat is due; seeds the cursor on the
+/// first sight of a Mono.
+fn gather_heartbeat(
     store: &Database,
     root: &std::path::Path,
     beat: &HeartbeatCandidate,
     now: u64,
-    inbox: fn(&Database, &Mono) -> Vec<monocode_core::inbox::Item>,
-) -> Result<Option<String>, String> {
+) -> Result<Option<Gathered>, String> {
     let mono = &beat.mono;
     let state = heartbeat::load(root, &mono.id)?;
     if state.last_run_at == 0 {
@@ -231,9 +254,33 @@ fn prepare_heartbeat(
             agent,
         });
     }
+    Ok(Some(Gathered {
+        state,
+        rows,
+        sessions,
+        notes,
+    }))
+}
+/// Runs on a worker. Advances the cursor whenever a heartbeat is due, even when
+/// nothing changed, so a quiet Mono costs no model call. `inbox` holds the
+/// items as they stood at `through`.
+fn compose_heartbeat(
+    root: &std::path::Path,
+    mono: &Mono,
+    gathered: Gathered,
+    inbox: &[inbox::Item],
+    through: u64,
+    now: u64,
+) -> Result<Option<String>, String> {
+    let Gathered {
+        state,
+        rows,
+        sessions,
+        notes,
+    } = gathered;
     let since = state.last_run_at;
-    heartbeat::update(root, &mono.id, |s| s.last_run_at = now)?;
-    let inbox = heartbeat::changed_inbox(&inbox(store, mono), &mono.projects, since, now);
+    heartbeat::update(root, &mono.id, |s| s.advance(now, through))?;
+    let inbox = heartbeat::changed_inbox(inbox, &mono.projects, state.inbox_since(), now);
     let files = mono::load_files(root, mono)?;
     let standing = files
         .soul
@@ -1589,7 +1636,7 @@ impl Monos {
         let shown = self.roster.active.is_some() || !self.floating.windows.is_empty();
         shown && (rolled || !self.scheduler.running.is_empty())
     }
-    fn check_habits(&mut self, now: u64, cx: &mut Context<Self>) {
+    pub(super) fn check_habits(&mut self, now: u64, cx: &mut Context<Self>) {
         if let Some(id) = self.roster.active.clone() {
             self.refresh_work(&id, cx);
         }
@@ -1663,19 +1710,11 @@ impl Monos {
             .iter()
             .map(|m| m.id.clone())
             .collect();
-        let beats = self.heartbeat_candidates(cx);
-        let store = self.store.clone();
         let recover = !self.scheduler.recovered;
         let work = cx.background_executor().spawn(async move {
             for id in ids {
-                let claimed = claim_habit(&root, &id, now, recover)?;
-                if let Some(h) = claimed {
-                    return Ok::<_, String>(Some((id, Claimed::Habit(Box::new(h)))));
-                }
-            }
-            for beat in beats {
-                if let Some(text) = prepare_heartbeat(&store, &root, &beat, now, fetch_inbox)? {
-                    return Ok(Some((beat.mono.id.clone(), Claimed::Heartbeat(text))));
+                if let Some(habit) = claim_habit(&root, &id, now, recover)? {
+                    return Ok::<_, String>(Some((id, habit)));
                 }
             }
             Ok(None)
@@ -1685,11 +1724,97 @@ impl Monos {
             let _ = this.update(cx, |this, cx| {
                 this.scheduler.scheduling = false;
                 // A claim returns before the later Monos were recovered.
-                this.scheduler.recovered |=
-                    recover && matches!(result, Ok(None | Some((_, Claimed::Heartbeat(_)))));
+                this.scheduler.recovered |= recover && matches!(result, Ok(None));
                 match result {
-                    Ok(Some((id, Claimed::Habit(habit)))) => this.start_habit(&id, *habit, cx),
-                    Ok(Some((id, Claimed::Heartbeat(text)))) => this.start_heartbeat(&id, text, cx),
+                    Ok(Some((id, habit))) => this.start_habit(&id, habit, cx),
+                    Ok(None) => this.heartbeat(now, cx),
+                    Err(e) => {
+                        this.error = Some(e);
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+    /// Habits go first: a heartbeat runs once a pass found no habit due.
+    fn heartbeat(&mut self, now: u64, cx: &mut Context<Self>) {
+        if let Some((id, text)) = self.scheduler.beat_ready.take() {
+            self.start_heartbeat(&id, text, cx);
+            return;
+        }
+        if self.scheduler.beating {
+            return;
+        }
+        let beats = self.heartbeat_candidates(cx);
+        if beats.is_empty() {
+            return;
+        }
+        self.scheduler.beating = true;
+        let store = self.store.clone();
+        let root = self.root.clone();
+        let fetch = self.scheduler.run_hooks.inbox;
+        cx.spawn(async move |this, cx| {
+            let result = async {
+                for beat in beats {
+                    let (beat, gathered) = cx
+                        .background_executor()
+                        .spawn({
+                            let (store, root) = (store.clone(), root.clone());
+                            async move {
+                                let gathered = gather_heartbeat(&store, &root, &beat, now);
+                                (beat, gathered)
+                            }
+                        })
+                        .await;
+                    let Some(gathered) = gathered? else {
+                        continue;
+                    };
+                    let since = gathered.state.inbox_since();
+                    let mono = beat.mono;
+                    let shown = this
+                        .update(cx, |this, cx| this.inbox_shown(&mono.projects, since, cx))
+                        .ok()
+                        .flatten();
+                    let (items, through) = match shown {
+                        Some(shown) => shown,
+                        None => {
+                            let fetched = cx.background_executor().spawn(fetch(&store, &mono));
+                            let deadline = cx.background_executor().timer(INBOX_DEADLINE);
+                            match crate::schedule::within(fetched, deadline).await {
+                                Some(items) => (items, now),
+                                None => (Vec::new(), since),
+                            }
+                        }
+                    };
+                    let root = root.clone();
+                    let id = mono.id.clone();
+                    let text = cx
+                        .background_executor()
+                        .spawn(async move {
+                            compose_heartbeat(&root, &mono, gathered, &items, through, now)
+                        })
+                        .await?;
+                    if let Some(text) = text {
+                        return Ok::<_, String>(Some((id, text)));
+                    }
+                }
+                Ok(None)
+            }
+            .await;
+            let _ = this.update(cx, |this, cx| {
+                this.scheduler.beating = false;
+                match result {
+                    Ok(Some(beat)) => {
+                        if this.scheduler.scheduling
+                            || this.scheduler.active_run.is_some()
+                            || this.scheduler.finishing > 0
+                        {
+                            this.scheduler.beat_ready = Some(beat);
+                        } else {
+                            this.start_heartbeat(&beat.0, beat.1, cx);
+                        }
+                    }
                     Ok(None) => (),
                     Err(e) => {
                         this.error = Some(e);
@@ -1699,6 +1824,17 @@ impl Monos {
             });
         })
         .detach();
+    }
+    /// The Inbox's last rows when they answer what a heartbeat for `projects`
+    /// would fetch, with the time that fetch began.
+    fn inbox_shown(
+        &self,
+        projects: &[String],
+        since: u64,
+        cx: &App,
+    ) -> Option<(Vec<inbox::Item>, u64)> {
+        let shell = self.owner.upgrade()?;
+        shell.read(cx).inbox_for_heartbeat(projects, since, cx)
     }
     fn start_habit(&mut self, id: &str, habit: Habit, cx: &mut Context<Self>) {
         let text = format!(
@@ -2043,10 +2179,15 @@ mod tests {
             },
             skip: Arc::new(HashSet::from([chat])),
         };
-        let no_inbox: fn(&Database, &Mono) -> Vec<monocode_core::inbox::Item> = |_, _| Vec::new();
         let t = now_ms();
         let min = 60_000;
-        let prepare = |at| prepare_heartbeat(&store, &root, &beat, at, no_inbox).unwrap();
+        let prepare = |at| {
+            gather_heartbeat(&store, &root, &beat, at)
+                .unwrap()
+                .and_then(|gathered| {
+                    compose_heartbeat(&root, &beat.mono, gathered, &[], at, at).unwrap()
+                })
+        };
         assert_eq!(prepare(t), None, "the first sight only seeds the cursor");
         assert_eq!(prepare(t + 10 * min), None, "not quiet for long enough");
         let text =

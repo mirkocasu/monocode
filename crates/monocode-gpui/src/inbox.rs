@@ -267,6 +267,7 @@ impl Inbox {
                 resize_start: None,
                 refresh_queued: false,
                 last_refresh: Instant::now(),
+                fetched: None,
             },
             detail: detail::State {
                 tab: Tab::Summary,
@@ -919,6 +920,87 @@ mod tests {
                 );
                 inbox.recount_unread(cx);
                 assert_eq!(inbox.unread_count(), 2);
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn a_heartbeat_reads_the_last_rows_only_when_they_answer_its_question(cx: &mut TestAppContext) {
+        let window = open(cx);
+        cx.run_until_parked();
+        window
+            .update(cx, |inbox, _, cx| {
+                let mono = inbox.service.cwd.to_string_lossy().into_owned();
+                let other = "/private/tmp/inbox-other".to_string();
+                inbox.projects = vec![PathBuf::from(&other), inbox.service.cwd.clone()];
+                // The default lists every state, which a heartbeat never asks for.
+                inbox.list.state.filters.status.open = true;
+                let mut mine = item("github", 1, "2026-01-02T00:00:00Z");
+                mine.project_path = mono.clone();
+                let mut theirs = item("github", 2, "2026-01-02T00:00:00Z");
+                theirs.project_path = other.clone();
+                let mut issue = item("linear", 3, "2026-01-02T00:00:00Z");
+                issue.project_path = mono.clone();
+                let mut snapshot = connected(&["github", "linear"]);
+                snapshot.items = vec![mine.clone(), theirs, issue];
+                inbox.set_snapshot(snapshot, cx);
+                let now = monocode_core::time::now_ms();
+                let fetched = now - 60_000;
+                let projects = [mono.clone()];
+                let since = now - 30 * 60_000;
+                assert_eq!(
+                    inbox.heartbeat_items(&projects, since),
+                    None,
+                    "never fetched"
+                );
+                inbox.list.fetched = Some((inbox.fetch_scope(), fetched));
+                assert_eq!(
+                    inbox.heartbeat_items(&projects, since),
+                    Some((vec![mine], fetched))
+                );
+                assert_eq!(inbox.heartbeat_items(&projects, fetched), None, "no newer");
+                assert_eq!(
+                    inbox.heartbeat_items(std::slice::from_ref(&other), since),
+                    None,
+                    "a shared repository's rows would go to the active checkout"
+                );
+                inbox.list.fetched = Some((inbox.fetch_scope(), now - 10 * 60_000));
+                assert_eq!(inbox.heartbeat_items(&projects, 0), None, "too old");
+                inbox.list.fetched = Some((inbox.fetch_scope(), fetched));
+                inbox.list.state.filters.assigned_to_me = true;
+                assert_eq!(
+                    inbox.heartbeat_items(&projects, since),
+                    None,
+                    "another scope"
+                );
+                inbox.list.fetched = Some((inbox.fetch_scope(), fetched));
+                assert_eq!(
+                    inbox.heartbeat_items(&projects, since),
+                    None,
+                    "only the user's"
+                );
+                inbox.list.state.filters.assigned_to_me = false;
+                inbox.list.state.filters.status.closed = true;
+                inbox.list.fetched = Some((inbox.fetch_scope(), fetched));
+                assert_eq!(
+                    inbox.heartbeat_items(&projects, since),
+                    None,
+                    "closed ones too"
+                );
+                inbox.list.state.filters.status.closed = false;
+                inbox.list.fetched = Some((inbox.fetch_scope(), fetched));
+                inbox
+                    .list
+                    .snapshot
+                    .errors
+                    .insert(Provider::Linear, "Linear is down".into());
+                assert!(inbox.heartbeat_items(&projects, since).is_some());
+                inbox
+                    .list
+                    .snapshot
+                    .errors
+                    .insert(Provider::GitHub, "GitHub is down".into());
+                assert_eq!(inbox.heartbeat_items(&projects, since), None, "stale rows");
             })
             .unwrap();
     }
