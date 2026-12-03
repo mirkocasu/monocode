@@ -1,4 +1,5 @@
 //! Read desktop webview preferences without modifying WebKit storage or its schema.
+pub(crate) mod keys;
 mod session_defaults;
 mod webview;
 mod workspace_preferences;
@@ -7,6 +8,7 @@ mod workspace_snapshot;
 pub use workspace_snapshot::workspace_from_snapshot;
 
 use crate::util::paths::normalize;
+use keys::TAB_GROUP_PREFIX;
 use serde_json::{json, Map, Value};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -110,7 +112,7 @@ impl DesktopPreferences {
     /// activity last seen there. The record is stored as a JSON object, or as
     /// that object's JSON text.
     pub fn linked_session_seen(&self) -> Vec<(String, i64)> {
-        let raw = self.json("monocode.linkedSessionSeen");
+        let raw = self.json(keys::LINKED_SESSION_SEEN);
         let decoded = raw
             .and_then(Value::as_str)
             .and_then(|text| serde_json::from_str::<Value>(text).ok());
@@ -225,8 +227,8 @@ impl DesktopPreferences {
                 .map(Vec::as_slice)
                 .unwrap_or_default()
         };
-        let recents = self.json("monocode.recentProjects")?.as_array()?;
-        let archived: HashSet<String> = array("monocode.archivedProjects")
+        let recents = self.json(keys::RECENT_PROJECTS)?.as_array()?;
+        let archived: HashSet<String> = array(keys::ARCHIVED_PROJECTS)
             .iter()
             .filter_map(|v| v["path"].as_str().map(crate::util::paths::path_key))
             .collect();
@@ -242,13 +244,13 @@ impl DesktopPreferences {
                 }
             }
         }
-        let pinned: HashSet<String> = array("monocode.projectRailPinned")
+        let pinned: HashSet<String> = array(keys::PROJECT_RAIL_PINNED)
             .iter()
             .filter_map(Value::as_str)
             .map(crate::util::paths::path_key)
             .collect();
         let mut ordered = Vec::new();
-        for path in array("monocode.projectRailOrder")
+        for path in array(keys::PROJECT_RAIL_ORDER)
             .iter()
             .filter_map(Value::as_str)
             .map(normalize)
@@ -271,7 +273,7 @@ impl DesktopPreferences {
             ("colors", "color"),
             ("custom-colors", "color"),
         ] {
-            let Some(values) = self.json(&format!("monocode:tab-group:{key}")) else {
+            let Some(values) = self.json(&format!("{TAB_GROUP_PREFIX}{key}")) else {
                 continue;
             };
             let Some(values) = values.as_object() else {
@@ -291,11 +293,7 @@ impl DesktopPreferences {
                     };
                     json!(color)
                 } else if key == "custom-colors" {
-                    let Some(color) = value
-                        .strip_prefix('#')
-                        .filter(|s| s.len() == 6)
-                        .and_then(|s| u32::from_str_radix(s, 16).ok())
-                    else {
+                    let Some(color) = crate::util::color::parse_hash_hex(value) else {
                         continue;
                     };
                     json!(color)
@@ -334,7 +332,7 @@ impl DesktopPreferences {
                 record.entry(field).or_insert(default);
             }
         }
-        if let Some(backgrounds) = self.json("monocode:project-chat-backgrounds") {
+        if let Some(backgrounds) = self.json(keys::PROJECT_CHAT_BACKGROUNDS) {
             for (path, settings) in backgrounds.as_object().into_iter().flatten() {
                 let Some(path_value) = settings["path"]
                     .as_str()
@@ -366,7 +364,7 @@ impl DesktopPreferences {
                     .as_str()
                     .filter(|s| crate::prefs_schema::is_background_scope(s))
                     .or_else(|| {
-                        self.get("monocode.chatBackgroundScope")
+                        self.get(keys::CHAT_BACKGROUND_SCOPE)
                             .filter(|s| crate::prefs_schema::is_background_scope(s))
                     })
                     .unwrap_or("all");

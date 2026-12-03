@@ -6,7 +6,9 @@ use crate::{
 };
 use crate::{
     project_background::ProjectBackground,
-    project_settings::{AppearanceControls, BackgroundDialog, Event},
+    project_settings::{
+        AppearanceControls, BackgroundDialog, Event, GLOBAL_BACKGROUNDS, PROJECT_IMAGES,
+    },
     project_theme::ThemeDialog,
     settings::SliderKind,
 };
@@ -14,7 +16,10 @@ use gpui::prelude::*;
 use gpui::{
     AnyElement, App, Context, Entity, Focusable, StyleRefinement, Subscription, Window, div, px,
 };
-use monocode_core::project_appearance::{Background, Effect, ProjectAppearance, Scope};
+use monocode_core::project_appearance::{
+    Background, Effect, ProjectAppearance, Scope, referenced_images, sweep_images,
+};
+use std::borrow::Cow;
 
 /// A project dialog from the project menu: its background or theme colors.
 pub(super) struct OpenBackground {
@@ -75,6 +80,22 @@ impl GlobalBackground {
         self.resolved.as_ref()
     }
 }
+/// A project's own appearance with the Settings background laid under it.
+/// Borrowed unless a Settings background applies.
+fn appearance_with<'a>(
+    own: Option<&'a ProjectAppearance>,
+    global: Option<&Background>,
+) -> Cow<'a, ProjectAppearance> {
+    match (own, global) {
+        (Some(own), None) => Cow::Borrowed(own),
+        (own, Some(global)) => {
+            let mut appearance = own.cloned().unwrap_or_default();
+            appearance.background = Some(global.clone());
+            Cow::Owned(appearance)
+        }
+        (None, None) => Cow::Owned(ProjectAppearance::default()),
+    }
+}
 impl Shell {
     pub(super) fn appearance(&self, path: &str, cx: &App) -> ProjectAppearance {
         self.appearances.read(cx).of(path)
@@ -92,6 +113,8 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         appearance.normalize();
+        let images = |appearance: &ProjectAppearance| referenced_images([appearance], None);
+        let replaced_images = images(&appearance) != images(&self.appearance(&path, cx));
         for (_, session) in self.sessions.live_views() {
             if session.read(cx).summary().cwd == path {
                 session.update(cx, |session, cx| {
@@ -103,7 +126,33 @@ impl Shell {
             .update(cx, |appearances, cx| appearances.set(path, appearance, cx));
         self.invalidate_chrome(cx);
         self.save(cx);
+        if replaced_images {
+            // The saved workspace may still name the replaced file until the
+            // debounced save has written.
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Self::SAVE_DEBOUNCE * 2)
+                    .await;
+                let _ = this.update(cx, |this, cx| this.sweep_project_images(cx).detach());
+            })
+            .detach();
+        }
         cx.notify();
+    }
+    /// Deletes the logo and background copies no appearance and no Settings
+    /// background names any more. Returns how many it removed.
+    pub(super) fn sweep_project_images(&self, cx: &mut Context<Self>) -> gpui::Task<usize> {
+        let keep = referenced_images(
+            self.appearances.read(cx).all().values(),
+            self.workspace.preferences.chat_background.as_deref(),
+        );
+        let data = crate::services::data_dir(cx);
+        cx.background_executor().spawn(async move {
+            [PROJECT_IMAGES, GLOBAL_BACKGROUNDS]
+                .iter()
+                .map(|folder| sweep_images(&data.join(folder), &keep))
+                .sum()
+        })
     }
     pub(super) fn project_appearance_controls(
         &self,
@@ -302,30 +351,29 @@ impl Shell {
                 !session.summary().has_messages,
             )
         };
-        let own = self.appearances.read(cx).get(&path).cloned();
-        let global = match &own {
-            Some(own) if own.background.is_some() => None,
-            _ => self.global_background.get(&self.workspace.preferences),
-        };
-        let appearance = match (own, global) {
-            (Some(own), None) => own,
-            (own, Some(global)) => {
-                let mut appearance = own.unwrap_or_default();
-                appearance.background = Some(global.clone());
-                appearance
-            }
-            (None, None) => ProjectAppearance::default(),
-        };
         let squared = self.layout_mode().squared();
-        chat.update(cx, |session, cx| {
-            session.set_project_appearance(&appearance, cx);
-            session.set_classic_layout(squared, cx);
+        let has_own_background = self
+            .appearances
+            .read(cx)
+            .get(&path)
+            .is_some_and(|own| own.background.is_some());
+        let global = if has_own_background {
+            None
+        } else {
+            self.global_background.get(&self.workspace.preferences)
+        };
+        let settings = self.appearances.update(cx, |appearances, cx| {
+            let appearance = appearance_with(appearances.get(&path), global);
+            chat.update(cx, |session, cx| {
+                session.set_project_appearance(&appearance, cx);
+                session.set_classic_layout(squared, cx);
+            });
+            appearance
+                .background
+                .as_ref()
+                .filter(|b| b.opacity(empty) > 0.)
+                .cloned()
         });
-        let settings = appearance
-            .background
-            .as_ref()
-            .filter(|b| b.opacity(empty) > 0.)
-            .cloned();
         if settings.is_none() {
             self.backgrounds.remove(&id);
         }
@@ -461,6 +509,107 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn project_image(cx: &mut gpui::TestAppContext, folder: &str, prefix: &str) -> String {
+        let directory = cx.update(|cx| crate::services::data_dir(cx)).join(folder);
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join(format!(
+            "{prefix}-{}.png",
+            monocode_core::util::ids::new_id()
+        ));
+        std::fs::write(&path, b"png").unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    #[gpui::test]
+    fn replacing_a_project_logo_deletes_the_old_file_and_keeps_the_referenced_ones(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (window, _, _) = crate::shell::tests::window(cx);
+        let old = project_image(cx, PROJECT_IMAGES, "logo");
+        let other = project_image(cx, PROJECT_IMAGES, "background");
+        let global = project_image(cx, GLOBAL_BACKGROUNDS, "background");
+        let stale = project_image(cx, GLOBAL_BACKGROUNDS, "background");
+        window
+            .update(cx, |shell, _, cx| {
+                shell.update_preferences(cx, |p| p.chat_background = Some(global.clone()));
+                let background = Background {
+                    path: other.clone(),
+                    ..Default::default()
+                };
+                shell.save_project_appearance(
+                    "/work/other".into(),
+                    ProjectAppearance {
+                        background: Some(background),
+                        ..Default::default()
+                    },
+                    cx,
+                );
+                let mut appearance = shell.appearance("/work/monocode", cx);
+                appearance.logo = Some(old.clone());
+                shell.save_project_appearance("/work/monocode".into(), appearance, cx);
+            })
+            .unwrap();
+        cx.executor().advance_clock(Shell::SAVE_DEBOUNCE * 3);
+        cx.run_until_parked();
+        assert!(!std::path::Path::new(&stale).exists());
+        assert!(std::path::Path::new(&old).exists());
+        let new = project_image(cx, PROJECT_IMAGES, "logo");
+
+        window
+            .update(cx, |shell, _, cx| {
+                let mut appearance = shell.appearance("/work/monocode", cx);
+                appearance.logo = Some(new.clone());
+                shell.save_project_appearance("/work/monocode".into(), appearance, cx);
+            })
+            .unwrap();
+        cx.executor().advance_clock(Shell::SAVE_DEBOUNCE * 3);
+        cx.run_until_parked();
+
+        assert!(!std::path::Path::new(&old).exists());
+        for kept in [&new, &other, &global] {
+            assert!(std::path::Path::new(kept).exists(), "{kept}");
+        }
+    }
+
+    #[test]
+    fn a_chat_is_drawn_with_the_project_look_and_the_settings_background_under_it() {
+        let background = |path: &str| Background {
+            path: path.into(),
+            ..Default::default()
+        };
+        let own = ProjectAppearance {
+            name: "Mine".into(),
+            ..Default::default()
+        };
+        let with_own_background = ProjectAppearance {
+            background: Some(background("/mine.png")),
+            ..own.clone()
+        };
+        let global = background("/sea.png");
+
+        let alone = appearance_with(Some(&own), None);
+        assert!(matches!(alone, Cow::Borrowed(shown) if std::ptr::eq(shown, &own)));
+        assert_eq!(
+            appearance_with(Some(&with_own_background), None).background,
+            Some(background("/mine.png"))
+        );
+        assert_eq!(
+            *appearance_with(Some(&own), Some(&global)),
+            ProjectAppearance {
+                background: Some(global.clone()),
+                ..own.clone()
+            }
+        );
+        assert_eq!(
+            *appearance_with(None, Some(&global)),
+            ProjectAppearance {
+                background: Some(global),
+                ..Default::default()
+            }
+        );
+        assert_eq!(*appearance_with(None, None), ProjectAppearance::default());
+    }
 
     #[test]
     fn the_settings_background_is_resolved_only_when_its_preferences_change() {

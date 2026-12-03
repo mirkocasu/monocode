@@ -2,6 +2,7 @@
 use image::{imageops, RgbaImage};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 pub const COLORS: [u32; 9] = [
@@ -10,6 +11,14 @@ pub const COLORS: [u32; 9] = [
 pub const MASCOTS: [&str; 10] = [
     "invader", "ghost", "robot", "cat", "skull", "crab", "mushroom", "rocket", "dino", "frog",
 ];
+
+/// The slider ranges of the color and background settings, in whole units.
+pub const HUE_RANGE: (u32, u32) = (0, 360);
+pub const SATURATION_RANGE: (u32, u32) = (0, 100);
+pub const DARK_LIGHTNESS_RANGE: (u32, u32) = (0, 30);
+pub const SIDEBAR_OPACITY_RANGE: (u32, u32) = (15, 100);
+/// `prefs_schema::BACKGROUND_OPACITY` in percent.
+pub const BACKGROUND_VISIBILITY_RANGE: (u32, u32) = (5, 65);
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -88,15 +97,17 @@ impl Default for ProjectTheme {
 }
 impl ProjectTheme {
     pub fn normalize(&mut self) {
-        self.hue = self.hue.min(360);
-        self.saturation = self.saturation.min(100);
-        self.dark_lightness = self.dark_lightness.min(30);
-        self.accent_color = self.accent_color.take().filter(|hex| {
-            hex.len() == 7
-                && hex
-                    .strip_prefix('#')
-                    .is_some_and(|h| h.chars().all(|c| c.is_ascii_hexdigit()))
-        });
+        self.hue = self.hue.clamp(HUE_RANGE.0, HUE_RANGE.1);
+        self.saturation = self
+            .saturation
+            .clamp(SATURATION_RANGE.0, SATURATION_RANGE.1);
+        self.dark_lightness = self
+            .dark_lightness
+            .clamp(DARK_LIGHTNESS_RANGE.0, DARK_LIGHTNESS_RANGE.1);
+        self.accent_color = self
+            .accent_color
+            .take()
+            .filter(|hex| crate::util::color::parse_hash_hex(hex).is_some());
         if self.workspace_theme.trim().is_empty() {
             self.workspace_theme = "default".into();
         }
@@ -166,18 +177,19 @@ impl Default for Background {
             path: String::new(),
             effect: Effect::None,
             scope: Scope::All,
-            empty_opacity: 0.24,
-            session_opacity: 0.24,
+            empty_opacity: crate::prefs_schema::BACKGROUND_OPACITY.2 as f32,
+            session_opacity: crate::prefs_schema::BACKGROUND_OPACITY.2 as f32,
         }
     }
 }
 impl Background {
     pub fn normalize(&mut self) {
+        let (min, max, default) = crate::prefs_schema::BACKGROUND_OPACITY;
         for value in [&mut self.empty_opacity, &mut self.session_opacity] {
             *value = if value.is_finite() {
-                value.clamp(0.05, 0.65)
+                value.clamp(min as f32, max as f32)
             } else {
-                0.24
+                default as f32
             };
         }
     }
@@ -245,6 +257,40 @@ pub fn import_image(
             .map_err(|e| format!("Cannot save image: {e}"))?;
     }
     Ok(path.to_string_lossy().into_owned())
+}
+
+/// The image files `appearances` and the global background name.
+pub fn referenced_images<'a>(
+    appearances: impl IntoIterator<Item = &'a ProjectAppearance>,
+    global_background: Option<&str>,
+) -> HashSet<String> {
+    let mut paths: HashSet<String> = global_background.map(str::to_owned).into_iter().collect();
+    for appearance in appearances {
+        paths.extend(appearance.logo.clone());
+        paths.extend(appearance.background.as_ref().map(|b| b.path.clone()));
+    }
+    paths
+}
+
+/// Deletes the copies `import_image` made in `directory` that `keep` does not
+/// name, which a replaced logo or background leaves behind. Returns how many
+/// went.
+pub fn sweep_images(directory: &Path, keep: &HashSet<String>) -> usize {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            (name.starts_with("logo-") || name.starts_with("background-"))
+                && name.ends_with(".png")
+                && entry.file_type().is_ok_and(|kind| kind.is_file())
+                && !keep.contains(entry.path().to_string_lossy().as_ref())
+        })
+        .filter(|entry| std::fs::remove_file(entry.path()).is_ok())
+        .count()
 }
 
 pub fn background_fade(y: f32, empty: bool, haze: bool) -> f32 {
@@ -439,6 +485,91 @@ fn effect_pixels(source: &RgbaImage, effect: Effect, empty: bool, preview: bool)
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn the_slider_ranges_are_the_ones_the_settings_were_saved_with() {
+        assert_eq!(
+            [
+                HUE_RANGE,
+                SATURATION_RANGE,
+                DARK_LIGHTNESS_RANGE,
+                SIDEBAR_OPACITY_RANGE,
+                BACKGROUND_VISIBILITY_RANGE,
+            ],
+            [(0, 360), (0, 100), (0, 30), (15, 100), (5, 65)]
+        );
+        let (min, max, _) = crate::prefs_schema::BACKGROUND_OPACITY;
+        assert_eq!(
+            BACKGROUND_VISIBILITY_RANGE,
+            ((min * 100.).round() as u32, (max * 100.).round() as u32)
+        );
+        let mut theme = ProjectTheme {
+            hue: 900,
+            saturation: 400,
+            dark_lightness: 99,
+            ..Default::default()
+        };
+        theme.normalize();
+        assert_eq!(
+            (theme.hue, theme.saturation, theme.dark_lightness),
+            (360, 100, 30)
+        );
+        let mut background = Background {
+            empty_opacity: 9.,
+            session_opacity: f32::NAN,
+            ..Default::default()
+        };
+        background.normalize();
+        assert_eq!(
+            (background.empty_opacity, background.session_opacity),
+            (0.65, 0.24)
+        );
+        background.empty_opacity = 0.;
+        background.normalize();
+        assert_eq!(background.empty_opacity, 0.05);
+    }
+    #[test]
+    fn sweeping_keeps_every_referenced_image_and_removes_the_replaced_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let make = |source: &str, project: &str, logo: bool, shade: u8| {
+            let source = dir.path().join(source);
+            RgbaImage::from_pixel(8, 8, image::Rgba([shade, 0, 0, 255]))
+                .save(&source)
+                .unwrap();
+            import_image(&source, &dir.path().join("images"), project, logo).unwrap()
+        };
+        let old_logo = make("a.png", "/work/a", true, 10);
+        let new_logo = make("b.png", "/work/a", true, 20);
+        let background = make("c.png", "/work/b", false, 30);
+        let global = make("d.png", "global", false, 40);
+        let replaced = make("e.png", "/work/b", false, 50);
+        let unrelated = dir.path().join("images/notes.txt");
+        std::fs::write(&unrelated, "keep").unwrap();
+        let appearances = [
+            ProjectAppearance {
+                logo: Some(new_logo.clone()),
+                ..Default::default()
+            },
+            ProjectAppearance {
+                background: Some(Background {
+                    path: background.clone(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        ];
+        let keep = referenced_images(&appearances, Some(&global));
+
+        assert_eq!(sweep_images(&dir.path().join("images"), &keep), 2);
+
+        for gone in [&old_logo, &replaced] {
+            assert!(!Path::new(gone).exists(), "{gone}");
+        }
+        for kept in [&new_logo, &background, &global] {
+            assert!(Path::new(kept).exists(), "{kept}");
+        }
+        assert!(unrelated.exists());
+        assert_eq!(sweep_images(&dir.path().join("missing"), &keep), 0);
+    }
     #[test]
     fn dither_matches_the_react_workers_palette_and_two_pixel_bayer_cells() {
         let source = RgbaImage::from_pixel(9, 9, image::Rgba([130, 180, 210, 127]));

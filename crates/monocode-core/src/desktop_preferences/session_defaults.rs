@@ -1,5 +1,5 @@
 //! Reads the model choices and remembered controls the desktop app uses for a new session.
-use super::DesktopPreferences;
+use super::{keys, DesktopPreferences};
 use crate::{
     agent::{control, Settings},
     provider::Kind,
@@ -21,11 +21,11 @@ impl DesktopPreferences {
             [] => &control::EFFORT_KEYS[..],
             keys => keys,
         };
-        let projects = self.json("monocode.projectProviderSettings.v1");
+        let projects = self.json(keys::PROJECT_PROVIDER_SETTINGS_V1);
         let key = crate::util::paths::path_key(cwd);
         let project = projects.as_ref().and_then(|values| values.get(&key));
-        let defaults = self.json("monocode.defaultModels");
-        let last = self.json("monocode.lastModel");
+        let defaults = self.json(keys::DEFAULT_MODELS);
+        let last = self.json(keys::LAST_MODEL);
         let model = project
             .and_then(|project| project["models"][provider].as_str())
             .or_else(|| {
@@ -45,7 +45,7 @@ impl DesktopPreferences {
             })
             .and_then(|model| crate::catalog::native_model(model, provider));
         let controls: HashMap<String, String> = self
-            .json("monocode.lastModelSettings")
+            .json(keys::LAST_MODEL_SETTINGS)
             .and_then(Value::as_object)
             .into_iter()
             .flatten()

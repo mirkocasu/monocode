@@ -1,5 +1,5 @@
 //! Desktop localStorage settings expressed in native workspace field names.
-use super::{reconcile_preference, DesktopPreferences};
+use super::{keys, reconcile_preference, DesktopPreferences};
 use crate::prefs_schema::{
     self as schema, ModelChoice, Preferences, ProjectRailGroup, ProviderDefaults,
 };
@@ -185,13 +185,13 @@ impl DesktopPreferences {
         import!(i.chat_background_session = i.opacity("chatBackgroundSessionOpacity"));
         import!(
             i.accent_color = self
-                .get("monocode.accentColor")
+                .get(keys::ACCENT_COLOR)
                 .filter(|v| valid_hex(v))
                 .map(str::to_owned)
         );
         import!(
             i.chat_background = self
-                .get("monocode.chatBackgroundPath")
+                .get(keys::CHAT_BACKGROUND_PATH)
                 .filter(|v| !v.trim().is_empty())
                 .map(str::to_owned)
         );
@@ -203,21 +203,21 @@ impl DesktopPreferences {
         );
         import!(
             i.project_notifications = self
-                .json("monocode.projectNotifications.v1")
+                .json(keys::PROJECT_NOTIFICATIONS_V1)
                 .filter(|value| value.is_object())
                 .cloned()
                 .unwrap_or(default.project_notifications)
         );
         import!(
             i.notification_projects = self
-                .json("monocode.notificationProjects.v2")
+                .json(keys::NOTIFICATION_PROJECTS_V2)
                 .filter(|value| value.is_array())
                 .cloned()
                 .unwrap_or(default.notification_projects)
         );
         import!(
             i.binary_paths = self
-                .json("monocode.providerBinaryPaths.v1")
+                .json(keys::PROVIDER_BINARY_PATHS_V1)
                 .and_then(Value::as_object)
                 .into_iter()
                 .flatten()
@@ -232,7 +232,7 @@ impl DesktopPreferences {
         );
         import!(
             i.disabled_skill_paths = self
-                .json("monocode.disabledSkillPaths")
+                .json(keys::DISABLED_SKILL_PATHS)
                 .and_then(Value::as_array)
                 .into_iter()
                 .flatten()
@@ -242,17 +242,17 @@ impl DesktopPreferences {
         );
         import!(
             i.default_models =
-                native_models(self.json("monocode.defaultModels").unwrap_or(&Value::Null))
+                native_models(self.json(keys::DEFAULT_MODELS).unwrap_or(&Value::Null))
         );
         import!(
             i.hidden_providers = providers(
-                self.json("monocode.hiddenPickerProviders")
+                self.json(keys::HIDDEN_PICKER_PROVIDERS)
                     .unwrap_or(&Value::Null)
             )
         );
         import!(
             i.show_archived = self
-                .json("monocode.sessionSidebarFilters")
+                .json(keys::SESSION_SIDEBAR_FILTERS)
                 .map(|filters| filters["showArchived"] == true)
                 .unwrap_or_else(|| self
                     .flag("sessionsShowArchived")
@@ -260,7 +260,7 @@ impl DesktopPreferences {
         );
         import!(
             i.keybindings = self
-                .json("monocode.keybindingOverrides")
+                .json(keys::KEYBINDING_OVERRIDES)
                 .and_then(Value::as_object)
                 .into_iter()
                 .flatten()
@@ -279,7 +279,7 @@ impl DesktopPreferences {
             i.favorite_models = {
                 let mut choices = Vec::new();
                 for id in self
-                    .json("monocode.favoriteModels")
+                    .json(keys::FAVORITE_MODELS)
                     .and_then(Value::as_array)
                     .into_iter()
                     .flatten()
@@ -301,7 +301,7 @@ impl DesktopPreferences {
             i.recent_models = {
                 let mut choices = Vec::new();
                 for choice in self
-                    .json("monocode.recentModels")
+                    .json(keys::RECENT_MODELS)
                     .and_then(Value::as_array)
                     .into_iter()
                     .flatten()
@@ -328,7 +328,7 @@ impl DesktopPreferences {
         import!(
             i.model_picker_tab =
                 Some(
-                    self.get("monocode.modelPickerTab")
+                    self.get(keys::MODEL_PICKER_TAB)
                         .filter(|tab| *tab == "favorites"
                             || crate::provider::Kind::parse(tab).is_some())
                         .unwrap_or("favorites")
@@ -336,26 +336,23 @@ impl DesktopPreferences {
                 )
         );
         import!(
-            i.model_controls = match self.get("monocode.modelControls") {
+            i.model_controls = match self.get(keys::MODEL_CONTROLS) {
                 Some("beside") => "beside",
-                None if matches!(
-                    self.get("monocode.composerEffortVisible"),
-                    Some("1" | "true")
-                ) =>
+                None if matches!(self.get(keys::COMPOSER_EFFORT_VISIBLE), Some("1" | "true")) =>
                     "beside",
                 _ => "menu",
             }
             .to_owned()
         );
         let provider = self
-            .json("monocode.lastModel")
+            .json(keys::LAST_MODEL)
             .and_then(|last| last["harness"].as_str().map(str::to_owned))
             .filter(|id| crate::provider::Kind::parse(id).is_some());
         if provider.is_some() || baseline.get("default_provider").is_some() {
             import!(i.default_provider = provider);
         }
         // Convert desktop model IDs before they reach native launch controls.
-        let projects = self.json("monocode.projectProviderSettings.v1");
+        let projects = self.json(keys::PROJECT_PROVIDER_SETTINGS_V1);
         if projects.is_some() || baseline.get("project_providers").is_some() {
             let empty = Map::new();
             let projects = projects.and_then(Value::as_object).unwrap_or(&empty);
@@ -489,14 +486,14 @@ impl DesktopPreferences {
                 .round()),
         );
         let tab = self
-            .get("monocode.rightPanelTab")
+            .get(keys::RIGHT_PANEL_TAB)
             .filter(|s| ["files", "changes", "graph"].contains(s))
             .unwrap_or("files");
         reconcile_preference(target, old, &mut source, "right_panel_tab", json!(tab));
         // The native panel has no Changes tab; the title bar's diff stat opens it.
         let order = self
-            .json("monocode.rightPanelTabOrder")
-            .or_else(|| self.json("monocode.sidebarTabOrder"));
+            .json(keys::RIGHT_PANEL_TAB_ORDER)
+            .or_else(|| self.json(keys::SIDEBAR_TAB_ORDER));
         let mut tabs = Vec::new();
         for tab in order
             .and_then(Value::as_array)
@@ -515,14 +512,14 @@ impl DesktopPreferences {
             old,
             &mut source,
             "changes_view",
-            json!(if self.get("monocode.changesView") == Some("tree") {
+            json!(if self.get(keys::CHANGES_VIEW) == Some("tree") {
                 "tree"
             } else {
                 "list"
             }),
         );
         let collapsed = self
-            .json("monocode:tab-groups:collapsed")
+            .json(keys::TAB_GROUPS_COLLAPSED)
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
@@ -531,7 +528,7 @@ impl DesktopPreferences {
             .collect::<Vec<_>>();
         reconcile_preference(target, old, &mut source, "collapsed", json!(collapsed));
         let filters = self
-            .json("monocode.sessionSidebarFilters")
+            .json(keys::SESSION_SIDEBAR_FILTERS)
             .unwrap_or(&Value::Null);
         let time = filters["time"]
             .as_str()
