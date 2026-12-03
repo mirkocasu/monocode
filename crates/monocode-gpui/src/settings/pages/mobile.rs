@@ -1307,8 +1307,6 @@ mod tests {
                                 },
                                 cx,
                             );
-                            view.discovery.task = None;
-                            view.discovery.discovering = None;
                             if let Some(poll) = view.mobile.poll.take() {
                                 crate::schedule::cancel(poll, cx);
                             }

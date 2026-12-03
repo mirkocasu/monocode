@@ -193,6 +193,9 @@ impl Conversation {
         }
         self.settings.worktree_cwd.clone()
     }
+    pub(crate) fn catalog(&self) -> &[Model] {
+        self.accounts.catalog()
+    }
     pub(crate) fn settings_models(&self) -> Vec<(String, String)> {
         self.accounts
             .catalog()

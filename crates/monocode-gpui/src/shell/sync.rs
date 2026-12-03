@@ -220,12 +220,22 @@ impl Shell {
         }
     }
 
+    /// Brings an open Settings up to date after a Shell notify. Its snapshot
+    /// is built only when what it is built from has changed.
     pub(super) fn sync_settings_cached(&mut self, cx: &mut Context<Self>) {
         let Some(view) = self.settings.clone() else {
             return;
         };
-        let mobile = view.read(cx).mobile_status();
-        self.push_settings(view, mobile, cx);
+        let inputs = self.settings_inputs(cx);
+        let settings = view.read(cx);
+        if settings.context().built_from == inputs
+            && settings.preferences() == &self.workspace.preferences
+            && settings.search_in_nav() == self.settings_search_in_nav()
+        {
+            return;
+        }
+        let mobile = settings.mobile_status();
+        self.push_settings(view, mobile, inputs, cx);
     }
 
     /// Pushes the context and preferences to an open Settings, polling the
@@ -233,26 +243,32 @@ impl Shell {
     pub(super) fn sync_settings(&mut self, cx: &mut Context<Self>) {
         if let Some(view) = self.settings.clone() {
             let mobile = self.mobile_status();
-            self.push_settings(view, mobile, cx);
+            let inputs = self.settings_inputs(cx);
+            self.push_settings(view, mobile, inputs, cx);
         }
+    }
+
+    fn settings_search_in_nav(&self) -> bool {
+        self.layout_mode().is_classic() || self.settings_nav_visible
     }
 
     fn push_settings(
         &mut self,
         view: Entity<SettingsView>,
         mobile: Option<monocode_core::mobile::Status>,
+        inputs: u64,
         cx: &mut Context<Self>,
     ) {
         #[cfg(test)]
         {
             self.probe.settings += 1;
         }
-        let context = self.settings_context(mobile, cx);
-        let prefs = self.workspace.preferences.clone();
-        let in_nav = self.layout_mode().is_classic() || self.settings_nav_visible;
+        let context = self.settings_context(mobile, inputs, cx);
+        let prefs = &self.workspace.preferences;
+        let in_nav = self.settings_search_in_nav();
         view.update(cx, |v, cx| {
             v.set_context(context, cx);
-            v.set_preferences(&prefs, cx);
+            v.set_preferences(prefs, cx);
             v.set_search_in_nav(in_nav, cx);
         });
     }
@@ -353,7 +369,105 @@ mod tests {
         window.update(cx, |_, _, cx| cx.notify()).unwrap();
         let notified = ran(cx);
         assert_eq!(notified.0, before.0 + 1);
-        assert_eq!(notified.2, before.2 + 1);
+        assert_eq!(
+            notified.2, before.2,
+            "a notify that changed nothing Settings shows builds it no snapshot"
+        );
+    }
+
+    #[gpui::test]
+    fn settings_get_one_snapshot_per_change_not_per_notify(cx: &mut TestAppContext) {
+        let (window, _, _) = window(cx);
+        window
+            .update(cx, |shell, window, cx| {
+                shell.open_settings(Section::General, window, cx)
+            })
+            .unwrap();
+        frames(cx, 1);
+        let pushed = |cx: &mut TestAppContext| {
+            window
+                .update(cx, |shell, _, _| shell.probe.settings)
+                .unwrap()
+        };
+        let before = pushed(cx);
+        for _ in 0..3 {
+            window.update(cx, |_, _, cx| cx.notify()).unwrap();
+        }
+        assert_eq!(pushed(cx), before, "an animation's notifies push nothing");
+        window
+            .update(cx, |shell, _, cx| {
+                shell.update_preferences(cx, |p| p.sounds = !p.sounds);
+                cx.notify();
+            })
+            .unwrap();
+        assert_eq!(pushed(cx), before + 1);
+        window.update(cx, |_, _, cx| cx.notify()).unwrap();
+        assert_eq!(pushed(cx), before + 1);
+        let shown = window
+            .update(cx, |shell, _, cx| {
+                shell
+                    .settings
+                    .as_ref()
+                    .unwrap()
+                    .read(cx)
+                    .preferences()
+                    .sounds
+                    == shell.workspace.preferences.sounds
+            })
+            .unwrap();
+        assert!(shown);
+    }
+
+    #[gpui::test]
+    fn a_model_list_a_session_loads_reaches_open_settings(cx: &mut TestAppContext) {
+        let (window, _, active) = window(cx);
+        window
+            .update(cx, |shell, window, cx| {
+                shell.open_settings(Section::General, window, cx)
+            })
+            .unwrap();
+        frames(cx, 1);
+        let load = |cx: &mut TestAppContext, id: &str| {
+            let model = monocode_core::catalog::Model {
+                alias_target: None,
+                id: id.into(),
+                name: id.into(),
+                efforts: Vec::new(),
+                default_effort: None,
+                fast: false,
+                thinking: false,
+                default: true,
+                tiers: Vec::new(),
+                controls: Vec::new(),
+            };
+            cx.update(|cx| {
+                crate::outside::install(
+                    std::sync::Arc::new(crate::outside::fake::Fake {
+                        models: vec![model],
+                        ..Default::default()
+                    }),
+                    cx,
+                )
+            });
+            let provider = window
+                .update(cx, |shell, _, cx| {
+                    shell.sessions[&active].update(cx, |session, cx| {
+                        session.refresh_models_after_harness_update(cx)
+                    });
+                    shell.sessions[&active].read(cx).summary().provider.clone()
+                })
+                .unwrap();
+            cx.run_until_parked();
+            window
+                .update(cx, |shell, _, cx| {
+                    let settings = shell.settings.as_ref().unwrap().read(cx);
+                    settings.context().catalogs.get(&provider).cloned()
+                })
+                .unwrap()
+                .and_then(|models| models.first().map(|m| m.0.clone()))
+        };
+        assert_eq!(load(cx, "first-model").as_deref(), Some("first-model"));
+        assert_eq!(load(cx, "second-model").as_deref(), Some("second-model"));
     }
 
     #[gpui::test]

@@ -1,12 +1,14 @@
 //! The settings surface replaces the rail body and the workspace, preserving
 //! open conversations. Its breadcrumb/actions occupy the inset title bar.
 use super::Shell;
+use crate::conversation::Conversation;
 use crate::settings::{ArchivedSession, Section, SettingsContext, SettingsEvent, SettingsView};
 use crate::store::locked;
 use gpui::prelude::*;
 use gpui::{App, Context, Entity, Focusable, PathPromptOptions, Subscription, Window};
 use monocode_core::provider::Kind;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher, Hash, Hasher};
 use std::path::Path;
 
 /// The settings nav in the sidebar's place. Settings changes draw it again
@@ -58,25 +60,10 @@ impl Render for SettingsNav {
     }
 }
 impl Shell {
-    pub(super) fn settings_context(
-        &self,
-        mobile: Option<monocode_core::mobile::Status>,
-        cx: &App,
-    ) -> SettingsContext {
-        let mut archived: Vec<_> = self
-            .order
-            .iter()
-            .filter_map(|&id| self.session_metadata(id, cx).map(|m| m.summary))
-            .filter(|s| s.archived && s.cwd == self.workspace.project)
-            .map(|s| ArchivedSession {
-                id: s.id,
-                title: s.title.clone(),
-                provider: s.provider.clone(),
-                updated_at: s.updated_at,
-            })
-            .collect();
-        archived.sort_by_key(|s| std::cmp::Reverse(s.updated_at));
-        let mut catalogs = HashMap::new();
+    /// The live sessions whose model lists Settings offers: per provider, the
+    /// first one running with the account the project uses, the active one
+    /// first.
+    fn settings_catalog_sessions(&self, cx: &App) -> Vec<Entity<Conversation>> {
         let active = self.active_chat(cx);
         let mut profiles: HashMap<_, _> = Kind::ALL
             .into_iter()
@@ -96,25 +83,113 @@ impl Shell {
                 v.settings().account.id.clone(),
             );
         }
-        for session in active
+        let mut providers = HashSet::new();
+        active
             .iter()
             .chain(self.sessions.live_views().map(|(_, v)| v))
-        {
+            .filter(|session| {
+                let session = session.read(cx);
+                let provider = &session.summary().provider;
+                profiles.get(&Kind::from_id(provider)) == Some(&session.settings().account.id)
+                    && !session.catalog().is_empty()
+                    && providers.insert(provider.clone())
+            })
+            .cloned()
+            .collect()
+    }
+    /// A hash of what `settings_context` reads, but the mobile status: an
+    /// open Settings is given a new snapshot only once this changes, so a
+    /// Shell notify for an animation frame builds none. A field added to the
+    /// snapshot is hashed here too.
+    pub(super) fn settings_inputs(&self, cx: &App) -> u64 {
+        let mut hash = DefaultHasher::new();
+        std::sync::Arc::as_ptr(&self.remote).hash(&mut hash);
+        self.mobile
+            .invite
+            .as_ref()
+            .map(|invite| (&invite.url, invite.expires))
+            .hash(&mut hash);
+        self.quick.error.hash(&mut hash);
+        // The statuses come in a map, whose order changes between copies.
+        let entries = BuildHasherDefault::<DefaultHasher>::default();
+        self.inbox_connections
+            .as_ref()
+            .map(|service| {
+                service
+                    .read(cx)
+                    .statuses()
+                    .iter()
+                    .fold(0u64, |sum, entry| sum.wrapping_add(entries.hash_one(entry)))
+            })
+            .hash(&mut hash);
+        for &id in &self.order {
+            id.hash(&mut hash);
+            self.session_working_copy(id, cx).hash(&mut hash);
+            let metadata = self.session_metadata(id, cx);
+            metadata.as_ref().is_some_and(|m| m.busy).hash(&mut hash);
+            metadata
+                .map(|m| m.summary)
+                .filter(|s| s.archived && s.cwd == self.workspace.project)
+                .map(|s| (&s.title, &s.provider, s.updated_at))
+                .hash(&mut hash);
+        }
+        for session in self.settings_catalog_sessions(cx) {
             let session = session.read(cx);
-            if profiles.get(&Kind::from_id(&session.summary().provider))
-                != Some(&session.settings().account.id)
-            {
-                continue;
-            }
-            if catalogs.contains_key(&session.summary().provider) {
-                continue;
-            }
-            let models = session.settings_models();
-            if !models.is_empty() {
-                catalogs.insert(session.summary().provider.clone(), models);
+            session.summary().provider.hash(&mut hash);
+            for model in session.catalog() {
+                (&model.id, &model.name).hash(&mut hash);
             }
         }
+        self.monos
+            .as_ref()
+            .map(|m| m.read(cx).settings_monos(|p| self.project_label(p, cx)))
+            .hash(&mut hash);
+        std::mem::discriminant(&self.layout_mode()).hash(&mut hash);
+        // A label is the project's own name, or else its folder's.
+        let appearances = self.appearances.read(cx);
+        let labelled = |paths: &[String], hash: &mut DefaultHasher| {
+            paths.len().hash(hash);
+            for path in paths {
+                (path, appearances.get(path).map(|a| &a.name)).hash(hash);
+            }
+        };
+        labelled(std::slice::from_ref(&self.workspace.project), &mut hash);
+        labelled(self.workspace.archived_projects(), &mut hash);
+        labelled(self.workspace.projects(), &mut hash);
+        hash.finish()
+    }
+    pub(super) fn settings_context(
+        &self,
+        mobile: Option<monocode_core::mobile::Status>,
+        built_from: u64,
+        cx: &App,
+    ) -> SettingsContext {
+        let mut archived: Vec<_> = self
+            .order
+            .iter()
+            .filter_map(|&id| self.session_metadata(id, cx).map(|m| m.summary))
+            .filter(|s| s.archived && s.cwd == self.workspace.project)
+            .map(|s| ArchivedSession {
+                id: s.id,
+                title: s.title.clone(),
+                provider: s.provider.clone(),
+                updated_at: s.updated_at,
+            })
+            .collect();
+        archived.sort_by_key(|s| std::cmp::Reverse(s.updated_at));
+        let catalogs = self
+            .settings_catalog_sessions(cx)
+            .into_iter()
+            .map(|session| {
+                let session = session.read(cx);
+                (
+                    session.summary().provider.clone(),
+                    session.settings_models(),
+                )
+            })
+            .collect();
         SettingsContext {
+            built_from,
             remote: Some(crate::settings::SharedRemote(self.remote.clone())),
             mobile,
             mobile_invite: self.mobile.invite.clone(),
@@ -174,7 +249,7 @@ impl Shell {
             return;
         }
         self.navigation_revision += 1;
-        let context = self.settings_context(self.mobile_status(), cx);
+        let context = self.settings_context(self.mobile_status(), self.settings_inputs(cx), cx);
         let prefs = self.workspace.preferences.clone();
         let view = cx.new(|cx| SettingsView::new(section, prefs, context, cx));
         self.settings_events = Some(cx.subscribe_in(
@@ -899,7 +974,10 @@ mod tests {
         visual.run_until_parked();
         assert!(visual.debug_bounds("settings-skill-form").is_none());
         window
-            .update(visual, |shell, _, _| assert!(shell.settings.is_some()))
+            .update(visual, |shell, _, cx| {
+                let settings = shell.settings.as_ref().unwrap().read(cx);
+                assert_eq!(settings.machine_asks(), 0, "no skill folder is read");
+            })
             .unwrap();
     }
 
@@ -919,7 +997,14 @@ mod tests {
         visual.simulate_keystrokes("escape");
         visual.run_until_parked();
         window
-            .update(visual, |shell, _, _| assert!(shell.settings.is_some()))
+            .update(visual, |shell, _, cx| {
+                let settings = shell.settings.as_ref().unwrap().read(cx);
+                assert_eq!(
+                    settings.machine_asks(),
+                    0,
+                    "no MCP config is read, no CLI run"
+                );
+            })
             .unwrap();
         assert!(visual.debug_bounds("settings-management-dialog").is_none());
         visual.simulate_keystrokes("escape");
@@ -1051,6 +1136,12 @@ mod tests {
                 section.label()
             );
         }
+        window
+            .update(visual, |shell, _, cx| {
+                let settings = shell.settings.as_ref().unwrap().read(cx);
+                assert_eq!(settings.machine_asks(), 0, "no page reads the machine");
+            })
+            .unwrap();
         let back = visual.debug_bounds("settings-nav-back").unwrap();
         visual.simulate_click(back.center(), Default::default());
         visual.run_until_parked();

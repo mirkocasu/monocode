@@ -17,15 +17,12 @@ fn window(section: Section, cx: &mut TestAppContext) -> WindowHandle<SettingsVie
             },
             |_, cx| {
                 cx.new(|cx| {
-                    let mut view = SettingsView::new(
+                    SettingsView::new(
                         section,
                         Preferences::default(),
                         SettingsContext::default(),
                         cx,
-                    );
-                    view.discovery.task = None;
-                    view.discovery.discovering = None;
-                    view
+                    )
                 })
             },
         )
@@ -262,10 +259,6 @@ fn search_lands_only_on_rows_the_pages_draw(cx: &mut TestAppContext) {
             .update(visual, |view, _, cx| {
                 view.ctx.mobile = Some(Default::default());
                 view.select_section(section, cx);
-                // Nothing here asks the installed CLIs or reads their folders.
-                view.mcp.health = None;
-                view.discovery.task = None;
-                view.discovery.discovering = None;
             })
             .unwrap();
         visual.run_until_parked();
@@ -409,6 +402,7 @@ fn pages_find_what_they_list_once(cx: &mut TestAppContext) {
     let window = window(Section::General, cx);
     window
         .update(cx, |view, _, cx| {
+            view.discovery.reads_machine = true;
             view.refresh(cx);
             assert!(
                 view.discovery.task.is_none(),
@@ -440,6 +434,7 @@ fn a_found_page_does_not_wait_on_another_pages_discovery(cx: &mut TestAppContext
     let visual = &mut VisualTestContext::from_window(window.into(), cx);
     window
         .update(visual, |view, _, cx| {
+            view.discovery.reads_machine = true;
             view.discovery
                 .data
                 .store(data::Found::Skills(vec![data::Skill {
@@ -469,8 +464,10 @@ fn claude_is_asked_about_mcp_health_once_until_the_answer_is_stale(cx: &mut Test
     let window = window(Section::General, cx);
     window
         .update(cx, |view, _, cx| {
+            view.discovery.reads_machine = true;
             view.mcp.health_cache = Some(pages::McpHealth {
                 cwd: view.discovery.selected_project.clone(),
+                account: view.mcp.accounts.0.clone(),
                 at: std::time::Instant::now(),
                 result: Ok(vec![monocode_core::mcp::ServerHealth {
                     name: "docs".into(),
@@ -832,4 +829,121 @@ fn a_context_changes_with_its_remote_service_not_with_a_copy_of_it() {
     };
     assert_ne!(replaced, context);
     let _ = std::fs::remove_dir_all(directory);
+}
+
+fn install_accounts(cx: &mut TestAppContext) -> Entity<crate::accounts::AccountData> {
+    let store = crate::store::Database::new(
+        monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap(),
+    );
+    cx.update(|cx| crate::accounts::install(store, cx));
+    cx.update(|cx| crate::accounts::get(cx).unwrap())
+}
+
+#[gpui::test]
+fn switching_the_projects_account_finds_its_mcp_servers_again(cx: &mut TestAppContext) {
+    use monocode_core::provider::Kind;
+    let accounts = install_accounts(cx);
+    let window = window(Section::General, cx);
+    window
+        .update(cx, |view, _, cx| {
+            view.discovery.reads_machine = true;
+            view.discovery.selected_project = "/work/app".into();
+            view.refresh(cx);
+            view.select_section(Section::Mcp, cx);
+            // Found by hand, so nothing reads the real configs or runs the CLI.
+            view.discovery.task = None;
+            view.discovery.discovering = None;
+            view.discovery.discovered.insert(data::Part::Mcp);
+            view.mcp.health = None;
+            view.mcp.health_cache = Some(pages::McpHealth {
+                cwd: "/work/app".into(),
+                account: view.mcp.accounts.0.clone(),
+                at: std::time::Instant::now(),
+                result: Ok(Vec::new()),
+            });
+        })
+        .unwrap();
+    let mut book = accounts.read_with(cx, |accounts, _| accounts.book().clone());
+    let work = book.add(Kind::Claude, "Work").unwrap();
+    book.select(Kind::Claude, "/work/app", &work.id).unwrap();
+    accounts.update(cx, |accounts, cx| {
+        accounts.replace_book_for_test(book, cx);
+        cx.notify();
+    });
+    window
+        .update(cx, |view, _, _| {
+            assert_eq!(
+                view.discovery.discovering,
+                Some(data::Part::Mcp),
+                "the new account's servers are found"
+            );
+            assert!(
+                view.mcp.health.is_some(),
+                "Claude is asked about the new account's servers"
+            );
+            view.discovery.task = None;
+            view.discovery.discovering = None;
+            view.mcp.health = None;
+        })
+        .unwrap();
+}
+
+#[gpui::test]
+fn the_providers_page_keeps_its_usage_countdowns_ticking(cx: &mut TestAppContext) {
+    use monocode_core::{provider::Kind, usage};
+    let accounts = install_accounts(cx);
+    let resets_at = std::sync::Arc::new(std::sync::Mutex::new(0i64));
+    let fetched = resets_at.clone();
+    accounts.update(cx, |accounts, _| {
+        accounts.set_usage_fetcher(std::sync::Arc::new(move |_, _, _| {
+            let now = monocode_core::time::now_ms() as i64;
+            // Just over two hours: the countdown reads "2h" for one more second.
+            let at = now + 2 * 3_600_000 + 1_000;
+            *fetched.lock().unwrap() = at;
+            Ok(usage::Snapshot {
+                windows: vec![usage::Window {
+                    used_percent: 100.,
+                    minutes: 300,
+                    resets_at: Some(at),
+                }],
+                updated_at: now,
+                ..Default::default()
+            })
+        }));
+    });
+    let window = window(Section::Providers, cx);
+    let view = window.update(cx, |_, _, cx| cx.entity()).unwrap();
+    let notified = std::rc::Rc::new(std::cell::Cell::new(0));
+    let count = notified.clone();
+    cx.update(|cx| {
+        cx.observe(&view, move |_, _| count.set(count.get() + 1))
+            .detach()
+    });
+    let at = *resets_at.lock().unwrap();
+    assert!(at > 0, "the page loads its accounts' usage");
+    while monocode_core::time::duration(at - monocode_core::time::now_ms() as i64) == "2h" {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    cx.executor().advance_clock(Duration::from_secs(31));
+    cx.run_until_parked();
+    assert!(
+        notified.get() > 0,
+        "the usage clock tells the page its countdown moved"
+    );
+    cx.executor().advance_clock(Duration::from_secs(31 * 60));
+    cx.run_until_parked();
+    accounts.read_with(cx, |accounts, _| {
+        assert!(
+            accounts
+                .usage_state(Kind::Claude, monocode_core::accounts::DEFAULT, None)
+                .is_some(),
+            "a watched account's usage is kept"
+        )
+    });
+    window
+        .update(cx, |view, _, cx| {
+            view.select_section(Section::General, cx);
+            assert!(view.providers.usage.is_empty(), "leaving drops the watches");
+        })
+        .unwrap();
 }

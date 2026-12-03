@@ -57,6 +57,9 @@ impl PartialEq for SharedRemote {
 /// What Settings shows about the workspace around it.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct SettingsContext {
+    /// A hash of the Shell state this was built from, so the Shell builds it
+    /// again only once that state changes.
+    pub built_from: u64,
     pub remote: Option<SharedRemote>,
     pub monos: Vec<MonoSetting>,
     pub layout: crate::workspace::LayoutMode,
@@ -77,7 +80,7 @@ pub(crate) struct SettingsContext {
     /// The pairing code on show.
     pub mobile_invite: Option<monocode_core::mobile::Invite>,
 }
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub(crate) struct MonoSetting {
     pub id: String,
     pub name: String,
@@ -167,6 +170,13 @@ struct DiscoveryState {
     discovering: Option<data::Part>,
     task: Option<Task<()>>,
     selected_project: String,
+    /// Whether pages may run the provider CLIs and Git and read the home
+    /// folder to find what they list. Not without Outside's threads, as in
+    /// the unit tests.
+    reads_machine: bool,
+    /// How many times a page asked the machine, so tests can see none did.
+    #[cfg(test)]
+    machine_asks: usize,
 }
 
 pub(crate) struct SettingsView {
@@ -283,6 +293,10 @@ impl SettingsView {
         {
             subscriptions.push(cx.observe(&updater, |_, _, cx| cx.notify()));
         }
+        // The MCP page lists the servers of the accounts the project runs with.
+        if let Some(accounts) = crate::accounts::get(cx) {
+            subscriptions.push(cx.observe(&accounts, |this, _, cx| this.mcp_accounts_changed(cx)));
+        }
         let recorder = cx.weak_entity();
         subscriptions.push(cx.intercept_keystrokes(move |event, window, cx| {
             let _ = recorder.update(cx, |this, cx| {
@@ -334,13 +348,16 @@ impl SettingsView {
                 error: None,
             },
             management: management::State::default(),
-            mcp: pages::McpState::new(),
+            mcp: pages::McpState::new(pages::mcp_profiles(cx, &selected_project)),
             discovery: DiscoveryState {
                 data: data::Discovery::default(),
                 discovered: Default::default(),
                 discovering: None,
                 task: None,
                 selected_project,
+                reads_machine: crate::outside::live(cx),
+                #[cfg(test)]
+                machine_asks: 0,
             },
             connections: pages::ConnectionsState::default(),
             skills: pages::SkillsState {
@@ -381,6 +398,7 @@ impl SettingsView {
         self.discovery.task = None;
         self.mcp.health = None;
         self.mcp.health_cache = None;
+        self.mcp.accounts = pages::mcp_profiles(cx, &self.discovery.selected_project);
         self.appearance.chat_background_file.take();
         self.discover_page(cx);
         cx.notify();
@@ -406,8 +424,15 @@ impl SettingsView {
         let Some(part) = data::Part::of(self.section) else {
             return;
         };
-        if self.discovery.discovered.contains(&part) || self.discovery.discovering == Some(part) {
+        if !self.discovery.reads_machine
+            || self.discovery.discovered.contains(&part)
+            || self.discovery.discovering == Some(part)
+        {
             return;
+        }
+        #[cfg(test)]
+        {
+            self.discovery.machine_asks += 1;
         }
         let cwd = self.discovery.selected_project.clone();
         let accounts = crate::accounts::mcp_accounts(cx, &cwd);
@@ -442,9 +467,18 @@ impl SettingsView {
             cx.notify();
         }
     }
-    #[cfg(test)]
     pub(crate) fn context(&self) -> &SettingsContext {
         &self.ctx
+    }
+    pub(crate) fn preferences(&self) -> &Preferences {
+        &self.prefs
+    }
+    pub(crate) fn search_in_nav(&self) -> bool {
+        self.search.in_nav
+    }
+    #[cfg(test)]
+    pub(crate) fn machine_asks(&self) -> usize {
+        self.discovery.machine_asks
     }
     #[cfg(test)]
     pub(crate) fn search_text_size(&self, cx: &App) -> f32 {
@@ -1076,12 +1110,9 @@ impl Render for SettingsView {
             .as_ref()
             .is_some_and(|reveal| reveal.scroll)
         {
-            let weak = cx.weak_entity();
-            window.on_next_frame(move |_, cx| {
-                let _ = weak.update(cx, |this, cx| {
-                    this.scroll_to_revealed();
-                    cx.notify();
-                });
+            crate::frame::after_paint(&cx.weak_entity(), window, |this, cx| {
+                this.scroll_to_revealed();
+                cx.notify();
             });
         }
         self.notification_window_state(window, cx);

@@ -1,3 +1,4 @@
+use crate::accounts::{Key, UsageWatch};
 use crate::ui::{AnchorSlot, icon, provider_icon, secondary_button};
 use crate::{
     settings::{
@@ -13,6 +14,9 @@ use std::{cell::RefCell, collections::HashMap};
 pub(in crate::settings) struct ProvidersState {
     pub(in crate::settings) poll: Option<Task<()>>,
     pub(in crate::settings) accounts: Option<Subscription>,
+    /// Keeps the usage of every listed account fresh, and its countdowns
+    /// ticking, while the page shows.
+    pub(in crate::settings) usage: HashMap<Key, UsageWatch>,
     pub(in crate::settings) binary_anchors: RefCell<HashMap<Kind, AnchorSlot>>,
     pub(in crate::settings) scope: String,
 }
@@ -22,21 +26,27 @@ impl ProvidersState {
         Self {
             poll: None,
             accounts: None,
+            usage: HashMap::new(),
             binary_anchors: RefCell::default(),
             scope: "global".into(),
         }
     }
 }
-/// Usage is refetched when it is older than its cache allows, which is
-/// 5 minutes at the soonest.
+/// Identities that could not be read are asked for again this often; the
+/// usage watches keep the usage itself fresh.
 const USAGE_RECHECK: std::time::Duration = std::time::Duration::from_secs(300);
 
 impl SettingsView {
-    /// Loads each provider's accounts and usage as the page opens, and again
-    /// when the cache may have expired while it stays open.
+    /// Loads each provider's accounts and usage as the page opens, and keeps
+    /// them current while it shows.
     pub(in crate::settings) fn watch_providers(&mut self, cx: &mut Context<Self>) {
-        self.providers.accounts =
-            crate::accounts::ui(cx).map(|center| cx.observe(&center, |_, _, cx| cx.notify()));
+        self.providers.accounts = crate::accounts::ui(cx).map(|center| {
+            cx.observe(&center, |this, _, cx| {
+                this.watch_usage(cx);
+                cx.notify();
+            })
+        });
+        self.watch_usage(cx);
         self.load_accounts(cx);
         self.providers.poll = Some(cx.spawn(async move |this, cx| {
             loop {
@@ -46,6 +56,37 @@ impl SettingsView {
                 }
             }
         }));
+    }
+    /// Watches the usage of the accounts the page lists, so the shared usage
+    /// clock keeps it and tells the page when a countdown moves.
+    fn watch_usage(&mut self, cx: &mut Context<Self>) {
+        let Some(data) = crate::accounts::get(cx) else {
+            return;
+        };
+        let keys: Vec<Key> = {
+            let data = data.read(cx);
+            monocode_core::accounts::providers()
+                .flat_map(|kind| {
+                    data.accounts(kind)
+                        .iter()
+                        .map(move |account| Key::new(kind, data.profile(&account.id), None))
+                })
+                .collect()
+        };
+        let usage = &mut self.providers.usage;
+        if keys.len() == usage.len() && keys.iter().all(|key| usage.contains_key(key)) {
+            return;
+        }
+        let mut kept = HashMap::new();
+        data.update(cx, |data, _| {
+            for key in keys {
+                let watch = usage
+                    .remove(&key)
+                    .unwrap_or_else(|| data.watch_key(key.clone()));
+                kept.insert(key, watch);
+            }
+        });
+        *usage = kept;
     }
     fn load_accounts(&mut self, cx: &mut Context<Self>) {
         if let Some(center) = crate::accounts::get(cx) {
