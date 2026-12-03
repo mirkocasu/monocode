@@ -225,11 +225,13 @@ mod tests {
             monocode_core::store::Store::open(Path::new(":memory:")).unwrap(),
         );
         let center = cx.new(|cx| {
-            AccountData::new(
+            AccountData::new_with_fetchers(
                 Some(PathBuf::from("/fixture")),
                 Book::default(),
                 None,
                 store,
+                None,
+                None,
                 cx,
             )
         });

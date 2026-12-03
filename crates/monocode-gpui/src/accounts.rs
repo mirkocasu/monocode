@@ -457,10 +457,16 @@ impl AccountData {
 
     #[cfg(test)]
     pub(crate) fn replace_book_for_test(&mut self, book: Book, cx: &mut Context<Self>) {
-        self.apply_loaded_book(book, cx);
+        self.apply_loaded_book(book, None, cx);
     }
 
-    fn apply_loaded_book(&mut self, book: Book, cx: &mut Context<Self>) {
+    /// `announced` is an account the caller already emitted `Removing` for.
+    fn apply_loaded_book(
+        &mut self,
+        book: Book,
+        announced: Option<(Kind, &str)>,
+        cx: &mut Context<Self>,
+    ) {
         let mut removed = Vec::new();
         for kind in accounts::providers() {
             for account in self.accounts(kind) {
@@ -473,7 +479,9 @@ impl AccountData {
         self.rebuild_lists();
         for (kind, id) in removed {
             self.prune_account(kind, &id);
-            cx.emit(AccountEvent::Removing(kind, id));
+            if announced != Some((kind, id.as_str())) {
+                cx.emit(AccountEvent::Removing(kind, id));
+            }
         }
         self.refresh_watched_stamps();
     }
@@ -818,7 +826,7 @@ impl AccountData {
                     None => {
                         this.load_error = None;
                         this.error = None;
-                        this.apply_loaded_book(book, cx);
+                        this.apply_loaded_book(book, None, cx);
                         cx.emit(AccountEvent::Updated);
                     }
                 }
@@ -934,7 +942,7 @@ impl AccountData {
                             .filter(|a| !this.book.exists(Kind::from_id(&a.provider), &a.id))
                             .cloned()
                             .collect();
-                        this.apply_loaded_book(book, cx);
+                        this.apply_loaded_book(book, None, cx);
                         for account in added {
                             this.invalidate(Kind::from_id(&account.provider), &account.id, cx);
                         }
@@ -1114,7 +1122,7 @@ impl AccountData {
                 });
                 match result {
                     Ok(book) => {
-                        this.apply_loaded_book(book, cx);
+                        this.apply_loaded_book(book, None, cx);
                         if still_active && let Some(signin) = &mut this.signin {
                             signin.complete = true;
                             signin.adding = None;
@@ -1196,7 +1204,7 @@ impl AccountData {
                 this.working = false;
                 match result {
                     Ok(book) => {
-                        this.apply_loaded_book(book, cx);
+                        this.apply_loaded_book(book, Some((kind, &account.id)), cx);
                         this.prune_account(kind, &account.id);
                         cx.emit(AccountEvent::Updated);
                     }
@@ -1272,7 +1280,9 @@ impl EventEmitter<AccountUiEvent> for Accounts {}
 impl Accounts {
     #[cfg(test)]
     fn new(root: PathBuf, book: Book, store: Database, cx: &mut Context<Self>) -> Self {
-        let data = cx.new(|cx| AccountData::new(Some(root), book, None, store, cx));
+        let data = cx.new(|cx| {
+            AccountData::new_with_fetchers(Some(root), book, None, store, None, None, cx)
+        });
         Self::from_data(data, cx)
     }
 
@@ -2050,6 +2060,45 @@ mod tests {
     }
 
     #[gpui::test]
+    fn removing_an_account_announces_it_once(cx: &mut gpui::TestAppContext) {
+        let dir = TempDir::new();
+        let db_path = dir.path().join("monocode.db");
+        let account = {
+            let store = monocode_core::store::Store::open(&db_path).unwrap();
+            let mut book = Book::default();
+            let account = book.add(Kind::Codex, "Work").unwrap();
+            store.save_provider_accounts(&book).unwrap();
+            account
+        };
+        let store = Database::new(monocode_core::store::Store::open(&db_path).unwrap());
+        cx.update(|cx| install(store.clone(), cx));
+        let data = cx.update(|cx| get(cx).unwrap());
+        let removing = Arc::new(AtomicUsize::new(0));
+        let count = removing.clone();
+        cx.update(|cx| {
+            cx.subscribe(&data, move |_, event: &AccountEvent, _| {
+                if matches!(event, AccountEvent::Removing(..)) {
+                    count.fetch_add(1, Ordering::SeqCst);
+                }
+            })
+            .detach();
+        });
+        data.update(cx, |data, cx| data.remove_account(account.clone(), cx));
+        cx.run_until_parked();
+        assert_eq!(removing.load(Ordering::SeqCst), 1);
+        data.read_with(cx, |data, _| {
+            assert!(!data.exists(Kind::Codex, &account.id))
+        });
+        assert!(
+            !locked(&store)
+                .unwrap()
+                .provider_accounts()
+                .unwrap()
+                .exists(Kind::Codex, &account.id)
+        );
+    }
+
+    #[gpui::test]
     fn removed_account_is_not_refetched_or_stuck_in_fetching(cx: &mut gpui::TestAppContext) {
         let store =
             Database::new(monocode_core::store::Store::open(Path::new(":memory:")).unwrap());
@@ -2071,7 +2120,7 @@ mod tests {
 
         // Remove the account from the book, then ask to refresh and tick the clock.
         data.update(cx, |data, cx| {
-            data.apply_loaded_book(Book::default(), cx);
+            data.apply_loaded_book(Book::default(), None, cx);
             data.refresh_account(Kind::Codex, &removed.id, None, true, cx);
             data.tick_visible(cx);
         });

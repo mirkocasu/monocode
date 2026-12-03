@@ -6,8 +6,12 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 const OPENCODE_GO_USAGE_URL: &str = "https://opencode.ai/zen/go/v1/usage";
 
 pub(super) fn fetch() -> Result<Snapshot, FetchError> {
-    let Some(api_key) = read_opencode_go_api_key() else {
-        return Err(FetchError::unavailable("OpenCode Go not connected"));
+    fetch_with_key(read_opencode_go_api_key())
+}
+
+fn fetch_with_key(api_key: Option<String>) -> Result<Snapshot, FetchError> {
+    let Some(api_key) = api_key else {
+        return Err(FetchError::not_signed_in("OpenCode Go not connected"));
     };
     let agent = ureq::AgentBuilder::new().timeout(HTTP_TIMEOUT).build();
     let result = agent
@@ -213,5 +217,12 @@ mod tests {
         assert_eq!(snapshot.windows.len(), 2);
         assert_eq!(snapshot.windows[0].resets_at, Some(1_800_000_000_000));
         assert_eq!(snapshot.windows[1].minutes, 10080);
+    }
+
+    #[test]
+    fn a_missing_key_is_not_signed_in() {
+        let error = fetch_with_key(None).unwrap_err();
+        assert!(error.unavailable);
+        assert!(error.auth_required);
     }
 }
