@@ -136,7 +136,7 @@ fn credential(dir: &Path, provider: PiUsageProvider) -> Result<PiOAuth, FetchErr
         ));
     }
     if entry["type"].as_str() != Some("oauth") {
-        return Err(FetchError::unavailable(
+        return Err(FetchError::not_signed_in(
             "Sign in to this provider through Pi, then refresh usage.",
         ));
     }
@@ -148,7 +148,7 @@ fn credential(dir: &Path, provider: PiUsageProvider) -> Result<PiOAuth, FetchErr
         ));
     };
     if expires <= crate::time::now_ms() {
-        return Err(FetchError::unavailable(
+        return Err(FetchError::not_signed_in(
             "Pi sign-in expired. Resume or sign in through Pi, then refresh usage.",
         ));
     }
@@ -211,7 +211,7 @@ fn request_usage(
     let response = match request.call() {
         Ok(response) if response.status() == 200 => response,
         Err(ureq::Error::Status(401, _)) => {
-            return Err(FetchError::unavailable(
+            return Err(FetchError::not_signed_in(
                 "Pi sign-in expired. Sign in through Pi, then refresh usage.",
             ));
         }
@@ -341,6 +341,23 @@ mod tests {
                 panic!("must not fetch")
             });
             assert!(result.is_err());
+        }
+    }
+
+    #[test]
+    fn only_missing_or_expired_pi_sign_in_asks_to_sign_in() {
+        for (entry, signed_out) in [
+            (json!(null), true),
+            (json!({"type":"oauth","access":"a","expires":1}), true),
+            (json!({"type":"api_key","key":"k"}), false),
+        ] {
+            let f = Fixture::new(json!({"anthropic":entry}));
+            let error = read_usage(f.0.path(), PiUsageProvider::Anthropic, |_| {
+                panic!("must not fetch")
+            })
+            .unwrap_err();
+            assert!(error.unavailable);
+            assert_eq!(error.auth_required, signed_out);
         }
     }
 
