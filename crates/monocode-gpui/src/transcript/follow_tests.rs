@@ -1624,6 +1624,7 @@ fn a_notification_continuing_a_turn_does_not_move_the_chat(cx: &mut TestAppConte
                         state: "done",
                         harness: "codex".into(),
                         cwd: "/repo".into(),
+                        project: "repo".into(),
                     },
                 )]),
                 cx,

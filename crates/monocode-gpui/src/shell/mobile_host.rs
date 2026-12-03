@@ -79,7 +79,7 @@ struct MonoPreview {
 
 #[derive(Clone)]
 struct CachedLaunches {
-    signature: Vec<(i64, &'static str, String, String, String)>,
+    signature: Vec<(i64, &'static str, String, String, String, String)>,
     cards: HashMap<i64, Value>,
 }
 
@@ -902,7 +902,7 @@ impl Shell {
             return HashMap::new();
         };
         let views = crate::monos::cards::launch_views(&mono, self, cx);
-        let signature: Vec<(i64, &'static str, String, String, String)> = {
+        let signature: Vec<(i64, &'static str, String, String, String, String)> = {
             let mut sig: Vec<_> = views
                 .iter()
                 .map(|(&id, view)| {
@@ -912,6 +912,7 @@ impl Shell {
                         view.title.clone(),
                         view.harness.clone(),
                         view.cwd.clone(),
+                        view.project.clone(),
                     )
                 })
                 .collect();

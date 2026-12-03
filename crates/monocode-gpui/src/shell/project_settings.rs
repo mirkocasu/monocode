@@ -79,7 +79,7 @@ impl Shell {
     pub(super) fn appearance(&self, path: &str, cx: &App) -> ProjectAppearance {
         self.appearances.read(cx).of(path)
     }
-    pub(super) fn project_label(&self, path: &str, cx: &App) -> String {
+    pub(crate) fn project_label(&self, path: &str, cx: &App) -> String {
         self.appearances.read(cx).label(path)
     }
     pub(super) fn project_mark(&self, path: &str, side: f32, cx: &App) -> AnyElement {

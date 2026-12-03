@@ -29,6 +29,29 @@ fn identity_projects_order_and_hidden_sessions_survive_restart() {
     assert_ne!(saved.monos[0].mascot, saved.monos[1].mascot);
 }
 #[test]
+fn saving_an_unchanged_roster_writes_nothing() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("native.sqlite");
+    let db = Store::open(&path).unwrap();
+    let mut roster = Roster::default();
+    let id = roster.create(vec!["/app".into()]).id.clone();
+    assert!(
+        roster.save(&db).unwrap(),
+        "the first save stores the roster"
+    );
+    assert!(
+        !roster.save(&db).unwrap(),
+        "an identical roster is not stored again"
+    );
+    roster.get_mut(&id).unwrap().name = "Ada".into();
+    assert!(roster.save(&db).unwrap());
+    let other = Store::open(&path).unwrap();
+    assert!(
+        !roster.save(&other).unwrap(),
+        "another handle on the same file sees what is already stored"
+    );
+}
+#[test]
 fn memory_supersedes_uniquely_redacts_and_archives_before_prompt_budget() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();

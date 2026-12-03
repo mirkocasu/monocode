@@ -456,11 +456,16 @@ impl Roster {
             }
         }
     }
-    pub fn save(&self, store: &Store) -> Result<(), String> {
-        store.save_setting(
-            "mono-roster",
-            &serde_json::to_string(self).map_err(|e| e.to_string())?,
-        )
+    /// Stores the roster; false when the stored one already is this roster, in
+    /// which case nothing is written.
+    pub fn save(&self, store: &Store) -> Result<bool, String> {
+        let next = serde_json::to_string(self).map_err(|e| e.to_string())?;
+        let mut changed = false;
+        store.update_setting("mono-roster", |stored| {
+            changed = stored.as_deref() != Some(next.as_str());
+            Ok(next)
+        })?;
+        Ok(changed)
     }
     pub fn create(&mut self, projects: Vec<String>) -> &Mono {
         let mut mono = Mono {

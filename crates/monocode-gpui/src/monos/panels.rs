@@ -1,4 +1,4 @@
-use super::{Monos, avatar, surfaces::Activity};
+use super::{Changed, Monos, avatar, surfaces::Activity};
 use crate::{
     input::{self, Input},
     pickers::{ModelList, ModelPicked},
@@ -999,7 +999,7 @@ impl Monos {
         if let Some(mono) = self.roster.get_mut(&id) {
             mono.name = name;
         }
-        self.changed(cx);
+        self.announce(Changed::Label, cx);
         self.surfaces.editor.renaming = Some(cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(300))
@@ -1007,7 +1007,7 @@ impl Monos {
             let _ = this.update(cx, |this, cx| {
                 this.surfaces.editor.renaming = None;
                 this.configure_chat(&id, cx);
-                this.save(cx);
+                this.persist(cx);
             });
         }));
     }

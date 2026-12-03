@@ -22,6 +22,8 @@ use std::collections::HashMap;
 #[derive(Default)]
 pub(super) struct State {
     pub(super) refresh: HashMap<String, u64>,
+    /// Keeps launch cards on their project's current name.
+    pub(super) appearances: Option<gpui::Subscription>,
 }
 
 /// What the Mono feature draws in its chat.
@@ -215,9 +217,7 @@ pub(crate) fn launch(
     } else {
         icon(glyph, 16.).text_color(color).into_any_element()
     };
-    let project = view
-        .map(|v| monocode_core::util::paths::basename(&v.cwd))
-        .unwrap_or_default();
+    let project = view.map(|v| v.project.clone()).unwrap_or_default();
     let harness = view.map(|v| v.harness.clone()).unwrap_or_default();
     div()
         .flex()
@@ -287,6 +287,14 @@ pub(crate) fn render(
                     state: LaunchState::parse(state).as_str(),
                     harness: value["harness"].as_str().unwrap_or_default().into(),
                     cwd: value["cwd"].as_str().unwrap_or_default().into(),
+                    project: value["project"]
+                        .as_str()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| {
+                            monocode_core::util::paths::basename(
+                                value["cwd"].as_str().unwrap_or_default(),
+                            )
+                        }),
                 });
             return launch(id, view.as_ref(), cx);
         }
@@ -417,17 +425,22 @@ pub(crate) fn launch_views(
             let view = match session {
                 Some(session) => {
                     let session = session.read(cx);
+                    let cwd = session.summary().cwd.clone();
                     crate::transcript::LaunchView {
                         title: session.summary().title.clone(),
                         state: launched_state(session, cx).as_str(),
                         harness: session.summary().provider.clone(),
-                        cwd: session.summary().cwd.clone(),
+                        project: owner.project_label(&cwd, cx),
+                        cwd,
                     }
                 }
                 None => {
                     // Saved summaries keep cards current without opening their providers.
                     let summary = owner.mono_session_view(launch.session_id, cx);
                     let summary = summary.as_ref();
+                    let cwd = summary
+                        .map(|s| s.cwd.clone())
+                        .unwrap_or_else(|| launch.cwd.clone());
                     crate::transcript::LaunchView {
                         title: summary
                             .map(|s| s.title.clone())
@@ -438,9 +451,8 @@ pub(crate) fn launch_views(
                             })
                             .as_str(),
                         harness: launch.harness.clone(),
-                        cwd: summary
-                            .map(|s| s.cwd.clone())
-                            .unwrap_or_else(|| launch.cwd.clone()),
+                        project: owner.project_label(&cwd, cx),
+                        cwd,
                     }
                 }
             };
@@ -493,6 +505,10 @@ impl Monos {
                     value["state"] = json!(launched_state(session, cx).as_str());
                     value["harness"] = json!(session.summary().provider);
                     value["cwd"] = json!(session.summary().cwd);
+                    if let Some(owner) = self.owner.upgrade() {
+                        value["project"] =
+                            json!(owner.read(cx).project_label(&session.summary().cwd, cx));
+                    }
                 }
             } else if value["type"] == "habit" {
                 value["started"] = json!(
