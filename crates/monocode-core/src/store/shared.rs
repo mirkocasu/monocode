@@ -817,6 +817,7 @@ impl Store {
     }
     /// Replaces a key's value from its current stored one, atomically, so two
     /// processes sharing the sidecar never overwrite each other's change.
+    /// Nested calls join the open transaction.
     pub fn update_setting(
         &self,
         key: &str,
@@ -824,6 +825,9 @@ impl Store {
     ) -> Result<(), String> {
         self.writer()?;
         let conn = &self.shared.sidecar;
+        if !conn.is_autocommit() {
+            return settings::put(conn, key, &update(settings::get(conn, key)?)?);
+        }
         let tx = sql(rusqlite::Transaction::new_unchecked(
             conn,
             rusqlite::TransactionBehavior::Immediate,

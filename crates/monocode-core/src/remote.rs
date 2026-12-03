@@ -245,12 +245,25 @@ fn rpc(
     method: &str,
     params: Value,
 ) -> Result<Value, String> {
-    let payload = json!({ "version": 1, "environmentId": environment_id, "method": method, "params": params });
-    let response = agent
-        .post(&format!("{endpoint}/rpc"))
-        .set("Authorization", &format!("Bearer {token}"))
-        .set("Content-Type", "application/json")
-        .send_string(&payload.to_string());
+    let mut resend = commands::only_reads(method, &params);
+    let payload = json!({ "version": 1, "environmentId": environment_id, "method": method, "params": params })
+        .to_string();
+    let response = loop {
+        let response = agent
+            .post(&format!("{endpoint}/rpc"))
+            .set("Authorization", &format!("Bearer {token}"))
+            .set("Content-Type", "application/json")
+            .send_string(&payload);
+        // Hosts close keep-alive connections after 5 s idle. A request that
+        // meets that close on a reused connection gets no reply; ureq sends
+        // again only bodiless requests, so reads are sent again here, once.
+        match &response {
+            Err(ureq::Error::Transport(error)) if resend && connection_closed(error) => {
+                resend = false;
+            }
+            _ => break response,
+        }
+    };
     let response = match response {
         Ok(response) => response,
         Err(ureq::Error::Status(_, response)) => response,
@@ -337,20 +350,37 @@ fn reported_port(reply: &Value) -> Result<u16, String> {
         .ok_or_else(|| "Host did not report a valid port".into())
 }
 
-// Only a refused connection proves the local forwarding listener is gone.
-// A slow request or an interrupted response says nothing about SSH health.
-fn connection_refused(error: &ureq::Transport) -> bool {
+fn io_error_is(error: &ureq::Transport, kind: impl Fn(std::io::ErrorKind) -> bool) -> bool {
     let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
     while let Some(error) = source {
         if error
             .downcast_ref::<std::io::Error>()
-            .is_some_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused)
+            .is_some_and(|e| kind(e.kind()))
         {
             return true;
         }
         source = error.source();
     }
     false
+}
+
+// Only a refused connection proves the local forwarding listener is gone.
+// A slow request or an interrupted response says nothing about SSH health.
+fn connection_refused(error: &ureq::Transport) -> bool {
+    io_error_is(error, |kind| kind == std::io::ErrorKind::ConnectionRefused)
+}
+
+fn connection_closed(error: &ureq::Transport) -> bool {
+    use std::io::ErrorKind;
+    io_error_is(error, |kind| {
+        matches!(
+            kind,
+            ErrorKind::ConnectionReset
+                | ErrorKind::ConnectionAborted
+                | ErrorKind::BrokenPipe
+                | ErrorKind::UnexpectedEof
+        )
+    })
 }
 
 impl Connections {
@@ -756,6 +786,75 @@ mod tests {
         }
         server.join().unwrap();
         assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    fn describe_reply() -> Value {
+        json!({ "result": { "protocolVersion": 1, "environmentId": "env", "name": "Server" }})
+    }
+
+    #[test]
+    fn a_read_that_meets_the_hosts_idle_close_is_sent_again() {
+        let listed = json!({ "result": [] });
+        let (url, requests, server) =
+            test_host::closing_host(vec![vec![Some(describe_reply()), None], vec![Some(listed)]]);
+        let dir = tempfile::tempdir().unwrap();
+        let client = Connections::new(dir.path());
+        let machine = client.connect("".into(), url, "a".repeat(43)).unwrap();
+        let sessions = client
+            .request(&machine.id, "sessions.list", json!({"projectId":"p"}))
+            .unwrap();
+        assert_eq!(sessions, json!([]));
+        server.join().unwrap();
+        let methods: Vec<_> = requests
+            .try_iter()
+            .map(|request| request.payload["method"].clone())
+            .collect();
+        assert_eq!(
+            methods,
+            ["environment.describe", "sessions.list", "sessions.list"]
+        );
+    }
+
+    #[test]
+    fn a_change_that_meets_the_hosts_idle_close_is_not_sent_again() {
+        let changed = json!({ "result": {} });
+        let (url, requests, server) = test_host::closing_host(vec![
+            vec![Some(describe_reply()), None],
+            vec![None],
+            vec![Some(changed)],
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let client = Connections::new(dir.path());
+        let machine = client
+            .connect("".into(), url.clone(), "a".repeat(43))
+            .unwrap();
+        let error = client
+            .request(
+                &machine.id,
+                "sessions.update",
+                json!({"sessionId":"s","pinned":true}),
+            )
+            .unwrap_err();
+        assert!(error.contains("did not complete"), "{error}");
+        let error = client
+            .request(
+                &machine.id,
+                "workspace.run",
+                json!({"command":"git_commit","args":{}}),
+            )
+            .unwrap_err();
+        assert!(error.contains("did not complete"), "{error}");
+        let methods: Vec<_> = requests
+            .try_iter()
+            .map(|request| request.payload["method"].clone())
+            .collect();
+        assert_eq!(
+            methods,
+            ["environment.describe", "sessions.update", "workspace.run"]
+        );
+        // Frees the server, which still waits for its last connection.
+        drop(std::net::TcpStream::connect(url.trim_start_matches("http://")).unwrap());
+        server.join().unwrap();
     }
 
     #[test]

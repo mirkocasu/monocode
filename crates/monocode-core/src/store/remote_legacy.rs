@@ -4,7 +4,7 @@ use super::{desktop_session_handle, RemoteSession, Session, Store};
 use crate::desktop_preferences::keys::{self, REMOTE_COMMAND_PREFIX, REMOTE_HISTORY_PREFIX};
 use rusqlite::OptionalExtension;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 const HIDDEN: &str = "remote-hidden-legacy.v1";
 const OWNERS: &str = "remote-legacy-command-owners.v1";
@@ -223,39 +223,40 @@ impl Store {
             "{REMOTE_COMMAND_PREFIX}{}:",
             json!([remote.project.key, remote.project.environment_id])
         );
-        let mut owners = self.legacy_command_owners()?;
-        let mut changed = false;
-        for (key, raw) in preferences
+        let claims: Vec<&str> = preferences
             .entries()
-            .filter(|(key, _)| key.starts_with(&prefix))
-        {
-            let Ok(entry) = serde_json::from_str::<Value>(raw) else {
-                continue;
-            };
-            let command = entry.get("command").unwrap_or(&entry);
-            if command["type"] == "create"
-                && entry["shellId"].as_str().is_none()
-                && remote
-                    .outbox
-                    .iter()
-                    .any(|queued| queued["commandId"] == command["commandId"])
-            {
+            .filter(|(key, raw)| {
+                key.starts_with(&prefix)
+                    && serde_json::from_str::<Value>(raw).is_ok_and(|entry| {
+                        let command = entry.get("command").unwrap_or(&entry);
+                        command["type"] == "create"
+                            && entry["shellId"].as_str().is_none()
+                            && remote
+                                .outbox
+                                .iter()
+                                .any(|queued| queued["commandId"] == command["commandId"])
+                    })
+            })
+            .map(|(key, _)| key)
+            .collect();
+        if claims.is_empty() {
+            return Ok(());
+        }
+        self.update_setting(OWNERS, |raw| {
+            let mut owners: BTreeMap<String, i64> = raw
+                .map(|raw| serde_json::from_str(&raw).map_err(|error| error.to_string()))
+                .transpose()?
+                .unwrap_or_default();
+            for key in claims {
                 if owners
-                    .get(key)
-                    .is_some_and(|owner| *owner != remote.summary.id)
+                    .insert(key.into(), remote.summary.id)
+                    .is_some_and(|owner| owner != remote.summary.id)
                 {
                     return Err("This legacy request is already assigned to another tab".into());
                 }
-                changed |= owners.insert(key.into(), remote.summary.id) != Some(remote.summary.id);
             }
-        }
-        if changed {
-            self.save_setting(
-                OWNERS,
-                &serde_json::to_string(&owners).map_err(|error| error.to_string())?,
-            )?;
-        }
-        Ok(())
+            serde_json::to_string(&owners).map_err(|error| error.to_string())
+        })
     }
 
     fn legacy_source_summary(&self, id: i64, original: &str) -> Result<Option<Session>, String> {
@@ -330,12 +331,14 @@ impl Store {
         &self,
         ids: impl IntoIterator<Item = i64>,
     ) -> Result<(), String> {
-        let mut hidden = self.hidden_legacy_remote_sessions()?;
-        hidden.extend(ids.into_iter().filter(|id| *id >= 0));
-        self.save_setting(
-            HIDDEN,
-            &serde_json::to_string(&hidden).map_err(|error| error.to_string())?,
-        )
+        self.update_setting(HIDDEN, |raw| {
+            let mut hidden: BTreeSet<i64> = raw
+                .map(|raw| serde_json::from_str(&raw).map_err(|error| error.to_string()))
+                .transpose()?
+                .unwrap_or_default();
+            hidden.extend(ids.into_iter().filter(|id| *id >= 0));
+            serde_json::to_string(&hidden).map_err(|error| error.to_string())
+        })
     }
 }
 

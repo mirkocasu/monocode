@@ -88,6 +88,47 @@ impl Command {
         Self::ALL.iter().copied().find(|c| c.name() == name)
     }
 
+    /// Whether the command only reads, so sending it twice does no harm.
+    pub(crate) fn only_reads(self) -> bool {
+        match self {
+            Command::ListDir
+            | Command::ListProjectFiles
+            | Command::ReadBinaryFile
+            | Command::StatFiles
+            | Command::GitDiffIndex
+            | Command::GitDiffFiles
+            | Command::GitDiffStats
+            | Command::GitFileDiff
+            | Command::GitDiffFingerprints
+            | Command::GitHeadMessage
+            | Command::GitPrStatus
+            | Command::GitHistory
+            | Command::GitCommitFiles
+            | Command::GitCommitFileDiff
+            | Command::GitStagedContext
+            | Command::GitRangeContext
+            | Command::SearchProject => true,
+            Command::WriteTextFile
+            | Command::CreatePath
+            | Command::RenamePath
+            | Command::DeletePath
+            | Command::CopyPath
+            | Command::MovePath
+            | Command::GitStageContents
+            | Command::GitStageFile
+            | Command::GitUnstageFile
+            | Command::GitDiscardFile
+            | Command::GitDiscardAll
+            | Command::GitStageAll
+            | Command::GitUnstageAll
+            | Command::GitCommit
+            | Command::GitPush
+            | Command::GitPull
+            | Command::GitSync
+            | Command::GitPrCreate => false,
+        }
+    }
+
     /// `result` as the host sent it, with its paths made `remote://` paths of
     /// `environment`. `cwd` is the host path the request ran in.
     pub(crate) fn qualify(self, environment: &str, cwd: &str, mut result: Value) -> Value {
@@ -152,6 +193,30 @@ pub(super) fn method_supported(method: &str) -> bool {
             | "git.worktreeCreate"
             | "workspace.run"
     )
+}
+
+/// Whether a request only reads, so one whose connection closed before any
+/// reply may be sent again.
+pub(super) fn only_reads(method: &str, params: &Value) -> bool {
+    match method {
+        "workspace.run" => params["command"]
+            .as_str()
+            .and_then(Command::from_name)
+            .is_some_and(Command::only_reads),
+        method => matches!(
+            method,
+            "environment.describe"
+                | "projects.list"
+                | "projects.browse"
+                | "models.list"
+                | "sessions.list"
+                | "sessions.sync"
+                | "sessions.syncChunk"
+                | "attachments.read"
+                | "git.branches"
+                | "git.worktrees"
+        ),
+    }
 }
 
 #[cfg(test)]
