@@ -46,6 +46,12 @@ pub(crate) fn bind(cx: &mut App) {
 /// How long a change to the view state waits, so a run of them is one write.
 const SAVE_DELAY: Duration = Duration::from_millis(400);
 
+/// Whether the Inbox has ever been fed by a provider, so it is worth polling
+/// before anyone opens it.
+pub(crate) fn used_before(store: &Database) -> bool {
+    locked(store).is_ok_and(|db| ViewState::load(&db).seen.seeded)
+}
+
 pub(crate) enum Event {
     Close,
     /// How many items are unread changed; the shell marks the Inbox with it.
@@ -545,6 +551,19 @@ mod tests {
             }),
             "a closed Inbox refreshes every five minutes"
         );
+    }
+
+    #[test]
+    fn an_inbox_nobody_fed_is_not_polled_before_it_is_opened() {
+        let store =
+            Database::new(monocode_core::store::Store::open(Path::new(":memory:")).unwrap());
+        assert!(!used_before(&store));
+        let mut state = ViewState::default();
+        state
+            .seen
+            .seed(&[item("github", 1, "2026-01-01T00:00:00Z")]);
+        state.save(&locked(&store).unwrap()).unwrap();
+        assert!(used_before(&store));
     }
 
     fn item(provider: &str, number: i64, updated: &str) -> Item {

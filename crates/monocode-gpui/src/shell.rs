@@ -848,6 +848,9 @@ impl Shell {
         this.apply_preferences(None, cx);
         this.poll_reminders(cx);
         this.initialize_automations(cx);
+        if crate::outside::live(cx) && crate::inbox::used_before(&this.store) {
+            this.ensure_background_inbox(window, cx);
+        }
         if this.workspace.active.is_none() {
             cx.spawn(async move |this, cx| {
                 let _ = this.update_in(cx, |this, window, cx| {
