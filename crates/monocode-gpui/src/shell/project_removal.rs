@@ -191,9 +191,7 @@ impl Shell {
         for pane in panes {
             self.close_pane(pane, window, cx);
         }
-        self.workspace.remove_project_data(path);
-        self.appearances
-            .update(cx, |appearances, cx| appearances.remove(path, cx));
+        self.workspace.remove_from_rail(path);
         if self.workspace.project == path {
             let next = self
                 .workspace
@@ -209,5 +207,58 @@ impl Shell {
             }
             self.select_project(next, window, cx);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::shell::tests::window;
+    use gpui::TestAppContext;
+
+    #[gpui::test]
+    fn archiving_a_project_keeps_its_look_group_and_collapse_state(cx: &mut TestAppContext) {
+        let (window, _, _) = window(cx);
+        let path = "/work/another-project".to_owned();
+        window
+            .update(cx, |shell, w, cx| {
+                let mut appearance = shell.appearance(&path, cx);
+                appearance.name = "Side".into();
+                shell.save_project_appearance(path.clone(), appearance, cx);
+                shell.workspace.assign_project_rail_group(&path, Some("g"));
+                shell.workspace.collapsed.insert(path.clone());
+                shell.archive_project(&path, w, cx);
+                assert!(!shell.workspace.projects().contains(&path));
+                assert_eq!(shell.workspace.archived_projects(), [path.clone()]);
+                assert_eq!(shell.project_label(&path, cx), "Side");
+                assert_eq!(
+                    shell.workspace.project_rail_assignments().get(&path),
+                    Some(&"g".to_owned())
+                );
+                assert!(shell.workspace.collapsed.contains(&path));
+                shell.unarchive_project(&path, cx);
+                assert!(shell.workspace.projects().contains(&path));
+                assert_eq!(shell.project_label(&path, cx), "Side");
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn deleting_a_project_forgets_its_look_group_and_collapse_state(cx: &mut TestAppContext) {
+        let (window, _, _) = window(cx);
+        let path = "/work/another-project".to_owned();
+        window
+            .update(cx, |shell, w, cx| {
+                let mut appearance = shell.appearance(&path, cx);
+                appearance.name = "Side".into();
+                shell.save_project_appearance(path.clone(), appearance, cx);
+                shell.workspace.assign_project_rail_group(&path, Some("g"));
+                shell.workspace.collapsed.insert(path.clone());
+                shell.delete_project(&path, w, cx);
+                assert!(!shell.workspace.projects().contains(&path));
+                assert_ne!(shell.project_label(&path, cx), "Side");
+                assert!(shell.workspace.project_rail_assignments().get(&path).is_none());
+                assert!(!shell.workspace.collapsed.contains(&path));
+            })
+            .unwrap();
     }
 }

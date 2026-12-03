@@ -994,10 +994,13 @@ impl Workspace {
         self.archived_projects.retain(|p| p != path);
         self.archived_projects.insert(0, path.to_owned());
     }
-    pub fn remove_project_data(&mut self, path: &str) {
+    pub fn remove_from_rail(&mut self, path: &str) {
         self.projects.retain(|p| p != path);
-        self.archived_projects.retain(|p| p != path);
         self.project_rail_pinned.remove(path);
+    }
+    pub fn remove_project_data(&mut self, path: &str) {
+        self.remove_from_rail(path);
+        self.archived_projects.retain(|p| p != path);
         self.project_rail_assignments.remove(path);
         self.project_appearance.remove(path);
         self.project_focus.remove(path);
@@ -2444,6 +2447,93 @@ mod tests {
 
         ws.close(review);
         assert_workspace_invariants(&ws);
+    }
+
+    #[test]
+    fn workspace_invariants_hold_across_random_operation_sequences() {
+        let monos: Vec<_> = (0..2)
+            .map(|n| TitleTab::Mono {
+                id: format!("m{n}"),
+                project: "/work/p".into(),
+                worktree: "/work/p".into(),
+            })
+            .collect();
+        let edges = [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom];
+        for seed in 1..=300u64 {
+            let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            let mut next = move |bound: usize| {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                (rng % bound as u64) as usize
+            };
+            let mut ws = Workspace::default();
+            let mut log = Vec::new();
+            for _ in 0..80 {
+                let id = next(7) as i64 + 1;
+                let target = next(7) as i64 + 1;
+                let edge = edges[next(4)];
+                let mono = monos[next(2)].clone();
+                let step = next(15);
+                log.push((step, id, target));
+                match step {
+                    0 => ws.open(id),
+                    1 => ws.close(id),
+                    2 => {
+                        if ws.active != Some(id) {
+                            ws.split(id, SplitDir::Right)
+                        }
+                    }
+                    3 => ws.place(id, target, edge),
+                    4 => ws.place_tab(id, target, edge),
+                    5 => {
+                        let to = target + 10;
+                        if ws.tab_of(id).is_some() && ws.tab_of(to).is_none() {
+                            ws.swap_session(id, to);
+                            ws.open(to);
+                        }
+                    }
+                    6 => ws.detach(id, next(4)),
+                    7 => {
+                        ws.close_pane(id);
+                    }
+                    8 => {
+                        if let Some(tab) = ws.tab_of(id) {
+                            ws.remember_title_tab("/work/p".into(), TitleTab::Session(tab));
+                        }
+                    }
+                    9 => {
+                        ws.toggle_pin_tab(TitleTab::Session(id));
+                    }
+                    10 => {
+                        let visible: Vec<_> = ws.title_order().to_vec();
+                        ws.reorder_title_subset(&visible, &TitleTab::Session(id), next(5));
+                    }
+                    11 => {
+                        let closing = [TitleTab::Session(id), TitleTab::Session(target)]
+                            .into_iter()
+                            .collect();
+                        ws.close_title_tabs(&closing);
+                    }
+                    12 => {
+                        ws.place_mono(mono, target, edge);
+                    }
+                    13 => {
+                        ws.settle_mono_panes();
+                    }
+                    _ => {
+                        ws.remember_title_tab("/work/p".into(), mono);
+                    }
+                }
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    assert_workspace_invariants(&ws)
+                }))
+                .is_err()
+                {
+                    panic!("seed {seed} broke an invariant after (op, id, target) {log:?}");
+                }
+            }
+        }
     }
 
     #[test]
