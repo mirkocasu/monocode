@@ -40,9 +40,9 @@ pub(super) enum Placement {
 pub(super) struct Terminals {
     /// Live terminals of each project's dock.
     dock: HashMap<DockTerminalId, Entity<Terminal>>,
-    /// The project, app view and terminals the docks last showed, see
-    /// `sync_terminals`.
-    shown: Option<(String, bool, Vec<EntityId>)>,
+    /// The project, app view, terminals and drawn terminal the docks last
+    /// showed, see `sync_terminals`.
+    shown: Option<(String, bool, Vec<EntityId>, Option<EntityId>)>,
     /// Live shells of `workspace.terminal_panes`, spawned when first shown.
     panes: HashMap<i64, Entity<Terminal>>,
     /// A project's dock sliding open (toward 1) or shut (toward 0).
@@ -148,8 +148,8 @@ impl Shell {
     }
     fn spawn_terminal(&mut self, cwd: String, cx: &mut Context<Self>) -> Entity<Terminal> {
         let terminal = cx.new(|cx| Terminal::new(cwd, cx));
-        self.observations
-            .push(cx.subscribe(&terminal, |_, _, _: &TerminalEvent, cx| cx.notify()));
+        cx.subscribe(&terminal, |_, _, _: &TerminalEvent, cx| cx.notify())
+            .detach();
         terminal
     }
     /// A fresh shell in `cwd` as the last tab of `project`'s dock, which
@@ -541,12 +541,34 @@ impl Shell {
                 .terminal_panes()
                 .any(|(_, pane)| is_equal_or_inside(&pane.cwd, path))
     }
+    /// The dock terminal the window draws, if any: the active tab of an open
+    /// or sliding dock, or of the panel's Terminal tab.
+    fn terminal_on_screen(&self, cx: &App) -> Option<EntityId> {
+        if self.workspace_covered(cx) {
+            return None;
+        }
+        let project = &self.workspace.project;
+        let shown = if self.terminal_placement(cx) == Placement::Panel {
+            self.right_panel_shown(cx) && self.panel_terminal_shown(cx)
+        } else {
+            self.terminals
+                .slide
+                .as_ref()
+                .is_some_and(|(slid, _)| slid == project)
+                || self.workspace.dock(project).is_some_and(|dock| dock.open)
+        };
+        shown
+            .then(|| self.active_dock_terminal(project))
+            .flatten()
+            .map(|terminal| terminal.entity_id())
+    }
     /// Terminals show while their project's dock does; the dock's tabs of a
     /// restored project start their shells once it is shown.
     pub(super) fn sync_terminals(&mut self, cx: &mut Context<Self>) {
         let project = self.workspace.project.clone();
         // Touching a terminal redraws the window on its output, so they are
         // only touched when what they show changes.
+        let on_screen = self.terminal_on_screen(cx);
         let shown = (
             project.clone(),
             self.app_view_open(),
@@ -555,13 +577,18 @@ impl Shell {
                 .values()
                 .map(|terminal| terminal.entity_id())
                 .collect::<Vec<_>>(),
+            on_screen,
         );
         if self.terminals.shown.as_ref() != Some(&shown) {
             for (path, dock) in self.workspace.docks_iter() {
                 let shown = path == project && !self.app_view_open();
                 for entry in dock.entries() {
                     if let Some(terminal) = self.terminals.dock.get(&entry.id) {
-                        terminal.update(cx, |t, cx| t.set_visible(shown, cx));
+                        let drawn = on_screen == Some(terminal.entity_id());
+                        terminal.update(cx, |t, cx| {
+                            t.set_visible(shown, cx);
+                            t.set_on_screen(drawn, cx);
+                        });
                     }
                 }
             }
@@ -741,6 +768,38 @@ mod tests {
     }
 
     #[gpui::test]
+    fn the_panels_terminal_is_on_screen_only_while_its_tab_shows(cx: &mut TestAppContext) {
+        use crate::right_panel::RightTab;
+        let (window, _, _) = window(cx);
+        let terminal = window
+            .update(cx, |shell, w, cx| {
+                cx.set_reduce_motion(true);
+                shell.workspace.set_classic_layout(false);
+                shell.layout_changed(cx);
+                shell.workspace.preferences.set_terminal_placement("panel");
+                shell.toggle_terminal(w, cx);
+                shell.live_terminals()[0].clone()
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let on_screen = |cx: &mut TestAppContext| terminal.read_with(cx, |t, _| t.is_on_screen());
+        assert!(on_screen(cx));
+        let select = |tab: RightTab, cx: &mut TestAppContext| {
+            window
+                .update(cx, |shell, _, cx| {
+                    let panel = shell.right_panel.clone().unwrap();
+                    panel.update(cx, |panel, cx| panel.select(tab, cx));
+                })
+                .unwrap();
+            cx.run_until_parked();
+        };
+        select(RightTab::Files, cx);
+        assert!(!on_screen(cx), "another tab hides the shell");
+        select(RightTab::Terminal, cx);
+        assert!(on_screen(cx), "its own tab shows it again");
+    }
+
+    #[gpui::test]
     fn a_worktree_is_in_use_by_a_shell_in_any_placement(cx: &mut TestAppContext) {
         let (window, _, owner) = window(cx);
         cx.update(|cx| cx.set_reduce_motion(true));
@@ -872,6 +931,72 @@ mod tests {
             .unwrap();
         assert!(cx.debug_bounds("terminal-dock").is_none());
     }
+    #[gpui::test]
+    fn closed_terminals_leave_no_subscriptions_behind(cx: &mut TestAppContext) {
+        let (window, _, _) = window(cx);
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let cycle = |cx: &mut TestAppContext| {
+            window
+                .update(cx, |shell, w, cx| {
+                    shell.new_terminal(w, cx);
+                    let terminal = shell.live_terminals()[0].downgrade();
+                    shell.close_terminal(0, w, cx);
+                    terminal
+                })
+                .unwrap()
+        };
+        cycle(cx);
+        cx.run_until_parked();
+        let baseline = window
+            .update(cx, |shell, _, _| shell.observations.len())
+            .unwrap();
+        let closed = (0..10).map(|_| cycle(cx)).collect::<Vec<_>>();
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, _, _| {
+                assert_eq!(shell.observations.len(), baseline);
+            })
+            .unwrap();
+        assert!(closed.iter().all(|t| t.upgrade().is_none()));
+    }
+
+    #[gpui::test]
+    fn output_in_a_collapsed_dock_renders_no_frame_until_it_is_shown(cx: &mut TestAppContext) {
+        let (window, _, _) = window(cx);
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let terminal = window
+            .update(cx, |shell, w, cx| {
+                shell.new_terminal(w, cx);
+                let project = shell.workspace.project.clone();
+                shell.workspace.dock_set_open(&project, false);
+                cx.notify();
+                shell.live_terminals()[0].clone()
+            })
+            .unwrap();
+        frames(cx, 2);
+        let passes = |cx: &mut TestAppContext| {
+            window
+                .read_with(cx, |shell, _| shell.render_passes)
+                .unwrap()
+        };
+        cx.update(|_| {});
+        let before = passes(cx);
+        assert!(!terminal.read_with(cx, |t, _| t.is_on_screen()));
+        terminal.update(cx, |t, cx| t.output_arrived(cx));
+        cx.run_until_parked();
+        assert_eq!(passes(cx), before, "output nobody sees draws nothing");
+        window
+            .update(cx, |shell, w, cx| shell.toggle_dock(w, cx))
+            .unwrap();
+        frames(cx, 2);
+        cx.update(|_| {});
+        let shown = passes(cx);
+        assert!(shown > before, "showing the dock draws the latest output");
+        terminal.update(cx, |t, cx| t.output_arrived(cx));
+        cx.run_until_parked();
+        assert!(passes(cx) > shown, "a shown terminal still redraws");
+    }
+
     #[gpui::test]
     fn another_projects_terminal_output_does_not_redraw_the_window(cx: &mut TestAppContext) {
         let (window, _, _) = window(cx);

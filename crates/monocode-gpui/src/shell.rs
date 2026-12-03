@@ -422,6 +422,8 @@ pub(crate) struct Shell {
     sidebar_fitted_room: Option<(i32, bool)>,
     viewport_width: f32,
     viewport_height: f32,
+    /// Subscriptions that last as long as the window. What belongs to one
+    /// terminal or pane is detached instead and goes with its entity.
     observations: Vec<Subscription>,
     generation: Arc<AtomicU64>,
     latest_state: Arc<Mutex<String>>,
@@ -1500,6 +1502,8 @@ impl Shell {
                     PanelEvent::Reordered(order) => this.workspace.set_right_panel_tabs(order),
                 }
                 this.save(cx);
+                // The panel's tab decides whether its terminal is drawn.
+                cx.notify();
             }));
         self.observations.push(cx.subscribe_in(
             &changes,

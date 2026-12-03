@@ -150,6 +150,8 @@ pub(crate) struct Terminal {
     /// The link a plain click pressed; releasing on it opens it.
     pressed_link: Option<Link>,
     visible: bool,
+    /// Drawn this frame; output that nobody sees leaves the window alone.
+    on_screen: bool,
     _events: Task<()>,
     poll: schedule::JobId,
     /// A foreground lookup is still running.
@@ -361,6 +363,7 @@ impl Terminal {
             hover_link_stale: false,
             pressed_link: None,
             visible: true,
+            on_screen: true,
             _events: events,
             poll,
             looking: false,
@@ -372,7 +375,9 @@ impl Terminal {
         match event {
             TermEvent::Wakeup | TermEvent::MouseCursorDirty | TermEvent::CursorBlinkingChange => {
                 self.hover_link_stale = true;
-                cx.notify()
+                if self.on_screen {
+                    cx.notify()
+                }
             }
             TermEvent::PtyWrite(text) => self.write(text.into_bytes()),
             TermEvent::ColorRequest(index, format) => {
@@ -430,6 +435,25 @@ impl Terminal {
         if visible {
             schedule::wake(self.poll, cx);
         }
+    }
+    /// Whether the terminal is drawn. The grid keeps taking output while it
+    /// is not, and showing it again repaints once.
+    pub(crate) fn set_on_screen(&mut self, on_screen: bool, cx: &mut Context<Self>) {
+        if self.on_screen == on_screen {
+            return;
+        }
+        self.on_screen = on_screen;
+        if on_screen {
+            cx.notify();
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn output_arrived(&mut self, cx: &mut Context<Self>) {
+        self.on_event(TermEvent::Wakeup, cx);
+    }
+    #[cfg(test)]
+    pub(crate) fn is_on_screen(&self) -> bool {
+        self.on_screen
     }
     #[cfg(test)]
     pub(crate) fn is_visible(&self) -> bool {
