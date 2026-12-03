@@ -1049,9 +1049,9 @@ impl Monos {
                     }
                     let (role, text) = report
                         .strip_prefix("mono-card:")
-                        .map(|s| ("mono-card", s.to_string()))
-                        .unwrap_or_else(|| ("assistant", report.clone()));
-                    let body = (role == "assistant").then(|| {
+                        .map(|s| (RowRole::MonoCard, s.to_string()))
+                        .unwrap_or_else(|| (RowRole::Assistant, report.clone()));
+                    let body = (role == RowRole::Assistant).then(|| {
                         text.strip_prefix("**Habit report**")
                             .unwrap_or(&text)
                             .trim()

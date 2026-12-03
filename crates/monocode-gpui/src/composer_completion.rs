@@ -32,14 +32,14 @@ pub(crate) fn bind(cx: &mut App) {
         KeyBinding::new("escape", Dismiss, Some("Completion")),
     ]);
 }
-pub(crate) struct ModePicked(pub &'static str);
+pub(crate) struct ModePicked(pub Builtin);
 #[derive(Clone)]
 struct Choice {
     label: String,
     detail: String,
     insertion: String,
-    builtin: Option<&'static str>,
-    mode: Option<&'static str>,
+    builtin: Option<Builtin>,
+    mode: Option<Builtin>,
     file: bool,
     server: Option<monocode_core::mcp::McpConnection>,
 }
@@ -55,9 +55,64 @@ enum Glyph {
     Plain,
 }
 
-/// One of the composer's own slash commands.
-struct Builtin {
-    name: &'static str,
+/// The composer's own slash commands.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(crate) enum Builtin {
+    Draft,
+    Orchestrator,
+    Operator,
+    Plan,
+    Btw,
+    Compact,
+    AddToFolder,
+    Mcp,
+    Stage,
+    Commit,
+    Visualize,
+}
+
+impl Builtin {
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Draft => "draft",
+            Self::Orchestrator => "orchestrator",
+            Self::Operator => "operator",
+            Self::Plan => "plan",
+            Self::Btw => "btw",
+            Self::Compact => "compact",
+            Self::AddToFolder => "add-to-folder",
+            Self::Mcp => "mcp",
+            Self::Stage => "stage",
+            Self::Commit => "commit",
+            Self::Visualize => "visualize",
+        }
+    }
+
+    /// What follows the command when `text` starts with it.
+    pub(crate) fn consume(self, text: &str) -> Option<&str> {
+        monocode_core::composer::consume_command(text, self.name())
+    }
+
+    /// Whether `text` is the command alone.
+    pub(crate) fn is_typed(self, text: &str) -> bool {
+        text.eq_ignore_ascii_case(&format!("/{}", self.name()))
+    }
+
+    /// The composer mode picking this command turns on.
+    pub(crate) fn mode(self) -> Option<input::Command> {
+        match self {
+            Self::Draft => Some(input::Command::Draft),
+            Self::Orchestrator => Some(input::Command::Orchestrator),
+            Self::Operator => Some(input::Command::Operator),
+            Self::Plan => Some(input::Command::Plan),
+            _ => None,
+        }
+    }
+}
+
+/// How one built-in appears in the slash menu.
+struct Entry {
+    id: Builtin,
     label: &'static str,
     detail: &'static str,
     /// Picking it emits [`ModePicked`] rather than only inserting `/name`.
@@ -71,9 +126,9 @@ struct Builtin {
     glyph: Glyph,
 }
 
-const fn builtin(name: &'static str, label: &'static str, detail: &'static str) -> Builtin {
-    Builtin {
-        name,
+const fn entry(id: Builtin, label: &'static str, detail: &'static str) -> Entry {
+    Entry {
+        id,
         label,
         detail,
         mode: false,
@@ -85,90 +140,94 @@ const fn builtin(name: &'static str, label: &'static str, detail: &'static str) 
 }
 
 /// In the bare slash menu's order.
-const BUILTINS: &[Builtin] = &[
-    Builtin {
+const BUILTINS: &[Entry] = &[
+    Entry {
         mode: true,
         known: false,
         glyph: Glyph::Mode(input::Command::Draft),
-        ..builtin(
-            "draft",
+        ..entry(
+            Builtin::Draft,
             "Draft",
             "Save this message without starting the agent",
         )
     },
-    Builtin {
+    Entry {
         mode: true,
         glyph: Glyph::Mode(input::Command::Orchestrator),
-        ..builtin(
-            "orchestrator",
+        ..entry(
+            Builtin::Orchestrator,
             "Orchestrator",
             "Plan and coordinate agent work",
         )
     },
-    Builtin {
+    Entry {
         mode: true,
         glyph: Glyph::Mode(input::Command::Operator),
-        ..builtin(
-            "operator",
+        ..entry(
+            Builtin::Operator,
             "Operator",
             "Give this thread access to MonoCode",
         )
     },
-    Builtin {
+    Entry {
         mode: true,
         glyph: Glyph::Mode(input::Command::Plan),
-        ..builtin("plan", "Plan mode", "Review a plan before building")
+        ..entry(Builtin::Plan, "Plan mode", "Review a plan before building")
     },
-    Builtin {
+    Entry {
         glyph: Glyph::Tinted("command-btw", 0x99f6e4, 0x0f766e),
-        ..builtin(
-            "btw",
+        ..entry(
+            Builtin::Btw,
             "Side question",
             "Ask a read-only side question about the current turn",
         )
     },
-    Builtin {
+    Entry {
         glyph: Glyph::Tinted("command-compact", 0xc4b5fd, 0x6d28d9),
-        ..builtin(
-            "compact",
+        ..entry(
+            Builtin::Compact,
             "Compact context",
             "Summarize older conversation context to free space",
         )
     },
-    Builtin {
+    Entry {
         mode: true,
         known: false,
-        ..builtin(
-            "add-to-folder",
+        ..entry(
+            Builtin::AddToFolder,
             "Add to folder",
             "Place this session in an existing or new sidebar folder",
         )
     },
-    Builtin {
+    Entry {
         mode: true,
-        ..builtin("mcp", "MCP server", "Find an MCP server for this message")
+        ..entry(
+            Builtin::Mcp,
+            "MCP server",
+            "Find an MCP server for this message",
+        )
     },
-    Builtin {
+    Entry {
         reserved: false,
         yields: true,
         glyph: Glyph::Git(GitAction::Stage, 0xbbf7d0, 0x15803d),
-        ..builtin("stage", "Stage", "Stage only this session's changes")
+        ..entry(Builtin::Stage, "Stage", "Stage only this session's changes")
     },
-    Builtin {
+    Entry {
         reserved: false,
         yields: true,
         glyph: Glyph::Git(GitAction::Commit, 0xfed7aa, 0xc2410c),
-        ..builtin(
-            "commit",
+        ..entry(
+            Builtin::Commit,
             "Commit",
             "Stage and commit this session's changes",
         )
     },
-    Builtin {
+    Entry {
         reserved: false,
         glyph: Glyph::Accent("command-visualize"),
-        ..builtin(
-            "visualize",
+        ..entry(
+            Builtin::Visualize,
             "Visualize",
             "Create an inline visual of this topic or a specific request",
         )
@@ -180,7 +239,7 @@ fn known_builtins() -> impl Iterator<Item = String> {
     BUILTINS
         .iter()
         .filter(|builtin| builtin.known)
-        .map(|builtin| format!("/{}", builtin.name))
+        .map(|builtin| format!("/{}", builtin.id.name()))
 }
 
 /// Skill names the menu leaves out: built-ins and the app's own name.
@@ -188,14 +247,14 @@ fn reserved_name(name: &str) -> bool {
     matches!(name, "mono" | "monocode")
         || BUILTINS
             .iter()
-            .any(|builtin| builtin.reserved && builtin.name == name)
+            .any(|builtin| builtin.reserved && builtin.id.name() == name)
 }
 
 impl Choice {
     fn icon(&self) -> (&'static str, gpui::Hsla) {
         let glyph = BUILTINS
             .iter()
-            .find(|builtin| Some(builtin.name) == self.builtin)
+            .find(|builtin| Some(builtin.id) == self.builtin)
             .map_or(Glyph::Plain, |builtin| builtin.glyph);
         let (path, dark, light) = match glyph {
             Glyph::Mode(command) => return (command.icon(), command.color()),
@@ -530,7 +589,10 @@ impl Completion {
         // An empty caret token closes the picker and clears an earlier Escape
         // dismissal, so deleting and retyping the same command can reopen it.
         self.dismissed = None;
-        let close_mcp = self.mcp_open && token.as_ref().is_none_or(|token| token.query != "mcp");
+        let close_mcp = self.mcp_open
+            && token
+                .as_ref()
+                .is_none_or(|token| token.query != Builtin::Mcp.name());
         if close_mcp {
             self.mcp_open = false;
         }
@@ -826,14 +888,15 @@ impl Completion {
             let fq = search::FuzzyQuery::new(&token.query);
             let mut choices = Vec::new();
             for (order, builtin) in BUILTINS.iter().enumerate() {
-                let id = builtin.name;
-                if builtin.yields && self.has_user_command(id) {
+                let id = builtin.id;
+                let name = id.name();
+                if builtin.yields && self.has_user_command(name) {
                     continue;
                 }
-                if id == "btw" && !crate::conversation::btw_supported(self.provider) {
+                if id == Builtin::Btw && !crate::conversation::btw_supported(self.provider) {
                     continue;
                 }
-                if let Some(score) = fq.score(&format!("{id} {}", builtin.label)) {
+                if let Some(score) = fq.score(&format!("{name} {}", builtin.label)) {
                     // Only the bare slash menu uses the fixed command order.
                     let priority = if token.query.is_empty() {
                         100 - order as i64
@@ -845,7 +908,7 @@ impl Completion {
                         Choice {
                             label: builtin.label.into(),
                             detail: builtin.detail.into(),
-                            insertion: format!("/{id}"),
+                            insertion: format!("/{name}"),
                             builtin: Some(id),
                             mode: builtin.mode.then_some(id),
                             file: false,
@@ -951,7 +1014,7 @@ impl Completion {
             self.mcp_open = false;
             return;
         }
-        if choice.mode == Some("mcp") {
+        if choice.mode == Some(Builtin::Mcp) {
             self.token = Some(token);
             self.mcp_open = true;
             if !self.loading {
@@ -981,7 +1044,7 @@ impl Completion {
             format!("{token} ")
         } else {
             match choice.mode {
-                Some(mode) => format!("/{mode} "),
+                Some(mode) => format!("/{} ", mode.name()),
                 None => format!("{} ", choice.insertion),
             }
         };
@@ -1240,13 +1303,40 @@ mod tests {
         for mode in input::Command::ALL {
             let builtin = BUILTINS
                 .iter()
-                .find(|builtin| builtin.name == mode.name())
+                .find(|builtin| builtin.id.name() == mode.name())
                 .unwrap();
             assert!(builtin.mode && builtin.reserved);
+            assert_eq!(builtin.id.mode(), Some(mode));
             assert!(matches!(builtin.glyph, Glyph::Mode(m) if m == mode));
         }
-        let names: std::collections::HashSet<_> = BUILTINS.iter().map(|b| b.name).collect();
+        for builtin in BUILTINS {
+            assert_eq!(
+                builtin.id.mode().is_some(),
+                input::Command::from_name(builtin.id.name()).is_some()
+            );
+        }
+        let names: std::collections::HashSet<_> = BUILTINS.iter().map(|b| b.id).collect();
         assert_eq!(names.len(), BUILTINS.len());
+    }
+    #[test]
+    fn a_builtin_reads_its_own_command_from_typed_text() {
+        assert_eq!(Builtin::Btw.consume("  /BTW  why"), Some("why"));
+        assert_eq!(Builtin::Btw.consume("/btwx why"), None);
+        assert_eq!(Builtin::Visualize.consume("/visualize"), Some(""));
+        assert_eq!(
+            Builtin::AddToFolder.consume("/add-to-folder  Work"),
+            Some("Work")
+        );
+        assert_eq!(Builtin::Draft.consume("/drafts"), None);
+        assert!(Builtin::Compact.is_typed("/Compact"));
+        assert!(!Builtin::Compact.is_typed("/compact now"));
+        assert!(Builtin::Mcp.is_typed("/mcp"));
+        for builtin in BUILTINS {
+            assert_eq!(
+                builtin.id.consume(&format!("/{} x", builtin.id.name())),
+                Some("x")
+            );
+        }
     }
     use gpui::{TestAppContext, WindowHandle};
     fn window(cx: &mut TestAppContext) -> WindowHandle<Completion> {

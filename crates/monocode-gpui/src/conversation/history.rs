@@ -242,7 +242,10 @@ mod tests {
             assert_eq!(chat.composer.input().read(cx).text(), "Unsent draft");
             assert_eq!(chat.turn.history_actions_len_for_test(), 1);
             assert!(!chat.ready_for_external(cx));
-            assert!(chat.mono_post("assistant", "Report".into(), cx).is_err());
+            assert!(
+                chat.mono_post(RowRole::Assistant, "Report".into(), cx)
+                    .is_err()
+            );
             assert!(chat.transcript.read(cx).source_rows().is_empty());
             // Replace the launch intent with observable, provider-free work to
             // verify FIFO actions cannot run against the empty suspended view.

@@ -1,6 +1,6 @@
 //! A paired phone's view of and commands for this chat, through the same paths
 //! the composer and its pickers use.
-use super::{Conversation, SessionChanged};
+use super::{Conversation, SessionChanged, readiness::Blocker};
 use crate::{
     notifications::approvals::InputKind,
     pickers::{ModelPicked, remember_model},
@@ -38,10 +38,10 @@ impl Conversation {
                 model: self.composer.model(),
                 settings: &self.settings,
                 receipts: self.turn.receipts(),
-                busy: self.turn.busy()
-                    || self.turn.stopping()
-                    || self.accounts.is_switching()
-                    || self.needs_history_restore(),
+                busy: self.blocked_by(
+                    &[Blocker::Busy, Blocker::Stopping, Blocker::AccountSwitch],
+                    cx,
+                ) || self.needs_history_restore(),
                 remote: self.is_remote(),
             },
             limit.as_ref(),
@@ -549,6 +549,37 @@ mod usage_tests {
                 assert_eq!(state["canResume"], !limit.waiting(now));
             }
         }
+    }
+
+    #[gpui::test]
+    fn mobile_usage_cannot_resume_while_the_chat_is_busy_stopping_switching_or_restoring(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let store = Database::new(
+            monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap(),
+        );
+        let summary = locked(&store).unwrap().create("codex", "/fixture").unwrap();
+        let view = cx.new(|cx| Conversation::new(summary, store, cx));
+        cx.run_until_parked();
+        view.update(cx, |v, cx| {
+            v.turn.set_loaded(true);
+            v.settings.usage_limit = Some(Limit::default());
+            assert_eq!(v.mobile_usage_limit(cx)["canResume"], true);
+            v.turn.set_busy(true);
+            assert_eq!(v.mobile_usage_limit(cx)["canResume"], false);
+            v.turn.set_busy(false);
+            v.turn.set_stopping(true);
+            assert_eq!(v.mobile_usage_limit(cx)["canResume"], false);
+            v.turn.set_stopping(false);
+            v.accounts.set_switching_for_test(true);
+            assert_eq!(v.mobile_usage_limit(cx)["canResume"], false);
+            v.accounts.set_switching_for_test(false);
+            v.turn.set_loaded(false);
+            v.summary.has_messages = true;
+            assert_eq!(v.mobile_usage_limit(cx)["canResume"], false);
+            v.turn.set_loaded(true);
+            assert_eq!(v.mobile_usage_limit(cx)["canResume"], true);
+        });
     }
 
     #[gpui::test]
