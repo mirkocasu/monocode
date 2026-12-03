@@ -268,7 +268,7 @@ impl TranscriptView {
             *value = value.take().and_then(|(row, rest)| Some((f(row)?, rest)));
         }
         self.visuals.rekey(|&row| f(row));
-        self.fence_highlights.shift(f);
+        self.fence_highlights.shift(&|id| id.renumbered(f));
         self.indexed.renumber(f);
         self.tool_details.renumber(f);
         self.agent_panels.renumber(f);

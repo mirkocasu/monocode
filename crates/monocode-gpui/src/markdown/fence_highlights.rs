@@ -1,17 +1,15 @@
-//! Syntax colours of the code fences in a transcript. A fence is known by
+//! Syntax colours of the code fences in a transcript or a page. A fence is known by
 //! where it sits, not by its code, so a fence that streams in keeps one slot
 //! while its code grows: its old colours stay on screen until newer ones are
 //! ready, and a result that is out of date never pushes settled fences out.
-use super::RowKey;
-use crate::{markdown::Fence, syntax::HighlightedDocument};
-use gpui::SharedString;
+use super::Fence;
+use crate::syntax::{HighlightRequest, HighlightedDocument, Syntax};
+use gpui::{App, SharedString, Task};
 use std::{
     collections::{HashMap, VecDeque},
+    hash::Hash,
     sync::Arc,
 };
-
-/// A fence's row key, less the chunk it is shown in.
-pub(super) type FenceId = RowKey;
 
 const MAX_ENTRIES: usize = crate::memory_policy::FENCE_ITEMS;
 const MAX_BYTES: usize = crate::memory_policy::FENCE_BYTES;
@@ -25,16 +23,16 @@ struct Ready {
     bytes: usize,
 }
 
-#[derive(Default)]
-pub(super) struct FenceHighlights {
-    ready: HashMap<FenceId, Ready>,
-    order: VecDeque<FenceId>,
+/// `Id` is a fence's row key, less the chunk it is shown in.
+pub(crate) struct FenceHighlights<Id> {
+    ready: HashMap<Id, Ready>,
+    order: VecDeque<Id>,
     bytes: usize,
     /// The latest version of each fence waiting for its turn.
-    wanted: HashMap<FenceId, Arc<Fence>>,
-    queue: VecDeque<FenceId>,
+    wanted: HashMap<Id, Arc<Fence>>,
+    queue: VecDeque<Id>,
     /// The fence being highlighted; its id is gone when its row was dropped.
-    running: Option<(Option<FenceId>, Arc<Fence>)>,
+    running: Option<(Option<Id>, Arc<Fence>)>,
 }
 
 impl Ready {
@@ -45,22 +43,35 @@ impl Ready {
     }
 }
 
-impl FenceHighlights {
+impl<Id> Default for FenceHighlights<Id> {
+    fn default() -> Self {
+        Self {
+            ready: HashMap::new(),
+            order: VecDeque::new(),
+            bytes: 0,
+            wanted: HashMap::new(),
+            queue: VecDeque::new(),
+            running: None,
+        }
+    }
+}
+
+impl<Id: Copy + Eq + Hash> FenceHighlights<Id> {
     #[cfg(test)]
-    pub(super) fn asked(&self) -> usize {
+    pub(crate) fn asked(&self) -> usize {
         self.queue.len() + usize::from(self.running.is_some()) + self.ready.len()
     }
 
     /// The colours for `fence`: the ones made for exactly its code, or for an
     /// earlier part of it while its latest code is being highlighted.
-    pub(super) fn get(&self, id: FenceId, fence: &Fence) -> Option<&HighlightedDocument> {
+    pub(crate) fn get(&self, id: Id, fence: &Fence) -> Option<&HighlightedDocument> {
         let ready = self.ready.get(&id)?;
         ready.fits(fence).then_some(ready.doc.as_deref()).flatten()
     }
 
     /// Asks for `fence` to be highlighted unless it already is, or is being.
     /// A newer version of a fence that is waiting replaces the older one.
-    pub(super) fn want(&mut self, id: FenceId, fence: &Arc<Fence>) {
+    pub(crate) fn want(&mut self, id: Id, fence: &Arc<Fence>) {
         if self
             .ready
             .get(&id)
@@ -81,7 +92,7 @@ impl FenceHighlights {
     }
 
     /// The next fence to highlight, once the previous one has finished.
-    pub(super) fn start(&mut self) -> Option<Arc<Fence>> {
+    pub(crate) fn start(&mut self) -> Option<Arc<Fence>> {
         if self.running.is_some() {
             return None;
         }
@@ -93,7 +104,7 @@ impl FenceHighlights {
 
     /// Takes the result of the fence that `start` returned. It is kept unless
     /// the fence has since changed in a way that makes it wrong.
-    pub(super) fn finish(&mut self, doc: Option<Arc<HighlightedDocument>>) {
+    pub(crate) fn finish(&mut self, doc: Option<Arc<HighlightedDocument>>) {
         let Some((Some(id), fence)) = self.running.take() else {
             return;
         };
@@ -128,17 +139,16 @@ impl FenceHighlights {
         );
     }
 
-    pub(super) fn bytes(&self) -> usize {
+    pub(crate) fn bytes(&self) -> usize {
         self.bytes
     }
 
-    pub(super) fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         *self = Self::default();
     }
 
-    /// Follows the rows to their new numbers; `None` drops a row's fences.
-    pub(super) fn shift(&mut self, f: &dyn Fn(usize) -> Option<usize>) {
-        let id = |fence: FenceId| fence.renumbered(f);
+    /// Follows the rows to their new ids; `None` drops a row's fences.
+    pub(crate) fn shift(&mut self, id: &dyn Fn(Id) -> Option<Id>) {
         let mut dropped = 0;
         self.ready = std::mem::take(&mut self.ready)
             .into_iter()
@@ -169,10 +179,28 @@ impl FenceHighlights {
     }
 }
 
+/// Highlights `fence` on the background executor.
+pub(crate) fn highlight_task(cx: &App, fence: &Fence) -> Task<Option<Arc<HighlightedDocument>>> {
+    let code = fence.code.to_string();
+    let syntax = Syntax::for_fence(&fence.language);
+    cx.background_executor().spawn(async move {
+        crate::syntax::highlight(HighlightRequest {
+            source: &code,
+            syntax: &syntax,
+        })
+        .ok()
+        .map(Arc::new)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::syntax::{HighlightRequest, Syntax, highlight};
+
+    fn prose(row: usize, n: usize) -> (usize, usize) {
+        (row, n)
+    }
 
     fn fence(code: &str) -> Arc<Fence> {
         Arc::new(Fence::new("rust", code))
@@ -187,7 +215,7 @@ mod tests {
         .map(Arc::new)
     }
 
-    fn run(highlights: &mut FenceHighlights) -> Option<Arc<Fence>> {
+    fn run(highlights: &mut FenceHighlights<(usize, usize)>) -> Option<Arc<Fence>> {
         let job = highlights.start()?;
         highlights.finish(highlighted(&job));
         Some(job)
@@ -195,7 +223,7 @@ mod tests {
 
     #[test]
     fn a_growing_fence_is_highlighted_once_per_burst_of_deltas() {
-        let id = RowKey::prose(1, 0);
+        let id = prose(1, 0);
         let mut highlights = FenceHighlights::default();
         highlights.want(id, &fence("fn a() {}\n"));
         let first = highlights.start().unwrap();
@@ -222,13 +250,13 @@ mod tests {
     fn results_of_a_growing_fence_do_not_evict_settled_fences() {
         let mut highlights = FenceHighlights::default();
         let settled: Vec<_> = (0..MAX_ENTRIES - 1)
-            .map(|n| (RowKey::prose(0, n), fence(&format!("let n = {n};\n"))))
+            .map(|n| (prose(0, n), fence(&format!("let n = {n};\n"))))
             .collect();
         for (id, fence) in &settled {
             highlights.want(*id, fence);
             run(&mut highlights);
         }
-        let growing = RowKey::prose(9, 0);
+        let growing = prose(9, 0);
         for tail in 0..40 {
             highlights.want(
                 growing,
@@ -243,7 +271,7 @@ mod tests {
 
     #[test]
     fn a_result_for_code_that_was_replaced_is_dropped() {
-        let id = RowKey::prose(2, 0);
+        let id = prose(2, 0);
         let mut highlights = FenceHighlights::default();
         highlights.want(id, &fence("let a = 1;\n"));
         let job = highlights.start().unwrap();
@@ -259,22 +287,22 @@ mod tests {
     fn fences_keep_their_colours_when_older_rows_are_put_above_them() {
         let mut highlights = FenceHighlights::default();
         let settled = fence("let a = 1;\n");
-        highlights.want(RowKey::prose(5, 0), &settled);
+        highlights.want(prose(5, 0), &settled);
         run(&mut highlights);
         let streaming = fence("let b = 2;\n");
-        highlights.want(RowKey::prose(5, 1), &streaming);
+        highlights.want(prose(5, 1), &streaming);
         let job = highlights.start().unwrap();
-        highlights.want(RowKey::prose(6, 0), &fence("let c = 3;\n"));
+        highlights.want(prose(6, 0), &fence("let c = 3;\n"));
 
-        highlights.shift(&|row| Some(row + 3));
+        highlights.shift(&|(row, n)| Some((row + 3, n)));
         highlights.finish(highlighted(&job));
-        assert!(highlights.get(RowKey::prose(8, 0), &settled).is_some());
-        assert!(highlights.get(RowKey::prose(8, 1), &streaming).is_some());
-        assert!(highlights.get(RowKey::prose(5, 0), &settled).is_none());
+        assert!(highlights.get(prose(8, 0), &settled).is_some());
+        assert!(highlights.get(prose(8, 1), &streaming).is_some());
+        assert!(highlights.get(prose(5, 0), &settled).is_none());
         let job = highlights.start().unwrap();
         assert_eq!(job.code.as_ref(), "let c = 3;\n", "the queue moved too");
 
-        highlights.shift(&|row| row.checked_sub(10));
+        highlights.shift(&|(row, n)| Some((row.checked_sub(10)?, n)));
         highlights.finish(highlighted(&job));
         assert!(highlights.ready.is_empty() && highlights.order.is_empty());
         assert_eq!(highlights.bytes(), 0);
@@ -282,7 +310,7 @@ mod tests {
 
     #[test]
     fn colours_of_another_language_are_not_borrowed() {
-        let id = RowKey::prose(7, 0);
+        let id = prose(7, 0);
         let mut highlights = FenceHighlights::default();
         highlights.want(id, &fence("x = 1\n"));
         run(&mut highlights);
@@ -299,17 +327,33 @@ mod tests {
     }
 
     #[test]
+    fn settled_colours_stay_within_the_byte_budget() {
+        let mut highlights = FenceHighlights::default();
+        let code = "let a = 1;\n".repeat(3_000);
+        assert!(code.len() * 30 > MAX_BYTES);
+        for n in 0..30 {
+            highlights.want(prose(10, n), &fence(&format!("{code}let n = {n};\n")));
+            run(&mut highlights);
+            assert!(highlights.bytes() <= MAX_BYTES);
+        }
+        assert!(
+            highlights.ready.len() < 30,
+            "the oldest colours were evicted"
+        );
+    }
+
+    #[test]
     fn the_queue_is_bounded_and_oversized_fences_keep_no_colours() {
         let mut highlights = FenceHighlights::default();
         for n in 0..MAX_QUEUED + 4 {
-            highlights.want(RowKey::prose(3, n), &fence(&format!("let n = {n};\n")));
+            highlights.want(prose(3, n), &fence(&format!("let n = {n};\n")));
         }
         assert_eq!(highlights.queue.len(), MAX_QUEUED);
         let big = fence(&"let a = 1;\n".repeat(60_000));
         let mut highlights = FenceHighlights::default();
-        highlights.want(RowKey::prose(4, 0), &big);
+        highlights.want(prose(4, 0), &big);
         run(&mut highlights);
         assert_eq!(highlights.bytes(), 0);
-        assert!(highlights.get(RowKey::prose(4, 0), &big).is_none());
+        assert!(highlights.get(prose(4, 0), &big).is_none());
     }
 }

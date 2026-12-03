@@ -4,7 +4,6 @@ pub(crate) mod projection;
 pub(crate) use cards::{CardAction, Cards};
 pub(crate) mod dates;
 mod drafts;
-mod fence_highlights;
 #[cfg(test)]
 mod follow_tests;
 pub(crate) mod git_turns;
@@ -40,7 +39,6 @@ pub(crate) use visuals::placements;
 
 use crate::markdown_model::MarkdownParser;
 use crate::popover::{Anchor, Side, popover};
-use crate::syntax::{HighlightRequest, Syntax};
 use crate::ui::icon;
 use crate::ui::{AnchorSlot, Feedback};
 use crate::{conversation::ResponseRequest, response_actions};
@@ -889,7 +887,7 @@ pub(crate) struct TranscriptView {
     /// Finished replies fold their work under "worked for".
     fold_work: bool,
     search_match: Option<(usize, String)>,
-    fence_highlights: fence_highlights::FenceHighlights,
+    fence_highlights: markdown::FenceHighlights<RowKey>,
     highlight_epoch: u64,
     /// Advances when the loaded rows are replaced or released, so a page of
     /// older turns read for the previous rows is dropped.
@@ -4621,16 +4619,7 @@ impl TranscriptView {
             return;
         };
         let epoch = self.highlight_epoch;
-        let code = fence.code.to_string();
-        let syntax = Syntax::for_fence(&fence.language);
-        let task = cx.background_executor().spawn(async move {
-            crate::syntax::highlight(HighlightRequest {
-                source: &code,
-                syntax: &syntax,
-            })
-            .ok()
-            .map(Arc::new)
-        });
+        let task = markdown::highlight_task(cx, &fence);
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
