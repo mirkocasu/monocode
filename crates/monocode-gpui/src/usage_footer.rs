@@ -70,7 +70,7 @@ impl UsageFooter {
             self.kind = kind;
             self.key = key.clone();
             self.open = false;
-            self.show_accounts = false;
+            self.hide_accounts(cx);
             self.confirm_reset = None;
             self._ui_observation = None;
             if let Some(center) = crate::accounts::ui(cx) {
@@ -116,6 +116,7 @@ impl UsageFooter {
                 cx.notify();
             }
         });
+        cx.on_release(|this, cx| this.hide_accounts(cx)).detach();
         let mut this = Self {
             kind,
             key,
@@ -141,6 +142,13 @@ impl UsageFooter {
         };
         this.refresh(false, cx);
         this
+    }
+    fn hide_accounts(&mut self, cx: &mut App) {
+        if std::mem::take(&mut self.show_accounts)
+            && let Some(center) = crate::accounts::ui(cx)
+        {
+            center.update(cx, |center, cx| center.close_picker(cx));
+        }
     }
     fn show_remaining(&self, cx: &App) -> bool {
         display_preferences(cx).1
@@ -190,7 +198,7 @@ impl UsageFooter {
         } else {
             self.previous_focus = window.focused(cx).filter(|f| *f != self.trigger);
             self.open = true;
-            self.show_accounts = false;
+            self.hide_accounts(cx);
             self._ui_observation =
                 crate::accounts::ui(cx).map(|ui| cx.observe(&ui, |_, _, cx| cx.notify()));
             if let Some(center) = crate::accounts::ui(cx) {
@@ -213,6 +221,7 @@ impl UsageFooter {
             return;
         }
         self.open = false;
+        self.hide_accounts(cx);
         self.confirm_reset = None;
         self._ui_observation = None;
         if let Some(center) = crate::accounts::ui(cx) {
@@ -290,7 +299,7 @@ impl UsageFooter {
                     },
                     move |window, cx| {
                         let _ = weak_back.update(cx, |this, cx| {
-                            this.show_accounts = false;
+                            this.hide_accounts(cx);
                             window.focus(&this.details, cx);
                             cx.notify();
                         });
@@ -1025,9 +1034,14 @@ mod tests {
                 assert!(footer.show_accounts);
             })
             .unwrap();
+        assert!(ui.read_with(cx, |ui, cx| ui.modal_open(cx)));
         cx.refresh().unwrap();
         cx.simulate_keystrokes(window.into(), "escape");
         cx.run_until_parked();
+        assert!(
+            !ui.read_with(cx, |ui, cx| ui.modal_open(cx)),
+            "dismissing the popover closes the picker"
+        );
         window
             .update(cx, |footer, window, cx| {
                 assert!(!footer.open);

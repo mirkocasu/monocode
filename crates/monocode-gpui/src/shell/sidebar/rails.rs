@@ -346,8 +346,7 @@ impl Shell {
             return div().into_any_element();
         };
         let selected = self.selected_sessions.contains(&id);
-        let active =
-            self.workspace.active == Some(id) && !self.mono_active(cx) && !self.app_view_open();
+        let active = self.workspace.active == Some(id) && self.session_nav_current(cx);
         let draft = session.has_saved_draft();
         let approval = session.needs_approval();
         let orchestration = matches!(rail, Some((Rail::Agents(_), true)));
@@ -355,9 +354,7 @@ impl Shell {
         let started_in_view = match rail {
             Some((Rail::Started(children), _)) => children.iter().any(|child| {
                 self.selected_sessions.contains(child)
-                    || (self.workspace.active == Some(*child)
-                        && !self.mono_active(cx)
-                        && !self.app_view_open())
+                    || (self.workspace.active == Some(*child) && self.session_nav_current(cx))
             }),
             _ => false,
         };

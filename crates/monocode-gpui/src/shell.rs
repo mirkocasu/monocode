@@ -4234,7 +4234,7 @@ impl Shell {
                 this.toggle_secondary_sidebar(window, cx)
             }))
             .on_action(cx.listener(|this, _: &SearchFiles, window, cx| {
-                if this.app_view_open() || this.settings.is_some() || this.mono_active(cx) {
+                if this.file_search_blocked(cx) {
                     return;
                 }
                 this.close_app_search(window, cx);

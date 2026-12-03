@@ -381,7 +381,7 @@ impl Shell {
         self.settle_mono_panes(window, cx);
         self.history
             .prune(&self.workspace.open_sessions(), self.workspace.active);
-        if self.workspace.active.is_none() && !self.mono_active(cx) && !self.app_view_open() {
+        if self.workspace.active.is_none() && self.session_nav_current(cx) {
             self.focus_active(window, cx);
         }
         self.reconcile_navigation(cx);

@@ -29,6 +29,9 @@ pub(crate) use file_actions::reveal;
 pub(crate) mod limits;
 mod media;
 #[cfg(test)]
+pub(crate) use media::is_covered;
+pub(crate) use media::set_covered;
+#[cfg(test)]
 #[path = "file_editor/tests.rs"]
 mod parity_tests;
 mod search;
