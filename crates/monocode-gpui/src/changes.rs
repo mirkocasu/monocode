@@ -2,6 +2,7 @@
 //! actions, the commit box, sync and pull-request actions, and the staged
 //! and unstaged files as a list or a tree. Every Git call runs off-thread,
 //! one mutation at a time per checkout.
+use crate::fs_watch::Touched;
 use crate::git_actions::{
     HarnessChoice, confirm, create_pr_blocking, discard_question, fail, generate_commit_message,
     pick_text_harness,
@@ -76,6 +77,29 @@ enum FileAction {
     Stage,
     Unstage,
     Discard,
+}
+/// A push or a pull request moved remote refs only.
+const REFS: Touched = Touched {
+    entries: false,
+    content: false,
+    index: false,
+    refs: true,
+};
+impl FileAction {
+    /// What the action did to the checkout, so views reread only what they show.
+    fn touched(self) -> Touched {
+        match self {
+            Self::Stage | Self::Unstage => Touched {
+                index: true,
+                ..Default::default()
+            },
+            Self::Discard => Touched {
+                entries: true,
+                content: true,
+                ..Default::default()
+            },
+        }
+    }
 }
 
 /// One 28px line of the scrolling list.
@@ -492,15 +516,15 @@ impl Changes {
         }));
         cx.notify();
     }
-    fn mutated(&mut self, cx: &mut Context<Self>) {
-        self.git.update(cx, |git, cx| {
-            git.changed(crate::fs_watch::Touched::EVERYTHING, cx)
-        });
+    fn mutated(&mut self, touched: Touched, cx: &mut Context<Self>) {
+        self.git.update(cx, |git, cx| git.changed(touched, cx));
     }
-    /// Runs `work` against the checkout with `busy` held, then rereads.
+    /// Runs `work` against the checkout with `busy` held, then rereads what
+    /// it `touched`.
     fn run_git(
         &mut self,
         busy: String,
+        touched: Touched,
         work: impl Fn(PathBuf) -> Result<(), String> + Send + 'static,
         then: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
         window: &mut Window,
@@ -519,7 +543,7 @@ impl Changes {
             let result = task.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.busy = None;
-                this.mutated(cx);
+                this.mutated(touched, cx);
                 match result {
                     Ok(()) => then(this, window, cx),
                     Err(error) => fail(error, window, cx),
@@ -544,6 +568,7 @@ impl Changes {
         let start = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
             this.run_git(
                 relative.clone(),
+                action.touched(),
                 move |path| match action {
                     FileAction::Stage => scm::stage_file(&path, &relative),
                     FileAction::Unstage => scm::unstage_file(&path, &relative),
@@ -579,6 +604,7 @@ impl Changes {
         let start = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
             this.run_git(
                 key.into(),
+                action.touched(),
                 move |path| match action {
                     FileAction::Stage => scm::stage_all(&path),
                     FileAction::Unstage => scm::unstage_all(&path),
@@ -625,6 +651,7 @@ impl Changes {
         let key = format!("{}:{relative}", if stage { "stage" } else { "unstage" });
         self.run_git(
             key,
+            FileAction::Stage.touched(),
             move |path| {
                 if stage {
                     scm::stage_file(&path, &relative)
@@ -646,6 +673,7 @@ impl Changes {
         self.status = None;
         self.run_git(
             "pull".into(),
+            Touched::EVERYTHING,
             |path| scm::pull(&path),
             |this, _, cx| this.set_status("Pull complete", cx),
             window,
@@ -801,6 +829,11 @@ impl Changes {
         let pr = create_pr.then(|| self.text_harness(cx));
         self.run_git(
             if create_pr { "pr" } else { "commit" }.into(),
+            Touched {
+                index: true,
+                refs: true,
+                ..Default::default()
+            },
             move |path| {
                 crate::git_actions::commit_and_push(&path, &message, amend, push || create_pr)
             },
@@ -834,7 +867,7 @@ impl Changes {
             let result = work.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.busy = None;
-                this.mutated(cx);
+                this.mutated(REFS, cx);
                 this.load_pr(cx);
                 match result {
                     Ok(url) => cx.open_url(url.trim()),
@@ -848,6 +881,7 @@ impl Changes {
     fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.run_git(
             "sync".into(),
+            Touched::EVERYTHING,
             |path| scm::sync(&path),
             |this, _, cx| this.load_pr(cx),
             window,
@@ -882,6 +916,7 @@ impl Changes {
                 if ahead {
                     this.run_git(
                         "pr".into(),
+                        REFS,
                         |path| scm::push(&path),
                         move |this, window, cx| this.open_created_pr(harness, window, cx),
                         window,
@@ -2000,6 +2035,47 @@ mod tests {
                 assert!(changes.message.read(cx).text().is_empty());
             })
             .unwrap();
+    }
+
+    #[gpui::test]
+    fn staging_a_file_does_not_tell_the_views_that_refs_moved(cx: &mut gpui::TestAppContext) {
+        let repo = Repo::new();
+        std::fs::write(repo.0.join("notes.txt"), "first\n").unwrap();
+        let (window, git) = open(repo.cwd(), cx);
+        cx.run_until_parked();
+        let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let _heard = cx.update({
+            let events = events.clone();
+            |cx| {
+                cx.subscribe(&git, move |_, event: &crate::git_status::GitChanged, _| {
+                    events.borrow_mut().push(*event)
+                })
+            }
+        });
+        let file = git
+            .read_with(cx, |git, _| git.index.clone())
+            .and_then(|index| index.files.first().cloned())
+            .expect("the new file is listed");
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        window
+            .update(visual, |changes, window, cx| {
+                changes.run_file(file, FileAction::Stage, window, cx)
+            })
+            .unwrap();
+        visual.run_until_parked();
+        assert!(
+            repo.git(&["diff", "--cached", "--name-only"])
+                .contains("notes.txt")
+        );
+        let events = events.borrow();
+        assert!(
+            events.iter().any(|event| event.status),
+            "the stage is announced: {events:?}"
+        );
+        assert!(
+            events.iter().all(|event| !event.refs),
+            "a stage moves no branch, so History and the pickers keep what they read: {events:?}"
+        );
     }
 
     #[gpui::test]
