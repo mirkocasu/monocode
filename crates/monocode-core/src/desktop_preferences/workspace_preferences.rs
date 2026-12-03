@@ -186,7 +186,7 @@ impl DesktopPreferences {
         import!(
             i.accent_color = self
                 .get(keys::ACCENT_COLOR)
-                .filter(|v| valid_hex(v))
+                .filter(|v| crate::util::color::parse_hash_hex(v).is_some())
                 .map(str::to_owned)
         );
         import!(
@@ -650,9 +650,6 @@ fn model_choice(provider: &str, model: &str) -> Option<ModelChoice> {
     })
 }
 
-pub(super) fn valid_hex(color: &str) -> bool {
-    color.len() == 7 && color.starts_with('#') && color[1..].bytes().all(|b| b.is_ascii_hexdigit())
-}
 pub(super) fn providers(value: &Value) -> Vec<String> {
     let mut out = Vec::new();
     for provider in value

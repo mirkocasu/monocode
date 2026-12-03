@@ -37,6 +37,7 @@ pub const RECENT_MODELS: &str = "monocode.recentModels";
 pub const RECENT_PROJECTS: &str = "monocode.recentProjects";
 pub const REMINDER_SESSIONS_COLLAPSED: &str = "monocode.reminderSessionsCollapsed";
 pub const REMOTE_PENDING_WORKTREES_V1: &str = "monocode.remote-pending-worktrees.v1";
+pub const REMOTE_PROJECTS_V2: &str = "monocode.remote-projects.v2";
 pub const REMOTE_TABS_V2: &str = "monocode.remote-tabs.v2";
 pub const RIGHT_PANEL_TAB: &str = "monocode.rightPanelTab";
 pub const RIGHT_PANEL_TAB_ORDER: &str = "monocode.rightPanelTabOrder";
