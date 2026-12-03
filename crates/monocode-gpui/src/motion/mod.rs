@@ -41,3 +41,9 @@ pub(crate) fn paint_next_frame(window: &Window) {
     let view = window.current_view();
     window.on_next_frame(move |_, cx| cx.notify_paint(view));
 }
+
+/// Runs the current view's live paint again next frame, without rendering it.
+pub(crate) fn live_next_frame(window: &Window) {
+    let view = window.current_view();
+    window.on_next_frame(move |_, cx| cx.notify_live(view));
+}

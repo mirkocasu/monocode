@@ -168,25 +168,45 @@ fn task_list(list: &TaskList, start: usize) -> AnyElement {
         .into_any_element()
 }
 
+/// What a disclosure override belongs to: the run, phase or note of the source
+/// row `start`. It reads as `kind:start:id`, which is also the element id.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(super) struct PanelKey {
+    kind: &'static str,
+    start: usize,
+    id: String,
+}
+impl PanelKey {
+    fn new(kind: &'static str, start: usize, id: impl Into<String>) -> Self {
+        Self {
+            kind,
+            start,
+            id: id.into(),
+        }
+    }
+    fn element_id(&self) -> SharedString {
+        format!("{}:{}:{}", self.kind, self.start, self.id).into()
+    }
+}
+
 /// Disclosure overrides belong to the run/step identity, independently of the
 /// surrounding work fold. Updating a streamed run never resets the reader's choice.
 #[derive(Default)]
 pub(super) struct AgentPanels {
-    parts: HashMap<String, PanelPart>,
-    scrolls: HashMap<String, (usize, LiveScroll)>,
-    groups: HashMap<String, StepGroup>,
-    arrivals: HashMap<String, StepArrival>,
+    parts: HashMap<PanelKey, PanelPart>,
+    scrolls: HashMap<PanelKey, LiveScroll>,
+    groups: HashMap<PanelKey, StepGroup>,
+    arrivals: HashMap<(PanelKey, String), StepArrival>,
     returned_at: Option<Instant>,
     /// Settled tool steps' phase kinds, by step: classifying one runs its
     /// presentation, and agent rows group their steps on every frame.
     kinds: HashMap<u64, (usize, Kind)>,
-    /// Prose steps' one-line summaries, by step key and text.
-    summaries: HashMap<String, (usize, u64, String)>,
+    /// Prose steps' one-line summaries and the hash of their text.
+    summaries: HashMap<PanelKey, (u64, String)>,
     /// A tool step read as a call, by the run's call and the step's id.
     step_tools: HashMap<String, StepTool>,
-    /// How many steps of a closed run were last marked as seen, and the run's
-    /// source row, by run key.
-    observed: HashMap<String, (usize, usize)>,
+    /// How many steps of a closed run were last marked as seen.
+    observed: HashMap<PanelKey, usize>,
     /// Parsed report and note text, by identity.
     texts: HashMap<String, ParsedText>,
     #[cfg(test)]
@@ -206,17 +226,14 @@ struct ParsedText {
 struct StepGroup {
     seen: HashSet<String>,
     next: Instant,
-    source: usize,
 }
 struct StepArrival {
     motion: DisclosureMotion,
-    source: usize,
 }
 #[derive(Default)]
 struct PanelPart {
     open: Option<bool>,
     motion: Option<DisclosureMotion>,
-    source: usize,
 }
 impl AgentPanels {
     pub(super) fn animating(&self) -> bool {
@@ -225,34 +242,64 @@ impl AgentPanels {
     pub(super) fn animate(&mut self) -> Vec<usize> {
         let now = Instant::now();
         let mut changed = Vec::new();
-        for part in self.parts.values_mut() {
+        for (key, part) in &mut self.parts {
             if let Some(motion) = &part.motion {
-                changed.push(part.source);
+                changed.push(key.start);
                 if motion.finished(now) {
                     part.motion = None;
                 }
             }
         }
-        self.arrivals.retain(|_, arrival| {
-            changed.push(arrival.source);
+        self.arrivals.retain(|(key, _), arrival| {
+            changed.push(key.start);
             !arrival.motion.finished(now)
         });
         changed.sort_unstable();
         changed.dedup();
         changed
     }
-    /// Forgets the state of rows from source row `len` on, which a new
-    /// history no longer has.
-    pub(super) fn retain_sources(&mut self, len: usize) {
-        self.parts.retain(|_, part| part.source < len);
-        self.scrolls.retain(|_, (source, _)| *source < len);
-        self.groups.retain(|_, group| group.source < len);
-        self.arrivals.retain(|_, arrival| arrival.source < len);
-        self.kinds.retain(|_, (source, _)| *source < len);
-        self.summaries.retain(|_, (source, _, _)| *source < len);
-        self.step_tools.retain(|_, step| step.source < len);
-        self.texts.retain(|_, text| text.source < len);
-        self.observed.retain(|_, (source, _)| *source < len);
+    /// Follows the rows to their new numbers; `None` forgets a row's state.
+    pub(super) fn renumber(&mut self, f: &dyn Fn(usize) -> Option<usize>) {
+        fn rekey<K, V>(
+            map: &mut HashMap<K, V>,
+            f: &dyn Fn(usize) -> Option<usize>,
+            start: impl Fn(&mut K) -> &mut usize,
+        ) where
+            K: Eq + Hash,
+        {
+            *map = std::mem::take(map)
+                .into_iter()
+                .filter_map(|(mut key, value)| {
+                    let at = start(&mut key);
+                    *at = f(*at)?;
+                    Some((key, value))
+                })
+                .collect();
+        }
+        rekey(&mut self.parts, f, |key| &mut key.start);
+        rekey(&mut self.scrolls, f, |key| &mut key.start);
+        rekey(&mut self.groups, f, |key| &mut key.start);
+        rekey(&mut self.arrivals, f, |key| &mut key.0.start);
+        rekey(&mut self.summaries, f, |key| &mut key.start);
+        rekey(&mut self.observed, f, |key| &mut key.start);
+        self.kinds = std::mem::take(&mut self.kinds)
+            .into_iter()
+            .filter_map(|(key, (source, kind))| Some((key, (f(source)?, kind))))
+            .collect();
+        self.step_tools = std::mem::take(&mut self.step_tools)
+            .into_iter()
+            .filter_map(|(key, mut step)| {
+                step.source = f(step.source)?;
+                Some((key, step))
+            })
+            .collect();
+        self.texts = std::mem::take(&mut self.texts)
+            .into_iter()
+            .filter_map(|(key, mut text)| {
+                text.source = f(text.source)?;
+                Some((key, text))
+            })
+            .collect();
     }
     /// Drops what is derived from the rows' text, which a suspended history
     /// no longer holds; the reader's choices stay.
@@ -260,20 +307,19 @@ impl AgentPanels {
         self.step_tools = HashMap::new();
         self.texts = HashMap::new();
     }
-    fn summary(&mut self, key: &str, source: usize, text: &str) -> String {
+    fn summary(&mut self, key: &PanelKey, text: &str) -> String {
         let hash = {
             let mut hasher = std::hash::DefaultHasher::new();
             text.hash(&mut hasher);
             hasher.finish()
         };
-        if let Some((_, known, summary)) = self.summaries.get(key)
+        if let Some((known, summary)) = self.summaries.get(key)
             && *known == hash
         {
             return summary.clone();
         }
         let summary = prose_summary(text);
-        self.summaries
-            .insert(key.to_owned(), (source, hash, summary.clone()));
+        self.summaries.insert(key.clone(), (hash, summary.clone()));
         summary
     }
     pub(super) fn settle(&mut self) {
@@ -282,24 +328,20 @@ impl AgentPanels {
             part.motion = None;
         }
         self.returned_at = Some(Instant::now());
-        for (_, scroll) in self.scrolls.values_mut() {
+        for scroll in self.scrolls.values_mut() {
             scroll.enable(false);
         }
     }
-    fn observe_steps(&mut self, key: &str, steps: &[&AgentStep], source: usize, animate: bool) {
+    fn observe_steps(&mut self, key: &PanelKey, steps: &[&AgentStep], animate: bool) {
         let now = Instant::now();
         let returning = self
             .returned_at
             .is_some_and(|returned| now.duration_since(returned) < Duration::from_millis(400));
         let mounted = self.groups.contains_key(key);
-        let group = self
-            .groups
-            .entry(key.to_owned())
-            .or_insert_with(|| StepGroup {
-                seen: HashSet::new(),
-                next: now,
-                source,
-            });
+        let group = self.groups.entry(key.clone()).or_insert_with(|| StepGroup {
+            seen: HashSet::new(),
+            next: now,
+        });
         for step in steps {
             if group.seen.contains(&step.id) {
                 continue;
@@ -316,25 +358,25 @@ impl AgentPanels {
             motion.duration = Duration::from_secs_f32(pace);
             group.next = queued + motion.duration;
             self.arrivals
-                .insert(format!("{key}:{}", step.id), StepArrival { motion, source });
+                .insert((key.clone(), step.id.clone()), StepArrival { motion });
         }
     }
-    pub(super) fn part_open(&self, key: &str, default: bool) -> bool {
+    pub(super) fn part_open(&self, key: &PanelKey, default: bool) -> bool {
         self.parts
             .get(key)
             .and_then(|part| part.open)
             .unwrap_or(default)
     }
-    fn override_open(&self, key: &str) -> bool {
+    fn override_open(&self, key: &PanelKey) -> bool {
         self.parts.get(key).and_then(|part| part.open) == Some(true)
     }
-    fn visible(&self, key: &str, open: bool) -> bool {
+    fn visible(&self, key: &PanelKey, open: bool) -> bool {
         open || self
             .parts
             .get(key)
             .is_some_and(|part| part.motion.is_some())
     }
-    fn progress(&self, key: &str, open: bool) -> (f32, f32, f32) {
+    fn progress(&self, key: &PanelKey, open: bool) -> (f32, f32, f32) {
         self.parts
             .get(key)
             .and_then(|part| part.motion.as_ref())
@@ -376,16 +418,10 @@ impl TranscriptView {
         );
         tool
     }
-    pub(super) fn toggle_agent_part(
-        &mut self,
-        key: String,
-        open: bool,
-        start: usize,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn toggle_agent_part(&mut self, key: PanelKey, open: bool, cx: &mut Context<Self>) {
+        let start = key.start;
         let part = self.agent_panels.parts.entry(key).or_default();
         part.open = Some(open);
-        part.source = start;
         if self.visible && !cx.reduce_motion() {
             let now = Instant::now();
             part.motion = Some(part.motion.as_ref().map_or_else(
@@ -436,7 +472,7 @@ fn panel_width(view: &TranscriptView, start: usize) -> Pixels {
 
 fn disclosure(
     view: &TranscriptView,
-    key: &str,
+    key: &PanelKey,
     open: bool,
     width: Pixels,
     body: AnyElement,
@@ -477,29 +513,23 @@ fn agent(
         .as_ref()
         .is_some_and(|meta| meta["detailOmitted"] == true);
     let has_detail = !run.steps.is_empty() || report.is_some() || omitted;
-    let key = format!("agent:{start}:{}", call.id);
+    let key = PanelKey::new("agent", start, call.id.as_str());
     let open = view.agent_panels.part_open(&key, failed);
     // Work arriving behind a closed row is history when it opens again.
-    if !open
-        && view
-            .agent_panels
-            .observed
-            .get(&key)
-            .map(|&(_, steps)| steps)
-            != Some(run.steps.len())
-    {
+    if !open && view.agent_panels.observed.get(&key) != Some(&run.steps.len()) {
         #[cfg(test)]
         {
             view.agent_panels.regrouped += 1;
         }
         for phase in agent_phases(run, &mut view.agent_panels.kinds, start) {
-            let phase_key = format!("agent-phase:{start}:{}:{}", call.id, phase.id);
+            let phase_key =
+                PanelKey::new("agent-phase", start, format!("{}:{}", call.id, phase.id));
             view.agent_panels
-                .observe_steps(&phase_key, &phase.steps, start, false);
+                .observe_steps(&phase_key, &phase.steps, false);
         }
         view.agent_panels
             .observed
-            .insert(key.clone(), (start, run.steps.len()));
+            .insert(key.clone(), run.steps.len());
     }
     let rotation = view.agent_panels.progress(&key, open).2;
     let toggle_key = key.clone();
@@ -511,7 +541,7 @@ fn agent(
         )
     });
     let header = div()
-        .id(SharedString::from(key.clone()))
+        .id(key.element_id())
         .debug_selector(move || format!("subagent-{start}"))
         .role(if has_detail {
             Role::Button
@@ -610,7 +640,7 @@ fn agent(
         })
         .on_click(cx.listener(move |this, _, _, cx| {
             if has_detail {
-                this.toggle_agent_part(toggle_key.clone(), !open, start, cx);
+                this.toggle_agent_part(toggle_key.clone(), !open, cx);
             }
         }));
     let mut panel = div().w_full().min_w_0().flex().flex_col().child(header);
@@ -751,15 +781,14 @@ fn agent_trail(
     let mut trail = div().w_full().min_w_0().flex().flex_col().gap_1();
     for (index, phase) in phases.into_iter().enumerate() {
         let live = active && index + 1 == count;
-        let key = format!("agent-phase:{start}:{}:{}", parent.id, phase.id);
+        let key = PanelKey::new("agent-phase", start, format!("{}:{}", parent.id, phase.id));
         let open = view.agent_panels.part_open(&key, live);
-        if let Some((_, scroll)) = view.agent_panels.scrolls.get_mut(&key) {
+        if let Some(scroll) = view.agent_panels.scrolls.get_mut(&key) {
             scroll.enable(live && open && view.visible);
         }
         view.agent_panels.observe_steps(
             &key,
             &phase.steps,
-            start,
             live && open && view.visible && !cx.reduce_motion(),
         );
         let calls: Vec<_> = phase
@@ -784,7 +813,7 @@ fn agent_trail(
         } else {
             phase
                 .headline
-                .map(|step| view.agent_panels.summary(&key, start, &step.text))
+                .map(|step| view.agent_panels.summary(&key, &step.text))
                 .filter(|text| !text.is_empty())
                 .unwrap_or_else(|| {
                     if calls.is_empty() {
@@ -825,7 +854,7 @@ fn agent_trail(
         let toggle_key = key.clone();
         let rotation = view.agent_panels.progress(&key, open).2;
         let mut group = div()
-            .id(SharedString::from(key.clone()))
+            .id(key.element_id())
             .w_full()
             .min_w_0()
             .flex()
@@ -881,7 +910,7 @@ fn agent_trail(
                     .hover(|s| s.text_color(content(0.8)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if !inert {
-                            this.toggle_agent_part(toggle_key.clone(), !open, start, cx);
+                            this.toggle_agent_part(toggle_key.clone(), !open, cx);
                         }
                     })),
             );
@@ -919,7 +948,7 @@ fn agent_trail(
                 let arrival = view
                     .agent_panels
                     .arrivals
-                    .get(&format!("{key}:{}", step.id))
+                    .get(&(key.clone(), step.id.clone()))
                     .map(|arrival| {
                         let now = Instant::now();
                         if now < arrival.motion.start {
@@ -952,18 +981,13 @@ fn agent_trail(
             let body = if live || !open {
                 live_phase(
                     steps.into_any_element(),
-                    &mut view
-                        .agent_panels
-                        .scrolls
-                        .entry(key.clone())
-                        .or_insert_with(|| (start, LiveScroll::default()))
-                        .1,
+                    view.agent_panels.scrolls.entry(key.clone()).or_default(),
                     view.phase_max_height,
                     live && open && view.visible,
                     cx,
                 )
             } else {
-                if let Some((_, scroll)) = view.agent_panels.scrolls.get_mut(&key) {
+                if let Some(scroll) = view.agent_panels.scrolls.get_mut(&key) {
                     scroll.enable(false);
                 }
                 steps.into_any_element()
@@ -990,12 +1014,12 @@ fn agent_step(
         return view.tool(&call, start, Some(&identity), Some(width), false, cx);
     }
     let reasoning = step.kind == "reasoning";
-    let key = format!("agent-note:{start}:{identity}");
+    let key = PanelKey::new("agent-note", start, identity.as_str());
     let open = view.agent_panels.part_open(&key, false);
     let toggle_key = key.clone();
-    let summary = view.agent_panels.summary(&key, start, &step.text);
+    let summary = view.agent_panels.summary(&key, &step.text);
     let mut row = div()
-        .id(SharedString::from(key))
+        .id(key.element_id())
         .w_full()
         .min_w_0()
         .flex()
@@ -1032,7 +1056,7 @@ fn agent_step(
                         }),
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.toggle_agent_part(toggle_key.clone(), !open, start, cx)
+                    this.toggle_agent_part(toggle_key.clone(), !open, cx)
                 })),
         );
     if open {
@@ -1181,10 +1205,65 @@ mod tests {
                 view.indexed.work_folds.insert(1, true);
                 view.indexed.phases.insert(1, true);
                 view.rebuild(0, cx);
-                view.toggle_agent_part("agent:1:agent".into(), true, 1, cx);
+                view.toggle_agent_part(PanelKey::new("agent", 1, "agent"), true, cx);
             })
             .unwrap();
         window
+    }
+
+    #[gpui::test]
+    fn an_older_page_keeps_an_open_agent_panel_open_on_the_same_run(cx: &mut TestAppContext) {
+        let window = agent_view(cx);
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+        let older = vec![
+            Row {
+                role: "user".into(),
+                text: "Earlier".into(),
+                first: true,
+                sent_at: None,
+                action: None,
+            },
+            Row {
+                role: "assistant".into(),
+                text: "Earlier answer".into(),
+                first: true,
+                sent_at: None,
+                action: None,
+            },
+        ];
+        let k = older.len();
+        window
+            .update(visual, |view, _, cx| {
+                view.set_history_pager(
+                    Some(k as i64),
+                    Some(Arc::new(move |_, _| {
+                        Ok(monocode_core::store::HistoryPage {
+                            rows: older.clone(),
+                            turns: HashMap::new(),
+                            before: None,
+                        })
+                    })),
+                );
+                view.load_older_history(cx);
+            })
+            .unwrap();
+        visual.run_until_parked();
+        window
+            .update(visual, |view, _, _| {
+                assert_eq!(view.base, k);
+                assert!(
+                    view.agent_panels
+                        .part_open(&PanelKey::new("agent", 1 + k, "agent"), false),
+                    "the run opened by the reader is still open one page down"
+                );
+                assert_eq!(view.agent_panels.parts.len(), 1);
+                assert!(
+                    view.agent_panels.groups.keys().all(|key| key.start > k),
+                    "what the open run grouped follows it"
+                );
+            })
+            .unwrap();
     }
 
     #[gpui::test]
@@ -1195,7 +1274,7 @@ mod tests {
         );
         window
             .update(cx, |view, _, cx| {
-                view.toggle_agent_part("agent-phase:1:agent:note".into(), true, 1, cx);
+                view.toggle_agent_part(PanelKey::new("agent-phase", 1, "agent:note"), true, cx);
             })
             .unwrap();
         let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
@@ -1272,7 +1351,7 @@ mod tests {
         visual.run_until_parked();
         window
             .update(visual, |view, _, cx| {
-                view.toggle_agent_part("agent:1:agent".into(), false, 1, cx);
+                view.toggle_agent_part(PanelKey::new("agent", 1, "agent"), false, cx);
             })
             .unwrap();
         visual.run_until_parked();
@@ -1290,12 +1369,7 @@ mod tests {
         window
             .update(visual, |view, _, _| {
                 assert_eq!(view.agent_panels.regrouped, grouped);
-                assert!(
-                    view.agent_panels
-                        .observed
-                        .values()
-                        .all(|&(_, steps)| steps == 2)
-                );
+                assert!(view.agent_panels.observed.values().all(|&steps| steps == 2));
             })
             .unwrap();
 

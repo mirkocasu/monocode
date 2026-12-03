@@ -100,6 +100,14 @@ impl Indexed {
         self.published.clear();
     }
 
+    /// What a rebuild leaves of the state it produces: the tiles and scrolls
+    /// of the phases and replies whose rows it still shows.
+    pub(super) fn retain_shown(&mut self, phases: &HashSet<usize>, turns: &HashSet<usize>) {
+        self.phase_tiles.retain(|group, _| phases.contains(group));
+        self.phase_scrolls.retain(|group, _| phases.contains(group));
+        self.work_tiles.retain(|turn, _| turns.contains(turn));
+    }
+
     /// An inactive view gives back what rows rebuild and keeps what the
     /// reader set.
     pub(super) fn release(&mut self) {

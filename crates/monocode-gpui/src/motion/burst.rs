@@ -75,8 +75,7 @@ impl Burst {
                 }
                 self.paint(bounds, corners, now, window, cx);
                 if !cx.reduce_motion() {
-                    let view = window.current_view();
-                    window.on_next_frame(move |_, cx| cx.notify_live(view));
+                    super::live_next_frame(window);
                 }
             },
             cx,

@@ -171,8 +171,7 @@ fn edge_mask(scroll: &LiveScroll, begin: bool, enabled: bool) -> AnyElement {
                             .changed
                             .is_some_and(|at| now.duration_since(at).as_secs_f32() < 0.16)
                         {
-                            let view = window.current_view();
-                            window.on_next_frame(move |_, cx| cx.notify_live(view));
+                            crate::motion::live_next_frame(window);
                         }
                     }
                     let (top, bottom) = edges.frame;
