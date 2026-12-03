@@ -92,6 +92,38 @@ pub(crate) fn keep_alive_host(responses: Vec<Value>) -> (String, Arc<AtomicUsize
     (endpoint, connections, server)
 }
 
+/// Serves one kept-alive connection per entry of `script`, answering its
+/// requests in turn. `None` reads the request and closes the connection
+/// unanswered, as a host whose idle close meets an arriving request does.
+pub(crate) fn closing_host(
+    script: Vec<Vec<Option<Value>>>,
+) -> (String, mpsc::Receiver<ReceivedRequest>, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let (sender, receiver) = mpsc::channel();
+    let server = std::thread::spawn(move || {
+        for replies in script {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            for reply in replies {
+                let Some(request) = read_request(&mut reader) else {
+                    break;
+                };
+                let _ = sender.send(request);
+                let Some(reply) = reply else {
+                    break;
+                };
+                let body = reply.to_string();
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\n\r\n{}", body.len(), body).unwrap();
+            }
+        }
+    });
+    (endpoint, receiver, server)
+}
+
 /// Reads one request, hands it to the test, and answers only once the test
 /// releases it, so the test can act while a call is in flight.
 pub(crate) fn gated_host(

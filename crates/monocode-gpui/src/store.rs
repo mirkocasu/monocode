@@ -104,6 +104,16 @@ impl Database {
         monocode_core::remote::sessions::RemoteSessions::new(self.inner.store.clone())
     }
 
+    pub(crate) fn remote_through(
+        &self,
+        connections: Arc<monocode_core::remote::Connections>,
+    ) -> monocode_core::remote::sessions::RemoteSessions {
+        monocode_core::remote::sessions::RemoteSessions::with_connections(
+            self.inner.store.clone(),
+            connections,
+        )
+    }
+
     pub(crate) fn identity(&self) -> usize {
         Arc::as_ptr(&self.inner) as usize
     }
