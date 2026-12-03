@@ -133,64 +133,24 @@ impl Store {
                 && saved_account.as_deref().unwrap_or(crate::accounts::DEFAULT) == account
         }))
     }
-    /// Whether any visible session (local or remote) uses `path` as its working
-    /// copy or cwd, without loading and sorting every session.
+    /// Whether any listed session (local or remote) uses `path` as its working
+    /// copy or cwd. Sessions the sidebar hides do not count.
     pub fn has_session_in_path(&self, path: &str) -> Result<bool, String> {
-        let hidden = self.hidden_legacy_remote_sessions()?;
-        let worktree_col = self.column_or("worktree_cwd", "NULL");
-        let mut query = sql(self.conn.prepare(&format!(
-            "SELECT id,cwd,{worktree_col} FROM sessions WHERE {}",
-            self.visibility_filter()?
-        )))?;
-        let mut rows = sql(query.query([]))?;
-        while let Some(row) = sql(rows.next())? {
-            let original: String = sql(row.get(0))?;
-            let id = self.register(&original)?;
-            if hidden.contains(&id) {
-                continue;
-            }
-            let cwd: String = sql(row.get(1))?;
-            let worktree: Option<String> = sql(row.get(2))?;
-            if crate::util::paths::is_equal_or_inside(worktree.as_deref().unwrap_or(&cwd), path) {
-                return Ok(true);
-            }
-        }
-        Ok(self
-            .remote_sessions()?
-            .values()
-            .any(|remote| crate::util::paths::is_equal_or_inside(&remote.summary.cwd, path)))
+        let worktrees = self.session_worktrees()?;
+        Ok(self.sessions()?.iter().any(|session| {
+            let working_copy = worktrees.get(&session.id).and_then(|path| path.as_deref());
+            crate::util::paths::is_equal_or_inside(working_copy.unwrap_or(&session.cwd), path)
+        }))
     }
-    /// Sessions linked to a work item, without loading unlinked sessions.
+    /// Listed sessions linked to a work item.
     pub fn linked_sessions(
         &self,
     ) -> Result<Vec<(i64, String, crate::session_groups::WorkItem)>, String> {
-        let mut out = Vec::new();
-        if self.has_column("linked_work_item_json") {
-            let hidden = self.hidden_legacy_remote_sessions()?;
-            let mut query = sql(self.conn.prepare(&format!(
-                "SELECT id,title,linked_work_item_json FROM sessions WHERE linked_work_item_json IS NOT NULL AND {}",
-                self.visibility_filter()?
-            )))?;
-            let mut rows = sql(query.query([]))?;
-            while let Some(row) = sql(rows.next())? {
-                let original: String = sql(row.get(0))?;
-                let id = self.register(&original)?;
-                if hidden.contains(&id) {
-                    continue;
-                }
-                let title: String = sql(row.get(1))?;
-                let raw: Option<String> = sql(row.get(2))?;
-                if let Some(work) = raw.and_then(|r| parse(&r).ok()) {
-                    out.push((id, title, work));
-                }
-            }
-        }
-        for (&id, remote) in &self.remote_sessions()? {
-            if let Some(work) = remote.summary.work_item.clone() {
-                out.push((id, remote.summary.title.clone(), work));
-            }
-        }
-        Ok(out)
+        Ok(self
+            .sessions()?
+            .into_iter()
+            .filter_map(|session| Some((session.id, session.title, session.work_item?)))
+            .collect())
     }
     fn session_columns(&self) -> String {
         [

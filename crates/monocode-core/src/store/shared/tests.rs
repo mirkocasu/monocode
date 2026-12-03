@@ -1902,6 +1902,34 @@ fn streaming_tail_flush_skips_prefix_reparse_and_remerge() {
 }
 
 #[test]
+fn read_only_stores_do_not_keep_parsed_histories() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("native.db");
+    let writer = Store::open(&path).unwrap();
+    let session = writer.create("codex", "/project").unwrap().id;
+    let mut t = Transcript::default();
+    t.begin(Role::User);
+    t.append("Prompt");
+    t.begin(Role::Assistant);
+    t.append("Answer");
+    writer.write_rows(session, 0, &t.rows).unwrap();
+    assert_eq!(writer.load(session).unwrap().rows, t.rows);
+    assert_eq!(writer.shared.block_cache.borrow().entries.len(), 1);
+
+    let reader = Store::open_read_only(&path).unwrap();
+    assert_eq!(reader.load(session).unwrap().rows, t.rows);
+    assert_eq!(
+        reader
+            .open_conversation(session, false)
+            .unwrap()
+            .transcript
+            .rows,
+        t.rows
+    );
+    assert!(reader.shared.block_cache.borrow().entries.is_empty());
+}
+
+#[test]
 fn open_conversation_parses_history_once_and_matches_individual_reads() {
     let store = Store::open(Path::new(":memory:")).unwrap();
     let session = store.create("codex", "/project").unwrap().id;
@@ -2000,7 +2028,7 @@ fn detach_worktree_decodes_settings_only_for_matching_sessions() {
 }
 
 #[test]
-fn context_owner_matches_and_targeted_session_queries_avoid_full_scans() {
+fn context_owner_matches_and_session_queries_skip_hidden_launches() {
     let store = Store::open(Path::new(":memory:")).unwrap();
     let s = store.create("codex", "/repo-a").unwrap().id;
     let original = store.persisted_session_id(s).unwrap();
@@ -2017,15 +2045,27 @@ fn context_owner_matches_and_targeted_session_queries_avoid_full_scans() {
     assert!(!store
         .context_owner_matches(s, "claude", crate::accounts::DEFAULT)
         .unwrap());
-    assert!(store.has_session_in_path("/repo-a").unwrap());
-    assert!(!store.has_session_in_path("/repo-b").unwrap());
-    assert!(store.linked_sessions().unwrap().is_empty());
+    // A launch whose caller is not listed shows nowhere, so it holds nothing.
+    assert!(!store.has_session_in_path("/repo-a").unwrap());
     let item = crate::session_groups::parse_github_work_item("https://github.com/acme/app/pull/42")
         .unwrap();
     store.set_work_item(s, Some(&item)).unwrap();
+    assert!(store.linked_sessions().unwrap().is_empty());
+
+    let shown = store.create("codex", "/repo-b").unwrap().id;
+    store
+        .conn
+        .execute(
+            "UPDATE sessions SET has_user_message=1 WHERE id=?1",
+            [store.persisted_session_id(shown).unwrap()],
+        )
+        .unwrap();
+    assert!(store.has_session_in_path("/repo-b").unwrap());
+    assert!(!store.has_session_in_path("/repo-c").unwrap());
+    store.set_work_item(shown, Some(&item)).unwrap();
     let linked = store.linked_sessions().unwrap();
     assert_eq!(linked.len(), 1);
-    assert_eq!(linked[0].0, s);
+    assert_eq!(linked[0].0, shown);
 }
 
 #[test]
