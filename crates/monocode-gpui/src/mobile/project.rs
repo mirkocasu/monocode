@@ -1003,10 +1003,13 @@ mod tests {
         let plain = file(root, "notes.txt").unwrap();
         assert!(plain.get("highlighted").is_none() && plain.get("highlightJob").is_none());
 
-        let found = search("phone", root, "app").unwrap();
+        let found = search("browsing-phone", root, "app").unwrap();
         assert_eq!(found["results"][0]["path"], "src/app.rs");
         assert_eq!(found["results"][0]["name"], "app.rs");
-        assert_eq!(search("phone", root, "  ").unwrap()["results"], json!([]));
+        assert_eq!(
+            search("browsing-phone", root, "  ").unwrap()["results"],
+            json!([])
+        );
 
         let status = git(root).unwrap();
         assert_eq!(status["files"], 1);
