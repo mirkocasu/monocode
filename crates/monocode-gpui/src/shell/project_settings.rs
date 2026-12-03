@@ -569,6 +569,7 @@ mod tests {
         assert!(!std::path::Path::new(&old).exists());
         for kept in [&new, &other, &global] {
             assert!(std::path::Path::new(kept).exists(), "{kept}");
+            std::fs::remove_file(kept).unwrap();
         }
     }
 

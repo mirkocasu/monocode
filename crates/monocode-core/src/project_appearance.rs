@@ -3,6 +3,7 @@ use image::{imageops, RgbaImage};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 pub const COLORS: [u32; 9] = [
@@ -259,23 +260,29 @@ pub fn import_image(
     Ok(path.to_string_lossy().into_owned())
 }
 
-/// The image files `appearances` and the global background name.
+/// The file names of the images `appearances` and the global background use.
+/// Names rather than paths: `import_image` names each copy by its content, and
+/// the data folder a saved path starts with can be spelled differently on
+/// another launch (`--monocode-db`, a moved or symlinked folder).
 pub fn referenced_images<'a>(
     appearances: impl IntoIterator<Item = &'a ProjectAppearance>,
-    global_background: Option<&str>,
-) -> HashSet<String> {
-    let mut paths: HashSet<String> = global_background.map(str::to_owned).into_iter().collect();
-    for appearance in appearances {
-        paths.extend(appearance.logo.clone());
-        paths.extend(appearance.background.as_ref().map(|b| b.path.clone()));
-    }
-    paths
+    global_background: Option<&'a str>,
+) -> HashSet<OsString> {
+    appearances
+        .into_iter()
+        .flat_map(|appearance| {
+            let background = appearance.background.as_ref().map(|b| b.path.as_str());
+            appearance.logo.as_deref().into_iter().chain(background)
+        })
+        .chain(global_background)
+        .filter_map(|path| Path::new(path).file_name().map(OsStr::to_os_string))
+        .collect()
 }
 
 /// Deletes the copies `import_image` made in `directory` that `keep` does not
 /// name, which a replaced logo or background leaves behind. Returns how many
 /// went.
-pub fn sweep_images(directory: &Path, keep: &HashSet<String>) -> usize {
+pub fn sweep_images(directory: &Path, keep: &HashSet<OsString>) -> usize {
     let Ok(entries) = std::fs::read_dir(directory) else {
         return 0;
     };
@@ -283,11 +290,11 @@ pub fn sweep_images(directory: &Path, keep: &HashSet<String>) -> usize {
         .flatten()
         .filter(|entry| {
             let name = entry.file_name();
-            let name = name.to_string_lossy();
-            (name.starts_with("logo-") || name.starts_with("background-"))
-                && name.ends_with(".png")
+            let text = name.to_string_lossy();
+            (text.starts_with("logo-") || text.starts_with("background-"))
+                && text.ends_with(".png")
                 && entry.file_type().is_ok_and(|kind| kind.is_file())
-                && !keep.contains(entry.path().to_string_lossy().as_ref())
+                && !keep.contains(&name)
         })
         .filter(|entry| std::fs::remove_file(entry.path()).is_ok())
         .count()
@@ -569,6 +576,29 @@ mod tests {
         }
         assert!(unrelated.exists());
         assert_eq!(sweep_images(&dir.path().join("missing"), &keep), 0);
+    }
+    #[test]
+    fn sweeping_keeps_an_image_saved_under_another_spelling_of_the_data_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("a.png");
+        RgbaImage::from_pixel(8, 8, image::Rgba([10, 0, 0, 255]))
+            .save(&source)
+            .unwrap();
+        let images = dir.path().join("data/images");
+        let logo = import_image(&source, &images, "/work/a", true).unwrap();
+        let saved = dir
+            .path()
+            .join("elsewhere/../data/./images")
+            .join(Path::new(&logo).file_name().unwrap());
+        let appearance = ProjectAppearance {
+            logo: Some(saved.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+
+        let keep = referenced_images([&appearance], None);
+
+        assert_eq!(sweep_images(&images, &keep), 0);
+        assert!(Path::new(&logo).exists());
     }
     #[test]
     fn dither_matches_the_react_workers_palette_and_two_pixel_bayer_cells() {
