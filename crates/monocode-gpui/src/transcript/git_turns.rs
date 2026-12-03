@@ -29,8 +29,15 @@ impl GitCard {
     }
 }
 
-/// Commit-loaded file lists, by hash; `None` while one loads.
-pub(super) type CommitFiles = HashMap<String, Option<Arc<Vec<CommitFile>>>>;
+/// Commit-loaded file lists, by hash. A view that lets go of its history
+/// forgets them, so opening it again reads a failed commit once more.
+pub(super) type CommitFiles = HashMap<String, CommitFilesState>;
+
+pub(super) enum CommitFilesState {
+    Loading,
+    Loaded(Arc<Vec<CommitFile>>),
+    Unreadable,
+}
 
 fn live_label(action: GitAction, step: Step) -> &'static str {
     match step {
@@ -139,7 +146,7 @@ impl TranscriptView {
         let commit = report.commits.last();
         let push = report.push.as_ref();
         let push_failed = push.is_some_and(|push| !push.ok);
-        let files = self.git_card_files(card, message_start, cx);
+        let (files, unreadable) = self.git_card_files(card, message_start, cx);
         let (additions, deletions) = if commit.is_some() {
             report.commits.iter().fold((0, 0), |(a, d), commit| {
                 (a + commit.additions, d + commit.deletions)
@@ -482,13 +489,28 @@ impl TranscriptView {
                     .border_color(content(0.06))
                     .bg(content(0.03))
                     .child(header)
-                    .when(!rows.is_empty(), |d| {
+                    .when(!rows.is_empty() || unreadable, |d| {
                         d.child(
                             div()
                                 .border_t_1()
                                 .border_color(content(0.05))
                                 .py_1()
                                 .children(rows)
+                                .when(unreadable, |d| {
+                                    d.child(
+                                        div()
+                                            .debug_selector(move || {
+                                                format!("git-card-unreadable-{message_start}")
+                                            })
+                                            .h(px(26.))
+                                            .px_3()
+                                            .flex()
+                                            .items_center()
+                                            .text_size(px(11.))
+                                            .text_color(content(0.4))
+                                            .child("Could not read the changed files"),
+                                    )
+                                })
                                 .when(hidden > 0, |d| {
                                     d.child(
                                         div()
@@ -562,9 +584,9 @@ impl TranscriptView {
         card: &GitCard,
         message_start: usize,
         cx: &mut Context<Self>,
-    ) -> Vec<FileLine> {
+    ) -> (Vec<FileLine>, bool) {
         if card.report.commits.is_empty() {
-            return card
+            let files = card
                 .report
                 .staged
                 .iter()
@@ -574,15 +596,17 @@ impl TranscriptView {
                     lines: file.changes,
                 })
                 .collect();
+            return (files, false);
         }
         let mut files: Vec<FileLine> = Vec::new();
+        let mut unreadable = false;
         for commit in &card.report.commits {
             match self
                 .mode
                 .chat()
                 .and_then(|chat| chat.commit_files.get(&commit.hash))
             {
-                Some(Some(loaded)) => {
+                Some(CommitFilesState::Loaded(loaded)) => {
                     for file in loaded.iter() {
                         let counts = file.additions.zip(file.deletions);
                         match files.iter_mut().find(|f| f.path == file.path) {
@@ -598,11 +622,12 @@ impl TranscriptView {
                         }
                     }
                 }
-                Some(None) => {}
+                Some(CommitFilesState::Loading) => {}
+                Some(CommitFilesState::Unreadable) => unreadable = true,
                 None => self.load_commit_files(commit.hash.clone(), message_start, cx),
             }
         }
-        files
+        (files, unreadable)
     }
 
     fn load_commit_files(&mut self, hash: String, message_start: usize, cx: &mut Context<Self>) {
@@ -610,20 +635,25 @@ impl TranscriptView {
             return;
         };
         if let Some(chat) = self.mode.chat_mut() {
-            chat.commit_files.insert(hash.clone(), None);
+            chat.commit_files
+                .insert(hash.clone(), CommitFilesState::Loading);
         }
         let work_hash = hash.clone();
         let work = cx.background_executor().spawn(async move {
             monocode_core::git::commit_files(std::path::Path::new(&cwd), &work_hash)
         });
         cx.spawn(async move |this, cx| {
-            let files = work.await.unwrap_or_else(|error| {
+            let files = work.await.map_err(|error| {
                 eprintln!("monocode: commit files unreadable: {error}");
-                Vec::new()
             });
             let _ = this.update(cx, |this, cx| {
                 if let Some(chat) = this.mode.chat_mut() {
-                    chat.commit_files.insert(hash, Some(Arc::new(files)));
+                    chat.commit_files.insert(
+                        hash,
+                        files.map_or(CommitFilesState::Unreadable, |files| {
+                            CommitFilesState::Loaded(Arc::new(files))
+                        }),
+                    );
                 }
                 this.rebuild(message_start, cx);
             });
@@ -779,6 +809,78 @@ mod tests {
             })
             .unwrap();
         assert!(visual.debug_bounds("git-card-4").is_some());
+    }
+
+    #[gpui::test]
+    fn a_commit_whose_files_cannot_be_read_says_so_and_is_read_again_when_reopened(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|_| TranscriptView::new())
+            })
+            .unwrap()
+        });
+        let folder = std::env::temp_dir().join(format!(
+            "monocode-commit-files-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&folder).unwrap();
+        let commit = "git commit -m \"Center the jump button\"";
+        let rows = || {
+            vec![
+                pill(GitAction::Commit),
+                row(
+                    "tool",
+                    bash(
+                        commit,
+                        "[main 3bb0c42] Center the jump button\n 1 file changed, 2 insertions(+), 1 deletion(-)\n",
+                        ToolState::Completed,
+                    ),
+                ),
+                row("assistant", "Committed `3bb0c42`.".into()),
+            ]
+        };
+        window
+            .update(cx, |view, _, cx| {
+                view.init_file_link_base(folder.to_string_lossy().into_owned());
+                view.patch(0, rows(), cx);
+            })
+            .unwrap();
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+        window
+            .update(visual, |view, _, _| {
+                assert!(matches!(
+                    view.mode.chat().unwrap().commit_files.get("3bb0c42"),
+                    Some(CommitFilesState::Unreadable)
+                ));
+            })
+            .unwrap();
+        assert!(visual.debug_bounds("git-card-unreadable-2").is_some());
+
+        window
+            .update(visual, |view, _, cx| {
+                view.visible(false, cx);
+                assert!(view.suspend_history(cx));
+                assert!(view.mode.chat().unwrap().commit_files.is_empty());
+                view.restore_history(rows(), cx);
+                view.visible(true, cx);
+            })
+            .unwrap();
+        visual.run_until_parked();
+        window
+            .update(visual, |view, _, _| {
+                assert!(matches!(
+                    view.mode.chat().unwrap().commit_files.get("3bb0c42"),
+                    Some(CommitFilesState::Unreadable)
+                ));
+            })
+            .unwrap();
+        assert!(visual.debug_bounds("git-card-unreadable-2").is_some());
+        std::fs::remove_dir_all(&folder).ok();
     }
 
     #[gpui::test]

@@ -86,6 +86,14 @@ impl TranscriptView {
         self.patch(0, history.rows, cx);
     }
 
+    /// A Mono's first rows open on their newest turns; the older ones are read
+    /// on the way up. A prepared history brings its start from the loader.
+    pub(super) fn open_window(&mut self, known: usize) {
+        if known == 0 && self.mode.is_mono() && !self.streaming {
+            self.history_start = page_start(&self.source, self.source.len());
+        }
+    }
+
     /// Where turns above the loaded rows come from. A paged Mono loads only
     /// its newest turns; scrolling up reads the rest a page at a time.
     pub(crate) fn set_history_pager(&mut self, before: Option<i64>, pager: Option<HistoryPager>) {
@@ -263,6 +271,7 @@ impl TranscriptView {
         self.fence_highlights.shift(f);
         self.indexed.renumber(f);
         self.tool_details.renumber(f);
+        self.agent_panels.renumber(f);
         self.note_saved.rekey(|turn| f(*turn));
         indexed::map(&mut self.turns, f);
         self.action_anchors = std::mem::take(&mut self.action_anchors)
@@ -362,7 +371,8 @@ impl TranscriptView {
         }
         self.turns.retain(|&start, _| start < len);
         self.indexed.replaced(len);
-        self.agent_panels.retain_sources(len);
+        self.agent_panels
+            .renumber(&|row| (row < len).then_some(row));
         self.tool_details.retain_sources(len);
         self.tool_cache.retain_sources(len);
         self.work_item_cards.retain_sources(len);
@@ -1083,12 +1093,6 @@ mod tests {
             let (at, document) = view.published("v1").unwrap();
             assert_eq!(at, 1);
             let _ = view.visual_view(at, document, cx);
-            view.indexed
-                .phase_tiles
-                .insert(2, cx.new(|_| crate::phase_tile::PhaseTile::new()));
-            view.indexed
-                .work_tiles
-                .insert(3, cx.new(|_| crate::phase_tile::PhaseTile::new()));
             view.load_older_history(cx);
         });
         cx.run_until_parked();
@@ -1105,14 +1109,6 @@ mod tests {
                 "the published visual is found where it now is, without a new look"
             );
             assert!(view.visuals.contains(&(k + 1)));
-            assert_eq!(
-                view.indexed.phase_tiles.keys().copied().collect::<Vec<_>>(),
-                [k + 2]
-            );
-            assert_eq!(
-                view.indexed.work_tiles.keys().copied().collect::<Vec<_>>(),
-                [k + 3]
-            );
         });
     }
 
@@ -1150,8 +1146,6 @@ mod tests {
         let view = cx.new(|_| TranscriptView::new());
         view.update(cx, |view, cx| {
             view.patch(0, long_chat(4), cx);
-            let tile =
-                |cx: &mut Context<TranscriptView>| cx.new(|_| crate::phase_tile::PhaseTile::new());
             for at in [1, 10] {
                 view.indexed.seen_steps.insert(at);
                 view.indexed.step_queue.insert(at, Instant::now());
@@ -1159,8 +1153,6 @@ mod tests {
                 view.indexed
                     .elapsed
                     .insert(at, std::time::Duration::from_secs(1));
-                view.indexed.phase_tiles.insert(at, tile(cx));
-                view.indexed.work_tiles.insert(at, tile(cx));
                 view.indexed.reactions.insert(at, ("x".into(), None));
                 view.indexed.expanded_prompts.insert(at);
             }
@@ -1184,14 +1176,6 @@ mod tests {
                 [1]
             );
             assert_eq!(
-                view.indexed.phase_tiles.keys().copied().collect::<Vec<_>>(),
-                [1]
-            );
-            assert_eq!(
-                view.indexed.work_tiles.keys().copied().collect::<Vec<_>>(),
-                [1]
-            );
-            assert_eq!(
                 view.indexed.reactions.keys().copied().collect::<Vec<_>>(),
                 [1]
             );
@@ -1202,6 +1186,84 @@ mod tests {
                     .copied()
                     .collect::<Vec<_>>(),
                 [1]
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn renumbering_the_rows_moves_their_tiles_with_them(cx: &mut TestAppContext) {
+        let view = cx.new(|_| TranscriptView::new());
+        view.update(cx, |view, cx| {
+            view.indexed
+                .phase_tiles
+                .insert(2, cx.new(|_| crate::phase_tile::PhaseTile::new()));
+            view.indexed
+                .work_tiles
+                .insert(3, cx.new(|_| crate::phase_tile::PhaseTile::new()));
+            view.indexed.renumber(&|row| Some(row + 4));
+            assert_eq!(
+                view.indexed.phase_tiles.keys().copied().collect::<Vec<_>>(),
+                [6]
+            );
+            assert_eq!(
+                view.indexed.work_tiles.keys().copied().collect::<Vec<_>>(),
+                [7]
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn a_rebuild_keeps_the_tiles_and_scrolls_of_the_rows_it_shows_and_drops_the_rest(
+        cx: &mut TestAppContext,
+    ) {
+        let view = cx.new(|_| TranscriptView::new());
+        view.update(cx, |view, cx| {
+            view.patch(0, long_chat(2), cx);
+            view.indexed.work_folds.insert(1, true);
+            view.rebuild(0, cx);
+            let phase = view
+                .rows
+                .iter()
+                .find_map(|row| match row.body {
+                    Body::Phase { group, .. } => Some(group),
+                    _ => None,
+                })
+                .expect("the tool call is a phase");
+            let work = view
+                .rows
+                .iter()
+                .find_map(|row| match row.body {
+                    Body::WorkLine { turn, .. } => Some(turn),
+                    _ => None,
+                })
+                .expect("the reply shows its work");
+            let tile =
+                |cx: &mut Context<TranscriptView>| cx.new(|_| crate::phase_tile::PhaseTile::new());
+            for key in [phase, 99] {
+                view.indexed.phase_tiles.insert(key, tile(cx));
+                view.indexed
+                    .phase_scrolls
+                    .insert(key, super::live_phase::LiveScroll::default());
+            }
+            for key in [work, 99] {
+                view.indexed.work_tiles.insert(key, tile(cx));
+            }
+            view.rebuild(0, cx);
+            assert_eq!(
+                view.indexed.phase_tiles.keys().copied().collect::<Vec<_>>(),
+                [phase]
+            );
+            assert_eq!(
+                view.indexed
+                    .phase_scrolls
+                    .keys()
+                    .copied()
+                    .collect::<Vec<_>>(),
+                [phase]
+            );
+            assert_eq!(
+                view.indexed.work_tiles.keys().copied().collect::<Vec<_>>(),
+                [work]
             );
         });
     }
@@ -1220,7 +1282,7 @@ mod tests {
                 .chat_mut()
                 .unwrap()
                 .commit_files
-                .insert("abc".into(), None);
+                .insert("abc".into(), super::git_turns::CommitFilesState::Loading);
             assert!(view.suspend_history(cx));
             assert!(view.indexed.phase_tiles.is_empty());
             assert!(view.mode.chat().unwrap().commit_files.is_empty());

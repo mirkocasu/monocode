@@ -6,7 +6,7 @@ use crate::ui::AnchorSlot;
 use gpui::{Context, ListOffset, Role, SharedString, Task, Window, div, prelude::*, px};
 use monocode_core::transcript::Role as RowRole;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     time::{Duration, Instant},
 };
 
@@ -48,7 +48,7 @@ impl Tween {
         )
     }
     fn done(&self, now: Instant) -> bool {
-        now >= self.start + Duration::from_secs_f32(BAR_TRANSITION)
+        self.from == self.to || now >= self.start + Duration::from_secs_f32(BAR_TRANSITION)
     }
 }
 
@@ -231,12 +231,13 @@ impl TranscriptView {
             .and_then(|hovered| bars.iter().position(|&p| p == hovered));
         let now = Instant::now();
         let reduced = cx.reduce_motion();
+        let shown: HashSet<usize> = bars.iter().copied().collect();
         self.outline
             .tweens
-            .retain(|prompt, _| bars.contains(prompt));
+            .retain(|prompt, _| shown.contains(prompt));
         self.outline
             .anchors
-            .retain(|prompt, _| bars.contains(prompt));
+            .retain(|prompt, _| shown.contains(prompt));
         let mut animating = false;
         let mut rail = div()
             .id("prompt-outline")
@@ -570,6 +571,24 @@ mod tests {
         source.push(row("user", "three", true));
         outline.patched(&source, 2);
         assert_eq!(outline.prompts, [0, 3]);
+    }
+
+    #[test]
+    fn a_tween_that_goes_nowhere_asks_for_no_frames() {
+        let now = Instant::now();
+        let still = Tween {
+            from: (6., 0.4),
+            to: (6., 0.4),
+            start: now,
+        };
+        assert!(still.done(now), "reduced motion jumps to the target");
+        let moving = Tween {
+            from: (6., 0.4),
+            to: (14., 0.9),
+            start: now,
+        };
+        assert!(!moving.done(now));
+        assert!(moving.done(now + Duration::from_secs(1)));
     }
 
     #[test]

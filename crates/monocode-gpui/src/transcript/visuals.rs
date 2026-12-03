@@ -395,8 +395,7 @@ mod tests {
                     .work_tiles
                     .insert(key, cx.new(|_| crate::phase_tile::PhaseTile::new()));
             }
-            let rows = vec![row("user", "a".into()), row("assistant", "b".into())];
-            view.replace_history(rows, cx);
+            view.indexed.replaced(2);
             assert_eq!(
                 view.indexed.phase_tiles.keys().copied().collect::<Vec<_>>(),
                 [1]
