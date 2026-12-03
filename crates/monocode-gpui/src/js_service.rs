@@ -4,12 +4,14 @@
 //! The editor's bundles run on lanes: one worker thread per bundle that owns
 //! the runtime, so callers on the background executor share it instead of
 //! each building their own. A lane drops its runtime after a quiet spell and
-//! after any failed call, and builds it again on the next call. The arcade's
-//! engine is cheap and keeps its state in the script, so it lives on the UI
-//! thread that drives it.
+//! after any failed call, and builds it again on the next call. A call's time
+//! budget counts the lane thread's CPU time, so a busy machine does not cut a
+//! long analysis short. The arcade's engine is cheap and keeps its state in
+//! the script, so it lives on the UI thread that drives it.
 //!
 //! Visuals have their own sandbox in `monocode_core::visual`; the views that
 //! host them share the pool in `crate::visuals::pool`.
+use monocode_core::util::clock::thread_cpu_time;
 use rquickjs::{Context, Ctx, Runtime};
 use std::{
     cell::Cell,
@@ -20,7 +22,7 @@ use std::{
         atomic::{AtomicUsize, Ordering},
         mpsc,
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 /// What a lane's runtime does with one call, run with the bundle loaded.
@@ -76,8 +78,8 @@ impl Lane {
     }
 
     /// Runs `job` on the lane's runtime and waits for its answer. `time` is
-    /// the budget for the call, including loading the bundle when the lane
-    /// has to.
+    /// the budget for the call; loading the bundle, when the lane has to,
+    /// gets a budget of the same size before it.
     pub(crate) fn call(
         &'static self,
         time: Duration,
@@ -145,7 +147,40 @@ impl Lane {
 struct Loaded {
     context: Context,
     _runtime: Runtime,
-    deadline: Rc<Cell<Instant>>,
+    budget: Rc<Budget>,
+}
+
+/// The CPU time the runtime's current load or call may still use, checked by
+/// its interrupt handler.
+#[derive(Default)]
+struct Budget {
+    deadline: Cell<Duration>,
+    ran_out: Cell<bool>,
+}
+
+impl Budget {
+    fn start(&self, time: Duration) {
+        self.deadline.set(thread_cpu_time() + time);
+        self.ran_out.set(false);
+    }
+
+    fn expired(&self) -> bool {
+        let expired = thread_cpu_time() >= self.deadline.get();
+        if expired {
+            self.ran_out.set(true);
+        }
+        expired
+    }
+
+    /// An interrupt inside a promise job leaves the promise pending, which
+    /// rquickjs reports as a dead lock; the budget knows the real reason.
+    fn explain(&self, error: rquickjs::Error, time: Duration) -> String {
+        if self.ran_out.get() {
+            format!("The JavaScript call ran past its {time:?} time budget")
+        } else {
+            error.to_string()
+        }
+    }
 }
 
 struct Slot {
@@ -158,35 +193,38 @@ impl Slot {
         Self { lane, loaded: None }
     }
 
-    fn load(&self, deadline: Instant) -> Result<Loaded, String> {
+    fn load(&self, time: Duration) -> Result<Loaded, String> {
         let runtime = Runtime::new().map_err(|e| e.to_string())?;
         runtime.set_memory_limit(self.lane.memory);
         runtime.set_max_stack_size(self.lane.stack);
-        let deadline = Rc::new(Cell::new(deadline));
-        let limit = deadline.clone();
-        runtime.set_interrupt_handler(Some(Box::new(move || Instant::now() > limit.get())));
+        let budget = Rc::new(Budget::default());
+        budget.start(time);
+        let limit = budget.clone();
+        runtime.set_interrupt_handler(Some(Box::new(move || limit.expired())));
         let context = Context::full(&runtime).map_err(|e| e.to_string())?;
         context
             .with(|ctx| ctx.eval::<(), _>(self.lane.bundle))
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| budget.explain(e, time))?;
         self.lane.loads.fetch_add(1, Ordering::Relaxed);
         Ok(Loaded {
             context,
             _runtime: runtime,
-            deadline,
+            budget,
         })
     }
 
     /// A failed call may have left the interpreter half-way through
     /// something, so the next call starts from a fresh one.
     fn run(&mut self, time: Duration, job: Job) -> Result<String, String> {
-        let deadline = Instant::now() + time;
         let loaded = match self.loaded.take() {
             Some(loaded) => loaded,
-            None => self.load(deadline)?,
+            None => self.load(time)?,
         };
-        loaded.deadline.set(deadline);
-        let result = loaded.context.with(job).map_err(|e| e.to_string());
+        loaded.budget.start(time);
+        let result = loaded
+            .context
+            .with(job)
+            .map_err(|e| loaded.budget.explain(e, time));
         if result.is_ok() {
             self.loaded = Some(loaded);
         }
@@ -304,12 +342,16 @@ impl ArcadeEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     const BUNDLE: &str = "globalThis.calls = 0; globalThis.next = () => String(++calls);";
     const BUDGET: Duration = Duration::from_secs(3);
 
     fn lane() -> &'static Lane {
-        Box::leak(Box::new(Lane::new(BUNDLE, 16 * 1024 * 1024, 256 * 1024)))
+        lane_with(BUNDLE)
+    }
+    fn lane_with(bundle: &'static str) -> &'static Lane {
+        Box::leak(Box::new(Lane::new(bundle, 16 * 1024 * 1024, 256 * 1024)))
     }
     fn next(ctx: Ctx<'_>) -> rquickjs::Result<String> {
         let function: rquickjs::Function = ctx.globals().get("next")?;
@@ -360,6 +402,46 @@ mod tests {
         assert!(!error.is_empty());
         assert!(started.elapsed() < Duration::from_secs(2));
         assert_eq!(lane.call(BUDGET, next).unwrap(), "1");
+    }
+
+    #[test]
+    fn a_call_cut_short_inside_a_promise_says_it_ran_out_of_time() {
+        let lane = lane();
+        let error = lane
+            .call(Duration::from_millis(50), |ctx| {
+                ctx.eval::<rquickjs::Promise, _>("(async () => { await null; while (true) {} })()")?
+                    .finish()
+            })
+            .unwrap_err();
+        assert!(error.contains("time budget"), "{error}");
+        assert_eq!(lane.call(BUDGET, next).unwrap(), "1");
+    }
+
+    #[test]
+    fn time_the_lane_spends_off_the_cpu_is_not_charged_to_the_call() {
+        let lane = lane();
+        let answer = lane.call(Duration::from_millis(50), |ctx| {
+            std::thread::sleep(Duration::from_millis(200));
+            ctx.eval::<String, _>(
+                "(() => { let n = 0; for (let i = 0; i < 100000; i++) n += i; return String(n); })()",
+            )
+        });
+        assert_eq!(answer.unwrap(), "4999950000");
+    }
+
+    #[test]
+    fn loading_the_bundle_leaves_the_first_call_its_whole_budget() {
+        let lane = lane_with(
+            "const spin = (ms) => { const until = Date.now() + ms; while (Date.now() < until) {} };
+             spin(150);
+             globalThis.work = () => { spin(150); return 'done'; };",
+        );
+        let answer = lane.call(Duration::from_millis(250), |ctx| {
+            let work: rquickjs::Function = ctx.globals().get("work")?;
+            work.call(())
+        });
+        assert_eq!(answer.unwrap(), "done");
+        assert_eq!(lane.loads(), 1);
     }
 
     #[test]
