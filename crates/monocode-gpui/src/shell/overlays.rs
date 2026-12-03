@@ -32,12 +32,16 @@ impl Shell {
     /// A modal, dialog, menu or picker over the workspace has the keyboard,
     /// so workspace shortcuts leave what is underneath alone.
     pub(super) fn overlay_open(&self, cx: &App) -> bool {
+        self.renaming.is_some() || self.overlay_drawn(cx)
+    }
+    /// Something floats above the workspace. An inline rename holds the
+    /// keyboard but stays in its sidebar row.
+    pub(super) fn overlay_drawn(&self, cx: &App) -> bool {
         self.quick_open.is_some()
             || self.app_search.is_some()
             || self.remote_project_picker.is_some()
             || self.image_lightbox.is_some()
             || self.menu.is_some()
-            || self.renaming.is_some()
             || self.link_dialog.is_some()
             || self.action_dialog.is_some()
             || self.background_dialog.is_some()
@@ -51,7 +55,10 @@ impl Shell {
 
 #[cfg(test)]
 mod tests {
-    use crate::{file_editor, image_lightbox, shell::tests::window};
+    use crate::{
+        file_editor, image_lightbox,
+        shell::{MenuTarget, tests::window},
+    };
     use gpui::TestAppContext;
 
     #[gpui::test]
@@ -148,6 +155,22 @@ mod tests {
             .unwrap();
         cx.run_until_parked();
         assert!(!cx.update(|cx| file_editor::is_covered(cx)));
+
+        window
+            .update(cx, |shell, w, cx| {
+                shell.run_menu(MenuTarget::Session(active), "rename", None, w, cx);
+                assert!(shell.renaming.is_some());
+                assert!(shell.overlay_open(cx));
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, _, _| assert!(shell.renaming.is_some()))
+            .unwrap();
+        assert!(
+            !cx.update(|cx| file_editor::is_covered(cx)),
+            "a sidebar rename stays in its row and leaves the video alone"
+        );
 
         let ui = cx.update(|cx| crate::accounts::ui(cx).unwrap());
         ui.update(cx, |ui, cx| ui.open_modal_for_test(cx));

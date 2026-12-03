@@ -1926,10 +1926,10 @@ mod tests {
         });
     }
 
-    #[gpui::test]
-    fn cancelling_while_an_added_account_is_saved_leaves_the_book_unchanged(
+    /// A signed-in new account whose save to the book has been started.
+    fn add_account_in_flight(
         cx: &mut gpui::TestAppContext,
-    ) {
+    ) -> (TempDir, Database, Entity<AccountData>, Account) {
         let dir = TempDir::new();
         let store = Database::new(
             monocode_core::store::Store::open(&dir.path().join("monocode.db")).unwrap(),
@@ -1952,21 +1952,55 @@ mod tests {
                 adding: Some(account.clone()),
             });
             data.finish_add_account(Kind::Codex, account.clone(), cancel, cx);
-            data.cancel_auth(cx);
         });
-        cx.run_until_parked();
+        (dir, store, data, account)
+    }
+
+    fn assert_not_added(
+        cx: &mut gpui::TestAppContext,
+        store: &Database,
+        data: &Entity<AccountData>,
+        account: &Account,
+    ) {
         data.read_with(cx, |data, _| {
             assert!(!data.exists(Kind::Codex, &account.id));
             assert!(!data.working());
         });
         assert!(
-            !locked(&store)
+            !locked(store)
                 .unwrap()
                 .provider_accounts()
                 .unwrap()
                 .exists(Kind::Codex, &account.id),
             "a cancelled sign-in must not leave an account without credentials"
         );
+    }
+
+    #[gpui::test]
+    fn cancelling_while_an_added_account_is_saved_leaves_the_book_unchanged(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (_dir, store, data, account) = add_account_in_flight(cx);
+        data.update(cx, |data, cx| data.cancel_auth(cx));
+        cx.run_until_parked();
+        assert_not_added(cx, &store, &data, &account);
+    }
+
+    #[gpui::test]
+    fn cancelling_after_an_added_account_was_saved_removes_it_again(cx: &mut gpui::TestAppContext) {
+        let (_dir, store, data, account) = add_account_in_flight(cx);
+        while cx.dispatcher.tick(true) {}
+        assert!(
+            locked(&store)
+                .unwrap()
+                .provider_accounts()
+                .unwrap()
+                .exists(Kind::Codex, &account.id),
+            "the save finished before the cancel"
+        );
+        data.update(cx, |data, cx| data.cancel_auth(cx));
+        cx.run_until_parked();
+        assert_not_added(cx, &store, &data, &account);
     }
 
     #[gpui::test]
