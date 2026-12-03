@@ -156,9 +156,12 @@ pub(crate) struct Controller {
 impl Controller {
     /// Clears out stale staged files, once per run.
     pub fn sweep_staging(&mut self, cx: &App) {
+        self.sweep_once(paste_staging_dir(), cx);
+    }
+    fn sweep_once(&mut self, dir: PathBuf, cx: &App) {
         if !std::mem::replace(&mut self.swept, true) {
             cx.background_executor()
-                .spawn(async { sweep_staged(&paste_staging_dir(), std::time::SystemTime::now()) })
+                .spawn(async move { sweep_staged(&dir, std::time::SystemTime::now()) })
                 .detach();
         }
     }
@@ -893,6 +896,16 @@ fn kbd(text: impl Into<SharedString>) -> impl IntoElement {
 /// footer uses.
 fn keycap(action: &dyn gpui::Action, cx: &App) -> Option<String> {
     crate::commands::action_hint(action, cx).map(|keys| keys.replace('↩', "↵"))
+}
+/// Whether `keystroke` alone triggers one of `action`'s bindings in any
+/// context. The start-and-open key is matched here rather than handled as an
+/// action because the permissions list has no `Composer` context, so the
+/// binding would never dispatch there.
+fn is_bound(action: &dyn gpui::Action, keystroke: &gpui::Keystroke, cx: &App) -> bool {
+    cx.key_bindings()
+        .borrow()
+        .bindings_for_action(action)
+        .any(|binding| binding.match_keystrokes(std::slice::from_ref(keystroke)) == Some(false))
 }
 /// The toolbar's and header's pill buttons.
 fn pill(
@@ -1867,6 +1880,9 @@ impl Render for QuickComposer {
                         this.dismiss(window, cx);
                     }
                     cx.stop_propagation();
+                } else if is_bound(&input::SubmitSecondary, &event.keystroke, cx) {
+                    this.launch(true, cx);
+                    cx.stop_propagation();
                 } else if key == "p" && m.platform {
                     this.open(Picker::Project, window, cx);
                     cx.stop_propagation();
@@ -1877,10 +1893,6 @@ impl Render for QuickComposer {
                     this.choose_command(this.highlight, cx);
                     cx.stop_propagation();
                 }
-            }))
-            .capture_action(cx.listener(|this, _: &input::SubmitSecondary, _, cx| {
-                this.launch(true, cx);
-                cx.stop_propagation();
             }))
             .capture_action(cx.listener(|this, _: &input::Paste, _, cx| {
                 if this.paste(cx) {
@@ -2259,35 +2271,31 @@ mod tests {
 
     #[gpui::test]
     fn a_stale_staged_file_is_swept_once_and_a_fresh_one_kept(cx: &mut TestAppContext) {
-        let id = monocode_core::util::ids::new_id();
-        let stale = paste_staging_dir().join(format!("test-stale-{id}.png"));
-        let fresh = paste_staging_dir().join(format!("test-fresh-{id}.png"));
-        std::fs::create_dir_all(paste_staging_dir()).unwrap();
+        let dir = crate::shell::scratch_dir::ScratchDir::new("quick-staging-sweep");
+        let stale = dir.join("stale.png");
+        let fresh = dir.join("fresh.png");
         for path in [&stale, &fresh] {
             std::fs::write(path, b"png").unwrap();
         }
         let old = std::time::SystemTime::now() - STAGED_MAX_AGE * 2;
-        std::fs::File::options()
-            .write(true)
-            .open(&stale)
-            .unwrap()
-            .set_modified(old)
-            .unwrap();
+        let age = |path: &PathBuf| {
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        };
+        age(&stale);
         let mut controller = Controller::default();
-        cx.update(|cx| controller.sweep_staging(cx));
+        cx.update(|cx| controller.sweep_once(dir.to_path_buf(), cx));
         cx.run_until_parked();
         assert!(!stale.exists());
         assert!(fresh.exists());
-        std::fs::File::options()
-            .write(true)
-            .open(&fresh)
-            .unwrap()
-            .set_modified(old)
-            .unwrap();
-        cx.update(|cx| controller.sweep_staging(cx));
+        age(&fresh);
+        cx.update(|cx| controller.sweep_once(dir.to_path_buf(), cx));
         cx.run_until_parked();
         assert!(fresh.exists(), "the sweep runs once per run");
-        std::fs::remove_file(fresh).unwrap();
     }
 
     #[gpui::test]
@@ -2321,8 +2329,7 @@ mod tests {
         });
     }
 
-    #[gpui::test]
-    fn the_start_and_open_key_launches_in_the_foreground(cx: &mut TestAppContext) {
+    fn start_and_open(picker: Option<Picker>, cx: &mut TestAppContext) -> Option<Launch> {
         cx.update(input::bind);
         let window = open(cx);
         let launched = std::rc::Rc::new(std::cell::RefCell::new(None));
@@ -2336,6 +2343,9 @@ mod tests {
                 view.input
                     .update(cx, |i, cx| i.set_text("fix it".into(), cx));
                 view.focus(window, cx);
+                if let Some(picker) = picker {
+                    view.open(picker, window, cx);
+                }
             })
             .unwrap();
         cx.run_until_parked();
@@ -2347,7 +2357,17 @@ mod tests {
                 "ctrl-enter"
             },
         );
-        assert!(launched.borrow().as_ref().is_some_and(|l| l.foreground));
+        launched.take()
+    }
+
+    #[gpui::test]
+    fn the_start_and_open_key_launches_in_the_foreground(cx: &mut TestAppContext) {
+        assert!(start_and_open(None, cx).is_some_and(|l| l.foreground));
+    }
+
+    #[gpui::test]
+    fn the_start_and_open_key_launches_from_the_permissions_list(cx: &mut TestAppContext) {
+        assert!(start_and_open(Some(Picker::Permissions), cx).is_some_and(|l| l.foreground));
     }
 
     #[gpui::test]
