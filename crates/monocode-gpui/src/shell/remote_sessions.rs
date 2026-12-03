@@ -66,6 +66,9 @@ impl UnechoedEdits {
                     write,
                     accepted: None,
                 });
+            if entry.accepted.is_some() {
+                entry.host = entry.local.clone();
+            }
             entry.local = edit.clone();
             entry.write = write;
             entry.accepted = None;

@@ -581,3 +581,19 @@ fn a_pin_the_host_refuses_comes_back_off_with_the_error(cx: &mut TestAppContext)
     refresh(&ui, cx);
     assert!(!pinned(&ui, cx));
 }
+
+#[test]
+fn a_failed_edit_after_an_accepted_one_puts_back_what_the_host_took() {
+    use super::{RemoteEdit, UnechoedEdits};
+    let mut edits = UnechoedEdits::default();
+    let pin = edits.record(
+        &RemoteEdit::Pinned(true),
+        vec![(1, RemoteEdit::Pinned(false))],
+    );
+    edits.accepted(pin);
+    let unpin = edits.record(
+        &RemoteEdit::Pinned(false),
+        vec![(1, RemoteEdit::Pinned(true))],
+    );
+    assert_eq!(edits.failed(unpin), [(1, RemoteEdit::Pinned(true))]);
+}
