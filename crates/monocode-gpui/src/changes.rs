@@ -8,7 +8,6 @@ use crate::git_actions::{
     pick_text_harness,
 };
 use crate::ui::AnchorSlot;
-use crate::ui::MOD;
 use crate::ui::icon;
 use crate::{
     file_icons::file_type_icon,
@@ -357,10 +356,14 @@ impl Changes {
         amend: Option<(Option<String>, Option<String>)>,
         cx: &mut Context<Self>,
     ) {
-        let placeholder = if amend.is_some() {
-            format!("Amend message ({MOD}↩ to amend)")
+        let (label, verb) = if amend.is_some() {
+            ("Amend message", "amend")
         } else {
-            format!("Message ({MOD}↩ to commit)")
+            ("Message", "commit")
+        };
+        let placeholder = match self.message.read(cx).submit_hint(cx) {
+            Some(keys) => format!("{label} ({keys} to {verb})"),
+            None => label.into(),
         };
         self.amend = amend;
         self.message
@@ -2239,8 +2242,14 @@ mod tests {
             .unwrap();
     }
     #[gpui::test]
-    fn the_commit_placeholder_follows_amend_without_a_frame(cx: &mut gpui::TestAppContext) {
+    fn the_commit_placeholder_follows_amend_and_the_submit_binding(cx: &mut gpui::TestAppContext) {
+        let (mod_key, shifted, bound) = if cfg!(target_os = "macos") {
+            ("⌘", "⌘⇧", "cmd")
+        } else {
+            ("Ctrl+", "Ctrl+Shift+", "ctrl")
+        };
         let window = cx.update(|cx| {
+            crate::input::bind(cx);
             cx.open_window(Default::default(), |window, cx| {
                 let git = cx.new(|cx| ProjectGit::new("~".into(), cx));
                 cx.new(|cx| Changes::new(git, window, cx))
@@ -2252,11 +2261,30 @@ mod tests {
                 let placeholder = |changes: &Changes, cx: &gpui::App| {
                     changes.message.read(cx).placeholder_text().to_string()
                 };
-                assert!(placeholder(changes, cx).starts_with("Message"));
+                assert_eq!(
+                    placeholder(changes, cx),
+                    format!("Message ({mod_key}↩ to commit)")
+                );
                 changes.set_amend(Some((None, None)), cx);
-                assert!(placeholder(changes, cx).starts_with("Amend message"));
+                assert_eq!(
+                    placeholder(changes, cx),
+                    format!("Amend message ({mod_key}↩ to amend)")
+                );
                 changes.set_amend(None, cx);
-                assert!(placeholder(changes, cx).starts_with("Message"));
+                assert_eq!(
+                    placeholder(changes, cx),
+                    format!("Message ({mod_key}↩ to commit)")
+                );
+                cx.bind_keys([gpui::KeyBinding::new(
+                    &format!("{bound}-shift-enter"),
+                    crate::input::SubmitSecondary,
+                    Some("Composer"),
+                )]);
+                changes.set_amend(None, cx);
+                assert_eq!(
+                    placeholder(changes, cx),
+                    format!("Message ({shifted}↩ to commit)")
+                );
             })
             .unwrap();
     }

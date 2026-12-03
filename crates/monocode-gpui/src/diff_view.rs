@@ -1638,13 +1638,14 @@ impl Render for DiffView {
                             .items_center()
                             .justify_between()
                             .gap_3()
-                            .child(div().text_size(px(10.)).text_color(content(0.35)).child(
-                                if cfg!(target_os = "macos") {
-                                    "⌘↩ to add"
-                                } else {
-                                    "Ctrl+↩ to add"
-                                },
-                            ))
+                            .child(
+                                div().text_size(px(10.)).text_color(content(0.35)).children(
+                                    c.input
+                                        .read(cx)
+                                        .submit_hint(cx)
+                                        .map(|keys| format!("{keys} to add")),
+                                ),
+                            )
                             .child(
                                 div()
                                     .id("add-comment")

@@ -72,6 +72,24 @@ fn discard_staged(paths: Vec<PathBuf>, cx: &App) {
             .detach();
     }
 }
+/// Staged files that no draft or launch claimed, for instance after a crash.
+const STAGED_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+fn sweep_staged(dir: &std::path::Path, now: std::time::SystemTime) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let stale = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_some_and(|age| age > STAGED_MAX_AGE);
+        if stale {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
 /// The interactive `screencapture` runs on a thread of its own: the user can
 /// keep its overlay up for as long as they like.
 async fn capture_screen(path: PathBuf) -> Result<Option<PathBuf>, String> {
@@ -131,10 +149,22 @@ pub(crate) struct Controller {
     pub task: Option<Task<()>>,
     pub events: Option<Subscription>,
     config: String,
+    swept: bool,
     #[cfg(all(target_os = "macos", not(test)))]
     registration: Option<hotkey::Registration>,
 }
 impl Controller {
+    /// Clears out stale staged files, once per run.
+    pub fn sweep_staging(&mut self, cx: &App) {
+        self.sweep_once(paste_staging_dir(), cx);
+    }
+    fn sweep_once(&mut self, dir: PathBuf, cx: &App) {
+        if !std::mem::replace(&mut self.swept, true) {
+            cx.background_executor()
+                .spawn(async move { sweep_staged(&dir, std::time::SystemTime::now()) })
+                .detach();
+        }
+    }
     pub fn configure(
         &mut self,
         prefs: &crate::settings::Preferences,
@@ -852,7 +882,7 @@ impl Focusable for QuickComposer {
     }
 }
 
-fn kbd(text: &'static str) -> impl IntoElement {
+fn kbd(text: impl Into<SharedString>) -> impl IntoElement {
     div()
         .px_1()
         .rounded(px(4.))
@@ -860,7 +890,22 @@ fn kbd(text: &'static str) -> impl IntoElement {
         .border_color(content(0.12))
         .text_size(px(10.))
         .text_color(content(0.55))
-        .child(text)
+        .child(text.into())
+}
+/// The hint of `action`, with the return key drawn as the keycap glyph the
+/// footer uses.
+fn keycap(action: &dyn gpui::Action, cx: &App) -> Option<String> {
+    crate::commands::action_hint(action, cx).map(|keys| keys.replace('↩', "↵"))
+}
+/// Whether `keystroke` alone triggers one of `action`'s bindings in any
+/// context. The start-and-open key is matched here rather than handled as an
+/// action because the permissions list has no `Composer` context, so the
+/// binding would never dispatch there.
+fn is_bound(action: &dyn gpui::Action, keystroke: &gpui::Keystroke, cx: &App) -> bool {
+    cx.key_bindings()
+        .borrow()
+        .bindings_for_action(action)
+        .any(|binding| binding.match_keystrokes(std::slice::from_ref(keystroke)) == Some(false))
 }
 /// The toolbar's and header's pill buttons.
 fn pill(
@@ -1231,21 +1276,23 @@ impl QuickComposer {
                                     .child(error),
                             )
                         } else {
-                            d.child(
+                            d.children(keycap(&input::Submit, cx).map(|keys| {
                                 div()
                                     .flex()
                                     .items_center()
                                     .gap_1()
-                                    .child(kbd("↵"))
-                                    .child("start"),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .child(kbd("⌘↵"))
-                                    .child("start and open"),
+                                    .child(kbd(keys))
+                                    .child("start")
+                            }))
+                            .children(
+                                keycap(&input::SubmitSecondary, cx).map(|keys| {
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(kbd(keys))
+                                        .child("start and open")
+                                }),
                             )
                         }
                     })
@@ -1833,7 +1880,7 @@ impl Render for QuickComposer {
                         this.dismiss(window, cx);
                     }
                     cx.stop_propagation();
-                } else if key == "enter" && m.platform {
+                } else if is_bound(&input::SubmitSecondary, &event.keystroke, cx) {
                     this.launch(true, cx);
                     cx.stop_propagation();
                 } else if key == "p" && m.platform {
@@ -2220,6 +2267,107 @@ mod tests {
             .unwrap();
         cx.run_until_parked();
         assert!(!staged.exists());
+    }
+
+    #[gpui::test]
+    fn a_stale_staged_file_is_swept_once_and_a_fresh_one_kept(cx: &mut TestAppContext) {
+        let dir = crate::shell::scratch_dir::ScratchDir::new("quick-staging-sweep");
+        let stale = dir.join("stale.png");
+        let fresh = dir.join("fresh.png");
+        for path in [&stale, &fresh] {
+            std::fs::write(path, b"png").unwrap();
+        }
+        let old = std::time::SystemTime::now() - STAGED_MAX_AGE * 2;
+        let age = |path: &PathBuf| {
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        };
+        age(&stale);
+        let mut controller = Controller::default();
+        cx.update(|cx| controller.sweep_once(dir.to_path_buf(), cx));
+        cx.run_until_parked();
+        assert!(!stale.exists());
+        assert!(fresh.exists());
+        age(&fresh);
+        cx.update(|cx| controller.sweep_once(dir.to_path_buf(), cx));
+        cx.run_until_parked();
+        assert!(fresh.exists(), "the sweep runs once per run");
+    }
+
+    #[gpui::test]
+    fn the_footer_keys_follow_the_keymap(cx: &mut TestAppContext) {
+        let (bound, shown) = if cfg!(target_os = "macos") {
+            ("cmd", "⌘")
+        } else {
+            ("ctrl", "Ctrl+")
+        };
+        cx.update(|cx| {
+            input::bind(cx);
+            assert_eq!(keycap(&input::Submit, cx).as_deref(), Some("↵"));
+            assert_eq!(
+                keycap(&input::SubmitSecondary, cx),
+                Some(format!("{shown}↵"))
+            );
+            cx.bind_keys([gpui::KeyBinding::new(
+                &format!("{bound}-alt-enter"),
+                input::SubmitSecondary,
+                Some("Composer"),
+            )]);
+            let alt = if cfg!(target_os = "macos") {
+                "⌥"
+            } else {
+                "Alt+"
+            };
+            assert_eq!(
+                keycap(&input::SubmitSecondary, cx),
+                Some(format!("{shown}{alt}↵"))
+            );
+        });
+    }
+
+    fn start_and_open(picker: Option<Picker>, cx: &mut TestAppContext) -> Option<Launch> {
+        cx.update(input::bind);
+        let window = open(cx);
+        let launched = std::rc::Rc::new(std::cell::RefCell::new(None));
+        window
+            .update(cx, |view, window, cx| {
+                let sink = launched.clone();
+                cx.subscribe_in(&cx.entity(), window, move |_, _, launch: &Launch, _, _| {
+                    *sink.borrow_mut() = Some(launch.clone());
+                })
+                .detach();
+                view.input
+                    .update(cx, |i, cx| i.set_text("fix it".into(), cx));
+                view.focus(window, cx);
+                if let Some(picker) = picker {
+                    view.open(picker, window, cx);
+                }
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.simulate_keystrokes(
+            window.into(),
+            if cfg!(target_os = "macos") {
+                "cmd-enter"
+            } else {
+                "ctrl-enter"
+            },
+        );
+        launched.take()
+    }
+
+    #[gpui::test]
+    fn the_start_and_open_key_launches_in_the_foreground(cx: &mut TestAppContext) {
+        assert!(start_and_open(None, cx).is_some_and(|l| l.foreground));
+    }
+
+    #[gpui::test]
+    fn the_start_and_open_key_launches_from_the_permissions_list(cx: &mut TestAppContext) {
+        assert!(start_and_open(Some(Picker::Permissions), cx).is_some_and(|l| l.foreground));
     }
 
     #[gpui::test]

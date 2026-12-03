@@ -142,14 +142,12 @@ impl Inbox {
         .detach();
         let search = cx.new(|cx| Input::field("Filter inbox", "Filter inbox", content(0.4), cx));
         let comment = cx.new(|cx| {
-            Input::textarea(cx)
-                .label("Comment")
-                .placeholder(if cfg!(target_os = "macos") {
-                    "Leave a comment (⌘↩)"
-                } else {
-                    "Leave a comment (Ctrl+Enter)"
-                })
-                .rows(40., 144.)
+            let input = Input::textarea(cx).label("Comment").rows(40., 144.);
+            let placeholder = match input.submit_hint(cx) {
+                Some(keys) => format!("Leave a comment ({keys})"),
+                None => "Leave a comment".into(),
+            };
+            input.placeholder(placeholder)
         });
         let connect_url = cx.new(|cx| Input::field("Instance URL", "https://", content(0.4), cx));
         let connect_email = cx.new(|cx| Input::field("Email", "you@example.com", content(0.4), cx));
@@ -689,6 +687,35 @@ mod tests {
             merged.items.iter().map(|i| i.number).collect::<Vec<_>>(),
             [1, 2]
         );
+    }
+
+    #[gpui::test]
+    fn the_comment_hint_names_the_submit_key_of_the_keymap(cx: &mut TestAppContext) {
+        cx.update(crate::input::bind);
+        let store = monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap();
+        let (_, inbox) = crate::ui::testing::open_under_workspace(cx, |window, cx| {
+            cx.new(|cx| {
+                Inbox::new(
+                    Database::new(store),
+                    cx.new(|_| InboxService::default()),
+                    vec![],
+                    PathBuf::from("/private/tmp/inbox-hint"),
+                    window,
+                    cx,
+                )
+            })
+        });
+        let key = if cfg!(target_os = "macos") {
+            "⌘"
+        } else {
+            "Ctrl+"
+        };
+        inbox.read_with(cx, |inbox, cx| {
+            assert_eq!(
+                inbox.actions.comment.read(cx).placeholder_text().as_ref(),
+                format!("Leave a comment ({key}↩)")
+            );
+        });
     }
 
     #[gpui::test]

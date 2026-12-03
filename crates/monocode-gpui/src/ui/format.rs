@@ -1,12 +1,5 @@
-//! Text formatting shared across surfaces: counts, sizes, shortcut
-//! modifiers and file names.
-
-/// The modifier labels shortcut hints are spelled with.
-pub(crate) const MOD: &str = if cfg!(target_os = "macos") {
-    "⌘"
-} else {
-    "Ctrl+"
-};
+//! Text formatting shared across surfaces: counts, sizes and file
+//! names.
 
 /// `1234567` as `1,234,567`.
 pub(crate) fn format_integer(value: i64) -> String {

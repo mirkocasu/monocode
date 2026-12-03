@@ -4,6 +4,7 @@ use gpui::prelude::*;
 use gpui::{App, Context, Window, px};
 impl Shell {
     pub(super) fn configure_quick_composer(&mut self, cx: &mut Context<Self>) {
+        self.quick.sweep_staging(cx);
         if let Some(receiver) = self.quick.configure(&self.workspace.preferences) {
             self.quick.task = Some(cx.spawn(async move |this, cx| {
                 while receiver.recv().await.is_ok() {

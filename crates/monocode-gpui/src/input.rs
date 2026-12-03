@@ -372,6 +372,15 @@ impl Input {
     pub(crate) fn text(&self) -> &SharedString {
         &self.content
     }
+    /// The keys that submit this input, as the live keymap spells them.
+    pub(crate) fn submit_hint(&self, cx: &App) -> Option<String> {
+        let action: &dyn gpui::Action = if self.secondary_submit {
+            &SubmitSecondary
+        } else {
+            &Submit
+        };
+        crate::commands::action_hint(action, cx)
+    }
     /// Counts every change to the text, including ones that emit no
     /// [`Changed`], so observers can skip notifies that left it alone.
     pub(crate) fn text_revision(&self) -> u64 {
