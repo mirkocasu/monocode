@@ -996,6 +996,28 @@ fn saves_made_while_a_write_is_pending_share_one_write(cx: &mut TestAppContext) 
 }
 
 #[gpui::test]
+fn a_write_queued_behind_a_failed_one_tries_again(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    cx.run_until_parked();
+    let path = PathBuf::from(&s.project).join("native.sqlite");
+    let before = s.manager.update(cx, |m, cx| {
+        m.store = Database::new(Store::open_read_only(&path).unwrap());
+        let before = m.roster.writes_sent;
+        m.roster.get_mut(&s.id).unwrap().heartbeat_minutes = 41;
+        m.save(cx);
+        m.roster.get_mut(&s.id).unwrap().heartbeat_minutes = 42;
+        m.save(cx);
+        before
+    });
+    cx.run_until_parked();
+    let (sent, error) = s
+        .manager
+        .read_with(cx, |m, _| (m.roster.writes_sent, m.error.clone()));
+    assert!(error.is_some());
+    assert_eq!(sent - before, 2, "the second save is not dropped");
+}
+
+#[gpui::test]
 fn session_search_ignores_surrounding_spaces(cx: &mut TestAppContext) {
     let s = setup(cx);
     let (session, _) = summary_only_session(&s, cx);

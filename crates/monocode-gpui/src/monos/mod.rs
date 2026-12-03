@@ -696,6 +696,8 @@ impl Monos {
             let result = work.await;
             let _ = this.update(cx, |this, cx| match result {
                 Err(error) => {
+                    // The write behind this one, if any, tries again.
+                    this.roster.unsaved = true;
                     this.error = Some(error);
                     cx.notify();
                 }
