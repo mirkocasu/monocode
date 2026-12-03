@@ -542,14 +542,19 @@ impl Shell {
                 .any(|(_, pane)| is_equal_or_inside(&pane.cwd, path))
     }
     /// The dock terminal the window draws, if any: the active tab of an open
-    /// or sliding dock, or of the panel's Terminal tab.
+    /// or sliding dock, or of the panel's Terminal tab while the panel shows
+    /// or slides.
     fn terminal_on_screen(&self, cx: &App) -> Option<EntityId> {
         if self.workspace_covered(cx) {
             return None;
         }
         let project = &self.workspace.project;
         let shown = if self.terminal_placement(cx) == Placement::Panel {
-            self.right_panel_shown(cx) && self.panel_terminal_shown(cx)
+            self.right_panel_shown(cx)
+                && self
+                    .right_panel
+                    .as_ref()
+                    .is_some_and(|p| p.read(cx).tab(cx) == crate::right_panel::RightTab::Terminal)
         } else {
             self.terminals
                 .slide
@@ -565,6 +570,7 @@ impl Shell {
     /// Terminals show while their project's dock does; the dock's tabs of a
     /// restored project start their shells once it is shown.
     pub(super) fn sync_terminals(&mut self, cx: &mut Context<Self>) {
+        self.start_shown_terminals(cx);
         let project = self.workspace.project.clone();
         // Touching a terminal redraws the window on its output, so they are
         // only touched when what they show changes.
@@ -579,23 +585,26 @@ impl Shell {
                 .collect::<Vec<_>>(),
             on_screen,
         );
-        if self.terminals.shown.as_ref() != Some(&shown) {
-            for (path, dock) in self.workspace.docks_iter() {
-                let shown = path == project && !self.app_view_open();
-                for entry in dock.entries() {
-                    if let Some(terminal) = self.terminals.dock.get(&entry.id) {
-                        let drawn = on_screen == Some(terminal.entity_id());
-                        terminal.update(cx, |t, cx| {
-                            t.set_visible(shown, cx);
-                            t.set_on_screen(drawn, cx);
-                        });
-                    }
+        if self.terminals.shown.as_ref() == Some(&shown) {
+            return;
+        }
+        for (path, dock) in self.workspace.docks_iter() {
+            let shown = path == project && !self.app_view_open();
+            for entry in dock.entries() {
+                if let Some(terminal) = self.terminals.dock.get(&entry.id) {
+                    let drawn = on_screen == Some(terminal.entity_id());
+                    terminal.update(cx, |t, cx| {
+                        t.set_visible(shown, cx);
+                        t.set_on_screen(drawn, cx);
+                    });
                 }
             }
-            self.terminals.shown = Some(shown);
         }
-        // Shells start only once their dock or panel tab shows, not while
-        // a page or a Mono covers the workspace.
+        self.terminals.shown = Some(shown);
+    }
+    /// Shells start only once their dock or panel tab shows, not while a
+    /// page or a Mono covers the workspace.
+    fn start_shown_terminals(&mut self, cx: &mut Context<Self>) {
         if self.workspace_covered(cx) {
             return;
         }
@@ -605,6 +614,7 @@ impl Shell {
             }
             return;
         }
+        let project = self.workspace.project.clone();
         let sliding = self
             .terminals
             .slide
@@ -998,6 +1008,86 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_dock_that_slid_shut_stops_drawing_its_terminal(cx: &mut TestAppContext) {
+        let (window, _, _) = window(cx);
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let terminal = window
+            .update(cx, |shell, w, cx| {
+                shell.new_terminal(w, cx);
+                shell.live_terminals()[0].clone()
+            })
+            .unwrap();
+        frames(cx, 2);
+        cx.update(|cx| cx.set_reduce_motion(false));
+        let on_screen = |cx: &mut TestAppContext| terminal.read_with(cx, |t, _| t.is_on_screen());
+        window
+            .update(cx, |shell, w, cx| {
+                shell.toggle_dock(w, cx);
+                let (_, slide) = shell.terminals.slide.as_ref().unwrap();
+                slide.freeze_elapsed(std::time::Duration::from_millis(50));
+            })
+            .unwrap();
+        frames(cx, 2);
+        assert!(on_screen(cx), "the closing slide still draws it");
+        window
+            .update(cx, |shell, _, _| {
+                let (_, slide) = shell.terminals.slide.as_ref().unwrap();
+                slide.elapsed(std::time::Duration::from_secs(5));
+            })
+            .unwrap();
+        frames(cx, 2);
+        window
+            .update(cx, |shell, _, _| assert!(shell.terminals.slide.is_none()))
+            .unwrap();
+        assert!(!on_screen(cx));
+    }
+
+    #[gpui::test]
+    fn the_panels_terminal_stays_on_screen_while_the_panel_slides_shut(cx: &mut TestAppContext) {
+        let (window, _, _) = window(cx);
+        let terminal = window
+            .update(cx, |shell, w, cx| {
+                cx.set_reduce_motion(true);
+                shell.workspace.set_classic_layout(false);
+                shell.layout_changed(cx);
+                shell.workspace.preferences.set_terminal_placement("panel");
+                shell.toggle_terminal(w, cx);
+                shell.live_terminals()[0].clone()
+            })
+            .unwrap();
+        frames(cx, 2);
+        cx.update(|cx| cx.set_reduce_motion(false));
+        let on_screen = |cx: &mut TestAppContext| terminal.read_with(cx, |t, _| t.is_on_screen());
+        window
+            .update(cx, |shell, w, cx| {
+                shell.toggle_terminal(w, cx);
+                shell
+                    .right_slide
+                    .as_ref()
+                    .unwrap()
+                    .freeze_elapsed(std::time::Duration::from_millis(50));
+            })
+            .unwrap();
+        frames(cx, 2);
+        assert!(on_screen(cx), "the closing slide still draws it");
+        window
+            .update(cx, |shell, _, _| {
+                assert!(!shell.workspace.right_panel_open);
+                shell
+                    .right_slide
+                    .as_ref()
+                    .unwrap()
+                    .elapsed(std::time::Duration::from_secs(5));
+            })
+            .unwrap();
+        frames(cx, 2);
+        window
+            .update(cx, |shell, _, _| assert!(shell.right_slide.is_none()))
+            .unwrap();
+        assert!(!on_screen(cx));
+    }
+
+    #[gpui::test]
     fn another_projects_terminal_output_does_not_redraw_the_window(cx: &mut TestAppContext) {
         let (window, _, _) = window(cx);
         let (term_id, terminal) = window
@@ -1094,5 +1184,18 @@ mod tests {
             .update(cx, |shell, window, cx| shell.close_settings(window, cx))
             .unwrap();
         assert_eq!(started(cx), 4, "showing the dock again does");
+        let drawn = window
+            .update(cx, |shell, _, cx| {
+                shell
+                    .live_terminals_for("/work/monocode")
+                    .iter()
+                    .filter(|t| t.read(cx).is_on_screen())
+                    .count()
+            })
+            .unwrap();
+        assert_eq!(
+            drawn, 1,
+            "of the shells it starts, only the active tab is drawn"
+        );
     }
 }

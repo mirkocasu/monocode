@@ -240,6 +240,8 @@ impl Shell {
                 let (t, done) = slide.at(crate::motion::now(cx));
                 if done {
                     self.terminals.slide = None;
+                    // A dock that slid shut no longer draws its terminal.
+                    cx.defer_in(window, |this, _, cx| this.sync_terminals(cx));
                     None
                 } else {
                     window.request_animation_frame();

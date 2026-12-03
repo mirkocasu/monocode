@@ -1498,12 +1498,12 @@ impl Shell {
                         if *tab == crate::right_panel::RightTab::Terminal {
                             this.ensure_panel_terminal(cx);
                         }
+                        // The panel's tab decides whether its terminal is drawn.
+                        cx.notify();
                     }
                     PanelEvent::Reordered(order) => this.workspace.set_right_panel_tabs(order),
                 }
                 this.save(cx);
-                // The panel's tab decides whether its terminal is drawn.
-                cx.notify();
             }));
         self.observations.push(cx.subscribe_in(
             &changes,
