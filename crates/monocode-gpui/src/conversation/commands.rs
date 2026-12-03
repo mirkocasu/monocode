@@ -1,11 +1,11 @@
 //! Composer commands are handled before taking a draft or entering the turn queue.
 use super::{Conversation, SessionChanged, readiness::Blocker};
+use crate::composer_completion::Builtin;
 use crate::store::locked;
 use gpui::Context;
 use monocode_core::provider::{self, Event, Kind, Request};
 use monocode_core::tool::{ToolCall, ToolState};
-use monocode_core::transcript::Role as RowRole;
-use monocode_core::transcript::Row;
+use monocode_core::transcript::{Transcript, set_tool_call, tool_call};
 use std::sync::atomic::Ordering;
 
 impl Conversation {
@@ -13,7 +13,7 @@ impl Conversation {
     /// A rejected command keeps its draft and attachments intact.
     pub(super) fn handle_local_command(&mut self, cx: &mut Context<Self>) -> bool {
         let text = self.composer.input().read(cx).text().trim().to_owned();
-        if text.eq_ignore_ascii_case("/mcp") {
+        if Builtin::Mcp.is_typed(&text) {
             if self.composer.input().read(cx).is_composing() {
                 return true;
             }
@@ -25,16 +25,16 @@ impl Conversation {
         if self.git_action_command(&text, cx) {
             return true;
         }
-        if let Some(request) = monocode_core::composer::consume_command(&text, "visualize") {
+        if let Some(request) = Builtin::Visualize.consume(&text) {
             self.visualize_command(&text, request, cx);
             return true;
         }
-        if let Some(question) = monocode_core::composer::consume_command(&text, "btw") {
+        if let Some(question) = Builtin::Btw.consume(&text) {
             let question = question.trim().to_owned();
             self.open_btw(question, false, cx);
             return true;
         }
-        if !text.eq_ignore_ascii_case("/compact") {
+        if !Builtin::Compact.is_typed(&text) {
             return false;
         }
         self.compact_context(cx);
@@ -156,19 +156,16 @@ impl Conversation {
             ),
             monocode_core::tool::COMPACTION,
         );
-        let mut compact_row = Row {
-            role: RowRole::Tool,
-            text: serde_json::to_string(&compact_tool).unwrap(),
-            first: true,
-            sent_at: Some(monocode_core::time::now_ms()),
-            action: None,
-        };
+        let mut compact_rows = Transcript::default();
+        compact_rows.begin_tool(&compact_tool);
+        let mut compact_rows = compact_rows.rows;
         self.transcript.update(cx, |view, cx| {
             view.run_tool_outside_turn(&compact_tool.id);
-            view.patch(compact_start, vec![compact_row.clone()], cx);
+            view.patch(compact_start, compact_rows.clone(), cx);
         });
+        let compact_id = compact_tool.id.clone();
         let compact_draft = self.composer.input().read(cx).text().clone();
-        let clear_command = compact_draft.trim().eq_ignore_ascii_case("/compact");
+        let clear_command = Builtin::Compact.is_typed(compact_draft.trim());
         let store = self.store.clone();
         let session = self.summary.id;
         let source_provider = self.summary.provider.clone();
@@ -187,7 +184,7 @@ impl Conversation {
                     if let Some(reason) = db.edit_recovery_reason(session)? {
                         return Err(reason);
                     }
-                    db.write_rows(session, compact_start, &[compact_row.clone()])?;
+                    db.write_rows(session, compact_start, &compact_rows)?;
                 }
                 let binary = provider::resolve(kind).ok_or_else(|| kind.unavailable_hint())?;
                 let request = Request {
@@ -231,22 +228,26 @@ impl Conversation {
                 ToolState::Failed
             };
             compact_tool.output = result.as_ref().err().map_or("", String::as_str).into();
-            compact_row.text = serde_json::to_string(&compact_tool).unwrap();
+            set_tool_call(&mut compact_rows, 0, &compact_tool);
             let saved = locked(&store)
-                .and_then(|store| store.write_rows(session, compact_start, &[compact_row.clone()]));
-            (result.and(saved), context, commands, compact_row)
+                .and_then(|store| store.write_rows(session, compact_start, &compact_rows));
+            (result.and(saved), context, commands, compact_rows)
         });
         cx.spawn(async move |this, cx| {
-            let (result, context, commands, compact_row) = work.await;
+            let (result, context, commands, compact_rows) = work.await;
             let _ = this.update(cx, |this, cx| {
+                this.transcript.update(cx, |view, cx| {
+                    if tool_call(view.source_rows(), compact_start)
+                        .is_some_and(|row| row.id == compact_id)
+                    {
+                        view.patch(compact_start, compact_rows, cx);
+                    }
+                });
                 if this.turn.submission_generation() != generation {
                     return;
                 }
                 this.turn.set_busy(false);
                 this.turn.set_stopping(false);
-                this.transcript.update(cx, |view, cx| {
-                    view.patch(compact_start, vec![compact_row], cx);
-                });
                 let source_selected = this.summary.provider == source_provider
                     && this.settings.account.id == source_account;
                 if let Some(commands) = commands.filter(|_| source_selected) {
@@ -289,6 +290,8 @@ mod tests {
     use crate::{input, store::Database};
     use gpui::{TestAppContext, prelude::*};
     use monocode_core::store::Store;
+    use monocode_core::tool::ToolState;
+    use monocode_core::transcript::tool_call;
     use std::path::{Path, PathBuf};
 
     #[gpui::test]
@@ -314,7 +317,12 @@ mod tests {
         let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
         window
             .update(visual, |view, _, cx| {
-                for text in ["/visualizer", "Explain /visualize", "> /visualize"] {
+                for text in [
+                    "/visualizer",
+                    "Explain /visualize",
+                    "> /visualize",
+                    "/btwx why",
+                ] {
                     view.composer
                         .input()
                         .update(cx, |input, cx| input.set_text(text.into(), cx));
@@ -348,6 +356,48 @@ mod tests {
                         .collect::<String>(),
                     "/Visualize Compare the two approaches"
                 );
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn a_superseded_compaction_still_settles_its_row(cx: &mut TestAppContext) {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let mut summary = store.create("codex", "/missing/compaction").unwrap();
+        summary.provider_id = Some("thread".into());
+        let window = cx.update(|cx| {
+            input::bind(cx);
+            crate::popover::bind(cx);
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|cx| {
+                    let mut view = Conversation::new(summary, Database::new(store), cx);
+                    view.turn.set_loaded(true);
+                    view.summary.has_messages = true;
+                    view
+                })
+            })
+            .unwrap()
+        });
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        let state = |view: &Conversation, cx: &gpui::App| {
+            tool_call(view.transcript.read(cx).source_rows(), 0).map(|call| call.state)
+        };
+        monocode_core::cli::configure(&std::collections::HashMap::from([(
+            "codex".to_owned(),
+            "/nonexistent/codex".to_owned(),
+        )]));
+        window
+            .update(visual, |view, _, cx| {
+                view.compact_context(cx);
+                assert_eq!(state(view, cx), Some(ToolState::Running));
+                view.turn.begin();
+            })
+            .unwrap();
+        visual.run_until_parked();
+        monocode_core::cli::configure(&std::collections::HashMap::new());
+        window
+            .update(visual, |view, _, cx| {
+                assert_eq!(state(view, cx), Some(ToolState::Failed));
             })
             .unwrap();
     }

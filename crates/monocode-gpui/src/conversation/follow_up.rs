@@ -1,6 +1,8 @@
 //! The composer's durable follow-ups and saved user draft.
-use super::{Conversation, Launch, Launched, SessionChanged, composer_shelf, locked};
-use crate::{input, theme::content, ui::icon};
+use super::{
+    Conversation, Launch, Launched, SessionChanged, composer_shelf, locked, readiness::Blocker,
+};
+use crate::{composer_completion::Builtin, input, theme::content, ui::icon};
 use gpui::{
     AnyElement, Context, Entity, Focusable, MouseButton, Role, SharedString, Subscription, Window,
     div, prelude::*, px,
@@ -179,11 +181,9 @@ pub(super) struct QueueEdit {
 impl Conversation {
     pub(super) fn draft_active(&self, cx: &gpui::App) -> bool {
         self.follow_ups.draft_selected
-            || monocode_core::composer::consume_command(
-                self.composer.input().read(cx).text(),
-                "draft",
-            )
-            .is_some()
+            || Builtin::Draft
+                .consume(self.composer.input().read(cx).text())
+                .is_some()
     }
     pub(super) fn message(
         &mut self,
@@ -318,9 +318,7 @@ impl Conversation {
             return;
         }
         let raw = self.composer.input().read(cx).text().to_string();
-        let text = monocode_core::composer::consume_command(&raw, "draft")
-            .unwrap_or(&raw)
-            .to_owned();
+        let text = Builtin::Draft.consume(&raw).unwrap_or(&raw).to_owned();
         if text.trim().is_empty() && self.composer.attachments().is_empty() {
             return;
         }
@@ -450,7 +448,7 @@ impl Conversation {
         }
     }
     pub(super) fn pump_follow_ups(&mut self, cx: &mut Context<Self>) {
-        if self.editing_last_turn.pending() || self.turn.stopping() {
+        if self.blocked_by(&[Blocker::EditingLastTurn, Blocker::Stopping], cx) {
             return;
         }
         if !self.history_ready() {
@@ -458,13 +456,16 @@ impl Conversation {
             // The load completion pumps the durable queue after restoring rows.
             return;
         }
-        if self.settings.usage_limit.is_some()
-            || self.settings.worktree_removed
-            || self.accounts.is_switching()
-            || self.mono.is_active()
-            || !self.turn.loaded()
-            || self.turn.preparing_worktree()
-            || (self.follow_ups.state.paused && self.follow_ups.requested.is_none())
+        if self.blocked_by(
+            &[
+                Blocker::UsageLimit,
+                Blocker::WorktreeRemoved,
+                Blocker::AccountSwitch,
+                Blocker::Mono,
+                Blocker::PreparingWorktree,
+            ],
+            cx,
+        ) || (self.follow_ups.state.paused && self.follow_ups.requested.is_none())
             || self.follow_ups.sending.is_some()
             || self.follow_ups.resuming
             || self.follow_ups.persisted < self.follow_ups.state.revision
@@ -962,6 +963,62 @@ mod tests {
             })
             .unwrap()
         })
+    }
+
+    #[gpui::test]
+    fn the_queue_waits_while_the_conversation_is_blocked(cx: &mut TestAppContext) {
+        let window = conversation(cx);
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, cx| {
+                view.summary.provider = "fixture".into();
+                view.summary.has_messages = true;
+                type Block = fn(&mut Conversation, bool, &mut gpui::Context<Conversation>);
+                let blocks: [(&str, Block); 6] = [
+                    ("usage limit", |view, on, _| {
+                        view.settings.usage_limit = on.then(Default::default);
+                    }),
+                    ("removed worktree", |view, on, _| {
+                        view.settings.worktree_removed = on;
+                    }),
+                    ("account switch", |view, on, _| {
+                        view.accounts.set_switching_for_test(on);
+                    }),
+                    ("Mono", |view, on, cx| {
+                        if on {
+                            view.configure_mono(
+                                monocode_core::mono::Mono::default(),
+                                "/tmp".into(),
+                                Default::default(),
+                                cx,
+                            );
+                        } else {
+                            view.mono.set_context_for_test(None);
+                        }
+                    }),
+                    ("worktree setup", |view, on, _| {
+                        view.turn.set_preparing_worktree(on);
+                    }),
+                    ("stopping", |view, on, _| view.turn.set_stopping(on)),
+                ];
+                for (name, block) in blocks {
+                    view.follow_ups.set_messages_for_test(vec![
+                        monocode_core::follow_up::Message {
+                            id: "queued".into(),
+                            text: "Later".into(),
+                            ..Default::default()
+                        },
+                    ]);
+                    block(view, true, cx);
+                    view.pump_follow_ups(cx);
+                    assert!(!view.turn.busy(), "{name}");
+                    assert!(view.follow_ups.sending.is_none(), "{name}");
+                    block(view, false, cx);
+                }
+                view.pump_follow_ups(cx);
+                assert!(view.turn.busy());
+            })
+            .unwrap();
     }
 
     #[gpui::test]

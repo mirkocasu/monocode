@@ -1,5 +1,5 @@
 use super::{ChooseFolder, Conversation, FUCHSIA_300, Launch, readiness::Blocker, tool_pill};
-use crate::{input, store::locked, theme::content, ui::icon};
+use crate::{composer_completion::Builtin, input, store::locked, theme::content, ui::icon};
 use gpui::{AnyElement, Context, CursorStyle, MouseButton, Role, div, prelude::*, px};
 use monocode_core::{
     agent::{Settings, TurnRequest},
@@ -47,7 +47,7 @@ impl Conversation {
     pub(crate) fn folder_chosen(&mut self, cx: &mut Context<Self>) {
         self.composer.set_folder_selected(true);
         let text = self.composer.input().read(cx).text().clone();
-        if text.trim().eq_ignore_ascii_case("/add-to-folder") {
+        if Builtin::AddToFolder.is_typed(text.trim()) {
             self.composer
                 .input()
                 .update(cx, |input, cx| input.set_text(format!("{text} "), cx));

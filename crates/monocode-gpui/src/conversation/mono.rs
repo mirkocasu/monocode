@@ -1,6 +1,6 @@
 use super::{
     COMPOSER_COLUMN, COMPOSER_RADIUS, ComposerMenu, Conversation, Launch, SessionChanged,
-    composer_surface, model_control_toggle,
+    composer_surface, model_control_toggle, readiness::Blocker,
 };
 use crate::{
     input,
@@ -258,11 +258,14 @@ impl Conversation {
         if self.settings.pending_provider_switch.is_some() && self.turn.busy() {
             self.stop(cx);
         }
-        if self.turn.stopping()
-            || !self.turn.loaded()
-            || self.settings.usage_limit.is_some()
-            || self.accounts.is_switching()
-        {
+        if self.blocked_by(
+            &[
+                Blocker::Stopping,
+                Blocker::UsageLimit,
+                Blocker::AccountSwitch,
+            ],
+            cx,
+        ) {
             return false;
         }
         if self.turn.busy() {
@@ -380,7 +383,7 @@ impl Conversation {
     }
     pub(crate) fn mono_post(
         &mut self,
-        role: &str,
+        role: RowRole,
         text: String,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
@@ -391,7 +394,6 @@ impl Conversation {
         if self.turn.busy() || self.turn.stopping() {
             return Err("Wait for the current turn before posting a report".into());
         }
-        let role = RowRole::from(role);
         let mut posted = monocode_core::transcript::Transcript::default();
         if role == RowRole::Assistant {
             // A posted report is its own completed run. Its boundary keeps a
@@ -570,28 +572,14 @@ impl Conversation {
                 );
             }
         }
-        let effort_noun = self.effort_setting_label();
+        let effort_key = Kind::from_id(&self.summary.provider).facts().effort_key;
         items.sort_by_key(|action| {
             let key = action
                 .id
                 .strip_prefix("model-control:")
                 .or_else(|| action.id.strip_prefix("model-toggle:"))
                 .unwrap_or(&action.id);
-            match key {
-                "fast" => 0,
-                "lead" => 1,
-                "effort" => 2,
-                "sidekick" => 3,
-                "reasoning" if effort_noun == "Reasoning" => 5,
-                "reasoning" => 4,
-                "reasoningEffort" | "reasoning_effort" => 5,
-                "service-tier" | "serviceTier" => 6,
-                "thinking" => 7,
-                "variant" => 8,
-                "agent" => 9,
-                "context" => 10,
-                _ => 99,
-            }
+            model_option_rank(key, effort_key)
         });
         items.into_iter().map(MenuItem::from).collect()
     }
@@ -1228,9 +1216,31 @@ impl Conversation {
     }
 }
 
+/// Where a model option sits in the Mono menu. The generic reasoning entry
+/// goes with the provider's own effort control when that is a reasoning-effort
+/// key.
+fn model_option_rank(key: &str, effort_key: &str) -> u8 {
+    let reasoning_effort = |key| matches!(key, "reasoningEffort" | "reasoning_effort");
+    match key {
+        "fast" => 0,
+        "lead" => 1,
+        "effort" => 2,
+        "sidekick" => 3,
+        "reasoning" if reasoning_effort(effort_key) => 5,
+        "reasoning" => 4,
+        key if reasoning_effort(key) => 5,
+        "service-tier" | "serviceTier" => 6,
+        "thinking" => 7,
+        "variant" => 8,
+        "agent" => 9,
+        "context" => 10,
+        _ => 99,
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::Conversation;
+    use super::{Conversation, model_option_rank};
     use crate::store::{Database, locked};
     use gpui::{TestAppContext, prelude::*};
     use monocode_core::{
@@ -1240,6 +1250,69 @@ mod tests {
     };
     use serde_json::json;
     use std::path::Path;
+
+    #[test]
+    fn the_reasoning_entry_sorts_with_the_providers_own_effort_control() {
+        let mut keys = ["thinking", "reasoningEffort", "reasoning", "effort", "fast"];
+        keys.sort_by_key(|key| model_option_rank(key, Kind::Claude.facts().effort_key));
+        assert_eq!(
+            keys,
+            ["fast", "effort", "reasoning", "reasoningEffort", "thinking"]
+        );
+        assert_eq!(
+            model_option_rank("reasoning", Kind::Codex.facts().effort_key),
+            5
+        );
+        assert_eq!(
+            model_option_rank("reasoning", Kind::Claude.facts().effort_key),
+            4
+        );
+        assert_eq!(
+            model_option_rank("reasoning_effort", Kind::Cursor.facts().effort_key),
+            5
+        );
+        assert_eq!(
+            model_option_rank("other", Kind::Codex.facts().effort_key),
+            99
+        );
+    }
+
+    #[gpui::test]
+    fn a_mono_message_waits_while_the_chat_stops_switches_account_or_hits_a_limit(
+        cx: &mut TestAppContext,
+    ) {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let mut summary = store.create("codex", "/missing/mono-dispatch").unwrap();
+        summary.provider = "fixture".into();
+        let chat = cx.new(|cx| {
+            let mut chat = Conversation::new(summary, Database::new(store), cx);
+            chat.turn.set_loaded(true);
+            chat
+        });
+        cx.run_until_parked();
+        let message = monocode_core::mono::Message {
+            id: "mono-message".into(),
+            text: "Hello".into(),
+            sent_at: None,
+            internal: false,
+            error: None,
+            attachments: Vec::new(),
+        };
+        chat.update(cx, |chat, cx| {
+            chat.turn.set_stopping(true);
+            assert!(!chat.mono_dispatch(&message, cx));
+            chat.turn.set_stopping(false);
+            chat.accounts.set_switching_for_test(true);
+            assert!(!chat.mono_dispatch(&message, cx));
+            chat.accounts.set_switching_for_test(false);
+            chat.settings.usage_limit = Some(Default::default());
+            assert!(!chat.mono_dispatch(&message, cx));
+            chat.settings.usage_limit = None;
+            assert!(!chat.turn.busy());
+            assert!(chat.mono_dispatch(&message, cx));
+            assert!(chat.turn.busy());
+        });
+    }
 
     #[gpui::test]
     fn long_reports_preserve_card_and_follow_up_positions(cx: &mut TestAppContext) {
@@ -1261,17 +1334,19 @@ mod tests {
                 chat.turn.set_loaded(true);
                 chat.transcript
                     .update(cx, |view, cx| view.patch(0, history.rows.clone(), cx));
-                chat.mono_post("assistant", report.clone(), cx).unwrap();
+                chat.mono_post(RowRole::Assistant, report.clone(), cx)
+                    .unwrap();
                 let card_index = chat.mono_rows(cx).len();
                 let mut card = json!({
                     "id":"report-card", "type":"document", "documentId":"report-document",
                     "title":"Bug triage", "summary":"Detailed findings 🙂. ".repeat(200),
                 });
-                chat.mono_post("mono-card", card.to_string(), cx).unwrap();
+                chat.mono_post(RowRole::MonoCard, card.to_string(), cx)
+                    .unwrap();
                 card["title"] = json!("Updated bug triage");
                 chat.mono_patch_card(card_index, "report-card", card.clone(), cx)
                     .unwrap();
-                chat.mono_post("assistant", "Another report".into(), cx)
+                chat.mono_post(RowRole::Assistant, "Another report".into(), cx)
                     .unwrap();
 
                 let rows = chat.mono_rows(cx).to_vec();
@@ -1352,7 +1427,7 @@ mod tests {
         crate::store::forbid_store_locks(|| {
             chat.update(cx, |chat, cx| {
                 chat.turn.set_loaded(true);
-                chat.mono_post("assistant", "Queued status".into(), cx)
+                chat.mono_post(RowRole::Assistant, "Queued status".into(), cx)
                     .unwrap();
                 assert!(chat.apply_model_pick(&crate::pickers::ModelPicked(Kind::Codex, None), cx));
                 assert!(!chat.submit_edited(cx));

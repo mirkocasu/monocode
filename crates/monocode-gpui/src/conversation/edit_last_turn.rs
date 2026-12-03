@@ -1,6 +1,6 @@
 //! Last-turn editing recalls first, and rewinds only when the user resubmits.
 use super::{Conversation, SessionChanged, readiness::Blocker};
-use crate::store::locked;
+use crate::{composer_completion::Builtin, store::locked};
 use gpui::{Context, Focusable, Window};
 use monocode_core::{
     agent::Settings,
@@ -196,11 +196,11 @@ impl Conversation {
             return true;
         }
         let text = self.composer.input().read(cx).text().trim();
-        if text.eq_ignore_ascii_case("/compact")
-            || text.eq_ignore_ascii_case("/mcp")
-            || ["btw", "draft", "add-to-folder"]
+        if Builtin::Compact.is_typed(text)
+            || Builtin::Mcp.is_typed(text)
+            || [Builtin::Btw, Builtin::Draft, Builtin::AddToFolder]
                 .iter()
-                .any(|command| monocode_core::composer::consume_command(text, command).is_some())
+                .any(|command| command.consume(text).is_some())
             || self.draft_active(cx)
         {
             self.turn

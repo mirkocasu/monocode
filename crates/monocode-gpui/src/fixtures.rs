@@ -111,8 +111,7 @@ pub(crate) fn chat() -> Transcript {
             ToolState::Running,
         ),
     ] {
-        t.begin(RowRole::Tool);
-        t.rows.last_mut().unwrap().text = serde_json::to_string(&ToolCall {
+        t.begin_tool(&ToolCall {
             id: id.into(),
             name: name.into(),
             input: input.into(),
@@ -120,8 +119,7 @@ pub(crate) fn chat() -> Transcript {
             state,
             panel: None,
             display: None,
-        })
-        .unwrap();
+        });
     }
     t
 }
@@ -169,16 +167,14 @@ pub(crate) fn visual_story() -> Transcript {
         let mut call = ToolCall::new(id, name);
         call.input = input;
         call.state = ToolState::Completed;
-        serde_json::to_string(&call).unwrap()
+        call
     };
-    transcript.begin(RowRole::Tool);
-    transcript.append(&tool(
+    transcript.begin_tool(&tool(
         "read-deploys",
         "Read",
         r#"{"file_path":"ops/deploys.json"}"#.into(),
     ));
-    transcript.begin(RowRole::Tool);
-    transcript.append(&tool(
+    transcript.begin_tool(&tool(
         "count-deploys",
         "Bash",
         r#"{"command":"jq length ops/deploys.json"}"#.into(),
@@ -215,14 +211,12 @@ pub(crate) fn visual_story() -> Transcript {
             source: source.into(),
         };
         let input = serde_json::json!({"title": title, "source": source}).to_string();
-        transcript.begin(RowRole::Tool);
-        transcript.append(&tool(
+        transcript.begin_tool(&tool(
             &format!("check-{id}"),
             "monocode_visual:visual_check",
             input.clone(),
         ));
-        transcript.begin(RowRole::Tool);
-        transcript.append(&tool(
+        transcript.begin_tool(&tool(
             &format!("show-{id}"),
             "monocode_visual:visual_show",
             input,

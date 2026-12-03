@@ -567,8 +567,10 @@ fn merged_pull_request_cards_are_not_polled(cx: &mut TestAppContext) {
         let chat = m.roster.chats[&s.id].clone();
         let card =
             json!({"id": "pr-card", "type": "pr", "repo": "o/r", "number": 7, "state": "MERGED"});
-        chat.update(cx, |v, cx| v.mono_post("mono-card", card.to_string(), cx))
-            .unwrap();
+        chat.update(cx, |v, cx| {
+            v.mono_post(RowRole::MonoCard, card.to_string(), cx)
+        })
+        .unwrap();
         m.refresh_cards(cx);
         assert!(!m.cards.refresh.contains_key("pr-card"));
     });
@@ -3262,9 +3264,9 @@ fn sidebar_mono_only_marks_unread_replies_and_swaps_the_mark_for_options_on_hove
         visual.run_until_parked();
         visual.refresh().unwrap();
     };
-    post("user", "My question", visual);
+    post(RowRole::User, "My question", visual);
     assert!(visual.debug_bounds(unread_selector).is_none());
-    post("assistant", "A new reply", visual);
+    post(RowRole::Assistant, "A new reply", visual);
     let unread = visual
         .debug_bounds(unread_selector)
         .expect("an unseen assistant reply has an accent circle");

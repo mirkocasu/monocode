@@ -30,6 +30,7 @@ mod title;
 mod turn;
 use turn::{Launch, Launched, Run, WAITING_FOR_ANSWER, WAITING_FOR_APPROVAL};
 mod worktree_naming;
+use crate::composer_completion::Builtin;
 use crate::ui::AnchorSlot;
 use crate::ui::{icon, provider_icon};
 use crate::{
@@ -541,9 +542,9 @@ impl Conversation {
         let completion_event = cx.subscribe(
             &completion,
             |this, _, event: &crate::composer_completion::ModePicked, cx| {
-                if event.0 == "add-to-folder" {
+                if event.0 == Builtin::AddToFolder {
                     this.request_folder(cx);
-                } else if let Some(mode) = input::Command::from_name(event.0) {
+                } else if let Some(mode) = event.0.mode() {
                     this.enable_mode(mode, cx);
                 }
             },
@@ -564,7 +565,7 @@ impl Conversation {
             }
             seen = Some(draft);
             let content = input.read(cx).text().clone();
-            let folder = monocode_core::composer::consume_command(&content, "add-to-folder");
+            let folder = Builtin::AddToFolder.consume(&content);
             if folder.is_none() {
                 this.composer.set_folder_selected(false);
             }
@@ -916,11 +917,9 @@ impl Conversation {
             return;
         }
         if !self.composer.folder_selected()
-            && monocode_core::composer::consume_command(
-                self.composer.input().read(cx).text(),
-                "add-to-folder",
-            )
-            .is_some()
+            && Builtin::AddToFolder
+                .consume(self.composer.input().read(cx).text())
+                .is_some()
         {
             self.request_folder(cx);
             return;
@@ -939,7 +938,8 @@ impl Conversation {
             .input()
             .update(cx, |i, cx| i.take(cx))
             .unwrap_or_default();
-        let raw = monocode_core::composer::consume_command(&raw, "add-to-folder")
+        let raw = Builtin::AddToFolder
+            .consume(&raw)
             .map(str::to_owned)
             .unwrap_or(raw);
         self.composer.set_folder_selected(false);
