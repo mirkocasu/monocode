@@ -223,6 +223,43 @@ impl Store {
         Ok(())
     }
 
+    /// Forgets the recordings of sessions that no longer exist, which a failed
+    /// `forget` leaves behind. `live` runs after the folders are listed, so a
+    /// session created while listing is never mistaken for an orphan. Negative
+    /// names are remote handles, which `live` cannot see; they are kept.
+    /// Returns how many were forgotten.
+    pub fn sweep(&self, live: impl FnOnce() -> Result<HashSet<String>, String>) -> usize {
+        let Ok(entries) = std::fs::read_dir(&self.root) else {
+            return 0;
+        };
+        let names: Vec<String> = entries
+            .flatten()
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .filter(|name| !name.starts_with('-') && validate_id(name, "session").is_ok())
+            .collect();
+        if names.is_empty() {
+            return 0;
+        }
+        let live = match live() {
+            Ok(live) => live,
+            Err(error) => {
+                eprintln!("Cannot tell which checkpoints are orphaned: {error}");
+                return 0;
+            }
+        };
+        let mut forgotten = 0;
+        for name in names.iter().filter(|name| !live.contains(*name)) {
+            match self.forget(name) {
+                Ok(()) => forgotten += 1,
+                Err(error) => {
+                    eprintln!("Could not forget the checkpoints of session {name}: {error}")
+                }
+            }
+        }
+        forgotten
+    }
+
     pub fn begin_turn(&self, session_id: &str, cwd: &str, id: &str) -> Result<(), String> {
         validate_id(session_id, "session")?;
         validate_id(id, "turn")?;

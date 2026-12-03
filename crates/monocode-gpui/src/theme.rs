@@ -5,10 +5,9 @@ use gpui::{Hsla, px, rgb, rgba};
 mod palettes;
 pub(crate) use palettes::{PALETTES, palette, preset_tint};
 
-pub(crate) const HUE_RANGE: (u32, u32) = (0, 360);
-pub(crate) const SATURATION_RANGE: (u32, u32) = (0, 100);
-pub(crate) const DARK_LIGHTNESS_RANGE: (u32, u32) = (0, 30);
-pub(crate) const SIDEBAR_OPACITY_RANGE: (u32, u32) = (15, 100);
+use monocode_core::project_appearance::{
+    DARK_LIGHTNESS_RANGE, HUE_RANGE, SATURATION_RANGE, SIDEBAR_OPACITY_RANGE,
+};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum ThemeMode {
@@ -107,16 +106,7 @@ pub(crate) const PANE_HEADER_HEIGHT: f32 = 36.;
 /// Every tab's plate: title, file and terminal tabs, and the new-tab button.
 pub(crate) const TAB_PLATE_HEIGHT: f32 = 27.;
 
-/// `#RRGGBB` or `RRGGBB` as a colour, tolerating surrounding spaces; anything
-/// else, including shorthand and signs `from_str_radix` would let through, is
-/// not a colour.
-pub(crate) fn parse_hex(text: &str) -> Option<u32> {
-    let text = text.trim();
-    let digits = text.strip_prefix('#').unwrap_or(text);
-    (digits.len() == 6 && digits.bytes().all(|b| b.is_ascii_hexdigit()))
-        .then(|| u32::from_str_radix(digits, 16).ok())
-        .flatten()
-}
+pub(crate) use monocode_core::util::color::parse_hex;
 
 #[derive(Clone, Copy, PartialEq)]
 struct Tokens {

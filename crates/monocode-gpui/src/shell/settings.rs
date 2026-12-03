@@ -537,7 +537,8 @@ impl Shell {
             multiple: false,
             prompt: None,
         });
-        let directory = crate::services::data_dir(cx).join("backgrounds");
+        let directory =
+            crate::services::data_dir(cx).join(crate::project_settings::GLOBAL_BACKGROUNDS);
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(paths))) = prompt.await
                 && let Some(path) = paths.first()

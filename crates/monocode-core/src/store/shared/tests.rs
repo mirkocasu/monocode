@@ -2204,3 +2204,17 @@ fn read_cache_upsert_note_populates_when_uninitialized() {
     let applied = cache.apply_notes_to_turn("Use @note/runbook").unwrap();
     assert!(applied.contains("Step 1"));
 }
+
+#[test]
+fn recording_names_cover_the_handle_and_the_persisted_id_of_every_session() {
+    let store = Store::open(Path::new(":memory:")).unwrap();
+    let kept = store.create("claude", "/tmp").unwrap().id;
+    let deleted = store.create("claude", "/tmp").unwrap().id;
+    let persisted = store.persisted_session_id(kept).unwrap();
+    let _ = store.delete(deleted).unwrap();
+
+    let names = store.recording_names().unwrap();
+
+    assert!(names.contains(&kept.to_string()) && names.contains(&persisted));
+    assert!(!names.contains(&deleted.to_string()));
+}

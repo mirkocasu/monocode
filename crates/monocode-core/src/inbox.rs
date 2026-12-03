@@ -14,7 +14,11 @@ pub use avatar::png as avatar_png;
 pub use media::thumbnail as media_thumbnail;
 pub use provider::Provider;
 
-use crate::{desktop_preferences::DesktopPreferences, session_groups::WorkItem, store::Store};
+use crate::{
+    desktop_preferences::{keys, DesktopPreferences},
+    session_groups::WorkItem,
+    store::Store,
+};
 use adapter::{Adapter, ListRequest};
 use chrono::{Datelike, Local, TimeZone};
 use serde::{Deserialize, Serialize};
@@ -580,19 +584,16 @@ impl ViewState {
             .map(DesktopPreferences::load)
             .unwrap_or_default();
         let mut state = Self::default();
-        if let Some(source) = desktop
-            .get("monocode.inboxSource")
-            .and_then(Provider::parse)
-        {
+        if let Some(source) = desktop.get(keys::INBOX_SOURCE).and_then(Provider::parse) {
             state.source = source;
         }
         if let Some(filters) = desktop
-            .json("monocode.inboxFilters")
+            .json(keys::INBOX_FILTERS)
             .and_then(|v| Deserialize::deserialize(v).ok())
         {
             state.filters = filters;
         }
-        if let Some(seen) = desktop.json("monocode.inboxSeen") {
+        if let Some(seen) = desktop.json(keys::INBOX_SEEN) {
             state.seen = Deserialize::deserialize(seen).unwrap_or_else(|_| Seen {
                 seeded: true,
                 items: Deserialize::deserialize(seen).unwrap_or_default(),
@@ -600,11 +601,11 @@ impl ViewState {
             });
         }
         state.hidden_linear_teams = desktop
-            .json("monocode.linearHiddenTeams")
+            .json(keys::LINEAR_HIDDEN_TEAMS)
             .and_then(|v| Deserialize::deserialize(v).ok())
             .unwrap_or_default();
         state.hidden_jira_projects = desktop
-            .json("monocode.jiraHiddenProjects")
+            .json(keys::JIRA_HIDDEN_PROJECTS)
             .and_then(|v| Deserialize::deserialize(v).ok())
             .unwrap_or_default();
         state

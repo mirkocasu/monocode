@@ -497,14 +497,34 @@ fn main() {
                     });
                     // Off the launch path: it lists every conversation folder.
                     let cleanup = db.clone();
+                    let data_dir = services::data_dir(cx);
+                    let images = monocode_core::project_appearance::referenced_images(
+                        workspace.project_appearance.values(),
+                        workspace.preferences.chat_background.as_deref(),
+                    );
                     window.on_next_frame(move |_, cx| {
                         cx.background_executor()
                             .spawn(async move {
+                                // First: `images` is the launch state, and the
+                                // sweeps below can take seconds, time enough to
+                                // import a new logo.
+                                for folder in [
+                                    project_settings::PROJECT_IMAGES,
+                                    project_settings::GLOBAL_BACKGROUNDS,
+                                ] {
+                                    monocode_core::project_appearance::sweep_images(
+                                        &data_dir.join(folder),
+                                        &images,
+                                    );
+                                }
                                 let result = cleanup.sweep_thread_dirs();
                                 if let Err(error) = result {
                                     eprintln!(
                                         "Cannot clean up deleted conversations' files: {error}"
                                     );
+                                }
+                                if let Some(checkpoints) = monocode_core::checkpoint::store() {
+                                    checkpoints.sweep(|| cleanup.read(|s| s.recording_names()));
                                 }
                             })
                             .detach();

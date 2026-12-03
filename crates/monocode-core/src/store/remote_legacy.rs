@@ -1,6 +1,7 @@
 //! Read-only bindings for the desktop app's remote shell tabs. Original
 //! session IDs, metadata, block history, and WebKit preferences stay intact.
 use super::{desktop_session_handle, RemoteSession, Session, Store};
+use crate::desktop_preferences::keys::{self, REMOTE_COMMAND_PREFIX, REMOTE_HISTORY_PREFIX};
 use rusqlite::OptionalExtension;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
@@ -42,7 +43,7 @@ impl Store {
         let projects = self.remote_projects()?;
         let preferences = self.desktop_preferences();
         let tabs = preferences
-            .json("monocode.remote-tabs.v2")
+            .json(keys::REMOTE_TABS_V2)
             .cloned()
             .unwrap_or(json!({}));
         let Some(project) = projects
@@ -61,7 +62,7 @@ impl Store {
             .map(str::to_owned);
         let cached = session_id.as_ref().and_then(|id| {
             preferences
-                .json(&format!("monocode.remote-history.v2:{}", project.key))?
+                .json(&format!("{REMOTE_HISTORY_PREFIX}{}", project.key))?
                 .as_array()?
                 .iter()
                 .find(|item| item["id"].as_str() == Some(id))
@@ -85,7 +86,7 @@ impl Store {
             let owners = self.legacy_command_owners()?;
             let mut ambiguous = Vec::new();
             let prefix = format!(
-                "monocode.remote-command.v1:{}:",
+                "{REMOTE_COMMAND_PREFIX}{}:",
                 json!([remote.project.key, remote.project.environment_id])
             );
             let candidate_creates = preferences
@@ -219,7 +220,7 @@ impl Store {
             return Ok(());
         }
         let prefix = format!(
-            "monocode.remote-command.v1:{}:",
+            "{REMOTE_COMMAND_PREFIX}{}:",
             json!([remote.project.key, remote.project.environment_id])
         );
         let mut owners = self.legacy_command_owners()?;
@@ -292,17 +293,14 @@ impl Store {
         };
         let cached = remote.session_id.as_ref().and_then(|host| {
             preferences
-                .json(&format!(
-                    "monocode.remote-history.v2:{}",
-                    remote.project.key
-                ))?
+                .json(&format!("{REMOTE_HISTORY_PREFIX}{}", remote.project.key))?
                 .as_array()?
                 .iter()
                 .find(|item| item["id"].as_str() == Some(host))
                 .cloned()
         });
         let pending = preferences
-            .json("monocode.remote-pending-worktrees.v1")
+            .json(keys::REMOTE_PENDING_WORKTREES_V1)
             .and_then(|all| all[&original].as_str().map(str::to_owned));
         let cwd = cached
             .as_ref()

@@ -131,7 +131,7 @@ impl Store {
     pub fn remote_projects(&self) -> Result<BTreeMap<String, RemoteProject>, String> {
         let mut projects: BTreeMap<String, RemoteProject> = self
             .desktop_preferences()
-            .get("monocode.remote-projects.v2")
+            .get(crate::desktop_preferences::keys::REMOTE_PROJECTS_V2)
             .map(|raw| {
                 serde_json::from_str(raw)
                     .map_err(|e| format!("Cannot read desktop remote projects: {e}"))

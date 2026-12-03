@@ -1,7 +1,7 @@
 //! Desktop identities live in the workspace webview, while their conversations
 //! and provider configuration remain in the shared desktop database.
 use super::*;
-use crate::desktop_preferences::DesktopPreferences;
+use crate::desktop_preferences::{keys, DesktopPreferences};
 use serde_json::Value;
 
 const IDENTITY_FIELDS: &[&str] = &[
@@ -22,7 +22,7 @@ impl Roster {
         store: &Store,
         preferences: &DesktopPreferences,
     ) -> Result<(), String> {
-        let Some(raw) = preferences.get("monocode:mono-roster") else {
+        let Some(raw) = preferences.get(keys::MONO_ROSTER) else {
             return Ok(());
         };
         let roster: Value = serde_json::from_str(raw)
@@ -30,7 +30,7 @@ impl Roster {
         let entries = roster
             .as_array()
             .ok_or("Desktop Mono roster is not an array")?;
-        let backgrounds = preferences.json("monocode:project-chat-backgrounds");
+        let backgrounds = preferences.json(keys::PROJECT_CHAT_BACKGROUNDS);
         let source = entries
             .iter()
             .filter_map(|value| desktop_mono(store, value, backgrounds))
@@ -181,8 +181,8 @@ fn desktop_mono(store: &Store, value: &Value, backgrounds: Option<&Value>) -> Op
 /// The desktop palette/custom picker persists CSS HSL or six-digit hex.
 fn css_color(raw: &str) -> Option<u32> {
     let raw = raw.trim();
-    if let Some(hex) = raw.strip_prefix('#').filter(|s| s.len() == 6) {
-        return u32::from_str_radix(hex, 16).ok();
+    if raw.starts_with('#') {
+        return crate::util::color::parse_hash_hex(raw);
     }
     let hsl = raw.strip_prefix("hsl(")?.strip_suffix(')')?;
     let values: Vec<_> = hsl

@@ -1,5 +1,5 @@
 //! Translate supported persisted desktop viewport state without source writes.
-use super::{workspace_preferences::valid_hex, DesktopPreferences};
+use super::{keys, DesktopPreferences};
 use crate::session_groups::{Folder, Groups};
 use crate::util::paths::normalize;
 use serde_json::{json, Map, Value};
@@ -26,7 +26,7 @@ impl DesktopPreferences {
                     .map(|(_, value)| value.clone())
             })
         };
-        let folders = self.json("monocode.sessionFolders").and_then(project);
+        let folders = self.json(keys::SESSION_FOLDERS).and_then(project);
         let mut groups = Groups::default();
         let mut seen = HashSet::new();
         let mut ids = HashMap::new();
@@ -60,7 +60,7 @@ impl DesktopPreferences {
             }
             let custom_color = folder["customColor"]
                 .as_str()
-                .filter(|value| valid_hex(value))
+                .filter(|value| crate::util::color::parse_hash_hex(value).is_some())
                 .map(str::to_ascii_lowercase);
             groups.folders.push(Folder {
                 id: id.to_owned(),
@@ -76,11 +76,11 @@ impl DesktopPreferences {
             });
         }
         groups.pinned_collapsed = self
-            .json("monocode.pinnedSessionsCollapsed")
+            .json(keys::PINNED_SESSIONS_COLLAPSED)
             .and_then(project)
             .is_some_and(|v| v == true);
         groups.reminders_collapsed = self
-            .json("monocode.reminderSessionsCollapsed")
+            .json(keys::REMINDER_SESSIONS_COLLAPSED)
             .and_then(project)
             .is_some_and(|v| v == true);
         Some(groups)

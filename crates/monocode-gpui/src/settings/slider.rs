@@ -8,6 +8,10 @@ use gpui::{
     AnyElement, Bounds, Context, DispatchPhase, Div, MouseButton, MouseMoveEvent, MouseUpEvent,
     Pixels, WeakEntity, canvas, div, prelude::*, px, relative,
 };
+use monocode_core::project_appearance::{
+    BACKGROUND_VISIBILITY_RANGE, DARK_LIGHTNESS_RANGE, HUE_RANGE, SATURATION_RANGE,
+    SIDEBAR_OPACITY_RANGE,
+};
 use std::rc::Rc;
 
 const THUMB: f32 = 12.;
@@ -44,11 +48,13 @@ impl SliderKind {
     }
     pub(crate) fn range(self) -> (u32, u32) {
         match self {
-            SliderKind::Hue => crate::theme::HUE_RANGE,
-            SliderKind::Saturation => crate::theme::SATURATION_RANGE,
-            SliderKind::DarkLightness => crate::theme::DARK_LIGHTNESS_RANGE,
-            SliderKind::SidebarOpacity => crate::theme::SIDEBAR_OPACITY_RANGE,
-            SliderKind::BackgroundEmpty | SliderKind::BackgroundSession => (5, 65),
+            SliderKind::Hue => HUE_RANGE,
+            SliderKind::Saturation => SATURATION_RANGE,
+            SliderKind::DarkLightness => DARK_LIGHTNESS_RANGE,
+            SliderKind::SidebarOpacity => SIDEBAR_OPACITY_RANGE,
+            SliderKind::BackgroundEmpty | SliderKind::BackgroundSession => {
+                BACKGROUND_VISIBILITY_RANGE
+            }
         }
     }
     pub(crate) fn clamp(self, value: u32) -> u32 {
@@ -177,6 +183,21 @@ mod tests {
         assert_eq!(kind.value_at(track, px(900.)), 65);
         assert_eq!(kind.fraction(35), 0.5);
         assert_eq!(kind.fraction(0), 0.);
+    }
+
+    #[test]
+    fn every_slider_reads_the_range_core_clamps_to() {
+        let ranges = [
+            (SliderKind::Hue, (0, 360)),
+            (SliderKind::Saturation, (0, 100)),
+            (SliderKind::DarkLightness, (0, 30)),
+            (SliderKind::SidebarOpacity, (15, 100)),
+            (SliderKind::BackgroundEmpty, (5, 65)),
+            (SliderKind::BackgroundSession, (5, 65)),
+        ];
+        for (kind, range) in ranges {
+            assert_eq!(kind.range(), range, "{kind:?}");
+        }
     }
 
     #[test]

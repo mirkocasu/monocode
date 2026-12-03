@@ -19,6 +19,11 @@ use monocode_core::project_appearance::{
 use monocode_core::util::paths::is_remote_path;
 use std::path::PathBuf;
 
+/// Folders of the data directory that hold `import_image`'s copies: project
+/// logos and backgrounds, and the Settings chat background.
+pub(crate) const PROJECT_IMAGES: &str = "project-images";
+pub(crate) const GLOBAL_BACKGROUNDS: &str = "backgrounds";
+
 pub(crate) enum Event {
     Changed(ProjectAppearance),
     Close,
@@ -273,7 +278,7 @@ impl AppearanceControls {
             prompt: Some("Choose project logo".into()),
         });
         let project = self.project.clone();
-        let directory = crate::services::data_dir(cx).join("project-images");
+        let directory = crate::services::data_dir(cx).join(PROJECT_IMAGES);
         cx.spawn(async move |this, cx| {
             let result = match picker.await {
                 Ok(Ok(Some(paths))) if !paths.is_empty() => {
@@ -592,7 +597,7 @@ impl BackgroundDialog {
             prompt: Some("Choose background image".into()),
         });
         let project = self.project.clone();
-        let directory = crate::services::data_dir(cx).join("project-images");
+        let directory = crate::services::data_dir(cx).join(PROJECT_IMAGES);
         cx.spawn(async move |this, cx| {
             let result = match picker.await {
                 Ok(Ok(Some(paths))) if !paths.is_empty() => {

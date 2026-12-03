@@ -1185,3 +1185,46 @@ fn sessions_with_unchanged_reviews_are_not_parsed_again_when_looking_for_running
     backdate(old + std::time::Duration::from_secs(1));
     assert!(f.store.active_turns(&root, "session").is_err());
 }
+
+#[test]
+fn sweeping_forgets_the_recordings_of_sessions_that_no_longer_exist() {
+    let f = Fixture::new();
+    for session in ["live", "orphan"] {
+        f.store.begin_turn(session, f.cwd(), "first").unwrap();
+        f.write("a.txt", &format!("{session}\n"));
+        f.store.finish_turn(session, f.cwd(), "first").unwrap();
+    }
+    let remote = f.dir.join("checkpoints/-12");
+    std::fs::create_dir_all(&remote).unwrap();
+    let refs = |session: &str| {
+        run_git(
+            &f.repo,
+            &[
+                "for-each-ref",
+                &format!("refs/monocode/checkpoints/{session}/"),
+            ],
+        )
+        .unwrap()
+    };
+    assert!(!refs("orphan").is_empty());
+
+    let failed = f.store.sweep(|| Err("database closed".into()));
+    assert_eq!(failed, 0);
+    assert!(f.dir.join("checkpoints/orphan").exists());
+
+    let forgotten = f.store.sweep(|| Ok(HashSet::from(["live".to_string()])));
+
+    assert_eq!(forgotten, 1);
+    assert!(!f.dir.join("checkpoints/orphan").exists());
+    assert!(refs("orphan").is_empty());
+    assert!(f.dir.join("checkpoints/live").exists());
+    assert!(!refs("live").is_empty());
+    assert!(remote.exists());
+}
+
+#[test]
+fn sweeping_a_store_with_nothing_recorded_does_not_ask_for_the_sessions() {
+    let f = Fixture::new();
+    let forgotten = f.store.sweep(|| panic!("no folder to check"));
+    assert_eq!(forgotten, 0);
+}

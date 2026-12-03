@@ -1,5 +1,6 @@
 use super::*;
 use crate::accounts::{Account, Book, DesktopOverrides, DEFAULT};
+use crate::desktop_preferences::keys;
 
 impl Store {
     fn desktop_accounts(&self) -> Option<Book> {
@@ -9,10 +10,10 @@ impl Store {
         }
         Book::from_desktop(
             preferences
-                .json("monocode.providerAccounts.v1")
+                .json(keys::PROVIDER_ACCOUNTS_V1)
                 .unwrap_or(&json!({})),
             preferences
-                .json("monocode.providerAccountSelections.v1")
+                .json(keys::PROVIDER_ACCOUNT_SELECTIONS_V1)
                 .unwrap_or(&json!({})),
         )
     }

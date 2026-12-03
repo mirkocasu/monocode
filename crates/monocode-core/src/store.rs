@@ -391,6 +391,17 @@ impl Store {
             .collect();
         self.fire_reminders(&due, now)
     }
+    /// Every name under which a stored session's checkpoints are recorded.
+    pub fn recording_names(&self) -> Result<std::collections::HashSet<String>, String> {
+        let mut query = shared::sql(self.conn.prepare("SELECT id FROM sessions"))?;
+        let mut names = std::collections::HashSet::new();
+        for id in shared::sql(query.query_map([], |r| r.get::<_, String>(0)))? {
+            let id = shared::sql(id)?;
+            names.insert(shared::handle(&id).to_string());
+            names.insert(id);
+        }
+        Ok(names)
+    }
     /// Deletes the conversation for good, with everything it owns: its
     /// settings, reminder, queued-message copies and folder. Its recorded
     /// checkpoints are returned, to be forgotten once the store is released.
