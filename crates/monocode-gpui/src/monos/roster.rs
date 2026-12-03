@@ -37,6 +37,11 @@ pub(super) struct State {
     /// Bumped when a Mono's chat is replaced, so a load begun before is dropped.
     pub(super) chat_loads: HashMap<String, u64>,
     pub(super) writes: Writes,
+    /// Edits the next roster write has not yet taken.
+    pub(super) unsaved: bool,
+    /// Roster writes sent to the store.
+    #[cfg(test)]
+    pub(super) writes_sent: usize,
     pub(super) persisted_messages: HashSet<String>,
     pub(super) failed_reports: HashSet<String>,
     pub(super) inflight: HashMap<String, Message>,
@@ -57,6 +62,9 @@ impl State {
             loading_chats: HashSet::new(),
             chat_loads: HashMap::new(),
             writes: Writes::default(),
+            unsaved: false,
+            #[cfg(test)]
+            writes_sent: 0,
             persisted_messages,
             failed_reports: HashSet::new(),
             inflight: HashMap::new(),

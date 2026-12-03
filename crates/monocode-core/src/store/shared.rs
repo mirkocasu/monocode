@@ -817,7 +817,7 @@ impl Store {
     }
     /// Replaces a key's value from its current stored one, atomically, so two
     /// processes sharing the sidecar never overwrite each other's change.
-    pub(super) fn update_setting(
+    pub fn update_setting(
         &self,
         key: &str,
         update: impl FnOnce(Option<String>) -> Result<String, String>,

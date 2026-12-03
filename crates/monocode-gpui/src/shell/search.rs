@@ -548,6 +548,37 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_mono_rename_leaves_the_open_search_alone_but_a_roster_change_resyncs_it(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, _, _) = crate::shell::tests::window(cx);
+        let manager = window
+            .update(cx, |shell, w, cx| {
+                let manager = shell.mono_manager();
+                manager.update(cx, |m, cx| m.create(Vec::new(), w, cx));
+                manager
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, w, cx| shell.open_app_search(w, cx))
+            .unwrap();
+        cx.run_until_parked();
+        let syncs = |cx: &mut TestAppContext| {
+            window
+                .read_with(cx, |shell, _| shell.probe.search_syncs)
+                .unwrap()
+        };
+        let before = syncs(cx);
+        manager.update(cx, |_, cx| cx.emit(crate::monos::Changed::Label));
+        cx.run_until_parked();
+        assert_eq!(syncs(cx), before);
+        manager.update(cx, |_, cx| cx.emit(crate::monos::Changed::Roster));
+        cx.run_until_parked();
+        assert!(syncs(cx) > before);
+    }
+
+    #[gpui::test]
     fn a_mono_chat_change_gives_search_only_that_chat(cx: &mut TestAppContext) {
         let (window, a, _) = crate::shell::tests::window(cx);
         let before = window

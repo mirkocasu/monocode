@@ -50,6 +50,8 @@ use std::{path::PathBuf, time::Duration};
 pub(crate) enum Changed {
     /// The roster: which Monos and chats exist, and what they are set to.
     Roster,
+    /// Only a Mono's name: what shows it repaints, nothing else resyncs.
+    Label,
     /// One Mono chat's session: its transcript, status or account.
     Chat(Entity<Conversation>),
 }
@@ -415,6 +417,9 @@ impl Monos {
             surfaces: surfaces::State::new(details, notice_region, session_filters, cx),
             floating: floating::State::default(),
         };
+        let appearances = crate::appearances::Appearances::global(cx);
+        this.cards.appearances =
+            Some(cx.observe(&appearances, |this, _, cx| this.refresh_cards(cx)));
         if let Some(rx) = rx {
             this.host._bridge_task = Some(cx.spawn(async move |this, cx| {
                 while let Ok(call) = rx.recv().await {
@@ -650,19 +655,40 @@ impl Monos {
         cx.notify();
     }
     fn save(&mut self, cx: &mut Context<Self>) {
-        let roster = self.roster.data.clone();
+        self.persist(cx);
+        self.changed(cx);
+    }
+    /// Queues a write of the roster. Writes run one at a time, and each takes
+    /// the roster as it is when its turn comes, so saves made meanwhile share
+    /// one write and the ones behind it find nothing left to write.
+    fn persist(&mut self, cx: &mut Context<Self>) {
+        self.roster.unsaved = true;
         let store = self.store.clone();
-        let queued = roster
-            .monos
-            .iter()
-            .map(|m| {
-                (
-                    m.id.clone(),
-                    m.outbox.iter().map(|q| q.id.clone()).collect::<Vec<_>>(),
-                )
-            })
-            .collect::<Vec<_>>();
         self.roster.writes.push(cx, async move |this, cx| {
+            let Ok(Some((roster, queued))) = this.update(cx, |this, _| {
+                if !std::mem::take(&mut this.roster.unsaved) {
+                    return None;
+                }
+                #[cfg(test)]
+                {
+                    this.roster.writes_sent += 1;
+                }
+                let queued = this
+                    .roster
+                    .data
+                    .monos
+                    .iter()
+                    .map(|m| {
+                        (
+                            m.id.clone(),
+                            m.outbox.iter().map(|q| q.id.clone()).collect::<Vec<_>>(),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                Some((this.roster.data.clone(), queued))
+            }) else {
+                return;
+            };
             let work = cx.background_executor().spawn(async move {
                 let db = locked(&store)?;
                 roster.save(&db)
@@ -673,7 +699,7 @@ impl Monos {
                     this.error = Some(error);
                     cx.notify();
                 }
-                Ok(()) => {
+                Ok(_) => {
                     for (id, messages) in queued {
                         this.roster.persisted_messages.extend(messages);
                         this.dispatch(&id, cx);
@@ -681,7 +707,6 @@ impl Monos {
                 }
             });
         });
-        self.changed(cx);
     }
     fn ensure_chat(&mut self, id: &str, cx: &mut Context<Self>) {
         if self.roster.chats.contains_key(id) || !self.roster.loading_chats.insert(id.into()) {

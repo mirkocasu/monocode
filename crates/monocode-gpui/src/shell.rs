@@ -764,10 +764,14 @@ impl Shell {
                     crate::monos::Changed::Roster => {
                         this.arm_mobile_watches(cx);
                         this.sync_mono_search(cx);
+                        this.update_usage_provider(cx);
                     }
-                    crate::monos::Changed::Chat(view) => this.sync_search_view(view, cx),
+                    crate::monos::Changed::Chat(view) => {
+                        this.sync_search_view(view, cx);
+                        this.update_usage_provider(cx);
+                    }
+                    crate::monos::Changed::Label => {}
                 }
-                this.update_usage_provider(cx);
                 this.invalidate_chrome(cx);
                 cx.notify();
             },

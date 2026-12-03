@@ -17,6 +17,9 @@ use std::collections::HashMap;
 #[derive(Default)]
 pub(super) struct State {
     pub(super) windows: Vec<gpui::AnyWindowHandle>,
+    /// Times a panel told the shell which chats it keeps visible.
+    #[cfg(test)]
+    pub(super) shell_syncs: usize,
 }
 /// A 384pt conversation plus the 56pt Mono rail beside it.
 const WIDTH: f32 = 440.;
@@ -29,6 +32,8 @@ struct Floating {
     shown: bool,
     /// The Mono whose composer last received focus here.
     focused: Option<String>,
+    /// The panel, Mono and chat session the shell was last told about.
+    synced: Option<(bool, String, Option<i64>)>,
     _observe: Subscription,
 }
 fn hide(window: &mut Window) {
@@ -58,6 +63,33 @@ fn header_button(
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
 }
 impl Floating {
+    /// The shell snapshots all floating selections together with its own
+    /// visible panes, so it hears when this panel's selection changes.
+    fn sync_shell(&mut self, cx: &mut Context<Self>) {
+        let owner = self.owner.read(cx);
+        let now = (
+            self.shown,
+            self.selected.clone(),
+            owner
+                .roster
+                .chats
+                .get(&self.selected)
+                .map(|chat| chat.read(cx).summary().id),
+        );
+        if self.synced.as_ref() == Some(&now) {
+            return;
+        }
+        self.synced = Some(now);
+        let manager = self.owner.clone();
+        // Defer until this root releases its render lease.
+        let app: &mut App = cx;
+        app.defer(move |cx| {
+            #[cfg(test)]
+            manager.update(cx, |manager, _| manager.floating.shell_syncs += 1);
+            let shell = manager.read(cx).owner.clone();
+            let _ = shell.update(cx, |shell, cx| shell.keep_visible_idle_agents(cx));
+        });
+    }
     fn select(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         self.selected = id.clone();
         self.focused = None;
@@ -84,13 +116,13 @@ impl Floating {
         hide(window);
         self.owner.update(cx, |_, cx| cx.notify());
     }
-    fn rail(&self, roster: Vec<Mono>, cx: &mut Context<Self>) -> impl IntoElement {
+    fn rail(&self, roster: &[Mono], cx: &Context<Self>) -> impl IntoElement {
         let owner = self.owner.read(cx);
-        let states: HashMap<String, MonoStatus> = roster
+        let states: HashMap<&str, MonoStatus> = roster
             .iter()
             .map(|m| {
                 (
-                    m.id.clone(),
+                    m.id.as_str(),
                     MonoStatus::of(owner.roster.chats.get(&m.id), cx),
                 )
             })
@@ -111,10 +143,10 @@ impl Floating {
             .items_center()
             .gap(px(6.))
             .on_mouse_down(MouseButton::Left, |_, window, _| drag(window))
-            .children(roster.into_iter().map(|mono| {
+            .children(roster.iter().map(|mono| {
                 let id = mono.id.clone();
                 let selected = id == self.selected;
-                let state = states[&id];
+                let state = states[id.as_str()];
                 div()
                     .id(SharedString::from(format!("floating-mono-{id}")))
                     .group("floating-mono-row")
@@ -217,7 +249,7 @@ impl Floating {
         mono: &Mono,
         state: MonoStatus,
         busy: bool,
-        cx: &mut Context<Self>,
+        cx: &Context<Self>,
     ) -> impl IntoElement {
         div()
             .flex_shrink_0()
@@ -318,13 +350,6 @@ impl Floating {
 }
 impl gpui::Render for Floating {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let shell = self.owner.read(cx).owner.clone();
-        // Defer until this root releases its render lease; the shell snapshots
-        // all floating selections together with its own visible panes.
-        let app: &mut App = cx;
-        app.defer(move |cx| {
-            let _ = shell.update(cx, |shell, cx| shell.keep_visible_idle_agents(cx));
-        });
         if self.focused.as_deref() != Some(&self.selected)
             && self
                 .owner
@@ -337,8 +362,7 @@ impl gpui::Render for Floating {
         }
         let owner = self.owner.read(cx);
         let chat = owner.roster.chats.get(&self.selected).cloned();
-        let roster = owner.roster.data.monos.clone();
-        let mono = owner.roster.get(&self.selected).cloned();
+        let mono = owner.roster.get(&self.selected);
         let failure = owner.error.clone();
         let state = MonoStatus::of(chat.as_ref(), cx);
         let busy = chat.as_ref().is_some_and(|c| c.read(cx).is_busy());
@@ -361,7 +385,7 @@ impl gpui::Render for Floating {
                     .size_full()
                     .bg(black(if light { 0.05 } else { 0.28 }))
                     .flex()
-                    .child(self.rail(roster, cx))
+                    .child(self.rail(&owner.roster.data.monos, cx))
                     .child(
                         div()
                             .flex_1()
@@ -373,9 +397,7 @@ impl gpui::Render for Floating {
                             .rounded(px(10.))
                             .overflow_hidden()
                             .bg(floating_fill())
-                            .when_some(mono.clone(), |d, mono| {
-                                d.child(self.header(&mono, state, busy, cx))
-                            })
+                            .when_some(mono, |d, mono| d.child(self.header(mono, state, busy, cx)))
                             .map(|d| match (chat, mono) {
                                 (Some(chat), Some(_)) => {
                                     d.child(div().flex_1().min_h_0().child(chat))
@@ -536,6 +558,7 @@ impl Monos {
                         view.select(id, window, cx);
                     }
                     view.focused = None;
+                    view.sync_shell(cx);
                     view.focus_chat(window, cx);
                     // Key without activating: a panel never raises the app.
                     window.activate_window();
@@ -585,12 +608,16 @@ impl Monos {
                 #[cfg(not(target_os = "macos"))]
                 let _ = window;
                 cx.new(|cx| {
-                    let observation = cx.observe(&window_owner, |_, _, cx| cx.notify());
+                    let observation = cx.observe(&window_owner, |this: &mut Floating, _, cx| {
+                        this.sync_shell(cx);
+                        cx.notify();
+                    });
                     Floating {
                         owner: window_owner,
                         selected: id,
                         shown: true,
                         focused: None,
+                        synced: None,
                         _observe: observation,
                     }
                 })

@@ -939,6 +939,63 @@ fn a_typed_name_is_saved_once_typing_pauses(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn typing_a_name_announces_a_label_and_queues_one_write(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    cx.run_until_parked();
+    let seen = Arc::new(Mutex::new((0, 0)));
+    let log = seen.clone();
+    let _events = cx.update(|cx| {
+        cx.subscribe(&s.manager, move |_, change: &Changed, _| {
+            let mut counts = log.lock().unwrap();
+            match change {
+                Changed::Label => counts.0 += 1,
+                Changed::Roster => counts.1 += 1,
+                Changed::Chat(_) => {}
+            }
+        })
+    });
+    let before = s.manager.read_with(cx, |m, _| m.roster.writes_sent);
+    let name = s
+        .manager
+        .update(cx, |m, cx| m.field(Field::Name, "Name", String::new(), cx));
+    let typed = "Ada Lovelace";
+    for end in 1..=typed.len() {
+        name.update(cx, |f, cx| f.set_text(typed[..end].into(), cx));
+    }
+    cx.run_until_parked();
+    assert_eq!(*seen.lock().unwrap(), (typed.len(), 0));
+    cx.executor().advance_clock(Duration::from_millis(300));
+    cx.run_until_parked();
+    assert_eq!(
+        *seen.lock().unwrap(),
+        (typed.len(), 0),
+        "saving the finished name announces nothing more"
+    );
+    let sent = s.manager.read_with(cx, |m, _| m.roster.writes_sent);
+    assert_eq!(sent - before, 1);
+    let stored = Roster::load(&s.store.lock().unwrap()).unwrap();
+    assert_eq!(stored.get(&s.id).unwrap().name, typed);
+}
+
+#[gpui::test]
+fn saves_made_while_a_write_is_pending_share_one_write(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    cx.run_until_parked();
+    let before = s.manager.read_with(cx, |m, _| m.roster.writes_sent);
+    s.manager.update(cx, |m, cx| {
+        for ix in 0..10 {
+            m.roster.get_mut(&s.id).unwrap().heartbeat_minutes = 10 + ix;
+            m.save(cx);
+        }
+    });
+    cx.run_until_parked();
+    let sent = s.manager.read_with(cx, |m, _| m.roster.writes_sent);
+    assert_eq!(sent - before, 1);
+    let stored = Roster::load(&s.store.lock().unwrap()).unwrap();
+    assert_eq!(stored.get(&s.id).unwrap().heartbeat_minutes, 19);
+}
+
+#[gpui::test]
 fn session_search_ignores_surrounding_spaces(cx: &mut TestAppContext) {
     let s = setup(cx);
     let (session, _) = summary_only_session(&s, cx);
@@ -1770,6 +1827,32 @@ fn floating_chat_opens_after_releasing_the_manager_and_shares_the_runtime(cx: &m
 }
 
 #[gpui::test]
+fn a_floating_panel_tells_the_shell_only_when_its_selection_changes(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    cx.update(|cx| {
+        s.manager
+            .update(cx, |m, cx| m.open_floating(s.id.clone(), cx))
+    });
+    cx.run_until_parked();
+    let syncs = |cx: &mut TestAppContext| s.manager.read_with(cx, |m, _| m.floating.shell_syncs);
+    let opened = syncs(cx);
+    assert!(opened > 0, "the shell hears about the panel it now shows");
+    for _ in 0..5 {
+        s.manager.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+    }
+    assert_eq!(syncs(cx), opened, "a repaint is not a selection change");
+    cx.update(|cx| {
+        s.manager.update(cx, |m, cx| {
+            let other = m.create_floating(Vec::new(), cx);
+            m.open_floating(other, cx);
+        })
+    });
+    cx.run_until_parked();
+    assert!(syncs(cx) > opened, "a panel on another Mono is a change");
+}
+
+#[gpui::test]
 fn floating_chat_leaves_the_workspace_selection_alone(cx: &mut TestAppContext) {
     let s = setup(cx);
     let other = cx.update(|cx| {
@@ -2040,6 +2123,50 @@ fn mono_launches_ignore_tab_reveal_and_keep_the_current_chat(cx: &mut TestAppCon
             })
             .unwrap();
     }
+}
+
+#[gpui::test]
+fn a_launch_card_follows_its_project_being_renamed(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    let started = call(
+        &s,
+        "launch-card",
+        "sessions.start",
+        json!({"project":s.project,"prompt":"Check the build","draft":true}),
+        cx,
+    )
+    .try_recv()
+    .unwrap()
+    .unwrap();
+    let child = started["sessionId"].as_i64().unwrap();
+    s.manager.update(cx, |m, cx| m.refresh_cards(cx));
+    cx.run_until_parked();
+    let shown = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            let chat = s.manager.read(cx).chat().unwrap();
+            let transcript = chat.read(cx).transcript();
+            transcript
+                .read(cx)
+                .launch_view(child)
+                .map(|v| v.project.clone())
+        })
+    };
+    assert_eq!(
+        shown(cx).as_deref(),
+        Some(monocode_core::util::paths::basename(&s.project).as_str())
+    );
+    cx.update(|cx| {
+        let appearances = crate::appearances::Appearances::global(cx);
+        appearances.update(cx, |appearances, cx| {
+            let appearance = monocode_core::project_appearance::ProjectAppearance {
+                name: "Atlas".into(),
+                ..Default::default()
+            };
+            appearances.set(s.project.clone(), appearance, cx)
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(shown(cx).as_deref(), Some("Atlas"));
 }
 
 #[gpui::test]
@@ -3620,6 +3747,7 @@ fn mono_document_and_session_cards_are_one_line_like_react(cx: &mut TestAppConte
                                 state: "working",
                                 harness: "codex".into(),
                                 cwd: "/tmp/project".into(),
+                                project: "project".into(),
                             },
                         )]),
                         cx,
@@ -3682,7 +3810,7 @@ fn a_chat_change_tells_the_shell_which_chat_changed(cx: &mut TestAppContext) {
     let _events = cx.update(|cx| {
         cx.subscribe(&s.manager, move |_, change: &Changed, _| {
             log.lock().unwrap().push(match change {
-                Changed::Roster => None,
+                Changed::Roster | Changed::Label => None,
                 Changed::Chat(view) => Some(view.entity_id()),
             });
         })

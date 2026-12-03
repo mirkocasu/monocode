@@ -84,6 +84,8 @@ pub(crate) struct LaunchView {
     pub state: &'static str,
     pub harness: String,
     pub cwd: String,
+    /// The project's name as its appearance gives it.
+    pub project: String,
 }
 /// A message the Mono has not taken yet, shown where it will land.
 #[derive(Clone, PartialEq)]
@@ -2123,6 +2125,10 @@ impl TranscriptView {
                 cx.notify();
             }
         }
+    }
+    #[cfg(test)]
+    pub(crate) fn launch_view(&self, id: i64) -> Option<&LaunchView> {
+        self.mode.mono()?.launches.get(&id)
     }
     fn launch_row(&mut self, ix: usize, id: i64, cx: &mut Context<Self>) -> gpui::AnyElement {
         let (top, bottom) = self.mono_card_spacing(ix);
