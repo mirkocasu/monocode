@@ -125,7 +125,7 @@ mod tests {
     use std::path::Path;
 
     #[test]
-    fn mobile_model_ids_match_tauri_and_accept_both_desktop_id_formats() {
+    fn mobile_model_ids_accept_both_desktop_id_formats() {
         for (kind, wire, native) in [
             (Kind::Claude, "claude:opus", "opus"),
             (Kind::Claude, "claude:opus-5-5", "claude-opus-5-5"),

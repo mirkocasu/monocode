@@ -90,8 +90,8 @@ pub(crate) enum Rail<'a> {
     Agents(&'a monocode_core::orchestration::Summary),
 }
 
-/// `.zen-phase-step.orchestration-tree-step`: a step branching off the
-/// transcript's tool rail, its row 2px lower inside the step's padding.
+/// A step branching off the transcript's tool rail, its row 2px lower
+/// inside the step's padding.
 pub(in crate::shell) fn step(last: bool, child: impl IntoElement) -> gpui::Div {
     div()
         .relative()

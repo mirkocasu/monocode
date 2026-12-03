@@ -9,6 +9,11 @@ use monocode_core::{
     orchestration::{self, Plan, Task},
 };
 use std::collections::HashSet;
+
+const WORKERS_FINISHED_PROMPT: &str = "The orchestration workers have finished. Summarize and verify \
+the combined results, identify incomplete work and report the outcome to the user. Preserve their \
+changes.";
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum State {
     Pending,
@@ -349,7 +354,10 @@ impl Shell {
                         v.clear_orchestration_plan();
                         v.set_orchestration_progress(None, cx);
                         if !stopped {
-                            v.send_coordinator_report(format!("The orchestration workers have finished. Summarize and verify the combined results, identify incomplete work and report the outcome to the user. Preserve their changes.\n\n{reports}"), cx);
+                            v.send_coordinator_report(
+                                format!("{WORKERS_FINISHED_PROMPT}\n\n{reports}"),
+                                cx,
+                            );
                         }
                     });
                 }

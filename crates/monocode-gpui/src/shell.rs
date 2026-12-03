@@ -6333,7 +6333,7 @@ mod tests {
         assert!(!open(cx));
     }
     #[gpui::test]
-    fn original_sidebar_geometry_matches_tauri_chrome(cx: &mut TestAppContext) {
+    fn original_sidebar_geometry_matches_the_chrome_spec(cx: &mut TestAppContext) {
         cx.update(|cx| cx.set_reduce_motion(true));
         let (window, _, _) = window(cx);
         let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
