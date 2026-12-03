@@ -2206,6 +2206,42 @@ fn read_cache_upsert_note_populates_when_uninitialized() {
 }
 
 #[test]
+fn a_notes_list_read_before_a_save_does_not_overwrite_it() {
+    let cache = super::super::ReadCache::default();
+    let note = |id: &str, updated_at| crate::notes::Note {
+        id: id.into(),
+        slug: id.into(),
+        slug_pending: false,
+        title: id.into(),
+        body: format!("body of {id}"),
+        tags: vec![],
+        source_session_id: None,
+        source_cwd: None,
+        created_at: 1,
+        updated_at,
+    };
+    let revision = cache.notes_revision();
+    cache.upsert_note(note("fresh", 5));
+    cache.set_notes(vec![note("old", 1)], revision);
+    let applied = cache.apply_notes_to_turn("@note/fresh @note/old").unwrap();
+    assert!(applied.contains("body of fresh") && !applied.contains("body of old"));
+
+    let revision = cache.notes_revision();
+    cache.remove_note("fresh");
+    cache.set_notes(vec![note("fresh", 5)], revision);
+    assert!(!cache
+        .apply_notes_to_turn("@note/fresh")
+        .unwrap()
+        .contains("body of fresh"));
+
+    cache.set_notes(vec![note("old", 1)], cache.notes_revision());
+    assert!(cache
+        .apply_notes_to_turn("@note/old")
+        .unwrap()
+        .contains("body of old"));
+}
+
+#[test]
 fn recording_names_cover_the_handle_and_the_persisted_id_of_every_session() {
     let store = Store::open(Path::new(":memory:")).unwrap();
     let kept = store.create("claude", "/tmp").unwrap().id;

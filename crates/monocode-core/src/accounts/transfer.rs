@@ -125,7 +125,7 @@ fn transfer_codex(from: &Path, to: &Path, id: &str) -> Result<(), String> {
     let edges_db = if agents.closed.is_empty() {
         None
     } else {
-        edges_destination(to)?
+        Some(edges_destination(to)?)
     };
     for path in files.iter().rev() {
         let dest = rollout_dest(to, path)?;
@@ -348,6 +348,35 @@ mod tests {
 
         assert!(transfer_codex(&fixture.from(), &fixture.to(), "root-1").is_err());
         assert!(!fixture.to().join("sessions").exists());
+    }
+
+    #[test]
+    fn a_destination_without_a_state_database_refuses_closed_agents_and_is_left_untouched() {
+        let fixture = Fixture::new();
+        for id in ["root-1", "child-1"] {
+            rollout(&fixture.from(), id);
+        }
+        edges_db(&fixture.from())
+            .execute_batch("INSERT INTO thread_spawn_edges VALUES ('root-1','child-1','closed')")
+            .unwrap();
+        std::fs::create_dir_all(fixture.to()).unwrap();
+
+        let error = transfer_codex(&fixture.from(), &fixture.to(), "root-1").unwrap_err();
+        assert!(error.contains("Open Codex with it once"), "{error}");
+        assert!(!fixture.to().join("sessions").exists());
+    }
+
+    #[test]
+    fn a_destination_without_a_state_database_takes_a_conversation_with_no_closed_agents() {
+        let fixture = Fixture::new();
+        rollout(&fixture.from(), "root-1");
+        std::fs::create_dir_all(fixture.to()).unwrap();
+
+        transfer_codex(&fixture.from(), &fixture.to(), "root-1").unwrap();
+        assert!(fixture
+            .to()
+            .join("sessions/2026/10/08/rollout-2026-10-08T10-00-00-root-1.jsonl")
+            .is_file());
     }
 
     #[test]

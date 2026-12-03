@@ -127,23 +127,23 @@ fn has_edges_table(db: &rusqlite::Connection) -> Result<bool, String> {
 }
 
 /// The destination's state database, once it is known to take spawn edges,
-/// so a transfer that cannot record them fails before copying anything.
-pub(crate) fn edges_destination(home: &Path) -> Result<Option<PathBuf>, String> {
-    let Some(path) = state_db(home)? else {
-        return Ok(None);
+/// so a transfer that cannot record them fails before copying anything. A
+/// profile Codex has not opened yet has no database to record them in.
+pub(crate) fn edges_destination(home: &Path) -> Result<PathBuf, String> {
+    let unready = || {
+        "The selected Codex account cannot record this conversation's spawned agents yet. Open Codex with it once, then try again."
+            .to_string()
     };
+    let path = state_db(home)?.ok_or_else(unready)?;
     let db =
         rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(|e| e.to_string())?;
     db.busy_timeout(std::time::Duration::from_secs(5))
         .map_err(|e| e.to_string())?;
     if !has_edges_table(&db)? {
-        return Err(
-            "The selected Codex account cannot record this conversation's spawned agents yet. Open Codex with it once, then try again."
-                .into(),
-        );
+        return Err(unready());
     }
-    Ok(Some(path))
+    Ok(path)
 }
 
 pub(crate) fn apply_agent_edges(path: &Path, edges: Vec<AgentEdge>) -> Result<(), String> {

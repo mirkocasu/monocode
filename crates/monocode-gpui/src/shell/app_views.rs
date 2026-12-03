@@ -448,7 +448,7 @@ impl Shell {
                             let store = this.store.clone();
                             let id = id.clone();
                             let work = cx.background_executor().spawn(async move {
-                                store.read(|store| Ok(store.resolve_existing_session_id(&id)))
+                                store.resolve_existing_session_id_reading(&id)
                             });
                             cx.spawn_in(window, async move |this, cx| {
                                 if let Ok(Some(native)) = work.await {

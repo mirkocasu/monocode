@@ -321,6 +321,7 @@ impl Store {
     }
 
     fn read_notes(&self, only: Option<&str>) -> Result<Vec<Note>, String> {
+        let revision = self.shared.read_cache.notes_revision();
         let mut notes: Vec<Note> = if self.has_table("notes")? {
             let columns = self
                 .conn
@@ -363,7 +364,7 @@ impl Store {
         };
         notes.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then(a.id.cmp(&b.id)));
         if only.is_none() {
-            self.shared.read_cache.set_notes(notes.clone());
+            self.shared.read_cache.set_notes(notes.clone(), revision);
         }
         Ok(notes)
     }

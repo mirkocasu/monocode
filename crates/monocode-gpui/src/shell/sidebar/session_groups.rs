@@ -647,7 +647,7 @@ impl Shell {
                     let id = summary.id;
                     let work = cx
                         .background_executor()
-                        .spawn(async move { store.read(|store| store.persisted_session_id(id)) });
+                        .spawn(async move { store.persisted_session_id_reading(id) });
                     cx.spawn(async move |_, cx| {
                         if let Ok(text) = work.await {
                             cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string(text)));

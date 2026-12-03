@@ -970,7 +970,7 @@ impl Notes {
                                 let store = this.store.clone();
                                 let source = source.clone();
                                 let work = cx.background_executor().spawn(async move {
-                                    store.read(|s| Ok(s.resolve_existing_session_id(&source)))
+                                    store.resolve_existing_session_id_reading(&source)
                                 });
                                 cx.spawn(async move |this, cx| {
                                     let result = work.await;
