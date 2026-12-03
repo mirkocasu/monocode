@@ -4,6 +4,11 @@ use gpui::ClipboardItem;
 use gpui::{TestAppContext, VisualTestContext, point};
 use monocode_core::transcript::Role as RowRole;
 
+const ONE_PIXEL_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVO\
+RK5CYII=";
+const BLUE_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="640" height="480">
+<rect width="640" height="480" fill="#4da3f5"/></svg>"##;
+
 #[gpui::test]
 fn image_lightbox_opens_from_composer_and_sent_images_and_restores_focus(cx: &mut TestAppContext) {
     cx.update(|cx| {
@@ -15,7 +20,10 @@ fn image_lightbox_opens_from_composer_and_sent_images_and_restores_focus(cx: &mu
     let visual = &mut VisualTestContext::from_window(window.into(), cx);
     let scratch = super::scratch_dir::ScratchDir::new("lightbox");
     let path = scratch.join("image.png");
-    std::fs::write(&path, base64::engine::general_purpose::STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=").unwrap()).unwrap();
+    let png = base64::engine::general_purpose::STANDARD
+        .decode(ONE_PIXEL_PNG)
+        .unwrap();
+    std::fs::write(&path, png).unwrap();
     let input = window
         .update(visual, |shell, window, cx| {
             let input = shell.sessions[&active].read(cx).input().clone();
@@ -68,18 +76,40 @@ fn image_lightbox_opens_from_composer_and_sent_images_and_restores_focus(cx: &mu
     assert!(visual.debug_bounds("composer-image-0").is_none());
     assert!(visual.debug_bounds("image-lightbox").is_none());
 
-    let data = base64::engine::general_purpose::STANDARD.encode(br##"<svg xmlns="http://www.w3.org/2000/svg" width="640" height="480"><rect width="640" height="480" fill="#4da3f5"/></svg>"##);
-    window.update(visual, |shell, _, cx| {
-        shell.sessions[&active].update(cx, |view, cx| {
-            view.summary_mut().has_messages = true;
-            cx.notify();
-        });
-        let transcript = shell.sessions[&active].read(cx).transcript().clone();
-        transcript.update(cx, |view, cx| view.patch(0, vec![
-            monocode_core::transcript::Row { role: RowRole::User, text: "Look at this".into(), first: true, sent_at: None, action: None },
-            monocode_core::transcript::Row { role: RowRole::Attachments, text: serde_json::json!([{"kind":"image", "name":"Persisted image", "mimeType":"image/svg+xml", "data":data}]).to_string(), first: true, sent_at: None, action: None },
-        ], cx));
-    }).unwrap();
+    let data = base64::engine::general_purpose::STANDARD.encode(BLUE_SVG);
+    let attachments = serde_json::json!([{
+        "kind": "image",
+        "name": "Persisted image",
+        "mimeType": "image/svg+xml",
+        "data": data,
+    }])
+    .to_string();
+    window
+        .update(visual, |shell, _, cx| {
+            shell.sessions[&active].update(cx, |view, cx| {
+                view.summary_mut().has_messages = true;
+                cx.notify();
+            });
+            let transcript = shell.sessions[&active].read(cx).transcript().clone();
+            let row = |role, text: &str| monocode_core::transcript::Row {
+                role,
+                text: text.into(),
+                first: true,
+                sent_at: None,
+                action: None,
+            };
+            transcript.update(cx, |view, cx| {
+                view.patch(
+                    0,
+                    vec![
+                        row(RowRole::User, "Look at this"),
+                        row(RowRole::Attachments, &attachments),
+                    ],
+                    cx,
+                )
+            });
+        })
+        .unwrap();
     visual.refresh().unwrap();
     let sent = visual.debug_bounds("transcript-image-0").unwrap();
     visual.simulate_click(sent.center(), Default::default());

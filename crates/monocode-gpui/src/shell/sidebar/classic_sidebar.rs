@@ -1054,7 +1054,9 @@ mod tests {
                 assert!(count.left() >= stat.left() - px(0.25));
                 assert!(
                     count.right() <= stat.right() + px(0.25),
-                    "both full glyph runs fit, including every deletion digit: sidebar={width}, counts=+{additions}/-{deletions}, run={name}, run_bounds={count:?}, stat_bounds={stat:?}, tab_bounds={tab:?}"
+                    "both full glyph runs fit, including every deletion digit: \
+                     sidebar={width}, counts=+{additions}/-{deletions}, run={name}, \
+                     run_bounds={count:?}, stat_bounds={stat:?}, tab_bounds={tab:?}"
                 );
             }
             if let (Some(added), Some(deleted)) = (added, deleted) {

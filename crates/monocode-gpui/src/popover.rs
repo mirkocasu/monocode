@@ -1699,7 +1699,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn entrance_uses_react_timing_and_the_resolved_side() {
+    fn entrance_follows_the_menu_timing_and_the_resolved_side() {
         assert_eq!(entrance(0., false), 0.);
         assert_eq!(entrance(MENU_IN, false), 1.);
         assert_eq!(entrance(0., true), 1.);
