@@ -273,7 +273,7 @@ impl Shell {
                 .values()
                 .cloned()
                 .collect::<Vec<_>>();
-            items.sort_by_key(|item| std::cmp::Reverse(item.updated_ms()));
+            monocode_core::inbox::sort_newest_first(&mut items);
             self.automation_state.event_retries = items
                 .into_iter()
                 .take(500)
