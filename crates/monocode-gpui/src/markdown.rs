@@ -2,6 +2,7 @@
 mod cache;
 mod code_card;
 mod document;
+mod fence_highlights;
 pub(crate) mod mermaid;
 mod page;
 mod search;
@@ -16,6 +17,7 @@ pub(crate) use document::CODE_BUILT;
 pub(crate) use document::{
     Frame, Segment, document_column, document_row, document_rows, frame, segments, text_rows,
 };
+pub(crate) use fence_highlights::{FenceHighlights, highlight_task};
 use gpui::Window;
 use gpui::{
     AnyElement, App, ClickEvent, Div, FontStyle, FontWeight, HighlightStyle, InteractiveText,
@@ -412,7 +414,7 @@ fn table_column_widths(rows: &[Vec<Vec<InlineRun>>]) -> Arc<[f32]> {
 fn split_runs(runs: &[InlineRun]) -> Vec<Vec<InlineRun>> {
     const PART_BREAKS: usize = 12;
     let mut parts = Vec::new();
-    let mut part = Vec::new();
+    let mut part: Vec<InlineRun> = Vec::new();
     let mut bytes = 0;
     let mut lines = 0;
     for run in runs {
@@ -440,13 +442,13 @@ fn split_runs(runs: &[InlineRun]) -> Vec<Vec<InlineRun>> {
                     .map(|(at, c)| at + c.len_utf8());
                 end = match space {
                     Some(at) => at,
-                    None if !part.is_empty() => {
+                    None if !part.iter().all(|run| run.text.trim().is_empty()) => {
                         parts.push(std::mem::take(&mut part));
                         bytes = 0;
                         lines = 0;
                         continue;
                     }
-                    // One word longer than a part.
+                    // One word longer than a part; blanks before it join its first piece.
                     None => limit.max(text.chars().next().map_or(0, char::len_utf8)),
                 };
             }
@@ -1270,6 +1272,40 @@ mod fence_highlight_tests {
             }
         }
         assert_eq!(Fence::new("javascript", source).language, "javascript");
+    }
+}
+
+#[cfg(test)]
+mod split_tests {
+    use super::*;
+    use crate::markdown_model::InlineStyle;
+
+    fn run(text: &str) -> InlineRun {
+        InlineRun {
+            text: text.into(),
+            style: InlineStyle::default(),
+        }
+    }
+
+    #[test]
+    fn blanks_before_an_unbroken_word_longer_than_a_part_do_not_make_a_part_of_their_own() {
+        let word = "x".repeat(3 * 1024);
+        let text = format!("   {word}");
+        let parts = split_runs(&[run(&text)]);
+        assert!(parts.len() > 1);
+        for part in &parts {
+            assert!(
+                part.iter().any(|run| !run.text.trim().is_empty()),
+                "a part holds only blanks"
+            );
+            assert!(part.iter().map(|run| run.text.len()).sum::<usize>() <= PART_BYTES);
+        }
+        let joined: String = parts
+            .iter()
+            .flatten()
+            .map(|run| run.text.as_str())
+            .collect();
+        assert_eq!(joined, text);
     }
 }
 

@@ -1,10 +1,8 @@
 //! A Markdown file read as a page: virtualized rows in the transcript's
 //! reading column, from the top.
 use super::*;
-use crate::syntax::{HighlightRequest, Syntax};
 use crate::ui::Feedback;
 use gpui::{Context, ListAlignment, ListState, Render, Window, canvas, list};
-use std::collections::{HashMap, HashSet};
 
 const CODE_COPIED: std::time::Duration = std::time::Duration::from_millis(1500);
 const TOP_INSET: f32 = 20.;
@@ -29,8 +27,7 @@ pub(crate) struct Page {
     base: String,
     list: ListState,
     cache: RenderCache<Slot>,
-    highlights: HashMap<u64, Arc<HighlightedDocument>>,
-    asked: HashSet<u64>,
+    highlights: FenceHighlights<Slot>,
     copied: Feedback<usize>,
     diagrams: u64,
 }
@@ -47,37 +44,24 @@ impl Page {
             rows,
             base: base.unwrap_or_default().to_owned(),
             cache: RenderCache::default(),
-            highlights: HashMap::new(),
-            asked: HashSet::new(),
+            highlights: FenceHighlights::default(),
             copied: Feedback::default(),
             diagrams: 0,
         }
     }
 
-    fn highlight(&mut self, fence: &Fence, cx: &mut Context<Self>) {
-        if !self.asked.insert(fence.key) {
+    fn pump_highlights(&mut self, cx: &mut Context<Self>) {
+        let Some(fence) = self.highlights.start() else {
             return;
-        }
-        let (key, code, syntax) = (
-            fence.key,
-            fence.code.to_string(),
-            Syntax::for_fence(&fence.language),
-        );
-        let task = cx.background_executor().spawn(async move {
-            crate::syntax::highlight(HighlightRequest {
-                source: &code,
-                syntax: &syntax,
-            })
-            .ok()
-            .map(Arc::new)
-        });
+        };
+        let task = highlight_task(cx, &fence);
         cx.spawn(async move |this, cx| {
-            if let Some(document) = task.await {
-                let _ = this.update(cx, |this, cx| {
-                    this.highlights.insert(key, document);
-                    cx.notify();
-                });
-            }
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.highlights.finish(result);
+                this.pump_highlights(cx);
+                cx.notify();
+            });
         })
         .detach();
     }
@@ -87,14 +71,15 @@ impl Page {
         let row = &prepared.row;
         let body = match &row.part {
             Part::Code { fence, lines } => {
-                self.highlight(fence, cx);
-                let key = fence.key;
+                let id = Slot(ix).block_start(lines.start / PART_LINES);
+                self.highlights.want(id, fence);
+                self.pump_highlights(cx);
                 let code = fence.code.clone();
                 code_card(CodeCard {
                     id: ix,
                     fence,
                     lines: lines.clone(),
-                    highlighted: self.highlights.get(&key).map(|document| &**document),
+                    highlighted: self.highlights.get(id, fence),
                     search: None,
                     selection: None,
                     scroll: prepared.scroll.as_ref(),
@@ -213,7 +198,33 @@ mod tests {
         assert!(visual.debug_bounds("code-line-0").is_some());
         assert!(visual.debug_bounds("copy-code-2").is_some());
         window
-            .read_with(visual, |page, _| assert_eq!(page.highlights.len(), 1))
+            .read_with(visual, |page, _| assert_eq!(page.highlights.asked(), 1))
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn a_page_of_many_fences_highlights_a_few_at_a_time(cx: &mut TestAppContext) {
+        let text: String = (0..30)
+            .map(|n| format!("```rust\nfn f{n}() {{}}\n```\n\n"))
+            .collect();
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|_| Page::new(&text, None))
+            })
+            .unwrap()
+        });
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        visual.simulate_resize(gpui::size(px(900.), px(6000.)));
+        window
+            .read_with(visual, |page, _| {
+                assert_eq!(page.highlights.asked(), 9, "one running and eight waiting");
+            })
+            .unwrap();
+        visual.run_until_parked();
+        window
+            .read_with(visual, |page, _| {
+                assert_eq!(page.highlights.asked(), 30, "every fence got its turn");
+            })
             .unwrap();
     }
 
