@@ -352,7 +352,7 @@ impl Conversation {
         self.transcript
             .update(cx, |t, cx| t.patch(index, vec![row], cx));
         cx.notify();
-        let task = self.store.write(cx, move |store| {
+        let task = self.store.write_session(cx, id, move |store| {
             store.write_rows(id, index, std::slice::from_ref(&saved))
         });
         cx.spawn(async move |this, cx| {
@@ -421,7 +421,7 @@ impl Conversation {
         cx.notify();
         let task = self
             .store
-            .write(cx, move |store| store.write_rows(id, at, &saved));
+            .write_session(cx, id, move |store| store.write_rows(id, at, &saved));
         cx.spawn(async move |this, cx| {
             if let Err(error) = task.await {
                 let _ = this.update(cx, |this, cx| {

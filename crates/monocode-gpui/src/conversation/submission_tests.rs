@@ -225,6 +225,74 @@ fn send_paints_before_storage_and_keeps_one_message_after_startup_failure(cx: &m
 }
 
 #[gpui::test]
+fn a_turn_launch_waits_only_for_its_own_sessions_writes(cx: &mut TestAppContext) {
+    let store = Store::open(Path::new(":memory:")).unwrap();
+    let mut a = store.create("codex", "/missing/write-queue-a").unwrap();
+    let mut b = store.create("codex", "/missing/write-queue-b").unwrap();
+    a.provider = "fixture".into();
+    b.provider = "fixture".into();
+    let db = Database::new(store);
+    let open = |summary, cx: &mut TestAppContext| {
+        let db = db.clone();
+        cx.update(|cx| {
+            input::bind(cx);
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|cx| {
+                    let mut view = Conversation::new(summary, db, cx);
+                    view.turn.set_loaded(true);
+                    view
+                })
+            })
+            .unwrap()
+        })
+    };
+    let (a_id, b_id) = (a.id, b.id);
+    let a = open(a, cx);
+    let b = open(b, cx);
+    let saved_rows = |id| locked(&db).unwrap().load(id).unwrap().rows.len();
+    let send = |window: WindowHandle<Conversation>, text: &str, cx: &mut TestAppContext| {
+        window
+            .update(cx, |view, _, cx| {
+                view.composer
+                    .input()
+                    .update(cx, |input, cx| input.set_text(text.into(), cx));
+                view.send(cx);
+            })
+            .unwrap();
+    };
+
+    let slow_host = db.hold_writes(&[a_id]);
+    let rows_when_a_wrote = Arc::new(Mutex::new(Vec::new()));
+    cx.update(|cx| {
+        let rows_when_a_wrote = rows_when_a_wrote.clone();
+        db.write_session(cx, a_id, move |store| {
+            rows_when_a_wrote
+                .lock()
+                .unwrap()
+                .push(store.load(a_id)?.rows.len());
+            Ok(())
+        })
+        .detach();
+    });
+    send(b, "B starts at once", cx);
+    cx.run_until_parked();
+    assert!(saved_rows(b_id) > 0, "B's turn ran behind A's host write");
+    assert!(!b.read_with(cx, |view, _| view.turn.busy()).unwrap());
+
+    send(a, "A waits for its write", cx);
+    cx.run_until_parked();
+    assert_eq!(saved_rows(a_id), 0);
+    assert!(rows_when_a_wrote.lock().unwrap().is_empty());
+    assert!(a.read_with(cx, |view, _| view.turn.busy()).unwrap());
+
+    drop(slow_host);
+    cx.run_until_parked();
+    assert_eq!(*rows_when_a_wrote.lock().unwrap(), vec![0]);
+    assert!(saved_rows(a_id) > 0);
+    assert!(!a.read_with(cx, |view, _| view.turn.busy()).unwrap());
+}
+
+#[gpui::test]
 fn worktree_setup_shows_the_prompt_immediately_and_preserves_it_on_failure(
     cx: &mut TestAppContext,
 ) {

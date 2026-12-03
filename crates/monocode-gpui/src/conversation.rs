@@ -1246,7 +1246,7 @@ impl Conversation {
         let remote = self
             .is_remote()
             .then(|| self.remote_state.client().cloned());
-        let pending_write = store.pending_write();
+        let pending_writes = store.pending_session_writes(self.summary.id);
         let outside = crate::outside::get(cx);
         let launch_worker = move |cx: &gpui::App| {
             spawn_worker(cx, move || {
@@ -1275,14 +1275,14 @@ impl Conversation {
                 }
             });
         };
-        if let Some(pending) = pending_write {
+        if pending_writes.is_empty() {
+            launch_worker(cx);
+        } else {
             cx.spawn(async move |_, cx| {
-                let _ = pending.recv().await;
+                pending_writes.wait().await;
                 cx.update(|cx| launch_worker(cx));
             })
             .detach();
-        } else {
-            launch_worker(cx);
         }
         cx.spawn(async move |this, cx| {
             let mut run = run;
@@ -1690,7 +1690,7 @@ impl Conversation {
         let remote = self.is_remote();
         let title = (!self.summary.has_messages).then(|| self.summary.title.clone());
         self.store
-            .write_db(cx, move |store| {
+            .write_sessions_db(cx, &[id], move |store| {
                 let title = {
                     let s = locked(&store)?;
                     s.configure_agent(id, &provider, &settings)?;
@@ -2001,7 +2001,7 @@ impl Conversation {
         let id = self.summary.id;
         let context = self.composer.context();
         if provider_switch.is_some() || context.is_some() {
-            let task = self.store.write(cx, move |store| {
+            let task = self.store.write_session(cx, id, move |store| {
                 if let Some((provider, restored_id)) = provider_switch {
                     store.change_provider(id, &provider)?;
                     if let Some(restored_id) = restored_id.as_deref() {
