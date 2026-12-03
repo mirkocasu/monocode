@@ -1652,6 +1652,20 @@ mod tests {
         assert_eq!(shown, format!("{answer}Found it.Done."));
     }
     #[test]
+    fn claude_an_unstreamed_block_inside_an_earlier_one_is_still_shown() {
+        let block = |text: &str| json!({"type":"assistant","message":{"content":[{"type":"text","text":text}]}});
+        let mut p = protocol(Kind::Claude);
+        let shown = shown_text(
+            &mut p,
+            [
+                block("Run the tests again."),
+                block("tests"),
+                block("Run the tests again."),
+            ],
+        );
+        assert_eq!(shown, "Run the tests again.tests");
+    }
+    #[test]
     fn pi_message_end_after_a_long_stream_adds_only_its_new_text() {
         let (answer, pieces) = long_answer();
         let end = json!({"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":format!("{answer}!")}]}});
