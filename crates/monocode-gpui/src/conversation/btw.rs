@@ -170,7 +170,7 @@ struct Thread {
 #[derive(Default, Serialize, Deserialize)]
 struct Saved {
     revision: u64,
-    threads: Vec<Thread>,
+    threads: Vec<Arc<Thread>>,
 }
 enum Stream {
     Text(String),
@@ -188,7 +188,9 @@ pub(super) struct Btw {
     input: Entity<input::Input>,
     transcript: Entity<TranscriptView>,
     target: Target,
-    threads: Vec<Thread>,
+    /// Shared with the save in flight, so a save keeps no copy of a thread
+    /// that has not changed since.
+    threads: Vec<Arc<Thread>>,
     active: Option<String>,
     open: bool,
     /// Still on screen: open, or folding back into the composer.
@@ -277,7 +279,7 @@ impl Btw {
                     let effort = monocode_core::agent::control::EFFORT_KEYS
                         .into_iter()
                         .find_map(|key| thread.model_settings.get(key).cloned());
-                    Thread {
+                    Arc::new(Thread {
                         id: thread.id,
                         source_turn: thread.source_turn,
                         snapshot: thread.snapshot,
@@ -298,7 +300,7 @@ impl Btw {
                         .into(),
                         error: thread.error,
                         desktop: Some(thread.original),
-                    }
+                    })
                 })
                 .collect();
             Ok(Some(Saved {
@@ -314,6 +316,7 @@ impl Btw {
                     Ok(Some(mut saved)) => {
                         this.revision = this.revision.max(saved.revision);
                         for thread in &mut saved.threads {
+                            let thread = Arc::make_mut(thread);
                             if thread.cwd.is_empty() {
                                 thread.cwd = this.target.cwd.clone();
                             }
@@ -479,10 +482,7 @@ impl Btw {
             || self.body_moving(now)
             || before != (self.rendered, self.morph.is_some())
         {
-            let view = cx.entity().downgrade();
-            window.on_next_frame(move |_, cx| {
-                let _ = view.update(cx, |_, cx| cx.notify());
-            });
+            crate::frame::after_paint(&cx.entity().downgrade(), window, |_, cx| cx.notify());
         }
     }
     fn body_moving(&self, now: Instant) -> bool {
@@ -511,11 +511,13 @@ impl Btw {
         self.threads
             .iter()
             .find(|thread| Some(&thread.id) == self.active.as_ref())
+            .map(|thread| &**thread)
     }
     fn active_mut(&mut self) -> Option<&mut Thread> {
         self.threads
             .iter_mut()
             .find(|thread| Some(&thread.id) == self.active.as_ref())
+            .map(Arc::make_mut)
     }
     pub(super) fn open_with(
         &mut self,
@@ -601,7 +603,7 @@ impl Btw {
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         );
-        self.threads.push(Thread {
+        self.threads.push(Arc::new(Thread {
             id: id.clone(),
             source_turn: self.target.source_turn,
             snapshot: self.target.snapshot.clone(),
@@ -617,7 +619,7 @@ impl Btw {
             status: "draft".into(),
             error: None,
             desktop: None,
-        });
+        }));
         self.select(&id, cx);
     }
     fn select(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -861,7 +863,12 @@ impl Btw {
         progress: &mut Progress,
         cx: &mut Context<Self>,
     ) {
-        let Some(thread) = self.threads.iter_mut().find(|thread| thread.id == id) else {
+        let Some(thread) = self
+            .threads
+            .iter_mut()
+            .find(|thread| thread.id == id)
+            .map(Arc::make_mut)
+        else {
             return;
         };
         let tail = thread.rows.len().saturating_sub(1);
@@ -2164,6 +2171,22 @@ mod tests {
             assert_eq!(thread.status, "completed", "the user did not stop it");
             assert_eq!(btw.transcript.read(cx).source_rows(), thread.rows);
         });
+    }
+
+    #[gpui::test]
+    fn a_save_in_flight_shares_the_threads_a_later_edit_does_not_touch(cx: &mut TestAppContext) {
+        let btw = new_sheet(cx);
+        ask(&btw, cx);
+        ask(&btw, cx);
+        btw.update(cx, |btw, cx| {
+            let saving = btw.threads.clone();
+            btw.save(cx);
+            btw.active_mut().unwrap().draft = "Edited".into();
+            assert!(Arc::ptr_eq(&saving[0], &btw.threads[0]), "unchanged");
+            assert!(!Arc::ptr_eq(&saving[1], &btw.threads[1]), "edited");
+            assert_eq!(saving[1].draft, "", "what is being saved does not move");
+        });
+        cx.run_until_parked();
     }
 
     #[gpui::test]

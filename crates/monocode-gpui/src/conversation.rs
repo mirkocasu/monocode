@@ -802,6 +802,13 @@ impl Conversation {
                 });
                 this.turn.set_status("Ready");
                 this.turn.set_loaded(true);
+                // The app can quit between a provider pick and the read of its
+                // brief, leaving the saved handoff without one.
+                if let Some(handoff) = &this.settings.handoff
+                    && handoff.brief.is_empty()
+                {
+                    this.arm_handoff(handoff.from.clone(), cx);
+                }
                 if let Some((row, query)) = this.turn.take_pending_search() {
                     this.reveal_search(row, query, cx);
                 }
@@ -1006,14 +1013,15 @@ impl Conversation {
     }
     /// Starts `prompt` as a turn, or parks it until the conversation can take
     /// it; the launch is parked whole, so it still carries its request and
-    /// mode when it runs.
+    /// mode when it runs. A plain launch that meets a stop waits as a queued
+    /// follow-up instead, which the user sees.
     fn launch_prompt(
         &mut self,
         prompt: String,
         launch: Launch,
         cx: &mut Context<Self>,
     ) -> Launched {
-        if self.turn.stopping() {
+        if self.turn.stopping() && launch.is_queueable() {
             let mode = launch.mode.unwrap_or_else(|| self.turn_mode());
             let composer = self.composer.take_attachment_paths();
             self.composer.attachments_mut().paths = launch.request.attachments;
@@ -1022,7 +1030,7 @@ impl Conversation {
             self.continue_with_last_follow_up();
             return Launched::Deferred;
         }
-        if !self.history_ready() {
+        if self.turn.stopping() || !self.history_ready() {
             self.defer_history_action(
                 move |this, cx| {
                     this.launch_prompt(prompt, launch, cx);
@@ -1084,6 +1092,14 @@ impl Conversation {
             environment,
             ..Default::default()
         }
+    }
+    /// What the user's preferences and this chat's bridges add to a turn.
+    fn equip_request(&self, request: &mut TurnRequest, cx: &gpui::App) {
+        request.disable_claude_hooks = !crate::settings::Preferences::claude_hooks_in(cx);
+        request.disabled_skill_paths = crate::settings::Preferences::disabled_skills_in(cx);
+        let bridged = self.bridged_request();
+        request.mono = bridged.mono;
+        request.environment = bridged.environment;
     }
     fn start_turn(
         &mut self,
@@ -1170,12 +1186,8 @@ impl Conversation {
         if !self.is_remote() && request.prepared_prompt.is_none() {
             request.prepared_prompt = self.prepared(&prompt, cx);
         }
-        request.disable_claude_hooks = !crate::settings::Preferences::claude_hooks_in(cx);
-        request.disabled_skill_paths = crate::settings::Preferences::disabled_skills_in(cx);
+        self.equip_request(&mut request, cx);
         settings.model = self.composer.model_cloned();
-        let bridged = self.bridged_request();
-        request.mono = bridged.mono;
-        request.environment = bridged.environment;
         if !own_attachments
             && request.remote_action.as_ref().is_none_or(|action| {
                 (action["type"] == "send"
@@ -1930,7 +1942,8 @@ impl Conversation {
         }
         let mut provider_switch: Option<(String, Option<String>)> = None;
         if self.summary.provider != picked.0.id() {
-            if self.is_remote() && self.summary.provider_id.is_some() {
+            if self.is_remote() && (self.remote_state.bound() || self.summary.provider_id.is_some())
+            {
                 self.turn
                     .set_status("Start a new remote conversation to change provider");
                 cx.notify();
@@ -2048,7 +2061,10 @@ impl Conversation {
     /// transcript off the main thread; a turn launched before it lands waits
     /// for it on its own thread.
     pub(super) fn arm_handoff(&mut self, from: String, cx: &mut Context<Self>) {
-        let brief = accounts::HandoffBrief::new(self.transcript.read(cx).source_rows().to_vec());
+        let transcript = self.transcript.read(cx);
+        let rows = transcript.history_snapshot();
+        let window = rows.len() - transcript.source_rows().len();
+        let brief = accounts::HandoffBrief::new(rows, window);
         self.settings.handoff = Some(monocode_core::agent::Handoff {
             from: from.clone(),
             brief: String::new(),

@@ -669,3 +669,25 @@ fn ambiguous_legacy_requests_block_send_retry_and_restore_without_consuming_draf
         })
     });
 }
+
+#[gpui::test]
+fn a_bound_remote_conversation_refuses_a_provider_switch_before_it_has_a_provider_id(
+    cx: &mut TestAppContext,
+) {
+    let host = HostFixture::new(false, false);
+    let view = host.conversation(cx);
+    host.wait(&view, cx, true);
+    view.update(cx, |view, cx| {
+        assert!(view.summary.provider_id.is_none());
+        assert!(view.remote_state.bound());
+        assert!(!view.apply_model_pick(
+            &crate::pickers::ModelPicked(monocode_core::provider::Kind::Claude, None),
+            cx
+        ));
+        assert_eq!(view.summary.provider, "codex");
+        assert_eq!(
+            view.turn.status(),
+            "Start a new remote conversation to change provider"
+        );
+    });
+}

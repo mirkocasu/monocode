@@ -17,21 +17,23 @@ pub(crate) struct UsageResumed;
 impl EventEmitter<UsageResumed> for Conversation {}
 
 /// A handoff brief read once from the rows it was armed with, by whichever
-/// thread asks first.
+/// thread asks first. It shares the transcript's rows rather than copying
+/// them; `window` is where the saved window of rows starts.
 #[derive(Clone)]
 pub(super) struct HandoffBrief(
     Arc<(
-        Vec<monocode_core::transcript::Row>,
+        Arc<Vec<monocode_core::transcript::Row>>,
+        usize,
         std::sync::OnceLock<String>,
     )>,
 );
 impl HandoffBrief {
-    pub(super) fn new(rows: Vec<monocode_core::transcript::Row>) -> Self {
-        Self(Arc::new((rows, std::sync::OnceLock::new())))
+    pub(super) fn new(rows: Arc<Vec<monocode_core::transcript::Row>>, window: usize) -> Self {
+        Self(Arc::new((rows, window, std::sync::OnceLock::new())))
     }
     pub(super) fn text(&self) -> &str {
-        let (rows, text) = &*self.0;
-        text.get_or_init(|| monocode_core::response::handoff(rows))
+        let (rows, window, text) = &*self.0;
+        text.get_or_init(|| monocode_core::response::handoff(&rows[*window..]))
     }
     pub(super) fn is(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
