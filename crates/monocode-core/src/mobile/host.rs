@@ -204,6 +204,8 @@ pub struct Invite {
 pub struct Request {
     /// Scoped to the device, stable when the phone retries the same command.
     pub command_id: String,
+    /// The paired device that asked; empty for requests the app makes itself.
+    pub device_id: String,
     pub method: AppMethod,
     pub params: Value,
     reply: oneshot::Sender<Result<Value, String>>,
@@ -218,6 +220,7 @@ impl Request {
         (
             Self {
                 command_id: command_id.into(),
+                device_id: String::new(),
                 method,
                 params,
                 reply,
@@ -1023,6 +1026,7 @@ impl MobileHost {
             .events
             .try_send(Event::Request(Request {
                 command_id: format!("{}:{command_id}", device.id),
+                device_id: device.id.clone(),
                 method,
                 params,
                 reply,
@@ -1385,6 +1389,8 @@ mod tests {
                 panic!("expected a request");
             };
             assert!(request.command_id.ends_with(":c1"));
+            assert!(!request.device_id.is_empty());
+            assert_eq!(request.command_id, format!("{}:c1", request.device_id));
             assert_eq!(request.method, AppMethod::SessionCancel);
             request.reply(Ok(json!({"sessionId":"s"})));
         });

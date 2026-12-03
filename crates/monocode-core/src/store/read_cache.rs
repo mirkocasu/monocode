@@ -11,11 +11,19 @@ struct Ids {
     remote_persisted: HashMap<i64, String>,
 }
 
+/// `revision` counts the changes made through the cache, so a list read from
+/// the database before one of them cannot replace what it left.
+#[derive(Default)]
+struct Notes {
+    list: Option<Vec<Note>>,
+    revision: u64,
+}
+
 #[derive(Default)]
 pub struct ReadCache {
     ids: RwLock<Ids>,
     edit_recovery: RwLock<HashMap<i64, Option<String>>>,
-    notes: RwLock<Option<Vec<Note>>>,
+    notes: RwLock<Notes>,
 }
 
 impl ReadCache {
@@ -41,6 +49,14 @@ impl ReadCache {
         let mut ids = self.ids.write().unwrap_or_else(|e| e.into_inner());
         ids.remote_persisted.clear();
         ids.remote_persisted.extend(entries);
+    }
+
+    pub fn add_remote_persisted(&self, entries: impl IntoIterator<Item = (i64, String)>) {
+        self.ids
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remote_persisted
+            .extend(entries);
     }
 
     pub fn persisted_session_id(&self, id: i64) -> Option<String> {
@@ -91,13 +107,28 @@ impl ReadCache {
             .unwrap_or_else(|e| e.into_inner()) = reasons;
     }
 
-    pub fn set_notes(&self, notes: Vec<Note>) {
-        *self.notes.write().unwrap_or_else(|e| e.into_inner()) = Some(notes);
+    /// The revision to pass to `set_notes` along with a list read from the
+    /// database after this call.
+    pub fn notes_revision(&self) -> u64 {
+        self.notes
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .revision
+    }
+
+    /// Replaces the notes with a list read at `revision`, unless a note was
+    /// saved or deleted since, whose change that list may not include.
+    pub fn set_notes(&self, notes: Vec<Note>, revision: u64) {
+        let mut guard = self.notes.write().unwrap_or_else(|e| e.into_inner());
+        if guard.revision == revision {
+            guard.list = Some(notes);
+        }
     }
 
     pub fn upsert_note(&self, note: Note) {
         let mut guard = self.notes.write().unwrap_or_else(|e| e.into_inner());
-        let notes = guard.get_or_insert_with(Vec::new);
+        guard.revision += 1;
+        let notes = guard.list.get_or_insert_with(Vec::new);
         notes.retain(|existing| existing.id != note.id);
         notes.push(note);
         notes.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then(a.id.cmp(&b.id)));
@@ -105,7 +136,8 @@ impl ReadCache {
 
     pub fn remove_note(&self, id: &str) {
         let mut guard = self.notes.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(notes) = guard.as_mut() {
+        guard.revision += 1;
+        if let Some(notes) = guard.list.as_mut() {
             notes.retain(|existing| existing.id != id);
         }
     }
@@ -116,7 +148,7 @@ impl ReadCache {
             return Some(text.into());
         }
         let guard = self.notes.read().unwrap_or_else(|e| e.into_inner());
-        let notes = guard.as_ref()?;
+        let notes = guard.list.as_ref()?;
         let picked = slugs
             .iter()
             .filter_map(|slug| notes.iter().find(|note| &note.slug == slug).cloned())

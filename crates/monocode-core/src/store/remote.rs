@@ -67,6 +67,19 @@ pub struct Registered {
     pub needs_input: bool,
 }
 
+/// The persisted identity of the remote conversation `id`, as
+/// `Store::persisted_session_id` names it.
+fn remote_persisted(id: i64, remote: &RemoteSession) -> (i64, String) {
+    (
+        id,
+        format!(
+            "remote:{}:{}",
+            remote.project.environment_id,
+            remote.session_id.as_deref().unwrap_or(&id.to_string())
+        ),
+    )
+}
+
 /// Remote conversations as of one state of the databases.
 pub(super) struct RemoteIndex {
     stamp: [i64; 4],
@@ -219,16 +232,7 @@ impl Store {
         let ids = stored.keys().chain(all.keys()).copied().collect();
         self.shared
             .read_cache
-            .set_remote_persisted(all.iter().map(|(&id, remote)| {
-                (
-                    id,
-                    format!(
-                        "remote:{}:{}",
-                        remote.project.environment_id,
-                        remote.session_id.as_deref().unwrap_or(&id.to_string())
-                    ),
-                )
-            }));
+            .set_remote_persisted(all.iter().map(|(&id, remote)| remote_persisted(id, remote)));
         let index = Arc::new(RemoteIndex {
             stamp,
             stored,
@@ -365,7 +369,13 @@ impl Store {
             }
             sessions.insert(session.summary.id, session.clone());
             serde_json::to_string(&sessions).map_err(|e| e.to_string())
-        })
+        })?;
+        if session.summary.id < 0 {
+            self.shared
+                .read_cache
+                .add_remote_persisted([remote_persisted(session.summary.id, session)]);
+        }
+        Ok(())
     }
     /// Reconcile only after a complete, successful host session listing. Draft
     /// desktop handles and commands awaiting receipts survive external deletion.
@@ -443,13 +453,23 @@ impl Store {
         if sessions == before && adopted.is_empty() {
             return Ok(registered);
         }
-        self.update_remote_sessions(|sessions| {
+        let mut names = Vec::new();
+        let registered = self.update_remote_sessions(|sessions| {
             let (registered, adopted) = register(sessions)?;
             for (id, settings) in &adopted {
                 self.save_agent_settings(*id, settings)?;
             }
+            names = registered
+                .iter()
+                .filter_map(|entry| {
+                    let id = entry.summary.id;
+                    Some(remote_persisted(id, sessions.get(&id)?))
+                })
+                .collect();
             Ok(registered)
-        })
+        })?;
+        self.shared.read_cache.add_remote_persisted(names);
+        Ok(registered)
     }
     /// Puts what the host listed in `value` into `sessions`, and the settings
     /// it brings that are the desktop's to take into `adopted`.
@@ -737,6 +757,36 @@ mod tests {
             .unwrap();
         store.sessions().unwrap();
         assert_eq!(builds(&store), after_first + 1);
+    }
+
+    #[test]
+    fn a_registered_remote_session_resolves_from_the_read_cache_at_once() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let project = project(&store, "env");
+        let cache = store.read_cache().clone();
+        let [a, b] = ["a", "b"].map(|id| {
+            store
+                .register_remote_summary(&project, &listed(id, id))
+                .unwrap()
+                .id
+        });
+        assert_eq!(cache.persisted_session_id(a).unwrap(), "remote:env:a");
+        assert_eq!(cache.persisted_session_id(b).unwrap(), "remote:env:b");
+        assert_eq!(
+            cache.persisted_session_id(a),
+            Some(store.persisted_session_id(a).unwrap())
+        );
+
+        let draft = RemoteSession {
+            summary: Session {
+                id: -42,
+                ..store.remote_session(a).unwrap().unwrap().summary
+            },
+            session_id: None,
+            ..store.remote_session(a).unwrap().unwrap()
+        };
+        store.save_remote_session(&draft).unwrap();
+        assert_eq!(cache.persisted_session_id(-42).unwrap(), "remote:env:-42");
     }
 
     #[test]

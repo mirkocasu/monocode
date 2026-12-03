@@ -126,6 +126,29 @@ impl Database {
         self.inner.read_cache.resolve_existing_session_id(id)
     }
 
+    /// A session's handle from its persisted ID, asking the database when the
+    /// cache has not seen it, such as one another process created after this
+    /// one started. Registers what it finds in the cache. Blocks: for
+    /// background threads.
+    pub(crate) fn resolve_existing_session_id_reading(
+        &self,
+        id: &str,
+    ) -> Result<Option<i64>, String> {
+        if let Some(handle) = self.resolve_existing_session_id_cached(id) {
+            return Ok(Some(handle));
+        }
+        self.read(|store| Ok(store.resolve_existing_session_id(id)))
+    }
+
+    /// A session's persisted ID from its handle, asking the database when the
+    /// cache has not seen it. Blocks: for background threads.
+    pub(crate) fn persisted_session_id_reading(&self, id: i64) -> Result<String, String> {
+        match self.persisted_session_id_cached(id) {
+            Some(persisted) => Ok(persisted),
+            None => self.read(|store| store.persisted_session_id(id)),
+        }
+    }
+
     pub(crate) fn resolve_session_id_cached(&self, id: &str) -> Result<i64, String> {
         self.inner.read_cache.resolve_session_id(id)
     }
@@ -564,6 +587,48 @@ mod tests {
 
         done_tx.send(()).unwrap();
         holder.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_session_another_connection_created_resolves_through_the_database() {
+        let dir = std::env::temp_dir().join(format!(
+            "monocode-store-elsewhere-{}",
+            monocode_core::util::ids::new_id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("native.db");
+        let db = Database::new(Store::open(&db_path).unwrap());
+        let elsewhere = Store::open(&db_path).unwrap();
+        let created = elsewhere.create("codex", "/work/app").unwrap();
+        let persisted = elsewhere.persisted_session_id(created.id).unwrap();
+
+        assert_eq!(db.resolve_existing_session_id_cached(&persisted), None);
+        assert_eq!(db.persisted_session_id_cached(created.id), None);
+        assert_eq!(
+            db.resolve_existing_session_id_reading(&persisted).unwrap(),
+            Some(created.id)
+        );
+        assert_eq!(
+            db.resolve_existing_session_id_cached(&persisted),
+            Some(created.id)
+        );
+        assert_eq!(
+            db.resolve_existing_session_id_reading("no-such-session")
+                .unwrap(),
+            None
+        );
+
+        let second = elsewhere.create("codex", "/work/app").unwrap();
+        let second_persisted = elsewhere.persisted_session_id(second.id).unwrap();
+        assert_eq!(
+            db.persisted_session_id_reading(second.id).unwrap(),
+            second_persisted
+        );
+        assert_eq!(
+            db.persisted_session_id_cached(second.id),
+            Some(second_persisted)
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

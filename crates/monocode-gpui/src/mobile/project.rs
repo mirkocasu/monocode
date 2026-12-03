@@ -91,21 +91,37 @@ pub(crate) fn files(root: &Path, relative: &str) -> Result<Value, String> {
     Ok(json!({ "entries": entries }))
 }
 
-static SEARCH_CANCEL: LazyLock<Mutex<Option<Arc<AtomicBool>>>> = LazyLock::new(|| Mutex::new(None));
+/// The search each phone has running, so a phone's new search cancels its own
+/// previous one and no other phone's.
+static SEARCH_CANCEL: LazyLock<Mutex<HashMap<String, Arc<AtomicBool>>>> =
+    LazyLock::new(Mutex::default);
 
-fn next_search_cancel() -> Arc<AtomicBool> {
+fn next_search_cancel(device: &str) -> Arc<AtomicBool> {
     let cancel = Arc::new(AtomicBool::new(false));
-    let mut slot = SEARCH_CANCEL.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(prev) = slot.replace(cancel.clone()) {
+    let mut slots = SEARCH_CANCEL.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(prev) = slots.insert(device.to_owned(), cancel.clone()) {
         prev.store(true, std::sync::atomic::Ordering::Release);
     }
     cancel
 }
 
+fn finish_search(device: &str, cancel: &Arc<AtomicBool>) {
+    let mut slots = SEARCH_CANCEL.lock().unwrap_or_else(|e| e.into_inner());
+    if slots
+        .get(device)
+        .is_some_and(|current| Arc::ptr_eq(current, cancel))
+    {
+        slots.remove(device);
+    }
+}
+
 /// Files whose paths match a phone's search, best first, from the same index
 /// and ranking as the desktop's quick open. The index lists files only.
-pub(crate) fn search(root: &Path, query: &str) -> Result<Value, String> {
-    search_with_cancel(root, query, &next_search_cancel())
+pub(crate) fn search(device: &str, root: &Path, query: &str) -> Result<Value, String> {
+    let cancel = next_search_cancel(device);
+    let reply = search_with_cancel(root, query, &cancel);
+    finish_search(device, &cancel);
+    reply
 }
 
 fn search_with_cancel(root: &Path, query: &str, cancel: &AtomicBool) -> Result<Value, String> {
@@ -987,10 +1003,10 @@ mod tests {
         let plain = file(root, "notes.txt").unwrap();
         assert!(plain.get("highlighted").is_none() && plain.get("highlightJob").is_none());
 
-        let found = search(root, "app").unwrap();
+        let found = search("phone", root, "app").unwrap();
         assert_eq!(found["results"][0]["path"], "src/app.rs");
         assert_eq!(found["results"][0]["name"], "app.rs");
-        assert_eq!(search(root, "  ").unwrap()["results"], json!([]));
+        assert_eq!(search("phone", root, "  ").unwrap()["results"], json!([]));
 
         let status = git(root).unwrap();
         assert_eq!(status["files"], 1);
@@ -1142,19 +1158,44 @@ mod tests {
         std::fs::write(root.join("src/widget.rs"), "fn widget() {}").unwrap();
 
         let shared = files::project_index(&root.to_string_lossy(), None).unwrap();
-        let reply = search(root, "widget").unwrap();
+        let reply = search("phone", root, "widget").unwrap();
         assert_eq!(reply["results"][0]["path"], "src/widget.rs");
         assert!(Arc::ptr_eq(
             &shared,
             &files::cached_project_index(&root.to_string_lossy()).unwrap()
         ));
 
-        let first = next_search_cancel();
+        let first = next_search_cancel("phone");
         assert!(!first.load(std::sync::atomic::Ordering::Acquire));
-        let second = next_search_cancel();
+        let other = next_search_cancel("tablet");
+        assert!(!first.load(std::sync::atomic::Ordering::Acquire));
+        let second = next_search_cancel("phone");
         assert!(first.load(std::sync::atomic::Ordering::Acquire));
         assert!(!second.load(std::sync::atomic::Ordering::Acquire));
+        assert!(!other.load(std::sync::atomic::Ordering::Acquire));
         let cancelled = search_with_cancel(root, "widget", &first).unwrap();
         assert_eq!(cancelled["results"], json!([]));
+        let kept = search_with_cancel(root, "widget", &other).unwrap();
+        assert_eq!(kept["results"][0]["path"], "src/widget.rs");
+        finish_search("phone", &second);
+        finish_search("tablet", &other);
+    }
+
+    #[test]
+    fn a_finished_search_leaves_no_slot_and_a_superseded_one_leaves_the_newer() {
+        let dir = Temp::new("search-slots");
+        let root = &dir.0;
+        std::fs::write(root.join("widget.rs"), "").unwrap();
+        let slot = |device: &str| SEARCH_CANCEL.lock().unwrap().get(device).cloned();
+
+        search("slot-phone", root, "widget").unwrap();
+        assert!(slot("slot-phone").is_none());
+
+        let older = next_search_cancel("slot-tablet");
+        let newer = next_search_cancel("slot-tablet");
+        finish_search("slot-tablet", &older);
+        assert!(Arc::ptr_eq(&slot("slot-tablet").unwrap(), &newer));
+        finish_search("slot-tablet", &newer);
+        assert!(slot("slot-tablet").is_none());
     }
 }

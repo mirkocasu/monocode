@@ -974,10 +974,9 @@ impl Shell {
         if let Some(value) = self.mobile.ids.get(&id) {
             return value.clone();
         }
-        let value = self
-            .store
-            .persisted_session_id_cached(id)
-            .unwrap_or_else(|| id.to_string());
+        let Some(value) = self.store.persisted_session_id_cached(id) else {
+            return id.to_string();
+        };
         self.mobile.ids.insert(id, value.clone());
         value
     }
@@ -1036,6 +1035,7 @@ impl Shell {
                 Err(error) => return request.reply(Err(error)),
             };
         let method = request.method;
+        let device = request.device_id.clone();
         let work = cx.background_executor().spawn(async move {
             let cwd = PathBuf::from(cwd);
             let worktree = params["worktreePath"].as_str();
@@ -1052,6 +1052,7 @@ impl Shell {
                     project::file(&project::resolve_root(&cwd, worktree)?, &path)
                 }
                 AppMethod::ProjectSearch => project::search(
+                    &device,
                     &project::resolve_root(&cwd, worktree)?,
                     params["query"].as_str().unwrap_or_default(),
                 ),
@@ -3630,6 +3631,45 @@ mod tests {
             })
             .unwrap();
         assert!(cancel.load(Ordering::Relaxed));
+    }
+
+    #[gpui::test]
+    fn a_remote_session_registered_a_moment_ago_has_its_phone_id_at_once(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let db = Database::new(
+            monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap(),
+        );
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |window, cx| {
+                cx.new(|cx| Shell::new(db.clone(), vec![], "/work/app".into(), None, window, cx))
+            })
+            .unwrap()
+        });
+        cx.run_until_parked();
+        let (handle, expected) = {
+            let store = locked(&db).unwrap();
+            let project = store
+                .remember_remote_project("env", &json!({"id":"project","cwd":"/host/repo"}))
+                .unwrap();
+            let id = store
+                .register_remote_summary(&project, &json!({"id":"host-1","title":"T"}))
+                .unwrap()
+                .id;
+            (id, "remote:env:host-1")
+        };
+        window
+            .update(cx, |shell, _, _| {
+                assert_eq!(shell.mobile_session_id(handle), expected);
+                assert_eq!(
+                    shell.mobile.ids.get(&handle).map(String::as_str),
+                    Some(expected)
+                );
+                let unknown = shell.mobile_session_id(-7);
+                assert_eq!(unknown, "-7");
+                assert!(!shell.mobile.ids.contains_key(&-7));
+            })
+            .unwrap();
     }
 
     #[gpui::test]
