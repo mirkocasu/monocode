@@ -899,12 +899,15 @@ fn mono_turn(source: &Source, turn: &Turn, live: bool, name: &str) -> Value {
     let mut standalone = true;
     let mut has_prose = false;
     let mut copy = Vec::new();
-    for &run in &turn.runs {
+    for (nth, &run) in turn.runs.iter().enumerate() {
         let before = items.len();
         user_items(rows, run, &mut items, &mut by_row);
         standalone &= items.len() == before;
         let run_live = live && run.end == rows.len();
         let internal = projection::internal_run(rows, run.key);
+        // A steer that continues this run's turn leaves its prose in the
+        // activity trail, as `mono_prose_hidden` does on the desktop.
+        let steered = nth + 1 < turn.runs.len() && rows[run.end].role == RowRole::User;
         let last_work = (run.key..run.end).rfind(|&i| {
             rows[i].first
                 && (matches!(rows[i].role, RowRole::Tool | RowRole::Reasoning)
@@ -937,7 +940,7 @@ fn mono_turn(source: &Source, turn: &Turn, live: bool, name: &str) -> Value {
                 let hidden = if opening {
                     run_live && end == rows.len()
                 } else {
-                    run_live || last_work.is_some_and(|last| last > at)
+                    run_live || steered || last_work.is_some_and(|last| last > at)
                 };
                 if hidden {
                     continue;
@@ -1716,5 +1719,36 @@ mod tests {
                 .map_or_else(String::new, |m| m["text"].as_str().unwrap().to_string())
         );
         assert_eq!(last_message_text(&[]), "");
+    }
+    #[test]
+    fn a_steer_keeps_the_prose_before_it_in_the_trail_as_the_desktop_does() {
+        let rows = vec![
+            row("user", "Check the build"),
+            tool("Read", json!({"path":"a.rs"}), ToolState::Completed),
+            row("assistant", "Looking at the files."),
+            row("user", "Also run the tests"),
+            row("assistant", "All green."),
+        ];
+        let turns = HashMap::from([(
+            4,
+            TurnInfo {
+                joined_turn: Some(1),
+                ..Default::default()
+            },
+        )]);
+        let source = Source {
+            mono: Some("Cat"),
+            ..source(&rows, &turns, false)
+        };
+        let built = all(&source);
+        assert_eq!(built.len(), 1, "the steer joins the turn it steers");
+        let texts: Vec<&str> = built[0]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["type"] == "text")
+            .filter_map(|item| item["text"].as_str())
+            .collect();
+        assert_eq!(texts, ["All green."]);
     }
 }
