@@ -300,6 +300,9 @@ impl Protocol {
                         {
                             continue;
                         }
+                        if let Some(tool_use_id) = block["tool_use_id"].as_str() {
+                            self.clear_claude_tool_tasks(tool_use_id, block["is_error"] == true);
+                        }
                         if let Some(tool) = block["tool_use_id"]
                             .as_str()
                             .and_then(|id| self.tools.get_mut(id))
