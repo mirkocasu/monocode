@@ -1033,6 +1033,30 @@ impl Monos {
     }
 }
 
+fn today_lines_figure(additions: u32, deletions: u32) -> gpui::Div {
+    div()
+        .flex()
+        .flex_wrap()
+        .items_end()
+        .gap_1p5()
+        .text_size(px(20.))
+        .line_height(px(26.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .font_features(tabular())
+        .child(
+            div()
+                .debug_selector(|| "today-lines-added".into())
+                .text_color(crate::theme::diff_foreground(true))
+                .child(format!("+{}", format_integer(additions as i64))),
+        )
+        .child(
+            div()
+                .debug_selector(|| "today-lines-removed".into())
+                .text_color(crate::theme::diff_foreground(false))
+                .child(format!("−{}", format_integer(deletions as i64))),
+        )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1419,28 +1443,4 @@ mod tests {
             "deletions {removed:?} should wrap onto the next line below additions {added:?}"
         );
     }
-}
-
-fn today_lines_figure(additions: u32, deletions: u32) -> gpui::Div {
-    div()
-        .flex()
-        .flex_wrap()
-        .items_end()
-        .gap_1p5()
-        .text_size(px(20.))
-        .line_height(px(26.))
-        .font_weight(FontWeight::SEMIBOLD)
-        .font_features(tabular())
-        .child(
-            div()
-                .debug_selector(|| "today-lines-added".into())
-                .text_color(crate::theme::diff_foreground(true))
-                .child(format!("+{}", format_integer(additions as i64))),
-        )
-        .child(
-            div()
-                .debug_selector(|| "today-lines-removed".into())
-                .text_color(crate::theme::diff_foreground(false))
-                .child(format!("−{}", format_integer(deletions as i64))),
-        )
 }

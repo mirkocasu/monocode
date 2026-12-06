@@ -1,6 +1,8 @@
 use super::{ChooseFolder, Conversation, FUCHSIA_300, Launch, readiness::Blocker, tool_pill};
 use crate::{composer_completion::Builtin, input, store::locked, theme::content, ui::icon};
-use gpui::{AnyElement, Context, CursorStyle, Focusable, MouseButton, Role, Window, div, prelude::*, px};
+use gpui::{
+    AnyElement, Context, CursorStyle, Focusable, MouseButton, Role, Window, div, prelude::*, px,
+};
 use monocode_core::{
     agent::{Settings, TurnRequest},
     transcript::Role as RowRole,

@@ -604,9 +604,7 @@ fn deleted_file_card_shows_copy_and_retry_feedback(cx: &mut TestAppContext) {
     window
         .read_with(visual, |e, _| assert!(e.copied_path.is_shown(&())))
         .unwrap();
-    visual
-        .executor()
-        .advance_clock(Duration::from_millis(1600));
+    visual.executor().advance_clock(Duration::from_millis(1600));
     visual.run_until_parked();
     window
         .read_with(visual, |e, _| assert!(!e.copied_path.is_shown(&())))
@@ -622,9 +620,7 @@ fn deleted_file_card_shows_copy_and_retry_feedback(cx: &mut TestAppContext) {
     visual.run_until_parked();
     visual.refresh().unwrap();
     assert!(visual.debug_bounds("retry-file-feedback").is_some());
-    visual
-        .executor()
-        .advance_clock(Duration::from_millis(1600));
+    visual.executor().advance_clock(Duration::from_millis(1600));
     visual.run_until_parked();
     visual.refresh().unwrap();
     assert!(visual.debug_bounds("retry-file-feedback").is_none());

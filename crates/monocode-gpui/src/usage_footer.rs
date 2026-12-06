@@ -1422,7 +1422,8 @@ mod tests {
 
         let check = |cx: &mut gpui::VisualTestContext, busy: bool, spinning: bool| {
             cx.run_until_parked();
-            cx.executor().advance_clock(std::time::Duration::from_secs(2));
+            cx.executor()
+                .advance_clock(std::time::Duration::from_secs(2));
             cx.run_until_parked();
             cx.update(|_, cx| assert_eq!(crate::pulse::running(cx), spinning));
             view.update(cx, |footer, cx| {

@@ -456,12 +456,7 @@ impl AccountData {
     }
 
     #[cfg(test)]
-    pub(crate) fn set_usage_fetching(
-        &mut self,
-        key: Key,
-        fetching: bool,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn set_usage_fetching(&mut self, key: Key, fetching: bool, cx: &mut Context<Self>) {
         self.usage.entry(key).or_default().fetching = fetching;
         cx.notify();
     }

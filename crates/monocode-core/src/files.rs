@@ -998,7 +998,10 @@ mod tests {
         assert_eq!(reveal_target(&existing).unwrap(), (existing.clone(), true));
 
         let deleted = root.join("deleted.txt");
-        assert_eq!(reveal_target(&deleted).unwrap(), (root.to_path_buf(), false));
+        assert_eq!(
+            reveal_target(&deleted).unwrap(),
+            (root.to_path_buf(), false)
+        );
 
         let nested_deleted = root.join("removed_dir").join("deep").join("gone.txt");
         assert_eq!(

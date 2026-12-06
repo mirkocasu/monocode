@@ -1780,7 +1780,10 @@ mod tests {
         cx.run_until_parked();
         window
             .update(cx, |shell, _, _| {
-                assert_eq!(shell.live_terminals_for(&project), [first.clone(), second.clone()]);
+                assert_eq!(
+                    shell.live_terminals_for(&project),
+                    [first.clone(), second.clone()]
+                );
                 assert_eq!(shell.workspace.dock(&project).unwrap().entries().len(), 2);
             })
             .unwrap();
@@ -1804,7 +1807,9 @@ mod tests {
             })
             .unwrap();
         let panel = window
-            .update(cx, |shell, _, _| shell.live_terminals_for(&project)[0].clone())
+            .update(cx, |shell, _, _| {
+                shell.live_terminals_for(&project)[0].clone()
+            })
             .unwrap();
         panel.update(cx, |t, cx| t.simulate_exit(0, cx));
         cx.run_until_parked();

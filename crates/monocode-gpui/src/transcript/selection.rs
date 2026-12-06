@@ -645,74 +645,75 @@ impl TranscriptView {
                 .child(icon(glyph, 14.))
                 .child(label)
         };
-        let panel = div()
-            .id("transcript-selection-actions")
-            .role(Role::Toolbar)
-            .aria_label("Selected text actions")
-            .p_1()
-            .min_w(px(144.))
-            .flex()
-            .flex_col()
-            .gap(px(2.))
-            .child(
-                button(
-                    "selection-copy",
-                    if copied { "Copied" } else { "Copy" },
-                    if copied { "check" } else { "copy" },
+        let panel =
+            div()
+                .id("transcript-selection-actions")
+                .role(Role::Toolbar)
+                .aria_label("Selected text actions")
+                .p_1()
+                .min_w(px(144.))
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(
+                    button(
+                        "selection-copy",
+                        if copied { "Copied" } else { "Copy" },
+                        if copied { "check" } else { "copy" },
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.copy_menu_selection(copy.to_string(), cx)
+                    })),
                 )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.copy_menu_selection(copy.to_string(), cx)
-                })),
-            )
-            .when(quote, |d| {
-                d.child(
-                    button("selection-chat", "Add to chat", "comment-add").on_click(cx.listener(
-                        move |this, _, window, cx| {
-                            if this.mode.is_mono() {
-                                cx.emit(MonoResponseAction::Quote {
-                                    text: text.to_string(),
-                                    window: window.window_handle(),
-                                })
-                            } else {
-                                cx.emit(ResponseRequest::QuoteSelection {
-                                    text: text.to_string(),
-                                })
-                            }
-                            this.selection.clear();
-                            cx.notify();
-                        },
-                    )),
-                )
-            })
-            .when(quote, |d| {
-                d.child(
-                    button("selection-note", "Add to notes", "response-note").on_click(
-                        cx.listener(move |this, _, _, cx| {
-                            if this.indexed.note_pending.insert(turn) {
-                                cx.emit(ResponseRequest::SaveNote {
-                                    turn,
-                                    text: note.to_string(),
-                                    selection: true,
-                                });
-                                cx.notify()
-                            }
-                        }),
-                    ),
-                )
-            })
-            .when_some(self.indexed.note_error.get(&turn), |d, error| {
-                d.child(
-                    div()
-                        .id("selection-note-error")
-                        .role(Role::Alert)
-                        .max_w(px(280.))
-                        .px_2p5()
-                        .py_1()
-                        .text_size(px(11.))
-                        .text_color(rgb(crate::ui::DANGER))
-                        .child(format!("Could not save note: {error}")),
-                )
-            });
+                .when(quote, |d| {
+                    d.child(
+                        button("selection-chat", "Add to chat", "comment-add").on_click(
+                            cx.listener(move |this, _, window, cx| {
+                                if this.mode.is_mono() {
+                                    cx.emit(MonoResponseAction::Quote {
+                                        text: text.to_string(),
+                                        window: window.window_handle(),
+                                    })
+                                } else {
+                                    cx.emit(ResponseRequest::QuoteSelection {
+                                        text: text.to_string(),
+                                    })
+                                }
+                                this.selection.clear();
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                })
+                .when(quote, |d| {
+                    d.child(
+                        button("selection-note", "Add to notes", "response-note").on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                if this.indexed.note_pending.insert(turn) {
+                                    cx.emit(ResponseRequest::SaveNote {
+                                        turn,
+                                        text: note.to_string(),
+                                        selection: true,
+                                    });
+                                    cx.notify()
+                                }
+                            }),
+                        ),
+                    )
+                })
+                .when_some(self.indexed.note_error.get(&turn), |d, error| {
+                    d.child(
+                        div()
+                            .id("selection-note-error")
+                            .role(Role::Alert)
+                            .max_w(px(280.))
+                            .px_2p5()
+                            .py_1()
+                            .text_size(px(11.))
+                            .text_color(rgb(crate::ui::DANGER))
+                            .child(format!("Could not save note: {error}")),
+                    )
+                });
         let weak = cx.weak_entity();
         Some(
             popover("transcript-selection", Anchor::Point(position))

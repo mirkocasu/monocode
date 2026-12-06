@@ -3070,8 +3070,7 @@ impl TranscriptView {
         // Starting a normal turn must not re-open the previous turn's work or
         // rebuild it as live while the new prompt is still in transit. A turn
         // attached after its stored prompt shows its live line at once.
-        if (!streaming || mono || self.awaiting_first_row().is_some())
-            && !self.messages.is_empty()
+        if (!streaming || mono || self.awaiting_first_row().is_some()) && !self.messages.is_empty()
         {
             let start = turn_key(&self.source);
             self.rebuild(start, cx);

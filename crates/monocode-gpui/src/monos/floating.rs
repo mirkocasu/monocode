@@ -388,7 +388,13 @@ impl gpui::Render for Floating {
             }))
             .on_action(cx.listener(
                 |this, _: &crate::commands::actions::SwitchModel, window, cx| {
-                    if let Some(chat) = this.owner.read(cx).roster.chats.get(&this.selected).cloned()
+                    if let Some(chat) = this
+                        .owner
+                        .read(cx)
+                        .roster
+                        .chats
+                        .get(&this.selected)
+                        .cloned()
                     {
                         chat.update(cx, |chat, cx| chat.toggle_recent_models(window, cx));
                     }
@@ -560,7 +566,10 @@ impl Monos {
     }
     /// The open Mono's chat as the workspace window draws it: none while a
     /// floating panel owns it.
-    pub(crate) fn workspace_chat(&self, cx: &App) -> Option<Entity<crate::conversation::Conversation>> {
+    pub(crate) fn workspace_chat(
+        &self,
+        cx: &App,
+    ) -> Option<Entity<crate::conversation::Conversation>> {
         let id = self.roster.active.as_deref()?;
         if self.floating_shows(id, cx) {
             return None;

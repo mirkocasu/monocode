@@ -1126,14 +1126,18 @@ impl SearchView {
                 this.pick(this.active, cx);
                 cx.stop_propagation();
             }))
-            .capture_action(cx.listener(|this, _: &crate::commands::actions::FocusNext, _, cx| {
-                this.cycle_scope(1, cx);
-                cx.stop_propagation();
-            }))
-            .capture_action(cx.listener(|this, _: &crate::commands::actions::FocusPrevious, _, cx| {
-                this.cycle_scope(-1, cx);
-                cx.stop_propagation();
-            }))
+            .capture_action(
+                cx.listener(|this, _: &crate::commands::actions::FocusNext, _, cx| {
+                    this.cycle_scope(1, cx);
+                    cx.stop_propagation();
+                }),
+            )
+            .capture_action(cx.listener(
+                |this, _: &crate::commands::actions::FocusPrevious, _, cx| {
+                    this.cycle_scope(-1, cx);
+                    cx.stop_propagation();
+                },
+            ))
             .on_action(cx.listener(|this, _: &crate::ui::DismissMenu, _, cx| {
                 if !this.input.read(cx).is_composing() {
                     cx.emit(Event::Close);

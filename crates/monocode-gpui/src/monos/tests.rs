@@ -2302,7 +2302,10 @@ fn switch_model_opens_the_recent_models_in_the_floating_chat(cx: &mut TestAppCon
     cx.run_until_parked();
     let (panel, chat) = cx.update(|cx| {
         let manager = s.manager.read(cx);
-        (manager.floating.windows[0], manager.roster.chats[&s.id].clone())
+        (
+            manager.floating.windows[0],
+            manager.roster.chats[&s.id].clone(),
+        )
     });
     let visual = &mut gpui::VisualTestContext::from_window(panel, cx);
     visual.run_until_parked();

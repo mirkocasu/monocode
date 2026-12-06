@@ -570,9 +570,7 @@ mod model_label_tests {
     }
 
     #[gpui::test]
-    fn the_rail_lists_only_installed_providers_from_the_first_frame(
-        cx: &mut gpui::TestAppContext,
-    ) {
+    fn the_rail_lists_only_installed_providers_from_the_first_frame(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             remember_missing_providers(vec![Kind::Pi, Kind::Devin], cx);
             let list = cx.new(|cx| {
