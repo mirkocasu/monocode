@@ -467,6 +467,63 @@ impl Terminal {
     pub(crate) fn foreground_polls(&self) -> usize {
         self.foreground_polls
     }
+    #[cfg(test)]
+    pub(crate) fn set_test_pty(&mut self, master_fd: i32, shell_pid: u32) {
+        self.master_fd = master_fd;
+        self.shell_pid = shell_pid;
+    }
+    fn check_foreground(&mut self, cx: &mut Context<Self>) -> Option<i32> {
+        match foreground_group(self.master_fd, self.shell_pid) {
+            None => {
+                self.foreground_cache = ForegroundCache::default();
+                self.set_foreground(None, cx);
+                None
+            }
+            Some(group) => match self.foreground_cache.get(group) {
+                Some(label) => {
+                    self.set_foreground(label, cx);
+                    None
+                }
+                None => Some(group),
+            },
+        }
+    }
+    /// Hidden terminals park `poll_foreground`, so close confirmation probes
+    /// the live PTY on demand; returns `Some(group)` only when `foreground_label`
+    /// must be resolved off the UI thread.
+    pub(crate) fn probe_hidden_foreground(&mut self, cx: &mut Context<Self>) -> Option<i32> {
+        if self.visible || self.exited || self.master_fd < 0 {
+            return None;
+        }
+        self.check_foreground(cx)
+    }
+    pub(crate) fn apply_probed_foreground(
+        &mut self,
+        group: i32,
+        label: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.exited || self.master_fd < 0 {
+            return;
+        }
+        match foreground_group(self.master_fd, self.shell_pid) {
+            None => {
+                self.foreground_cache = ForegroundCache::default();
+                self.set_foreground(None, cx);
+            }
+            Some(current) if current == group => {
+                self.foreground_cache.set(group, label.clone());
+                self.set_foreground(label, cx);
+            }
+            Some(current) => {
+                if let Some(cached) = self.foreground_cache.get(current) {
+                    self.set_foreground(cached, cx);
+                } else if label.is_some() {
+                    self.set_foreground(label, cx);
+                }
+            }
+        }
+    }
     fn poll_foreground(&mut self, _: schedule::Tick, cx: &mut Context<Self>) -> Next {
         #[cfg(test)]
         {
@@ -481,29 +538,20 @@ impl Terminal {
         if self.looking {
             return Next::Every;
         }
-        match foreground_group(self.master_fd, self.shell_pid) {
-            None => {
-                self.foreground_cache = ForegroundCache::default();
-                self.set_foreground(None, cx);
-            }
-            Some(group) => match self.foreground_cache.get(group) {
-                Some(label) => self.set_foreground(label, cx),
-                None => {
-                    self.looking = true;
-                    let work = cx
-                        .background_executor()
-                        .spawn(async move { foreground_label(group) });
-                    cx.spawn(async move |this, cx| {
-                        let label = work.await;
-                        let _ = this.update(cx, |this, cx| {
-                            this.looking = false;
-                            this.foreground_cache.set(group, label.clone());
-                            this.set_foreground(label, cx);
-                        });
-                    })
-                    .detach();
-                }
-            },
+        if let Some(group) = self.check_foreground(cx) {
+            self.looking = true;
+            let work = cx
+                .background_executor()
+                .spawn(async move { foreground_label(group) });
+            cx.spawn(async move |this, cx| {
+                let label = work.await;
+                let _ = this.update(cx, |this, cx| {
+                    this.looking = false;
+                    this.foreground_cache.set(group, label.clone());
+                    this.set_foreground(label, cx);
+                });
+            })
+            .detach();
         }
         Next::Every
     }
@@ -1598,7 +1646,7 @@ fn foreground_group(_: i32, _: u32) -> Option<i32> {
 /// pty.rs's foreground_label: the command running in a process group, unless
 /// it is a shell.
 #[cfg(unix)]
-fn foreground_label(group: i32) -> Option<String> {
+pub(crate) fn foreground_label(group: i32) -> Option<String> {
     let output = std::process::Command::new("ps")
         .args(["-p", &group.to_string(), "-o", "args="])
         .output()
@@ -1610,7 +1658,7 @@ fn foreground_label(group: i32) -> Option<String> {
     (!is_shell_name(&label)).then_some(label)
 }
 #[cfg(not(unix))]
-fn foreground_label(_: i32) -> Option<String> {
+pub(crate) fn foreground_label(_: i32) -> Option<String> {
     None
 }
 

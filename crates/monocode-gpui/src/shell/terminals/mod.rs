@@ -418,11 +418,62 @@ impl Shell {
         self.save(cx);
         cx.notify();
     }
+    fn owns_terminal(&self, terminal: &Entity<Terminal>) -> bool {
+        self.terminals.dock.values().any(|t| t == terminal)
+            || self.terminals.panes.values().any(|t| t == terminal)
+    }
     /// Closing terminals that still run something asks first, then `close`
     /// runs; with nothing running it runs at once.
     fn confirm_close_terminals(
         &mut self,
         terminals: Vec<Entity<Terminal>>,
+        ask: CloseAsk,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        close: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        let pending = terminals
+            .iter()
+            .filter_map(|terminal| {
+                let group = terminal.update(cx, |t, cx| t.probe_hidden_foreground(cx))?;
+                Some((terminal.downgrade(), group))
+            })
+            .collect::<Vec<_>>();
+        if pending.is_empty() {
+            self.prompt_close_terminals(&terminals, ask, window, cx, close);
+            return;
+        }
+        let tracked = terminals
+            .into_iter()
+            .map(|terminal| terminal.downgrade())
+            .collect::<Vec<_>>();
+        let groups = pending.iter().map(|(_, group)| *group).collect::<Vec<_>>();
+        let work = cx.background_executor().spawn(async move {
+            groups
+                .into_iter()
+                .map(crate::terminal::foreground_label)
+                .collect::<Vec<_>>()
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let resolved = work.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                for ((terminal, group), label) in pending.into_iter().zip(resolved) {
+                    if let Some(terminal) = terminal.upgrade().filter(|t| this.owns_terminal(t)) {
+                        terminal.update(cx, |t, cx| t.apply_probed_foreground(group, label, cx));
+                    }
+                }
+                let live = tracked
+                    .into_iter()
+                    .filter_map(|t| t.upgrade().filter(|t| this.owns_terminal(t)))
+                    .collect::<Vec<_>>();
+                this.prompt_close_terminals(&live, ask, window, cx, close);
+            });
+        })
+        .detach();
+    }
+    fn prompt_close_terminals(
+        &mut self,
+        terminals: &[Entity<Terminal>],
         ask: CloseAsk,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1444,5 +1495,220 @@ mod tests {
         assert_eq!(state(&restored_term, cx), (false, false));
         assert_eq!(state(&split_term, cx), (false, false));
         assert_eq!(state(&moved_term, cx), (false, false));
+    }
+
+    #[cfg(unix)]
+    struct TestPty {
+        master: i32,
+        slave: i32,
+        child: std::process::Child,
+    }
+
+    #[cfg(unix)]
+    impl TestPty {
+        fn spawn_sleep() -> Self {
+            use std::os::unix::process::CommandExt;
+            use std::process::{Command, Stdio};
+
+            let mut master = -1;
+            let mut slave = -1;
+            let rc = unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            };
+            assert_eq!(rc, 0, "openpty failed");
+            let mut cmd = Command::new("/bin/sleep");
+            cmd.arg("60")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            unsafe {
+                cmd.pre_exec(move || {
+                    if libc::setsid() < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if libc::ioctl(slave, libc::TIOCSCTTY as _, 0) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if libc::tcsetpgrp(slave, libc::getpgrp()) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    libc::close(master);
+                    libc::close(slave);
+                    Ok(())
+                });
+            }
+            let child = cmd.spawn().expect("spawn /bin/sleep");
+            Self {
+                master,
+                slave,
+                child,
+            }
+        }
+
+        fn pid(&self) -> u32 {
+            self.child.id()
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for TestPty {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            unsafe {
+                libc::close(self.master);
+                libc::close(self.slave);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn closing_hidden_terminal_panes_probes_live_foreground_state(cx: &mut TestAppContext) {
+        use std::time::Duration;
+
+        let busy_pty = TestPty::spawn_sleep();
+        let idle_pty = TestPty::spawn_sleep();
+        let (window, _, owner) = window(cx);
+        cx.update(|cx| cx.set_reduce_motion(true));
+
+        // Scenario 1: hidden title-bar terminal with unpolled foreground command
+        // must probe the live PTY and prompt instead of silently killing it,
+        // while keeping 1 Hz polling parked.
+        let (title_pane, title_term) = window
+            .update(cx, |shell, w, cx| {
+                shell.workspace.preferences.set_terminal_placement("title");
+                shell.open(owner, w, cx);
+                shell.new_title_terminal(w, cx);
+                let pane = shell.workspace.active.unwrap();
+                let term = shell.terminals.panes[&pane].clone();
+                shell.open(owner, w, cx);
+                (pane, term)
+            })
+            .unwrap();
+        frames(cx, 2);
+        title_term.read_with(cx, |t, _| {
+            assert!(!t.is_visible() && !t.is_on_screen());
+            assert!(t.foreground.is_none());
+        });
+        // Park poll_foreground before attaching the busy PTY.
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        let parked_polls = title_term.read_with(cx, |t, _| t.foreground_polls());
+        title_term.update(cx, |t, _| t.set_test_pty(busy_pty.master, 0));
+
+        window
+            .update(cx, |shell, w, cx| {
+                shell.close_title_tabs(&[TitleTab::Session(title_pane)], None, w, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(
+            cx.has_pending_prompt(),
+            "closing a hidden terminal with a running job must prompt"
+        );
+        assert!(
+            cx.pending_prompt().unwrap().0.contains("\"sleep\""),
+            "prompt should name the live foreground command"
+        );
+        window
+            .update(cx, |shell, _, _| {
+                assert!(shell.workspace.is_terminal_pane(title_pane));
+                assert!(shell.terminals.panes.contains_key(&title_pane));
+            })
+            .unwrap();
+        cx.simulate_prompt_answer("Cancel");
+        cx.run_until_parked();
+        title_term.read_with(cx, |t, _| {
+            assert_eq!(t.foreground.as_deref(), Some("sleep"));
+        });
+        // Polling must stay parked while the pane remains hidden.
+        cx.executor().advance_clock(Duration::from_secs(5));
+        cx.run_until_parked();
+        assert_eq!(
+            title_term.read_with(cx, |t, _| t.foreground_polls()),
+            parked_polls
+        );
+
+        // Second close hits foreground_cache synchronously and closes on confirm.
+        window
+            .update(cx, |shell, w, cx| {
+                shell.close_title_tabs(&[TitleTab::Session(title_pane)], None, w, cx);
+            })
+            .unwrap();
+        assert!(cx.pending_prompt().unwrap().0.contains("\"sleep\""));
+        cx.simulate_prompt_answer("Close");
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, _, _| {
+                assert!(!shell.workspace.is_terminal_pane(title_pane));
+                assert!(!shell.terminals.panes.contains_key(&title_pane));
+            })
+            .unwrap();
+
+        // Scenario 2: hidden split terminal with stale cached foreground whose
+        // live PTY is back on the shell closes immediately without false prompt.
+        let (owner_tab, split_pane, split_term, other_pane, other_term) = window
+            .update(cx, |shell, w, cx| {
+                shell.open(owner, w, cx);
+                shell.split_title_terminal(w, cx);
+                let split_pane = shell.workspace.active.unwrap();
+                let split_term = shell.terminals.panes[&split_pane].clone();
+                let owner_tab = shell.workspace.tab_of(split_pane).unwrap();
+                run(&split_term, "cargo", cx);
+                shell.new_title_terminal(w, cx);
+                let other_pane = shell.workspace.active.unwrap();
+                let other_term = shell.terminals.panes[&other_pane].clone();
+                (owner_tab, split_pane, split_term, other_pane, other_term)
+            })
+            .unwrap();
+        frames(cx, 2);
+        split_term.read_with(cx, |t, _| {
+            assert!(!t.is_visible() && !t.is_on_screen());
+            assert_eq!(t.foreground.as_deref(), Some("cargo"));
+        });
+        // tcgetpgrp == shell_pid means foreground_group returns None (shell idle).
+        split_term.update(cx, |t, _| t.set_test_pty(idle_pty.master, idle_pty.pid()));
+
+        window
+            .update(cx, |shell, w, cx| {
+                shell.close_title_tabs(&[TitleTab::Session(owner_tab)], None, w, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(
+            !cx.has_pending_prompt(),
+            "closing a hidden idle terminal with stale foreground must not prompt"
+        );
+        window
+            .update(cx, |shell, _, _| {
+                assert!(!shell.workspace.is_terminal_pane(split_pane));
+                assert!(!shell.terminals.panes.contains_key(&split_pane));
+            })
+            .unwrap();
+
+        // Scenario 3: hidden terminal with master_fd < 0 keeps cached fallback.
+        window
+            .update(cx, |shell, w, cx| {
+                run(&other_term, "vite", cx);
+                shell.new_title_terminal(w, cx);
+            })
+            .unwrap();
+        frames(cx, 2);
+        other_term.read_with(cx, |t, _| assert!(!t.is_visible()));
+        window
+            .update(cx, |shell, w, cx| {
+                shell.close_title_tabs(&[TitleTab::Session(other_pane)], None, w, cx);
+            })
+            .unwrap();
+        assert!(cx.pending_prompt().unwrap().0.contains("\"vite\""));
+        cx.simulate_prompt_answer("Cancel");
+        cx.run_until_parked();
     }
 }
