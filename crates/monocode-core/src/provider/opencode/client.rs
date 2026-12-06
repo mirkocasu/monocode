@@ -338,7 +338,11 @@ impl Client {
                     parent_id = info["id"].as_str().map(str::to_owned);
                 } else if role.as_deref() == Some("assistant") {
                     if let Some(parent) = &parent_id {
-                        let info = if is_wrapped { &mut row["info"] } else { &mut row };
+                        let info = if is_wrapped {
+                            &mut row["info"]
+                        } else {
+                            &mut row
+                        };
                         if info["parentID"].as_str().is_none() {
                             info["parentID"] = parent.clone().into();
                         }
@@ -396,8 +400,7 @@ impl Client {
                 .find(|row| row["info"]["id"] == parent || row["id"] == parent)
                 .is_some_and(|row| {
                     row["parts"].as_array().into_iter().flatten().any(|part| {
-                        part["type"] == "file"
-                            && part_mime(part).is_some_and(|value| value == mime)
+                        part["type"] == "file" && part_mime(part).is_some_and(|value| value == mime)
                     })
                 });
             if !rejected {
@@ -609,9 +612,7 @@ fn has_user_permission_config(cwd: &Path, env: &HashMap<String, String>) -> bool
     has_user_permission_config_in(&candidates)
 }
 fn has_user_permission_config_in(paths: &[PathBuf]) -> bool {
-    paths
-        .iter()
-        .any(|path| file_defines_permissions(path))
+    paths.iter().any(|path| file_defines_permissions(path))
 }
 fn file_defines_permissions(path: &Path) -> bool {
     let Ok(file) = std::fs::File::open(path) else {
@@ -1133,15 +1134,22 @@ mod tests {
                             200,
                             r#"{"data":[{"id":"a1","type":"assistant","time":{"created":2},"error":{"message":"Functionality not supported: file part media type application/pdf"}}]}"#,
                         ),
-                        ("get", p) if p.contains("/api/session/ses/message") && p.contains("order=asc") => (
-                            200,
-                            r#"{"data":[{"id":"u1","type":"user","time":{"created":1},"parts":[{"type":"file","uri":"data:application/pdf;base64,JVBERi0="}]}],"cursor":{"next":"page2"}}"#,
-                        ),
+                        ("get", p)
+                            if p.contains("/api/session/ses/message")
+                                && p.contains("order=asc") =>
+                        {
+                            (
+                                200,
+                                r#"{"data":[{"id":"u1","type":"user","time":{"created":1},"parts":[{"type":"file","uri":"data:application/pdf;base64,JVBERi0="}]}],"cursor":{"next":"page2"}}"#,
+                            )
+                        }
                         ("post", p) if p.starts_with("/api/session/ses/revert/stage") => {
                             let _ = reverted_tx.send(String::from_utf8_lossy(&body).into_owned());
                             (200, "{}")
                         }
-                        ("post", p) if p.starts_with("/api/session/ses/revert/commit") => (200, "{}"),
+                        ("post", p) if p.starts_with("/api/session/ses/revert/commit") => {
+                            (200, "{}")
+                        }
                         _ => (404, "not found"),
                     };
                     let _ = write!(
@@ -1165,7 +1173,12 @@ mod tests {
 
     #[test]
     fn v2_messages_reject_repeated_pagination_cursor() {
-        let url = serve(|_, _| (200, r#"{"data":[{"id":"u1","type":"user"}],"cursor":{"next":"same"}}"#));
+        let url = serve(|_, _| {
+            (
+                200,
+                r#"{"data":[{"id":"u1","type":"user"}],"cursor":{"next":"same"}}"#,
+            )
+        });
         let client = Client::new(url, "/work".into(), true, None);
         let error = client.messages("ses").unwrap_err();
         assert!(error.contains("repeated"), "{error}");
@@ -1185,7 +1198,7 @@ mod tests {
             }"#,
         )
         .unwrap();
-        assert!(has_user_permission_config_in(&[cfg.clone()]));
+        assert!(has_user_permission_config_in(std::slice::from_ref(&cfg)));
         let empty = dir.path().join("empty.json");
         std::fs::write(&empty, r#"{"permissions": []}"#).unwrap();
         assert!(!has_user_permission_config_in(&[empty]));

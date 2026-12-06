@@ -445,7 +445,8 @@ pub(super) fn run(
             return Err(error);
         }
     };
-    let unsubmitted_token = current_unsubmitted(&session, &request.settings.account.id, &request.cwd);
+    let unsubmitted_token =
+        current_unsubmitted(&session, &request.settings.account.id, &request.cwd);
     request.provider_id = Some(session.clone());
     emit(vec![Event::SessionId(session.clone())])?;
     let mut state = events::State::new(request.clone(), session.clone(), compact);
@@ -918,7 +919,10 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.contains("provider/model"), "{error}");
-        assert!(emitted.is_empty(), "must not emit SessionId on invalid model");
+        assert!(
+            emitted.is_empty(),
+            "must not emit SessionId on invalid model"
+        );
         // Only `--version` ran; `service status` / session creation were skipped.
         assert_eq!(calls(dir.path()), 1);
     }
@@ -947,7 +951,9 @@ mod tests {
     #[test]
     fn rewind_treats_empty_server_history_as_nothing_to_revert() {
         let url = client::testing::serve(|method, path| match (method, path) {
-            ("get", p) if p.starts_with("/api/session/ses-empty/message") => (200, r#"{"data":[]}"#),
+            ("get", p) if p.starts_with("/api/session/ses-empty/message") => {
+                (200, r#"{"data":[]}"#)
+            }
             _ => (500, "unexpected revert"),
         });
         let dir = tempfile::tempdir().unwrap();

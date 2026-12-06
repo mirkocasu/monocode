@@ -128,7 +128,8 @@ pub(super) fn configure(command: &mut Command, request: &Request, operation: Ope
         if let Some(dir) = extensions {
             command.arg("-e").arg(dir);
         }
-    } else if request.kind == Kind::Omp && matches!(operation, Operation::Models | Operation::Commands)
+    } else if request.kind == Kind::Omp
+        && matches!(operation, Operation::Models | Operation::Commands)
     {
         if let Some(dir) = omp_user_extensions_dir(&request.binary, &request.turn.environment) {
             command.arg("--no-extensions").arg("-e").arg(dir);
@@ -209,22 +210,21 @@ impl Protocol {
         self.pi_send("native-abort", json!({"type":"abort"}), stdin)
     }
     pub(super) fn pi_tick(&mut self, stdin: &mut impl Write) -> Result<Vec<Event>, String> {
-        if self.operation == Operation::Models && self.request.kind == Kind::Omp {
-            if self
+        if self.operation == Operation::Models
+            && self.request.kind == Kind::Omp
+            && self
                 .pi
                 .waiting_ready
                 .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            self.pi.waiting_ready = None;
+            if !self.pi.negotiating_v2 && !self.pi.pending.values().any(|id| *id == "native-models")
             {
-                self.pi.waiting_ready = None;
-                if !self.pi.negotiating_v2
-                    && !self.pi.pending.values().any(|id| *id == "native-models")
-                {
-                    self.pi_send(
-                        "native-models",
-                        json!({"type":"get_available_models"}),
-                        stdin,
-                    )?;
-                }
+                self.pi_send(
+                    "native-models",
+                    json!({"type":"get_available_models"}),
+                    stdin,
+                )?;
             }
         }
         if self.operation == Operation::Models && self.request.kind == Kind::Pi {
@@ -427,8 +427,7 @@ impl Protocol {
         }
     }
     pub(super) fn pi_has_background_work(&self) -> bool {
-        self.request.kind.is_pi()
-            && (!self.pi.background_runs.is_empty() || self.pi.agent_running)
+        self.request.kind.is_pi() && (!self.pi.background_runs.is_empty() || self.pi.agent_running)
     }
     /// Observe frames emitted by a parked Pi/omp process while background
     /// subagents are running so `background_runs` and `agent_running` stay
@@ -452,15 +451,11 @@ impl Protocol {
             "tool_execution_end"
                 if v["isError"] != true
                     && v["isCancelled"] != true
-                    && v["isCanceled"] != true =>
+                    && v["isCanceled"] != true
+                    && v["toolName"].as_str().is_some_and(is_subagent_tool) =>
             {
-                if v["toolName"]
-                    .as_str()
-                    .is_some_and(is_subagent_tool)
-                {
-                    if let Some(run_id) = pi_background_run_id(&v["result"]) {
-                        self.pi.background_runs.insert(run_id);
-                    }
+                if let Some(run_id) = pi_background_run_id(&v["result"]) {
+                    self.pi.background_runs.insert(run_id);
                 }
             }
             _ => {}
@@ -499,9 +494,7 @@ impl Protocol {
                 return None;
             }
         };
-        let Some(run) = self.pi.chunks.as_mut() else {
-            return None;
-        };
+        let run = self.pi.chunks.as_mut()?;
         if run.id != id || run.count != count || run.parts.len() != index {
             self.pi.chunks = None;
             return None;
@@ -1516,10 +1509,7 @@ mod tests {
         )
         .unwrap();
         assert!(p.done);
-        assert_eq!(
-            p.catalog_result.unwrap()["models"][0]["id"],
-            "big-model"
-        );
+        assert_eq!(p.catalog_result.unwrap()["models"][0]["id"], "big-model");
     }
 
     #[cfg(unix)]
@@ -1550,7 +1540,8 @@ mod tests {
         let expected_ext = agent_dir.join("extensions").to_string_lossy().into_owned();
         assert!(args.contains(&"--no-extensions".into()), "{args:?}");
         assert!(
-            args.windows(2).any(|w| w[0] == "-e" && w[1] == expected_ext),
+            args.windows(2)
+                .any(|w| w[0] == "-e" && w[1] == expected_ext),
             "expected -e {expected_ext} in {args:?}"
         );
         // Commands discovery in workspace also isolates workspace extensions while keeping user extensions.
@@ -1563,7 +1554,8 @@ mod tests {
             .collect();
         assert!(args.contains(&"--no-extensions".into()), "{args:?}");
         assert!(
-            args.windows(2).any(|w| w[0] == "-e" && w[1] == expected_ext),
+            args.windows(2)
+                .any(|w| w[0] == "-e" && w[1] == expected_ext),
             "{args:?}"
         );
     }

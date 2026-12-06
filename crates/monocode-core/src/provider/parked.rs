@@ -519,12 +519,7 @@ fn watch_background(mut wire: Wire, mut protocol: Protocol, ceiling: Duration, g
         });
         token
     };
-    let active = move || {
-        lock()
-            .background
-            .iter()
-            .any(|watch| watch.token == token)
-    };
+    let active = move || lock().background.iter().any(|watch| watch.token == token);
     thread::spawn(move || {
         let started = Instant::now();
         let mut quiet_since: Option<Instant> = None;

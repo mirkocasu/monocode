@@ -1696,8 +1696,11 @@ mod tests {
             cfg["params"],
             json!({"sessionId":"grok-s1","configId":"reasoning_effort","value":"high"})
         );
-        p.frame(json!({"id":cfg["id"],"result":{"configOptions":[]}}), &mut out)
-            .unwrap();
+        p.frame(
+            json!({"id":cfg["id"],"result":{"configOptions":[]}}),
+            &mut out,
+        )
+        .unwrap();
         let prompt = last(&mut out);
         assert_eq!(prompt["method"], "session/prompt");
         p.frame(

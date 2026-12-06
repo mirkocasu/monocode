@@ -135,9 +135,10 @@ pub fn list_skills_with_codex_plugins(
     Ok(skills)
 }
 
-fn codex_plugin_cache() -> &'static Mutex<HashMap<PathBuf, (Instant, Vec<DiscoveredSkill>)>> {
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, (Instant, Vec<DiscoveredSkill>)>>> =
-        OnceLock::new();
+type CodexPluginCache = HashMap<PathBuf, (Instant, Vec<DiscoveredSkill>)>;
+
+fn codex_plugin_cache() -> &'static Mutex<CodexPluginCache> {
+    static CACHE: OnceLock<Mutex<CodexPluginCache>> = OnceLock::new();
     CACHE.get_or_init(Default::default)
 }
 
@@ -319,11 +320,7 @@ pub(crate) fn parse_codex_plugin_skills(
                 name.into(),
                 DiscoveredSkill {
                     name: name.into(),
-                    description: skill["description"]
-                        .as_str()
-                        .unwrap_or("")
-                        .trim()
-                        .into(),
+                    description: skill["description"].as_str().unwrap_or("").trim().into(),
                     path: path.into(),
                     scope: scope.into(),
                     source: "codex".into(),
