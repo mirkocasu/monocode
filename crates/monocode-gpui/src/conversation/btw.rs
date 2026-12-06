@@ -771,6 +771,17 @@ impl Btw {
         self.run(cx);
         true
     }
+    fn turn_request(thread: &Thread) -> TurnRequest {
+        TurnRequest {
+            environment: thread.environment.clone(),
+            text_only: true,
+            // Interactive side questions have a Stop control; do not cut long
+            // reasoning replies off at the 45s background-chore deadline.
+            text_deadline: None,
+            disable_claude_hooks: true,
+            ..Default::default()
+        }
+    }
     fn run(&mut self, cx: &mut Context<Self>) {
         let Some(thread) = self.active_mut() else {
             return;
@@ -787,12 +798,7 @@ impl Btw {
             access: AccessMode::ReadOnly,
             ..Default::default()
         };
-        let turn = TurnRequest {
-            environment: thread.environment.clone(),
-            text_only: true,
-            disable_claude_hooks: true,
-            ..Default::default()
-        };
+        let turn = Self::turn_request(thread);
         thread.status = "running".into();
         thread.error = None;
         let mut transcript = Transcript {
@@ -2588,5 +2594,9 @@ mod tests {
         assert!(prompt.contains("reference context only"));
         assert!(prompt.contains("Side question"));
         assert!(prompt.contains("Do not change files"));
+        let turn = Btw::turn_request(&thread);
+        assert!(turn.text_only);
+        assert!(turn.disable_claude_hooks);
+        assert_eq!(turn.text_deadline, None);
     }
 }

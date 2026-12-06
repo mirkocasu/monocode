@@ -65,6 +65,31 @@ use std::{
     sync::Arc,
     time::Instant,
 };
+/// Formats the turn metrics tooltip headline (cache hit rate and output tok/s).
+/// Uses model API time when the provider reported it so tool execution and
+/// approval waits do not deflate the reported generation speed.
+fn metrics_headline(metrics: monocode_core::agent::TurnMetrics, duration_ms: u64) -> String {
+    let mut summary = Vec::new();
+    if let Some(hit) = metrics.cache_hit_percent {
+        summary.push(format!("Cache hit {hit:.0}%"));
+    }
+    let rate_ms = metrics
+        .api_duration_ms
+        .filter(|&ms| ms > 0)
+        .unwrap_or(duration_ms);
+    if rate_ms > 0 && metrics.output_tokens > 0 {
+        summary.push(format!(
+            "Output {:.0} tok/s",
+            metrics.output_tokens as f64 / (rate_ms as f64 / 1000.)
+        ));
+    }
+    if summary.is_empty() {
+        "Turn tokens".into()
+    } else {
+        summary.join(" · ")
+    }
+}
+
 /// Animates the transcript on the first display frame at or after `due`.
 fn motion_frame(view: gpui::WeakEntity<TranscriptView>, due: Option<Instant>, window: &Window) {
     window.on_next_frame(move |window, cx| {
@@ -2750,21 +2775,7 @@ impl TranscriptView {
                 "opinion" => ("Second opinion".into(), None),
                 _ => {
                     let metrics = metrics.unwrap_or_default();
-                    let mut summary = Vec::new();
-                    if let Some(hit) = metrics.cache_hit_percent {
-                        summary.push(format!("Cache hit {hit:.0}%"));
-                    }
-                    if info.duration_ms > 0 && metrics.output_tokens > 0 {
-                        summary.push(format!(
-                            "Output {:.0} tok/s",
-                            metrics.output_tokens as f64 / (info.duration_ms as f64 / 1000.)
-                        ));
-                    }
-                    let headline = if summary.is_empty() {
-                        "Turn tokens".into()
-                    } else {
-                        summary.join(" · ")
-                    };
+                    let headline = metrics_headline(metrics, info.duration_ms);
                     let detail = [
                         (metrics.input_tokens, "input"),
                         (metrics.output_tokens, "output"),
@@ -3805,14 +3816,17 @@ impl TranscriptView {
                 && phase.is_some_and(|group| group.start == at)
             {
                 let group = phase.unwrap();
-                let (title, kind) = if group.calls.is_empty() {
-                    (
-                        if active { "Thinking…" } else { "Thought" }.into(),
-                        crate::activity::Kind::Think,
-                    )
-                } else {
-                    crate::activity::summary(&group.calls, active)
-                };
+                let latest_thought = (active && !phase_open)
+                    .then_some(group.latest_thought)
+                    .flatten()
+                    .map(|(from, to)| {
+                        self.source[from..to]
+                            .iter()
+                            .map(|r| r.text.as_str())
+                            .collect::<String>()
+                    });
+                let (title, kind) =
+                    crate::activity::phase_header(&group.calls, active, latest_thought.as_deref());
                 self.rows.push(UiRow::unkeyed(
                     Body::Phase {
                         title,
@@ -7023,6 +7037,34 @@ mod scroll_tests {
             );
             assert!(view.turns[&3].metrics.is_none());
         });
+    }
+
+    #[test]
+    fn turn_metrics_output_rate_prefers_api_duration_over_wall_clock() {
+        let with_api = monocode_core::agent::TurnMetrics {
+            output_tokens: 500,
+            cache_hit_percent: Some(80.0),
+            api_duration_ms: Some(5_000),
+            ..Default::default()
+        };
+        // 500 tokens / 5s API time = 100 tok/s, not 500 / 60s = 8 tok/s.
+        assert_eq!(
+            metrics_headline(with_api, 60_000),
+            "Cache hit 80% · Output 100 tok/s"
+        );
+        // Falls back to wall-clock duration when api_duration_ms is absent or zero.
+        let without_api = monocode_core::agent::TurnMetrics {
+            output_tokens: 500,
+            api_duration_ms: None,
+            ..Default::default()
+        };
+        assert_eq!(metrics_headline(without_api, 10_000), "Output 50 tok/s");
+        let zero_api = monocode_core::agent::TurnMetrics {
+            output_tokens: 500,
+            api_duration_ms: Some(0),
+            ..Default::default()
+        };
+        assert_eq!(metrics_headline(zero_api, 10_000), "Output 50 tok/s");
     }
 
     #[test]

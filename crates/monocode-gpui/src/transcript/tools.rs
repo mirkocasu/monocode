@@ -1209,4 +1209,94 @@ mod tests {
             presented
         );
     }
+
+    #[gpui::test]
+    fn collapsed_live_phase_header_tracks_newest_thought_and_restores_count_when_open_or_settled(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let view = cx.new(|_| TranscriptView::new());
+        let row = |role: &str, text: String| Row {
+            role: role.into(),
+            text,
+            first: true,
+            sent_at: None,
+            action: None,
+        };
+        let read = |id: &str| {
+            let mut call = ToolCall::new(id, "Read");
+            call.input = r#"{"file_path":"/repo/src/detector.rs"}"#.into();
+            call.state = ToolState::Completed;
+            row("tool", serde_json::to_string(&call).unwrap())
+        };
+        let phase_title = |view: &TranscriptView| {
+            view.rows.iter().find_map(|r| match &r.body {
+                Body::Phase { title, .. } => Some(title.clone()),
+                _ => None,
+            })
+        };
+        view.update(cx, |view, cx| {
+            view.smooth_reveal = false;
+            view.streaming(true, cx);
+            view.patch(
+                0,
+                vec![
+                    row("user", "Fix detection".into()),
+                    read("r1"),
+                    row(
+                        "reasoning",
+                        "Reading the runbook to locate detection.".into(),
+                    ),
+                ],
+                cx,
+            );
+            // Open live phase keeps its tool summary because the thought row renders beneath it.
+            assert_eq!(phase_title(view).as_deref(), Some("Reading detector.rs"));
+
+            // Collapsing the live group switches its header to the newest thought.
+            view.toggle_phase(1, false, cx);
+            assert_eq!(
+                phase_title(view).as_deref(),
+                Some("Reading the runbook to locate detection.")
+            );
+
+            // Subsequent streamed thoughts update the collapsed live header.
+            view.patch(
+                3,
+                vec![row("reasoning", "The tracker resets boxes at 40 m.".into())],
+                cx,
+            );
+            assert_eq!(
+                phase_title(view).as_deref(),
+                Some("The tracker resets boxes at 40 m.")
+            );
+
+            // Re-opening restores the tool count; settling keeps the settled count even when closed.
+            view.toggle_phase(1, true, cx);
+            assert_eq!(phase_title(view).as_deref(), Some("Reading detector.rs"));
+            view.toggle_phase(1, false, cx);
+            view.streaming(false, cx);
+            assert_eq!(phase_title(view).as_deref(), Some("Read detector.rs"));
+        });
+
+        // With collapse_tool_groups enabled, a reasoning-only live phase also tracks its newest thought.
+        let reasoning_only = cx.new(|_| TranscriptView::new());
+        reasoning_only.update(cx, |view, cx| {
+            view.smooth_reveal = false;
+            view.collapse_groups = true;
+            view.streaming(true, cx);
+            view.patch(
+                0,
+                vec![
+                    row("user", "Explain".into()),
+                    row("reasoning", "First thought".into()),
+                    row("reasoning", "Second thought".into()),
+                ],
+                cx,
+            );
+            assert_eq!(phase_title(view).as_deref(), Some("Second thought"));
+            view.streaming(false, cx);
+            assert_eq!(phase_title(view).as_deref(), Some("Thought"));
+        });
+    }
 }

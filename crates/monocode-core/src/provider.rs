@@ -690,6 +690,11 @@ impl Protocol {
     }
 }
 
+/// Whether a text-only turn has exceeded its configured background deadline.
+pub(super) fn text_deadline_exceeded(turn: &TurnRequest, elapsed: Duration) -> bool {
+    turn.text_deadline.is_some_and(|limit| elapsed >= limit)
+}
+
 /// Stream at bounded memory cost. `emit` implements backpressure and must observe
 /// cancellation while waiting for the viewport. Errors are returned after reaping.
 pub fn run(
@@ -720,6 +725,7 @@ pub fn run_text(mut request: Request, cancel: Arc<AtomicBool>) -> Result<String,
     };
     request.turn = TurnRequest {
         text_only: true,
+        text_deadline: Some(deadlines::TEXT_ONLY),
         ..Default::default()
     };
     let mut output = String::new();
@@ -1135,7 +1141,7 @@ fn run_operation_once(
                 stop_confirmed = true;
                 return Err(STOPPED.to_owned().into());
             }
-            if protocol.request.turn.text_only && started.elapsed() >= deadlines::TEXT_ONLY {
+            if text_deadline_exceeded(&protocol.request.turn, started.elapsed()) {
                 return Err("Background text request timed out".to_owned().into());
             }
             match rx.recv_timeout(pending.wait()) {
@@ -2329,5 +2335,74 @@ for line in sys.stdin:
         })
         .unwrap();
         assert_eq!(second_text, "Second");
+    }
+
+    #[test]
+    fn interactive_text_only_turns_do_not_enforce_background_text_deadline() {
+        let (_tmp, mut request) = fixture(
+            r#"#!/usr/bin/env python3
+import json, sys, time
+for line in sys.stdin:
+    frame = json.loads(line)
+    if frame.get('type') == 'control_request' and frame.get('request', {}).get('subtype') == 'initialize':
+        print(json.dumps({'type': 'control_response', 'response': {'subtype': 'success', 'request_id': frame['request_id']}}), flush=True)
+    elif frame.get('type') == 'user':
+        time.sleep(0.25)
+        print(json.dumps({'type': 'assistant', 'session_id': 'btw-sess', 'message': {'content': [{'type': 'text', 'text': 'Thoughtful answer'}]}}), flush=True)
+        print(json.dumps({'type': 'result', 'subtype': 'success', 'num_turns': 1, 'session_id': 'btw-sess', 'result': 'Thoughtful answer'}), flush=True)
+        break
+"#,
+        );
+        request.kind = Kind::Claude;
+
+        // With a deadline (background text chore), a slow response times out.
+        let mut bounded = request.clone();
+        bounded.turn = TurnRequest {
+            text_only: true,
+            text_deadline: Some(Duration::from_millis(80)),
+            ..Default::default()
+        };
+        let err = run(bounded, Arc::new(AtomicBool::new(false)), |_| Ok(())).unwrap_err();
+        assert_eq!(err, "Background text request timed out");
+
+        // Without a deadline (interactive /btw), the same text_only turn completes.
+        let mut interactive = request;
+        interactive.turn = TurnRequest {
+            text_only: true,
+            text_deadline: None,
+            ..Default::default()
+        };
+        let mut answer = String::new();
+        run(interactive, Arc::new(AtomicBool::new(false)), |events| {
+            for event in events {
+                if let Event::Text(delta) = event {
+                    answer.push_str(&delta);
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(answer, "Thoughtful answer");
+
+        // Verify the 45s default deadline behavior directly.
+        let background = TurnRequest {
+            text_only: true,
+            text_deadline: Some(deadlines::TEXT_ONLY),
+            ..Default::default()
+        };
+        assert!(!text_deadline_exceeded(
+            &background,
+            deadlines::TEXT_ONLY - Duration::from_secs(1)
+        ));
+        assert!(text_deadline_exceeded(&background, deadlines::TEXT_ONLY));
+        let unbounded = TurnRequest {
+            text_only: true,
+            text_deadline: None,
+            ..Default::default()
+        };
+        assert!(!text_deadline_exceeded(
+            &unbounded,
+            deadlines::TEXT_ONLY + Duration::from_secs(60)
+        ));
     }
 }

@@ -323,6 +323,7 @@ fn turn_fingerprint(source: &Source, turn: &Turn) -> u64 {
                 m.cache_read_tokens.hash(&mut hasher);
                 m.cache_write_tokens.hash(&mut hasher);
                 m.cache_hit_percent.map(f64::to_bits).hash(&mut hasher);
+                m.api_duration_ms.hash(&mut hasher);
             } else {
                 false.hash(&mut hasher);
             }
@@ -656,11 +657,11 @@ fn phase(
         *budget = budget.saturating_sub(1);
         return json!({"id": id, "kind": kind.name(), "title": title, "steps": []});
     }
-    let title = if group.calls.is_empty() {
-        if active { "Thinking…" } else { "Thought" }.to_owned()
-    } else {
-        crate::activity::summary(&group.calls, active).0
-    };
+    let latest_thought = active
+        .then_some(group.latest_thought)
+        .flatten()
+        .map(|(from, to)| joined(&rows[from..to]));
+    let title = crate::activity::phase_header(&group.calls, active, latest_thought.as_deref()).0;
     let keep = steps.len().min(*budget);
     *budget -= keep;
     steps.drain(..steps.len() - keep);
@@ -885,6 +886,7 @@ fn agent_turn(source: &Source, turn: &Turn, live: bool) -> Value {
                 "cacheWriteTokens": metrics.cache_write_tokens,
             }));
             put(&mut value, "cacheHitPercent", metrics.cache_hit_percent);
+            put(&mut value, "apiDurationMs", metrics.api_duration_ms);
             out.insert("metrics".into(), Value::Object(value));
         }
     }
@@ -1407,6 +1409,35 @@ mod tests {
     }
 
     #[test]
+    fn live_phase_header_tracks_newest_thought_and_reverts_when_settled() {
+        let mut rows = vec![
+            row("user", "Investigate"),
+            tool(
+                "Read",
+                json!({"file_path": "/repo/a.rs"}),
+                ToolState::Completed,
+            ),
+            row("reasoning", "Reading the runbook to locate detection."),
+        ];
+        let infos = HashMap::new();
+        let live = &all(&source(&rows, &infos, true))[0];
+        assert_eq!(
+            live["items"][2]["phases"][0]["title"],
+            "Reading the runbook to locate detection."
+        );
+
+        rows.push(row("reasoning", "The tracker resets boxes at 40 m."));
+        let updated = &all(&source(&rows, &infos, true))[0];
+        assert_eq!(
+            updated["items"][2]["phases"][0]["title"],
+            "The tracker resets boxes at 40 m."
+        );
+
+        let settled = &all(&source(&rows, &infos, false))[0];
+        assert_eq!(settled["items"][2]["phases"][0]["title"], "Read a.rs");
+    }
+
+    #[test]
     fn errors_and_interjections_are_notices() {
         let note = Interjection {
             text: "Heads up".into(),
@@ -1797,5 +1828,30 @@ mod tests {
         assert_eq!(types(turn), ["user", "header", "text", "text"]);
         assert_eq!(turn["items"][2]["text"], "Started; I'll report back.");
         assert_eq!(turn["items"][3]["text"], "4 of 5 passed.");
+    }
+
+    #[test]
+    fn settled_turn_projects_api_duration_ms_in_metrics() {
+        let rows = [row("user", "Go"), row("assistant", "Done")];
+        let mut infos = HashMap::new();
+        infos.insert(
+            1,
+            TurnInfo {
+                provider: "claude".into(),
+                model: "Opus".into(),
+                duration_ms: 30_000,
+                duration_known: true,
+                metrics: Some(monocode_core::agent::TurnMetrics {
+                    input_tokens: 1_000,
+                    output_tokens: 400,
+                    api_duration_ms: Some(4_000),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        let turn = &all(&source(&rows, &infos, false))[0];
+        assert_eq!(turn["metrics"]["outputTokens"], 400);
+        assert_eq!(turn["metrics"]["apiDurationMs"], 4_000);
     }
 }

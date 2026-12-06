@@ -1393,6 +1393,7 @@ fn fresh_native_turn_receipts_persist_source_fields_without_changing_saved_prove
     receipt.metrics = Some(crate::agent::TurnMetrics {
         input_tokens: 25,
         output_tokens: 10,
+        api_duration_ms: Some(1200),
         ..Default::default()
     });
     store.save_turn_receipts(session.id, &receipts).unwrap();
@@ -1404,8 +1405,10 @@ fn fresh_native_turn_receipts_persist_source_fields_without_changing_saved_prove
     assert_eq!(source[0]["providerTurnId"], "provider-turn");
     assert_eq!(source[0]["durationMs"], 5000);
     assert_eq!(source[0]["turnMetrics"]["outputTokens"], 10);
+    assert_eq!(source[0]["turnMetrics"]["apiDurationMs"], 1200);
     let restored = store.turn_receipts(session.id).unwrap();
     assert_eq!(restored[&turn].completed_at, Some(5100));
+    assert_eq!(restored[&turn].metrics.unwrap().api_duration_ms, Some(1200));
     assert_eq!(store.load(session.id).unwrap().rows, transcript.rows);
     receipts.get_mut(&turn).unwrap().model = "Wrong later picker".into();
     store.save_turn_receipts(session.id, &receipts).unwrap();
@@ -1990,10 +1993,81 @@ fn streaming_tail_flush_skips_prefix_reparse_and_remerge() {
     t.append(" token 2");
     store.shared.full_block_parses.set(0);
     store.shared.merged_blocks_count.set(0);
+    store.shared.blob_reads.set(0);
+    store.shared.session_updates.set(0);
     store.write_rows(session, tail, &t.rows[tail..]).unwrap();
     assert_eq!(store.shared.full_block_parses.get(), 0);
     assert_eq!(store.shared.merged_blocks_count.get(), 1);
+    assert_eq!(
+        store.shared.blob_reads.get(),
+        0,
+        "unchanged DB skips re-reading blocks_json"
+    );
+    assert_eq!(
+        store.shared.session_updates.get(),
+        1,
+        "blob + metadata + updated_at coalesce into one UPDATE"
+    );
+    // A no-op flush with identical tail rows skips rewriting blocks_json completely.
+    store.shared.blob_reads.set(0);
+    store.shared.session_updates.set(0);
+    store.write_rows(session, tail, &t.rows[tail..]).unwrap();
+    assert_eq!(store.shared.blob_reads.get(), 0);
+    assert_eq!(store.shared.session_updates.get(), 0);
     assert_eq!(store.load(session).unwrap().rows, t.rows);
+}
+
+#[test]
+fn interleaved_busy_regular_sessions_stay_zero_read_and_single_update() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("monocode.db");
+    let store = Store::open(&path).unwrap();
+    let mut sessions = Vec::new();
+    for s in 0..3 {
+        let id = store.create("claude", "/project").unwrap().id;
+        let mut t = Transcript::default();
+        t.begin(Role::User);
+        t.append(&format!("Prompt {s}"));
+        t.begin(Role::Assistant);
+        t.append("Start");
+        store.write_rows(id, 0, &t.rows).unwrap();
+        sessions.push((id, t));
+    }
+    // Warm each session's cache entry after all creations have run.
+    for (id, t) in &mut sessions {
+        let tail = t.rows.len() - 1;
+        t.append(" warm");
+        store.write_rows(*id, tail, &t.rows[tail..]).unwrap();
+    }
+    store.shared.full_block_parses.set(0);
+    store.shared.blob_reads.set(0);
+    store.shared.session_updates.set(0);
+    for round in 0..4 {
+        for (id, t) in &mut sessions {
+            let tail = t.rows.len() - 1;
+            t.append(&format!(" chunk-{round}"));
+            store.write_rows(*id, tail, &t.rows[tail..]).unwrap();
+        }
+    }
+    assert_eq!(store.shared.full_block_parses.get(), 0);
+    assert_eq!(store.shared.blob_reads.get(), 0);
+    assert_eq!(store.shared.session_updates.get(), 12);
+
+    // An external connection edit still triggers conflict detection immediately.
+    let (id, t) = &sessions[0];
+    let original = store.persisted_session_id(*id).unwrap();
+    let other = Connection::open(&path).unwrap();
+    other
+        .execute(
+            "UPDATE sessions SET blocks_json=?2 WHERE id=?1",
+            params![
+                original,
+                r#"[{"id":"ext","role":"user","text":"External"}]"#
+            ],
+        )
+        .unwrap();
+    let err = store.write_rows(*id, 0, &t.rows).unwrap_err();
+    assert!(err.contains("changed in another window"), "{err}");
 }
 
 #[test]

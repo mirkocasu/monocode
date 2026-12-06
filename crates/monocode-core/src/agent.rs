@@ -270,8 +270,12 @@ pub type TurnReceipts = std::collections::HashMap<usize, TurnInfo>;
 pub struct TurnRequest {
     /// Native remote control invocation.
     pub remote_action: Option<serde_json::Value>,
-    /// Isolated background text jobs.
+    /// Isolated text-only jobs (background chores and `/btw` side questions).
     pub text_only: bool,
+    /// Optional wall-clock timeout for text-only jobs. Background chores
+    /// (`provider::run_text`) set `deadlines::TEXT_ONLY`; interactive `/btw`
+    /// turns leave it `None` because the user can cancel them directly.
+    pub text_deadline: Option<std::time::Duration>,
     /// Transport-only context (for example selected MCP servers). The raw user
     /// message remains the transcript and queue label.
     pub prepared_prompt: Option<String>,
@@ -439,6 +443,12 @@ pub struct TurnMetrics {
     pub cache_write_tokens: u64,
     #[serde(alias = "cacheHitPercent")]
     pub cache_hit_percent: Option<f64>,
+    #[serde(
+        default,
+        alias = "apiDurationMs",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub api_duration_ms: Option<u64>,
 }
 impl TurnMetrics {
     pub fn reported(self) -> bool {
