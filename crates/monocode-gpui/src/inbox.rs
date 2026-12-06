@@ -287,17 +287,23 @@ impl Inbox {
                     };
                     if due.list {
                         this.refresh(cx);
+                        if this.active
+                            && this.list.selected.is_some()
+                            && !this.detail.loading
+                            && !this.actions.posting
+                            && !this.actions.acting
+                        {
+                            this.load_detail(false, cx);
+                        }
                     }
-                    if due.detail
+                    if due.checks
                         && this.list.selected.is_some()
-                        && !this.detail.loading
+                        && this.detail.tab == Tab::Checks
+                        && !this.extras.loading
                         && !this.actions.posting
                         && !this.actions.acting
                     {
-                        this.load_detail(false, cx);
-                        if this.detail.tab == Tab::Checks && !this.extras.loading {
-                            this.refresh_checks(cx);
-                        }
+                        this.refresh_checks(cx);
                     }
                     Next::Every
                 },
@@ -610,7 +616,15 @@ mod tests {
             poll_due(Visibility::Inactive, true, Duration::from_secs(60)),
             Some(PollDue {
                 list: false,
-                detail: true
+                checks: true,
+            }),
+            "between 120s list refreshes, only active Checks tab polling runs"
+        );
+        assert_eq!(
+            poll_due(Visibility::Active, true, Duration::from_secs(120)),
+            Some(PollDue {
+                list: true,
+                checks: true,
             })
         );
         let closed = poll_due(Visibility::Active, false, Duration::from_secs(200));
@@ -618,7 +632,7 @@ mod tests {
             closed,
             Some(PollDue {
                 list: false,
-                detail: false
+                checks: false,
             }),
             "a closed Inbox refreshes every five minutes"
         );

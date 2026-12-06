@@ -251,9 +251,9 @@ pub(super) fn list_by_repo(
     mut fetch: impl FnMut(&Path, &str, &str) -> Result<Vec<Item>, String>,
     mut todos: impl FnMut(&str) -> Result<Vec<Item>, String>,
 ) -> Result<Listing, String> {
-    let checkouts = repo_checkouts(request.projects, request.cwd, discover);
-    let mut items = Vec::new();
     if request.state.filters.assigned_to_me && provider.lists_todos() {
+        let checkouts = repo_checkouts(request.projects, request.cwd, discover);
+        let mut items = Vec::new();
         for kind in ["issue", "pr"] {
             for mut item in todos(kind)? {
                 item.provider = provider;
@@ -268,6 +268,21 @@ pub(super) fn list_by_repo(
             options: vec![],
         });
     }
+    let hidden: std::collections::HashSet<String> = request
+        .state
+        .filters
+        .hidden_projects
+        .iter()
+        .map(|project| crate::util::paths::path_key(project))
+        .collect();
+    let visible_projects: Vec<PathBuf> = request
+        .projects
+        .iter()
+        .filter(|project| !hidden.contains(&crate::util::paths::path_key(&project.to_string_lossy())))
+        .cloned()
+        .collect();
+    let checkouts = repo_checkouts(&visible_projects, request.cwd, discover);
+    let mut items = Vec::new();
     for (project, repo) in checkouts {
         for kind in ["issue", "pr"] {
             for mut item in fetch(project, &repo, kind)? {
@@ -437,5 +452,48 @@ mod tests {
                 "from {cwd:?}: {checkouts:?}"
             );
         }
+    }
+
+    #[test]
+    fn list_by_repo_skips_hidden_projects() {
+        let active = PathBuf::from("/work/app");
+        let hidden = PathBuf::from("/work/other");
+        let projects = [active.clone(), hidden.clone()];
+        let mut state = ViewState::default();
+        state.scope_to(&projects, &active);
+        let request = ListRequest {
+            projects: &projects,
+            cwd: &active,
+            state: &state,
+            limit: 40,
+        };
+        let mut discovered = Vec::new();
+        let mut fetched = Vec::new();
+        let listing = list_by_repo(
+            Provider::GitHub,
+            &request,
+            |project| {
+                discovered.push(project.to_path_buf());
+                Some(vec![format!(
+                    "acme/{}",
+                    project.file_name().unwrap().to_string_lossy()
+                )])
+            },
+            |_, repo, kind| {
+                fetched.push((repo.to_string(), kind.to_string()));
+                Ok(vec![])
+            },
+            |_| Ok(vec![]),
+        )
+        .unwrap();
+        assert!(listing.items.is_empty());
+        assert_eq!(discovered, vec![active]);
+        assert_eq!(
+            fetched,
+            vec![
+                ("acme/app".to_string(), "issue".to_string()),
+                ("acme/app".to_string(), "pr".to_string()),
+            ]
+        );
     }
 }

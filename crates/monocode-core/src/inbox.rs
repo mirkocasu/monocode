@@ -572,15 +572,24 @@ impl ViewState {
             .collect::<Vec<_>>();
         paths.sort();
         paths.dedup();
+        let mut hidden_projects = self
+            .filters
+            .hidden_projects
+            .iter()
+            .map(|p| crate::util::paths::path_key(p))
+            .collect::<Vec<_>>();
+        hidden_projects.sort();
+        hidden_projects.dedup();
         let mut teams = self.hidden_linear_teams.clone();
         teams.sort();
         let mut jira = self.hidden_jira_projects.clone();
         jira.sort();
         format!(
-            "{}:{}:{}:{}:{}",
+            "{}:{}:{}:{}:{}:{}",
             self.filters.assigned_to_me,
             self.filters.fetch_state(),
             paths.join("|"),
+            hidden_projects.join("|"),
             teams.join(","),
             jira.join(",")
         )

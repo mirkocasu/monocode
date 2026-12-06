@@ -67,10 +67,10 @@ pub(super) fn open_refresh_due(loading: bool, answered: bool, since_refresh: Dur
 /// What a poll of the Inbox fetches.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) struct PollDue {
-    /// The list of items.
+    /// The list of items (and the open item's details when Inbox is active).
     pub(super) list: bool,
-    /// The open item's details.
-    pub(super) detail: bool,
+    /// Live CI checks while viewing the Checks tab.
+    pub(super) checks: bool,
 }
 
 /// None while the app is hidden: event automations poll on their own.
@@ -84,7 +84,7 @@ pub(super) fn poll_due(
     }
     Some(PollDue {
         list: since_refresh >= Duration::from_secs(if active { 120 } else { 300 }),
-        detail: active,
+        checks: active,
     })
 }
 
@@ -372,6 +372,13 @@ impl Inbox {
         }
         let key = |path: &str| monocode_core::files::path_key(path);
         let wanted: std::collections::HashSet<String> = projects.iter().map(|p| key(p)).collect();
+        if filters
+            .hidden_projects
+            .iter()
+            .any(|hidden| wanted.contains(&key(hidden)))
+        {
+            return None;
+        }
         let mut ordered: Vec<&PathBuf> = self.projects.iter().collect();
         ordered.sort_by_key(|project| **project != self.service.cwd);
         let mut first = Vec::new();
@@ -951,7 +958,7 @@ impl Inbox {
                     .child(self.project_mark(&key, 12., cx))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         toggle(&mut this.list.state.filters.hidden_projects, key.clone());
-                        this.filters_changed(false, cx);
+                        this.filters_changed(true, cx);
                     }))
                     .into_any_element(),
                 );
