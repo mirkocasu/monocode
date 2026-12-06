@@ -10,7 +10,7 @@ mod selection;
 use crate::markdown_model::{Block, InlineRun, TableAlign};
 use crate::syntax::{HighlightedDocument, SyntaxKind};
 use crate::theme::*;
-pub(crate) use cache::{CacheKey, PreparedRow, RenderCache};
+pub(crate) use cache::{CacheKey, FileLinks, PreparedRow, RenderCache};
 pub(crate) use code_card::{CodeCard, code_card, copyable};
 #[cfg(test)]
 pub(crate) use document::CODE_BUILT;
@@ -880,26 +880,70 @@ pub(crate) fn file_target(raw: &str, base: &str, line: Option<usize>) -> String 
         (location, _) => location_target(&path, location),
     }
 }
+/// `raw` resolved against uniquely touched session files first (`#986`),
+/// falling back to `base`; `line` stands in when `raw` carries no location.
+pub(crate) fn file_target_with_touched(
+    raw: &str,
+    base: &str,
+    touched: &[std::path::PathBuf],
+    line: Option<usize>,
+) -> String {
+    let cwd = (!base.is_empty()).then_some(std::path::Path::new(base));
+    if let Some(matched) = monocode_core::files::resolve_touched_file(raw, cwd, touched) {
+        let (_, location) = crate::file_editor::split_location(raw);
+        let path = matched.to_string_lossy();
+        return match (location, line) {
+            (None, Some(line)) => format!("{path}:{line}"),
+            (location, _) => location_target(&path, location),
+        };
+    }
+    file_target(raw, base, line)
+}
 /// Bind preview links to their document, independent of the focused pane.
 pub(crate) fn resolve_file_links(row: &mut MarkdownRow, base: &str) {
-    fn resolve(runs: &mut [InlineRun], base: &str) {
+    resolve_file_links_with(
+        row,
+        &FileLinks::Base {
+            base: base.to_owned(),
+            touched: Arc::from([]),
+        },
+    );
+}
+/// Bind preview links according to `links` (`Relative` for Mono chats without
+/// baking `$HOME`, or `Base` with optional session-touched files).
+pub(crate) fn resolve_file_links_with(row: &mut MarkdownRow, links: &FileLinks) {
+    fn resolve(runs: &mut [InlineRun], links: &FileLinks) {
         for run in runs {
-            let target =
-                run.style.link.clone().or_else(|| {
-                    (run.style.code && is_file_chip(&run.text)).then(|| run.text.clone())
-                });
-            if let Some(target) = target
-                && link_kind(&target) == LinkKind::File
-            {
-                run.style.link = Some(file_target(&target, base, None));
+            match links {
+                FileLinks::None => {}
+                FileLinks::Relative => {
+                    if run.style.link.is_none()
+                        && run.style.code
+                        && is_file_chip(&run.text)
+                        && link_kind(&run.text) == LinkKind::File
+                    {
+                        run.style.link = Some(run.text.clone());
+                    }
+                }
+                FileLinks::Base { base, touched } => {
+                    let target = run.style.link.clone().or_else(|| {
+                        (run.style.code && is_file_chip(&run.text)).then(|| run.text.clone())
+                    });
+                    if let Some(target) = target
+                        && link_kind(&target) == LinkKind::File
+                    {
+                        run.style.link =
+                            Some(file_target_with_touched(&target, base, touched, None));
+                    }
+                }
             }
         }
     }
     match &mut row.part {
-        Part::Text { runs, .. } => resolve(runs, base),
+        Part::Text { runs, .. } => resolve(runs, links),
         Part::Table { cells, .. } => {
             for runs in cells.iter_mut().flatten() {
-                resolve(runs, base);
+                resolve(runs, links);
             }
         }
         _ => {}
@@ -1435,6 +1479,70 @@ mod inline_tests {
         assert_eq!(file_target("a.rs", "/p", Some(9)), "/p/a.rs:9");
         assert_eq!(file_target("a.rs", "/p", None), "/p/a.rs");
         assert_eq!(location_target("/p/a.rs", Some((3, 1))), "/p/a.rs:3:1");
+    }
+
+    #[test]
+    fn touched_files_resolve_bare_filenames_without_rewriting_explicit_paths() {
+        let touched = vec![std::path::PathBuf::from(
+            "/Users/me/agents/sales/notes/NOTES.md",
+        )];
+        let links = FileLinks::Base {
+            base: "/repo".into(),
+            touched: touched.clone().into(),
+        };
+        let mut chip_row = parse_full(
+            "Updated `NOTES.md:12` and [Notes](NOTES.md) and `/repo/NOTES.md` and `main.rs`.",
+        )
+        .blocks
+        .into_iter()
+        .flat_map(|b| rows(&b.block))
+        .next()
+        .unwrap();
+        resolve_file_links_with(&mut chip_row, &links);
+        let Part::Text { runs, .. } = &chip_row.part else {
+            panic!("expected text row");
+        };
+        let linked: Vec<(&str, Option<&str>)> = runs
+            .iter()
+            .filter(|r| r.style.link.is_some())
+            .map(|r| (r.text.as_str(), r.style.link.as_deref()))
+            .collect();
+        assert_eq!(
+            linked,
+            vec![
+                (
+                    "NOTES.md:12",
+                    Some("/Users/me/agents/sales/notes/NOTES.md:12:1")
+                ),
+                ("Notes", Some("/Users/me/agents/sales/notes/NOTES.md")),
+                ("/repo/NOTES.md", Some("/repo/NOTES.md")),
+                ("main.rs", Some("/repo/main.rs")),
+            ]
+        );
+
+        // Relative mode (Mono chats) activates file chips without baking $HOME.
+        let mut mono_row = parse_full("See `NOTES.md:12` and [Other](README.md).")
+            .blocks
+            .into_iter()
+            .flat_map(|b| rows(&b.block))
+            .next()
+            .unwrap();
+        resolve_file_links_with(&mut mono_row, &FileLinks::Relative);
+        let Part::Text { runs, .. } = &mono_row.part else {
+            panic!("expected text row");
+        };
+        let mono_links: Vec<(&str, Option<&str>)> = runs
+            .iter()
+            .filter(|r| r.style.link.is_some())
+            .map(|r| (r.text.as_str(), r.style.link.as_deref()))
+            .collect();
+        assert_eq!(
+            mono_links,
+            vec![
+                ("NOTES.md:12", Some("NOTES.md:12")),
+                ("Other", Some("README.md")),
+            ]
+        );
     }
 
     #[test]

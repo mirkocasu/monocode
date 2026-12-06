@@ -3,6 +3,7 @@
 //! window's selection.
 use super::{MonoStatus, Monos, avatar};
 use crate::{
+    file_editor::OpenPath,
     theme::*,
     ui::{icon, icon_button_hover},
 };
@@ -17,6 +18,10 @@ use std::collections::HashMap;
 #[derive(Default)]
 pub(super) struct State {
     pub(super) windows: Vec<gpui::AnyWindowHandle>,
+    /// Which Mono each floating panel currently shows, so forwarded `OpenPath`
+    /// clicks resolve against that Mono's own projects and chat history.
+    pub(super) selected: HashMap<gpui::AnyWindowHandle, String>,
+    pub(super) forwarding_links: bool,
     /// Times a panel told the shell which chats it keeps visible.
     #[cfg(test)]
     pub(super) shell_syncs: usize,
@@ -93,7 +98,9 @@ impl Floating {
     fn select(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         self.selected = id.clone();
         self.focused = None;
+        let handle = window.window_handle();
         self.owner.update(cx, |owner, cx| {
+            owner.floating.selected.insert(handle, id.clone());
             owner.ensure_chat(&id, cx);
             // The workspace may now show, or stop deferring to, this chat.
             cx.notify();
@@ -437,6 +444,53 @@ impl gpui::Render for Floating {
     }
 }
 impl Monos {
+    /// A file link clicked in a floating panel dispatches `OpenPath` on the
+    /// panel's own window, which has no handler, and with no focused element
+    /// (the panel is not activating, a link menu may have just closed) the
+    /// dispatch never reaches the panel's elements either. Only an action
+    /// nothing handled gets here, so catch it once for the whole app.
+    pub(super) fn forward_file_links(&mut self, cx: &mut Context<Self>) {
+        if std::mem::replace(&mut self.floating.forwarding_links, true) {
+            return;
+        }
+        let monos = cx.weak_entity();
+        let app: &mut App = cx;
+        app.on_action(move |event: &OpenPath, cx: &mut App| {
+            let _ = monos.update(cx, |m, cx| m.open_path_from_panel(event.0.clone(), cx));
+        });
+    }
+    fn open_path_from_panel(&mut self, path: String, cx: &mut Context<Self>) {
+        // The window being dispatched on is leased, so updating it fails: that
+        // marks the panel the link came from, and ignores any other window. A
+        // panel that is gone fails too, so it must still be open to count.
+        let open = cx.windows();
+        self.floating.selected.retain(|w, _| open.contains(w));
+        let Some(panel) = self
+            .floating
+            .windows
+            .iter()
+            .copied()
+            .find(|w| open.contains(w) && w.update(cx, |_, _, _| ()).is_err())
+        else {
+            return;
+        };
+        let Some(mono_id) = self.floating.selected.get(&panel).cloned() else {
+            return;
+        };
+        let Some(parent) = self.parent_window else {
+            return;
+        };
+        let Some(parent) = parent.downcast::<crate::shell::Shell>() else {
+            return;
+        };
+        let app: &mut App = cx;
+        app.defer(move |cx| {
+            // A closed workspace window fails the update: nothing to open in.
+            let _ = parent.update(cx, |shell, window, cx| {
+                shell.open_mono_path_link(&mono_id, &path, true, window, cx);
+            });
+        });
+    }
     pub(crate) fn visible_idle_sessions(&self, cx: &App) -> Vec<i64> {
         let mut ids = self
             .chat()
@@ -524,6 +578,7 @@ impl Monos {
         id
     }
     pub(super) fn open_floating(&mut self, id: String, cx: &mut Context<Self>) {
+        self.forward_file_links(cx);
         if self.roster.get(&id).is_none() {
             return;
         }
@@ -550,6 +605,7 @@ impl Monos {
             }
         }
         if let Some(existing) = hidden {
+            self.floating.selected.insert(existing.into(), id.clone());
             let app: &mut App = cx;
             app.defer(move |cx| {
                 let _ = existing.update(cx, |view, window, cx| {
@@ -602,6 +658,7 @@ impl Monos {
         let app: &mut App = cx;
         app.defer(move |cx| {
             let window_owner = owner.clone();
+            let selected_id = id.clone();
             let result = cx.open_window(options, |window, cx| {
                 #[cfg(target_os = "macos")]
                 crate::appkit::floating_panel(window, true);
@@ -624,7 +681,11 @@ impl Monos {
             });
             owner.update(cx, |owner, cx| {
                 match result {
-                    Ok(handle) => owner.floating.windows.push(handle.into()),
+                    Ok(handle) => {
+                        let handle: gpui::AnyWindowHandle = handle.into();
+                        owner.floating.windows.push(handle);
+                        owner.floating.selected.insert(handle, selected_id);
+                    }
                     Err(e) => owner.error = Some(e.to_string()),
                 }
                 cx.notify();

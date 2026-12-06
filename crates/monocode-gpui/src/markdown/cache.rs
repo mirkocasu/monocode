@@ -140,10 +140,27 @@ pub(crate) trait CacheKey: Copy + Eq + Hash {
     fn block_start(self, chunk: usize) -> Self;
 }
 
+/// How markdown file links and file chips are resolved when preparing rows.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum FileLinks {
+    #[default]
+    None,
+    /// Mono chats: make inline file chips clickable without baking `$HOME`
+    /// into relative targets; the link handler resolves them within the Mono's
+    /// allowed roots.
+    Relative,
+    /// Regular chats: resolve relative links against uniquely touched files
+    /// first (`#986`), falling back to `base`.
+    Base {
+        base: String,
+        touched: Arc<[std::path::PathBuf]>,
+    },
+}
+
 pub(crate) struct RenderCache<K> {
     entries: HashMap<K, Entry>,
     frame: u64,
-    base: Option<String>,
+    links: FileLinks,
     search: Option<Search>,
     scrolls: HashMap<K, (ScrollHandle, u64)>,
 }
@@ -152,7 +169,7 @@ impl<K> Default for RenderCache<K> {
         Self {
             entries: HashMap::new(),
             frame: 0,
-            base: None,
+            links: FileLinks::None,
             search: None,
             scrolls: HashMap::new(),
         }
@@ -204,14 +221,24 @@ impl<K: CacheKey> RenderCache<K> {
         self.entries.values().map(|entry| entry.bytes).sum()
     }
     pub fn begin_frame(&mut self, base: &Option<String>, search: &Option<(usize, String)>) {
+        let links = match base {
+            Some(base) => FileLinks::Base {
+                base: base.clone(),
+                touched: Arc::from([]),
+            },
+            None => FileLinks::None,
+        };
+        self.begin_frame_with_links(&links, search);
+    }
+    pub fn begin_frame_with_links(&mut self, links: &FileLinks, search: &Option<(usize, String)>) {
         let same_search = match (&self.search, search) {
             (Some(old), Some((at, query))) => old.at == *at && old.query == *query,
             (None, None) => true,
             _ => false,
         };
-        if &self.base != base || !same_search {
+        if &self.links != links || !same_search {
             self.entries.clear();
-            self.base.clone_from(base);
+            self.links = links.clone();
         }
         if !same_search {
             self.search = search.as_ref().map(|(at, query)| Search {
@@ -264,10 +291,10 @@ impl<K: CacheKey> RenderCache<K> {
                 self.entries.clear();
             }
         }
-        let row = if self.base.is_some() || self.search.is_some() {
+        let row = if self.links != FileLinks::None || self.search.is_some() {
             let mut row = (**source).clone();
-            if let Some(base) = &self.base {
-                resolve_file_links(&mut row, base);
+            if self.links != FileLinks::None {
+                resolve_file_links_with(&mut row, &self.links);
             }
             if let Some((matcher, current)) = self.search_for(key.message()) {
                 mark_row(&mut row, matcher, current);

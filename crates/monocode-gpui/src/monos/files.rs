@@ -10,19 +10,20 @@ impl Monos {
         cx: &mut Context<Self>,
     ) -> gpui::Task<Result<(), String>> {
         let root = self.root.clone();
+        let legacy = self.legacy_project(id);
         let id = id.to_owned();
         let target = id.clone();
         let work = cx.background_executor().spawn(async move {
-            let current = files::load(&root, &target, None)?;
+            let current = files::load(&root, &target, legacy.as_deref())?;
             files::save(
                 &root,
                 &target,
-                None,
+                legacy.as_deref(),
                 "SOUL.md",
                 mono::DEFAULT_SOUL,
                 Some(&current.soul_hash),
             )?;
-            files::load(&root, &target, None)
+            files::load(&root, &target, legacy.as_deref())
         });
         cx.spawn(async move |this, cx| {
             let files = work.await?;
@@ -179,15 +180,24 @@ impl Monos {
                 continue;
             }
             let root = self.root.clone();
+            let legacy = self.legacy_project(&id);
             let id = id.clone();
             let target = id.clone();
             let content = text.clone();
             let work = cx.background_executor().spawn(async move {
-                files::save(&root, &target, None, &path, &content, Some(&hash)).map_err(|e| {
+                files::save(
+                    &root,
+                    &target,
+                    legacy.as_deref(),
+                    &path,
+                    &content,
+                    Some(&hash),
+                )
+                .map_err(|e| {
                     // What is on disk now becomes the version the next save
                     // goes over, so saving again keeps the editor's text.
                     let current = (e == files::SaveError::Conflict)
-                        .then(|| files::read(&root, &target, None, &path).ok())
+                        .then(|| files::read(&root, &target, legacy.as_deref(), &path).ok())
                         .flatten()
                         .map(|file| (file.text.unwrap_or_default(), file.hash));
                     (e, current)
@@ -299,9 +309,43 @@ impl Monos {
         if let Some(view) = self.roster.remove_chat(id) {
             view.update(cx, |v, cx| v.stop_if_busy(cx));
         }
-        for run in self.scheduler.running.values().filter(|r| r.mono == id) {
-            run.view.update(cx, |v, cx| v.stop_if_busy(cx));
+        // Detach any running habit/heartbeat (including one waiting on a child
+        // session) and release its scheduler slot so other Monos are never blocked.
+        let removed_runs: Vec<i64> = self
+            .scheduler
+            .running
+            .iter()
+            .filter(|(_, run)| run.mono == id)
+            .map(|(&session, _)| session)
+            .collect();
+        for session in removed_runs {
+            if let Some(run) = self.scheduler.running.remove(&session) {
+                run.view.update(cx, |v, cx| v.stop_if_busy(cx));
+            }
+            if self.scheduler.active_run == Some(session) {
+                self.scheduler.active_run = None;
+            }
         }
+        if self
+            .scheduler
+            .starting
+            .as_ref()
+            .is_some_and(|(_, mono)| mono == id)
+        {
+            self.scheduler.starting = None;
+            if self.scheduler.active_run == Some(-1) {
+                self.scheduler.active_run = None;
+            }
+        }
+        if self
+            .scheduler
+            .beat_ready
+            .as_ref()
+            .is_some_and(|(mono, _)| mono == id)
+        {
+            self.scheduler.beat_ready = None;
+        }
+        self.host.completion_work.retain(|(mono, _)| mono != id);
         self.hide_floating(id, cx);
         self.forget_chat_load(id);
         let documents = self
@@ -309,7 +353,8 @@ impl Monos {
             .get(id)
             .map(|m| m.documents.iter().map(|d| d.id.clone()).collect::<Vec<_>>());
         for document in documents.into_iter().flatten() {
-            self.forget_document(&document);
+            self.surfaces.docs.work.documents.remove(&document);
+            self.forget_document_readers(&document);
         }
         self.roster.inflight.remove(id);
         self.stop_changes_for_mono(id, cx);
@@ -334,6 +379,7 @@ impl Monos {
                 .details
                 .update(cx, |details, cx| details.reset(cx));
             self.roster.active = None;
+            self.forget_readers();
         }
         let store = self.store.clone();
         let mono = id.to_owned();
@@ -342,5 +388,7 @@ impl Monos {
             .spawn(async move { locked(&store)?.forget_mono_bodies(&mono) });
         self.surface(work, cx);
         self.save(cx);
+        self.wake_tick(cx);
+        cx.emit(super::NotificationChanged);
     }
 }

@@ -3982,27 +3982,7 @@ impl Shell {
             }))
             .on_action(
                 cx.listener(|this, event: &crate::file_editor::OpenPath, window, cx| {
-                    let cwd = this.git.read(cx).project().to_owned();
-                    let (path, location) = crate::file_editor::file_location(&event.0, &cwd);
-                    let written = std::path::Path::new(&path);
-                    if monocode_core::files::remote::is_remote(written) || written.exists() {
-                        this.open_path(cwd, path, location, window, cx);
-                        return;
-                    }
-                    // Agents cite files relative to the folder they moved to,
-                    // or by name. Look for it among the folders the session
-                    // mentioned before opening a missing file.
-                    let (bases, rows) = this.link_context(&cwd, cx);
-                    let work = cx.background_executor().spawn(async move {
-                        crate::link_menu::existing_or_located(&path, &bases, &rows)
-                    });
-                    cx.spawn_in(window, async move |this, cx| {
-                        let path = work.await;
-                        let _ = this.update_in(cx, |this, window, cx| {
-                            this.open_path(cwd, path, location, window, cx)
-                        });
-                    })
-                    .detach();
+                    this.open_path_link(&event.0, window, cx)
                 }),
             )
             .on_action(

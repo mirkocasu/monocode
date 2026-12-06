@@ -140,6 +140,37 @@ impl Monos {
     pub(crate) fn is_active(&self, id: &str) -> bool {
         self.roster.active.as_deref() == Some(id)
     }
+    /// Projects, allowed link roots, and hint rows for resolving a file link
+    /// clicked in Mono `id`'s chat (`#1141`, `#986`, `#1405`).
+    pub(crate) fn mono_link_context(
+        &self,
+        id: &str,
+        cx: &App,
+    ) -> Option<(
+        Vec<PathBuf>,
+        Vec<PathBuf>,
+        Vec<monocode_core::transcript::Row>,
+    )> {
+        let mono = self.roster.get(id)?;
+        let projects = mono
+            .projects
+            .iter()
+            .filter(|p| !p.trim().is_empty())
+            .map(|p| monocode_core::util::env::expand_home(std::path::Path::new(p.trim())))
+            .collect();
+        let allowed_roots = mono.allowed_link_roots(&self.root);
+        let rows = self
+            .roster
+            .chats
+            .get(id)
+            .map(|chat| chat.read(cx).transcript().read(cx).link_hint_rows())
+            .unwrap_or_default();
+        Some((projects, allowed_roots, rows))
+    }
+    pub(crate) fn set_error(&mut self, error: String, cx: &mut Context<Self>) {
+        self.error = Some(error);
+        cx.notify();
+    }
     pub(crate) fn details_view(&self) -> Entity<overview::Overview> {
         self.surfaces.overview.details.clone()
     }
@@ -341,8 +372,8 @@ impl Monos {
         }
     }
     pub(crate) fn hide_html(&self, cx: &App) {
-        for view in self.surfaces.docs.html.values() {
-            view.read(cx).hide();
+        for reader in self.surfaces.docs.html.values() {
+            reader.view.read(cx).hide();
         }
     }
     pub(crate) fn sidebar_preferences(
@@ -376,7 +407,7 @@ impl Monos {
         cx: &mut Context<Self>,
     ) -> Self {
         let root = crate::services::data_dir(cx).join("monos");
-        let (roster, roster_error, session_filters) = match store.read(|db| {
+        let (mut roster, roster_error, session_filters) = match store.read(|db| {
             let (roster, roster_error) = match Roster::load(db) {
                 Ok(roster) => (roster, None),
                 Err(error) => (Roster::default(), Some(error)),
@@ -392,6 +423,12 @@ impl Monos {
             Ok(loaded) => loaded,
             Err(error) => (Roster::default(), Some(error), Default::default()),
         };
+        // An older build saved whole replies and provider errors here.
+        for message in roster.monos.iter_mut().flat_map(|m| m.outbox.iter_mut()) {
+            if let Some(error) = &mut message.error {
+                *error = crate::conversation::mono_short_error(error);
+            }
+        }
         let (bridge, rx) = if !crate::outside::live(cx) {
             (None, None)
         } else {
@@ -955,8 +992,10 @@ impl Monos {
         if let Some(mono) = self.roster.get_mut(source) {
             if remove {
                 mono.outbox.retain(|m| m.id != id);
+                self.roster.retried.remove(id);
             } else if let Some(message) = mono.outbox.iter_mut().find(|m| m.id == id) {
                 message.error = None;
+                self.roster.retried.insert(id.into());
             }
         }
         self.save(cx);
@@ -1079,16 +1118,26 @@ impl Monos {
             return;
         };
         let busy = view.read(cx).is_busy();
+        // A failed message waits for Retry or Discard; the messages behind it
+        // still go out in order. A sendable message that isn't saved yet holds
+        // the rest back, so nothing overtakes it.
         let Some(message) = self
             .roster
             .get(id)
-            .and_then(|m| m.outbox.iter().find(|message| !busy || !message.internal))
+            .and_then(|m| {
+                m.outbox.iter().find(|message| {
+                    message.error.is_none()
+                        && (!busy
+                            || !(message.internal || self.roster.retried.contains(&message.id)))
+                })
+            })
             .cloned()
-            .filter(|m| m.error.is_none() && self.roster.persisted_messages.contains(&m.id))
+            .filter(|m| self.roster.persisted_messages.contains(&m.id))
         else {
             return;
         };
         if view.update(cx, |v, cx| v.mono_dispatch(&message, cx)) && !busy {
+            self.roster.retried.remove(&message.id);
             self.roster.inflight.insert(id.into(), message);
         }
     }
@@ -1118,8 +1167,14 @@ impl Monos {
         }
         if finished {
             if let Some(mut sent) = self.roster.inflight.remove(id) {
-                let (ok, status) = self.roster.chats[id].read(cx).external_outcome(cx);
-                if !ok && !status.starts_with("Stopped") {
+                // The reply is already in this chat's transcript; the queue
+                // card only needs the reason the turn failed.
+                let chat = self.roster.chats[id].read(cx);
+                let (ok, status) = chat.external_status();
+                let status = crate::conversation::mono_short_error(&status);
+                // A turn that ran and only waits for room to save is done:
+                // Retry would run its prompt again.
+                if !ok && !chat.reply_kept_unsaved() && !status.starts_with("Stopped") {
                     if let Some(mono) = self.roster.get_mut(id) {
                         if let Some(queued) = mono.outbox.iter_mut().find(|m| m.id == sent.id) {
                             queued.error = Some(status);
@@ -1158,8 +1213,9 @@ impl Monos {
                 .editor
                 .retain_fields(|k| matches!(k, Field::File(_)));
             self.surfaces.editor.files = None;
-            self.surfaces.overview.activity = None;
             self.surfaces.overview.activity_turn = None;
+            // Readers belong to the Mono they were opened in.
+            self.forget_readers();
             self.surfaces.editor.memory_adding = false;
             self.surfaces.editor.memory_edit = None;
             self.surfaces.editor.section = None;
@@ -1233,6 +1289,11 @@ impl Monos {
         window.focus(&self.surfaces.editor.focus, cx);
         self.changed(cx);
     }
+    pub(super) fn legacy_project(&self, id: &str) -> Option<String> {
+        self.roster
+            .get(id)
+            .and_then(|mono| mono.legacy_project_hint().map(str::to_owned))
+    }
     fn reload_files(&mut self, id: &str, cx: &mut Context<Self>) {
         if self.roster.active.as_deref() != Some(id) {
             return;
@@ -1245,10 +1306,9 @@ impl Monos {
         let root = self.root.clone();
         let id = id.to_string();
         let work = cx.background_executor().spawn(async move {
-            Ok::<_, String>((
-                mono::load_files(&root, &mono)?,
-                habits::load(&root, &mono.id)?,
-            ))
+            let files = mono::load_files(&root, &mono)?;
+            let habits = habits::load_for(&root, &mono.id, mono.legacy_project_hint())?;
+            Ok::<_, String>((files, habits))
         });
         cx.spawn(async move |this, cx| {
             let result = work.await;

@@ -259,7 +259,7 @@ fn detail_pages_slide_over_the_overview_and_back_without_recreating_content(
         advance(visual, 1000);
         assert_eq!(visual.debug_bounds(page).unwrap().left(), stack.left());
         let reader = s.manager.read_with(visual, |m, cx| match kind {
-            "html" => m.surfaces.docs.html["slide-document"].entity_id(),
+            "html" => m.surfaces.docs.html["slide-document"].view.entity_id(),
             "session" => m
                 .owner
                 .upgrade()
@@ -268,7 +268,7 @@ fn detail_pages_slide_over_the_overview_and_back_without_recreating_content(
                 .mono_session_entity(session)
                 .unwrap()
                 .entity_id(),
-            _ => m.surfaces.docs.markdown["slide-document"].entity_id(),
+            _ => m.surfaces.docs.markdown["slide-document"].view.entity_id(),
         });
         assert_eq!(
             s.manager
@@ -305,7 +305,7 @@ fn detail_pages_slide_over_the_overview_and_back_without_recreating_content(
         assert_eq!(visual.debug_bounds(page).unwrap().left(), stack.left());
         s.manager.read_with(visual, |m, cx| {
             let reopened = match kind {
-                "html" => m.surfaces.docs.html["slide-document"].entity_id(),
+                "html" => m.surfaces.docs.html["slide-document"].view.entity_id(),
                 "session" => m
                     .owner
                     .upgrade()
@@ -314,7 +314,7 @@ fn detail_pages_slide_over_the_overview_and_back_without_recreating_content(
                     .mono_session_entity(session)
                     .unwrap()
                     .entity_id(),
-                _ => m.surfaces.docs.markdown["slide-document"].entity_id(),
+                _ => m.surfaces.docs.markdown["slide-document"].view.entity_id(),
             };
             assert_eq!(reader, reopened);
         });
@@ -431,6 +431,58 @@ fn heartbeat_runs_keep_the_monos_selected_permissions(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn background_runs_and_child_launches_use_the_model_picked_after_a_switch(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    s.manager.update(cx, |m, cx| {
+        hold_runs(m);
+        m.roster.chats[&s.id].update(cx, |chat, cx| {
+            // A saved Claude chat: the stored settings and live model agree.
+            chat.mono_config(Kind::Claude, Some("fable".into()), Default::default(), cx)
+                .unwrap();
+            chat.settings_mut().model = Some("fable".into());
+            // Stop the run before triage swaps in a heartbeat model.
+            chat.settings_mut().usage_limit = Some(Default::default());
+            chat.mono_config(
+                Kind::Codex,
+                Some("gpt-6.2-astra".into()),
+                Default::default(),
+                cx,
+            )
+            .unwrap();
+        });
+        m.start_heartbeat(&s.id, "Check for follow-ups".into(), cx);
+    });
+    cx.run_until_parked();
+    s.manager.read_with(cx, |m, cx| {
+        assert!(m.error.is_none(), "run failed: {:?}", m.error);
+        let run = &m.scheduler.running[&m.scheduler.active_run.expect("run session was created")];
+        assert_eq!(
+            run.view.read(cx).mono_model().as_deref(),
+            Some("gpt-6.2-astra")
+        );
+    });
+
+    let started = call(
+        &s,
+        "after-switch",
+        "sessions.start",
+        json!({"project":s.project,"prompt":"Follow up","draft":true}),
+        cx,
+    )
+    .try_recv()
+    .unwrap()
+    .unwrap();
+    let child = started["sessionId"].as_i64().unwrap();
+    s.window
+        .update(cx, |shell, _, cx| {
+            let view = shell.mono_session_entity(child).expect("child session");
+            assert_eq!(view.read(cx).summary().provider, "codex");
+            assert_eq!(view.read(cx).mono_model().as_deref(), Some("gpt-6.2-astra"));
+        })
+        .unwrap();
+}
+
+#[gpui::test]
 fn runs_of_a_mono_whose_chat_is_not_loaded_use_its_stored_settings(cx: &mut TestAppContext) {
     let s = setup(cx);
     let stored = Settings {
@@ -530,6 +582,185 @@ fn a_run_for_a_removed_mono_leaves_the_scheduler_free(cx: &mut TestAppContext) {
         m.start_heartbeat("removed-mono", "Check for follow-ups".into(), cx);
         assert_eq!(m.scheduler.active_run, None);
     });
+}
+
+#[gpui::test]
+fn starting_a_habit_from_a_card_adopts_legacy_agents_folder(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    let data = crate::shell::scratch_dir::ScratchDir::new("mono-card-adopt");
+    let agents = data.join("agents");
+    let old = agents.join("old-card-mono");
+    std::fs::create_dir_all(old.join("memory")).unwrap();
+    std::fs::write(old.join("MEMORY.md"), "- old note").unwrap();
+    std::fs::write(
+        old.join("habits.json"),
+        r#"[{"id":"existing","name":"Existing habit","instructions":"Check","schedule":{"scheduleKind":"daily","time":"09:00"}}]"#,
+    )
+    .unwrap();
+    std::fs::write(
+        agents.join("index.json"),
+        format!(
+            r#"{{"agents":[{{"id":"old-card-mono","projects":[{:?}]}}]}}"#,
+            s.project
+        ),
+    )
+    .unwrap();
+    let root = data.join("monos");
+    let card_mono = "migrated-card-mono".to_string();
+    s.manager.update(cx, |m, cx| {
+        m.root = root.clone();
+        m.roster.data.monos.push(Mono {
+            id: card_mono.clone(),
+            projects: vec![s.project.clone()],
+            legacy_project: Some(s.project.clone()),
+            ..Default::default()
+        });
+        // Start a habit from a card before ever opening the migrated Mono.
+        m.card_action(
+            &card_mono,
+            &json!({
+                "type": "habit",
+                "id": "suggested-1",
+                "name": "Card habit",
+                "instructions": "Run checks",
+                "schedule": {"scheduleKind": "daily", "time": "10:00"}
+            }),
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    assert!(!agents.exists(), "legacy agents/ root was adopted");
+    let habits = habits::load_for(&root, &card_mono, Some(&s.project)).unwrap();
+    let names: Vec<_> = habits.iter().map(|h| h.name.as_str()).collect();
+    assert_eq!(names, vec!["Existing habit", "Card habit"]);
+    let files = mono::files::load(&root, &card_mono, Some(&s.project)).unwrap();
+    assert_eq!(files.memory, "- old note");
+}
+
+#[gpui::test]
+fn deleting_a_mono_waiting_on_a_child_releases_the_scheduler_for_other_monos(
+    cx: &mut TestAppContext,
+) {
+    let s = setup(cx);
+    let second = "second-mono".to_string();
+    let now = monocode_core::time::now_ms();
+    s.manager.update(cx, |m, cx| {
+        hold_runs(m);
+        let mut h1 = Habit::new(
+            "First".into(),
+            "Start child".into(),
+            habits::Schedule::default(),
+            now,
+        )
+        .unwrap();
+        h1.run_requested = true;
+        habits::update(&m.root, &s.id, |all| {
+            all.push(h1.clone());
+            Ok(())
+        })
+        .unwrap();
+        m.roster.data.monos.push(Mono {
+            id: second.clone(),
+            projects: vec![s.project.clone()],
+            ..Default::default()
+        });
+        let mut h2 = Habit::new(
+            "Second".into(),
+            "Run next".into(),
+            habits::Schedule::default(),
+            now,
+        )
+        .unwrap();
+        h2.run_requested = true;
+        habits::update(&m.root, &second, |all| {
+            all.push(h2.clone());
+            Ok(())
+        })
+        .unwrap();
+        m.check_habits(now, cx);
+    });
+    cx.run_until_parked();
+    // Parent habit run is active; attach a child launch with notifyOnComplete so
+    // habit_changed keeps the run waiting for its child.
+    let run_session = s.manager.read_with(cx, |m, _| {
+        m.scheduler.active_run.expect("first habit is active")
+    });
+    let child = s
+        .store
+        .lock()
+        .unwrap()
+        .create("codex", &s.project)
+        .unwrap()
+        .id;
+    s.manager.update(cx, |m, cx| {
+        m.roster
+            .get_mut(&s.id)
+            .unwrap()
+            .launches
+            .push(mono::Launch {
+                session_id: child,
+                cwd: s.project.clone(),
+                title: "Child".into(),
+                harness: "codex".into(),
+                model: None,
+                origin: mono::Origin {
+                    session: run_session,
+                    turn: 1,
+                },
+                notify_on_complete: true,
+                completed: false,
+                dismissed: false,
+            });
+        m.habit_changed(run_session, cx);
+        assert_eq!(
+            m.scheduler.active_run,
+            Some(run_session),
+            "waiting for child holds the slot"
+        );
+        // Deleting the Mono must detach the wait and release the scheduler slot.
+        m.remove_mono(&s.id, cx);
+        assert_eq!(m.scheduler.active_run, None);
+        assert!(m.scheduler.running.is_empty());
+        // Now the second Mono's habit must run instead of staying queued.
+        m.check_habits(now, cx);
+    });
+    cx.run_until_parked();
+    s.manager.read_with(cx, |m, _| {
+        let active = m
+            .scheduler
+            .active_run
+            .expect("second Mono's habit acquired the slot");
+        assert_eq!(m.scheduler.running[&active].mono, second);
+    });
+}
+
+#[gpui::test]
+fn deleting_a_mono_during_async_run_creation_discards_the_session_and_frees_slot(
+    cx: &mut TestAppContext,
+) {
+    let s = setup(cx);
+    let before_sessions = s.store.lock().unwrap().sessions().unwrap().len();
+    s.manager.update(cx, |m, cx| {
+        hold_runs(m);
+        m.start_heartbeat(&s.id, "Check for follow-ups".into(), cx);
+        assert_eq!(m.scheduler.active_run, Some(-1));
+        // Delete the Mono before the background session creation finishes.
+        m.remove_mono(&s.id, cx);
+        assert_eq!(
+            m.scheduler.active_run, None,
+            "slot is freed immediately on deletion"
+        );
+    });
+    cx.run_until_parked();
+    s.manager.read_with(cx, |m, _| {
+        assert_eq!(m.scheduler.active_run, None);
+        assert!(m.scheduler.running.is_empty());
+    });
+    assert_eq!(
+        s.store.lock().unwrap().sessions().unwrap().len(),
+        before_sessions,
+        "the orphaned session was discarded"
+    );
 }
 
 #[gpui::test]
@@ -4055,29 +4286,23 @@ fn contributions_for_skips_landed_check_outside_live(cx: &mut TestAppContext) {
     let session = db.create("codex", "/nonexistent-checkout").unwrap().id;
     let today = chrono::Local::now().date_naive();
     let now = monocode_core::time::now_ms();
-    db.record_contribution(
-        &Contribution {
-            session,
-            kind: Kind::Commit,
-            reference: "abc1234".into(),
-            at: now,
-            additions: 5,
-            deletions: 1,
-        },
-        false,
-    )
+    db.record_contribution(&Contribution {
+        session,
+        kind: Kind::Commit,
+        reference: "abc1234".into(),
+        at: now,
+        additions: 5,
+        deletions: 1,
+    })
     .unwrap();
-    db.record_contribution(
-        &Contribution {
-            session,
-            kind: Kind::Opened,
-            reference: "acme/app#42".into(),
-            at: now,
-            additions: 0,
-            deletions: 0,
-        },
-        false,
-    )
+    db.record_contribution(&Contribution {
+        session,
+        kind: Kind::Opened,
+        reference: "acme/app#42".into(),
+        at: now,
+        additions: 0,
+        deletions: 0,
+    })
     .unwrap();
     let store = crate::store::Database::new(db);
     let monos = cx.new(|cx| {
@@ -4415,4 +4640,997 @@ fn mono_change_review_tracks_visibility_and_releases_on_exit_and_delete(cx: &mut
         assert!(!m.surfaces.project_changes.watching());
         assert!(m.surfaces.project_changes.surface_roots().is_empty());
     });
+}
+
+const DOCUMENT_BODY: &str = "# QA note\n\nSelect this text.\n\nThen keep reading.";
+
+/// Drag across the whole prose row reading `text` with real mouse events,
+/// then wait out the selection menu's delay.
+fn drag_select(
+    visual: &mut gpui::VisualTestContext,
+    reader: &Entity<crate::transcript::TranscriptView>,
+    text: &str,
+) {
+    crate::transcript::selection::drag_across_prose(visual, reader, text);
+    visual.refresh().unwrap();
+}
+
+/// The selection menu is open with Copy alone, and Cmd+C copies `expected`.
+#[track_caller]
+fn assert_copy_menu_and_cmd_c(visual: &mut gpui::VisualTestContext, expected: &str) {
+    assert!(
+        visual.debug_bounds("selection-copy").is_some(),
+        "the selection menu offers Copy"
+    );
+    assert!(
+        visual.debug_bounds("selection-chat").is_none()
+            && visual.debug_bounds("selection-note").is_none(),
+        "documents leave out the conversation actions"
+    );
+    visual.update(|_, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string("stale".into())));
+    visual.simulate_keystrokes("cmd-c");
+    visual.run_until_parked();
+    assert_eq!(
+        visual
+            .update(|_, cx| cx.read_from_clipboard())
+            .and_then(|item| item.text())
+            .as_deref(),
+        Some(expected),
+        "Cmd+C copies the selection"
+    );
+}
+
+#[gpui::test]
+fn document_text_drag_selects_and_copies_from_the_menu_and_cmd_c(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        cx.set_reduce_motion(true);
+        crate::input::bind(cx);
+    });
+    let s = setup(cx);
+    s.window
+        .update(cx, |_, _, cx| {
+            s.manager.update(cx, |m, cx| {
+                m.surfaces.editor.section = None;
+                m.roster
+                    .get_mut(&s.id)
+                    .unwrap()
+                    .documents
+                    .push(mono::Document {
+                        id: "qa-note".into(),
+                        kind: "markdown".into(),
+                        title: "QA note".into(),
+                        summary: String::new(),
+                        body: String::new(),
+                        created_at: 1,
+                        updated_at: 1,
+                    });
+                locked(&s.store)
+                    .unwrap()
+                    .save_mono_body(&s.id, "qa-note", DOCUMENT_BODY)
+                    .unwrap();
+                m.card_action(
+                    &s.id,
+                    &json!({"type":"document", "documentId":"qa-note"}),
+                    cx,
+                );
+            });
+        })
+        .unwrap();
+    let visual = &mut gpui::VisualTestContext::from_window(s.window.into(), cx);
+    visual.run_until_parked();
+    visual.refresh().unwrap();
+    let reader = s.manager.read_with(visual, |m, _| {
+        m.surfaces.docs.markdown["qa-note"].view.clone()
+    });
+    drag_select(visual, &reader, "Select this text.");
+    assert_copy_menu_and_cmd_c(visual, "Select this text.");
+
+    // The menu's Copy writes the same text.
+    visual.update(|_, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string("stale".into())));
+    let copy = visual.debug_bounds("selection-copy").unwrap().center();
+    visual.simulate_click(copy, Default::default());
+    visual.run_until_parked();
+    assert_eq!(
+        visual
+            .update(|_, cx| cx.read_from_clipboard())
+            .and_then(|item| item.text())
+            .as_deref(),
+        Some("Select this text.")
+    );
+}
+
+#[gpui::test]
+fn document_selection_survives_unrelated_shared_store_writes(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        cx.set_reduce_motion(true);
+        crate::input::bind(cx);
+    });
+    let dir = ScratchDir::new("native-monos-doc-select");
+    let path = dir.join("monocode.db");
+    let project = dir.to_string_lossy().to_string();
+    let db = Store::open(&path).unwrap();
+    let session = db.create("codex", &project).unwrap();
+    let original = db.persisted_session_id(session.id).unwrap();
+    let mut roster = Roster::default();
+    roster.monos.push(Mono {
+        id: "desk-mono".into(),
+        session_id: Some(session.id),
+        name: "Desk".into(),
+        projects: vec![project.clone()],
+        ..Default::default()
+    });
+    roster.save(&db).unwrap();
+    let summaries = db.sessions().unwrap();
+    // The Tauri app writes the same database from its own process/connection.
+    let sql_path = path.clone();
+    let exec_sql = move |sql: &str| {
+        let output = std::process::Command::new("sqlite3")
+            .arg(&sql_path)
+            .arg(sql)
+            .output()
+            .expect("sqlite3 available on macOS");
+        assert!(
+            output.status.success(),
+            "sqlite3 failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    let quote_sql = |text: &str| format!("'{}'", text.replace('\'', "''"));
+    let note = |id: &str, body: &str, updated: i64| {
+        let id = quote_sql(id);
+        let body = quote_sql(body);
+        exec_sql(&format!(
+            "INSERT INTO notes(id,slug,title,body,tags_json,created_at,updated_at,content_kind,artifact_kind)
+             VALUES({id},{id},{id},{body},'[]',10,{updated},'artifact','document')
+             ON CONFLICT(id) DO UPDATE SET body=excluded.body, updated_at=excluded.updated_at;"
+        ));
+    };
+    let cards = |ids: &[&str], updated: i64| {
+        let cards: Vec<Value> = ids
+            .iter()
+            .map(|id| json!({"id":id,"kind":"document","title":id,"summary":""}))
+            .collect();
+        let blocks = json!([{"id":"user","role":"user","text":"Write it","artifactCards":cards}])
+            .to_string();
+        exec_sql(&format!(
+            "UPDATE sessions SET blocks_json={}, updated_at={updated} WHERE id={};",
+            quote_sql(&blocks),
+            quote_sql(&original)
+        ));
+    };
+    note("desk-note", DOCUMENT_BODY, 20);
+    cards(&["desk-note"], 100);
+
+    let store = Database::new(db);
+    let database = store.clone();
+    let cwd = project.clone();
+    let window = cx.update(|cx| {
+        cx.default_global::<Folders>().0.push(dir);
+        cx.open_window(Default::default(), |window, cx| {
+            cx.new(|cx| Shell::new(database, summaries, cwd, None, window, cx))
+        })
+        .unwrap()
+    });
+    cx.run_until_parked();
+    let manager = window
+        .update(cx, |shell, window, cx| {
+            shell.workspace.right_panel_open = true;
+            let manager = shell.mono_manager();
+            manager.update(cx, |m, cx| m.open("desk-mono", window, cx));
+            manager
+        })
+        .unwrap();
+    cx.run_until_parked();
+    // Opening reads the work once; read it again past the throttle so the
+    // desktop document is listed before the test opens it.
+    cx.update(|cx| {
+        manager.update(cx, |m, cx| {
+            m.expire_work_check();
+            m.refresh_work("desk-mono", cx);
+        })
+    });
+    cx.run_until_parked();
+    window
+        .update(cx, |_, _, cx| {
+            manager.update(cx, |m, cx| {
+                m.surfaces.editor.section = None;
+                assert!(
+                    m.current()
+                        .unwrap()
+                        .documents
+                        .iter()
+                        .any(|d| d.id == "desk-note"),
+                    "the desktop document is listed"
+                );
+                m.card_action(
+                    "desk-mono",
+                    &json!({"type":"document", "documentId":"desk-note"}),
+                    cx,
+                );
+            })
+        })
+        .unwrap();
+    let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+    visual.run_until_parked();
+    visual.refresh().unwrap();
+    let reader = manager.read_with(visual, |m, _| {
+        m.surfaces.docs.markdown["desk-note"].view.clone()
+    });
+    drag_select(visual, &reader, "Select this text.");
+    assert_copy_menu_and_cmd_c(visual, "Select this text.");
+
+    let refresh = |visual: &mut gpui::VisualTestContext| {
+        manager.update(visual, |m, cx| {
+            m.expire_work_check();
+            m.refresh_work("desk-mono", cx);
+        });
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+    };
+    // Another document arrives from the desktop app: this one is untouched.
+    note("other-note", "Something else.", 40);
+    cards(&["desk-note", "other-note"], 200);
+    refresh(visual);
+    assert_eq!(
+        manager.read_with(visual, |m, _| m.current().unwrap().documents.len()),
+        2,
+        "the write landed"
+    );
+    assert_copy_menu_and_cmd_c(visual, "Select this text.");
+    manager.read_with(visual, |m, _| {
+        assert_eq!(
+            m.surfaces.docs.markdown["desk-note"].view.entity_id(),
+            reader.entity_id(),
+            "an unrelated refresh keeps the open reader"
+        );
+    });
+    // A plain chat-side save that changes no document keeps it too.
+    manager.update(visual, |m, cx| m.refresh_cards(cx));
+    visual.run_until_parked();
+    visual.refresh().unwrap();
+    assert_copy_menu_and_cmd_c(visual, "Select this text.");
+
+    // When the document's own text changes, the reader shows the new text.
+    note("desk-note", "# QA note\n\nEdited elsewhere.", 60);
+    cards(&["desk-note", "other-note"], 300);
+    refresh(visual);
+    let edited = manager.read_with(visual, |m, _| {
+        m.surfaces.docs.markdown["desk-note"].view.clone()
+    });
+    assert_ne!(edited.entity_id(), reader.entity_id());
+    assert!(
+        edited
+            .read_with(visual, |view, _| view.prose_key("Edited elsewhere."))
+            .is_some()
+    );
+
+    // Deleted on the desktop: its reader, selection and menu go with it...
+    drag_select(visual, &edited, "Edited elsewhere.");
+    assert_copy_menu_and_cmd_c(visual, "Edited elsewhere.");
+    exec_sql("DELETE FROM notes WHERE id='desk-note';");
+    refresh(visual);
+    manager.read_with(visual, |m, _| {
+        assert!(!m.surfaces.docs.work.documents.contains_key("desk-note"));
+        assert!(
+            !m.surfaces.docs.markdown.contains_key("desk-note"),
+            "the reader is dropped"
+        );
+        // Its page goes back to the Documents list (`forget_document`).
+        assert_eq!(m.surfaces.overview.route, None);
+    });
+    // ...so a note created again under the same id and body starts fresh.
+    let create = |created: i64| {
+        let body = quote_sql("# QA note\n\nEdited elsewhere.");
+        exec_sql(&format!(
+            "INSERT INTO notes(id,slug,title,body,tags_json,created_at,updated_at,content_kind,artifact_kind)
+             VALUES('desk-note','desk-note','desk-note',{body},'[]',{created},{created},'artifact','document');"
+        ));
+    };
+    create(77);
+    refresh(visual);
+    manager.update(visual, |m, cx| {
+        m.card_action(
+            "desk-mono",
+            &json!({"type":"document", "documentId":"desk-note"}),
+            cx,
+        )
+    });
+    visual.run_until_parked();
+    visual.refresh().unwrap();
+    let recreated = manager.read_with(visual, |m, _| {
+        m.surfaces.docs.markdown["desk-note"].view.clone()
+    });
+    assert_ne!(recreated.entity_id(), edited.entity_id());
+    assert!(
+        visual.debug_bounds("selection-copy").is_none(),
+        "the old selection's menu is not revived"
+    );
+
+    // Deleted and created again between two polls: its creation time alone
+    // tells the new note from the old one.
+    drag_select(visual, &recreated, "Edited elsewhere.");
+    assert_copy_menu_and_cmd_c(visual, "Edited elsewhere.");
+    exec_sql("DELETE FROM notes WHERE id='desk-note';");
+    create(88);
+    refresh(visual);
+    let again = manager.read_with(visual, |m, _| {
+        m.surfaces.docs.markdown["desk-note"].view.clone()
+    });
+    assert_ne!(again.entity_id(), recreated.entity_id());
+    assert!(visual.debug_bounds("selection-copy").is_none());
+}
+
+#[gpui::test]
+fn the_activity_reader_belongs_to_its_mono_and_chat(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let s = setup(cx);
+    let handle: gpui::AnyWindowHandle = s.window.into();
+    // Show the current Mono's first turn as its activity, after giving that
+    // turn `reasoning`, and return the reader and the text it shows.
+    let show = |cx: &mut TestAppContext, reasoning: Option<&str>| {
+        handle
+            .update(cx, |_, window, cx| {
+                s.manager.update(cx, |m, cx| {
+                    m.surfaces.editor.section = None;
+                    if let Some(text) = reasoning {
+                        let transcript = m.chat().unwrap().read(cx).transcript().clone();
+                        transcript.update(cx, |t, cx| {
+                            t.patch(
+                                0,
+                                vec![monocode_core::transcript::Row {
+                                    role: monocode_core::transcript::Role::Reasoning,
+                                    text: text.into(),
+                                    first: true,
+                                    sent_at: None,
+                                    action: None,
+                                }],
+                                cx,
+                            )
+                        });
+                    }
+                    m.surfaces.overview.activity_turn = Some(0);
+                    m.surfaces.overview.tab = OverviewTab::Activity;
+                    let mono = m.current().unwrap().clone();
+                    let _ = m.overview_panel(&mono, window, cx);
+                    let activity = m.surfaces.overview.activity.as_ref().unwrap();
+                    (
+                        activity.view.entity_id(),
+                        activity.view.read(cx).history_rows()[0].text.clone(),
+                    )
+                })
+            })
+            .unwrap()
+    };
+    let (alpha, _) = show(cx, Some("Alpha reasoning."));
+    assert_eq!(show(cx, None).0, alpha, "the same turn keeps its reader");
+
+    // Another Mono's turn at the same position is a different turn.
+    handle
+        .update(cx, |_, window, cx| {
+            s.manager
+                .update(cx, |m, cx| m.create(vec![s.project.clone()], window, cx))
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let (beta, text) = show(cx, Some("Beta reasoning."));
+    assert_ne!(beta, alpha, "Mono B does not inherit Mono A's reader");
+    assert_eq!(text, "Beta reasoning.");
+
+    // Back on Mono A, its turn gets a reader of its own again.
+    handle
+        .update(cx, |_, window, cx| {
+            s.manager.update(cx, |m, cx| m.open(&s.id, window, cx))
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let (back, text) = show(cx, None);
+    assert_ne!(back, beta, "Mono A does not inherit Mono B's reader");
+    assert_eq!(text, "Alpha reasoning.");
+}
+
+#[gpui::test]
+fn document_readers_are_bounded_and_dropped_with_their_mono(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let s = setup(cx);
+    let count = super::surfaces::MAX_READERS + 3;
+    let visual = &mut gpui::VisualTestContext::from_window(s.window.into(), cx);
+    for i in 0..count {
+        let id = format!("doc-{i}");
+        s.manager.update(visual, |m, cx| {
+            m.surfaces.editor.section = None;
+            m.roster
+                .get_mut(&s.id)
+                .unwrap()
+                .documents
+                .push(mono::Document {
+                    id: id.clone(),
+                    kind: "markdown".into(),
+                    title: id.clone(),
+                    summary: String::new(),
+                    body: String::new(),
+                    created_at: 1,
+                    updated_at: 1,
+                });
+            locked(&s.store)
+                .unwrap()
+                .save_mono_body(&s.id, &id, &format!("Document {i}."))
+                .unwrap();
+            m.card_action(&s.id, &json!({"type":"document", "documentId": id}), cx);
+        });
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+        s.manager.read_with(visual, |m, _| {
+            assert!(
+                m.surfaces.docs.markdown.contains_key(&id),
+                "the open document has a reader"
+            );
+            assert!(m.surfaces.docs.markdown.len() <= super::surfaces::MAX_READERS);
+        });
+    }
+    // Moving to another Mono lets its readers go.
+    s.manager.update(visual, |m, _| {
+        m.surfaces.editor.section = None;
+        m.surfaces.overview.route = None;
+    });
+    visual.update(|window, cx| {
+        s.manager
+            .update(cx, |m, cx| m.create(vec![s.project.clone()], window, cx))
+    });
+    visual.run_until_parked();
+    s.manager.read_with(visual, |m, _| {
+        assert!(m.surfaces.docs.markdown.is_empty() && m.surfaces.overview.activity.is_none())
+    });
+}
+
+fn linked_file(s: &Setup) -> String {
+    let path = std::path::Path::new(&s.project).join("linked.md");
+    std::fs::write(&path, "# Heading\nsecond line\nthird line\n").unwrap();
+    path.to_string_lossy().into_owned()
+}
+fn opened_file(s: &Setup, cx: &mut TestAppContext) -> Option<(String, std::ops::Range<usize>)> {
+    s.window
+        .update(cx, |shell, _, cx| shell.active_file_for_test(cx))
+        .unwrap()
+}
+fn floating_panel(s: &Setup, cx: &mut TestAppContext) -> gpui::AnyWindowHandle {
+    cx.update(|cx| {
+        s.manager
+            .update(cx, |m, cx| m.open_floating(s.id.clone(), cx))
+    });
+    cx.run_until_parked();
+    cx.update(|cx| s.manager.read(cx).floating.windows[0])
+}
+
+/// A file link dispatched on the floating panel's window, focused or not, is
+/// handed to the workspace window, which opens it at its line and column.
+#[gpui::test]
+fn floating_panel_file_link_opens_in_the_workspace(cx: &mut TestAppContext) {
+    for blurred in [false, true] {
+        let s = setup(cx);
+        let path = linked_file(&s);
+        let floating = floating_panel(&s, cx);
+        assert!(opened_file(&s, cx).is_none());
+        floating
+            .update(cx, |_, w, cx| {
+                if blurred {
+                    w.blur(cx);
+                    assert!(w.focused(cx).is_none());
+                }
+                w.dispatch_action(
+                    Box::new(crate::file_editor::OpenPath(format!("{path}:2:3"))),
+                    cx,
+                );
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            opened_file(&s, cx),
+            Some((path, 12..12)),
+            "blurred: {blurred}"
+        );
+    }
+}
+
+/// A real click on a file link in the floating chat's transcript opens the
+/// file in the workspace window, at the link's line and column.
+#[gpui::test]
+fn clicking_a_transcript_link_in_the_floating_panel_opens_the_file(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    let path = linked_file(&s);
+    let floating = floating_panel(&s, cx);
+    let chat = cx.update(|cx| s.manager.read(cx).roster.chats[&s.id].clone());
+    let transcript = cx.update(|cx| chat.read(cx).transcript().clone());
+    cx.update(|cx| {
+        chat.update(cx, |c, cx| {
+            c.set_has_messages_for_test(true);
+            cx.notify();
+        });
+        transcript.update(cx, |view, cx| {
+            view.patch(
+                0,
+                ["user", "assistant"]
+                    .map(|role| monocode_core::transcript::Row {
+                        role: role.into(),
+                        text: if role == "user" {
+                            "Where are the notes?".to_owned()
+                        } else {
+                            format!("[the note]({path}:2:3)")
+                        },
+                        first: true,
+                        sent_at: None,
+                        action: None,
+                    })
+                    .to_vec(),
+                cx,
+            )
+        })
+    });
+    let visual = &mut gpui::VisualTestContext::from_window(floating, cx);
+    visual.run_until_parked();
+    visual.update(|_, cx| {
+        chat.update(cx, |_, cx| cx.notify());
+        transcript.update(cx, |_, cx| cx.notify());
+    });
+    visual.refresh().unwrap();
+    visual.run_until_parked();
+    let key = transcript
+        .read_with(visual, |view, _| view.prose_key("the note"))
+        .expect("the reply prose row exists");
+    let selector: &'static str = Box::leak(format!("mono-prose-{key}").into_boxed_str());
+    let reply = visual
+        .debug_bounds(selector)
+        .expect("the reply is rendered in the panel");
+    let at = gpui::point(reply.left() + px(12.), reply.center().y);
+    visual.simulate_click(at, Default::default());
+    visual.run_until_parked();
+    assert_eq!(opened_file(&s, cx), Some((path, 12..12)));
+}
+
+/// With no workspace window to hand it to, a file link in the panel does
+/// nothing, and the panel keeps working.
+#[gpui::test]
+fn floating_panel_file_link_without_a_workspace_window_does_nothing(cx: &mut TestAppContext) {
+    for closed in [false, true] {
+        let s = setup(cx);
+        let path = linked_file(&s);
+        let floating = floating_panel(&s, cx);
+        if closed {
+            s.window.update(cx, |_, w, _| w.remove_window()).unwrap();
+        } else {
+            cx.update(|cx| s.manager.update(cx, |m, _| m.parent_window = None));
+        }
+        floating
+            .update(cx, |_, w, cx| {
+                w.dispatch_action(Box::new(crate::file_editor::OpenPath(path.clone())), cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        if !closed {
+            assert!(opened_file(&s, cx).is_none());
+        }
+        cx.update(|cx| assert!(s.manager.read(cx).floating_shows(&s.id, cx)));
+    }
+}
+
+/// A link dispatched in a window that is not a floating panel is not forwarded.
+#[gpui::test]
+fn file_links_outside_floating_panels_are_left_alone(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    let path = linked_file(&s);
+    let floating = floating_panel(&s, cx);
+    // A closed panel must not make other windows look like it.
+    floating.update(cx, |_, w, _| w.remove_window()).unwrap();
+    cx.run_until_parked();
+    let other = cx.update(|cx| {
+        cx.open_window(Default::default(), |_, cx| cx.new(|_| gpui::Empty))
+            .unwrap()
+    });
+    let other: gpui::AnyWindowHandle = other.into();
+    other
+        .update(cx, |_, w, cx| {
+            w.blur(cx);
+            w.dispatch_action(Box::new(crate::file_editor::OpenPath(path.clone())), cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert!(opened_file(&s, cx).is_none());
+}
+
+/// #1141 + #986 + #1405: Mono file links resolve bare filenames from files the
+/// Mono touched inside its assigned projects, and refuse targets outside its
+/// allowed roots without opening a file or dismissing the Mono.
+#[gpui::test]
+fn mono_file_links_resolve_touched_bare_filenames_and_block_outside_roots(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    let outside = ScratchDir::new("mono-unassigned-project");
+    let forbidden = outside.join("secret.rs");
+    std::fs::write(&forbidden, "top secret\n").unwrap();
+    let notes_dir = std::path::Path::new(&s.project).join("docs");
+    std::fs::create_dir_all(&notes_dir).unwrap();
+    let notes = notes_dir.join("NOTES.md");
+    std::fs::write(&notes, "line 1\nsecond line\n").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(
+        &forbidden,
+        std::path::Path::new(&s.project).join("escape.rs"),
+    )
+    .unwrap();
+    cx.update(|cx| cx.default_global::<Folders>().0.push(outside));
+
+    let chat = cx.update(|cx| s.manager.read(cx).roster.chats[&s.id].clone());
+    let transcript = cx.update(|cx| chat.read(cx).transcript().clone());
+    let mut read_notes = monocode_core::tool::ToolCall::new("r1", "Read");
+    read_notes.input = json!({"file_path": notes}).to_string();
+    read_notes.state = monocode_core::tool::ToolState::Completed;
+    let mut read_forbidden = monocode_core::tool::ToolCall::new("r2", "Read");
+    read_forbidden.input = json!({"file_path": forbidden}).to_string();
+    read_forbidden.state = monocode_core::tool::ToolState::Completed;
+    cx.update(|cx| {
+        chat.update(cx, |c, _| c.set_has_messages_for_test(true));
+        transcript.update(cx, |view, cx| {
+            view.patch(
+                0,
+                vec![
+                    monocode_core::transcript::Row {
+                        role: monocode_core::transcript::Role::User,
+                        text: "Check notes".into(),
+                        first: true,
+                        sent_at: None,
+                        action: None,
+                    },
+                    monocode_core::transcript::Row {
+                        role: monocode_core::transcript::Role::Tool,
+                        text: serde_json::to_string(&read_notes).unwrap(),
+                        first: true,
+                        sent_at: None,
+                        action: None,
+                    },
+                    monocode_core::transcript::Row {
+                        role: monocode_core::transcript::Role::Tool,
+                        text: serde_json::to_string(&read_forbidden).unwrap(),
+                        first: true,
+                        sent_at: None,
+                        action: None,
+                    },
+                ],
+                cx,
+            );
+        });
+    });
+
+    // Unauthorized paths dispatched in the main Mono view are blocked without
+    // opening any file or closing the Mono.
+    let blocked_targets = [
+        forbidden.to_string_lossy().into_owned(),
+        "secret.rs".into(),
+        "../secret.rs".into(),
+        "~/should-not-open.txt".into(),
+        #[cfg(unix)]
+        "escape.rs".into(),
+    ];
+    for target in blocked_targets {
+        s.window
+            .update(cx, |_, w, cx| {
+                w.dispatch_action(Box::new(crate::file_editor::OpenPath(target.clone())), cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(
+            opened_file(&s, cx).is_none(),
+            "unauthorized target must not open: {target}"
+        );
+        cx.update(|cx| {
+            let m = s.manager.read(cx);
+            assert!(m.is_active(&s.id), "refusal must keep the Mono active");
+            assert!(
+                m.error.is_some(),
+                "refusal should surface an error for {target}"
+            );
+        });
+    }
+
+    // Bare filename of a file touched inside the Mono's project opens at :line:col!
+    let floating = floating_panel(&s, cx);
+    floating
+        .update(cx, |_, w, cx| {
+            w.dispatch_action(
+                Box::new(crate::file_editor::OpenPath("NOTES.md:2:3".into())),
+                cx,
+            );
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(
+        opened_file(&s, cx),
+        Some((notes.to_string_lossy().into_owned(), 9..9))
+    );
+}
+
+fn queued(id: &str, internal: bool, error: Option<&str>) -> Message {
+    Message {
+        id: id.into(),
+        text: format!("{id} text"),
+        sent_at: None,
+        internal,
+        error: error.map(Into::into),
+        attachments: Vec::new(),
+    }
+}
+
+#[gpui::test]
+fn a_failed_message_waits_without_blocking_the_queue_behind_it(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    s.manager.update(cx, |m, cx| {
+        let chat = m.roster.chats[&s.id].clone();
+        chat.update(cx, |chat, _| {
+            // Fails at startup without launching a real provider.
+            chat.set_test_provider("fixture");
+        });
+        let outbox = &mut m.roster.get_mut(&s.id).unwrap().outbox;
+        outbox.push(queued(
+            "failed-update",
+            true,
+            Some("Saving failed: disk is full"),
+        ));
+        outbox.push(queued("failed-user", false, Some("Delivery failed")));
+        outbox.push(queued("user", false, None));
+        m.roster
+            .persisted_messages
+            .extend(["failed-update", "failed-user", "user"].map(String::from));
+        m.dispatch(&s.id, cx);
+        assert_eq!(
+            m.roster.inflight.get(&s.id).map(|sent| sent.id.as_str()),
+            Some("user"),
+            "the user's message goes out past the failed ones"
+        );
+        let outbox = &m.roster.get(&s.id).unwrap().outbox;
+        assert!(
+            outbox[0].error.is_some() && outbox[1].error.is_some(),
+            "failed messages keep waiting for Retry or Discard"
+        );
+    });
+}
+
+#[gpui::test]
+fn an_unsaved_message_still_holds_back_the_messages_behind_it(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    s.manager.update(cx, |m, cx| {
+        m.roster.chats[&s.id].update(cx, |chat, _| chat.set_test_provider("fixture"));
+        let outbox = &mut m.roster.get_mut(&s.id).unwrap().outbox;
+        outbox.push(queued("failed", true, Some("Delivery failed")));
+        outbox.push(queued("unsaved", false, None));
+        outbox.push(queued("later", false, None));
+        m.roster
+            .persisted_messages
+            .extend(["failed", "later"].map(String::from));
+        m.dispatch(&s.id, cx);
+        assert!(
+            !m.roster.inflight.contains_key(&s.id),
+            "nothing overtakes a message that isn't saved yet"
+        );
+    });
+}
+
+#[gpui::test]
+fn a_turn_that_failed_to_save_keeps_its_reply_out_of_the_error(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    let reply = "The whole reply. ".repeat(400);
+    s.manager.update(cx, |m, cx| {
+        let chat = m.roster.chats[&s.id].clone();
+        chat.update(cx, |chat, cx| {
+            chat.mono_post(
+                monocode_core::transcript::Role::Assistant,
+                reply.clone(),
+                cx,
+            )
+            .unwrap();
+            chat.set_test_busy(false);
+            chat.set_test_status(
+                "database or disk is full · Saving failed: database or disk is full",
+            );
+        });
+        m.roster
+            .inflight
+            .insert(s.id.clone(), queued("completion", true, None));
+        m.chat_changed(&s.id, cx);
+        let outbox = &m.roster.get(&s.id).unwrap().outbox;
+        assert_eq!(
+            outbox.len(),
+            1,
+            "the failed turn waits for Retry or Discard"
+        );
+        assert_eq!(
+            outbox[0].error.as_deref(),
+            Some("database or disk is full · Saving failed: database or disk is full")
+        );
+        assert!(
+            chat.read(cx).mono_rows(cx).iter().any(|row| {
+                row.role == monocode_core::transcript::Role::Assistant
+                    && row.text.contains("The whole reply.")
+            }),
+            "the reply stays in the transcript"
+        );
+    });
+}
+
+#[gpui::test]
+fn a_turn_whose_reply_waits_for_room_to_save_is_not_queued_to_run_again(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    s.manager.update(cx, |m, cx| {
+        m.roster.chats[&s.id].update(cx, |chat, _| {
+            chat.set_test_provider("fixture");
+            chat.set_test_busy(false);
+            chat.set_test_reply_kept_unsaved(true);
+            chat.set_test_status(
+                "Saving failed: database or disk is full · The reply is kept and saves once there's room",
+            );
+        });
+        m.roster
+            .inflight
+            .insert(s.id.clone(), queued("completion", true, None));
+        m.chat_changed(&s.id, cx);
+        assert!(
+            m.roster.get(&s.id).unwrap().outbox.is_empty(),
+            "the turn ran; Retry would run its prompt again"
+        );
+    });
+}
+
+#[gpui::test]
+fn a_retried_message_waits_for_the_running_turn_instead_of_steering_into_it(
+    cx: &mut TestAppContext,
+) {
+    let s = setup(cx);
+    let (send, receive) = std::sync::mpsc::channel();
+    s.manager.update(cx, |m, cx| {
+        m.roster.chats[&s.id].update(cx, |chat, _| chat.set_test_steerable(send));
+        m.roster.get_mut(&s.id).unwrap().outbox.push(queued(
+            "older",
+            false,
+            Some("Delivery failed"),
+        ));
+        m.roster.persisted_messages.insert("older".into());
+        m.queue_changed(&s.id, "older", false, cx);
+        assert!(
+            receive.try_recv().is_err(),
+            "a retried message is not merged into the newer turn"
+        );
+        let outbox = &m.roster.get(&s.id).unwrap().outbox;
+        assert!(outbox[0].id == "older" && outbox[0].error.is_none());
+        // A new message still steers the running turn.
+        m.roster
+            .get_mut(&s.id)
+            .unwrap()
+            .outbox
+            .push(queued("newer", false, None));
+        m.roster.persisted_messages.insert("newer".into());
+        m.dispatch(&s.id, cx);
+        let control = receive.try_recv().unwrap();
+        let monocode_core::agent::Decision::Steer(steer) = control.decision else {
+            panic!("expected a steer");
+        };
+        assert_eq!(steer.id, "newer");
+    });
+}
+
+#[gpui::test]
+fn steering_failures_and_saved_errors_are_cut_to_fit_the_card(cx: &mut TestAppContext) {
+    use crate::conversation::MONO_QUEUE_ERROR_LIMIT;
+    let s = setup(cx);
+    let huge = "x".repeat(1_500_000);
+    s.manager.update(cx, |m, cx| {
+        let mono = m.roster.get_mut(&s.id).unwrap();
+        mono.outbox.push(queued("steered", false, None));
+        // An older build saved whole errors.
+        mono.outbox.push(queued("saved", false, Some(&huge)));
+        m.save(cx);
+        m.roster.chats[&s.id].update(cx, |chat, _| {
+            chat.mono_message_failed("steered".into(), huge.clone())
+        });
+        m.dispatch(&s.id, cx);
+        let error = m.roster.get(&s.id).unwrap().outbox[0]
+            .error
+            .clone()
+            .unwrap();
+        assert_eq!(error.chars().count(), MONO_QUEUE_ERROR_LIMIT);
+    });
+    cx.run_until_parked();
+    let store = s.store.clone();
+    let cwd = s.project.clone();
+    let reopened = cx.update(|cx| {
+        cx.open_window(Default::default(), |window, cx| {
+            cx.new(|cx| Shell::new(store, Vec::new(), cwd, None, window, cx))
+        })
+        .unwrap()
+    });
+    cx.run_until_parked();
+    let manager = reopened
+        .update(cx, |shell, _, _| shell.mono_manager())
+        .unwrap();
+    manager.read_with(cx, |m, _| {
+        let saved = m
+            .roster
+            .get(&s.id)
+            .unwrap()
+            .outbox
+            .iter()
+            .find(|q| q.id == "saved");
+        assert_eq!(
+            saved
+                .and_then(|q| q.error.as_ref())
+                .map(|e| e.chars().count()),
+            Some(MONO_QUEUE_ERROR_LIMIT)
+        );
+    });
+}
+
+#[test]
+fn queue_errors_keep_the_first_line_and_fit_the_card() {
+    use crate::conversation::{MONO_QUEUE_ERROR_LIMIT, mono_short_error};
+    assert_eq!(
+        mono_short_error("disk is full · Saving failed\nThe whole reply"),
+        "disk is full · Saving failed"
+    );
+    assert_eq!(mono_short_error("\n  \nLate reason\nreply"), "Late reason");
+    assert_eq!(mono_short_error(""), "Failed");
+    let long = mono_short_error(&"é".repeat(5_000));
+    assert_eq!(long.chars().count(), MONO_QUEUE_ERROR_LIMIT);
+    assert!(long.ends_with('…'));
+}
+
+#[gpui::test]
+fn a_long_failure_keeps_retry_and_discard_on_screen(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    let handle: gpui::AnyWindowHandle = s.window.into();
+    let error = format!(
+        "database or disk is full · Saving failed: database or disk is full {}\n{}",
+        "detail ".repeat(200),
+        "A long reply line.\n".repeat(400)
+    );
+    handle
+        .update(cx, |_, window, cx| {
+            s.manager.update(cx, |m, cx| {
+                m.dismiss_settings(window, cx);
+                m.roster.get_mut(&s.id).unwrap().outbox.push(queued(
+                    "completion",
+                    true,
+                    Some(&error),
+                ));
+                m.configure_chat(&s.id, cx);
+            });
+        })
+        .unwrap();
+    let visual = &mut gpui::VisualTestContext::from_window(s.window.into(), cx);
+    visual.run_until_parked();
+    visual.refresh().unwrap();
+    let viewport = s
+        .window
+        .update(visual, |_, w, _| w.viewport_size())
+        .unwrap();
+    let card = visual.debug_bounds("mono-internal-queue").unwrap();
+    let header = visual.debug_bounds("mono-internal-queue-header").unwrap();
+    let text = visual.debug_bounds("mono-internal-queue-error").unwrap();
+    assert!(
+        text.size.height <= px(48.),
+        "error text is clamped: {text:?}"
+    );
+    assert!(
+        card.size.height <= px(120.),
+        "the card stays compact: {card:?}"
+    );
+    for button in [
+        "mono-queue-retry-completion",
+        "mono-queue-discard-completion",
+    ] {
+        let bounds = visual.debug_bounds(button).unwrap();
+        assert!(
+            bounds.top() >= px(0.) && bounds.bottom() <= viewport.height,
+            "{button} {bounds:?} in viewport {viewport:?}"
+        );
+        assert!(
+            bounds.top() >= header.top() && bounds.bottom() <= header.bottom(),
+            "{button} sits in the card's header row, above the error"
+        );
+        assert!(bounds.bottom() <= text.top());
+    }
 }

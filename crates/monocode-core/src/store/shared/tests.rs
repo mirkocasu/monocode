@@ -680,17 +680,14 @@ fn a_read_only_store_refuses_every_kind_of_write() {
     assert!(store.title(id, "Renamed").is_err());
     assert!(store.create("codex", "/project").is_err());
     assert!(store
-        .record_contribution(
-            &crate::contributions::Contribution {
-                session: id,
-                kind: crate::contributions::Kind::Commit,
-                reference: "abc".into(),
-                at: 1,
-                additions: 1,
-                deletions: 0,
-            },
-            false
-        )
+        .record_contribution(&crate::contributions::Contribution {
+            session: id,
+            kind: crate::contributions::Kind::Commit,
+            reference: "abc".into(),
+            at: 1,
+            additions: 1,
+            deletions: 0,
+        })
         .is_err());
     assert_eq!(store.setting("kept").unwrap().as_deref(), Some("1"));
 }
@@ -1559,6 +1556,7 @@ fn every_session_key(id: i64) -> Vec<String> {
         keys::side_questions(id),
         keys::visual_discovery(id, "pi", "account"),
         keys::contributions_scanned(id),
+        format!("{}{id}", keys::LEGACY_CONTRIBUTIONS_SCANNED),
         keys::work_stamp(id),
         keys::session_edits(id),
     ]

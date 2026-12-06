@@ -1635,32 +1635,50 @@ impl Monos {
                 let view: AnyElement = if document.kind == "html" && self.covered() {
                     div().into_any_element()
                 } else if document.kind == "html" {
-                    let html = self
-                        .surfaces
-                        .docs
-                        .html
-                        .entry(id.clone())
-                        .or_insert_with(|| {
-                            cx.new(|_| super::html::Html::new(document.body.clone()))
-                        })
-                        .clone();
+                    let html = reader(&mut self.surfaces.docs.html, &document, || {
+                        Some(cx.new(|_| super::html::Html::new(document.body.clone())))
+                    })
+                    .expect("an HTML reader always builds");
                     html.update(cx, |html, _| html.set_interactive(interactive));
                     html.into_any_element()
                 } else if document.kind == "visual" {
                     // The same native dither visual the chat shows, on its own page.
-                    let visual = match self.surfaces.docs.visuals.touch(&id) {
-                        Some(view) => Some(view),
-                        None => serde_json::from_str(&document.body).ok().map(|visual| {
+                    let unchanged =
+                        self.surfaces
+                            .docs
+                            .visual_meta
+                            .get(&id)
+                            .is_some_and(|(created, body)| {
+                                *created == document.created_at && body == &document.body
+                            });
+                    let visual = if unchanged {
+                        self.surfaces.docs.visuals.touch(&id)
+                    } else {
+                        self.surfaces.docs.visuals.remove(&id);
+                        self.surfaces.docs.visual_meta.remove(&id);
+                        None
+                    }
+                    .or_else(|| {
+                        serde_json::from_str(&document.body).ok().map(|visual| {
                             // The page header already titles it.
-                            self.surfaces.docs.visuals.insert(
+                            let view = self.surfaces.docs.visuals.insert(
                                 id.clone(),
                                 std::sync::Arc::new(visual),
                                 Default::default(),
                                 |_, cx| cx.notify(),
                                 cx,
-                            )
-                        }),
-                    };
+                            );
+                            if self.surfaces.docs.visual_meta.len() >= super::surfaces::MAX_READERS
+                            {
+                                self.surfaces.docs.visual_meta.clear();
+                            }
+                            self.surfaces
+                                .docs
+                                .visual_meta
+                                .insert(id.clone(), (document.created_at, document.body.clone()));
+                            view
+                        })
+                    });
                     match visual {
                         Some(view) => div()
                             .id("mono-visual-document")
@@ -1673,20 +1691,13 @@ impl Monos {
                         None => empty("Visual unavailable"),
                     }
                 } else {
-                    self.surfaces
-                        .docs
-                        .markdown
-                        .entry(id.clone())
-                        .or_insert_with(|| {
-                            cx.new(|cx| {
-                                crate::transcript::TranscriptView::document(
-                                    document.body.clone(),
-                                    cx,
-                                )
-                            })
-                        })
-                        .clone()
-                        .into_any_element()
+                    reader(&mut self.surfaces.docs.markdown, &document, || {
+                        Some(cx.new(|cx| {
+                            crate::transcript::TranscriptView::document(document.body.clone(), cx)
+                        }))
+                    })
+                    .expect("a document reader always builds")
+                    .into_any_element()
                 };
                 div()
                     .size_full()
@@ -1759,8 +1770,9 @@ impl Monos {
             hasher.finish()
         };
         let turn = self.surfaces.overview.activity_turn.unwrap();
+        let chat_id = chat.entity_id();
         match &mut self.surfaces.overview.activity {
-            Some(shown) if shown.mono == mono.id && shown.turn == turn => {
+            Some(shown) if shown.mono == mono.id && shown.chat == chat_id && shown.turn == turn => {
                 if shown.key != key {
                     shown.key = key;
                     let rows = steps().cloned().collect::<Vec<_>>();
@@ -1773,6 +1785,7 @@ impl Monos {
                 let rows = steps().cloned().collect::<Vec<_>>();
                 self.surfaces.overview.activity = Some(Activity {
                     mono: mono.id.clone(),
+                    chat: chat_id,
                     turn,
                     key,
                     view: cx.new(|cx| crate::transcript::TranscriptView::activity(rows, cx)),
@@ -2792,4 +2805,37 @@ struct SubsessionChoice {
     model_label: SharedString,
     efforts: Vec<(String, String)>,
     effort_label: SharedString,
+}
+
+/// The open reader for `document`, rebuilt only when its body changed since it
+/// was built or the document was deleted and created again under the same id,
+/// so unrelated refreshes keep the reader's selection and scroll. `None` when
+/// the reader can't be built, which also drops any stale one.
+fn reader<T: 'static>(
+    cache: &mut super::surfaces::Readers<T>,
+    document: &mono::Document,
+    build: impl FnOnce() -> Option<Entity<T>>,
+) -> Option<Entity<T>> {
+    if let Some(reader) = cache.get(&document.id)
+        && reader.created_at == document.created_at
+        && reader.body == document.body
+    {
+        return Some(reader.view.clone());
+    }
+    cache.remove(&document.id);
+    let view = build()?;
+    // Only one document is on screen at a time. Past the cap, let the others
+    // go rather than hold every body (and any HTML webview) for the session.
+    if cache.len() >= super::surfaces::MAX_READERS {
+        cache.clear();
+    }
+    cache.insert(
+        document.id.clone(),
+        super::surfaces::Reader {
+            created_at: document.created_at,
+            body: document.body.clone(),
+            view: view.clone(),
+        },
+    );
+    Some(view)
 }

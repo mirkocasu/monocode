@@ -172,4 +172,115 @@ impl Shell {
             self.toggle_archive(id, cx);
         }
     }
+
+    /// Open a file link (`path[:line[:column]]`) dispatched in the workspace
+    /// window. When a Mono is active, resolves strictly inside that Mono's
+    /// allowed roots (`#1141`) instead of falling back to the open workspace
+    /// project or `$HOME`.
+    pub(crate) fn open_path_link(
+        &mut self,
+        target: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(mono_id) = self
+            .monos
+            .as_ref()
+            .and_then(|monos| monos.read(cx).active_id().map(str::to_owned))
+        {
+            self.open_mono_path_link(&mono_id, target, false, window, cx);
+            return;
+        }
+        let cwd = self.git.read(cx).project().to_owned();
+        let (bases, rows) = self.link_context(&cwd, cx);
+        let touched = crate::link_menu::session_touched_paths(&rows);
+        let (path, location) = if let Some(matched) = monocode_core::files::resolve_touched_file(
+            target,
+            Some(std::path::Path::new(&cwd)),
+            &touched,
+        ) {
+            let (_, location) = crate::file_editor::split_location(target);
+            (matched.to_string_lossy().into_owned(), location)
+        } else {
+            crate::file_editor::file_location(target, &cwd)
+        };
+        let written = std::path::Path::new(&path);
+        if monocode_core::files::remote::is_remote(written) || written.exists() {
+            self.open_path(cwd, path, location, window, cx);
+            return;
+        }
+        // Agents cite files relative to the folder they moved to, or by name.
+        // Look for it among the folders the session mentioned before opening a
+        // missing file.
+        let work = cx
+            .background_executor()
+            .spawn(async move { crate::link_menu::existing_or_located(&path, &bases, &rows) });
+        cx.spawn_in(window, async move |this, cx| {
+            let path = work.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.open_path(cwd, path, location, window, cx)
+            });
+        })
+        .detach();
+    }
+
+    /// Resolve and open a file link from Mono `mono_id` (main workspace view or
+    /// floating panel — `#1405`, `#1141`, `#986`). Runs filesystem checks off
+    /// the UI thread and refuses targets outside the Mono's allowed roots
+    /// without opening a file or dismissing the Mono.
+    pub(crate) fn open_mono_path_link(
+        &mut self,
+        mono_id: &str,
+        target: &str,
+        activate: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((projects, allowed_roots, rows)) = self
+            .monos
+            .as_ref()
+            .and_then(|monos| monos.read(cx).mono_link_context(mono_id, cx))
+        else {
+            return;
+        };
+        let target = target.to_owned();
+        let work = cx.background_executor().spawn(async move {
+            crate::link_menu::resolve_mono_link(&target, &projects, &allowed_roots, &rows)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = work.await;
+            let _ = this.update_in(cx, |this, window, cx| match result {
+                Ok((matched_root, resolved, location)) => {
+                    this.open_path(
+                        matched_root.to_string_lossy().into_owned(),
+                        resolved.to_string_lossy().into_owned(),
+                        location,
+                        window,
+                        cx,
+                    );
+                    if activate {
+                        window.activate_window();
+                        cx.activate(true);
+                    }
+                }
+                Err(error) => {
+                    if let Some(monos) = &this.monos {
+                        monos.update(cx, |monos, cx| monos.set_error(error, cx));
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// The file shown in the active file pane, and its caret, for tests.
+    #[cfg(test)]
+    pub(crate) fn active_file_for_test(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Option<(String, std::ops::Range<usize>)> {
+        let editor = self.active_review(cx)?.read(cx).active_editor()?;
+        let editor = editor.read(cx);
+        Some((editor.path.clone(), editor.input.read(cx).selection_range()))
+    }
 }

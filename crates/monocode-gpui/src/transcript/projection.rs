@@ -65,6 +65,76 @@ pub(crate) fn work_follows(source: &[Row], after: usize, end: usize, internal: b
     })
 }
 
+/// Whether the assistant message at `at` was handed back to the user before
+/// background work kept running — either marked `yielded` on the row itself
+/// (`#888`) or followed before any other prose by a background tool row (`#1147`).
+pub(crate) fn is_yielded_reply(source: &[Row], at: usize, limit: usize) -> bool {
+    let limit = limit.min(source.len());
+    if source
+        .get(at)
+        .is_none_or(|row| row.role != RowRole::Assistant)
+    {
+        return false;
+    }
+    if source[at].is_yielded() {
+        return true;
+    }
+    let mut ix = monocode_core::transcript::message_end(source, at);
+    while ix < limit && source[ix].is_prompt() {
+        ix += 1;
+    }
+    while ix < limit && matches!(source[ix].role, RowRole::Tool | RowRole::Reasoning) {
+        let end = monocode_core::transcript::message_end(source, ix).min(limit);
+        if source[ix].role == RowRole::Tool
+            && source[ix..end]
+                .iter()
+                .any(|r| r.text.contains("background"))
+            && monocode_core::transcript::tool_call(source, ix)
+                .is_some_and(|call| call.is_background())
+        {
+            return true;
+        }
+        ix = end;
+    }
+    false
+}
+
+/// The first visible assistant message outside the folded work trail of
+/// `turn..turn_end`, if any:
+/// 1. If the turn has a visible yielded reply (`#888`, `#1147`), folding stops
+///    at the first such reply so it and everything after it stay outside the fold.
+/// 2. Otherwise, once the turn has settled, folding stops at the first visible
+///    assistant message after the last `Tool` row (`#952`), so Stop-hook
+///    continuations without tools never fold an earlier complete answer away.
+/// 3. While still live with no yielded reply, the latest visible assistant
+///    message leads the tail (replacing earlier progress messages cleanly).
+pub(crate) fn fold_answer(
+    source: &[Row],
+    turn: usize,
+    turn_end: usize,
+    settled: bool,
+    mut visible: impl FnMut(usize) -> bool,
+) -> Option<usize> {
+    if let Some(yielded) = (turn..turn_end).find(|&i| {
+        source[i].role == RowRole::Assistant
+            && source[i].first
+            && is_yielded_reply(source, i, turn_end)
+            && visible(i)
+    }) {
+        return Some(yielded);
+    }
+    if settled
+        && let Some(last_tool) = (turn..turn_end).rfind(|&i| source[i].role == RowRole::Tool)
+        && let Some(first_after_tools) = (last_tool + 1..turn_end)
+            .find(|&i| source[i].role == RowRole::Assistant && source[i].first && visible(i))
+    {
+        return Some(first_after_tools);
+    }
+    (turn..turn_end)
+        .rev()
+        .find(|&i| source[i].role == RowRole::Assistant && source[i].first && visible(i))
+}
+
 /// The turn that `turn` reads under: a steer stays beside the prompt it joined
 /// until the Mono has replied in words, and a completion run continues the
 /// turn it completes.

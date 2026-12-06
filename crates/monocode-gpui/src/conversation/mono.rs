@@ -93,7 +93,51 @@ pub(crate) struct QueueChanged {
 }
 impl EventEmitter<QueueChanged> for Conversation {}
 impl EventEmitter<Submitted> for Conversation {}
+/// The most of a queued message's error the Mono keeps and shows: its first
+/// line, cut to fit. A failure report must never carry a whole reply, nor
+/// grow the queue card past its Retry and Discard buttons.
+pub(crate) const QUEUE_ERROR_LIMIT: usize = 240;
+pub(crate) fn short_error(error: &str) -> String {
+    let line = error
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("Failed");
+    if line.chars().count() <= QUEUE_ERROR_LIMIT {
+        line.into()
+    } else {
+        let cut: String = line.chars().take(QUEUE_ERROR_LIMIT - 1).collect();
+        format!("{}…", cut.trim_end())
+    }
+}
 impl Conversation {
+    pub(crate) fn reply_kept_unsaved(&self) -> bool {
+        self.turn.reply_kept_unsaved()
+    }
+    #[cfg(test)]
+    pub(crate) fn set_test_status(&mut self, status: &str) {
+        self.turn.set_status(status);
+    }
+    #[cfg(test)]
+    pub(crate) fn set_test_provider(&mut self, provider: &str) {
+        self.summary.provider = provider.into();
+    }
+    #[cfg(test)]
+    pub(crate) fn set_test_busy(&mut self, busy: bool) {
+        self.turn.set_busy(busy);
+    }
+    #[cfg(test)]
+    pub(crate) fn set_test_reply_kept_unsaved(&mut self, kept: bool) {
+        self.turn.set_reply_kept_unsaved(kept);
+    }
+    /// A running turn that takes steered messages on `controls`.
+    #[cfg(test)]
+    pub(crate) fn set_test_steerable(&mut self, controls: std::sync::mpsc::Sender<Control>) {
+        self.summary.provider = "codex".into();
+        self.turn.set_busy(true);
+        self.turn.set_controls(controls);
+        self.follow_ups.set_ready(true);
+    }
     /// App launches are saved before installing a view. Reuse the normal durable
     /// draft/queue path instead of submitting an unrecorded seed prompt.
     pub(crate) fn install_app_launch(
@@ -145,6 +189,10 @@ impl Conversation {
     }
     pub(crate) fn mono_external_pending(&self) -> bool {
         self.mono.external.is_some()
+    }
+    #[cfg(test)]
+    pub(crate) fn set_has_messages_for_test(&mut self, has_messages: bool) {
+        self.summary.has_messages = has_messages;
     }
     pub(crate) fn mono_external_send(
         &mut self,
@@ -205,8 +253,18 @@ impl Conversation {
             input.set_rows(input::LINE_HEIGHT, 144., cx);
         });
         let name = mono.label();
+        let link_scope = crate::link_menu::MonoLinkScope {
+            projects: mono
+                .projects
+                .iter()
+                .filter(|p| !p.trim().is_empty())
+                .map(|p| monocode_core::util::env::expand_home(std::path::Path::new(p.trim())))
+                .collect(),
+            allowed_roots: mono.allowed_link_roots(&root),
+        };
         self.transcript.update(cx, |t, _| {
-            t.mono_mode(&mono.mascot, mono.color, &name, crate::monos::cards::CARDS)
+            t.mono_mode(&mono.mascot, mono.color, &name, crate::monos::cards::CARDS);
+            t.set_mono_link_scope(link_scope);
         });
         self.mono.environment = environment;
         self.mono.pending = mono.outbox.clone();
@@ -232,7 +290,7 @@ impl Conversation {
             .map(|m| crate::transcript::PendingMessage {
                 id: m.id.clone(),
                 text: m.text.clone().into(),
-                error: m.error.clone(),
+                error: m.error.as_deref().map(short_error),
                 sent_at: m.sent_at,
                 attachments: m.attachments.iter().map(PathBuf::from).collect(),
             })
@@ -375,6 +433,11 @@ impl Conversation {
             "idle"
         }
     }
+    pub(crate) fn mono_launch_settings(&self) -> Settings {
+        let mut settings = self.settings.clone();
+        settings.model = self.composer.model_cloned();
+        settings
+    }
     pub(crate) fn mono_model(&self) -> Option<String> {
         self.composer.model_cloned()
     }
@@ -474,11 +537,11 @@ impl Conversation {
         self.mono.delivered.insert(id);
         self.sync_mono_pending(cx);
     }
-    pub(super) fn mono_message_failed(&mut self, id: String, error: String) {
+    pub(crate) fn mono_message_failed(&mut self, id: String, error: String) {
         if self.mono.sending.as_ref() == Some(&id) {
             self.mono.sending = None;
         }
-        self.mono.failed.push((id, error));
+        self.mono.failed.push((id, short_error(&error)));
     }
     pub(crate) fn mono_take_failures(&mut self) -> Vec<(String, String)> {
         std::mem::take(&mut self.mono.failed)
@@ -699,6 +762,8 @@ impl Conversation {
                             .map(|message| {
                                 let retry = message.id.clone();
                                 let remove = retry.clone();
+                                let retry_selector = format!("mono-queue-retry-{}", message.id);
+                                let discard_selector = format!("mono-queue-discard-{}", message.id);
                                 div()
                                     .id(SharedString::from(format!("mono-queued-{}", message.id)))
                                     .debug_selector(|| "mono-internal-queue".into())
@@ -716,59 +781,90 @@ impl Conversation {
                                             .bg(content(0.04))
                                             .text_size(px(13.))
                                             .text_color(content(0.6))
-                                            .child(if message.internal {
-                                                "Completion update".into()
-                                            } else {
-                                                message.text.clone()
-                                            })
+                                            // Title and buttons share the first row, so no
+                                            // length of error can push the buttons away.
                                             .child(
                                                 div()
+                                                    .debug_selector(|| {
+                                                        "mono-internal-queue-header".into()
+                                                    })
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .child(
+                                                        div().flex_1().min_w_0().truncate().child(
+                                                            if message.internal {
+                                                                SharedString::from(
+                                                                    "Completion update",
+                                                                )
+                                                            } else {
+                                                                message.text.clone().into()
+                                                            },
+                                                        ),
+                                                    )
+                                                    .when(message.error.is_some(), |d| {
+                                                        d.child(
+                                                            div()
+                                                                .flex_none()
+                                                                .flex()
+                                                                .gap_2()
+                                                                .child(
+                                                                    icon_button(
+                                                                        "mono-queue-retry",
+                                                                        "Retry queued message",
+                                                                        "refresh-cw",
+                                                                    )
+                                                                    .debug_selector(move || {
+                                                                        retry_selector.clone()
+                                                                    })
+                                                                    .on_click(cx.listener(
+                                                                        move |_, _, _, cx| {
+                                                                            cx.emit(QueueChanged {
+                                                                                id: retry.clone(),
+                                                                                remove: false,
+                                                                            })
+                                                                        },
+                                                                    )),
+                                                                )
+                                                                .child(
+                                                                    icon_button(
+                                                                        "mono-queue-discard",
+                                                                        "Discard queued message",
+                                                                        "close",
+                                                                    )
+                                                                    .debug_selector(move || {
+                                                                        discard_selector.clone()
+                                                                    })
+                                                                    .on_click(cx.listener(
+                                                                        move |_, _, _, cx| {
+                                                                            cx.emit(QueueChanged {
+                                                                                id: remove.clone(),
+                                                                                remove: true,
+                                                                            })
+                                                                        },
+                                                                    )),
+                                                                ),
+                                                        )
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .debug_selector(|| {
+                                                        "mono-internal-queue-error".into()
+                                                    })
                                                     .text_size(px(11.))
+                                                    .line_height(px(16.))
+                                                    .max_h(px(48.))
+                                                    .overflow_hidden()
                                                     .text_color(content(0.4))
                                                     .child(
                                                         message
                                                             .error
-                                                            .clone()
+                                                            .as_deref()
+                                                            .map(short_error)
                                                             .unwrap_or_else(|| "Pending".into()),
                                                     ),
-                                            )
-                                            .when(message.error.is_some(), |d| {
-                                                d.child(
-                                                    div()
-                                                        .flex()
-                                                        .gap_2()
-                                                        .child(
-                                                            icon_button(
-                                                                "mono-queue-retry",
-                                                                "Retry queued message",
-                                                                "refresh-cw",
-                                                            )
-                                                            .on_click(cx.listener(
-                                                                move |_, _, _, cx| {
-                                                                    cx.emit(QueueChanged {
-                                                                        id: retry.clone(),
-                                                                        remove: false,
-                                                                    })
-                                                                },
-                                                            )),
-                                                        )
-                                                        .child(
-                                                            icon_button(
-                                                                "mono-queue-discard",
-                                                                "Discard queued message",
-                                                                "close",
-                                                            )
-                                                            .on_click(cx.listener(
-                                                                move |_, _, _, cx| {
-                                                                    cx.emit(QueueChanged {
-                                                                        id: remove.clone(),
-                                                                        remove: true,
-                                                                    })
-                                                                },
-                                                            )),
-                                                        ),
-                                                )
-                                            }),
+                                            ),
                                     )
                             }),
                     )

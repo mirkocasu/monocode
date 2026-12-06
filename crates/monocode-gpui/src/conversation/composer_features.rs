@@ -358,6 +358,11 @@ impl Conversation {
             monocode_core::util::text::limit(&format!("{}\n{}", self.turn.status(), text), 12_000),
         )
     }
+    /// `external_outcome` without the reply: for a caller that keeps the
+    /// transcript itself and only needs whether the turn succeeded, and why not.
+    pub(crate) fn external_status(&self) -> (bool, String) {
+        (self.is_ready(), self.turn.status().to_owned())
+    }
     pub(crate) fn ready_for_external(&self, cx: &gpui::App) -> bool {
         !self.blocked_by(
             &[

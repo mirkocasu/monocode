@@ -17,11 +17,12 @@ pub const OPERATOR_RECEIPT: &str = "operator-app-receipt:";
 pub const APP_LAUNCH: &str = "operator-app-launch:";
 pub const SIDE_QUESTIONS: &str = "btw:";
 pub const VISUAL_DISCOVERY: &str = "visual-discovery:";
-pub const CONTRIBUTIONS_SCANNED: &str = "contributions-scanned:";
+pub const CONTRIBUTIONS_SCANNED: &str = crate::contributions::SCANNED;
+pub const LEGACY_CONTRIBUTIONS_SCANNED: &str = "contributions-scanned:";
 pub const SESSION_EDITS: &str = "session-edits:";
 
 /// Each is `<prefix><session>` alone, or `<prefix><session>:<rest>`.
-pub(super) const OWNED: [&str; 15] = [
+pub(super) const OWNED: [&str; 16] = [
     AGENT,
     FOLLOW_UP,
     REMOTE_AGENT,
@@ -35,6 +36,7 @@ pub(super) const OWNED: [&str; 15] = [
     SIDE_QUESTIONS,
     VISUAL_DISCOVERY,
     CONTRIBUTIONS_SCANNED,
+    LEGACY_CONTRIBUTIONS_SCANNED,
     WORK_STAMP,
     SESSION_EDITS,
 ];

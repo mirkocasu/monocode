@@ -49,6 +49,9 @@ pub(crate) struct Update {
     pub(crate) questions_resolved: Vec<String>,
     pub(crate) handoff: Option<Option<Handoff>>,
     pub(crate) status: String,
+    /// The turn succeeded, but its rows wait for a later save (see
+    /// `persistence::Unsaved`); a retry must not run it again.
+    pub(crate) kept_unsaved: bool,
     /// Set on the turn's last update.
     pub(crate) end: Option<End>,
 }
@@ -121,6 +124,7 @@ impl Update {
             questions_resolved,
             handoff,
             status,
+            kept_unsaved,
             end,
         } = next;
         // A patch overwrites its rows and leaves the ones after it, so held rows
@@ -167,6 +171,7 @@ impl Update {
         self.questions_resolved.extend(questions_resolved);
         self.handoff = handoff.or(self.handoff.take());
         self.status = status;
+        self.kept_unsaved |= kept_unsaved;
         self.end = end.or(self.end);
         None
     }
