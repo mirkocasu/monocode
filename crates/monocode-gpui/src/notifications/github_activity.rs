@@ -283,8 +283,8 @@ impl GithubActivity {
         cx.notify();
     }
     #[cfg(test)]
-    pub(crate) fn pause_fetch_for_test(&mut self) {
-        self.checking = true;
+    pub(crate) fn is_checking(&self) -> bool {
+        self.checking
     }
     pub(crate) fn restore_seen(&mut self, seen: HashMap<i64, i64>, cx: &mut Context<Self>) {
         for (id, at) in seen {
@@ -320,7 +320,7 @@ impl GithubActivity {
         }
     }
     pub(crate) fn poll(&mut self, sessions: Vec<Session>, cx: &mut Context<Self>) {
-        if self.checking {
+        if self.checking || (!sessions.is_empty() && !crate::outside::live(cx)) {
             return;
         }
         self.checking = true;
@@ -676,5 +676,33 @@ mod tests {
             cx.run_until_parked();
         }
         assert_eq!(changes.get(), 1, "the first answer is the baseline");
+    }
+
+    #[gpui::test]
+    fn poll_skips_external_fetch_without_live_outside(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext as _;
+        let feed = cx.new(|_| GithubActivity::new(HashMap::new()));
+        let changes = std::rc::Rc::new(std::cell::Cell::new(0));
+        let count = changes.clone();
+        let _events = cx.update(|cx| {
+            cx.subscribe(&feed, move |_, event: &GithubActivityEvent, _| {
+                if matches!(event, GithubActivityEvent::Changed) {
+                    count.set(count.get() + 1);
+                }
+            })
+        });
+        feed.update(cx, |feed, cx| {
+            feed.poll(vec![session_with(false, "org/repo", "pr", 5)], cx);
+            assert!(
+                !feed.checking,
+                "linked GitHub fetch must not start outside live mode"
+            );
+        });
+        cx.run_until_parked();
+        feed.read_with(cx, |feed, _| {
+            assert!(!feed.checking);
+            assert!(!feed.answered);
+        });
+        assert_eq!(changes.get(), 0);
     }
 }
