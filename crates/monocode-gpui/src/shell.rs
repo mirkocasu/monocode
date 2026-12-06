@@ -2,6 +2,7 @@ mod accounts;
 mod actions;
 mod app_commands;
 mod app_views;
+mod archive_undo;
 mod automation_runs;
 mod classic_surfaces;
 mod github_star;
@@ -143,7 +144,14 @@ pub(crate) fn bind_keys(cx: &mut App) {
     session_groups::bind(cx);
     session_folders::bind(cx);
     let context = Some("Workspace");
+    let modifier = if cfg!(target_os = "macos") {
+        "cmd"
+    } else {
+        "ctrl"
+    };
     cx.bind_keys([
+        // Text fields take Undo first; it reaches the shell only when they pass.
+        KeyBinding::new(&format!("{modifier}-z"), input::Undo, context),
         KeyBinding::new("escape", DismissMenu, context),
         KeyBinding::new("tab", FocusNext, context),
         KeyBinding::new("shift-tab", FocusPrevious, context),
@@ -335,6 +343,7 @@ pub(crate) struct Shell {
     quick: crate::quick_composer::Controller,
     archiving: HashSet<i64>,
     archive_shortcut_held: bool,
+    archive_undo: Option<archive_undo::ArchiveUndo>,
     /// Editors offered by a project's "Open in editor"; `None` while scanning.
     external_editors: Option<Vec<monocode_core::external_editor::ExternalEditor>>,
     groups: HashMap<String, monocode_core::session_groups::Groups>,
@@ -662,6 +671,7 @@ impl Shell {
             quick: Default::default(),
             archiving: HashSet::new(),
             archive_shortcut_held: false,
+            archive_undo: None,
             external_editors: None,
             groups,
             reminders,
@@ -1142,6 +1152,10 @@ impl Shell {
         else {
             return;
         };
+        self.set_archived(id, archived, false, cx);
+    }
+    /// `reopen` brings the thread back into a tab once it is unarchived.
+    fn set_archived(&mut self, id: i64, archived: bool, reopen: bool, cx: &mut Context<Self>) {
         if !self.archiving.insert(id) {
             return;
         }
@@ -1180,12 +1194,16 @@ impl Shell {
                         {
                             this.ensure_linked_polling(cx);
                         }
-                        if archived && this.workspace.tab_of(id).is_some() {
+                        let had_tab = this.workspace.tab_of(id).is_some();
+                        if archived && had_tab {
                             this.close_pane(id, window, cx);
+                        } else if reopen {
+                            this.open(id, window, cx);
                         } else {
                             this.invalidate_chrome(cx);
                             cx.notify();
                         }
+                        this.remember_archive(id, archived, had_tab, window, cx);
                     }
                     Err(error) => {
                         this.finish_linked_cleanup(id, false, cx);
@@ -4057,6 +4075,9 @@ impl Shell {
             .on_action(cx.listener(|this, _: &ArchiveSession, window, cx| {
                 this.archive_active_session(window, cx)
             }))
+            .on_action(
+                cx.listener(|this, _: &input::Undo, window, cx| this.undo_archive(window, cx)),
+            )
             .on_action(
                 cx.listener(|this, open: &crate::image_lightbox::Open, window, cx| {
                     let view = cx.new(|cx| {

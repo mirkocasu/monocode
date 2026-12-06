@@ -10,11 +10,7 @@ impl Shell {
         if self.archive_shortcut_held {
             return;
         }
-        if self.workspace_covered(cx)
-            || self.overlay_open(cx)
-            || self.review_focused
-            || self.dock_focused(window, cx).is_some()
-        {
+        if self.session_shortcut_blocked(window, cx) {
             cx.propagate();
             return;
         }
@@ -32,6 +28,14 @@ impl Shell {
         }
         self.archive_shortcut_held = true;
         self.toggle_archive(id, cx);
+    }
+
+    /// An overlay, another view or a focused side surface owns the keyboard.
+    pub(super) fn session_shortcut_blocked(&self, window: &Window, cx: &gpui::App) -> bool {
+        self.workspace_covered(cx)
+            || self.overlay_open(cx)
+            || self.review_focused
+            || self.dock_focused(window, cx).is_some()
     }
 }
 
