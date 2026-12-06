@@ -1039,4 +1039,125 @@ mod tests {
             })
             .unwrap();
     }
+
+    #[gpui::test]
+    fn pre_upgrade_git_action_turns_keep_their_icon_and_card_while_new_typed_ones_do_not(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|_| TranscriptView::new())
+            })
+            .unwrap()
+        });
+
+        // Every legacy pill action saved before `monocodeAction` existed recovers its action.
+        for action in GitAction::EVERY {
+            let snapshot = serde_json::json!({
+                "session": {
+                    "blocks": [
+                        {
+                            "id": "legacy-prompt",
+                            "role": "user",
+                            "text": action.message(),
+                            "sentAt": 100
+                        }
+                    ]
+                }
+            });
+            let (history, _) =
+                monocode_core::store::Store::project_remote_history(&snapshot).unwrap();
+            assert_eq!(
+                GitAction::of_row(&history.rows[0]),
+                Some(action),
+                "legacy {} prompt must keep its icon",
+                action.id()
+            );
+        }
+
+        // End-to-end: a pre-upgrade Commit turn renders both its prompt action and git card.
+        let legacy_snapshot = serde_json::json!({
+            "session": {
+                "blocks": [
+                    {
+                        "id": "legacy-user",
+                        "role": "user",
+                        "text": GitAction::Commit.message(),
+                        "sentAt": 100
+                    },
+                    {
+                        "id": "legacy-tool",
+                        "role": "tool",
+                        "text": "git commit -m \"Fix bug\"",
+                        "tool": {
+                            "callId": "call-1",
+                            "kind": "execute",
+                            "nativeName": "Bash",
+                            "nativeInput": "{\"command\":\"git commit -m \\\"Fix bug\\\"\"}",
+                            "title": "git commit -m \"Fix bug\"",
+                            "detail": "[main abc1234] Fix bug\n 1 file changed, 2 insertions(+)\n",
+                            "status": "completed"
+                        }
+                    },
+                    {
+                        "id": "legacy-answer",
+                        "role": "assistant",
+                        "text": "Committed `abc1234`."
+                    }
+                ]
+            }
+        });
+        let (legacy_history, _) =
+            monocode_core::store::Store::project_remote_history(&legacy_snapshot).unwrap();
+        window
+            .update(cx, |view, _, cx| {
+                view.patch(0, legacy_history.rows, cx);
+            })
+            .unwrap();
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+        window
+            .update(visual, |view, _, _| {
+                assert_eq!(GitAction::of_row(&view.source[0]), Some(GitAction::Commit));
+                let shown = cards(view);
+                assert_eq!(shown.len(), 1, "legacy pill turn restores its git card");
+                assert_eq!(shown[0].report.commits[0].hash, "abc1234");
+            })
+            .unwrap();
+        assert!(visual.debug_bounds("git-card-2").is_some());
+
+        // A newly saved typed message with the same text stays an ordinary turn after reload.
+        let store = monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap();
+        let session = store.create("codex", "/repo").unwrap();
+        let typed_rows = vec![
+            row("user", GitAction::Commit.message().into()),
+            row(
+                "tool",
+                bash(
+                    "git commit -m \"Fix bug\"",
+                    "[main abc1234] Fix bug\n 1 file changed, 2 insertions(+)\n",
+                    ToolState::Completed,
+                ),
+            ),
+            row("assistant", "Committed `abc1234`.".into()),
+        ];
+        store.write_rows(session.id, 0, &typed_rows).unwrap();
+        let reopened = store.open_conversation(session.id, false).unwrap();
+        window
+            .update(visual, |view, _, cx| {
+                view.patch(0, reopened.transcript.rows, cx);
+            })
+            .unwrap();
+        visual.run_until_parked();
+        window
+            .update(visual, |view, _, _| {
+                assert_eq!(GitAction::of_row(&view.source[0]), None);
+                assert!(
+                    cards(view).is_empty(),
+                    "newly saved typed text stays an ordinary turn after reload"
+                );
+            })
+            .unwrap();
+    }
 }

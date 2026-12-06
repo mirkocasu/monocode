@@ -233,6 +233,16 @@ fn desktop_agent(run: &AgentRun) -> Value {
         }).collect::<Vec<_>>()
     })
 }
+/// Legacy commit-pill prompts saved before `monocodeAction` existed.
+fn legacy_git_action(text: &str) -> Option<&'static str> {
+    match text.trim() {
+        "Stage your changes" => Some("stage"),
+        "Commit your changes" => Some("commit"),
+        "Commit and push your changes" => Some("commit-push"),
+        "Push your commits" => Some("push"),
+        _ => None,
+    }
+}
 fn project_content(block: &Value) -> Result<Vec<Row>, String> {
     if block["draft"] == true || (block["internal"] == true && block["role"] != "user") {
         return Ok(Vec::new());
@@ -290,7 +300,11 @@ fn project_content(block: &Value) -> Result<Vec<Row>, String> {
         .as_u64()
         .or(block["startedAt"].as_u64())
         .or(block["monoHabit"]["at"].as_u64());
-    t.rows[0].action = block["monocodeAction"].as_str().map(str::to_owned);
+    t.rows[0].action = match block.get("monocodeAction") {
+        Some(value) => value.as_str().map(str::to_owned),
+        None if t.rows[0].role == Role::User => legacy_git_action(text).map(str::to_owned),
+        None => None,
+    };
     Ok(t.rows)
 }
 fn metadata_row(role: Role, value: &Value) -> Row {
@@ -542,8 +556,18 @@ fn update(old: Option<&Value>, rows: &[Row]) -> Result<Value, String> {
         if let Some(at) = rows[0].sent_at {
             block["sentAt"] = json!(at);
         }
-        if let Some(action) = &rows[0].action {
+    }
+    if let Some(action) = &rows[0].action {
+        if old.is_none() || old.and_then(|old| old["monocodeAction"].as_str()) != Some(action) {
             block["monocodeAction"] = json!(action);
+        }
+    } else if *role == Role::User && legacy_git_action(&text).is_some() {
+        // Explicit null keeps a newly typed prompt that matches a legacy pill
+        // label from being mistaken for a pre-upgrade pill turn on reload.
+        block["monocodeAction"] = Value::Null;
+    } else if old.is_some_and(|old| old.get("monocodeAction").is_some()) {
+        if let Some(object) = block.as_object_mut() {
+            object.remove("monocodeAction");
         }
     }
     Ok(block)
@@ -906,13 +930,51 @@ mod card_tests {
         prompt.begin_prompt(Role::User, Some(5), "Commit your changes");
         prompt.rows[0].action = Some("commit".into());
         prompt.begin_prompt(Role::User, Some(6), "Commit your changes");
+        prompt.begin_prompt(Role::User, Some(7), "Check the build");
         let saved = merge(&[], 0, &prompt.rows).unwrap();
         assert_eq!(saved[0]["monocodeAction"], "commit");
-        assert!(saved[1].get("monocodeAction").is_none());
+        assert_eq!(saved[1].get("monocodeAction"), Some(&Value::Null));
+        assert!(saved[2].get("monocodeAction").is_none());
         let reloaded = project(&saved).unwrap();
         assert_eq!(reloaded, prompt.rows);
         assert_eq!(reloaded[0].action.as_deref(), Some("commit"));
         assert_eq!(reloaded[1].action, None, "typed text is never an action");
+        assert_eq!(reloaded[2].action, None);
+    }
+    #[test]
+    fn legacy_git_action_blocks_without_monocode_action_recover_their_action_on_load() {
+        for (text, expected) in [
+            ("Stage your changes", "stage"),
+            ("Commit your changes", "commit"),
+            ("Commit and push your changes", "commit-push"),
+            ("Push your commits", "push"),
+            ("  Commit your changes\n", "commit"),
+        ] {
+            let legacy = json!({"id":"legacy","role":"user","text":text,"sentAt":10});
+            let rows = project(std::slice::from_ref(&legacy)).unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(
+                rows[0].action.as_deref(),
+                Some(expected),
+                "legacy prompt {text:?} should recover {expected}"
+            );
+            assert_eq!(
+                merge(std::slice::from_ref(&legacy), 0, &rows).unwrap(),
+                [legacy],
+                "legacy block stays untouched when unchanged"
+            );
+        }
+
+        // Non-user blocks and internal Mono prompts never infer a pill action.
+        for block in [
+            json!({"id":"a","role":"assistant","text":"Commit your changes"}),
+            json!({"id":"m","role":"user","internal":true,"text":"Commit your changes"}),
+            json!({"id":"i","role":"system","text":"Commit your changes","interjection":{"customType":"custom"}}),
+            json!({"id":"t","role":"user","text":"Commit your changes","monocodeAction":null}),
+        ] {
+            let rows = project(std::slice::from_ref(&block)).unwrap();
+            assert_eq!(rows[0].action, None, "unexpected action for {block}");
+        }
     }
     #[test]
     fn new_native_cards_keep_their_identity_and_reload_as_cards() {
