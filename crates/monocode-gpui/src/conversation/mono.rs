@@ -375,6 +375,11 @@ impl Conversation {
             "idle"
         }
     }
+    pub(crate) fn mono_launch_settings(&self) -> Settings {
+        let mut settings = self.settings.clone();
+        settings.model = self.composer.model_cloned();
+        settings
+    }
     pub(crate) fn mono_model(&self) -> Option<String> {
         self.composer.model_cloned()
     }

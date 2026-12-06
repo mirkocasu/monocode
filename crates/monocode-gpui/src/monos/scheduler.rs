@@ -1923,7 +1923,7 @@ impl Monos {
         // A chat that isn't loaded yet still has its settings in the store.
         let live = self.roster.chats.get(id).map(|v| {
             let v = v.read(cx);
-            (v.summary().provider.clone(), v.settings().clone())
+            (v.summary().provider.clone(), v.mono_launch_settings())
         });
         let default_provider = self
             .prefs
