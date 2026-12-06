@@ -641,6 +641,26 @@ fn merged_pull_request_cards_are_not_polled(cx: &mut TestAppContext) {
     });
 }
 
+fn isolated_git(args: &[&str]) -> std::process::Command {
+    let mut command = std::process::Command::new("git");
+    command
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args(args);
+    command
+}
+
+#[test]
+fn mono_git_test_isolates_git_config() {
+    let command = isolated_git(&["init", "-q", "."]);
+    let envs: HashMap<_, _> = command
+        .get_envs()
+        .filter_map(|(k, v)| Some((k.to_str()?, v?.to_str()?)))
+        .collect();
+    assert_eq!(envs.get("GIT_CONFIG_GLOBAL"), Some(&"/dev/null"));
+    assert_eq!(envs.get("GIT_CONFIG_NOSYSTEM"), Some(&"1"));
+}
+
 #[gpui::test]
 fn closing_the_details_panel_stops_watching_git(cx: &mut TestAppContext) {
     for still in [false, true] {
@@ -650,10 +670,7 @@ fn closing_the_details_panel_stops_watching_git(cx: &mut TestAppContext) {
 }
 fn details_panel_stops_watching_git(cx: &mut TestAppContext) {
     let s = setup(cx);
-    let init = std::process::Command::new("git")
-        .args(["init", "-q", &s.project])
-        .status()
-        .unwrap();
+    let init = isolated_git(&["init", "-q", &s.project]).status().unwrap();
     assert!(init.success());
     let visual = &mut gpui::VisualTestContext::from_window(s.window.into(), cx);
     s.manager
@@ -836,6 +853,102 @@ fn expired_app_receipts_are_deleted_on_the_first_tick_and_then_daily(cx: &mut Te
     cx.run_until_parked();
     assert_eq!(stored("second"), None);
     assert_eq!(stored("live"), Some(live));
+}
+
+#[gpui::test]
+fn monos_tick_idles_without_monos_and_wakes_when_one_is_added(cx: &mut TestAppContext) {
+    let dir = ScratchDir::new("native-monos-idle-tick");
+    let project = dir.to_string_lossy().to_string();
+    let store = Database::new(Store::open(&dir.join("native.sqlite")).unwrap());
+    cx.update(|cx| cx.default_global::<Folders>().0.push(dir));
+    let db = store.clone();
+    let cwd = project.clone();
+    let window = cx.update(|cx| {
+        cx.open_window(Default::default(), |window, cx| {
+            cx.new(|cx| Shell::new(db, Vec::new(), cwd, None, window, cx))
+        })
+        .unwrap()
+    });
+    cx.run_until_parked();
+    let manager = window
+        .update(cx, |shell, _, _| shell.mono_manager())
+        .unwrap();
+
+    // First 10s tick sweeps receipts, skips habit scheduling, and parks idle.
+    cx.executor().advance_clock(Duration::from_secs(10));
+    cx.run_until_parked();
+    manager.read_with(cx, |m, _| {
+        assert_eq!(m.scheduler.ticks, 1);
+        assert_eq!(m.scheduler.schedule_passes, 0);
+        assert!(m.scheduler.tick_idle);
+    });
+
+    // No further wakeups occur while no Monos exist.
+    cx.executor().advance_clock(Duration::from_secs(60));
+    cx.run_until_parked();
+    manager.read_with(cx, |m, _| {
+        assert_eq!(m.scheduler.ticks, 1);
+        assert_eq!(m.scheduler.schedule_passes, 0);
+    });
+
+    // Direct check_habits with an empty roster also spawns no scheduling pass.
+    manager.update(cx, |m, cx| {
+        m.check_habits(monocode_core::time::now_ms(), cx)
+    });
+    cx.run_until_parked();
+    manager.read_with(cx, |m, _| {
+        assert_eq!(m.scheduler.schedule_passes, 0);
+        assert!(!m.scheduler.scheduling);
+    });
+
+    // Adding a Mono wakes the tick job and resumes periodic scheduling.
+    let handle: gpui::AnyWindowHandle = window.into();
+    handle
+        .update(cx, |_, w, cx| {
+            manager.update(cx, |m, cx| m.create(vec![project.clone()], w, cx))
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let after_create = manager.read_with(cx, |m, _| {
+        assert!(!m.scheduler.tick_idle);
+        assert!(m.scheduler.ticks >= 2);
+        assert!(m.scheduler.schedule_passes >= 1);
+        m.scheduler.ticks
+    });
+    cx.executor().advance_clock(Duration::from_secs(10));
+    cx.run_until_parked();
+    manager.read_with(cx, |m, _| {
+        assert!(m.scheduler.ticks > after_create);
+    });
+
+    // Turning Monos off parks the tick again until re-enabled.
+    let off = crate::settings::Preferences::from(monocode_core::prefs_schema::Preferences {
+        monos: false,
+        ..Default::default()
+    });
+    manager.update(cx, |m, cx| m.set_preferences(off, cx));
+    cx.executor().advance_clock(Duration::from_secs(10));
+    cx.run_until_parked();
+    let after_off = manager.read_with(cx, |m, _| {
+        assert!(m.scheduler.tick_idle);
+        m.scheduler.ticks
+    });
+    cx.executor().advance_clock(Duration::from_secs(60));
+    cx.run_until_parked();
+    manager.read_with(cx, |m, _| {
+        assert_eq!(m.scheduler.ticks, after_off);
+    });
+
+    let on = crate::settings::Preferences::from(monocode_core::prefs_schema::Preferences {
+        monos: true,
+        ..Default::default()
+    });
+    manager.update(cx, |m, cx| m.set_preferences(on, cx));
+    cx.run_until_parked();
+    manager.read_with(cx, |m, _| {
+        assert!(!m.scheduler.tick_idle);
+        assert!(m.scheduler.ticks > after_off);
+    });
 }
 
 #[gpui::test]

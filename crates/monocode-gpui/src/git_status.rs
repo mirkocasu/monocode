@@ -456,7 +456,7 @@ impl ProjectGit {
                 // A slow or unavailable checkout keeps its last snapshot, and
                 // never takes another checkout's.
                 if this.project == project {
-                    this.read(carried, result, cx);
+                    this.read(carried, sync, result, cx);
                 }
                 if std::mem::take(&mut this.pending) {
                     this.reload(cx);
@@ -474,6 +474,7 @@ impl ProjectGit {
     fn read(
         &mut self,
         carried: Touched,
+        sync: bool,
         result: Result<(DiffIndex, Option<Versions>), String>,
         cx: &mut Context<Self>,
     ) {
@@ -482,6 +483,7 @@ impl ProjectGit {
             Err(error) => {
                 // What the failed read was meant to report is still owed.
                 self.touched.merge(carried);
+                self.sync_due |= sync;
                 if self.error.as_deref() != Some(error.as_str()) {
                     self.error = Some(error);
                     cx.notify();
@@ -610,7 +612,9 @@ pub(crate) mod tests {
         index: DiffIndex,
         cx: &mut gpui::TestAppContext,
     ) {
-        git.update(cx, |git, cx| git.read(touched, Ok((index, None)), cx));
+        git.update(cx, |git, cx| {
+            git.read(touched, false, Ok((index, None)), cx)
+        });
     }
     fn on_branch(branch: &str, files: usize) -> DiffIndex {
         DiffIndex {
@@ -663,7 +667,12 @@ pub(crate) mod tests {
         let (git, events) = settled("/work/failing", cx);
         git.update(cx, |git, cx| {
             git.index = None;
-            git.read(Touched::default(), Err("host unreachable".into()), cx);
+            git.read(
+                Touched::default(),
+                false,
+                Err("host unreachable".into()),
+                cx,
+            );
             assert_eq!(git.error(), Some("host unreachable"));
             assert!(git.index.is_none());
         });
@@ -975,6 +984,82 @@ pub(crate) mod tests {
             "without a watch nothing says a ref moved, so every read asks"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    fn a_failed_read_keeps_the_pending_upstream_sync(cx: &mut gpui::TestAppContext) {
+        let dir = crate::shell::scratch_dir::ScratchDir::new("git-failed-sync");
+        let (repo, origin) = (dir.join("repo"), dir.join("origin"));
+        std::fs::create_dir_all(&repo).unwrap();
+        let run = |cwd: &std::path::Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+                .args([
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "init.defaultBranch=main",
+                ])
+                .args(args)
+                .current_dir(cwd)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run(&dir, &["init", "--bare", "origin"]);
+        run(&repo, &["init"]);
+        std::fs::write(repo.join("a.txt"), "base\n").unwrap();
+        run(&repo, &["add", "."]);
+        run(&repo, &["commit", "-m", "base"]);
+        run(
+            &repo,
+            &["remote", "add", "origin", &origin.to_string_lossy()],
+        );
+        run(&repo, &["push", "-u", "origin", "main"]);
+
+        let upstream = |git: &gpui::Entity<ProjectGit>, cx: &mut gpui::TestAppContext| {
+            git.read_with(cx, |git, _| git.index.as_ref().unwrap().upstream.clone())
+        };
+        let (git, _) = settled(&repo.to_string_lossy(), cx);
+        watch_stand_in(&git, cx);
+        assert_eq!(upstream(&git, cx).as_deref(), Some("origin/main"));
+
+        // Upstream changes while a sync-owing read fails; the next watched
+        // content settle must still re-read upstream instead of reusing the
+        // remembered snapshot.
+        run(&repo, &["branch", "--unset-upstream"]);
+        git.update(cx, |git, cx| {
+            git.sync_due = true;
+            let carried = std::mem::take(&mut git.touched);
+            let sync = git.wants_sync(carried);
+            git.sync_due = false;
+            assert!(sync);
+            git.read(carried, sync, Err("transient git error".into()), cx);
+            assert!(git.wants_sync(Touched::default()));
+        });
+
+        std::fs::write(repo.join("a.txt"), "edited\n").unwrap();
+        git.update(cx, |git, cx| {
+            git.changed(
+                Touched {
+                    content: true,
+                    ..Default::default()
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            upstream(&git, cx),
+            None,
+            "the owed upstream sync runs on the next watched read"
+        );
     }
 
     struct Window {

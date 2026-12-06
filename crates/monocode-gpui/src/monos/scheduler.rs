@@ -72,6 +72,12 @@ pub(super) struct State {
     /// unfinished. Only that first pass may: later, a claimed habit is one
     /// this app or the desktop app sharing habits.json is running.
     pub(super) recovered: bool,
+    pub(super) tick_job: Option<crate::schedule::JobId>,
+    pub(super) tick_idle: bool,
+    #[cfg(test)]
+    pub(super) ticks: usize,
+    #[cfg(test)]
+    pub(super) schedule_passes: usize,
 }
 
 /// What a worker needs to decide whether a Mono's heartbeat is due.
@@ -1631,16 +1637,39 @@ impl Monos {
         });
         self.surface(work, cx);
     }
-    pub(super) fn tick(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn needs_tick(&self) -> bool {
+        self.prefs.monos
+            && (!self.roster.data.monos.is_empty()
+                || !self.scheduler.running.is_empty()
+                || self.scheduler.active_run.is_some()
+                || self.scheduler.finishing > 0
+                || self.scheduler.beat_ready.is_some())
+    }
+    pub(super) fn wake_tick(&mut self, cx: &mut Context<Self>) {
+        if self.scheduler.tick_idle && self.needs_tick() {
+            self.scheduler.tick_idle = false;
+            if let Some(job) = self.scheduler.tick_job {
+                crate::schedule::wake(job, cx);
+            }
+        }
+    }
+    pub(super) fn tick(&mut self, cx: &mut Context<Self>) -> crate::schedule::Next {
+        #[cfg(test)]
+        {
+            self.scheduler.ticks += 1;
+        }
+        self.scheduler.tick_idle = false;
         self.sweep_receipts(cx);
-        if !self.prefs.monos {
-            return;
+        if !self.needs_tick() {
+            self.scheduler.tick_idle = true;
+            return crate::schedule::Next::Idle;
         }
         let now = now_ms();
         self.check_habits(now, cx);
         if self.clock_labels_moved(now) {
             cx.notify();
         }
+        crate::schedule::Next::Every
     }
     /// Whether a label that counts time could read differently than when the
     /// clock last redrew: a run's duration counts seconds, every other one
@@ -1716,8 +1745,6 @@ impl Monos {
         {
             return;
         }
-        self.scheduler.scheduling = true;
-        let root = self.root.clone();
         let ids: Vec<_> = self
             .roster
             .data
@@ -1725,6 +1752,16 @@ impl Monos {
             .iter()
             .map(|m| m.id.clone())
             .collect();
+        if ids.is_empty() {
+            self.heartbeat(now, cx);
+            return;
+        }
+        #[cfg(test)]
+        {
+            self.scheduler.schedule_passes += 1;
+        }
+        self.scheduler.scheduling = true;
+        let root = self.root.clone();
         let recover = !self.scheduler.recovered;
         let work = cx.background_executor().spawn(async move {
             for id in ids {

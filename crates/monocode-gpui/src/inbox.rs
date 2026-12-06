@@ -63,11 +63,51 @@ pub(crate) enum Event {
     },
 }
 
+#[derive(Default, Clone, Copy)]
+struct PreloadEdits {
+    source: bool,
+    filters: bool,
+    list_width: bool,
+}
+
 #[derive(Default)]
 struct SaveState {
+    loaded: bool,
     dirty: bool,
+    edited: PreloadEdits,
     timer: Option<gpui::Task<()>>,
     in_flight: Option<async_channel::Receiver<()>>,
+}
+
+/// Applies edits made before the stored view state finished loading onto the
+/// loaded state so neither side clobbers the other.
+fn merge_loaded_state(
+    mut loaded: ViewState,
+    current: &ViewState,
+    edited: PreloadEdits,
+    projects: &[PathBuf],
+    cwd: &Path,
+) -> ViewState {
+    if edited.source {
+        loaded.source = current.source;
+    }
+    if edited.filters {
+        loaded.filters = current.filters.clone();
+        loaded.hidden_linear_teams = current.hidden_linear_teams.clone();
+        loaded.hidden_jira_projects = current.hidden_jira_projects.clone();
+    } else {
+        loaded.scope_to(projects, cwd);
+    }
+    if edited.list_width {
+        loaded.list_width = current.list_width;
+    }
+    loaded.seen.seeded |= current.seen.seeded;
+    loaded.seen.pruned_through = loaded.seen.pruned_through.max(current.seen.pruned_through);
+    for (key, &at) in &current.seen.items {
+        let entry = loaded.seen.items.entry(key.clone()).or_default();
+        *entry = (*entry).max(at);
+    }
+    loaded
 }
 
 pub(crate) struct Inbox {
@@ -123,16 +163,19 @@ impl Inbox {
         cx.spawn(async move |this, cx| {
             let loaded = loaded_state.await;
             let _ = this.update(cx, |this, cx| {
-                if !this.save.dirty {
-                    this.list.state = loaded;
-                    let cwd = this.service.cwd.clone();
-                    this.list.state.scope_to(&this.projects, &cwd);
-                } else {
-                    for (key, seen) in loaded.seen.items {
-                        this.list.state.seen.items.entry(key).or_insert(seen);
-                    }
-                }
+                this.save.loaded = true;
+                let edited = std::mem::take(&mut this.save.edited);
+                this.list.state = merge_loaded_state(
+                    loaded,
+                    &this.list.state,
+                    edited,
+                    &this.projects,
+                    &this.service.cwd,
+                );
                 this.recount_unread(cx);
+                if this.save.dirty {
+                    this.save(cx);
+                }
                 if poll {
                     this.refresh_on_open(cx);
                 }
@@ -164,17 +207,37 @@ impl Inbox {
                 let in_flight = this.save.in_flight.take();
                 let pending = this.save.dirty.then(|| {
                     this.save.dirty = false;
-                    (this.list.state.clone(), this.store.clone())
+                    (
+                        this.save.loaded,
+                        this.save.edited,
+                        this.projects.clone(),
+                        this.service.cwd.clone(),
+                        this.list.state.clone(),
+                        this.store.clone(),
+                    )
                 });
                 let bg = cx.background_executor().clone();
                 async move {
                     if let Some(in_flight) = in_flight {
                         let _ = in_flight.recv().await;
                     }
-                    if let Some((state, store)) = pending {
+                    if let Some((loaded, edited, projects, cwd, state, store)) = pending {
                         store.flush_writes().await;
                         bg.spawn(async move {
-                            let _ = locked(&store).and_then(|db| state.save(&db));
+                            let _ = locked(&store).and_then(|db| {
+                                let state = if loaded {
+                                    state
+                                } else {
+                                    merge_loaded_state(
+                                        ViewState::load(&db),
+                                        &state,
+                                        edited,
+                                        &projects,
+                                        &cwd,
+                                    )
+                                };
+                                state.save(&db)
+                            });
                         })
                         .await;
                     }
@@ -384,7 +447,7 @@ impl Inbox {
     /// every selection, and a write waits for the store, which workers share.
     fn save(&mut self, cx: &mut Context<Self>) {
         self.save.dirty = true;
-        if self.save.timer.is_some() || self.save.in_flight.is_some() {
+        if !self.save.loaded || self.save.timer.is_some() || self.save.in_flight.is_some() {
             return;
         }
         self.save.timer = Some(cx.spawn(async move |this, cx| {
@@ -469,6 +532,9 @@ impl gpui::Render for Inbox {
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
                     if this.list.resize_start.take().is_some() {
+                        if !this.save.loaded {
+                            this.save.edited.list_width = true;
+                        }
                         this.save(cx);
                         cx.notify();
                     }
@@ -478,6 +544,9 @@ impl gpui::Render for Inbox {
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
                     if this.list.resize_start.take().is_some() {
+                        if !this.save.loaded {
+                            this.save.edited.list_width = true;
+                        }
                         this.save(cx);
                         cx.notify();
                     }
@@ -919,6 +988,84 @@ mod tests {
             .unwrap()
             .expect("latest state written after in-flight save");
         let state: ViewState = serde_json::from_str(&saved).unwrap();
+        assert_eq!(state.seen.items.len(), 2);
+    }
+
+    #[gpui::test]
+    fn changes_before_stored_state_loads_preserve_saved_view_state(cx: &mut TestAppContext) {
+        let store = monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap();
+        let mut stored = ViewState {
+            source: Provider::Linear,
+            hidden_linear_teams: vec!["ops".into()],
+            hidden_jira_projects: vec!["ENG".into()],
+            list_width: 360.,
+            ..Default::default()
+        };
+        stored.filters.assigned_to_me = true;
+        stored.seen.seeded = true;
+        stored.seen.mark(&item("github", 1, "2026-01-01T00:00:00Z"));
+        stored.save(&store).unwrap();
+
+        let store = Database::new(store);
+        let shared = store.clone();
+        let proj_a = PathBuf::from("/private/tmp/inbox-r1-16-a");
+        let proj_b = PathBuf::from("/private/tmp/inbox-r1-16-b");
+        let window = cx.update(|cx| {
+            let proj_a = proj_a.clone();
+            let proj_b = proj_b.clone();
+            cx.open_window(Default::default(), |window, cx| {
+                cx.new(|cx| {
+                    Inbox::new(
+                        store,
+                        cx.new(|_| InboxService::default()),
+                        vec![proj_a.clone(), proj_b],
+                        proj_a,
+                        window,
+                        cx,
+                    )
+                })
+            })
+            .unwrap()
+        });
+        // Trigger saves before the background ViewState::load returns.
+        window
+            .update(cx, |inbox, _, cx| {
+                assert!(!inbox.save.loaded);
+                // Keep the list fetch queued instead of reaching real providers.
+                inbox.list.loading = true;
+                inbox.set_context(vec![proj_a.clone(), proj_b.clone()], proj_b.clone(), cx);
+                inbox.mark_seen(&item("github", 2, "2026-01-02T00:00:00Z"), cx);
+                assert!(
+                    inbox.save.timer.is_none(),
+                    "saves wait until the stored state has loaded"
+                );
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.executor().advance_clock(SAVE_DELAY);
+        cx.run_until_parked();
+        window
+            .update(cx, |inbox, _, _| {
+                assert_eq!(
+                    inbox.list.state.filters.hidden_projects,
+                    vec![proj_a.to_string_lossy().into_owned()],
+                    "the switched cwd scope stays applied in memory"
+                );
+            })
+            .unwrap();
+        let saved = shared
+            .lock()
+            .unwrap()
+            .setting("native-inbox-state")
+            .unwrap()
+            .expect("merged state saved after load");
+        let state: ViewState = serde_json::from_str(&saved).unwrap();
+        assert_eq!(state.source, Provider::Linear);
+        assert!(state.filters.assigned_to_me);
+        assert_eq!(state.hidden_linear_teams, vec!["ops"]);
+        assert_eq!(state.hidden_jira_projects, vec!["ENG"]);
+        assert_eq!(state.list_width, 360.);
+        assert!(state.seen.seeded);
         assert_eq!(state.seen.items.len(), 2);
     }
 

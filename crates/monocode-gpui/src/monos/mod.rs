@@ -430,15 +430,12 @@ impl Monos {
             }));
         }
         // Habits run on schedule, hidden or not.
-        crate::schedule::every(
+        this.scheduler.tick_job = Some(crate::schedule::every(
             cx,
             Duration::from_secs(10),
             crate::schedule::Rule::Always,
-            |this: &mut Self, _, cx| {
-                this.tick(cx);
-                crate::schedule::Next::Every
-            },
-        );
+            |this: &mut Self, _, cx| this.tick(cx),
+        ));
         if this.prefs.monos
             && let Some(id) = active.filter(|id| this.roster.get(id).is_some())
         {
@@ -474,6 +471,8 @@ impl Monos {
         self.prefs = prefs;
         if was && !self.prefs.monos {
             self.roster.active = None;
+        } else if !was && self.prefs.monos {
+            self.wake_tick(cx);
         }
         if icon != self.prefs.mono_menu_bar_icon {
             self.sync_status(cx);
@@ -646,6 +645,7 @@ impl Monos {
         .detach();
     }
     fn changed(&mut self, cx: &mut Context<Self>) {
+        self.wake_tick(cx);
         self.announce(Changed::Roster, cx);
     }
     fn announce(&mut self, change: Changed, cx: &mut Context<Self>) {
