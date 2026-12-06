@@ -530,6 +530,14 @@ impl Monos {
             .update(cx, |view, cx| view.set_original_chrome(original, cx));
         cx.notify();
     }
+    /// A floating panel can show a chat while the workspace stays inactive.
+    pub(crate) fn floating_shows_session(&self, id: i64, cx: &App) -> bool {
+        self.roster.data.monos.iter().any(|mono| {
+            self.open_chat(&mono.id)
+                .is_some_and(|chat| chat.read(cx).summary().id == id)
+                && self.floating_shows(&mono.id, cx)
+        })
+    }
     /// The session the details panel shows as a page, if any.
     pub(crate) fn routed_session(&self) -> Option<i64> {
         match self.surfaces.overview.route {

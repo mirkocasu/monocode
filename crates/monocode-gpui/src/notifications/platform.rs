@@ -43,6 +43,10 @@ pub fn clicks_received() -> async_channel::Receiver<Target> {
     async_channel::unbounded().1
 }
 #[cfg(not(target_os = "macos"))]
+pub fn request_badge_authorization() -> Option<async_channel::Receiver<Permission>> {
+    None
+}
+#[cfg(not(target_os = "macos"))]
 pub fn set_dock_badge(_: usize) {}
 #[cfg(not(target_os = "macos"))]
 pub fn dismiss(_: &str) {}

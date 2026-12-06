@@ -1155,6 +1155,9 @@ impl Shell {
                             });
                         }
                         this.refresh_session_mark(id, cx);
+                        // Archiving hides the session without a render here, and
+                        // the badge would keep counting it until the next event.
+                        this.reconcile_dock_badge(cx);
                         if archived {
                             this.finish_linked_cleanup(id, true, cx);
                         } else if this
@@ -1430,6 +1433,7 @@ impl Shell {
         let full = self.right_panel_width();
         let to = if open { full } else { 0. };
         self.workspace.right_panel_open = open;
+        self.reconcile_dock_badge(cx);
         if !open && let Some(monos) = &self.monos {
             monos.update(cx, |monos, cx| monos.pause_changes(cx));
         }
@@ -1949,6 +1953,7 @@ impl Shell {
         self.update_chat_visibility(cx);
         self.update_usage_provider(cx);
         self.sync_right_panel(cx);
+        self.reconcile_dock_badge(cx);
         self.invalidate_chrome(cx);
         self.save(cx);
     }
