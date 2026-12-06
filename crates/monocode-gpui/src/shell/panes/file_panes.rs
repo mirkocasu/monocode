@@ -366,11 +366,12 @@ mod tests {
         let folder = ScratchDir::new("mono-file-link");
         let path = folder.join("README.md").to_string_lossy().into_owned();
         std::fs::write(&path, "# Heading\nsecond line\nthird line\n").unwrap();
+        let project = folder.to_string_lossy().into_owned();
         window
             .update(cx, |shell, w, cx| {
                 shell
                     .mono_manager()
-                    .update(cx, |m, cx| m.create(Vec::new(), w, cx));
+                    .update(cx, |m, cx| m.create(vec![project], w, cx));
             })
             .unwrap();
         cx.run_until_parked();
