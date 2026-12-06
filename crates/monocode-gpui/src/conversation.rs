@@ -2297,7 +2297,11 @@ impl Conversation {
                             .disabled(self.is_remote())
                             .icon("cursor-magic")
                             .icon_color(crate::ui::tinted(SKY_300, 0.8))
-                            .description("Give this thread access to MonoCode"),
+                            .description(if self.operator_enabled_in_thread() {
+                                "Operator is on for this thread"
+                            } else {
+                                "Give this thread access to MonoCode"
+                            }),
                         MenuAction::new("orchestrator", "Orchestrator")
                             .disabled(self.is_remote())
                             .icon("share")
@@ -2313,6 +2317,10 @@ impl Conversation {
                     .map(|action| {
                         let checked = match input::Command::from_name(&action.id) {
                             Some(input::Command::Draft) => self.draft_active(cx),
+                            Some(input::Command::Operator) => {
+                                self.turn_mode() == Some(input::Command::Operator)
+                                    || self.operator_enabled_in_thread()
+                            }
                             Some(mode) => self.turn_mode() == Some(mode),
                             None => false,
                         };
@@ -2679,6 +2687,7 @@ impl Conversation {
                                             }),
                                     ),
                             )
+                            .children(self.operator_pill())
                             .child(pills)
                             .child(self.action(has_value, window, cx)),
                     )
@@ -4620,6 +4629,61 @@ mod menu_tests {
                     Some("Opus (Custom)"),
                     "transcript identity must use the matched alias catalog display name"
                 );
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn operator_pill_and_add_menu_stay_active_after_first_turn(cx: &mut TestAppContext) {
+        let window = conversation(cx);
+        window
+            .update(cx, |view, window, cx| {
+                let operator_action = |view: &Conversation, window: &mut Window, cx: &mut Context<Conversation>| {
+                    let mut events = Vec::new();
+                    let (_, items, _, _) = view.menu_items(ComposerMenu::Add, &mut events, window, cx);
+                    items
+                        .into_iter()
+                        .find_map(|item| match item {
+                            MenuItem::Action(a) if a.id.as_ref() == "operator" => Some(a),
+                            _ => None,
+                        })
+                        .expect("operator action in + menu")
+                };
+                assert!(view.operator_pill().is_none());
+                assert!(!operator_action(view, window, cx).checked);
+
+                // Submit a turn with /operator; settings.operator clears while
+                // settings.operator_enabled stays true for the rest of the thread.
+                view.summary.provider = "fixture".into();
+                view.turn.set_loaded(true);
+                view.composer
+                    .input()
+                    .update(cx, |i, cx| i.set_text("check sessions".into(), cx));
+                view.toggle_mode(input::Command::Operator, cx);
+                view.send(cx);
+                assert!(!view.settings.operator);
+                assert!(view.settings.operator_enabled);
+                assert!(view.operator_pill().is_some());
+
+                let item = operator_action(view, window, cx);
+                assert!(item.checked, "+ menu must keep Operator checked");
+                assert_eq!(
+                    item.description.as_deref(),
+                    Some("Operator is on for this thread")
+                );
+
+                // Toggling Operator again does nothing once enabled for the thread.
+                view.toggle_mode(input::Command::Operator, cx);
+                assert!(view.settings.operator_enabled);
+                assert!(!view.settings.operator);
+                assert!(view.composer.input().read(cx).text().is_empty());
+
+                // Remote sessions never show the persistent Operator pill or checked state.
+                view.summary.cwd = "remote://devbox/repo".into();
+                assert!(view.operator_pill().is_none());
+                let remote_item = operator_action(view, window, cx);
+                assert!(remote_item.disabled);
+                assert!(!remote_item.checked);
             })
             .unwrap();
     }

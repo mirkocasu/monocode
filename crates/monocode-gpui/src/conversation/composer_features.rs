@@ -61,6 +61,37 @@ impl Conversation {
     ) {
         self.composer.set_app_environment(environment);
     }
+    /// Whether Operator access is permanently on for this local thread.
+    pub(super) fn operator_enabled_in_thread(&self) -> bool {
+        !self.is_remote() && self.settings.operator_enabled
+    }
+    /// Persistent non-interactive pill shown once `/operator` has run in this thread.
+    pub(super) fn operator_pill(&self) -> Option<AnyElement> {
+        if !self.operator_enabled_in_thread() {
+            return None;
+        }
+        let color = input::Command::Operator.color();
+        Some(
+            div()
+                .id("composer-operator-pill")
+                .debug_selector(|| "composer-operator-pill".into())
+                .role(Role::Status)
+                .aria_label("Operator is on for this thread")
+                .flex_shrink_0()
+                .h(px(26.))
+                .px(px(8.))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .bg(color.opacity(0.12))
+                .text_size(px(12.))
+                .text_color(color)
+                .child(icon(input::Command::Operator.icon(), 13.).text_color(color))
+                .child("Operator")
+                .into_any_element(),
+        )
+    }
     /// The mode the next turn runs in.
     pub(super) fn turn_mode(&self) -> Option<input::Command> {
         turn_mode(&self.settings)
@@ -112,6 +143,12 @@ impl Conversation {
             self.turn
                 .set_status("This mode is not available on remote projects.");
             cx.notify();
+            return;
+        }
+        if mode == input::Command::Operator
+            && self.operator_enabled_in_thread()
+            && self.mode() != Some(input::Command::Operator)
+        {
             return;
         }
         let selected = (self.mode() != Some(mode)).then_some(mode);
