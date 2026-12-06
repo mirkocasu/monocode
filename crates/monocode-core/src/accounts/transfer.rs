@@ -11,7 +11,11 @@ pub(super) fn transfer(from: &Profile, to: &Profile, kind: Kind, id: &str) -> Re
         Kind::Codex => transfer_codex,
         _ => return Err("Native transcript transfer is not supported for this provider".into()),
     };
-    let from = from.home(kind)?;
+    let from = if kind == Kind::Claude && from.id == super::DEFAULT {
+        super::legacy_claude_config_dir(Some(id)).map_or_else(|| from.home(kind), Ok)?
+    } else {
+        from.home(kind)?
+    };
     let to = to.home(kind)?;
     if same_path(&from, &to) {
         return Ok(());

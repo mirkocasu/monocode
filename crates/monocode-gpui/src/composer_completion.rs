@@ -957,7 +957,10 @@ impl Completion {
                         Choice {
                             label: skill.name.trim_start_matches('/').into(),
                             detail: if skill.description.is_empty() {
-                                format!("{} · {}", skill.scope, skill.source)
+                                match skill.origin {
+                                    Some(origin) => format!("{} · {}", skill.source, origin),
+                                    None => format!("{} · {}", skill.scope, skill.source),
+                                }
                             } else {
                                 skill.description.clone()
                             },
@@ -1374,6 +1377,7 @@ mod tests {
                 path: "/fake/review/SKILL.md".into(),
                 scope: "user".into(),
                 source: "claude".into(),
+                origin: None,
             }],
             commands: vec![command("fake-command")],
             ..Default::default()
@@ -1429,6 +1433,7 @@ mod tests {
                         path: format!("/skills/{name}/SKILL.md"),
                         scope: "project".into(),
                         source: "codex".into(),
+                        origin: None,
                     })
                     .collect();
                 view.input
@@ -1640,6 +1645,7 @@ mod tests {
                     path: "/skills/commit/SKILL.md".into(),
                     scope: "project".into(),
                     source: "claude".into(),
+                    origin: None,
                 }];
                 assert!(view.has_user_command("Commit"));
                 assert!(!view.has_user_command("stage"));
@@ -1929,5 +1935,48 @@ mod tests {
             })
             .unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    fn slash_picker_labels_plugin_and_synced_skills_by_origin(cx: &mut TestAppContext) {
+        let window = window(cx);
+        window
+            .update(cx, |view, _, cx| {
+                view.skills = vec![
+                    DiscoveredSkill {
+                        name: "eng:open-pr".into(),
+                        description: String::new(),
+                        path: "/home/test/.claude/plugins/synced/org_u/eng/skills/open-pr/SKILL.md"
+                            .into(),
+                        scope: "user".into(),
+                        source: "claude".into(),
+                        origin: Some("plugin"),
+                    },
+                    DiscoveredSkill {
+                        name: "anthropic-skills:pdf".into(),
+                        description: String::new(),
+                        path: "/home/test/.claude/skills/synced/org_u/pdf/SKILL.md".into(),
+                        scope: "user".into(),
+                        source: "claude".into(),
+                        origin: Some("synced"),
+                    },
+                ];
+                view.input
+                    .update(cx, |input, cx| input.set_text("/".into(), cx));
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, _| {
+                let detail = |insertion: &str| {
+                    view.choices
+                        .iter()
+                        .find(|choice| choice.insertion == insertion)
+                        .map(|choice| choice.detail.as_str())
+                };
+                assert_eq!(detail("/eng:open-pr"), Some("claude · plugin"));
+                assert_eq!(detail("/anthropic-skills:pdf"), Some("claude · synced"));
+            })
+            .unwrap();
     }
 }

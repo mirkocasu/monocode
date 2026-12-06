@@ -9,6 +9,8 @@ use crate::provider::Kind;
 use crate::util::env::{expand_home, home, xdg_config_home};
 
 mod edit;
+mod login;
+pub use login::{preview_auth_url, start_login, LoginEvent, LoginSession};
 
 /// A tool whose MCP servers Monocode lists and adds. Claude Desktop keeps a
 /// config file but has no CLI, so it is not a provider [`Kind`].
@@ -161,13 +163,12 @@ impl Accounts {
         }
     }
 
-    /// Claude keeps `.claude.json` in its config folder when one is set, and
-    /// in the home folder otherwise.
-    fn claude_json(&self, home: &Path, config_dir: Option<PathBuf>) -> Result<PathBuf, String> {
+    /// Claude keeps `.claude.json` in its profile folder for named accounts,
+    /// and in the home folder for the default account.
+    fn claude_json(&self, home: &Path) -> Result<PathBuf, String> {
         Ok(self
             .claude
             .directory(Kind::Claude)?
-            .or(config_dir)
             .unwrap_or_else(|| home.to_path_buf())
             .join(".claude.json"))
     }
@@ -603,12 +604,9 @@ pub struct McpConnection {
 /// provider reads for it and for `accounts`.
 pub fn discover(cwd: &str, accounts: &Accounts) -> Result<Vec<McpConnection>, String> {
     let home = home().ok_or("Home directory not found")?;
-    let claude_config_dir = std::env::var_os("CLAUDE_CONFIG_DIR")
-        .filter(|dir| !dir.is_empty())
-        .map(PathBuf::from);
     let opencode_config = std::env::var_os("OPENCODE_CONFIG").map(PathBuf::from);
     Ok(discover_in(&Locations {
-        claude_json: accounts.claude_json(&home, claude_config_dir)?,
+        claude_json: accounts.claude_json(&home)?,
         codex_home: accounts.codex.home(Kind::Codex)?,
         desktop_config: claude_desktop_config(&home),
         opencode_user_dir: opencode_user_dir()?,
@@ -1010,23 +1008,9 @@ fn mcp_key_values(
     Ok(args)
 }
 
-/// Sign in to a remote server through `provider`'s CLI.
+/// Sign in to a remote server through `provider`'s CLI (under a PTY on Unix).
 pub fn login(cwd: &str, accounts: &Accounts, provider: Provider, name: &str) -> Result<(), String> {
-    if name.trim().is_empty() || name.chars().any(char::is_control) {
-        return Err("Invalid MCP server name".into());
-    }
-    let action = match provider {
-        Provider::OpenCode => "auth",
-        _ => "login",
-    };
-    run_cli(
-        provider,
-        accounts,
-        vec!["mcp".into(), action.into(), name.into()],
-        cwd,
-        Duration::from_secs(180),
-    )
-    .map(drop)
+    login::login_blocking(cwd, accounts, provider, name)
 }
 
 pub fn remove(
@@ -1543,17 +1527,11 @@ mod tests {
         };
         let profile = root.path().join("provider-accounts/claude/work");
         assert_eq!(
-            accounts.claude_json(&home, None).unwrap(),
+            accounts.claude_json(&home).unwrap(),
             profile.join(".claude.json")
         );
         assert_eq!(
-            Accounts::default()
-                .claude_json(&home, Some(root.path().join("cfg")))
-                .unwrap(),
-            root.path().join("cfg/.claude.json")
-        );
-        assert_eq!(
-            Accounts::default().claude_json(&home, None).unwrap(),
+            Accounts::default().claude_json(&home).unwrap(),
             home.join(".claude.json")
         );
 

@@ -289,6 +289,15 @@ pub(super) fn recoverable_codex_resume(error: &str) -> bool {
         .any(|part| message.contains(part))
 }
 
+/// Claude reports an unknown `--resume` target on stderr and exits before
+/// initializing. Spotting it lets a turn recover once as a fresh session
+/// instead of wedging permanently.
+pub(super) fn recoverable_claude_resume(stderr: &str) -> bool {
+    stderr
+        .to_ascii_lowercase()
+        .contains("no conversation found")
+}
+
 pub(super) fn claude_session_id() -> String {
     let mut bytes = rand::random::<[u8; 16]>();
     bytes[6] = (bytes[6] & 0x0f) | 0x40;

@@ -323,43 +323,47 @@ for line in sys.stdin:
 }
 
 #[test]
-fn claude_entrypoint_label_is_opt_in_for_every_profile() {
+fn claude_entrypoint_label_is_opt_in_and_nested_markers_are_scrubbed() {
     let root = tempfile::tempdir().unwrap();
-    let label = |on: bool, profile: &Profile| {
+    let check = |on: bool, profile: &Profile| {
         let mut command = Command::new("provider");
-        command.env("CLAUDE_CODE_ENTRYPOINT", "sdk-cli");
+        command
+            .env("CLAUDECODE", "1")
+            .env("CLAUDE_CODE_SSE_PORT", "12345")
+            .env("CLAUDE_CODE_ENTRYPOINT", "cli");
         profile
-            .apply_labelled(Kind::Claude, &mut command, on)
+            .apply_labelled(Kind::Claude, &mut command, on, None)
             .unwrap();
         let env: HashMap<_, _> = command.get_envs().collect();
+        assert_eq!(env[std::ffi::OsStr::new("CLAUDECODE")], None);
+        assert_eq!(env[std::ffi::OsStr::new("CLAUDE_CODE_SSE_PORT")], None);
         env[std::ffi::OsStr::new("CLAUDE_CODE_ENTRYPOINT")].map(|v| v.to_owned())
     };
     for profile in [Profile::default(), Profile::new("work-1", root.path())] {
-        assert_eq!(label(true, &profile), Some("monocode".into()));
-        assert_eq!(label(false, &profile), Some("sdk-cli".into()));
+        assert_eq!(check(true, &profile), Some("monocode".into()));
+        assert_eq!(check(false, &profile), None);
     }
 }
 
 #[test]
-fn profile_layout_honours_non_empty_env_overrides_and_attaches_root_only_for_profiles() {
+fn profile_layout_isolates_default_claude_honours_codex_home_and_attaches_root_only_for_profiles() {
     let root = Path::new("/data");
     let home = Path::new("/home/user");
     let default = Profile::default();
 
     assert_eq!(
-        default
-            .claude_json_with(|_| Some("".into()), || Some(home.into()))
-            .unwrap(),
+        default.claude_json_with(|| Some(home.into())).unwrap(),
         home.join(".claude.json")
     );
     assert_eq!(
         default
-            .claude_json_with(
+            .home_with(
+                Kind::Claude,
                 |k| (k == "CLAUDE_CONFIG_DIR").then(|| "/custom/claude".into()),
                 || Some(home.into()),
             )
             .unwrap(),
-        PathBuf::from("/custom/claude/.claude.json")
+        home.join(".claude")
     );
     assert_eq!(
         default
@@ -380,9 +384,7 @@ fn profile_layout_honours_non_empty_env_overrides_and_attaches_root_only_for_pro
 
     let profile = Profile::new("work", root);
     assert_eq!(
-        profile
-            .claude_json_with(|_| Some("/ignored".into()), || Some(home.into()))
-            .unwrap(),
+        profile.claude_json_with(|| Some(home.into())).unwrap(),
         root.join("provider-accounts/claude/work/.claude.json")
     );
 
@@ -399,6 +401,60 @@ fn profile_layout_honours_non_empty_env_overrides_and_attaches_root_only_for_pro
     };
     pending.attach_root(Some(root));
     assert_eq!(pending.root.as_deref(), Some(root));
+}
+
+#[test]
+fn default_claude_account_launches_with_default_credential_store_and_clears_inherited_config_dir() {
+    let mut command = Command::new("claude");
+    command
+        .env("CLAUDE_CONFIG_DIR", "/tmp/inherited")
+        .env("CLAUDE_SECURESTORAGE_CONFIG_DIR", "/tmp/inherited");
+    Profile::default()
+        .apply_with_resume(Kind::Claude, &mut command, None)
+        .unwrap();
+    let envs: HashMap<_, _> = command.get_envs().collect();
+    assert_eq!(
+        envs.get(std::ffi::OsStr::new("CLAUDE_SECURESTORAGE_CONFIG_DIR")),
+        Some(&Some(claude_credential_selector(None)))
+    );
+    assert_eq!(
+        envs.get(std::ffi::OsStr::new("CLAUDE_CONFIG_DIR")),
+        Some(&None)
+    );
+}
+
+#[test]
+fn resume_keeps_inherited_claude_config_dir_only_for_legacy_transcripts() {
+    let root = tempfile::tempdir().unwrap();
+    let default = root.path().join("default");
+    let inherited = root.path().join("inherited");
+    let transcript = |dir: &Path, id: &str| {
+        let project = dir.join("projects").join("-repo");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join(format!("{id}.jsonl")), "").unwrap();
+    };
+    transcript(&inherited, "old");
+    transcript(&inherited, "both");
+    transcript(&default, "both");
+    transcript(&default, "new");
+
+    assert_eq!(
+        legacy_transcript_dir("old", &default, inherited.clone()),
+        Some(inherited.clone())
+    );
+    assert_eq!(
+        legacy_transcript_dir("both", &default, inherited.clone()),
+        None
+    );
+    assert_eq!(
+        legacy_transcript_dir("new", &default, inherited.clone()),
+        None
+    );
+    assert_eq!(
+        legacy_transcript_dir("missing", &default, inherited.clone()),
+        None
+    );
+    assert_eq!(legacy_transcript_dir("../old", &default, inherited), None);
 }
 
 #[test]
