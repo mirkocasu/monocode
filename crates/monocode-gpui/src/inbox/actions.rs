@@ -105,11 +105,7 @@ impl Inbox {
                         this.actions.notice = (merging
                             && !item.state.eq_ignore_ascii_case("merged"))
                         .then(|| "Merge queued or auto-merge enabled.".into());
-                        if let Some(old) =
-                            this.list.snapshot.items.iter_mut().find(|i| i.key() == key)
-                        {
-                            *old = item;
-                        }
+                        this.replace_item(&key, item);
                         this.recount_unread(cx);
                         this.actions.confirm_action = None;
                         this.load_detail(false, cx);

@@ -4111,6 +4111,11 @@ impl Shell {
                 }
             }))
             .on_action(
+                cx.listener(|this, event: &crate::inbox::OpenWorkLink, window, cx| {
+                    this.open_work_link(&event.0, window, cx)
+                }),
+            )
+            .on_action(
                 cx.listener(|this, event: &crate::file_editor::OpenPath, window, cx| {
                     this.open_path_link(&event.0, window, cx)
                 }),

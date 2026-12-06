@@ -96,6 +96,10 @@ impl Provider {
     pub fn lists_todos(self) -> bool {
         matches!(self, Self::GitLab | Self::AzureDevOps)
     }
+    /// Sources whose list rows carry the author, so the author filter applies.
+    pub fn has_authors(self) -> bool {
+        self == Self::GitHub
+    }
 }
 
 #[cfg(test)]

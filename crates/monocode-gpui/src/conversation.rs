@@ -17,6 +17,7 @@ mod history;
 mod mobile;
 mod mono;
 mod notifications;
+mod open_pr;
 mod readiness;
 mod remote;
 pub(crate) mod remote_plans;
@@ -125,6 +126,8 @@ pub(crate) struct Conversation {
     git: git_actions::State,
     response_menu: response_menu::State,
     pending_menu: Option<ComposerMenu>,
+    /// `/pr` is checking the branch or opening the pull request.
+    pr_busy: bool,
     work_item_write: Option<async_channel::Receiver<()>>,
 }
 
@@ -707,6 +710,7 @@ impl Conversation {
             git: git_actions::State::new(git),
             response_menu: Default::default(),
             pending_menu: None,
+            pr_busy: false,
             work_item_write: None,
             summary,
             remote_state: remote::State::default(),

@@ -657,6 +657,7 @@ fn inline(
     let clicked_links = links.clone();
     let menu_links = links.clone();
     let clicked_urls = urls.clone();
+    let intercept = link_intercept();
     let text_id: SharedString = format!("{id}-text").into();
     let child = div()
         .id(id)
@@ -678,7 +679,13 @@ fn inline(
                         return;
                     }
                 }
-                open_link(&clicked_urls[ix], window, cx);
+                open_link(
+                    &clicked_urls[ix],
+                    !event.modifiers().secondary(),
+                    intercept.as_ref(),
+                    window,
+                    cx,
+                );
             }
         })
         .on_mouse_down(MouseButton::Right, move |event, window, cx| {
@@ -777,7 +784,7 @@ fn rich_inline(
                             .hover(|s| s.bg(content(0.13)))
                             .on_click(move |event, window, cx| {
                                 if activate_link(event, clicked_selection.as_ref()) {
-                                    open_link(&path, window, cx)
+                                    open_link(&path, false, None, window, cx)
                                 }
                             })
                             .on_mouse_down(MouseButton::Right, move |event, window, cx| {
@@ -828,6 +835,7 @@ fn rich_inline(
                 };
                 let link = style.link.clone();
                 let menu_link = link.clone();
+                let intercept = link_intercept();
                 let styled =
                     StyledText::new(text.to_owned()).with_highlights([(0..text.len(), highlight)]);
                 let layout = styled.layout().clone();
@@ -860,7 +868,13 @@ fn rich_inline(
                             if let Some(url) = &link
                                 && activate_link(event, clicked_selection.as_ref())
                             {
-                                open_link(url, window, cx);
+                                open_link(
+                                    url,
+                                    !event.modifiers().secondary(),
+                                    intercept.as_ref(),
+                                    window,
+                                    cx,
+                                );
                             }
                         })
                         .on_mouse_down(MouseButton::Right, move |event, window, cx| {
@@ -1039,7 +1053,46 @@ pub(crate) fn resolve_file_links_with(row: &mut MarkdownRow, links: &FileLinks) 
     }
 }
 
-fn open_link(url: &str, window: &mut Window, cx: &mut App) {
+/// A surface that owns some web links (the Inbox owns GitHub work items) can
+/// claim them before they reach the browser. Return true when handled.
+pub(crate) type LinkIntercept = std::rc::Rc<dyn Fn(&str, &mut Window, &mut App) -> bool>;
+
+thread_local! {
+    static INTERCEPT: std::cell::RefCell<Option<LinkIntercept>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Elements built inside `build` route plain link clicks through `intercept`.
+/// Modified clicks still open the browser.
+pub(crate) fn with_link_intercept<R>(
+    intercept: Option<LinkIntercept>,
+    build: impl FnOnce() -> R,
+) -> R {
+    let previous = INTERCEPT.replace(intercept);
+    let built = build();
+    INTERCEPT.set(previous);
+    built
+}
+
+fn link_intercept() -> Option<LinkIntercept> {
+    INTERCEPT.with_borrow(Clone::clone)
+}
+
+/// `route` is false for modified clicks, which always mean the browser.
+fn open_link(
+    url: &str,
+    route: bool,
+    intercept: Option<&LinkIntercept>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if route
+        && (intercept.is_some_and(|intercept| intercept(url, window, cx))
+            || (monocode_core::inbox::link_target(url).is_some()
+                && crate::inbox::open_in_inbox(url, window, cx)))
+    {
+        return;
+    }
     if let Some(anchor) = url.strip_prefix('#') {
         if !anchor.is_empty() {
             window.dispatch_action(Box::new(OpenAnchor(anchor.into())), cx);
@@ -1738,5 +1791,17 @@ mod table_wrap_tests {
             code.size.height > px(24.),
             "long inline code did not wrap: {code:?}"
         );
+    }
+
+    #[test]
+    fn link_intercepts_apply_only_while_building_and_restore_the_outer_one() {
+        let outer: LinkIntercept = std::rc::Rc::new(|_, _, _| true);
+        assert!(link_intercept().is_none());
+        with_link_intercept(Some(outer.clone()), || {
+            assert!(link_intercept().is_some_and(|set| std::rc::Rc::ptr_eq(&set, &outer)));
+            with_link_intercept(None, || assert!(link_intercept().is_none()));
+            assert!(link_intercept().is_some_and(|set| std::rc::Rc::ptr_eq(&set, &outer)));
+        });
+        assert!(link_intercept().is_none());
     }
 }

@@ -6,7 +6,7 @@ use crate::{
 use gpui::{
     AnyElement, App, AvailableSpace, Bounds, Context, Element, ElementId, Entity, GlobalElementId,
     ImageCacheError, InspectorElementId, LayoutId, Pixels, RenderImage, Role, Style, TextStyle,
-    Window, div, img, point, prelude::*, px, size,
+    WeakEntity, Window, div, img, point, prelude::*, px, size,
 };
 use std::{
     path::{Path, PathBuf},
@@ -22,6 +22,8 @@ pub(super) struct InboxDocument {
     rows: Vec<Row>,
     /// Where the inbox credentials that private attachments need are kept.
     data_dir: PathBuf,
+    /// Work-item links in this text open inside this inbox.
+    inbox: Option<WeakEntity<super::Inbox>>,
     layout: Option<Measurements>,
     #[cfg(test)]
     measured: usize,
@@ -73,10 +75,30 @@ impl InboxDocument {
         Self::from_parsed(Parsed::new(&text, &cwd), data_dir, cx)
     }
 
-    pub(super) fn from_parsed(parsed: Parsed, data_dir: PathBuf, _: &mut Context<Self>) -> Self {
+    #[cfg(test)]
+    pub(super) fn from_parsed(parsed: Parsed, data_dir: PathBuf, cx: &mut Context<Self>) -> Self {
+        Self::build(parsed, data_dir, None, cx)
+    }
+
+    pub(super) fn from_parsed_linked(
+        parsed: Parsed,
+        data_dir: PathBuf,
+        inbox: WeakEntity<super::Inbox>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::build(parsed, data_dir, Some(inbox), cx)
+    }
+
+    fn build(
+        parsed: Parsed,
+        data_dir: PathBuf,
+        inbox: Option<WeakEntity<super::Inbox>>,
+        _: &mut Context<Self>,
+    ) -> Self {
         Self {
             rows: parsed.0,
             data_dir,
+            inbox,
             layout: None,
             #[cfg(test)]
             measured: 0,
@@ -135,6 +157,16 @@ impl InboxDocument {
         self.measured
     }
 
+    fn link_intercept(&self) -> Option<markdown::LinkIntercept> {
+        let inbox = self.inbox.clone()?;
+        Some(std::rc::Rc::new(move |url, _, cx| {
+            let url = url.to_owned();
+            inbox
+                .update(cx, |inbox, cx| inbox.open_url(&url, cx))
+                .unwrap_or(false)
+        }))
+    }
+
     fn row(&self, ix: usize, width: Pixels, window: &mut Window, cx: &mut App) -> AnyElement {
         let row = &self.rows[ix];
         match row {
@@ -178,9 +210,9 @@ impl InboxDocument {
                     .on_click(move |_, _, cx| cx.open_url(&url))
                     .into_any_element()
             }
-            Row::Markdown(row) => {
+            Row::Markdown(row) => markdown::with_link_intercept(self.link_intercept(), || {
                 markdown::document_row(row, format!("inbox-document-{ix}").into(), Some(width))
-            }
+            }),
         }
     }
 
@@ -615,5 +647,26 @@ mod tests {
                 assert!(view.scroll.offset().y < px(-39000.));
             })
             .unwrap();
+    }
+    #[test]
+    fn a_bare_url_in_prose_becomes_a_link_run() {
+        let parsed = Parsed::new(
+            "Depends on https://github.com/acme/app/pull/9 today",
+            Path::new("/repo"),
+        );
+        let links: Vec<_> = parsed
+            .0
+            .into_iter()
+            .filter_map(|row| match row {
+                Row::Markdown(row) => match row.part {
+                    markdown::Part::Text { runs, .. } => Some(runs),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .flatten()
+            .filter_map(|run| run.style.link)
+            .collect();
+        assert_eq!(links, ["https://github.com/acme/app/pull/9"]);
     }
 }
