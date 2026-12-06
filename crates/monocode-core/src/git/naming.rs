@@ -38,7 +38,7 @@ fn prompt(message: &str) -> String {
     .join("\n")
 }
 
-/// Tauri's parseBranchName and namedWorktreeBranch, with one `mc/` prefix.
+/// A branch name from a model reply, with exactly one `mc/` prefix.
 pub fn parse(raw: &str) -> Option<String> {
     let record = parse_json_object(raw);
     let raw = record.as_ref().map_or(raw, |r| string_field(r, "branch"));
@@ -97,6 +97,7 @@ fn request(
         return None;
     }
     Some(Request {
+        owner: None,
         kind: text.kind,
         binary: resolve(text.kind)?,
         cwd: cwd.into(),
@@ -107,6 +108,7 @@ fn request(
             account: text.account,
             ..Default::default()
         },
+        turn: Default::default(),
     })
 }
 
@@ -167,7 +169,8 @@ mod tests {
         .unwrap();
         assert_eq!(request.kind, Kind::Codex);
         assert_eq!(request.settings.account, account);
-        assert_eq!(request.model.as_deref(), Some("gpt-5.6-luna"));
+        assert_eq!(request.model.as_deref(), Kind::Codex.facts().quick_model);
+        assert!(request.model.is_some());
         assert_eq!(request.binary, Path::new("selected-provider"));
         assert!(request.prompt.contains("private message"));
     }

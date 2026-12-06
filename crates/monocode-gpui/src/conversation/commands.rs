@@ -1,35 +1,40 @@
 //! Composer commands are handled before taking a draft or entering the turn queue.
-use super::*;
-use monocode_core::provider::{self, Event, Request};
+use super::{Conversation, SessionChanged, readiness::Blocker};
+use crate::composer_completion::Builtin;
+use crate::store::locked;
+use gpui::Context;
+use monocode_core::provider::{self, Event, Kind, Request};
 use monocode_core::tool::{ToolCall, ToolState};
-use monocode_core::transcript::Row;
+use monocode_core::transcript::{Transcript, set_tool_call, tool_call};
+use std::sync::atomic::Ordering;
 
 impl Conversation {
     /// Returns true when this input belongs to a local command, including failures.
     /// A rejected command keeps its draft and attachments intact.
     pub(super) fn handle_local_command(&mut self, cx: &mut Context<Self>) -> bool {
-        let text = self.input.read(cx).content.trim().to_owned();
-        if text.eq_ignore_ascii_case("/mcp") {
-            if self.input.read(cx).is_composing() {
+        let text = self.composer.input().read(cx).text().trim().to_owned();
+        if Builtin::Mcp.is_typed(&text) {
+            if self.composer.input().read(cx).is_composing() {
                 return true;
             }
-            self.completion
+            self.composer
+                .completion()
                 .update(cx, |completion, cx| completion.open_mcp(cx));
             return true;
         }
         if self.git_action_command(&text, cx) {
             return true;
         }
-        if let Some(request) = monocode_core::composer::consume_command(&text, "visualize") {
+        if let Some(request) = Builtin::Visualize.consume(&text) {
             self.visualize_command(&text, request, cx);
             return true;
         }
-        if let Some(question) = monocode_core::composer::consume_command(&text, "btw") {
+        if let Some(question) = Builtin::Btw.consume(&text) {
             let question = question.trim().to_owned();
             self.open_btw(question, false, cx);
             return true;
         }
-        if !text.eq_ignore_ascii_case("/compact") {
+        if !Builtin::Compact.is_typed(&text) {
             return false;
         }
         self.compact_context(cx);
@@ -37,36 +42,47 @@ impl Conversation {
     }
 
     fn visualize_command(&mut self, text: &str, request: &str, cx: &mut Context<Self>) {
-        if self.input.read(cx).is_composing() {
+        if self.composer.input().read(cx).is_composing() {
             return;
         }
-        if self.busy || self.stopping || !self.follow_ups.state.messages.is_empty() {
-            self.status = "Wait for the current turn and queued messages before /visualize.".into();
+        if self.blocked_by(
+            &[Blocker::Busy, Blocker::Stopping, Blocker::QueuedMessages],
+            cx,
+        ) {
+            self.turn
+                .set_status("Wait for the current turn and queued messages before /visualize.");
             cx.notify();
             return;
         }
-        if !self.history_ready()
-            || self.attaching
-            || self.account_switching
-            || self.preparing_worktree
-            || self.is_remote()
-            || self.settings.mono.is_some()
-            || self.settings.worktree_removed
-        {
-            self.status = "/visualize is not available in this session.".into();
+        if self.blocked_by(
+            &[
+                Blocker::HistoryUnloaded,
+                Blocker::Loading,
+                Blocker::Attaching,
+                Blocker::AccountSwitch,
+                Blocker::PreparingWorktree,
+                Blocker::Remote,
+                Blocker::Mono,
+                Blocker::WorktreeRemoved,
+            ],
+            cx,
+        ) {
+            self.turn
+                .set_status("/visualize is not available in this session.");
             cx.notify();
             return;
         }
-        let request = self.completion.read(cx).prepare_prompt(request);
-        let attachments = std::mem::take(&mut self.attachments);
+        let request = self.composer.completion().read(cx).prepare_prompt(request);
+        let attachments = self.composer.take_attachment_paths();
         let mut message = self.message(text.to_owned(), attachments, None, cx);
         message.prepared_prompt = Some(monocode_core::visual_bridge::requested_prompt(&request));
-        self.input.update(cx, |input, cx| {
+        self.composer.input().update(cx, |input, cx| {
             input.take(cx);
         });
-        self.completion
+        self.composer
+            .completion()
             .update(cx, |completion, cx| completion.dismiss(cx));
-        self.launch_message(message, cx);
+        self.launch_message(message, None, cx);
     }
 
     pub(super) fn compact_context(&mut self, cx: &mut Context<Self>) {
@@ -74,103 +90,110 @@ impl Conversation {
             self.defer_history_action(|this, cx| this.compact_context(cx), cx);
             return;
         }
-        if self.editing_last_turn.pending()
-            || self.stopping
-            || self.attaching
-            || self.input.read(cx).is_composing()
-            || self.account_switching
-            || self.controls.is_some()
-            || self.needs_approval()
-            || !self.questions.is_empty()
-        {
+        if self.blocked_by(
+            &[
+                Blocker::EditingLastTurn,
+                Blocker::Stopping,
+                Blocker::Attaching,
+                Blocker::Composing,
+                Blocker::AccountSwitch,
+                Blocker::Controls,
+                Blocker::NeedsInput,
+            ],
+            cx,
+        ) {
             return;
         }
-        if self.busy || !self.follow_ups.state.messages.is_empty() {
-            self.status =
-                "Wait for the current turn and queued messages before compacting context.".into();
+        if self.blocked_by(&[Blocker::Busy, Blocker::QueuedMessages], cx) {
+            self.turn.set_status(
+                "Wait for the current turn and queued messages before compacting context.",
+            );
             cx.notify();
             return;
         }
         let kind = Kind::from_id(&self.summary.provider);
         if !provider::supports_compact(kind) {
-            self.status = format!(
+            self.turn.set_status(format!(
                 "Context compaction is not supported by the native {} transport.",
                 kind.label()
-            );
+            ));
             cx.notify();
             return;
         }
         if self.summary.provider_id.is_none() {
-            self.status = "Send a message before compacting this chat.".into();
+            self.turn
+                .set_status("Send a message before compacting this chat.");
             cx.notify();
             return;
         }
-        if self.settings.worktree_removed || self.preparing_worktree || !self.loaded {
+        if self.settings.worktree_removed || self.turn.preparing_worktree() || !self.turn.loaded() {
             return;
         }
-        match locked(&self.store).and_then(|store| store.edit_recovery_reason(self.summary.id)) {
-            Ok(Some(reason)) => {
-                self.status = reason;
-                cx.notify();
-                return;
-            }
-            Err(error) => {
-                self.status = error;
-                cx.notify();
-                return;
-            }
-            Ok(None) => {}
+        if let Some(reason) = self.store.edit_recovery_reason_cached(self.summary.id) {
+            self.turn.set_status(reason);
+            cx.notify();
+            return;
         }
         self.attach_account(cx);
-        let mut settings = self.settings.clone();
-        settings.environment.extend(self.app_environment.clone());
-        settings.disable_claude_hooks = cx
+        let settings = self.settings.clone();
+        let mut turn = self.bridged_request();
+        turn.disable_claude_hooks = cx
             .try_global::<crate::settings::Preferences>()
             .is_some_and(|preferences| !preferences.claude_hooks);
         let cwd = self.execution_cwd().to_owned();
         let provider_id = self.summary.provider_id.clone();
-        let model = self.model.clone();
-        self.cancel = Arc::new(AtomicBool::new(false));
-        let cancel = self.cancel.clone();
-        let mut context = self.context.unwrap_or_default();
-        self.busy = true;
-        self.submission_generation = self.submission_generation.wrapping_add(1);
-        let generation = self.submission_generation;
-        self.status = "Compacting context…".into();
+        let model = self.composer.model_cloned();
+        let cancel = self.turn.reset_cancel();
+        let mut context = self.composer.context().unwrap_or_default();
+        self.turn.set_busy(true);
+        let generation = self.turn.bump_submission_generation();
+        self.turn.set_status("Compacting context…");
         let compact_start = self.transcript.read(cx).source_rows().len();
         let mut compact_tool = ToolCall::new(
             &format!(
                 "manual-compaction-{}-{generation}",
                 monocode_core::time::now_ms()
             ),
-            "contextCompaction",
+            monocode_core::tool::COMPACTION,
         );
-        let mut compact_row = Row {
-            role: "tool".into(),
-            text: serde_json::to_string(&compact_tool).unwrap(),
-            first: true,
-            sent_at: Some(monocode_core::time::now_ms()),
-        };
+        let mut compact_rows = Transcript::default();
+        compact_rows.begin_tool(&compact_tool);
+        let mut compact_rows = compact_rows.rows;
         self.transcript.update(cx, |view, cx| {
-            view.patch(compact_start, vec![compact_row.clone()], cx);
+            view.run_tool_outside_turn(&compact_tool.id);
+            view.patch(compact_start, compact_rows.clone(), cx);
         });
-        let compact_draft = self.input.read(cx).content.clone();
-        let clear_command = compact_draft.trim().eq_ignore_ascii_case("/compact");
+        let compact_id = compact_tool.id.clone();
+        let compact_draft = self.composer.input().read(cx).text().clone();
+        let clear_command = Builtin::Compact.is_typed(compact_draft.trim());
         let store = self.store.clone();
         let session = self.summary.id;
         let source_provider = self.summary.provider.clone();
         let source_account = self.settings.account.id.clone();
         let persist_provider = source_provider.clone();
         let persist_account = source_account.clone();
-        self.completion
+        self.composer
+            .completion()
             .update(cx, |completion, cx| completion.dismiss(cx));
+        let outside = crate::outside::get(cx);
         let work = cx.background_executor().spawn(async move {
             let mut commands = None;
             let cancelled = cancel.clone();
+            let mut persisted = false;
             let result = (|| {
-                locked(&store)?.write_rows(session, compact_start, &[compact_row.clone()])?;
-                let binary = provider::resolve(kind).ok_or_else(|| kind.unavailable_hint())?;
+                {
+                    let db = locked(&store)?;
+                    if let Some(reason) = db.edit_recovery_reason(session)? {
+                        return Err(reason);
+                    }
+                    db.write_rows(session, compact_start, &compact_rows)?;
+                    persisted = true;
+                }
+                let binary = outside
+                    .and_then(|outside| outside.binary(kind))
+                    .ok_or_else(|| kind.unavailable_hint())?;
                 let request = Request {
+                    owner: None,
                     kind,
                     binary,
                     cwd: cwd.into(),
@@ -178,6 +201,7 @@ impl Conversation {
                     provider_id,
                     model,
                     settings,
+                    turn,
                 };
                 provider::compact(request, cancel, |events| {
                     for event in events {
@@ -193,66 +217,86 @@ impl Conversation {
                 if store
                     .agent_settings(session)?
                     .is_some_and(|settings| settings.account.id == persist_account)
-                    && store.sessions()?.iter().any(|current| {
-                        current.id == session && current.provider == persist_provider
-                    })
+                    && store
+                        .session(session)?
+                        .is_some_and(|current| current.provider == persist_provider)
                 {
                     store.save_context_usage(session, &context)?;
                 }
                 Ok(())
             })();
-            compact_tool.state = if cancelled.load(Ordering::Relaxed) {
-                ToolState::Cancelled
-            } else if result.is_ok() {
-                ToolState::Completed
+            let result = if persisted {
+                compact_tool.state = if cancelled.load(Ordering::Relaxed) {
+                    ToolState::Cancelled
+                } else if result.is_ok() {
+                    ToolState::Completed
+                } else {
+                    ToolState::Failed
+                };
+                compact_tool.output = result.as_ref().err().map_or("", String::as_str).into();
+                set_tool_call(&mut compact_rows, 0, &compact_tool);
+                let saved = locked(&store)
+                    .and_then(|store| store.write_rows(session, compact_start, &compact_rows));
+                result.and(saved)
             } else {
-                ToolState::Failed
+                result
             };
-            compact_tool.output = result.as_ref().err().cloned().unwrap_or_default();
-            compact_row.text = serde_json::to_string(&compact_tool).unwrap();
-            let saved = locked(&store).and_then(|mut store| {
-                store.write_rows(session, compact_start, &[compact_row.clone()])
-            });
-            (result.and(saved), context, commands, compact_row)
+            (result, persisted, context, commands, compact_rows)
         });
         cx.spawn(async move |this, cx| {
-            let (result, context, commands, compact_row) = work.await;
+            let (result, persisted, context, commands, compact_rows) = work.await;
             let _ = this.update(cx, |this, cx| {
-                if this.submission_generation != generation {
+                this.transcript.update(cx, |view, cx| {
+                    if tool_call(view.source_rows(), compact_start)
+                        .is_some_and(|row| row.id == compact_id)
+                    {
+                        if persisted {
+                            view.patch(compact_start, compact_rows, cx);
+                        } else {
+                            let end = compact_start + compact_rows.len();
+                            if view.source_rows().len() == end {
+                                view.truncate_source(compact_start, cx);
+                            } else {
+                                let mut rows = view.source_rows().to_vec();
+                                rows.drain(compact_start..end.min(rows.len()));
+                                view.replace_history(rows, cx);
+                            }
+                        }
+                    }
+                });
+                if this.turn.submission_generation() != generation {
                     return;
                 }
-                this.busy = false;
-                this.stopping = false;
-                this.transcript.update(cx, |view, cx| {
-                    view.patch(compact_start, vec![compact_row], cx);
-                });
+                this.turn.set_busy(false);
+                this.turn.set_stopping(false);
                 let source_selected = this.summary.provider == source_provider
                     && this.settings.account.id == source_account;
                 if let Some(commands) = commands.filter(|_| source_selected) {
-                    this.completion.update(cx, |completion, cx| {
+                    this.composer.completion().update(cx, |completion, cx| {
                         completion.set_native_commands(commands, cx)
                     });
                 }
-                if source_selected {
-                    this.context = Some(context);
+                if persisted && source_selected {
+                    this.composer.set_context(Some(context));
                 }
-                this.status = match result {
+                this.turn.set_status(match result {
                     Ok(()) => {
-                        if clear_command && this.input.read(cx).content == compact_draft {
-                            this.input.update(cx, |input, cx| {
+                        if clear_command && *this.composer.input().read(cx).text() == compact_draft
+                        {
+                            this.composer.input().update(cx, |input, cx| {
                                 input.take(cx);
                             });
                         }
                         "Ready".into()
                     }
-                    Err(error) if error == "Stopped" => "Ready".into(),
+                    Err(error) if monocode_core::provider::is_stopped(&error) => "Ready".into(),
                     Err(error) => error,
-                };
-                if this.status == "Ready" {
+                });
+                if this.is_ready() {
                     this.run_history_actions(cx);
                     this.pump_follow_ups(cx);
                 }
-                cx.emit(SessionChanged);
+                cx.emit(SessionChanged::Busy);
                 cx.notify();
             });
         })
@@ -263,10 +307,13 @@ impl Conversation {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use gpui::TestAppContext;
+    use super::Conversation;
+    use crate::{input, store::Database};
+    use gpui::{TestAppContext, prelude::*};
     use monocode_core::store::Store;
-    use std::{path::PathBuf, sync::Mutex};
+    use monocode_core::tool::ToolState;
+    use monocode_core::transcript::tool_call;
+    use std::path::{Path, PathBuf};
 
     #[gpui::test]
     fn visualize_command_preserves_rejected_drafts_and_starts_an_explicit_turn(
@@ -280,8 +327,8 @@ mod tests {
             crate::popover::bind(cx);
             cx.open_window(Default::default(), |_, cx| {
                 cx.new(|cx| {
-                    let mut view = Conversation::new(summary, Arc::new(Mutex::new(store)), cx);
-                    view.loaded = true;
+                    let mut view = Conversation::new(summary, Database::new(store), cx);
+                    view.turn.set_loaded(true);
                     view.summary.has_messages = true;
                     view
                 })
@@ -291,29 +338,37 @@ mod tests {
         let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
         window
             .update(visual, |view, _, cx| {
-                for text in ["/visualizer", "Explain /visualize", "> /visualize"] {
-                    view.input
+                for text in [
+                    "/visualizer",
+                    "Explain /visualize",
+                    "> /visualize",
+                    "/btwx why",
+                ] {
+                    view.composer
+                        .input()
                         .update(cx, |input, cx| input.set_text(text.into(), cx));
                     assert!(!view.handle_local_command(cx));
                 }
-                view.busy = true;
-                view.attachments = vec![PathBuf::from("/tmp/visual-context.txt")];
-                view.input
+                view.turn.set_busy(true);
+                view.composer.attachments_mut().paths =
+                    vec![PathBuf::from("/tmp/visual-context.txt")];
+                view.composer
+                    .input()
                     .update(cx, |input, cx| input.set_text("/visualize".into(), cx));
                 view.send(cx);
-                assert!(view.follow_ups.state.messages.is_empty());
-                assert_eq!(view.input.read(cx).content, "/visualize");
-                assert_eq!(view.attachments.len(), 1);
-                assert!(view.status.contains("Wait for the current turn"));
+                assert!(view.follow_ups.is_empty());
+                assert_eq!(view.composer.input().read(cx).text(), "/visualize");
+                assert_eq!(view.composer.attachments().paths.len(), 1);
+                assert!(view.turn.status().contains("Wait for the current turn"));
 
-                view.busy = false;
-                view.attachments.clear();
-                view.input.update(cx, |input, cx| {
+                view.turn.set_busy(false);
+                view.composer.attachments_mut().paths.clear();
+                view.composer.input().update(cx, |input, cx| {
                     input.set_text("/Visualize Compare the two approaches".into(), cx)
                 });
                 view.send(cx);
-                assert!(view.busy);
-                assert!(view.input.read(cx).content.is_empty());
+                assert!(view.turn.busy());
+                assert!(view.composer.input().read(cx).text().is_empty());
                 let rows = view.transcript.read(cx).source_rows();
                 assert_eq!(
                     rows.iter()
@@ -322,6 +377,148 @@ mod tests {
                         .collect::<String>(),
                     "/Visualize Compare the two approaches"
                 );
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn a_superseded_compaction_still_settles_its_row(cx: &mut TestAppContext) {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let mut summary = store.create("codex", "/missing/compaction").unwrap();
+        summary.provider_id = Some("thread".into());
+        let window = cx.update(|cx| {
+            input::bind(cx);
+            crate::popover::bind(cx);
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|cx| {
+                    let mut view = Conversation::new(summary, Database::new(store), cx);
+                    view.turn.set_loaded(true);
+                    view.summary.has_messages = true;
+                    view
+                })
+            })
+            .unwrap()
+        });
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        let state = |view: &Conversation, cx: &gpui::App| {
+            tool_call(view.transcript.read(cx).source_rows(), 0).map(|call| call.state)
+        };
+        let fake = std::sync::Arc::new(crate::outside::fake::Fake {
+            missing: vec![monocode_core::provider::Kind::Codex],
+            ..Default::default()
+        });
+        window
+            .update(visual, |_, _, cx| crate::outside::install(fake.clone(), cx))
+            .unwrap();
+        window
+            .update(visual, |view, _, cx| {
+                view.compact_context(cx);
+                assert_eq!(state(view, cx), Some(ToolState::Running));
+                view.turn.begin();
+            })
+            .unwrap();
+        visual.run_until_parked();
+        assert_eq!(fake.asked("binary"), 1);
+        window
+            .update(visual, |view, _, cx| {
+                assert_eq!(state(view, cx), Some(ToolState::Failed));
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn compact_rejected_by_uncached_edit_recovery_leaves_store_and_transcript_untouched(
+        cx: &mut TestAppContext,
+    ) {
+        use monocode_core::transcript::{Role, Transcript};
+
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let dir = TempDir(std::env::temp_dir().join(format!(
+            "monocode-compact-recovery-{}",
+            monocode_core::util::ids::new_id()
+        )));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let db_path = dir.0.join("native.db");
+
+        let store = Store::open(&db_path).unwrap();
+        let mut summary = store.create("codex", "/missing/compaction").unwrap();
+        summary.provider_id = Some("thread".into());
+        store.provider_id(summary.id, "thread").unwrap();
+        let mut initial = Transcript::default();
+        initial.begin(Role::User);
+        initial.append("Hello");
+        initial.begin(Role::Assistant);
+        initial.append("Hi there");
+        store.write_rows(summary.id, 0, &initial.rows).unwrap();
+        let initial_rows = initial.rows;
+
+        let db = Database::new(store);
+        let session_id = summary.id;
+        let window = cx.update(|cx| {
+            input::bind(cx);
+            crate::popover::bind(cx);
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|cx| {
+                    let mut view = Conversation::new(summary, db.clone(), cx);
+                    view.turn.set_loaded(true);
+                    view.summary.has_messages = true;
+                    view.transcript.update(cx, |t, cx| {
+                        t.patch(0, initial_rows.clone(), cx);
+                    });
+                    view
+                })
+            })
+            .unwrap()
+        });
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+
+        // Mark edit recovery through a second connection so the UI's ReadCache misses.
+        let other = Store::open(&db_path).unwrap();
+        other.mark_edit_recovery_required(session_id).unwrap();
+        drop(other);
+        assert!(db.edit_recovery_reason_cached(session_id).is_none());
+
+        let fake = std::sync::Arc::new(crate::outside::fake::Fake {
+            missing: vec![monocode_core::provider::Kind::Codex],
+            ..Default::default()
+        });
+        window
+            .update(visual, |_, _, cx| crate::outside::install(fake.clone(), cx))
+            .unwrap();
+
+        window
+            .update(visual, |view, _, cx| {
+                view.compact_context(cx);
+            })
+            .unwrap();
+        visual.run_until_parked();
+
+        assert_eq!(fake.asked("binary"), 0);
+        let persisted = crate::store::locked(&db)
+            .unwrap()
+            .load(session_id)
+            .unwrap()
+            .rows;
+        assert_eq!(
+            persisted, initial_rows,
+            "rejected compaction must not write a failed compaction row to SQLite"
+        );
+        window
+            .update(visual, |view, _, cx| {
+                assert_eq!(
+                    view.transcript.read(cx).source_rows(),
+                    initial_rows.as_slice(),
+                    "rejected compaction must remove the unpersisted compaction row from the view"
+                );
+                assert!(!view.turn.busy());
+                assert!(view.turn.status().contains("edit changed provider context"));
+                assert!(view.composer.context().is_none());
             })
             .unwrap();
     }

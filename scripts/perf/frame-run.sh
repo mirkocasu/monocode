@@ -4,6 +4,9 @@
 #   scripts/perf/frame-run.sh [path/to/monocode-gpui] [seconds]
 #   MODE=scroll scripts/perf/frame-run.sh ...   # scroll a finished reply instead
 #
+# Needs a binary built with `--features dev`; without it the hooks below are
+# not compiled in.
+#
 # Like stream-profile.sh, but nobody has to click: MONOCODE_PERF_PROMPT makes
 # the first chat send a message by itself, and MONOCODE_FRAME_LOG records one
 # line per second (frames, draw time, main-thread CPU, which views asked for
@@ -63,6 +66,7 @@ cp "$log" "$work/window.log"
 cat "$work/window.log"
 awk '
     { for (i = 1; i <= NF; i++) { split($i, kv, "="); v[kv[1]] = kv[2] }
+      if (v["fps"] == 0) next
       n++; fps += v["fps"]; layout += v["layout"]; paint += v["paint"]
       busy += v["busy"] + 0; main += v["main"] + 0
       split(v["draw"], d, "/"); draw += d[1] + 0 }

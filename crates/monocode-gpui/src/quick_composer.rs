@@ -1,12 +1,15 @@
-//! QuickComposer.tsx: the Spotlight-style panel opened by the global shortcut
-//! and the menu bar. It floats over other apps without activating MonoCode,
-//! keeps its draft across a dismiss, and opens its pickers below the toolbar
-//! so the prompt never moves.
+//! The Spotlight-style panel opened by the global shortcut and the menu bar.
+//! It floats over other apps without activating MonoCode, keeps its draft
+//! across a dismiss, and opens its pickers below the toolbar so the prompt
+//! never moves.
+use crate::composer_attachments::Attachments;
+use crate::ui::AnchorSlot;
+use crate::ui::{icon, provider_icon};
 use crate::{
     git_picker::{GitPicker, Mode as GitMode, Picked as GitPicked},
     input::{self, Command, Input},
-    pickers::{ModelList, ModelPicked, model_display_name, model_name},
-    popover::{Anchor, AnchorSlot, Side, popover},
+    pickers::{ModelList, ModelPicked, model_name},
+    popover::{Anchor, Side, popover},
     theme::*,
 };
 use gpui::{
@@ -14,11 +17,9 @@ use gpui::{
     MouseButton, Render, Role, SharedString, Subscription, Task, Window, WindowHandle, div,
     prelude::*, px,
 };
-use monocode_core::{
-    agent::AccessMode, git::Snapshot, project_appearance::ProjectAppearance, provider::Kind,
-};
-use std::{collections::HashMap, path::PathBuf};
-#[cfg(all(target_os = "macos", not(test)))]
+use monocode_core::{agent::AccessMode, git::Snapshot, provider::Kind};
+use std::path::PathBuf;
+#[cfg(target_os = "macos")]
 mod hotkey;
 
 pub(crate) const WIDTH: f32 = 680.;
@@ -30,50 +31,10 @@ const MAX_HEIGHT: f32 = 520.;
 const RADIUS: f32 = 16.;
 /// Tallest the prompt grows before it scrolls.
 const PROMPT_MAX_HEIGHT: f32 = 220.;
-/// useQuickPickerMotion: the card's height tween, and the picker's fade-in.
+/// The card's height tween, and the picker's fade-in.
 const PICKER_RESIZE: f32 = 0.24;
 const PICKER_FADE_DELAY: f32 = 0.04;
 const PICKER_FADE: f32 = 0.18;
-/// Commands the floating composer offers after a leading `/`.
-const COMMANDS: [(Command, &str); 4] = [
-    (
-        Command::Plan,
-        "Create a reviewable implementation plan before changing files.",
-    ),
-    (
-        Command::Operator,
-        "Give this thread access to MonoCode sessions, folders, and notes.",
-    ),
-    (Command::Orchestrator, "Plan and coordinate agent work."),
-    (
-        Command::Draft,
-        "Save this message without starting the agent.",
-    ),
-];
-/// RUNTIME_MODES, with their icons and hints.
-const PERMISSIONS: [(AccessMode, &str, &str); 4] = [
-    (
-        AccessMode::Supervised,
-        "lock",
-        "Ask before commands and file changes.",
-    ),
-    (
-        AccessMode::AutoAcceptEdits,
-        "pencil",
-        "Auto-approve edits, ask before other actions.",
-    ),
-    (
-        AccessMode::Auto,
-        "sparkles",
-        "An AI reviewer can approve or deny actions.",
-    ),
-    (
-        AccessMode::FullAccess,
-        "shield",
-        "Allow commands, edits, and supported MCP confirmations in non-plan turns without prompts.",
-    ),
-];
-
 #[derive(Clone)]
 pub(crate) struct Launch {
     pub cwd: String,
@@ -90,10 +51,71 @@ pub(crate) struct Launch {
     pub worktree_cwd: Option<String>,
     pub foreground: bool,
 }
-/// Pasted images wait here until the launch creates their conversation, which
-/// then adopts them into its own folder.
+/// Pasted images and screenshots wait here until the launch creates their
+/// conversation, which then adopts them into its own folder.
 pub(crate) fn paste_staging_dir() -> PathBuf {
     std::env::temp_dir().join("monocode-quick-composer")
+}
+fn is_staged(path: &std::path::Path) -> bool {
+    path.parent() == Some(paste_staging_dir().as_path())
+}
+/// Deletes the staged files among `paths`; others belong to the user.
+fn discard_staged(paths: Vec<PathBuf>, cx: &App) {
+    let staged: Vec<_> = paths.into_iter().filter(|path| is_staged(path)).collect();
+    if !staged.is_empty() {
+        cx.background_executor()
+            .spawn(async move {
+                for path in staged {
+                    let _ = std::fs::remove_file(path);
+                }
+            })
+            .detach();
+    }
+}
+/// Staged files that no draft or launch claimed, for instance after a crash.
+const STAGED_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+fn sweep_staged(dir: &std::path::Path, now: std::time::SystemTime) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let stale = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_some_and(|age| age > STAGED_MAX_AGE);
+        if stale {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+/// The interactive `screencapture` runs on a thread of its own: the user can
+/// keep its overlay up for as long as they like.
+async fn capture_screen(path: PathBuf) -> Result<Option<PathBuf>, String> {
+    let (tx, rx) = async_channel::bounded(1);
+    std::thread::spawn(move || {
+        let run = || {
+            std::fs::create_dir_all(path.parent().unwrap_or(&path)).map_err(|e| e.to_string())?;
+            let output = std::process::Command::new("/usr/sbin/screencapture")
+                .args(["-i", "-x", "-t", "png"])
+                .arg(&path)
+                .output()
+                .map_err(|e| format!("Could not take a screenshot: {e}"))?;
+            if path.is_file() {
+                return Ok(Some(path.clone()));
+            }
+            let error = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+            if !output.status.success() && !error.is_empty() {
+                return Err(format!("Could not take a screenshot: {error}"));
+            }
+            Ok(None)
+        };
+        let _ = tx.send_blocking(run());
+    });
+    rx.recv()
+        .await
+        .unwrap_or_else(|_| Err("Could not take a screenshot".into()))
 }
 impl Launch {
     pub(crate) fn choice(
@@ -127,19 +149,29 @@ pub(crate) struct Controller {
     pub task: Option<Task<()>>,
     pub events: Option<Subscription>,
     config: String,
+    swept: bool,
     #[cfg(all(target_os = "macos", not(test)))]
     registration: Option<hotkey::Registration>,
 }
 impl Controller {
+    /// Clears out stale staged files, once per run.
+    pub fn sweep_staging(&mut self, cx: &App) {
+        self.sweep_once(paste_staging_dir(), cx);
+    }
+    fn sweep_once(&mut self, dir: PathBuf, cx: &App) {
+        if !std::mem::replace(&mut self.swept, true) {
+            cx.background_executor()
+                .spawn(async move { sweep_staged(&dir, std::time::SystemTime::now()) })
+                .detach();
+        }
+    }
     pub fn configure(
         &mut self,
         prefs: &crate::settings::Preferences,
     ) -> Option<async_channel::Receiver<()>> {
-        let shortcut = match prefs.keybindings.get("App: Quick Composer") {
-            Some(Some(v)) => v.clone(),
-            Some(None) => String::new(),
-            None => "cmd-shift-space".into(),
-        };
+        let shortcut = crate::commands::QUICK_COMPOSER
+            .external_shortcut(&prefs.keybindings)
+            .unwrap_or_default();
         let config = format!("{}:{shortcut}", prefs.quick_composer);
         if self.config == config {
             return None;
@@ -175,7 +207,7 @@ enum Picker {
     Branch,
 }
 
-/// quickWorkspace.ts: the working copy a launch starts in.
+/// The working copy a launch starts in.
 #[derive(Clone, Default)]
 struct Workspace {
     new_worktree: bool,
@@ -188,7 +220,7 @@ pub(crate) struct QuickComposer {
     input: Entity<Input>,
     query: Entity<Input>,
     projects: Vec<String>,
-    appearance: HashMap<String, ProjectAppearance>,
+    appearances: Entity<crate::appearances::Appearances>,
     cwd: String,
     kind: Kind,
     model: Option<String>,
@@ -199,10 +231,9 @@ pub(crate) struct QuickComposer {
     git: Option<Snapshot>,
     git_settled: bool,
     git_epoch: usize,
-    attachments: Vec<PathBuf>,
-    staged_attachments: Vec<PathBuf>,
-    photos: HashMap<PathBuf, Entity<crate::transcript::attachments::Photo>>,
-    attaching: bool,
+    attachments: Attachments,
+    /// A screenshot is being taken.
+    capturing: bool,
     dragging: bool,
     picker: Option<Picker>,
     highlight: usize,
@@ -213,8 +244,8 @@ pub(crate) struct QuickComposer {
     busy: bool,
     shown: bool,
     card: AnchorSlot,
-    /// useQuickPickerMotion: the card's painted height, and the picker and
-    /// start of the tween that carries it to the newly measured height.
+    /// The card's painted height, and the picker and start of the tween that
+    /// carries it to the newly measured height.
     height: f32,
     motion_picker: Option<Picker>,
     motion: Option<(std::time::Instant, f32)>,
@@ -225,29 +256,35 @@ pub(crate) struct QuickComposer {
     picker_events: Option<Subscription>,
 }
 impl EventEmitter<Launch> for QuickComposer {}
+impl Drop for QuickComposer {
+    /// A discarded draft takes its staged pastes and screenshots with it.
+    fn drop(&mut self) {
+        for path in self.attachments.paths.iter().filter(|path| is_staged(path)) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
 impl QuickComposer {
-    pub fn new(
-        projects: Vec<String>,
-        appearance: HashMap<String, ProjectAppearance>,
-        choice: Launch,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    pub fn new(projects: Vec<String>, choice: Launch, cx: &mut Context<Self>) -> Self {
         let input = cx.new(|cx| {
-            let mut input = Input::new(cx);
-            input.set_font_size(16.);
-            input.set_line_height(24.);
-            input.set_min_height(48.);
-            input.set_max_height(PROMPT_MAX_HEIGHT);
+            let mut input = Input::new(cx)
+                .font_size(16.)
+                .line_height(24.)
+                .rows(48., PROMPT_MAX_HEIGHT);
             input.enable_inline_commands(cx);
             input
         });
         let query =
             cx.new(|cx| input::Input::field("Find a project", "Find a project", content(0.35), cx));
+        let appearances = crate::appearances::Appearances::global(cx);
         let subscriptions = vec![
+            cx.observe(&appearances, |_, _, cx| cx.notify()),
             cx.subscribe(&input, |this, _, _: &input::Submitted, cx| {
                 this.launch(false, cx)
             }),
-            cx.observe(&input, |this, _, cx| this.sync_commands(cx)),
+            cx.subscribe(&input, |this, _, _: &input::Changed, cx| {
+                this.sync_commands(cx)
+            }),
             cx.subscribe(&query, |this, _, _: &input::Changed, cx| {
                 this.highlight = 0;
                 cx.notify();
@@ -257,7 +294,7 @@ impl QuickComposer {
             input,
             query,
             projects,
-            appearance,
+            appearances,
             cwd: String::new(),
             kind: choice.kind,
             model: None,
@@ -268,10 +305,8 @@ impl QuickComposer {
             git: None,
             git_settled: false,
             git_epoch: 0,
-            attachments: Vec::new(),
-            staged_attachments: Vec::new(),
-            photos: HashMap::new(),
-            attaching: false,
+            attachments: Attachments::default(),
+            capturing: false,
             dragging: false,
             picker: None,
             highlight: 0,
@@ -296,15 +331,8 @@ impl QuickComposer {
     }
     /// Each show re-reads projects and defaults, which can change in the
     /// workspace between shows. The draft survives, like Spotlight's query.
-    pub fn reopen(
-        &mut self,
-        projects: Vec<String>,
-        appearance: HashMap<String, ProjectAppearance>,
-        choice: Launch,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn reopen(&mut self, projects: Vec<String>, choice: Launch, cx: &mut Context<Self>) {
         self.projects = projects;
-        self.appearance = appearance;
         let keep = self.projects.contains(&self.cwd);
         let cwd = self.cwd.clone();
         self.apply_choice(choice, cx);
@@ -313,6 +341,7 @@ impl QuickComposer {
         }
         self.close_picker_state(cx);
         self.error = None;
+        self.attachments.error = None;
         self.shown = true;
         cx.notify();
     }
@@ -324,7 +353,7 @@ impl QuickComposer {
         self.model = choice.model;
         self.effort = choice
             .effort
-            .or_else(|| crate::conversation::preferred_effort(self.kind.id(), cx));
+            .or_else(|| crate::pickers::preferred_effort(self.kind.id(), cx));
         self.fast = choice.fast;
         if self.cwd != choice.cwd {
             self.cwd = choice.cwd;
@@ -342,7 +371,7 @@ impl QuickComposer {
             format!(
                 "Start a {} session in {}…",
                 self.kind.label(),
-                crate::workspace::project_name(&self.cwd)
+                monocode_core::util::paths::basename(&self.cwd)
             )
         };
         self.input
@@ -357,7 +386,7 @@ impl QuickComposer {
             .get(&self.cwd)
             .and_then(|v| v.provider.as_deref())
             .or(p.default_provider.as_deref())
-            .map(Kind::from_id)
+            .and_then(Kind::parse)
             .unwrap_or(self.kind);
         let model = p
             .project_providers
@@ -371,13 +400,14 @@ impl QuickComposer {
     }
     fn set_model(&mut self, kind: Kind, model: Option<String>, cx: &mut Context<Self>) {
         if kind != self.kind {
-            self.effort = crate::conversation::preferred_effort(kind.id(), cx);
+            self.effort = crate::pickers::preferred_effort(kind.id(), cx);
             self.fast = false;
         }
         self.kind = kind;
         self.model = model;
         if !self.attachments_supported() {
             self.error = None;
+            self.attachments.error = None;
         }
         self.update_placeholder(cx);
     }
@@ -389,15 +419,16 @@ impl QuickComposer {
             .tree
             .clone()
             .unwrap_or_else(|| self.cwd.clone());
-        self.git = crate::git_cache::get(&cwd);
+        self.git = crate::git_status::get(&cwd);
         self.git_settled = false;
-        if cwd.is_empty() || cfg!(test) {
+        let outside = crate::outside::get(cx);
+        let Some(outside) = outside.filter(|_| !cwd.is_empty()) else {
             self.git_settled = true;
             return;
-        }
+        };
         let work = cx
             .background_executor()
-            .spawn(async move { crate::git_cache::load(std::path::Path::new(&cwd)) });
+            .spawn(async move { outside.git_status(std::path::Path::new(&cwd)) });
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
@@ -412,13 +443,13 @@ impl QuickComposer {
         .detach();
     }
     fn attachments_supported(&self) -> bool {
-        self.kind != Kind::Fx
+        self.kind.facts().attachments
     }
     fn prompt(&self, cx: &App) -> String {
-        self.input.read(cx).content.trim().to_owned()
+        self.input.read(cx).text().trim().to_owned()
     }
     fn leading(&self, cx: &App) -> Option<Command> {
-        Command::leading(&self.input.read(cx).content)
+        Command::leading(self.input.read(cx).text())
     }
     /// The prompt without a leading mode command; Operator is part of it.
     fn message(&self, cx: &App) -> String {
@@ -432,7 +463,7 @@ impl QuickComposer {
         (!self.message(cx).is_empty() || !self.attachments.is_empty())
             && !self.cwd.is_empty()
             && !self.busy
-            && !self.attaching
+            && !self.attaching()
             && !matches!(self.picker, Some(Picker::Workspace | Picker::Branch))
             && (self.attachments_supported() || self.attachments.is_empty())
     }
@@ -459,8 +490,14 @@ impl QuickComposer {
             fast: self.fast,
             access: self.access,
             prompt: self.prompt(cx),
-            attachments: std::mem::take(&mut self.attachments),
-            staged_attachments: std::mem::take(&mut self.staged_attachments),
+            staged_attachments: self
+                .attachments
+                .paths
+                .iter()
+                .filter(|path| is_staged(path))
+                .cloned()
+                .collect(),
+            attachments: self.attachments.take(),
             new_worktree,
             worktree_base: new_worktree.then_some(base),
             worktree_cwd: self
@@ -479,6 +516,7 @@ impl QuickComposer {
         });
         self.close_picker_state(cx);
         self.error = None;
+        self.attachments.error = None;
         cx.notify();
     }
     pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -488,10 +526,13 @@ impl QuickComposer {
     pub fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_picker_state(cx);
         self.shown = false;
-        #[cfg(all(target_os = "macos", not(test)))]
-        crate::traffic_lights::hide(window);
-        #[cfg(any(not(target_os = "macos"), test))]
-        window.remove_window();
+        #[cfg(target_os = "macos")]
+        let hidden = crate::appkit::hide(window);
+        #[cfg(not(target_os = "macos"))]
+        let hidden = false;
+        if !hidden {
+            window.remove_window();
+        }
         cx.notify();
     }
     fn close_picker_state(&mut self, _cx: &mut Context<Self>) {
@@ -540,8 +581,8 @@ impl QuickComposer {
                 self.picker_events =
                     Some(
                         cx.subscribe_in(&list, window, |this, _, picked: &ModelPicked, _, cx| {
-                            // As Tauri's selector: picking keeps it open, so the
-                            // effort beneath can follow the new model.
+                            // Picking keeps it open, so the effort beneath can
+                            // follow the new model.
                             this.set_model(picked.0, picked.1.clone(), cx);
                             if let Some(list) = this.models.clone() {
                                 let (kind, model) = (this.kind, this.model.clone());
@@ -554,9 +595,9 @@ impl QuickComposer {
                 self.models = Some(list);
             }
             Picker::Permissions => {
-                self.highlight = PERMISSIONS
+                self.highlight = AccessMode::CHOOSABLE
                     .iter()
-                    .position(|(mode, ..)| *mode == self.access)
+                    .position(|mode| *mode == self.access)
                     .unwrap_or(0);
                 window.focus(&self.permissions_focus, cx);
             }
@@ -609,7 +650,7 @@ impl QuickComposer {
     /// A leading `/word` opens the command list; Operator only activates at
     /// the start of a prompt, so every mode does.
     fn sync_commands(&mut self, cx: &mut Context<Self>) {
-        let text = self.input.read(cx).content.clone();
+        let text = self.input.read(cx).text().clone();
         let token = text
             .strip_prefix('/')
             .filter(|rest| !rest.contains(char::is_whitespace));
@@ -627,16 +668,16 @@ impl QuickComposer {
         }
         cx.notify();
     }
-    fn command_options(&self, cx: &App) -> Vec<(Command, &'static str)> {
-        let content = self.input.read(cx).content.clone();
+    fn command_options(&self, cx: &App) -> Vec<Command> {
+        let content = self.input.read(cx).text().clone();
         let query = content.strip_prefix('/').unwrap_or("").to_lowercase();
-        COMMANDS
+        Command::ALL
             .into_iter()
-            .filter(|(command, _)| command.name().contains(&query))
+            .filter(|command| command.name().contains(&query))
             .collect()
     }
     fn choose_command(&mut self, ix: usize, cx: &mut Context<Self>) {
-        let Some((command, _)) = self.command_options(cx).get(ix).copied() else {
+        let Some(command) = self.command_options(cx).get(ix).copied() else {
             return;
         };
         self.input.update(cx, |input, cx| {
@@ -646,28 +687,26 @@ impl QuickComposer {
         cx.notify();
     }
     fn project_options(&self, cx: &App) -> Vec<String> {
-        let query = self.query.read(cx).content.trim().to_lowercase();
+        let query = self.query.read(cx).text().trim().to_lowercase();
         self.projects
             .iter()
             .filter(|path| {
                 query.is_empty()
-                    || format!("{}\n{path}", self.project_label(path))
+                    || format!("{}\n{path}", self.project_label(path, cx))
                         .to_lowercase()
                         .contains(&query)
             })
             .cloned()
             .collect()
     }
-    fn project_label(&self, path: &str) -> String {
-        self.appearance
-            .get(path)
-            .map_or_else(|| crate::workspace::project_name(path), |a| a.label(path))
+    fn project_label(&self, path: &str, cx: &App) -> String {
+        self.appearances.read(cx).label(path)
     }
     fn step(&mut self, direction: isize, cx: &mut Context<Self>) {
         let count = match self.picker {
             Some(Picker::Commands) => self.command_options(cx).len(),
             Some(Picker::Project) => self.project_options(cx).len(),
-            Some(Picker::Permissions) => PERMISSIONS.len(),
+            Some(Picker::Permissions) => AccessMode::CHOOSABLE.len(),
             _ => return,
         };
         if count > 0 {
@@ -683,7 +722,7 @@ impl QuickComposer {
         self.close_picker(window, cx);
     }
     fn choose_permission(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some((mode, ..)) = PERMISSIONS.get(ix) {
+        if let Some(mode) = AccessMode::CHOOSABLE.get(ix) {
             self.access = *mode;
         }
         self.close_picker(window, cx);
@@ -698,66 +737,39 @@ impl QuickComposer {
         self.close_picker(window, cx);
     }
 
-    // useQuickAttachments: files, pasted images and screenshots.
+    fn attaching(&self) -> bool {
+        self.capturing || self.attachments.reading
+    }
     fn add_attachments(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         if !self.attachments_supported() {
             self.error = Some("This provider does not support attachments".into());
             cx.notify();
             return;
         }
-        let mut all = self.attachments.clone();
-        for path in paths {
-            if !all.contains(&path) {
-                all.push(path);
-            }
-        }
-        match monocode_core::composer::validate_attachments(&all) {
-            Ok(()) => {
-                self.attachments = all;
-                self.error = None;
-            }
-            Err(error) => self.error = Some(error),
-        }
-        cx.notify();
+        self.error = None;
+        self.attachments
+            .add(paths, |this: &mut Self| &mut this.attachments, cx);
     }
     fn paste(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(clipboard) = cx.read_from_clipboard() else {
-            return false;
-        };
-        let mut paths = Vec::new();
-        let mut images = Vec::new();
-        for entry in clipboard.entries() {
-            match entry {
-                gpui::ClipboardEntry::ExternalPaths(p) => paths.extend(p.paths().to_vec()),
-                gpui::ClipboardEntry::Image(image) => images.push(image.clone()),
-                _ => {}
-            }
-        }
-        if paths.is_empty() && images.is_empty() {
-            return false;
-        }
         if !self.attachments_supported() {
             return false;
         }
-        for image in images {
-            let dir = paste_staging_dir();
-            let path = dir.join(format!(
-                "pasted-{}.{}",
-                monocode_core::mono::new_id(),
-                image.format().extension()
-            ));
-            match std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, image.bytes())) {
-                Ok(()) => {
-                    self.staged_attachments.push(path.clone());
-                    paths.push(path);
-                }
-                Err(error) => self.error = Some(format!("Could not paste the image: {error}")),
-            }
+        let Some(clipboard) = cx.read_from_clipboard() else {
+            return false;
+        };
+        self.attachments.paste(
+            clipboard,
+            || Ok(paste_staging_dir()),
+            |this: &mut Self| &mut this.attachments,
+            cx,
+        )
+    }
+    /// Drops the chip at `ix`, deleting the file when it was staged here.
+    fn remove_attachment(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if let Some(path) = self.attachments.remove(ix) {
+            discard_staged(vec![path], cx);
+            cx.notify();
         }
-        self.add_attachments(paths, cx);
-        self.staged_attachments
-            .retain(|path| self.attachments.contains(path));
-        true
     }
     fn choose_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_picker(window, cx);
@@ -781,45 +793,23 @@ impl QuickComposer {
     /// the system overlay is up; cancelling leaves the draft intact.
     fn take_screenshot(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_picker_state(cx);
-        self.attaching = true;
-        #[cfg(all(target_os = "macos", not(test)))]
-        crate::traffic_lights::hide(window);
-        let path = std::env::temp_dir()
-            .join("monocode-quick-composer")
-            .join(format!("screenshot-{}.png", monocode_core::mono::new_id()));
-        let work = cx.background_executor().spawn({
-            let path = path.clone();
-            async move {
-                std::fs::create_dir_all(path.parent().unwrap_or(&path))
-                    .map_err(|e| e.to_string())?;
-                // Let WindowServer remove the panel before the overlay appears.
-                std::thread::sleep(std::time::Duration::from_millis(150));
-                let output = std::process::Command::new("/usr/sbin/screencapture")
-                    .args(["-i", "-x", "-t", "png"])
-                    .arg(&path)
-                    .output()
-                    .map_err(|e| format!("Could not take a screenshot: {e}"))?;
-                if path.is_file() {
-                    return Ok(Some(path));
-                }
-                let error = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-                if !output.status.success() && !error.is_empty() {
-                    return Err(format!("Could not take a screenshot: {error}"));
-                }
-                Ok(None)
-            }
-        });
+        self.capturing = true;
+        #[cfg(target_os = "macos")]
+        crate::appkit::hide(window);
+        let path = paste_staging_dir().join(format!(
+            "screenshot-{}.png",
+            monocode_core::util::ids::new_id()
+        ));
+        let executor = cx.background_executor().clone();
         cx.spawn_in(window, async move |this, cx| {
-            let result = work.await;
+            // WindowServer takes a moment to remove the panel, and reports
+            // nothing to wait on before the capture overlay appears.
+            executor.timer(std::time::Duration::from_millis(150)).await;
+            let result = capture_screen(path).await;
             let _ = this.update_in(cx, |this, window, cx| {
-                this.attaching = false;
+                this.capturing = false;
                 match result {
-                    Ok(Some(path)) => {
-                        this.staged_attachments.push(path.clone());
-                        this.add_attachments(vec![path], cx);
-                        this.staged_attachments
-                            .retain(|path| this.attachments.contains(path));
-                    }
+                    Ok(Some(path)) => this.add_attachments(vec![path], cx),
                     Ok(None) => {}
                     Err(error) => this.error = Some(error),
                 }
@@ -834,7 +824,7 @@ impl QuickComposer {
     /// Returns the card's height this frame, the picker's fade, and whether
     /// the card is mid-tween and must be held to that height.
     fn picker_motion(&mut self, window: &mut Window, cx: &App) -> (f32, f32, bool) {
-        // The probe sits inside the 1px border on each side.
+        // The probe sits inside the card's 1px border, so add it back.
         let natural = self.card.get().map(|b| f32::from(b.size.height) + 2.);
         if self.motion_picker != self.picker {
             self.motion_picker = self.picker;
@@ -853,9 +843,9 @@ impl QuickComposer {
             return (to, 1., false);
         }
         window.request_animation_frame();
-        let grow = crate::reveal::bezier(elapsed / PICKER_RESIZE, 0.22, 1., 0.36, 1.);
+        let grow = crate::motion::ease_out(elapsed / PICKER_RESIZE);
         // `ease-out`, held at zero through the 40ms delay.
-        let fade = crate::reveal::bezier(
+        let fade = crate::motion::bezier(
             ((elapsed - PICKER_FADE_DELAY) / PICKER_FADE).clamp(0., 1.),
             0.,
             0.,
@@ -871,12 +861,14 @@ impl QuickComposer {
             return;
         }
         let height = height.clamp(1., MAX_HEIGHT);
-        #[cfg(all(target_os = "macos", not(test)))]
-        crate::traffic_lights::fit_height(window, cx, height as f64);
-        #[cfg(any(not(target_os = "macos"), test))]
-        let _ = cx;
-        #[cfg(any(not(target_os = "macos"), test))]
-        {
+        #[cfg(target_os = "macos")]
+        let fitted = crate::appkit::fit_height(window, cx, height as f64);
+        #[cfg(not(target_os = "macos"))]
+        let fitted = {
+            let _ = cx;
+            false
+        };
+        if !fitted {
             let size = window.bounds().size;
             if (f32::from(size.height) - height).abs() > 0.5 {
                 window.resize(gpui::size(size.width, px(height)));
@@ -890,7 +882,7 @@ impl Focusable for QuickComposer {
     }
 }
 
-fn kbd(text: &'static str) -> impl IntoElement {
+fn kbd(text: impl Into<SharedString>) -> impl IntoElement {
     div()
         .px_1()
         .rounded(px(4.))
@@ -898,7 +890,22 @@ fn kbd(text: &'static str) -> impl IntoElement {
         .border_color(content(0.12))
         .text_size(px(10.))
         .text_color(content(0.55))
-        .child(text)
+        .child(text.into())
+}
+/// The hint of `action`, with the return key drawn as the keycap glyph the
+/// footer uses.
+fn keycap(action: &dyn gpui::Action, cx: &App) -> Option<String> {
+    crate::commands::action_hint(action, cx).map(|keys| keys.replace('↩', "↵"))
+}
+/// Whether `keystroke` alone triggers one of `action`'s bindings in any
+/// context. The start-and-open key is matched here rather than handled as an
+/// action because the permissions list has no `Composer` context, so the
+/// binding would never dispatch there.
+fn is_bound(action: &dyn gpui::Action, keystroke: &gpui::Keystroke, cx: &App) -> bool {
+    cx.key_bindings()
+        .borrow()
+        .bindings_for_action(action)
+        .any(|binding| binding.match_keystrokes(std::slice::from_ref(keystroke)) == Some(false))
 }
 /// The toolbar's and header's pill buttons.
 fn pill(
@@ -925,13 +932,6 @@ fn pill(
                 .hover(|s| s.bg(content(0.08)).text_color(content(1.)))
         })
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-}
-/// Tailwind's amber-400, which marks full access and fast mode.
-fn amber(alpha: f32) -> gpui::Hsla {
-    gpui::Hsla::from(gpui::rgb(0xfbbf24)).opacity(alpha)
-}
-fn effort_name(value: &str) -> String {
-    crate::conversation::effort_name(value)
 }
 impl QuickComposer {
     fn header(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -973,7 +973,7 @@ impl QuickComposer {
         let project = if self.cwd.is_empty() {
             "No project".to_owned()
         } else {
-            self.project_label(&self.cwd)
+            self.project_label(&self.cwd, cx)
         };
         div()
             .flex_shrink_0()
@@ -1081,11 +1081,7 @@ impl QuickComposer {
                 .px(px(6.))
                 .when(self.projects.is_empty(), |d| d.opacity(0.5))
                 .when(!self.cwd.is_empty(), |d| {
-                    d.child(crate::project_settings::project_icon(
-                        &self.appearance.get(&self.cwd).cloned().unwrap_or_default(),
-                        &self.cwd,
-                        12.,
-                    ))
+                    d.child(self.appearances.read(cx).mark(&self.cwd, 12.))
                 })
                 .child(div().truncate().child(project))
                 .child(icon("chevron-down", 12.).text_color(content(0.4)))
@@ -1100,18 +1096,7 @@ impl QuickComposer {
         if self.attachments.is_empty() {
             return None;
         }
-        let attachments = &self.attachments;
-        self.photos.retain(|path, _| attachments.contains(path));
-        for path in &self.attachments {
-            if let Some(mime) = monocode_core::composer::image_mime(path)
-                && !self.photos.contains_key(path)
-            {
-                let origin = crate::transcript::attachments::Origin::Path(path.clone());
-                let photo = cx
-                    .new(|cx| crate::transcript::attachments::Photo::new(origin, mime.into(), cx));
-                self.photos.insert(path.clone(), photo);
-            }
-        }
+        let photos = self.attachments.photos(cx).clone();
         let busy = self.busy;
         Some(
             div()
@@ -1127,13 +1112,13 @@ impl QuickComposer {
                 .px(px(20.))
                 .pt_4()
                 .pb_1()
-                .children(self.attachments.iter().enumerate().map(|(ix, path)| {
+                .children(self.attachments.paths.iter().enumerate().map(|(ix, path)| {
                     let label = path
                         .file_name()
                         .unwrap_or_default()
                         .to_string_lossy()
                         .to_string();
-                    let photo = self.photos.get(path).cloned();
+                    let photo = photos.get(path).cloned();
                     let remove = div()
                         .id(("quick-remove-attachment", ix))
                         .role(Role::Button)
@@ -1148,13 +1133,9 @@ impl QuickComposer {
                         .text_color(content(0.6))
                         .hover(|s| s.bg(content(0.15)).text_color(content(1.)))
                         .child(icon("close", 10.))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if ix < this.attachments.len() {
-                                let path = this.attachments.remove(ix);
-                                this.staged_attachments.retain(|staged| staged != &path);
-                                cx.notify();
-                            }
-                        }));
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.remove_attachment(ix, cx)),
+                        );
                     div()
                         .id(("quick-attachment", ix))
                         .h(px(28.))
@@ -1183,11 +1164,7 @@ impl QuickComposer {
     }
     fn toolbar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let supported = self.attachments_supported();
-        let name = model_display_name(
-            self.kind,
-            self.model.as_deref().unwrap_or(""),
-            &model_name(self.kind, self.model.as_deref()),
-        );
+        let name = model_name(self.kind, self.model.as_deref());
         let can_submit = self.can_submit(cx);
         let draft = self.leading(cx) == Some(Command::Draft);
         // As the effort footer: only for a model that offers fast mode.
@@ -1218,13 +1195,13 @@ impl QuickComposer {
                 .size(px(26.))
                 .flex_shrink_0()
                 .justify_center()
-                .when(!supported || self.attaching || self.busy, |d| {
+                .when(!supported || self.attaching() || self.busy, |d| {
                     d.opacity(0.4)
                 })
                 .child(self.plus.probe())
                 .child(icon("plus", 14.).text_color(content(0.7)))
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    if supported && !this.attaching && !this.busy {
+                    if supported && !this.attaching() && !this.busy {
                         this.open(Picker::Attachments, window, cx)
                     }
                 })),
@@ -1241,15 +1218,11 @@ impl QuickComposer {
                 .py_1()
                 .child(provider_icon(self.kind.id(), 14.))
                 .child(div().truncate().child(name))
-                .when(fast, |d| d.child(crate::conversation::fast_bolt()))
+                .when(fast, |d| d.child(crate::ui::fast_bolt()))
                 .child(icon("chevron-down", 12.).text_color(content(0.4)))
                 .on_click(cx.listener(|this, _, window, cx| this.open(Picker::Model, window, cx))),
             )
-            .when(self.kind != Kind::Fx, |d| {
-                let permission = PERMISSIONS
-                    .iter()
-                    .find(|(mode, ..)| *mode == self.access)
-                    .map_or("lock", |(_, icon, _)| *icon);
+            .when(self.kind.facts().access_modes, |d| {
                 d.child(
                     pill(
                         "quick-permissions",
@@ -1259,9 +1232,9 @@ impl QuickComposer {
                     )
                     .px_2()
                     .py_1()
-                    .child(icon(permission, 14.).text_color(
+                    .child(icon(self.access.icon(), 14.).text_color(
                         if self.access == AccessMode::FullAccess {
-                            amber(0.9)
+                            crate::ui::warning(0.9)
                         } else {
                             content(0.7)
                         },
@@ -1285,37 +1258,41 @@ impl QuickComposer {
                     .text_size(px(11.))
                     .text_color(content(0.45))
                     .map(|d| {
-                        if self.attaching {
+                        if self.attaching() {
                             d.child(
                                 div()
                                     .id("quick-attaching")
                                     .role(Role::Status)
                                     .child("Adding attachment…"),
                             )
-                        } else if let Some(error) = self.error.clone() {
+                        } else if let Some(error) =
+                            self.error.clone().or(self.attachments.error.clone())
+                        {
                             d.child(
                                 div()
                                     .max_w(px(288.))
                                     .truncate()
-                                    .text_color(gpui::rgb(0xf87171))
+                                    .text_color(gpui::rgb(crate::ui::DANGER))
                                     .child(error),
                             )
                         } else {
-                            d.child(
+                            d.children(keycap(&input::Submit, cx).map(|keys| {
                                 div()
                                     .flex()
                                     .items_center()
                                     .gap_1()
-                                    .child(kbd("↵"))
-                                    .child("start"),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .child(kbd("⌘↵"))
-                                    .child("start and open"),
+                                    .child(kbd(keys))
+                                    .child("start")
+                            }))
+                            .children(
+                                keycap(&input::SubmitSecondary, cx).map(|keys| {
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(kbd(keys))
+                                        .child("start and open")
+                                }),
                             )
                         }
                     })
@@ -1388,40 +1365,36 @@ impl QuickComposer {
                         .child("No matching commands"),
                 )
             })
-            .children(
-                options
-                    .into_iter()
-                    .enumerate()
-                    .map(|(ix, (command, description))| {
-                        let name = command.name();
-                        let label = format!("{}{}", name[..1].to_uppercase(), &name[1..]);
-                        self.option_row(("quick-command", ix), ix == self.highlight, cx)
-                            .aria_label(label.clone())
+            .children(options.into_iter().enumerate().map(|(ix, command)| {
+                let description = command.summary();
+                let name = command.name();
+                let label = format!("{}{}", name[..1].to_uppercase(), &name[1..]);
+                self.option_row(("quick-command", ix), ix == self.highlight, cx)
+                    .aria_label(label.clone())
+                    .flex()
+                    .flex_col()
+                    .items_start()
+                    .gap(px(2.))
+                    .child(
+                        div()
                             .flex()
-                            .flex_col()
-                            .items_start()
-                            .gap(px(2.))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.))
-                                    .child(icon(command.icon(), 14.).text_color(command.color()))
-                                    .child(label),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.))
-                                    .line_height(px(16.))
-                                    .text_color(content(0.5))
-                                    .child(description),
-                            )
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.choose_command(ix, cx);
-                                window.focus(&this.input.focus_handle(cx), cx);
-                            }))
-                    }),
-            )
+                            .items_center()
+                            .gap(px(6.))
+                            .child(icon(command.icon(), 14.).text_color(command.color()))
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .line_height(px(16.))
+                            .text_color(content(0.5))
+                            .child(description),
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.choose_command(ix, cx);
+                        window.focus(&this.input.focus_handle(cx), cx);
+                    }))
+            }))
             .into_any_element()
     }
     fn permissions(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -1444,10 +1417,10 @@ impl QuickComposer {
                 cx.stop_propagation();
             }))
             .children(
-                PERMISSIONS
+                AccessMode::CHOOSABLE
                     .into_iter()
                     .enumerate()
-                    .map(|(ix, (mode, glyph, hint))| {
+                    .map(|(ix, mode)| {
                         let selected = mode == self.access;
                         self.option_row(("quick-permission", ix), ix == self.highlight, cx)
                             .aria_label(mode.label())
@@ -1457,13 +1430,13 @@ impl QuickComposer {
                             .flex()
                             .items_center()
                             .gap_3()
-                            .child(
-                                icon(glyph, 16.).text_color(if mode == AccessMode::FullAccess {
-                                    amber(0.9)
+                            .child(icon(mode.icon(), 16.).text_color(
+                                if mode == AccessMode::FullAccess {
+                                    crate::ui::warning(0.9)
                                 } else {
                                     content(0.75)
-                                }),
-                            )
+                                },
+                            ))
                             .child(
                                 div()
                                     .flex_1()
@@ -1479,7 +1452,7 @@ impl QuickComposer {
                                             .mt(px(2.))
                                             .text_size(px(11.))
                                             .text_color(content(0.45))
-                                            .child(hint),
+                                            .child(mode.hint()),
                                     ),
                             )
                             .when(selected, |d| {
@@ -1551,16 +1524,17 @@ impl QuickComposer {
                     })
                     .children(options.into_iter().enumerate().map(|(ix, path)| {
                         self.option_row(("quick-project-option", ix), ix == self.highlight, cx)
-                            .aria_label(self.project_label(&path))
+                            .aria_label(self.project_label(&path, cx))
                             .flex()
                             .items_center()
                             .gap(px(10.))
-                            .child(crate::project_settings::project_icon(
-                                &self.appearance.get(&path).cloned().unwrap_or_default(),
-                                &path,
-                                12.,
-                            ))
-                            .child(div().min_w_0().truncate().child(self.project_label(&path)))
+                            .child(self.appearances.read(cx).mark(&path, 12.))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(self.project_label(&path, cx)),
+                            )
                             .child(
                                 div()
                                     .ml_auto()
@@ -1647,7 +1621,7 @@ impl QuickComposer {
             )
             .into_any_element()
     }
-    /// QuickModelSelector.tsx's footer: fast mode, the effort, and a reset.
+    /// The footer: fast mode, the effort, and a reset.
     fn effort(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let model = self
             .models
@@ -1688,7 +1662,7 @@ impl QuickComposer {
             }
         };
         let pick_down = pick.clone();
-        let effort_label: SharedString = effort_name(&selected).into();
+        let effort_label: SharedString = crate::pickers::effort_name(&selected).into();
         Some(
             div()
                 .flex_shrink_0()
@@ -1722,10 +1696,13 @@ impl QuickComposer {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .when(fast, |d| d.bg(amber(0.2)).hover(|s| s.bg(amber(0.3))))
+                                    .when(fast, |d| {
+                                        d.bg(crate::ui::warning(0.2))
+                                            .hover(|s| s.bg(crate::ui::warning(0.3)))
+                                    })
                                     .when(!fast, |d| d.hover(|s| s.bg(content(0.08))))
                                     .child(icon("zap", 16.).text_color(if fast {
-                                        amber(1.)
+                                        crate::ui::warning(1.)
                                     } else {
                                         content(0.4)
                                     }))
@@ -1767,7 +1744,7 @@ impl QuickComposer {
                                 )
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.effort =
-                                        crate::conversation::preferred_effort(this.kind.id(), cx);
+                                        crate::pickers::preferred_effort(this.kind.id(), cx);
                                     this.fast = false;
                                     cx.notify();
                                 })),
@@ -1777,11 +1754,7 @@ impl QuickComposer {
                     div()
                         .id("quick-effort")
                         .role(Role::Slider)
-                        .aria_label(if self.kind == Kind::Codex {
-                            "Reasoning"
-                        } else {
-                            "Effort"
-                        })
+                        .aria_label(self.kind.facts().effort_noun)
                         .aria_value(effort_label)
                         .relative()
                         .h(px(24.))
@@ -1889,7 +1862,7 @@ impl Render for QuickComposer {
         let fill = if is_light() {
             floating_fill().opacity(0.8)
         } else {
-            gpui::rgba(0x1717178c).into()
+            background_base().opacity(0.55)
         };
         let mut root = div()
             .id("quick-composer")
@@ -1907,7 +1880,7 @@ impl Render for QuickComposer {
                         this.dismiss(window, cx);
                     }
                     cx.stop_propagation();
-                } else if key == "enter" && m.platform {
+                } else if is_bound(&input::SubmitSecondary, &event.keystroke, cx) {
                     this.launch(true, cx);
                     cx.stop_propagation();
                 } else if key == "p" && m.platform {
@@ -2043,7 +2016,7 @@ impl Render for QuickComposer {
                                 .px(px(20.))
                                 .pb_2()
                                 .text_size(px(12.))
-                                .text_color(amber(1.))
+                                .text_color(crate::ui::warning(1.))
                                 .child(
                                     "Choose a provider that supports attachments, or remove the attached files.",
                                 ),
@@ -2167,7 +2140,6 @@ mod tests {
         let window = cx.add_window(|_, cx| {
             QuickComposer::new(
                 vec!["/work/app".into(), "/work/site".into()],
-                HashMap::new(),
                 Launch::choice(
                     "/work/app".into(),
                     Kind::Codex,
@@ -2182,7 +2154,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn every_picker_opens_below_the_toolbar_and_escape_closes_it(cx: &mut TestAppContext) {
+    fn opening_an_open_picker_again_closes_it(cx: &mut TestAppContext) {
         let window = open(cx);
         for picker in [
             Picker::Project,
@@ -2223,12 +2195,179 @@ mod tests {
                 assert!(view.picker == Some(Picker::Commands));
                 assert_eq!(view.command_options(cx).len(), 1);
                 view.choose_command(0, cx);
-                assert_eq!(view.input.read(cx).content.as_ref(), "/plan ");
+                assert_eq!(view.input.read(cx).text().as_ref(), "/plan ");
                 assert!(view.picker.is_none());
                 // A bare mode is not a message yet.
                 assert!(!view.can_submit(cx));
             })
             .unwrap();
+    }
+
+    #[gpui::test]
+    fn a_new_placeholder_keeps_the_model_picker_over_a_slash_draft(cx: &mut TestAppContext) {
+        let window = open(cx);
+        window
+            .update(cx, |view, _, cx| {
+                view.input.update(cx, |i, cx| i.set_text("/pl".into(), cx));
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, window, cx| {
+                assert!(view.picker == Some(Picker::Commands));
+                view.open(Picker::Model, window, cx);
+                view.set_model(Kind::Claude, None, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, _| assert!(view.picker == Some(Picker::Model)))
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn removing_a_chip_deletes_only_a_staged_file(cx: &mut TestAppContext) {
+        let window = open(cx);
+        let id = monocode_core::util::ids::new_id();
+        let staged = paste_staging_dir().join(format!("test-{id}.png"));
+        let own_dir = std::env::temp_dir().join(format!("monocode-test-{id}"));
+        let own = own_dir.join("photo.png");
+        std::fs::create_dir_all(paste_staging_dir()).unwrap();
+        std::fs::create_dir_all(&own_dir).unwrap();
+        std::fs::write(&staged, b"png").unwrap();
+        std::fs::write(&own, b"png").unwrap();
+        window
+            .update(cx, |view, _, cx| {
+                view.attachments.paths = vec![staged.clone(), own.clone()];
+                view.remove_attachment(1, cx);
+                view.remove_attachment(0, cx);
+                assert!(view.attachments.is_empty());
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(!staged.exists());
+        assert!(own.exists());
+        std::fs::remove_dir_all(own_dir).unwrap();
+    }
+
+    #[gpui::test]
+    fn a_discarded_draft_deletes_its_staged_files(cx: &mut TestAppContext) {
+        let window = open(cx);
+        let staged =
+            paste_staging_dir().join(format!("test-{}.png", monocode_core::util::ids::new_id()));
+        std::fs::create_dir_all(paste_staging_dir()).unwrap();
+        std::fs::write(&staged, b"png").unwrap();
+        window
+            .update(cx, |view, window, cx| {
+                view.attachments.paths = vec![staged.clone()];
+                // Without the macOS panel, dismissing closes the window and
+                // the draft with it.
+                view.dismiss(window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(!staged.exists());
+    }
+
+    #[gpui::test]
+    fn a_stale_staged_file_is_swept_once_and_a_fresh_one_kept(cx: &mut TestAppContext) {
+        let dir = crate::shell::scratch_dir::ScratchDir::new("quick-staging-sweep");
+        let stale = dir.join("stale.png");
+        let fresh = dir.join("fresh.png");
+        for path in [&stale, &fresh] {
+            std::fs::write(path, b"png").unwrap();
+        }
+        let old = std::time::SystemTime::now() - STAGED_MAX_AGE * 2;
+        let age = |path: &PathBuf| {
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        };
+        age(&stale);
+        let mut controller = Controller::default();
+        cx.update(|cx| controller.sweep_once(dir.to_path_buf(), cx));
+        cx.run_until_parked();
+        assert!(!stale.exists());
+        assert!(fresh.exists());
+        age(&fresh);
+        cx.update(|cx| controller.sweep_once(dir.to_path_buf(), cx));
+        cx.run_until_parked();
+        assert!(fresh.exists(), "the sweep runs once per run");
+    }
+
+    #[gpui::test]
+    fn the_footer_keys_follow_the_keymap(cx: &mut TestAppContext) {
+        let (bound, shown) = if cfg!(target_os = "macos") {
+            ("cmd", "⌘")
+        } else {
+            ("ctrl", "Ctrl+")
+        };
+        cx.update(|cx| {
+            input::bind(cx);
+            assert_eq!(keycap(&input::Submit, cx).as_deref(), Some("↵"));
+            assert_eq!(
+                keycap(&input::SubmitSecondary, cx),
+                Some(format!("{shown}↵"))
+            );
+            cx.bind_keys([gpui::KeyBinding::new(
+                &format!("{bound}-alt-enter"),
+                input::SubmitSecondary,
+                Some("Composer"),
+            )]);
+            let alt = if cfg!(target_os = "macos") {
+                "⌥"
+            } else {
+                "Alt+"
+            };
+            assert_eq!(
+                keycap(&input::SubmitSecondary, cx),
+                Some(format!("{shown}{alt}↵"))
+            );
+        });
+    }
+
+    fn start_and_open(picker: Option<Picker>, cx: &mut TestAppContext) -> Option<Launch> {
+        cx.update(input::bind);
+        let window = open(cx);
+        let launched = std::rc::Rc::new(std::cell::RefCell::new(None));
+        window
+            .update(cx, |view, window, cx| {
+                let sink = launched.clone();
+                cx.subscribe_in(&cx.entity(), window, move |_, _, launch: &Launch, _, _| {
+                    *sink.borrow_mut() = Some(launch.clone());
+                })
+                .detach();
+                view.input
+                    .update(cx, |i, cx| i.set_text("fix it".into(), cx));
+                view.focus(window, cx);
+                if let Some(picker) = picker {
+                    view.open(picker, window, cx);
+                }
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.simulate_keystrokes(
+            window.into(),
+            if cfg!(target_os = "macos") {
+                "cmd-enter"
+            } else {
+                "ctrl-enter"
+            },
+        );
+        launched.take()
+    }
+
+    #[gpui::test]
+    fn the_start_and_open_key_launches_in_the_foreground(cx: &mut TestAppContext) {
+        assert!(start_and_open(None, cx).is_some_and(|l| l.foreground));
+    }
+
+    #[gpui::test]
+    fn the_start_and_open_key_launches_from_the_permissions_list(cx: &mut TestAppContext) {
+        assert!(start_and_open(Some(Picker::Permissions), cx).is_some_and(|l| l.foreground));
     }
 
     #[gpui::test]
@@ -2254,7 +2393,7 @@ mod tests {
             .update(cx, |view, _, cx| {
                 assert_eq!(view.message(cx), "fix the build");
                 view.launch(true, cx);
-                assert!(view.input.read(cx).content.is_empty());
+                assert!(view.input.read(cx).text().is_empty());
             })
             .unwrap();
         let launch = launched.borrow_mut().take().expect("launched");

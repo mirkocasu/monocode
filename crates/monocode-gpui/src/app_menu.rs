@@ -1,6 +1,5 @@
-//! The native menu bar, after the Tauri app's `menu.rs`. Items dispatch GPUI
-//! actions, so their shortcuts follow the live keymap and items the focused
-//! view cannot handle are disabled.
+//! The native menu bar. Items dispatch GPUI actions, so their shortcuts follow
+//! the live keymap and items the focused view cannot handle are disabled.
 use crate::{
     Quit,
     file_editor::{Find, Format, ReloadFile, Replace, Save, ToggleAutosave, ToggleWordWrap},
@@ -14,15 +13,21 @@ actions!(application, [Hide, HideOthers, ShowAll]);
 /// Opens a Help menu link in the browser.
 #[derive(Clone, Debug, PartialEq, gpui::Action)]
 #[action(namespace = application, no_json)]
-pub(crate) struct OpenUrl(pub &'static str);
+pub(crate) struct OpenUrl(pub String);
 
 const REPO: &str = "https://github.com/hardbeat920/monocode";
+/// What the app calls itself in its menus, window and update prompts.
+pub(crate) const APP_NAME: &str = "Monocode Native";
+
+fn issue_url(template: &str) -> OpenUrl {
+    OpenUrl(format!("{REPO}/issues/new?template={template}"))
+}
 
 pub(crate) fn bind(cx: &mut App) {
     cx.on_action(|_: &Hide, cx| cx.hide());
     cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
     cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
-    cx.on_action(|action: &OpenUrl, cx| cx.open_url(action.0));
+    cx.on_action(|action: &OpenUrl, cx| cx.open_url(&action.0));
     if cfg!(target_os = "macos") {
         cx.bind_keys([
             KeyBinding::new("cmd-h", Hide, None),
@@ -51,17 +56,17 @@ pub(crate) fn install(prefs: &crate::settings::Preferences, cx: &mut App) {
         return;
     }
     cx.set_menus(vec![
-        Menu::new("Monocode Native").items([
-            MenuItem::action("About Monocode Native", About),
+        Menu::new(APP_NAME).items([
+            MenuItem::action(format!("About {APP_NAME}"), About),
             MenuItem::separator(),
             MenuItem::action("Settings…", OpenSettings),
             MenuItem::action("Check for Updates…", CheckForUpdates),
             MenuItem::separator(),
-            MenuItem::action("Hide Monocode Native", Hide),
+            MenuItem::action(format!("Hide {APP_NAME}"), Hide),
             MenuItem::action("Hide Others", HideOthers),
             MenuItem::action("Show All", ShowAll),
             MenuItem::separator(),
-            MenuItem::action("Quit Monocode Native", Quit),
+            MenuItem::action(format!("Quit {APP_NAME}"), Quit),
         ]),
         Menu::new("File").items([
             MenuItem::action("Open Project…", OpenProject),
@@ -141,23 +146,24 @@ pub(crate) fn install(prefs: &crate::settings::Preferences, cx: &mut App) {
             MenuItem::action("Zoom", ZoomWindow),
         ]),
         Menu::new("Help").items([
-            MenuItem::action("MonoCode Website", OpenUrl("https://usemono.dev")),
-            MenuItem::action("View on GitHub", OpenUrl(REPO)),
+            MenuItem::action("MonoCode Website", OpenUrl("https://usemono.dev".into())),
+            MenuItem::action("View on GitHub", OpenUrl(REPO.into())),
             MenuItem::separator(),
-            MenuItem::action(
-                "Report a Bug…",
-                OpenUrl(concat!(
-                    "https://github.com/hardbeat920/monocode",
-                    "/issues/new?template=bug_report.yml"
-                )),
-            ),
-            MenuItem::action(
-                "Request a Feature…",
-                OpenUrl(concat!(
-                    "https://github.com/hardbeat920/monocode",
-                    "/issues/new?template=feature_request.yml"
-                )),
-            ),
+            MenuItem::action("Report a Bug…", issue_url("bug_report.yml")),
+            MenuItem::action("Request a Feature…", issue_url("feature_request.yml")),
         ]),
     ]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn issue_links_share_the_repository_url() {
+        assert_eq!(
+            issue_url("bug_report.yml").0,
+            format!("{REPO}/issues/new?template=bug_report.yml")
+        );
+    }
 }

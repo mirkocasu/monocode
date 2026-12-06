@@ -1,12 +1,10 @@
-//! Project appearance and the image treatments from React's background worker.
-use image::{imageops, ImageReader, RgbaImage};
+//! Project appearance and its image treatments.
+use image::{imageops, RgbaImage};
 use serde::{Deserialize, Serialize};
-use std::{
-    hash::{DefaultHasher, Hash, Hasher},
-    io::Cursor,
-    path::{Path, PathBuf},
-};
-pub type SourceImage = RgbaImage;
+use sha2::{Digest, Sha256};
+use std::collections::HashSet;
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
 
 pub const COLORS: [u32; 9] = [
     0x8b949c, 0x459cf7, 0xea603e, 0xf4bf25, 0x39c363, 0xe45a9f, 0xb168d4, 0x37beb4, 0xef8c39,
@@ -14,6 +12,14 @@ pub const COLORS: [u32; 9] = [
 pub const MASCOTS: [&str; 10] = [
     "invader", "ghost", "robot", "cat", "skull", "crab", "mushroom", "rocket", "dino", "frog",
 ];
+
+/// The slider ranges of the color and background settings, in whole units.
+pub const HUE_RANGE: (u32, u32) = (0, 360);
+pub const SATURATION_RANGE: (u32, u32) = (0, 100);
+pub const DARK_LIGHTNESS_RANGE: (u32, u32) = (0, 30);
+pub const SIDEBAR_OPACITY_RANGE: (u32, u32) = (15, 100);
+/// `prefs_schema::BACKGROUND_OPACITY` in percent.
+pub const BACKGROUND_VISIBILITY_RANGE: (u32, u32) = (5, 65);
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -30,9 +36,7 @@ pub struct ProjectAppearance {
 impl ProjectAppearance {
     pub fn label(&self, project: &str) -> String {
         if self.name.trim().is_empty() {
-            Path::new(project)
-                .file_name()
-                .map_or_else(|| project.into(), |s| s.to_string_lossy().into_owned())
+            crate::util::paths::basename(project)
         } else {
             self.name.clone()
         }
@@ -94,15 +98,17 @@ impl Default for ProjectTheme {
 }
 impl ProjectTheme {
     pub fn normalize(&mut self) {
-        self.hue = self.hue.min(360);
-        self.saturation = self.saturation.min(100);
-        self.dark_lightness = self.dark_lightness.min(30);
-        self.accent_color = self.accent_color.take().filter(|hex| {
-            hex.len() == 7
-                && hex
-                    .strip_prefix('#')
-                    .is_some_and(|h| h.chars().all(|c| c.is_ascii_hexdigit()))
-        });
+        self.hue = self.hue.clamp(HUE_RANGE.0, HUE_RANGE.1);
+        self.saturation = self
+            .saturation
+            .clamp(SATURATION_RANGE.0, SATURATION_RANGE.1);
+        self.dark_lightness = self
+            .dark_lightness
+            .clamp(DARK_LIGHTNESS_RANGE.0, DARK_LIGHTNESS_RANGE.1);
+        self.accent_color = self
+            .accent_color
+            .take()
+            .filter(|hex| crate::util::color::parse_hash_hex(hex).is_some());
         if self.workspace_theme.trim().is_empty() {
             self.workspace_theme = "default".into();
         }
@@ -172,18 +178,19 @@ impl Default for Background {
             path: String::new(),
             effect: Effect::None,
             scope: Scope::All,
-            empty_opacity: 0.24,
-            session_opacity: 0.24,
+            empty_opacity: crate::prefs_schema::BACKGROUND_OPACITY.2 as f32,
+            session_opacity: crate::prefs_schema::BACKGROUND_OPACITY.2 as f32,
         }
     }
 }
 impl Background {
     pub fn normalize(&mut self) {
+        let (min, max, default) = crate::prefs_schema::BACKGROUND_OPACITY;
         for value in [&mut self.empty_opacity, &mut self.session_opacity] {
             *value = if value.is_finite() {
-                value.clamp(0.05, 0.65)
+                value.clamp(min as f32, max as f32)
             } else {
-                0.24
+                default as f32
             };
         }
     }
@@ -205,16 +212,7 @@ pub fn read_image(path: &Path) -> Result<RgbaImage, String> {
         return Err("Choose an image smaller than 30 MB.".into());
     }
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-    let mut reader = ImageReader::new(Cursor::new(bytes))
-        .with_guessed_format()
-        .map_err(|e| e.to_string())?;
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(16_384);
-    limits.max_image_height = Some(16_384);
-    limits.max_alloc = Some(256 * 1024 * 1024);
-    reader.limits(limits);
-    let image = reader
-        .decode()
+    let image = crate::util::image::decode(&bytes, 16_384, 256 * 1024 * 1024)
         .map_err(|_| "Choose a PNG, JPEG, GIF, WebP, or BMP image.".to_owned())?;
     Ok(if image.width() > 2048 || image.height() > 2048 {
         image.thumbnail(2048, 2048)
@@ -238,14 +236,21 @@ pub fn import_image(
         image
     };
     std::fs::create_dir_all(directory).map_err(|e| e.to_string())?;
-    let mut hash = DefaultHasher::new();
-    project.hash(&mut hash);
-    image.dimensions().hash(&mut hash);
-    image.as_raw().hash(&mut hash);
+    // The name is part of the saved appearance, so it must not depend on the
+    // toolchain the way `DefaultHasher` does.
+    let (width, height) = image.dimensions();
+    let mut hash = Sha256::new();
+    hash.update(project.as_bytes());
+    hash.update(width.to_le_bytes());
+    hash.update(height.to_le_bytes());
+    hash.update(image.as_raw());
+    let name: String = hash.finalize()[..8]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
     let path: PathBuf = directory.join(format!(
-        "{}-{:016x}.png",
+        "{}-{name}.png",
         if logo { "logo" } else { "background" },
-        hash.finish()
     ));
     if !path.exists() {
         image
@@ -253,6 +258,47 @@ pub fn import_image(
             .map_err(|e| format!("Cannot save image: {e}"))?;
     }
     Ok(path.to_string_lossy().into_owned())
+}
+
+/// The file names of the images `appearances` and any `other_paths` (such as
+/// the global background or Mono backgrounds) use. Names rather than paths:
+/// `import_image` names each copy by its content, and the data folder a saved
+/// path starts with can be spelled differently on another launch
+/// (`--monocode-db`, a moved or symlinked folder).
+pub fn referenced_images<'a>(
+    appearances: impl IntoIterator<Item = &'a ProjectAppearance>,
+    other_paths: impl IntoIterator<Item = &'a str>,
+) -> HashSet<OsString> {
+    appearances
+        .into_iter()
+        .flat_map(|appearance| {
+            let background = appearance.background.as_ref().map(|b| b.path.as_str());
+            appearance.logo.as_deref().into_iter().chain(background)
+        })
+        .chain(other_paths)
+        .filter_map(|path| Path::new(path).file_name().map(OsStr::to_os_string))
+        .collect()
+}
+
+/// Deletes the copies `import_image` made in `directory` that `keep` does not
+/// name, which a replaced logo or background leaves behind. Returns how many
+/// went.
+pub fn sweep_images(directory: &Path, keep: &HashSet<OsString>) -> usize {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name();
+            let text = name.to_string_lossy();
+            (text.starts_with("logo-") || text.starts_with("background-"))
+                && text.ends_with(".png")
+                && entry.file_type().is_ok_and(|kind| kind.is_file())
+                && !keep.contains(&name)
+        })
+        .filter(|entry| std::fs::remove_file(entry.path()).is_ok())
+        .count()
 }
 
 pub fn background_fade(y: f32, empty: bool, haze: bool) -> f32 {
@@ -295,7 +341,7 @@ pub fn background_fade(y: f32, empty: bool, haze: bool) -> f32 {
     0.
 }
 
-/// View-independent artwork, matching the React worker. Crop, fade and Haze
+/// View-independent artwork. Crop, fade and Haze
 /// belong to the view and must not trigger another texture job during resize.
 /// Takes the decoded source so plain artwork becomes the texture without a
 /// second full-size copy.
@@ -303,98 +349,26 @@ pub fn background_texture(source: RgbaImage, effect: Effect) -> RgbaImage {
     if matches!(effect, Effect::None | Effect::GradientBlur) {
         source
     } else {
-        effect_pixels(&source, effect, true, false, 1.)
+        effect_pixels(&source, effect, true, false)
     }
 }
 
 /// Backends without the Metal layer compositor bake Haze into the source;
 /// their cover crop and opacity mask still follow the current view immediately.
 pub fn software_background_texture(
-    source: &RgbaImage,
+    source: RgbaImage,
     effect: Effect,
     empty: bool,
     preview: bool,
 ) -> RgbaImage {
     if effect == Effect::GradientBlur {
-        effect_pixels(source, effect, empty, preview, 1.)
+        effect_pixels(&source, effect, empty, preview)
     } else {
-        background_texture(source.clone(), effect)
+        background_texture(source, effect)
     }
 }
 
-/// React processes texture effects at the artwork's resolution, then the view
-/// cover-crops the result and applies its own fade. CSS blur uses view pixels.
-pub fn render_background(
-    source: &RgbaImage,
-    effect: Effect,
-    width: u32,
-    height: u32,
-    empty: bool,
-) -> RgbaImage {
-    render_background_scaled(source, effect, width, height, empty, false, 1.)
-}
-pub fn render_background_scaled(
-    source: &RgbaImage,
-    effect: Effect,
-    width: u32,
-    height: u32,
-    empty: bool,
-    preview: bool,
-    scale: f32,
-) -> RgbaImage {
-    let textured = if matches!(
-        effect,
-        Effect::Dither | Effect::Ascii | Effect::Halftone | Effect::Scanlines
-    ) {
-        effect_pixels(source, effect, empty, preview, scale)
-    } else {
-        source.clone()
-    };
-    let covered = cover_image(&textured, width, height);
-    let mut output = if effect == Effect::GradientBlur {
-        effect_pixels(&covered, effect, empty, preview, scale)
-    } else {
-        covered
-    };
-    let height = output.height();
-    for (_, y, pixel) in output.enumerate_pixels_mut() {
-        pixel[3] = (pixel[3] as f32
-            * background_fade(
-                y as f32 / height as f32,
-                empty,
-                effect == Effect::GradientBlur,
-            ))
-        .round() as u8;
-    }
-    output
-}
-fn cover_image(source: &RgbaImage, width: u32, height: u32) -> RgbaImage {
-    let width = width.clamp(1, 2048);
-    let height = height.clamp(1, 2048);
-    let aspect = width as f64 / height as f64;
-    let crop_width = source
-        .width()
-        .min((source.height() as f64 * aspect).round().max(1.) as u32);
-    let crop_height = source
-        .height()
-        .min((source.width() as f64 / aspect).round().max(1.) as u32);
-    let cropped = imageops::crop_imm(
-        source,
-        (source.width() - crop_width) / 2,
-        (source.height() - crop_height) / 2,
-        crop_width,
-        crop_height,
-    )
-    .to_image();
-    imageops::resize(&cropped, width, height, imageops::FilterType::Triangle)
-}
-fn effect_pixels(
-    source: &RgbaImage,
-    effect: Effect,
-    empty: bool,
-    preview: bool,
-    scale: f32,
-) -> RgbaImage {
+fn effect_pixels(source: &RgbaImage, effect: Effect, empty: bool, preview: bool) -> RgbaImage {
     let (width, height) = source.dimensions();
     let mut output = source.clone();
     let soft = (effect == Effect::GradientBlur).then(|| {
@@ -406,7 +380,7 @@ fn effect_pixels(
                 7.
             } else {
                 5.
-            } * scale,
+            },
         )
     });
     let strong = (effect == Effect::GradientBlur).then(|| {
@@ -418,7 +392,7 @@ fn effect_pixels(
                 18.
             } else {
                 12.
-            } * scale,
+            },
         )
     });
     const BAYER: [[f32; 4]; 4] = [
@@ -516,17 +490,118 @@ fn effect_pixels(
     output
 }
 
-pub fn png_bytes(image: RgbaImage) -> Result<Vec<u8>, String> {
-    let mut bytes = Cursor::new(Vec::new());
-    image
-        .write_to(&mut bytes, image::ImageFormat::Png)
-        .map_err(|e| e.to_string())?;
-    Ok(bytes.into_inner())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn the_slider_ranges_are_the_ones_the_settings_were_saved_with() {
+        assert_eq!(
+            [
+                HUE_RANGE,
+                SATURATION_RANGE,
+                DARK_LIGHTNESS_RANGE,
+                SIDEBAR_OPACITY_RANGE,
+                BACKGROUND_VISIBILITY_RANGE,
+            ],
+            [(0, 360), (0, 100), (0, 30), (15, 100), (5, 65)]
+        );
+        let (min, max, _) = crate::prefs_schema::BACKGROUND_OPACITY;
+        assert_eq!(
+            BACKGROUND_VISIBILITY_RANGE,
+            ((min * 100.).round() as u32, (max * 100.).round() as u32)
+        );
+        let mut theme = ProjectTheme {
+            hue: 900,
+            saturation: 400,
+            dark_lightness: 99,
+            ..Default::default()
+        };
+        theme.normalize();
+        assert_eq!(
+            (theme.hue, theme.saturation, theme.dark_lightness),
+            (360, 100, 30)
+        );
+        let mut background = Background {
+            empty_opacity: 9.,
+            session_opacity: f32::NAN,
+            ..Default::default()
+        };
+        background.normalize();
+        assert_eq!(
+            (background.empty_opacity, background.session_opacity),
+            (0.65, 0.24)
+        );
+        background.empty_opacity = 0.;
+        background.normalize();
+        assert_eq!(background.empty_opacity, 0.05);
+    }
+    #[test]
+    fn sweeping_keeps_every_referenced_image_and_removes_the_replaced_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let make = |source: &str, project: &str, logo: bool, shade: u8| {
+            let source = dir.path().join(source);
+            RgbaImage::from_pixel(8, 8, image::Rgba([shade, 0, 0, 255]))
+                .save(&source)
+                .unwrap();
+            import_image(&source, &dir.path().join("images"), project, logo).unwrap()
+        };
+        let old_logo = make("a.png", "/work/a", true, 10);
+        let new_logo = make("b.png", "/work/a", true, 20);
+        let background = make("c.png", "/work/b", false, 30);
+        let global = make("d.png", "global", false, 40);
+        let mono_bg = make("m.png", "mono:1", false, 45);
+        let replaced = make("e.png", "/work/b", false, 50);
+        let unrelated = dir.path().join("images/notes.txt");
+        std::fs::write(&unrelated, "keep").unwrap();
+        let appearances = [
+            ProjectAppearance {
+                logo: Some(new_logo.clone()),
+                ..Default::default()
+            },
+            ProjectAppearance {
+                background: Some(Background {
+                    path: background.clone(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        ];
+        let keep = referenced_images(&appearances, [global.as_str(), mono_bg.as_str()]);
+
+        assert_eq!(sweep_images(&dir.path().join("images"), &keep), 2);
+
+        for gone in [&old_logo, &replaced] {
+            assert!(!Path::new(gone).exists(), "{gone}");
+        }
+        for kept in [&new_logo, &background, &global, &mono_bg] {
+            assert!(Path::new(kept).exists(), "{kept}");
+        }
+        assert!(unrelated.exists());
+        assert_eq!(sweep_images(&dir.path().join("missing"), &keep), 0);
+    }
+    #[test]
+    fn sweeping_keeps_an_image_saved_under_another_spelling_of_the_data_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("a.png");
+        RgbaImage::from_pixel(8, 8, image::Rgba([10, 0, 0, 255]))
+            .save(&source)
+            .unwrap();
+        let images = dir.path().join("data/images");
+        let logo = import_image(&source, &images, "/work/a", true).unwrap();
+        let saved = dir
+            .path()
+            .join("elsewhere/../data/./images")
+            .join(Path::new(&logo).file_name().unwrap());
+        let appearance = ProjectAppearance {
+            logo: Some(saved.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+
+        let keep = referenced_images([&appearance], None);
+
+        assert_eq!(sweep_images(&images, &keep), 0);
+        assert!(Path::new(&logo).exists());
+    }
     #[test]
     fn dither_matches_the_react_workers_palette_and_two_pixel_bayer_cells() {
         let source = RgbaImage::from_pixel(9, 9, image::Rgba([130, 180, 210, 127]));
@@ -547,38 +622,28 @@ mod tests {
         );
     }
     #[test]
-    fn dither_texture_scales_with_the_artwork_in_the_preview() {
-        let source = RgbaImage::from_pixel(128, 64, image::Rgba([130, 180, 210, 255]));
-        let full = render_background(&source, Effect::Dither, 128, 64, true);
-        let preview = render_background(&source, Effect::Dither, 64, 32, true);
-        let reduced = imageops::resize(&full, 64, 32, imageops::FilterType::Triangle);
-        for x in 0..64 {
-            assert_eq!(
-                preview.get_pixel(x, 0).0[..3],
-                reduced.get_pixel(x, 0).0[..3]
-            );
-        }
-    }
-    #[test]
-    fn effects_keep_cover_dimensions_fade_and_change_pixels() {
+    fn software_textures_keep_the_artwork_size_and_own_its_pixels() {
         let source = RgbaImage::from_fn(64, 48, |x, y| {
             image::Rgba([(x * 4) as u8, (y * 5) as u8, 90, 255])
         });
-        let plain = render_background(&source, Effect::None, 41, 33, true);
         for effect in Effect::ALL {
-            let result = render_background(&source, effect, 41, 33, true);
-            assert_eq!(result.dimensions(), (41, 33));
-            assert_eq!(result.get_pixel(0, 0)[3], 255);
-            assert_eq!(result.get_pixel(20, 32)[3], 0);
+            let result = software_background_texture(source.clone(), effect, true, false);
+            assert_eq!(result.dimensions(), (64, 48));
             if effect != Effect::None {
-                assert_ne!(result, plain, "{effect:?}");
+                assert_ne!(result, source, "{effect:?}");
             }
         }
+        let plain = source.clone();
+        let pixels = plain.as_raw().as_ptr();
+        let result = software_background_texture(plain, Effect::None, true, false);
+        assert_eq!(
+            result.as_raw().as_ptr(),
+            pixels,
+            "plain artwork is not copied"
+        );
         let dark = RgbaImage::from_pixel(4, 4, image::Rgba([0, 0, 0, 100]));
         assert_eq!(
-            render_background(&dark, Effect::Dither, 4, 4, true)
-                .get_pixel(0, 0)
-                .0,
+            background_texture(dark, Effect::Dither).get_pixel(0, 0).0,
             [0, 0, 0, 100]
         );
     }
@@ -610,6 +675,18 @@ mod tests {
                 .unwrap(),
             appearance
         );
+    }
+    #[test]
+    fn an_imported_image_keeps_its_name_whatever_the_toolchain() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("original.png");
+        RgbaImage::from_pixel(2, 2, image::Rgba([1, 2, 3, 255]))
+            .save(&source)
+            .unwrap();
+        let imported =
+            import_image(&source, &directory.path().join("assets"), "/project", false).unwrap();
+        let name = Path::new(&imported).file_name().unwrap().to_string_lossy();
+        assert_eq!(name, "background-50b416dbc48efdd4.png");
     }
     #[test]
     fn importing_owns_the_image_and_rejects_invalid_files() {

@@ -1,5 +1,5 @@
-//! useComposerDockMotion.ts: move the first submitted composer's painted surface
-//! from its empty-session slot to the dock, without moving the transcript layout.
+//! Moves the first submitted composer's painted surface from its empty-session
+//! slot to the dock, without moving the transcript layout.
 use gpui::{
     AnyElement, App, Bounds, Element, ElementId, GlobalElementId, InspectorElementId, IntoElement,
     LayoutId, Pixels, Point, Window, point, px,
@@ -60,7 +60,7 @@ impl ComposerMotion {
             return (Point::default(), false);
         }
         let t = elapsed.as_secs_f32() / DURATION.as_secs_f32();
-        let remaining = 1. - crate::reveal::bezier(t, 0.22, 1., 0.36, 1.);
+        let remaining = 1. - crate::motion::ease_out(t);
         (delta * remaining, true)
     }
     #[cfg(test)]

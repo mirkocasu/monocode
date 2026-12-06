@@ -1,5 +1,8 @@
 use super::*;
+use crate::memory_policy::{ATTACHMENT_BYTES, ATTACHMENT_ITEMS};
+use crate::ui::{attachment_thumbnail, icon};
 use gpui::{AnyElement, ImageSource};
+use monocode_core::transcript::Role as RowRole;
 use std::path::PathBuf;
 
 #[derive(Clone)]
@@ -46,6 +49,18 @@ impl Attachment {
         }
     }
 
+    /// Stands for a message's files when their saved list cannot be read, so
+    /// they do not vanish without a trace.
+    fn unreadable() -> Self {
+        Self {
+            name: "Unreadable attachments".into(),
+            path: None,
+            mime: "".into(),
+            image: false,
+            data: None,
+        }
+    }
+
     /// Everything a chip's size depends on. Embedded image data is skipped:
     /// it can be large, and chips have a fixed size.
     pub(super) fn hash_layout(&self, state: &mut impl std::hash::Hasher) {
@@ -66,22 +81,71 @@ impl Attachment {
 }
 
 pub(crate) fn message(rows: &[Row], end: usize, text: &str) -> (Option<String>, Arc<[Attachment]>) {
-    if let Some(manifest) = rows
-        .get(end)
-        .filter(|row| row.role == monocode_core::transcript::attachments::ROLE)
-    {
-        let files: Vec<serde_json::Value> =
-            serde_json::from_str(&manifest.text).unwrap_or_default();
-        return (
-            None,
-            files.into_iter().map(Attachment::from_value).collect(),
-        );
+    if let Some(manifest) = rows.get(end).filter(|row| row.role == RowRole::Attachments) {
+        let files = match serde_json::from_str::<Vec<serde_json::Value>>(&manifest.text) {
+            Ok(files) => files.into_iter().map(Attachment::from_value).collect(),
+            Err(error) => {
+                eprintln!("monocode: unreadable attachment list: {error}");
+                Arc::from([Attachment::unreadable()])
+            }
+        };
+        return (None, files);
     }
     let (body, paths) = monocode_core::transcript::attachments::legacy_tail(text);
     (
         (!paths.is_empty()).then(|| body.to_owned()),
         Attachment::from_paths(&paths),
     )
+}
+
+/// The decoded photos a transcript keeps by position, bounded in count and
+/// bytes while scrolling long histories. The least recently drawn go first.
+#[derive(Default)]
+pub(super) struct PhotoCache {
+    photos: HashMap<String, (gpui::Entity<Photo>, u64)>,
+    clock: u64,
+}
+
+impl PhotoCache {
+    pub(super) fn touch(&mut self, key: &str) -> Option<gpui::Entity<Photo>> {
+        self.clock += 1;
+        let (photo, used) = self.photos.get_mut(key)?;
+        *used = self.clock;
+        Some(photo.clone())
+    }
+
+    pub(super) fn insert(&mut self, key: String, photo: gpui::Entity<Photo>, cx: &gpui::App) {
+        self.clock += 1;
+        self.photos.insert(key.clone(), (photo, self.clock));
+        while self.photos.len() > ATTACHMENT_ITEMS
+            || self
+                .photos
+                .values()
+                .map(|(photo, _)| photo.read(cx).bytes)
+                .sum::<usize>()
+                > ATTACHMENT_BYTES
+        {
+            let Some(oldest) = self
+                .photos
+                .iter()
+                .filter(|(photo, _)| **photo != key)
+                .min_by_key(|(_, (_, used))| *used)
+                .map(|(photo, _)| photo.clone())
+            else {
+                break;
+            };
+            self.photos.remove(&oldest);
+        }
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.photos.clear();
+    }
+
+    #[cfg(test)]
+    pub(super) fn values(&self) -> impl Iterator<Item = &gpui::Entity<Photo>> {
+        self.photos.values().map(|(photo, _)| photo)
+    }
 }
 
 /// Where a chip's pixels come from: the transcript's embedded copy, or a file.
@@ -101,10 +165,9 @@ impl Origin {
 
     fn same(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Embedded(a), Self::Embedded(b)) => {
-                Arc::ptr_eq(a, b)
-                    || (monocode_core::remote::attachments::is_attachment_source(b) && a == b)
-            }
+            // Every rebuild parses the saved list into new strings, so the
+            // same picture arrives under another pointer.
+            (Self::Embedded(a), Self::Embedded(b)) => Arc::ptr_eq(a, b) || a == b,
             (Self::Path(a), Self::Path(b)) => a == b,
             _ => false,
         }
@@ -137,18 +200,18 @@ pub(crate) struct Photo {
     whole: bool,
     /// The decoded sprite's pixel size, which gives a whole photo its shape.
     shape: Option<(u32, u32)>,
+    /// The file could not be read: the chip says so instead of waiting.
+    failed: bool,
 }
 
 impl Photo {
-    pub(crate) fn new(origin: Origin, mime: SharedString, cx: &mut Context<Self>) -> Self {
-        Self::build(origin, mime, false, cx)
-    }
-
-    pub(crate) fn whole(origin: Origin, mime: SharedString, cx: &mut Context<Self>) -> Self {
-        Self::build(origin, mime, true, cx)
-    }
-
-    fn build(origin: Origin, mime: SharedString, whole: bool, cx: &mut Context<Self>) -> Self {
+    /// `whole` shows the picture at its own shape instead of a square chip.
+    pub(crate) fn new(
+        origin: Origin,
+        mime: SharedString,
+        whole: bool,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let format = match mime.as_ref() {
             "image/jpeg" | "image/jpg" => gpui::ImageFormat::Jpeg,
             "image/gif" => gpui::ImageFormat::Gif,
@@ -179,9 +242,13 @@ impl Photo {
             let (shape, source) = match work.await {
                 Ok(Ok((shape, sprite))) => (Some(shape), Some(ImageSource::Render(sprite))),
                 Ok(Err(encoded)) => (None, Some(ImageSource::from(encoded))),
-                Err(_) => (None, None),
+                Err(error) => {
+                    eprintln!("monocode: attachment image unreadable: {error}");
+                    (None, None)
+                }
             };
             let _ = this.update(cx, |this, cx| {
+                this.failed = source.is_none();
                 this.shape = shape;
                 this.source = source;
                 cx.notify();
@@ -207,11 +274,18 @@ impl Photo {
             source: None,
             whole,
             shape: None,
+            failed: false,
         }
     }
 
-    pub(crate) fn matches(&self, origin: &Origin, mime: &SharedString) -> bool {
-        self.origin.same(origin) && &self.mime == mime
+    /// Whether this photo shows `origin`. It then holds that copy of the
+    /// data, so the next check is a pointer compare and the older copy can go.
+    pub(crate) fn adopt(&mut self, origin: &Origin, mime: &SharedString) -> bool {
+        let same = self.origin.same(origin) && &self.mime == mime;
+        if same {
+            self.origin = origin.clone();
+        }
+        same
     }
 }
 
@@ -230,7 +304,6 @@ fn photo_size(shape: Option<(u32, u32)>) -> (f32, f32) {
 impl Render for Photo {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         if self.whole {
-            // AttachmentChip's `photo`: max-h-60 max-w-60 rounded-2xl.
             let (width, height) = photo_size(self.shape);
             let frame = div()
                 .w(px(width))
@@ -247,6 +320,13 @@ impl Render for Photo {
                             .object_fit(gpui::ObjectFit::Cover),
                     )
                     .into_any_element(),
+                None if self.failed => frame
+                    .bg(content(0.06))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(icon("circle-alert", 16.).text_color(content(0.45)))
+                    .into_any_element(),
                 // Until it decodes, a quiet square holds the photo's place.
                 None => frame.bg(content(0.06)).into_any_element(),
             };
@@ -262,7 +342,7 @@ impl Render for Photo {
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(icon("file", 14.))
+                .child(icon(if self.failed { "circle-alert" } else { "file" }, 14.))
                 .into_any_element()
         }
     }
@@ -346,38 +426,12 @@ impl TranscriptView {
             let key = format!("{key}-{ix}");
             let cached = self
                 .attachment_images
-                .get(&key)
-                .filter(|photo| photo.read(cx).matches(&origin, &file.mime))
-                .cloned();
+                .touch(&key)
+                .filter(|photo| photo.update(cx, |photo, _| photo.adopt(&origin, &file.mime)));
             let photo = cached.unwrap_or_else(|| {
                 let mime = file.mime.clone();
-                let photo = cx.new(|cx| {
-                    if whole {
-                        Photo::whole(origin, mime, cx)
-                    } else {
-                        Photo::new(origin, mime, cx)
-                    }
-                });
-                self.attachment_images.insert(key.clone(), photo.clone());
-                // Bound decoded image ownership while scrolling long histories.
-                while self.attachment_images.len() > 32
-                    || self
-                        .attachment_images
-                        .values()
-                        .map(|photo| photo.read(cx).bytes)
-                        .sum::<usize>()
-                        > 64 * 1024 * 1024
-                {
-                    let Some(old) = self
-                        .attachment_images
-                        .keys()
-                        .find(|old| **old != key)
-                        .cloned()
-                    else {
-                        break;
-                    };
-                    self.attachment_images.remove(&old);
-                }
+                let photo = cx.new(|cx| Photo::new(origin, mime, whole, cx));
+                self.attachment_images.insert(key, photo.clone(), cx);
                 photo
             });
             photo.into_any_element()
@@ -452,9 +506,10 @@ mod tests {
         assert_eq!(names(&rest), ["lost.png", "notes.txt"]);
     }
 
+    use crate::shell::scratch_dir::ScratchDir;
     use gpui::{
-        Context, ImageSource, ImgResourceLoader, IntoElement, Render, Resource, Styled,
-        TestAppContext, Window, img, px,
+        AppContext, Context, ImageSource, IntoElement, Render, Styled, TestAppContext, Window, img,
+        px,
     };
 
     struct Viewer(ImageSource);
@@ -466,26 +521,121 @@ mod tests {
     }
 
     #[gpui::test]
-    fn evicting_a_decoded_source_frees_its_sprite(cx: &mut TestAppContext) {
-        let path = std::env::temp_dir().join(format!("photo-evict-{}.png", std::process::id()));
+    fn releasing_a_photo_frees_its_sprite(cx: &mut TestAppContext) {
+        let dir = ScratchDir::new("photo-release");
+        let path = dir.join("red.png");
         image::RgbaImage::from_pixel(2, 2, image::Rgba([255, 0, 0, 255]))
             .save(&path)
             .unwrap();
-        let resource = Resource::Path(path.clone().into());
-        let source = ImageSource::Resource(resource.clone());
-        let (_view, cx) = cx.add_window_view(|_, _| Viewer(source.clone()));
+        let photo = cx
+            .new(|cx| super::Photo::new(super::Origin::Path(path), "image/png".into(), false, cx));
         cx.run_until_parked();
-        let image = cx
-            .update(|_, cx| cx.fetch_asset::<ImgResourceLoader>(&resource))
-            .and_then(Result::ok)
-            .expect("the image should have decoded");
-        assert!(cx.update(|window, _| window.has_image_atlas_entry(&image)));
+        let source = photo
+            .read_with(cx, |photo, _| photo.source.clone())
+            .expect("the photo should have decoded");
+        let ImageSource::Render(sprite) = source.clone() else {
+            panic!("a decoded photo keeps a render image");
+        };
+        let (_view, cx) = cx.add_window_view(|_, _| Viewer(source));
+        cx.run_until_parked();
+        assert!(cx.update(|window, _| window.has_image_atlas_entry(&sprite)));
 
-        // Views release their images from outside any window update.
-        let app: &TestAppContext = cx;
-        app.update(|cx| source.evict(cx));
-        assert!(!cx.update(|window, _| window.has_image_atlas_entry(&image)));
-        assert!(!cx.update(|_, cx| source.is_asset_cached(cx)));
-        let _ = std::fs::remove_file(path);
+        drop(photo);
+        cx.update(|_, _| {});
+        cx.run_until_parked();
+        assert!(!cx.update(|window, _| window.has_image_atlas_entry(&sprite)));
+    }
+
+    fn manifest_row(text: String) -> monocode_core::transcript::Row {
+        monocode_core::transcript::Row {
+            role: monocode_core::transcript::Role::Attachments,
+            text,
+            first: true,
+            sent_at: None,
+            action: None,
+        }
+    }
+
+    #[gpui::test]
+    fn a_rebuild_keeps_the_decoded_photo_of_an_embedded_image(cx: &mut TestAppContext) {
+        use base64::Engine;
+        let mut png = Vec::new();
+        image::RgbaImage::from_pixel(2, 2, image::Rgba([255, 0, 0, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let data = base64::engine::general_purpose::STANDARD.encode(png);
+        let manifest = serde_json::json!([
+            {"kind": "image", "name": "shot.png", "mimeType": "image/png", "data": data}
+        ])
+        .to_string();
+        let (view, cx) = cx.add_window_view(|_, _| crate::transcript::TranscriptView::new());
+        view.update(cx, |view, cx| {
+            let prompt = monocode_core::transcript::Row {
+                role: "user".into(),
+                text: "Look at this".into(),
+                first: true,
+                sent_at: None,
+                action: None,
+            };
+            view.patch(0, vec![prompt, manifest_row(manifest)], cx);
+        });
+        cx.run_until_parked();
+        let photos = |view: &crate::transcript::TranscriptView| {
+            view.attachment_images
+                .values()
+                .map(|photo| photo.entity_id())
+                .collect::<Vec<_>>()
+        };
+        let before = view.update(cx, |view, _| photos(view));
+        assert_eq!(before.len(), 1);
+        // Saving a draft, a fold toggle and a commit-files load all rebuild.
+        view.update(cx, |view, cx| view.rebuild(0, cx));
+        cx.run_until_parked();
+        assert_eq!(view.update(cx, |view, _| photos(view)), before);
+    }
+
+    #[test]
+    fn an_unreadable_attachment_list_leaves_a_chip() {
+        let rows = [manifest_row("{not json".into())];
+        let (_, files) = super::message(&rows, 0, "");
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].name.as_ref(), "Unreadable attachments");
+        assert!(!files[0].image);
+    }
+
+    #[gpui::test]
+    fn a_photo_whose_file_cannot_be_read_says_so(cx: &mut TestAppContext) {
+        let missing =
+            std::env::temp_dir().join(format!("photo-missing-{}.png", std::process::id()));
+        let photo = cx.new(|cx| {
+            super::Photo::new(super::Origin::Path(missing), "image/png".into(), false, cx)
+        });
+        assert!(!photo.read_with(cx, |photo, _| photo.failed));
+        cx.run_until_parked();
+        assert!(photo.read_with(cx, |photo, _| photo.failed));
+    }
+
+    #[gpui::test]
+    fn past_its_bound_the_cache_drops_the_photo_drawn_longest_ago(cx: &mut TestAppContext) {
+        let missing = std::env::temp_dir().join("photo-lru-missing.png");
+        let mut cache = super::PhotoCache::default();
+        let photo = |cx: &mut TestAppContext| {
+            let missing = missing.clone();
+            cx.new(|cx| {
+                super::Photo::new(super::Origin::Path(missing), "image/png".into(), false, cx)
+            })
+        };
+        for n in 0..super::ATTACHMENT_ITEMS {
+            let entry = photo(cx);
+            cx.update(|cx| cache.insert(format!("photo-{n}"), entry, cx));
+        }
+        // The oldest is drawn again, so the next oldest is the one to go.
+        assert!(cache.touch("photo-0").is_some());
+        let entry = photo(cx);
+        cx.update(|cx| cache.insert("photo-new".into(), entry, cx));
+        assert!(cache.touch("photo-0").is_some());
+        assert!(cache.touch("photo-1").is_none());
+        assert!(cache.touch("photo-new").is_some());
+        assert_eq!(cache.values().count(), super::ATTACHMENT_ITEMS);
     }
 }

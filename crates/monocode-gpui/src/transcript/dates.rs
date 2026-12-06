@@ -1,7 +1,9 @@
-//! AgentTranscript's DaySeparator and opensNewStretch, in the reader's local time.
-//! Like a messaging app, a badge marks each new day; times stay on messages.
+//! Day separators, in the reader's local time. Like a messaging app, a badge
+//! marks each new day; times stay on messages.
 use super::*;
 use chrono::{DateTime, Datelike, Local, NaiveDate};
+use monocode_core::time::local_day;
+use monocode_core::transcript::{Role as RowRole, turn_key};
 
 pub(super) fn full_stamp(at: u64) -> String {
     i64::try_from(at)
@@ -9,11 +11,6 @@ pub(super) fn full_stamp(at: u64) -> String {
         .and_then(DateTime::from_timestamp_millis)
         .map(|date| date.with_timezone(&Local).format("%c").to_string())
         .unwrap_or_default()
-}
-
-fn local_day(at: u64) -> Option<NaiveDate> {
-    DateTime::from_timestamp_millis(i64::try_from(at).ok()?)
-        .map(|date| date.with_timezone(&Local).date_naive())
 }
 
 pub(crate) fn opens_stretch(at: Option<u64>, previous: Option<u64>) -> bool {
@@ -85,7 +82,7 @@ pub(super) fn opens_later_day(source: &[Row], start: usize) -> bool {
     let Some(day) = row.sent_at.and_then(local_day) else {
         return false;
     };
-    row.role == "assistant"
+    row.role == RowRole::Assistant
         && row.first
         && source[..start]
             .iter()
@@ -112,26 +109,26 @@ impl TranscriptView {
     /// A user opens its stretch above its bubble. A standalone/internal run
     /// opens it above the Mono's header, since its prompt is hidden.
     fn mono_stamp(&self, start: usize) -> Option<u64> {
-        if !self.mono || self.document {
+        if !self.mode.is_mono() || self.mode.is_document_like() {
             return None;
         }
         let row = self.source.get(start)?;
-        let stamp = if row.role == "user" {
+        let stamp = if row.role == RowRole::User {
             start
         } else if row.is_prompt() {
             return None;
         } else {
-            let turn = self.source[..start]
-                .iter()
-                .rposition(|r| r.is_prompt())
-                .map_or(0, |ix| ix + 1);
+            let turn = turn_key(&self.source[..start]);
             if start != turn {
                 return opens_later_day(&self.source, start)
                     .then_some(row.sent_at)
                     .flatten();
             }
             let prompt = self.prompt_start(turn);
-            if self.source[prompt..turn].iter().any(|r| r.role == "user") {
+            if self.source[prompt..turn]
+                .iter()
+                .any(|r| r.role == RowRole::User)
+            {
                 return None;
             }
             prompt
@@ -146,11 +143,12 @@ impl TranscriptView {
     }
 
     pub(super) fn pending_separator(&self, index: usize) -> Option<gpui::AnyElement> {
-        let at = self.pending.get(index)?.sent_at;
+        let pending = &self.mode.mono()?.pending;
+        let at = pending.get(index)?.sent_at;
         let previous = if index == 0 {
             self.previous_send(self.source.len())
         } else {
-            self.pending[index - 1].sent_at
+            pending[index - 1].sent_at
         };
         opens_stretch(at, previous)
             .then_some(at)
@@ -177,7 +175,7 @@ mod tests {
     ) {
         let view = cx.new(|_| {
             let mut view = TranscriptView::new();
-            view.mono_mode("cat", 0xe86b5f, "MonoCat");
+            view.mono_mode("cat", 0xe86b5f, "MonoCat", cards::stub());
             view
         });
         view.update(cx, |view, cx| {
@@ -186,6 +184,7 @@ mod tests {
                 text: text.into(),
                 first: true,
                 sent_at,
+                action: None,
             };
             view.patch(
                 0,
@@ -214,7 +213,7 @@ mod tests {
                 .rows
                 .iter()
                 .filter(|r| matches!(r.body, Body::WorkLine { .. }))
-                .map(|r| (view.messages[r.message].start, r.first))
+                .map(|r| (view.messages[r.message.unwrap()].start, r.first))
                 .collect();
             assert_eq!(headers, [(1, true), (2, true), (4, true), (5, true)]);
         });
@@ -250,7 +249,7 @@ mod tests {
         cx.update(|cx| cx.set_reduce_motion(true));
         let view = cx.new(|_| {
             let mut view = TranscriptView::new();
-            view.mono_mode("cat", 0xe86b5f, "MonoCat");
+            view.mono_mode("cat", 0xe86b5f, "MonoCat", cards::stub());
             view
         });
         view.update(cx, |view, cx| {
@@ -259,6 +258,7 @@ mod tests {
                 text: text.into(),
                 first: true,
                 sent_at,
+                action: None,
             };
             view.patch(
                 0,
@@ -323,7 +323,7 @@ mod tests {
                 Some(at(6, 0, 5)),
                 "delivery keeps the queued message's date"
             );
-            view.mono = false;
+            view.mode = Mode::Chat(ChatMode::default());
             assert_eq!(
                 view.mono_stamp(0),
                 None,
@@ -352,28 +352,32 @@ mod tests {
                             0,
                             vec![
                                 Row {
-                                    role: "user".into(),
+                                    role: RowRole::User,
                                     text: "Yesterday's message".into(),
                                     first: true,
                                     sent_at: Some(now - 86_400_000),
+                                    action: None,
                                 },
                                 Row {
-                                    role: "assistant".into(),
+                                    role: RowRole::Assistant,
                                     text: "First reply".into(),
                                     first: true,
                                     sent_at: None,
+                                    action: None,
                                 },
                                 Row {
-                                    role: "user".into(),
+                                    role: RowRole::User,
                                     text: "Today's message".into(),
                                     first: true,
                                     sent_at: Some(now),
+                                    action: None,
                                 },
                                 Row {
-                                    role: "assistant".into(),
+                                    role: RowRole::Assistant,
                                     text: "Second reply".into(),
                                     first: true,
                                     sent_at: None,
+                                    action: None,
                                 },
                             ],
                             cx,
@@ -399,7 +403,7 @@ mod tests {
         }
         window
             .update(visual, |view, _, cx| {
-                view.mono_mode("cat", 0xe86b5f, "MonoCat");
+                view.mono_mode("cat", 0xe86b5f, "MonoCat", cards::stub());
                 view.rebuild(0, cx);
             })
             .unwrap();

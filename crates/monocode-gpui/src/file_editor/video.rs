@@ -8,7 +8,10 @@ use objc2::{
 use objc2_app_kit::{NSView, NSWindowOrderingMode};
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString, NSURL};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use std::{cell::RefCell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 
 #[link(name = "AVKit", kind = "framework")]
 unsafe extern "C" {}
@@ -34,16 +37,25 @@ struct Hosted {
     view: Retained<NSView>,
     player: Retained<AnyObject>,
 }
-#[derive(Clone)]
 pub(super) struct Video {
     path: String,
     host: Rc<RefCell<Option<Hosted>>>,
+    covered: Rc<Cell<bool>>,
 }
 impl Video {
     pub(super) fn new(path: String) -> Self {
         Self {
             path,
             host: Rc::new(RefCell::new(None)),
+            covered: Rc::new(Cell::new(false)),
+        }
+    }
+    /// An overlay drawn by GPUI is above the player's NSView only if the view
+    /// is out of the way. Playback carries on underneath.
+    pub(super) fn set_covered(&self, covered: bool) {
+        self.covered.set(covered);
+        if covered && let Some(host) = self.host.borrow().as_ref() {
+            host.clip.setHidden(true);
         }
     }
     pub(super) fn pause(&self) {
@@ -66,9 +78,7 @@ impl Video {
             let item: Option<Retained<AnyObject>> = msg_send![&host.player, currentItem];
             let item = item?;
             let status: isize = msg_send![&item, status];
-            if status == 0 {
-                return None;
-            }
+            let failed = item_failed(status)?;
             let size: NSSize = msg_send![&item, presentationSize];
             let time: MediaTime = msg_send![&item, duration];
             Some((
@@ -79,13 +89,14 @@ impl Video {
                 } else {
                     0.
                 },
-                status == -1,
+                failed,
             ))
         }
     }
     pub(super) fn element(&self) -> AnyElement {
         let host = self.host.clone();
         let path = self.path.clone();
+        let covered = self.covered.clone();
         canvas(|_, _, _| {}, move |bounds, _, window, _| {
             let Ok(handle) = HasWindowHandle::window_handle(window) else { return; };
             let RawWindowHandle::AppKit(handle) = handle.as_raw() else { return; };
@@ -95,7 +106,7 @@ impl Video {
             let clipped = bounds.intersect(&window.content_mask().bounds).map(|v| v * zoom);
             let bounds = bounds.map(|v| v * zoom);
             let mut host = host.borrow_mut();
-            if clipped.size.width <= gpui::px(0.) || clipped.size.height <= gpui::px(0.) {
+            if covered.get() || clipped.size.width <= gpui::px(0.) || clipped.size.height <= gpui::px(0.) {
                 if let Some(host) = host.as_ref() { host.clip.setHidden(true); }
                 return;
             }
@@ -133,6 +144,14 @@ impl Video {
         }).size_full().into_any_element()
     }
 }
+/// Whether an `AVPlayerItemStatus` is `.failed`; `None` while it is still
+/// `.unknown`.
+fn item_failed(status: isize) -> Option<bool> {
+    match status {
+        0 => None,
+        status => Some(status == 2),
+    }
+}
 impl Drop for Video {
     fn drop(&mut self) {
         if let Some(host) = self.host.borrow_mut().take() {
@@ -148,6 +167,12 @@ impl Drop for Video {
 mod tests {
     use super::*;
     use objc2::{Encode, sel};
+    #[test]
+    fn a_failed_player_item_is_reported_as_failed() {
+        assert_eq!(item_failed(0), None);
+        assert_eq!(item_failed(1), Some(false));
+        assert_eq!(item_failed(2), Some(true));
+    }
     #[test]
     fn native_player_metadata_encodings_match_avfoundation() {
         let item = class!(AVPlayerItem);

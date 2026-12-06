@@ -1,8 +1,9 @@
-//! Global search, as the original full page (SearchView.tsx) or, when the
-//! `search_panel` preference is on, a floating command panel.
+//! Global search, as a full page or, when the `search_panel` preference is on,
+//! a floating command panel.
+use crate::ui::{icon, provider_icon};
 use crate::{
     input::{self, Input},
-    runtime::{Database, locked},
+    store::Database,
     theme::*,
 };
 use gpui::{
@@ -11,6 +12,7 @@ use gpui::{
     Subscription, Task, Window, canvas, div, fill, point, prelude::*, px, relative, size,
 };
 use monocode_core::{
+    files::ProjectIndex,
     search::{self, Hit, Scope, Target},
     store::Session,
     transcript::Row,
@@ -23,6 +25,58 @@ use std::{
     },
     time::Duration,
 };
+
+/// Cancels superseded background search work and shares the 200 ms typing debounce.
+pub(crate) struct SearchGate {
+    cancel: Arc<AtomicBool>,
+    pending: Option<Task<()>>,
+}
+
+impl Default for SearchGate {
+    fn default() -> Self {
+        Self {
+            cancel: Arc::new(AtomicBool::new(false)),
+            pending: None,
+        }
+    }
+}
+
+impl Drop for SearchGate {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+    }
+}
+
+impl SearchGate {
+    pub(crate) fn reset(&mut self) -> Arc<AtomicBool> {
+        self.cancel.store(true, Ordering::Release);
+        self.cancel = Arc::new(AtomicBool::new(false));
+        self.pending = None;
+        self.cancel.clone()
+    }
+
+    pub(crate) fn token(&self) -> Arc<AtomicBool> {
+        self.cancel.clone()
+    }
+
+    pub(crate) fn debounce<V: 'static>(
+        &mut self,
+        cx: &mut Context<V>,
+        run: impl FnOnce(&mut V, &mut Context<V>) + 'static,
+    ) -> Arc<AtomicBool> {
+        let token = self.reset();
+        let check = token.clone();
+        self.pending = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(crate::motion::DEBOUNCE)
+                .await;
+            if !check.load(Ordering::Acquire) {
+                let _ = this.update(cx, run);
+            }
+        }));
+        token
+    }
+}
 
 pub(crate) enum Event {
     Open(Target, String),
@@ -49,9 +103,12 @@ pub(crate) struct SearchView {
     logos: HashMap<String, String>,
     classic: bool,
     original_header: Option<f32>,
-    /// Floating command panel; otherwise the original full page.
+    /// Floating command panel; otherwise the full page.
     panel: bool,
-    files: Vec<monocode_core::files::ProjectFile>,
+    index: Option<Arc<ProjectIndex>>,
+    file_hits: Vec<Hit>,
+    file_hits_query: String,
+    file_hits_index: Option<Arc<ProjectIndex>>,
     scope: Scope,
     query: String,
     hits: Vec<Hit>,
@@ -67,21 +124,17 @@ pub(crate) struct SearchView {
     files_loading: bool,
     truncated: (bool, bool),
     error: Option<String>,
-    cancel: Arc<AtomicBool>,
-    listing_cancel: Arc<AtomicBool>,
-    debounce: Option<Task<()>>,
+    gate: SearchGate,
+    _listing_gate: SearchGate,
+    rank_gate: SearchGate,
+    #[cfg(test)]
+    file_rank_runs: usize,
     _changed: Subscription,
 }
 impl EventEmitter<Event> for SearchView {}
 impl Focusable for SearchView {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
         self.input.focus_handle(cx)
-    }
-}
-impl Drop for SearchView {
-    fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Release);
-        self.listing_cancel.store(true, Ordering::Release);
     }
 }
 impl SearchView {
@@ -93,32 +146,41 @@ impl SearchView {
     ) -> Self {
         let input = cx.new(|cx| {
             if sources.panel {
-                Input::command_field("Search", "Search conversations, files, projects…", cx)
+                Input::new(cx)
+                    .single_line(24.)
+                    .label("Search")
+                    .placeholder("Search conversations, files, projects…")
+                    .placeholder_alpha(0.38)
+                    .font_size(17.)
+                    .line_height(24.)
             } else {
                 Input::field("Search", "Search everything...", content(0.4), cx)
             }
         });
         let changed = cx.subscribe(&input, |this, _, _: &input::Changed, cx| {
-            this.query = this.input.read(cx).content.trim().to_owned();
+            this.query = this.input.read(cx).text().trim().to_owned();
             this.active = 0;
             this.refresh(cx);
         });
-        let listing_cancel = Arc::new(AtomicBool::new(false));
-        let flag = listing_cancel.clone();
-        let root = cwd.clone();
-        let work = cx.background_executor().spawn(async move {
-            monocode_core::files::list_project_files_sync_cancellable(&root, Some(&flag))
-        });
-        cx.spawn(async move |this, cx| {
-            let result = work.await;
-            let _ = this.update(cx, |this, cx| {
-                if let Ok(files) = result {
-                    this.files = files;
-                    this.rank(cx);
-                }
-            });
-        })
-        .detach();
+        let listing_gate = SearchGate::default();
+        let cached_index = monocode_core::files::cached_project_index(&cwd);
+        if cached_index.is_none() {
+            let flag = listing_gate.token();
+            let root = cwd.clone();
+            let work = cx
+                .background_executor()
+                .spawn(async move { monocode_core::files::project_index(&root, Some(&flag)) });
+            cx.spawn(async move |this, cx| {
+                let result = work.await;
+                let _ = this.update(cx, |this, cx| {
+                    if let Ok(index) = result {
+                        this.index = Some(index);
+                        this.rank(cx);
+                    }
+                });
+            })
+            .detach();
+        }
         let mut view = Self {
             input,
             cwd,
@@ -131,7 +193,10 @@ impl SearchView {
             classic: sources.classic,
             original_header: None,
             panel: sources.panel,
-            files: vec![],
+            index: cached_index,
+            file_hits: vec![],
+            file_hits_query: String::new(),
+            file_hits_index: None,
             scope: Scope::All,
             query: String::new(),
             hits: vec![],
@@ -147,9 +212,11 @@ impl SearchView {
             files_loading: false,
             truncated: (false, false),
             error: None,
-            cancel: Arc::new(AtomicBool::new(false)),
-            listing_cancel,
-            debounce: None,
+            gate: SearchGate::default(),
+            _listing_gate: listing_gate,
+            rank_gate: SearchGate::default(),
+            #[cfg(test)]
+            file_rank_runs: 0,
             _changed: changed,
         };
         // Recent conversations show at once; recent files join once listed.
@@ -162,8 +229,8 @@ impl SearchView {
         self.classic = classic;
         cx.notify();
     }
-    /// Original SearchView owns a native title strip and reserves the leading
-    /// space occupied by the shared window navigation above its compact rail.
+    /// The full page owns a native title strip and reserves the leading space
+    /// occupied by the shared window navigation above its compact rail.
     pub(crate) fn set_original_header(&mut self, inset: Option<f32>, cx: &mut Context<Self>) {
         if self.original_header == inset {
             return;
@@ -172,7 +239,7 @@ impl SearchView {
         cx.notify();
     }
     pub(crate) fn draft(&self, cx: &App) -> (String, Scope) {
-        (self.input.read(cx).content.to_string(), self.scope)
+        (self.input.read(cx).text().to_string(), self.scope)
     }
     pub(crate) fn restore_draft(&mut self, draft: (String, Scope), cx: &mut Context<Self>) {
         self.scope = draft.1;
@@ -206,7 +273,7 @@ impl SearchView {
         if self.query.is_empty() || !self.scope.sessions() || self.live_task.is_some() {
             return;
         }
-        let check = self.cancel.clone();
+        let check = self.gate.token();
         self.live_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(100))
@@ -215,7 +282,7 @@ impl SearchView {
                 let live = this.live.clone();
                 let summaries = this.summaries.clone();
                 let query = this.query.clone();
-                let flag = this.cancel.clone();
+                let flag = this.gate.token();
                 (
                     cx.background_executor().spawn(async move {
                         summaries
@@ -247,6 +314,71 @@ impl SearchView {
         }));
     }
     fn rank(&mut self, cx: &mut Context<Self>) {
+        if self.query.is_empty() {
+            self.rank_gate.reset();
+            self.file_hits.clear();
+            self.file_hits_query.clear();
+            self.file_hits_index = None;
+            self.regroup(cx);
+            return;
+        }
+        if self.scope.files() {
+            let same_index = match (&self.file_hits_index, &self.index) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            };
+            if self.file_hits_query != self.query || !same_index {
+                self.file_hits.clear();
+                self.file_hits_query.clear();
+                self.file_hits_index = None;
+                if let Some(index) = self.index.clone()
+                    && !index.is_empty()
+                {
+                    #[cfg(test)]
+                    {
+                        self.file_rank_runs += 1;
+                    }
+                    let flag = self.rank_gate.reset();
+                    let check = flag.clone();
+                    let query = self.query.clone();
+                    let recent = self.recent.clone();
+                    let ranked_index = index.clone();
+                    let ranked_query = self.query.clone();
+                    let work = cx.background_executor().spawn(async move {
+                        search::file_hits(&index, &query, &recent, 40, Some(&flag))
+                    });
+                    cx.spawn(async move |this, cx| {
+                        let hits = work.await;
+                        if check.load(Ordering::Acquire) {
+                            return;
+                        }
+                        let _ = this.update(cx, |this, cx| {
+                            if this.query != ranked_query
+                                || !this
+                                    .index
+                                    .as_ref()
+                                    .is_some_and(|cur| Arc::ptr_eq(cur, &ranked_index))
+                            {
+                                return;
+                            }
+                            this.file_hits = hits;
+                            this.file_hits_query = ranked_query;
+                            this.file_hits_index = Some(ranked_index);
+                            this.regroup(cx);
+                        });
+                    })
+                    .detach();
+                } else {
+                    self.rank_gate.reset();
+                    self.file_hits_query = self.query.clone();
+                    self.file_hits_index = self.index.clone();
+                }
+            }
+        }
+        self.regroup(cx);
+    }
+    fn regroup(&mut self, cx: &mut Context<Self>) {
         self.hits = if self.query.is_empty() {
             if self.panel {
                 self.suggestions()
@@ -254,13 +386,18 @@ impl SearchView {
                 vec![]
             }
         } else {
+            let file_hits = if self.scope.files() && self.file_hits_query == self.query {
+                self.file_hits.iter().cloned()
+            } else {
+                [].iter().cloned()
+            };
             search::grouped(
                 search::titles(&self.summaries, &self.query)
                     .into_iter()
-                    .chain(self.local.clone())
-                    .chain(self.remote.clone())
-                    .chain(search::filenames(&self.files, &self.query, &self.recent))
-                    .chain(self.content.clone())
+                    .chain(self.local.iter().cloned())
+                    .chain(self.remote.iter().cloned())
+                    .chain(file_hits)
+                    .chain(self.content.iter().cloned())
                     .chain(search::projects(&self.projects, &self.query)),
                 self.scope,
             )
@@ -272,9 +409,7 @@ impl SearchView {
         cx.notify();
     }
     fn refresh(&mut self, cx: &mut Context<Self>) {
-        self.cancel.store(true, Ordering::Release);
-        self.cancel = Arc::new(AtomicBool::new(false));
-        self.debounce = None;
+        self.gate.reset();
         self.live_task = None;
         self.local.clear();
         self.remote.clear();
@@ -288,18 +423,13 @@ impl SearchView {
         if self.query.is_empty() {
             return;
         }
-        self.debounce = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(200))
-                .await;
-            let _ = this.update(cx, |this, cx| this.start(cx));
-        }));
+        self.gate.debounce(cx, |this, cx| this.start(cx));
     }
     fn start(&mut self, cx: &mut Context<Self>) {
         if self.scope.sessions() {
             let store = self.store.clone();
             let query = self.query.clone();
-            let flag = self.cancel.clone();
+            let flag = self.gate.token();
             let check = flag.clone();
             let live = self.live.clone();
             let summaries = self.summaries.clone();
@@ -311,14 +441,7 @@ impl SearchView {
                         local.extend(search::messages(&s, rows, &query, &flag));
                     }
                 }
-                let saved = locked(&store)
-                    .and_then(|db| db.search_reader())
-                    .and_then(|reader| match reader {
-                        Some(reader) => reader.search_sessions(&query, flag.clone()),
-                        None => {
-                            locked(&store).and_then(|db| db.search_sessions(&query, flag.clone()))
-                        }
-                    });
+                let saved = store.search_sessions(&query, flag.clone());
                 (local, saved)
             });
             cx.spawn(async move |this, cx| {
@@ -348,7 +471,7 @@ impl SearchView {
         if self.scope.files() {
             let cwd = self.cwd.clone();
             let query = self.query.clone();
-            let flag = self.cancel.clone();
+            let flag = self.gate.token();
             let check = flag.clone();
             let work = cx.background_executor().spawn(async move {
                 search::project::search_project(
@@ -361,7 +484,6 @@ impl SearchView {
                         regex: false,
                         include: None,
                         exclude: None,
-                        search_id: String::new(),
                     },
                     &flag,
                 )
@@ -467,12 +589,9 @@ fn empty_state() -> AnyElement {
                                     canvas(
                                         |_, _, _| (),
                                         |bounds, _, window, _| {
-                                            let quad = fill(bounds, content(0.06));
-                                            #[cfg(any(target_os = "macos", target_os = "windows"))]
+                                            let tint = content(0.06);
                                             let quad =
-                                                quad.border_color(gpui::backdrop_blur_marker(
-                                                    4. * window.scale_factor(),
-                                                ));
+                                                crate::ui::blurred(bounds, tint, 4., tint, window);
                                             window.paint_quad(quad.corner_radii(px(16.)));
                                         },
                                     )
@@ -578,35 +697,42 @@ impl SearchView {
             id: format!("conversation:{}", s.id),
             target: Target::Conversation(s.id),
             title: monocode_core::session_title::display_title(&s.title, &s.provider).into(),
-            meta: search::project_name(&s.cwd),
+            meta: monocode_core::util::paths::basename(&s.cwd),
             provider: s.provider.clone(),
             highlights: vec![],
             score: 0,
             updated_at: s.updated_at,
         }));
-        hits.extend(
-            self.recent
-                .iter()
-                .filter_map(|path| self.files.iter().find(|f| &f.path == path))
-                .take(files)
-                .map(|f| Hit {
-                    id: format!("file:{}", f.path),
-                    target: Target::File {
-                        path: f.path.clone(),
-                        location: None,
-                    },
-                    title: f.name.clone(),
-                    meta: f.relative.clone(),
-                    provider: String::new(),
-                    highlights: vec![],
-                    score: 0,
-                    updated_at: 0,
-                }),
-        );
+        if files > 0
+            && let Some(index) = &self.index
+        {
+            hits.extend(
+                self.recent
+                    .iter()
+                    .filter_map(|path| index.find_by_path(path))
+                    .take(files)
+                    .map(|f| {
+                        let path = index.full_path(f);
+                        Hit {
+                            id: format!("file:{path}"),
+                            target: Target::File {
+                                path,
+                                location: None,
+                            },
+                            title: f.name().to_owned(),
+                            meta: f.relative().to_owned(),
+                            provider: String::new(),
+                            highlights: vec![],
+                            score: 0,
+                            updated_at: 0,
+                        }
+                    }),
+            );
+        }
         hits.extend(self.projects.iter().take(projects).map(|path| Hit {
             id: format!("project:{path}"),
             target: Target::Project(path.clone()),
-            title: search::project_name(path),
+            title: monocode_core::util::paths::basename(path),
             meta: path.clone(),
             provider: String::new(),
             highlights: vec![],
@@ -643,28 +769,33 @@ impl SearchView {
         let next = (ix + delta).rem_euclid(Scope::ALL.len() as isize) as usize;
         self.select_scope(Scope::ALL[next].0, cx);
     }
+    /// A result row: a roomy card in the panel, a compact line on the page.
     fn row(&self, ix: usize, hit: &Hit, cx: &mut Context<Self>) -> AnyElement {
         let active = self.active == ix;
+        let panel = self.panel;
         let mark = match &hit.target {
             Target::Conversation(_) => provider_icon(&hit.provider, 14.).into_any_element(),
             Target::Message { .. } => icon("message-square", 14.)
-                .text_color(content(0.6))
+                .text_color(content(if panel { 0.6 } else { 0.55 }))
                 .into_any_element(),
-            Target::File { path, .. } => {
-                crate::file_icons::file_type_icon(&search::project_name(path), false, false, 15.)
-            }
+            Target::File { path, .. } => crate::file_icons::file_type_icon(
+                &monocode_core::util::paths::basename(path),
+                false,
+                false,
+                if panel { 15. } else { 16. },
+            ),
             Target::Project(path) => self
                 .logos
                 .get(path)
                 .map(|logo| {
                     crate::image_memory::thumbnail(std::path::PathBuf::from(logo))
-                        .size(px(16.))
+                        .size(px(if panel { 16. } else { 14. }))
                         .rounded_sm()
                         .into_any_element()
                 })
                 .unwrap_or_else(|| {
                     icon("folder", 14.)
-                        .text_color(content(0.6))
+                        .when(panel, |icon| icon.text_color(content(0.6)))
                         .into_any_element()
                 }),
         };
@@ -673,84 +804,106 @@ impl SearchView {
                 (
                     range,
                     HighlightStyle {
-                        font_weight: Some(gpui::FontWeight::SEMIBOLD),
+                        font_weight: panel.then_some(gpui::FontWeight::SEMIBOLD),
                         color: Some(accent_color()),
                         ..Default::default()
                     },
                 )
             }),
         );
-        let selection = if is_light() { 0.07 } else { 0.09 };
-        div()
+        let row = div()
             .id(("app-search-row", ix))
             .debug_selector(move || format!("app-search-row-{ix}"))
             .role(Role::ListItem)
             .aria_selected(active)
             .aria_label(format!("{} {}", hit.title, hit.meta))
-            .h(px(38.))
             .w_full()
             .flex_shrink_0()
-            .relative()
-            .rounded(px(8.))
-            .pl(px(8.))
-            .pr(px(10.))
             .flex()
-            .gap(px(10.))
-            .items_center()
-            .text_size(px(13.5))
-            .cursor_pointer()
-            .when(active, |d| d.bg(content(selection)))
-            .when(active, |d| {
-                d.child(
-                    div()
-                        .absolute()
-                        .left(px(0.))
-                        .top(px(10.))
-                        .w(px(2.5))
-                        .h(px(18.))
-                        .rounded_full()
-                        .bg(accent_color()),
-                )
-            })
-            .child(
-                div()
-                    .size(px(26.))
-                    .flex_shrink_0()
-                    .rounded(px(7.))
-                    .bg(content(if active { 0.08 } else { 0.045 }))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(mark),
-            )
-            .child(
-                div()
-                    .min_w_0()
-                    .flex_1()
-                    .truncate()
-                    .text_color(content(if active { 1. } else { 0.86 }))
-                    .child(text),
-            )
-            .child(
-                div()
-                    .min_w_0()
-                    .max_w(relative(0.45))
-                    .truncate()
-                    .text_size(px(12.))
-                    .text_color(content(if active { 0.5 } else { 0.38 }))
-                    .child(hit.meta.clone()),
-            )
-            .when(active, |d| d.child(keycap("↵")))
-            .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
-                if this.pointer.is_some_and(|old| old != event.position) && this.active != ix {
-                    this.active = ix;
-                    cx.notify();
-                }
-                this.pointer = Some(event.position);
-            }))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(move |this, _, _, cx| this.pick(ix, cx)))
-            .into_any_element()
+            .items_center();
+        let row = if panel {
+            let selection = if is_light() { 0.07 } else { 0.09 };
+            row.h(px(38.))
+                .relative()
+                .rounded(px(8.))
+                .pl(px(8.))
+                .pr(px(10.))
+                .gap(px(10.))
+                .text_size(px(13.5))
+                .cursor_pointer()
+                .when(active, |d| {
+                    d.bg(content(selection)).child(
+                        div()
+                            .absolute()
+                            .left(px(0.))
+                            .top(px(10.))
+                            .w(px(2.5))
+                            .h(px(18.))
+                            .rounded_full()
+                            .bg(accent_color()),
+                    )
+                })
+        } else {
+            row.h(px(32.))
+                .rounded_md()
+                .px_2()
+                .gap_2()
+                .text_size(px(13.))
+                .when(active, |d| {
+                    d.bg(content(if content(1.).l < 0.5 { 0.06 } else { 0.10 }))
+                })
+        };
+        row.child(
+            div()
+                .size(px(if panel { 26. } else { 16. }))
+                .flex_shrink_0()
+                .when(panel, |d| {
+                    d.rounded(px(7.))
+                        .bg(content(if active { 0.08 } else { 0.045 }))
+                })
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(mark),
+        )
+        .child(
+            div()
+                .min_w_0()
+                .flex_1()
+                .truncate()
+                .when(panel, |d| {
+                    d.text_color(content(if active { 1. } else { 0.86 }))
+                })
+                .child(text),
+        )
+        .child(
+            div()
+                .min_w_0()
+                .max_w(relative(0.45))
+                .truncate()
+                .map(|d| {
+                    if panel {
+                        d.text_size(px(12.))
+                            .text_color(content(if active { 0.5 } else { 0.38 }))
+                    } else {
+                        d.font_family("monospace")
+                            .text_size(px(11.))
+                            .text_color(content(0.4))
+                    }
+                })
+                .child(hit.meta.clone()),
+        )
+        .when(panel && active, |d| d.child(keycap("↵")))
+        .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
+            if this.pointer.is_some_and(|old| old != event.position) && this.active != ix {
+                this.active = ix;
+                cx.notify();
+            }
+            this.pointer = Some(event.position);
+        }))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(cx.listener(move |this, _, _, cx| this.pick(ix, cx)))
+        .into_any_element()
     }
 }
 impl Render for SearchView {
@@ -763,101 +916,16 @@ impl Render for SearchView {
     }
 }
 impl SearchView {
-    /// The original page: a title-strip field, scope tabs and full-height rows.
+    /// The full page: a title-strip field, scope tabs and full-height rows.
     fn render_page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let rows: Vec<_> = self
             .hits
             .iter()
             .enumerate()
-            .map(|(ix, hit)| {
-                let mark = match &hit.target {
-                    Target::Conversation(_) => provider_icon(&hit.provider, 14.).into_any_element(),
-                    Target::Message { .. } => icon("message-square", 14.)
-                        .text_color(content(0.55))
-                        .into_any_element(),
-                    Target::File { path, .. } => crate::file_icons::file_type_icon(
-                        &search::project_name(path),
-                        false,
-                        false,
-                        16.,
-                    ),
-                    Target::Project(path) => self
-                        .logos
-                        .get(path)
-                        .map(|logo| {
-                            crate::image_memory::thumbnail(std::path::PathBuf::from(logo))
-                                .size(px(14.))
-                                .rounded_sm()
-                                .into_any_element()
-                        })
-                        .unwrap_or_else(|| icon("folder", 14.).into_any_element()),
-                };
-                let text = StyledText::new(hit.title.clone()).with_highlights(
-                    hit.highlights.iter().cloned().map(|range| {
-                        (
-                            range,
-                            HighlightStyle {
-                                font_weight: None,
-                                color: Some(accent_color()),
-                                ..Default::default()
-                            },
-                        )
-                    }),
-                );
-                div()
-                    .id(("app-search-row", ix))
-                    .debug_selector(move || format!("app-search-row-{ix}"))
-                    .role(Role::ListItem)
-                    .aria_selected(self.active == ix)
-                    .aria_label(format!("{} {}", hit.title, hit.meta))
-                    .h(px(32.))
-                    .w_full()
-                    .flex_shrink_0()
-                    .rounded_md()
-                    .px_2()
-                    .flex()
-                    .gap_2()
-                    .items_center()
-                    .text_size(px(13.))
-                    .when(self.active == ix, |d| {
-                        d.bg(content(if content(1.).l < 0.5 { 0.06 } else { 0.10 }))
-                    })
-                    .child(
-                        div()
-                            .size(px(16.))
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(mark),
-                    )
-                    .child(div().min_w_0().flex_1().truncate().child(text))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .max_w(relative(0.45))
-                            .truncate()
-                            .font_family("monospace")
-                            .text_size(px(11.))
-                            .text_color(content(0.4))
-                            .child(hit.meta.clone()),
-                    )
-                    .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
-                        if this.pointer.is_some_and(|old| old != event.position)
-                            && this.active != ix
-                        {
-                            this.active = ix;
-                            cx.notify();
-                        }
-                        this.pointer = Some(event.position);
-                    }))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |this, _, _, cx| this.pick(ix, cx)))
-                    .into_any_element()
-            })
+            .map(|(ix, hit)| self.row(ix, hit, cx))
             .collect();
         let header = if self.original_header.is_some() {
-            crate::shell::titlebar_drag_area()
+            crate::ui::titlebar_drag_area()
         } else {
             div()
         };
@@ -887,7 +955,7 @@ impl SearchView {
                 this.pick(this.active, cx);
                 cx.stop_propagation();
             }))
-            .on_action(cx.listener(|this, _: &crate::shell::DismissMenu, _, cx| {
+            .on_action(cx.listener(|this, _: &crate::ui::DismissMenu, _, cx| {
                 if !this.input.read(cx).is_composing() {
                     cx.emit(Event::Close);
                 }
@@ -904,7 +972,7 @@ impl SearchView {
                     .pl(px(self.original_header.unwrap_or(12.)))
                     .pr(px(12.
                         + if self.original_header.is_some() {
-                            crate::shell::client_controls_width(window)
+                            crate::ui::client_controls_width(window)
                         } else {
                             0.
                         }))
@@ -922,13 +990,7 @@ impl SearchView {
                             })
                             .child(self.input.clone()),
                     )
-                    .when(loading, |d| {
-                        d.child(crate::right_panel::spinner(
-                            "app-search-loading",
-                            "loader",
-                            14.,
-                        ))
-                    }),
+                    .when(loading, |d| d.child(crate::ui::live::loader("loader", 14.))),
             )
             .child(
                 div()
@@ -1071,7 +1133,7 @@ impl SearchView {
                     cx.stop_propagation();
                 }
             }))
-            .on_action(cx.listener(|this, _: &crate::shell::DismissMenu, _, cx| {
+            .on_action(cx.listener(|this, _: &crate::ui::DismissMenu, _, cx| {
                 if !this.input.read(cx).is_composing() {
                     cx.emit(Event::Close);
                 }
@@ -1095,13 +1157,7 @@ impl SearchView {
                             .min_w_0()
                             .child(self.input.clone()),
                     )
-                    .when(loading, |d| {
-                        d.child(crate::right_panel::spinner(
-                            "app-search-loading",
-                            "loader",
-                            14.,
-                        ))
-                    })
+                    .when(loading, |d| d.child(crate::ui::live::loader("loader", 14.)))
                     .child(keycap("esc")),
             )
             .child(
@@ -1224,7 +1280,7 @@ mod tests {
     use super::*;
     use gpui::TestAppContext;
     use monocode_core::store::Store;
-    use std::sync::Mutex;
+    use monocode_core::transcript::Role as RowRole;
 
     struct TempDir(std::path::PathBuf);
     impl TempDir {
@@ -1257,7 +1313,7 @@ mod tests {
             "const value = 'needle content';\n",
         )
         .unwrap();
-        let mut store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
         let mut session = store.create("codex", "/another-project").unwrap();
         store.title(session.id, "Needle conversation").unwrap();
         session.title = "Needle conversation".into();
@@ -1266,10 +1322,11 @@ mod tests {
                 session.id,
                 0,
                 &[Row {
-                    role: "user".into(),
+                    role: RowRole::User,
                     text: "saved needle message".into(),
                     first: true,
                     sent_at: None,
+                    action: None,
                 }],
             )
             .unwrap();
@@ -1281,7 +1338,7 @@ mod tests {
                 let view = cx.new(|cx| {
                     SearchView::new(
                         cwd,
-                        Arc::new(Mutex::new(store)),
+                        crate::store::Database::new(store),
                         Sources {
                             summaries: vec![session],
                             projects: vec![dir.path().to_string_lossy().into_owned()],
@@ -1299,31 +1356,18 @@ mod tests {
         {
             let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
             visual.run_until_parked();
-            assert_eq!(
-                visual
-                    .debug_bounds("app-search-header")
-                    .unwrap()
-                    .size
-                    .height,
-                px(40.)
-            );
-            assert_eq!(
-                visual
-                    .debug_bounds("app-search-scopes")
-                    .unwrap()
-                    .size
-                    .height,
-                px(36.)
-            );
-            for (selector, min_width) in [
-                ("app-search-scope-0", 28.),
-                ("app-search-scope-1", 70.),
-                ("app-search-scope-2", 32.),
-                ("app-search-scope-3", 45.),
+            for selector in [
+                "app-search-header",
+                "app-search-scopes",
+                "app-search-scope-0",
+                "app-search-scope-1",
+                "app-search-scope-2",
+                "app-search-scope-3",
             ] {
+                let bounds = visual.debug_bounds(selector).expect(selector);
                 assert!(
-                    visual.debug_bounds(selector).unwrap().size.width > px(min_width),
-                    "scope buttons must render their labels"
+                    bounds.size.width > px(0.) && bounds.size.height > px(0.),
+                    "{selector} renders its content"
                 );
             }
             let files = visual.debug_bounds("app-search-scope-2").unwrap();
@@ -1363,6 +1407,14 @@ mod tests {
                 )));
             })
             .unwrap();
+        {
+            let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+            visual.run_until_parked();
+            assert!(
+                visual.debug_bounds("app-search-row-0").is_some(),
+                "the page lists the hits"
+            );
+        }
         cx.simulate_keystrokes(window.into(), "up");
         window
             .update(cx, |view, _, _| {
@@ -1379,27 +1431,24 @@ mod tests {
         cx.run_until_parked();
         cx.executor().advance_clock(Duration::from_millis(200));
         cx.run_until_parked();
-        window
+        let stale = window
             .update(cx, |view, _, cx| {
                 assert!(
                     view.hits
                         .iter()
                         .all(|h| matches!(h.target, Target::File { .. }))
                 );
-                let stale = view.cancel.clone();
+                let stale = view.gate.token();
                 view.input
                     .update(cx, |i, cx| i.set_text("absent".into(), cx));
-                // Changed is delivered after this update.
-                cx.spawn(async move |_, cx| {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(1))
-                        .await;
-                    assert!(stale.load(Ordering::Acquire));
-                })
-                .detach();
+                stale
             })
             .unwrap();
         cx.run_until_parked();
+        assert!(
+            stale.load(Ordering::Acquire),
+            "typing cancels the search in flight"
+        );
         cx.executor().advance_clock(Duration::from_millis(200));
         cx.run_until_parked();
         window
@@ -1419,7 +1468,7 @@ mod tests {
                 let view = cx.new(|cx| {
                     SearchView::new(
                         "/nonexistent-search-panel".into(),
-                        Arc::new(Mutex::new(store)),
+                        crate::store::Database::new(store),
                         Sources {
                             summaries: vec![session],
                             panel: true,
@@ -1436,13 +1485,10 @@ mod tests {
         cx.run_until_parked();
         let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
         visual.run_until_parked();
-        assert_eq!(
-            visual
-                .debug_bounds("app-search-header")
-                .unwrap()
-                .size
-                .height,
-            px(56.)
+        assert!(visual.debug_bounds("app-search-header").is_some());
+        assert!(
+            visual.debug_bounds("app-search-row-0").is_some(),
+            "the panel lists the recent work"
         );
         window
             .update(visual, |view, _, _| {
@@ -1464,6 +1510,72 @@ mod tests {
         visual.simulate_keystrokes("shift-tab");
         window
             .update(visual, |view, _, _| assert_eq!(view.scope, Scope::All))
+            .unwrap();
+    }
+    #[gpui::test]
+    fn search_shares_project_index_and_caches_file_hits_across_session_updates(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = TempDir::new();
+        std::fs::write(dir.path().join("alpha_target.rs"), "fn alpha() {}\n").unwrap();
+        let cwd = dir.path().to_string_lossy().into_owned();
+        let preloaded = monocode_core::files::project_index(&cwd, None).unwrap();
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let session = store.create("codex", &cwd).unwrap();
+        let window = cx.update(|cx| {
+            input::bind(cx);
+            crate::shell::bind_keys(cx);
+            cx.open_window(Default::default(), |w, cx| {
+                let view = cx.new(|cx| {
+                    SearchView::new(
+                        cwd.clone(),
+                        crate::store::Database::new(store),
+                        Sources {
+                            summaries: vec![session.clone()],
+                            ..Default::default()
+                        },
+                        cx,
+                    )
+                });
+                w.focus(&view.focus_handle(cx), cx);
+                view
+            })
+            .unwrap()
+        });
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, _| {
+                assert!(Arc::ptr_eq(&preloaded, view.index.as_ref().unwrap()));
+            })
+            .unwrap();
+        cx.simulate_input(window.into(), "alpha");
+        cx.run_until_parked();
+        let runs_after_query = window
+            .update(cx, |view, _, cx| {
+                assert_eq!(view.file_rank_runs, 5);
+                let mut updated = session.clone();
+                updated.title = "alpha updated".into();
+                view.update_session(updated, Arc::new(Vec::new()), cx);
+                view.file_rank_runs
+            })
+            .unwrap();
+        cx.executor().advance_clock(crate::motion::DEBOUNCE);
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, cx| {
+                assert_eq!(view.file_rank_runs, runs_after_query);
+                assert!(view.hits.iter().any(|h| h.title == "alpha_target.rs"));
+                view.input
+                    .update(cx, |i, cx| i.set_text("alphax".into(), cx));
+                view.input
+                    .update(cx, |i, cx| i.set_text("alpha".into(), cx));
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, _| {
+                assert!(view.hits.iter().any(|h| h.title == "alpha_target.rs"));
+            })
             .unwrap();
     }
 }

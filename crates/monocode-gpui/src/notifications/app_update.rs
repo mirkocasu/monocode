@@ -1,14 +1,47 @@
 //! Installed-update card and bundled What's new content. The app updater itself
 //! is a separate backend concern; a successful installer records the marker.
+use crate::ui::icon;
 use crate::{
-    markdown::{self, MarkdownRow, Tone},
-    markdown_model,
+    markdown::{self, MarkdownRow},
     theme::*,
 };
-use gpui::{Context, EventEmitter, FontWeight, Render, Role, Window, div, img, prelude::*, px};
-use monocode_core::store::Store;
-use std::time::Instant;
-const MARKER: &str = "monocode.installedUpdate";
+use gpui::{
+    AnyElement, App, ClickEvent, Context, EventEmitter, FontWeight, Render, Role, Window, div, img,
+    prelude::*, px,
+};
+use monocode_core::{
+    app_update::{INSTALLED_UPDATE_KEY as MARKER, RELEASE_NOTES_KEY as NOTES},
+    store::Store,
+};
+
+/// Records the install about to start: the marker the relaunched app shows
+/// once, and the release notes What's New reads.
+pub(crate) fn record_install(store: &Store, version: &str, notes: &str) -> Result<(), String> {
+    store.save_setting(
+        MARKER,
+        &serde_json::json!({ "version": version }).to_string(),
+    )?;
+    store.save_setting(
+        NOTES,
+        &serde_json::json!({ "version": version, "body": notes }).to_string(),
+    )
+}
+
+/// Forgets the marker of an install that did not happen.
+pub(crate) fn clear_install_marker(store: &Store) -> Result<(), String> {
+    store.save_setting(MARKER, "")
+}
+
+/// The release notes recorded for exactly `version`.
+pub(crate) fn recorded_notes(store: &Store, version: &str) -> Result<Option<String>, String> {
+    let Some(raw) = store.setting(NOTES)? else {
+        return Ok(None);
+    };
+    let notes = serde_json::from_str::<serde_json::Value>(&raw).ok();
+    Ok(notes
+        .filter(|notes| notes["version"].as_str() == Some(version))
+        .and_then(|notes| notes["body"].as_str().map(str::to_owned)))
+}
 
 /// Show the marker once, after the expected version is actually running. The
 /// settings abstraction has no delete operation, so an empty value is cleared.
@@ -30,118 +63,93 @@ pub(crate) fn consume_installed_update(store: &Store) -> Result<Option<String>, 
     if version.as_deref() != Some(super::updater::version()) {
         return Ok(None);
     }
-    store.save_setting(MARKER, "")?;
+    clear_install_marker(store)?;
     Ok(version)
 }
-pub(crate) enum AppUpdateEvent {
-    Open(String),
-    Dismiss,
-}
-pub(crate) struct InstalledUpdateNotice {
-    version: Option<String>,
-}
-impl EventEmitter<AppUpdateEvent> for InstalledUpdateNotice {}
-impl InstalledUpdateNotice {
-    pub(crate) fn new(version: Option<String>) -> Self {
-        Self { version }
-    }
-    pub(crate) fn set_version(&mut self, version: Option<String>, cx: &mut Context<Self>) {
-        if self.version != version {
-            self.version = version;
-            cx.notify();
-        }
-    }
-    pub(crate) fn is_visible(&self) -> bool {
-        self.version.is_some()
-    }
-}
-impl Render for InstalledUpdateNotice {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(version) = self.version.clone() else {
-            return div().into_any_element();
-        };
-        let label = format!("Updated to {version}");
-        div()
-            .id("installed-update-notice")
-            .role(Role::Status)
-            .relative()
-            .overflow_hidden()
-            .rounded(px(8.))
-            .bg(content(0.12))
-            .child(
-                div()
-                    .id("open-installed-update")
-                    .role(Role::Button)
-                    .aria_label(label.clone())
-                    .cursor_pointer()
-                    .flex()
-                    .w_full()
-                    .items_start()
-                    .gap(px(8.))
-                    .rounded(px(8.))
-                    .p(px(8.))
-                    .pr(px(32.))
-                    .hover(|s| {
-                        let mut accent = accent_color();
-                        accent.a = 0.1;
-                        s.bg(accent)
-                    })
-                    .on_click(cx.listener(move |_, _, _, cx| {
-                        cx.emit(AppUpdateEvent::Open(version.clone()))
-                    }))
-                    .child(
-                        div()
-                            .mt(px(2.))
-                            .size(px(18.))
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(img("monocode.png").size(px(16.))),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex_1()
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child(label),
-                            )
-                            .child(
-                                div()
-                                    .mt(px(2.))
-                                    .text_size(px(11.))
-                                    .text_color(content(0.5))
-                                    .child("What's new"),
-                            ),
-                    ),
-            )
-            .child(
-                div()
-                    .id("dismiss-installed-update")
-                    .role(Role::Button)
-                    .aria_label("Dismiss update notification")
-                    .debug_selector(|| "dismiss-installed-update".into())
-                    // The X sits over the clickable card; keep its click from opening What's new.
-                    .block_mouse_except_scroll()
-                    .absolute()
-                    .right(px(4.))
-                    .top(px(4.))
-                    .size(px(24.))
-                    .rounded(px(6.))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_color(content(0.45))
-                    .hover(|s| s.bg(content(0.08)).text_color(content(1.)))
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(AppUpdateEvent::Dismiss)))
-                    .child(icon("x", 14.)),
-            )
-            .into_any_element()
-    }
+pub(crate) fn installed_notice(
+    version: &str,
+    on_open: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    on_dismiss: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let label = format!("Updated to {version}");
+    div()
+        .id("installed-update-notice")
+        .role(Role::Status)
+        .relative()
+        .overflow_hidden()
+        .rounded(px(8.))
+        .bg(content(0.12))
+        .child(
+            div()
+                .id("open-installed-update")
+                .role(Role::Button)
+                .aria_label(label.clone())
+                .cursor_pointer()
+                .flex()
+                .w_full()
+                .items_start()
+                .gap(px(8.))
+                .rounded(px(8.))
+                .p(px(8.))
+                .pr(px(32.))
+                .hover(|s| {
+                    let mut accent = accent_color();
+                    accent.a = 0.1;
+                    s.bg(accent)
+                })
+                .on_click(on_open)
+                .child(
+                    div()
+                        .mt(px(2.))
+                        .size(px(18.))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(img("monocode.png").size(px(16.))),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(label),
+                        )
+                        .child(
+                            div()
+                                .mt(px(2.))
+                                .text_size(px(11.))
+                                .text_color(content(0.5))
+                                .child("What's new"),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .id("dismiss-installed-update")
+                .role(Role::Button)
+                .aria_label("Dismiss update notification")
+                .debug_selector(|| "dismiss-installed-update".into())
+                // The X sits over the clickable card; keep its click from opening What's new.
+                .block_mouse_except_scroll()
+                .absolute()
+                .right(px(4.))
+                .top(px(4.))
+                .size(px(24.))
+                .rounded(px(6.))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(content(0.45))
+                .hover(|s| s.bg(content(0.08)).text_color(content(1.)))
+                .on_click(on_dismiss)
+                .child(icon("x", 14.)),
+        )
+        .into_any_element()
 }
 struct ReleaseNotes {
     date: Option<String>,
@@ -215,14 +223,17 @@ pub(crate) struct WhatsNew {
     rows: Vec<MarkdownRow>,
 }
 impl EventEmitter<WhatsNewEvent> for WhatsNew {}
+fn release_rows(text: &str) -> Vec<MarkdownRow> {
+    let mut rows = markdown::document_rows(text, None, false);
+    if let Some(first) = rows.first_mut() {
+        first.gap = 0.;
+    }
+    rows
+}
 impl WhatsNew {
     pub(crate) fn set_release_notes(&mut self, body: &str, cx: &mut Context<Self>) {
         if !body.trim().is_empty() {
-            self.rows = markdown_model::parse_full(body)
-                .blocks
-                .iter()
-                .flat_map(|b| markdown::rows(&b.block))
-                .collect();
+            self.rows = release_rows(body);
             cx.notify();
         }
     }
@@ -230,13 +241,7 @@ impl WhatsNew {
         let notes = release_notes(&version);
         let date = notes.as_ref().and_then(|n| n.date.clone());
         let rows = notes
-            .map(|notes| {
-                markdown_model::parse_full(&notes.markdown)
-                    .blocks
-                    .iter()
-                    .flat_map(|b| markdown::rows(&b.block))
-                    .collect()
-            })
+            .map(|notes| release_rows(&notes.markdown))
             .unwrap_or_default();
         Self {
             version,
@@ -271,17 +276,7 @@ impl Render for WhatsNew {
                     .child("Release notes for this version are not available in this build."),
             );
         }
-        for (ix, row) in self.rows.iter().enumerate() {
-            body = body.child(div().pt(px(if ix == 0 { 0. } else { row.gap })).child(
-                markdown::body(
-                    row,
-                    format!("whats-new-row-{ix}").into(),
-                    Tone::Normal,
-                    None,
-                    Instant::now(),
-                ),
-            ));
-        }
+        body = body.child(markdown::document_column(&self.rows, "whats-new-row"));
         div()
             .id("whats-new-dialog")
             .role(Role::Dialog)
@@ -348,6 +343,31 @@ impl Render for WhatsNew {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_recorded_install_shows_once_and_its_notes_match_only_its_version() {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let running = super::super::updater::version();
+        record_install(&store, running, "What changed").unwrap();
+        assert_eq!(
+            recorded_notes(&store, running).unwrap().as_deref(),
+            Some("What changed")
+        );
+        assert_eq!(recorded_notes(&store, "0.0.1").unwrap(), None);
+        assert_eq!(
+            consume_installed_update(&store).unwrap().as_deref(),
+            Some(running)
+        );
+        assert_eq!(consume_installed_update(&store).unwrap(), None);
+        record_install(&store, running, "again").unwrap();
+        clear_install_marker(&store).unwrap();
+        assert_eq!(consume_installed_update(&store).unwrap(), None);
+        assert_eq!(
+            recorded_notes(&store, running).unwrap().as_deref(),
+            Some("again"),
+            "notes outlive the marker"
+        );
+    }
+
     #[test]
     fn installed_notice_requires_the_running_version_and_is_consumed_once() {
         let store = Store::open(std::path::Path::new(":memory:")).unwrap();

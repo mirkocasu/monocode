@@ -1,19 +1,87 @@
-use super::*;
-use gpui::{App, EntityInputHandler};
-use monocode_core::mono::{Message, Mono};
+use super::{
+    COMPOSER_COLUMN, COMPOSER_RADIUS, ComposerMenu, Conversation, Launch, SessionChanged,
+    composer_surface, model_control_toggle, readiness::Blocker,
+};
+use crate::{
+    input,
+    pickers::{ModelList, ModelPicked},
+    popover::{Align, Anchor, MenuAction, MenuItem, MenuStyle, Side, menu_popover, popover},
+    theme::{accent_color, composer_border, composer_shadow, content},
+    ui::{AnchorSlot, icon, icon_button},
+};
+use gpui::{
+    AnyElement, App, Context, Entity, EntityInputHandler, EventEmitter, Focusable, MouseButton,
+    Role, SharedString, StyleRefinement, Subscription, Window, div, prelude::*, px,
+};
+use monocode_core::{
+    agent::{AccessMode, Control, Decision, Settings, TurnRequest},
+    mono::{Message, Mono},
+    provider::Kind,
+    transcript::Role as RowRole,
+};
 use std::path::PathBuf;
 #[derive(Default)]
-pub(super) struct ChatState {
-    pub(super) pending: Vec<Message>,
-    pub(super) emoji: bool,
-    pub(super) delivered: std::collections::HashSet<String>,
-    pub(super) sending: Option<String>,
-    pub(super) failed: Vec<(String, String)>,
-    pub(super) external: Option<(String, bool)>,
-    /// ModelPicker with `hideSettings`: the model list opens on its own.
-    pub(super) models: Option<(Entity<ModelList>, Vec<Subscription>)>,
+pub(super) struct State {
+    /// The mono this chat belongs to, and the credentials it calls back with.
+    context: Option<monocode_core::agent::MonoContext>,
+    environment: std::collections::HashMap<String, String>,
+    turn: u64,
+    pending: Vec<Message>,
+    emoji: bool,
+    delivered: std::collections::HashSet<String>,
+    sending: Option<String>,
+    failed: Vec<(String, String)>,
+    external: Option<(String, bool)>,
+    /// The model picker without the setting pills: the model list opens on its
+    /// own.
+    models: Option<(Entity<ModelList>, Vec<Subscription>)>,
     /// The setting pills' anchors, by `ComposerMenu::Setting` index.
-    pub(super) setting_anchors: Vec<AnchorSlot>,
+    setting_anchors: Vec<AnchorSlot>,
+}
+impl State {
+    pub(super) fn is_active(&self) -> bool {
+        self.context.is_some()
+    }
+    pub(super) fn context(&self) -> Option<&monocode_core::agent::MonoContext> {
+        self.context.as_ref()
+    }
+    pub(super) fn turn(&self) -> u64 {
+        self.turn
+    }
+    pub(super) fn advance_turn(&mut self) {
+        self.turn = self
+            .turn
+            .wrapping_add(1)
+            .max(monocode_core::time::now_ms() & 0xffff_ffff);
+    }
+    pub(super) fn environment(&self) -> &std::collections::HashMap<String, String> {
+        &self.environment
+    }
+    pub(super) fn models_open(&self) -> bool {
+        self.models.is_some()
+    }
+    pub(super) fn close_models(&mut self) {
+        self.models = None;
+    }
+    pub(super) fn setting_anchor(&self, ix: usize) -> Option<&AnchorSlot> {
+        self.setting_anchors.get(ix)
+    }
+    #[cfg(test)]
+    pub(super) fn set_context_for_test(&mut self, mono: Option<monocode_core::agent::MonoContext>) {
+        self.context = mono;
+    }
+    #[cfg(test)]
+    pub(super) fn insert_environment_for_test(&mut self, key: String, value: String) {
+        self.environment.insert(key, value);
+    }
+    #[cfg(test)]
+    pub(super) fn has_sending_for_test(&self) -> bool {
+        self.sending.is_some()
+    }
+    #[cfg(test)]
+    pub(super) fn setting_anchor_set_for_test(&self, ix: usize) -> bool {
+        self.setting_anchors[ix].get().is_some()
+    }
 }
 pub(crate) struct Submitted {
     pub text: String,
@@ -45,10 +113,11 @@ impl Conversation {
         if send {
             self.draft_action(true, cx);
         }
-        cx.emit(SessionChanged);
+        cx.emit(SessionChanged::Summary);
     }
     pub(crate) fn save_app_draft(&mut self, prompt: String, cx: &mut Context<Self>) {
-        self.input
+        self.composer
+            .input()
             .update(cx, |input, cx| input.set_text(prompt, cx));
         self.save_message_draft(cx);
     }
@@ -59,25 +128,23 @@ impl Conversation {
             return;
         }
         self.stop_if_busy(cx);
-        self.follow_ups.state.paused = true;
-        self.follow_ups.ready = false;
-        self.follow_ups.requested = None;
+        self.follow_ups.pause_on_mono_handoff();
         self.save_follow_ups(cx);
     }
     pub(crate) fn mono_quote(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if self.input.read(cx).is_composing() {
+        if self.composer.input().read(cx).is_composing() {
             return;
         }
-        self.input.update(cx, |i, cx| {
+        self.composer.input().update(cx, |i, cx| {
             i.set_text(
-                monocode_core::composer::append_selection_quote(&i.content, text),
+                monocode_core::composer::append_selection_quote(i.text(), text),
                 cx,
             );
         });
-        window.focus(&self.input.focus_handle(cx), cx);
+        window.focus(&self.composer.input().focus_handle(cx), cx);
     }
     pub(crate) fn mono_external_pending(&self) -> bool {
-        self.mono_ui.external.is_some()
+        self.mono.external.is_some()
     }
     pub(crate) fn mono_external_send(
         &mut self,
@@ -85,29 +152,31 @@ impl Conversation {
         draft: bool,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
-        if self.busy
-            || self.stopping
-            || self.mono_ui.external.is_some()
-            || !self.input.read(cx).content.trim().is_empty()
+        if self.turn.busy()
+            || self.turn.stopping()
+            || self.mono.external.is_some()
+            || !self.composer.input().read(cx).text().trim().is_empty()
         {
             return Err("Session is busy or has an unsent draft".into());
         }
-        self.mono_ui.external = Some((prompt, draft));
+        self.mono.external = Some((prompt, draft));
         if self.history_ready() {
             self.mono_flush_external(cx);
         } else {
             self.load(cx);
         }
-        cx.emit(SessionChanged);
+        cx.emit(SessionChanged::Summary);
         Ok(())
     }
     pub(super) fn mono_flush_external(&mut self, cx: &mut Context<Self>) {
-        if !self.history_ready() || self.stopping {
+        if !self.history_ready() || self.turn.stopping() {
             return;
         }
-        if let Some((prompt, draft)) = self.mono_ui.external.take() {
+        if let Some((prompt, draft)) = self.mono.external.take() {
             if draft {
-                self.input.update(cx, |i, cx| i.set_text(prompt, cx));
+                self.composer
+                    .input()
+                    .update(cx, |i, cx| i.set_text(prompt, cx));
             } else {
                 self.install_transfer(self.settings.clone(), Some(prompt), cx);
             }
@@ -116,7 +185,7 @@ impl Conversation {
     pub(crate) fn mono_attention(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         div()
             .child(self.approval_shelf(window, cx))
-            .when_some(self.questions.front(), |d, (card, _)| {
+            .when_some(self.turn.front_question(), |d, card| {
                 d.child(div().mb_2().child(card.clone()))
             })
             .into_any_element()
@@ -128,18 +197,24 @@ impl Conversation {
         environment: std::collections::HashMap<String, String>,
         cx: &mut Context<Self>,
     ) {
-        self.input
-            .update(cx, |input, cx| input.mono_composer(&mono.label(), cx));
+        self.composer.input().update(cx, |input, cx| {
+            let label = format!("Message {}", mono.label());
+            input.set_label(label.clone());
+            input.set_placeholder(label, cx);
+            input.set_font_size(13.);
+            input.set_rows(input::LINE_HEIGHT, 144., cx);
+        });
         let name = mono.label();
-        self.transcript
-            .update(cx, |t, _| t.mono_mode(&mono.mascot, mono.color, &name));
-        self.settings.environment = environment;
-        self.mono_ui.pending = mono.outbox.clone();
-        self.mono_ui
+        self.transcript.update(cx, |t, _| {
+            t.mono_mode(&mono.mascot, mono.color, &name, crate::monos::cards::CARDS)
+        });
+        self.mono.environment = environment;
+        self.mono.pending = mono.outbox.clone();
+        self.mono
             .delivered
             .retain(|id| mono.outbox.iter().any(|m| &m.id == id));
         self.sync_mono_pending(cx);
-        self.settings.mono = Some(monocode_core::agent::MonoContext {
+        self.mono.context = Some(monocode_core::agent::MonoContext {
             mono,
             root,
             executable: std::env::current_exe().unwrap_or_default(),
@@ -150,10 +225,10 @@ impl Conversation {
     /// just delivered is already a transcript row.
     pub(super) fn sync_mono_pending(&mut self, cx: &mut Context<Self>) {
         let pending = self
-            .mono_ui
+            .mono
             .pending
             .iter()
-            .filter(|m| !m.internal && !self.mono_ui.delivered.contains(&m.id))
+            .filter(|m| !m.internal && !self.mono.delivered.contains(&m.id))
             .map(|m| crate::transcript::PendingMessage {
                 id: m.id.clone(),
                 text: m.text.clone().into(),
@@ -166,52 +241,55 @@ impl Conversation {
             .update(cx, |t, cx| t.set_pending(pending, cx));
     }
     pub(crate) fn mono_dispatch(&mut self, message: &Message, cx: &mut Context<Self>) -> bool {
-        if self.mono_ui.delivered.contains(&message.id) || (self.busy && message.internal) {
+        if self.mono.delivered.contains(&message.id) || (self.turn.busy() && message.internal) {
             return false;
         }
         // Its own turn is already running and hasn't reported it delivered.
         // Taken for a new send, it would steer into itself, or after a
         // provider switch, which stays armed until the turn takes it up, stop
         // the turn it just started before the new provider says a word.
-        if self.busy && self.settings.mono_message_id.as_deref() == Some(message.id.as_str()) {
+        if self.turn.busy() && self.turn.delivering() == Some(message.id.as_str()) {
             return false;
         }
         if !self.history_ready() {
             self.load(cx);
             return false;
         }
-        if self.settings.pending_provider_switch.is_some() && self.busy {
+        if self.settings.pending_provider_switch.is_some() && self.turn.busy() {
             self.stop(cx);
         }
-        if self.stopping
-            || !self.loaded
-            || self.settings.usage_limit.is_some()
-            || self.account_switching
-        {
+        if self.blocked_by(
+            &[
+                Blocker::Stopping,
+                Blocker::UsageLimit,
+                Blocker::AccountSwitch,
+            ],
+            cx,
+        ) {
             return false;
         }
-        if self.busy {
-            if self.mono_ui.sending.is_some()
-                || !self.follow_ups.ready
+        if self.turn.busy() {
+            if self.mono.sending.is_some()
+                || !self.follow_ups.ready()
                 || !Kind::from_id(&self.summary.provider).can_steer()
                 || self
-                    .questions
+                    .turn
+                    .questions()
                     .iter()
                     .any(|(card, _)| card.read(cx).blocks_steering())
             {
                 return false;
             }
-            let prepared = self.completion.read(cx).prepare_prompt(&message.text);
             let steer = monocode_core::follow_up::Message {
                 id: message.id.clone(),
                 text: message.text.clone(),
                 sent_at: message.sent_at,
-                prepared_prompt: (prepared != message.text).then_some(prepared),
+                prepared_prompt: self.prepared(&message.text, cx),
                 attachments: message.attachments.iter().map(PathBuf::from).collect(),
                 steer: true,
                 ..Default::default()
             };
-            if self.controls.as_ref().is_some_and(|controls| {
+            if self.turn.controls().is_some_and(|controls| {
                 controls
                     .send(Control {
                         id: message.id.clone(),
@@ -219,17 +297,23 @@ impl Conversation {
                     })
                     .is_ok()
             }) {
-                self.mono_ui.sending = Some(message.id.clone());
+                self.mono.sending = Some(message.id.clone());
                 return true;
             }
             return false;
         }
-        self.mono_ui.sending = None;
-        self.settings.mono_message_id = Some(message.id.clone());
-        self.settings.mono_sent_at = message.sent_at;
-        self.settings.internal_message = message.internal;
-        self.settings.attachments = message.attachments.iter().map(PathBuf::from).collect();
-        self.launch_prompt(message.text.clone(), cx);
+        self.mono.sending = None;
+        let launch = Launch {
+            request: TurnRequest {
+                mono_message_id: Some(message.id.clone()),
+                mono_sent_at: message.sent_at,
+                internal_message: message.internal,
+                attachments: message.attachments.iter().map(PathBuf::from).collect(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        self.launch_prompt(message.text.clone(), launch, cx);
         true
     }
     pub(crate) fn mono_rows<'a>(&self, cx: &'a App) -> &'a [monocode_core::transcript::Row] {
@@ -242,7 +326,7 @@ impl Conversation {
         value: serde_json::Value,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
-        if !self.history_ready() || self.stopping {
+        if !self.history_ready() || self.turn.stopping() {
             self.load(cx);
             return Err("Conversation history is loading; retry the update when ready".into());
         }
@@ -251,21 +335,35 @@ impl Conversation {
             .read(cx)
             .source_rows()
             .get(index)
-            .filter(|r| r.role == "mono-card")
+            .filter(|r| r.role == RowRole::MonoCard)
             .and_then(|r| serde_json::from_str::<serde_json::Value>(&r.text).ok());
         if current.as_ref().and_then(|v| v["id"].as_str()) != Some(id) {
             return Ok(());
         }
         let row = monocode_core::transcript::Row {
-            role: "mono-card".into(),
+            role: RowRole::MonoCard,
             text: value.to_string(),
             first: true,
             sent_at: self.transcript.read(cx).source_rows()[index].sent_at,
+            action: None,
         };
-        locked(&self.store)?.write_rows(self.summary.id, index, std::slice::from_ref(&row))?;
+        let id = self.summary.id;
+        let saved = row.clone();
         self.transcript
             .update(cx, |t, cx| t.patch(index, vec![row], cx));
         cx.notify();
+        let task = self.store.write_session(cx, id, move |store| {
+            store.write_rows(id, index, std::slice::from_ref(&saved))
+        });
+        cx.spawn(async move |this, cx| {
+            if let Err(error) = task.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.turn.set_status(error);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
         Ok(())
     }
     pub(crate) fn mono_status(&self) -> &str {
@@ -278,20 +376,14 @@ impl Conversation {
         }
     }
     pub(crate) fn mono_model(&self) -> Option<String> {
-        self.model.clone()
+        self.composer.model_cloned()
     }
     pub(crate) fn branch_name(&self) -> Option<&str> {
-        self.branch.as_deref()
-    }
-    pub(crate) fn mono_model_label(&self) -> SharedString {
-        self.model_label()
-    }
-    pub(crate) fn mono_stop(&mut self, cx: &mut Context<Self>) {
-        self.stop_if_busy(cx);
+        self.git.branch()
     }
     pub(crate) fn mono_post(
         &mut self,
-        role: &str,
+        role: RowRole,
         text: String,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
@@ -299,18 +391,19 @@ impl Conversation {
             self.load(cx);
             return Err("Conversation history is loading; retry the report when ready".into());
         }
-        if self.busy || self.stopping {
+        if self.turn.busy() || self.turn.stopping() {
             return Err("Wait for the current turn before posting a report".into());
         }
         let mut posted = monocode_core::transcript::Transcript::default();
-        if role == "assistant" {
+        if role == RowRole::Assistant {
             // A posted report is its own completed run. Its boundary keeps a
             // later report from hiding the previous notification's final reply.
-            posted.begin("mono-system");
+            posted.begin(RowRole::MonoSystem);
             posted.append("[Scheduled Mono report]");
         }
+        let card = role == RowRole::MonoCard;
         posted.begin(role);
-        if role == "mono-card" {
+        if card {
             // Card JSON is one metadata row, including large summaries.
             posted.rows[0].text = text;
         } else {
@@ -319,40 +412,44 @@ impl Conversation {
             posted.append(&text);
         }
         let at = self.transcript.read(cx).source_rows().len();
-        locked(&self.store)?.write_rows(self.summary.id, at, &posted.rows)?;
-        self.transcript
-            .update(cx, |t, cx| t.patch(at, posted.rows, cx));
+        let id = self.summary.id;
+        let rows = posted.rows;
+        let saved = rows.clone();
+        self.transcript.update(cx, |t, cx| t.patch(at, rows, cx));
         self.summary.has_messages = true;
-        cx.emit(SessionChanged);
+        cx.emit(SessionChanged::Summary);
         cx.notify();
+        let task = self
+            .store
+            .write_session(cx, id, move |store| store.write_rows(id, at, &saved));
+        cx.spawn(async move |this, cx| {
+            if let Err(error) = task.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.turn.set_status(error);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
         Ok(())
     }
     pub(crate) fn mono_access_options(&self) -> Vec<MenuItem> {
         let provider = Kind::from_id(&self.summary.provider);
-        let mut items = vec![
-            MenuAction::new("access:read-only", "Read-only")
-                .icon("square-lock")
-                .description("Inspect without changing files.")
-                .checked(self.settings.access == AccessMode::ReadOnly)
-                .into(),
-        ];
-        items.extend(ACCESS_MODES.iter().map(|(id, label, hint, glyph)| {
-                    let hint = match (provider,*id) {
-                        (Kind::Cursor,"supervised") => "Confirm commands using Cursor's permission policy; Cursor may accept edits automatically.",
-                        (Kind::Pi | Kind::Omp,_) => "Tool confirmations follow this provider's configured extensions.",
-                        _ => *hint,
-                    };
-                    let action = MenuAction::new(format!("access:{id}"), *label)
-                        .icon(glyph)
-                        .description(hint)
-                        .checked(self.settings.access.id() == *id);
-                    MenuItem::from(if *id == "full-access" {
-                        action.icon_color(tint(AMBER_400, 0.9))
-                    } else {
-                        action
-                    })
-                }));
-        if self.busy {
+        let mut items: Vec<MenuItem> = AccessMode::ALL
+            .into_iter()
+            .map(|mode| {
+                let action = MenuAction::new(format!("access:{}", mode.id()), mode.label())
+                    .icon(mode.icon())
+                    .description(provider.access_hint(mode))
+                    .checked(self.settings.access == mode);
+                MenuItem::from(if mode == AccessMode::FullAccess {
+                    action.icon_color(crate::ui::tinted(crate::ui::WARNING, 0.9))
+                } else {
+                    action
+                })
+            })
+            .collect();
+        if self.turn.busy() {
             items.push(MenuItem::Note("Changes apply to the next turn.".into()));
         }
         items
@@ -363,28 +460,34 @@ impl Conversation {
         cx: &mut Context<Self>,
     ) {
         self.settings.access = mode;
-        super::remember_access(mode, cx);
+        crate::pickers::remember_access(mode, cx);
         self.save_settings(cx);
         cx.notify();
     }
     pub(crate) fn mono_delivered(&self) -> &std::collections::HashSet<String> {
-        &self.mono_ui.delivered
+        &self.mono.delivered
     }
     pub(super) fn mono_message_delivered(&mut self, id: String, cx: &mut Context<Self>) {
-        if self.mono_ui.sending.as_ref() == Some(&id) {
-            self.mono_ui.sending = None;
+        if self.mono.sending.as_ref() == Some(&id) {
+            self.mono.sending = None;
         }
-        self.mono_ui.delivered.insert(id);
+        self.mono.delivered.insert(id);
         self.sync_mono_pending(cx);
     }
     pub(super) fn mono_message_failed(&mut self, id: String, error: String) {
-        if self.mono_ui.sending.as_ref() == Some(&id) {
-            self.mono_ui.sending = None;
+        if self.mono.sending.as_ref() == Some(&id) {
+            self.mono.sending = None;
         }
-        self.mono_ui.failed.push((id, error));
+        self.mono.failed.push((id, error));
     }
     pub(crate) fn mono_take_failures(&mut self) -> Vec<(String, String)> {
-        std::mem::take(&mut self.mono_ui.failed)
+        std::mem::take(&mut self.mono.failed)
+    }
+    fn hides_control(&self, id: &str) -> bool {
+        Kind::from_id(&self.summary.provider)
+            .facts()
+            .hidden_controls
+            .contains(&id)
     }
     pub(crate) fn mono_model_options(&self) -> Vec<MenuItem> {
         let mut items: Vec<MenuAction> = Vec::new();
@@ -425,8 +528,7 @@ impl Conversation {
         }
         if let Some(model) = self.model_info() {
             for control in &model.controls {
-                if Kind::from_id(&self.summary.provider) == Kind::OpenCode && control.id == "agent"
-                {
+                if self.hides_control(&control.id) {
                     continue;
                 }
                 let selected = self
@@ -470,27 +572,14 @@ impl Conversation {
                 );
             }
         }
+        let effort_key = Kind::from_id(&self.summary.provider).facts().effort_key;
         items.sort_by_key(|action| {
             let key = action
                 .id
                 .strip_prefix("model-control:")
                 .or_else(|| action.id.strip_prefix("model-toggle:"))
                 .unwrap_or(&action.id);
-            match key {
-                "fast" => 0,
-                "lead" => 1,
-                "effort" => 2,
-                "sidekick" => 3,
-                "reasoning" if Kind::from_id(&self.summary.provider) == Kind::Codex => 5,
-                "reasoning" => 4,
-                "reasoningEffort" | "reasoning_effort" => 5,
-                "service-tier" | "serviceTier" => 6,
-                "thinking" => 7,
-                "variant" => 8,
-                "agent" => 9,
-                "context" => 10,
-                _ => 99,
-            }
+            model_option_rank(key, effort_key)
         });
         items.into_iter().map(MenuItem::from).collect()
     }
@@ -499,11 +588,11 @@ impl Conversation {
         id: &str,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
-        if self.busy || self.stopping {
+        if self.turn.busy() || self.turn.stopping() {
             return Err("Wait for the current reply before changing model settings".into());
         }
         self.menu_choice(id, cx);
-        cx.emit(SessionChanged);
+        cx.emit(SessionChanged::Summary);
         Ok(())
     }
     pub(crate) fn mono_config(
@@ -513,27 +602,25 @@ impl Conversation {
         values: std::collections::HashMap<String, String>,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
-        if self.busy || self.stopping {
+        if self.turn.busy() || self.turn.stopping() {
             return Err("Wait for the current reply before changing models".into());
         }
         if self.summary.provider != provider.id() {
             self.summary.provider = provider.id().into();
             self.summary.provider_id = None;
-            self.catalog.clear();
+            self.accounts.clear_catalog();
         }
-        self.model = model;
-        self.settings.effort = super::preferred_effort(provider.id(), cx);
+        self.composer.set_model(model);
+        self.settings.effort = crate::pickers::preferred_effort(provider.id(), cx);
         self.settings.fast = false;
         self.settings.thinking = None;
         self.settings.service_tier = None;
-        if let Some(context) = &mut self.context {
-            context.window = None;
-        }
+        self.composer.clear_context_window();
         self.settings.model_settings = values;
-        self.resolved_model = None;
+        self.composer.set_resolved_model(None);
         self.refresh_catalog(cx);
         self.save_settings(cx);
-        cx.emit(SessionChanged);
+        cx.emit(SessionChanged::Summary);
         cx.notify();
         Ok(())
     }
@@ -542,10 +629,10 @@ impl Conversation {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let mono = self.settings.mono.as_ref().unwrap().mono.clone();
+        let mono = self.mono.context.as_ref().unwrap().mono.clone();
         let status = self.mono_status();
         let name = mono.label();
-        // MonoHeader's greeting: it shows only before the first message.
+        // The greeting shows only before the first message.
         let body = if !self.summary.has_messages {
             let greeting = div().flex().flex_col().items_center().justify_center().px_6().py_12()
                 .child(crate::monos::avatar::avatar(&mono.mascot, mono.color, status, 56., false))
@@ -580,13 +667,17 @@ impl Conversation {
             .min_w_0()
             .flex()
             .flex_col()
-            .when_some(self.menu.as_ref(), |d, menu| {
+            .when_some(self.composer.menu(), |d, menu| {
                 d.child(
-                    menu_popover(&menu.menu, Anchor::Slot(self.anchor(menu.kind).clone()), cx)
-                        .side(Side::Top)
-                        .when(menu.kind == ComposerMenu::Account, |p| {
-                            p.width(250.).max_height(260.)
-                        }),
+                    menu_popover(
+                        menu.menu(),
+                        Anchor::Slot(self.anchor(menu.kind()).clone()),
+                        cx,
+                    )
+                    .side(Side::Top)
+                    .when(menu.kind() == ComposerMenu::Account, |p| {
+                        p.width(250.).max_height(260.)
+                    }),
                 )
             })
             .children(self.model_list_popover(cx))
@@ -601,7 +692,7 @@ impl Conversation {
                     .flex()
                     .flex_col()
                     .children(
-                        self.mono_ui
+                        self.mono
                             .pending
                             .iter()
                             .filter(|m| m.internal && m.error.is_some())
@@ -689,10 +780,9 @@ impl Conversation {
                             .child(self.mono_composer_box(window, cx))
                             .child(self.mono_composer_tools(cx))
                             .into_any_element();
-                        let focus = self.input.focus_handle(cx);
-                        let card = self.questions.front().map(|(card, _)| card);
-                        self.question_overlay
-                            .wrap(composer, card, &focus, window, cx)
+                        let focus = self.composer.input().focus_handle(cx);
+                        let (overlay, card) = self.turn.overlay_front();
+                        overlay.wrap(composer, card, &focus, window, cx)
                     }),
             )
             .into_any_element()
@@ -701,28 +791,25 @@ impl Conversation {
     /// Whether the model list and a composer menu are open.
     #[cfg(test)]
     pub(crate) fn mono_menus_open(&self) -> (bool, bool) {
-        (self.mono_ui.models.is_some(), self.menu.is_some())
+        (self.mono.models.is_some(), self.composer.menu_open())
     }
-    /// `ModelPicker` with `hideSettings`: its trigger opens the model list.
+    /// Its trigger opens the model list.
     pub(super) fn toggle_mono_models(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.mono_ui.models.is_some() {
+        if self.mono.models.is_some() {
             self.close_mono_models(window, cx);
             return;
         }
-        self.menu = None;
-        self.completion
+        self.composer.close_menu();
+        self.composer
+            .completion()
             .update(cx, |completion, cx| completion.dismiss(cx));
-        self.git_picker = None;
-        self.git_events = None;
+        self.git.close_picker();
         let provider = Kind::from_id(&self.summary.provider);
         let list = cx.new(|cx| {
-            let hidden = cx
-                .try_global::<crate::settings::Preferences>()
-                .map(|p| p.hidden_for(&self.summary.cwd))
-                .unwrap_or_default();
+            let hidden = crate::settings::Preferences::hidden_for_cwd_in(&self.summary.cwd, cx);
             ModelList::new_for(
                 provider,
-                self.model.clone(),
+                self.composer.model_cloned(),
                 &self.summary.cwd,
                 self.settings.account.clone(),
                 cx,
@@ -740,31 +827,34 @@ impl Conversation {
             },
         )];
         window.focus(&list.read(cx).search_focus(cx), cx);
-        self.mono_ui.models = Some((list, events));
+        self.mono.models = Some((list, events));
         cx.notify();
     }
     pub(super) fn model_list_popover(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let (list, _) = self.mono_ui.models.as_ref()?;
+        let (list, _) = self.mono.models.as_ref()?;
         let this = cx.entity().downgrade();
         Some(
-            popover("composer-models", Anchor::Slot(self.model_anchor.clone()))
-                .side(Side::Top)
-                .align(Align::End)
-                .width(310.)
-                .height(442.)
-                .on_dismiss(move |window, cx| {
-                    let _ = this.update(cx, |this, cx| this.close_mono_models(window, cx));
-                })
-                .child(list.clone())
-                .into_any_element(),
+            popover(
+                "composer-models",
+                Anchor::Slot(self.composer.model_anchor().clone()),
+            )
+            .side(Side::Top)
+            .align(Align::End)
+            .width(310.)
+            .height(442.)
+            .on_dismiss(move |window, cx| {
+                let _ = this.update(cx, |this, cx| this.close_mono_models(window, cx));
+            })
+            .child(list.clone())
+            .into_any_element(),
         )
     }
     fn close_mono_models(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.mono_ui.models = None;
-        window.focus(&self.input.focus_handle(cx), cx);
+        self.mono.models = None;
+        window.focus(&self.composer.input().focus_handle(cx), cx);
         cx.notify();
     }
-    /// ModelControlPills' select menus: effort (with fast and service tier
+    /// The setting pills' select menus: effort (with fast and service tier
     /// grouped under it), then each provider control.
     pub(super) fn mono_setting_menu(
         &self,
@@ -835,23 +925,9 @@ impl Conversation {
     /// picker, its settings, access and send.
     fn mono_composer_box(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let radius = COMPOSER_RADIUS;
-        let has_value = self.input.read(cx).has_message_text() || !self.attachments.is_empty();
-        // As the session composer: setting pills only with controls beside
-        // the model, otherwise the effort rides inside the model pill.
-        let beside = cx
-            .try_global::<crate::settings::Preferences>()
-            .is_some_and(|p| p.model_controls == "beside");
-        let trigger_effort = (!beside).then(|| self.trigger_effort_label()).flatten();
-        let trigger_fast = self.trigger_fast(beside);
-        let controls = if beside {
-            self.model_controls(cx)
-        } else {
-            Vec::new()
-        };
-        let models_open = self.menu_is(ComposerMenu::Model)
-            || self.menu_is(ComposerMenu::Recent)
-            || self.mono_ui.models.is_some();
-        let kind = Kind::from_id(&self.summary.provider);
+        let has_value = self.composer.input().read(cx).has_message_text()
+            || !self.composer.attachments().is_empty();
+        let pills = self.model_and_access_pills("mono-model", "mono-access", cx);
         div()
             .id("mono-composer")
             .debug_selector(|| "mono-composer".into())
@@ -859,10 +935,10 @@ impl Conversation {
             .rounded(px(radius))
             .border_1()
             .border_color(composer_border(
-                self.input.focus_handle(cx).is_focused(window),
+                self.composer.input().focus_handle(cx).is_focused(window),
             ))
             .shadow(composer_shadow())
-            .when(self.file_drag, |d| {
+            .when(self.composer.file_drag(), |d| {
                 d.border_color(accent_color().opacity(0.6))
             })
             .flex()
@@ -871,11 +947,11 @@ impl Conversation {
                 MouseButton::Left,
                 // Keep a focus-tracking ancestor from taking focus back.
                 cx.listener(|this, _, window, cx| {
-                    window.focus(&this.input.focus_handle(cx), cx);
+                    window.focus(&this.composer.input().focus_handle(cx), cx);
                     window.prevent_default();
                 }),
             )
-            .child(self.composer_anchor.probe())
+            .child(self.composer.anchor().probe())
             .child(composer_surface(radius))
             .children(self.attachment_chips(cx))
             .child(
@@ -883,7 +959,7 @@ impl Conversation {
                     .px_3()
                     .pt(px(10.))
                     .pb(px(14.))
-                    .child(self.input.clone()),
+                    .child(self.composer.input().clone()),
             )
             .child(
                 div()
@@ -893,87 +969,7 @@ impl Conversation {
                     .gap_1()
                     .px_2()
                     .pb(px(10.))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .child(
-                                tool_pill("mono-model", "Model")
-                                    .debug_selector(|| "mono-model".into())
-                                    .min_w_0()
-                                    .max_w(px(220.))
-                                    .flex_shrink(1.)
-                                    .aria_label(format!(
-                                        "{}, {}{}",
-                                        kind.label(),
-                                        self.model_label(),
-                                        trigger_effort
-                                            .as_ref()
-                                            .map(|effort| format!(", effort {effort}"))
-                                            .unwrap_or_default()
-                                    ))
-                                    .aria_expanded(models_open)
-                                    .child(self.model_anchor.probe())
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.mono_ui.models = None;
-                                        this.toggle_menu(ComposerMenu::Model, window, cx)
-                                    }))
-                                    .on_mouse_down(
-                                        MouseButton::Right,
-                                        cx.listener(|this, _, window, cx| {
-                                            cx.stop_propagation();
-                                            this.open_recent_models(window, cx)
-                                        }),
-                                    )
-                                    .child(provider_icon(&self.summary.provider, 16.))
-                                    .child(pill_label(self.model_label()))
-                                    .when_some(trigger_effort, |d, effort| {
-                                        d.child(
-                                            div()
-                                                .flex_shrink_0()
-                                                .text_size(px(11.))
-                                                .text_color(content(0.5))
-                                                .child(effort),
-                                        )
-                                    })
-                                    .when(trigger_fast, |d| d.child(fast_bolt()))
-                                    .child(icon("chevron-down", 12.)),
-                            )
-                            .children(controls)
-                            .child(
-                                tool_pill("mono-access", "Access")
-                                    .aria_label(format!("Access, {}", self.settings.access.label()))
-                                    .aria_expanded(self.menu_is(ComposerMenu::Access))
-                                    .child(self.access_anchor.probe())
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.toggle_menu(ComposerMenu::Access, window, cx)
-                                    }))
-                                    .child(
-                                        icon(
-                                            match self.settings.access {
-                                                AccessMode::FullAccess => "shield-alert",
-                                                AccessMode::AutoAcceptEdits => "pencil-edit",
-                                                AccessMode::Auto => "sparkles",
-                                                _ => "square-lock",
-                                            },
-                                            14.,
-                                        )
-                                        .text_color(
-                                            if self.settings.access == AccessMode::FullAccess {
-                                                tint(AMBER_400, 0.9)
-                                            } else {
-                                                content(1.)
-                                            },
-                                        ),
-                                    )
-                                    .child(pill_label(self.settings.access.label()))
-                                    .child(icon("chevron-down", 12.)),
-                            ),
-                    )
+                    .child(pills)
                     .child(
                         div()
                             .debug_selector(|| "mono-send".into())
@@ -1007,8 +1003,8 @@ impl Conversation {
         let mut pills: Vec<AnyElement> = Vec::new();
         if let Some(model) = &model {
             let anchors = 1 + model.controls.len();
-            if self.mono_ui.setting_anchors.len() < anchors {
-                self.mono_ui
+            if self.mono.setting_anchors.len() < anchors {
+                self.mono
                     .setting_anchors
                     .resize_with(anchors, AnchorSlot::default);
             }
@@ -1035,7 +1031,7 @@ impl Conversation {
                         .max_w(px(112.))
                         .aria_label(format!("{label}: {value}"))
                         .aria_expanded(open)
-                        .child(self.mono_ui.setting_anchors[0].probe())
+                        .child(self.mono.setting_anchors[0].probe())
                         .child(icon(glyph, 14.).text_color(content(if open { 1. } else { 0.55 })))
                         .child(div().min_w_0().truncate().child(value))
                         .on_click(cx.listener(|this, _, window, cx| {
@@ -1065,8 +1061,7 @@ impl Conversation {
                 );
             }
             for (ix, control) in model.controls.iter().enumerate() {
-                if Kind::from_id(&self.summary.provider) == Kind::OpenCode && control.id == "agent"
-                {
+                if self.hides_control(&control.id) {
                     continue;
                 }
                 let kind = ComposerMenu::Setting(ix + 1);
@@ -1095,7 +1090,7 @@ impl Conversation {
                         .aria_label(title)
                         .when(!toggle, |d| {
                             d.aria_expanded(open)
-                                .child(self.mono_ui.setting_anchors[ix + 1].probe())
+                                .child(self.mono.setting_anchors[ix + 1].probe())
                         })
                         .child(
                             div()
@@ -1134,17 +1129,6 @@ impl Conversation {
                 .justify_center()
                 .hover(|s| s.bg(content(0.08)))
         };
-        let ratio = self.context.and_then(|usage| usage.ratio());
-        let headline = ratio
-            .map(|r| format!("{:.0}% context used", r * 100.))
-            .unwrap_or_else(|| "No context used yet".into());
-        let detail = self.context.map(|usage| {
-            format!(
-                "{} / {} tokens",
-                monocode_core::context::format_tokens(usage.used),
-                monocode_core::context::format_tokens(usage.window.unwrap_or(0))
-            )
-        });
         div()
             .min_w_0()
             .flex()
@@ -1167,23 +1151,23 @@ impl Conversation {
             )
             .child(
                 tool("mono-emoji", "Add emoji")
-                    .when(self.mono_ui.emoji, |d| d.bg(content(0.08)))
+                    .when(self.mono.emoji, |d| d.bg(content(0.08)))
                     .child(
                         icon("smile", 13.)
-                            .text_color(content(if self.mono_ui.emoji { 1. } else { 0.55 }))
+                            .text_color(content(if self.mono.emoji { 1. } else { 0.55 }))
                             .group_hover("mono-emoji", |s| s.text_color(content(1.))),
                     )
                     .on_click(cx.listener(|this, _, window, cx| {
                         if cfg!(target_os = "macos") {
-                            window.focus(&this.input.focus_handle(cx), cx);
+                            window.focus(&this.composer.input().focus_handle(cx), cx);
                             window.show_character_palette();
                             return;
                         }
-                        this.mono_ui.emoji = !this.mono_ui.emoji;
+                        this.mono.emoji = !this.mono.emoji;
                         cx.notify();
                     })),
             )
-            .when(self.mono_ui.emoji, |d| {
+            .when(self.mono.emoji, |d| {
                 d.child(
                     div().flex().gap_1().children(
                         ["👍", "❤️", "🙂", "🎉", "👀", "✨", "🙏", "🚀"]
@@ -1197,10 +1181,10 @@ impl Conversation {
                                     .hover(|s| s.bg(content(0.1)))
                                     .child(emoji)
                                     .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.input.update(cx, |i, cx| {
+                                        this.composer.input().update(cx, |i, cx| {
                                             i.replace_text_in_range(None, emoji, window, cx)
                                         });
-                                        this.mono_ui.emoji = false;
+                                        this.mono.emoji = false;
                                         cx.notify();
                                     }))
                             }),
@@ -1217,72 +1201,118 @@ impl Conversation {
                     .child(
                         // A Mono is one long conversation; this is how full its
                         // current thread is. It rotates threads itself.
-                        div()
-                            .id("mono-context-meter")
+                        self.context_meter("mono-context-meter", "mono-context-tooltip", cx)
                             .debug_selector(|| "mono-context-meter".into())
-                            .role(Role::Image)
-                            .aria_label(format!(
-                                "{headline}{}",
-                                detail
-                                    .as_ref()
-                                    .map(|s| format!(", {s}"))
-                                    .unwrap_or_default()
-                            ))
                             .flex_shrink_0()
                             .size(px(26.))
                             .rounded_full()
                             .flex()
                             .items_center()
                             .justify_center()
-                            .hover(|s| s.bg(content(0.08)))
-                            .child(self.context_anchor.probe())
-                            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                                this.context_hovered = *hovered;
-                                cx.notify();
-                            }))
-                            .child(crate::context_meter::ring(ratio.unwrap_or(0.)))
-                            .when(self.context_hovered, |d| {
-                                d.child(
-                                    popover(
-                                        "mono-context-tooltip",
-                                        Anchor::Slot(self.context_anchor.clone()),
-                                    )
-                                    .side(Side::Top)
-                                    .align(Align::End)
-                                    .max_width(240.)
-                                    .padding(10.)
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .text_size(px(12.))
-                                            .line_height(px(16.))
-                                            .text_color(content(1.))
-                                            .child(headline)
-                                            .when_some(detail, |d, detail| {
-                                                d.child(
-                                                    div()
-                                                        .text_size(px(11.))
-                                                        .text_color(content(0.5))
-                                                        .child(detail),
-                                                )
-                                            }),
-                                    ),
-                                )
-                            }),
+                            .hover(|s| s.bg(content(0.08))),
                     ),
             )
             .into_any_element()
     }
 }
 
+/// Where a model option sits in the Mono menu. The generic reasoning entry
+/// goes with the provider's own effort control when that is a reasoning-effort
+/// key.
+fn model_option_rank(key: &str, effort_key: &str) -> u8 {
+    let reasoning_effort = |key| matches!(key, "reasoningEffort" | "reasoning_effort");
+    match key {
+        "fast" => 0,
+        "lead" => 1,
+        "effort" => 2,
+        "sidekick" => 3,
+        "reasoning" if reasoning_effort(effort_key) => 5,
+        "reasoning" => 4,
+        key if reasoning_effort(key) => 5,
+        "service-tier" | "serviceTier" => 6,
+        "thinking" => 7,
+        "variant" => 8,
+        "agent" => 9,
+        "context" => 10,
+        _ => 99,
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use gpui::TestAppContext;
-    use monocode_core::{store::Store, transcript::Transcript};
+    use super::{Conversation, model_option_rank};
+    use crate::store::{Database, locked};
+    use gpui::{TestAppContext, prelude::*};
+    use monocode_core::{
+        provider::Kind,
+        store::Store,
+        transcript::{Role as RowRole, Transcript},
+    };
     use serde_json::json;
-    use std::sync::Mutex;
+    use std::path::Path;
+
+    #[test]
+    fn the_reasoning_entry_sorts_with_the_providers_own_effort_control() {
+        let mut keys = ["thinking", "reasoningEffort", "reasoning", "effort", "fast"];
+        keys.sort_by_key(|key| model_option_rank(key, Kind::Claude.facts().effort_key));
+        assert_eq!(
+            keys,
+            ["fast", "effort", "reasoning", "reasoningEffort", "thinking"]
+        );
+        assert_eq!(
+            model_option_rank("reasoning", Kind::Codex.facts().effort_key),
+            5
+        );
+        assert_eq!(
+            model_option_rank("reasoning", Kind::Claude.facts().effort_key),
+            4
+        );
+        assert_eq!(
+            model_option_rank("reasoning_effort", Kind::Cursor.facts().effort_key),
+            5
+        );
+        assert_eq!(
+            model_option_rank("other", Kind::Codex.facts().effort_key),
+            99
+        );
+    }
+
+    #[gpui::test]
+    fn a_mono_message_waits_while_the_chat_stops_switches_account_or_hits_a_limit(
+        cx: &mut TestAppContext,
+    ) {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let mut summary = store.create("codex", "/missing/mono-dispatch").unwrap();
+        summary.provider = "fixture".into();
+        let chat = cx.new(|cx| {
+            let mut chat = Conversation::new(summary, Database::new(store), cx);
+            chat.turn.set_loaded(true);
+            chat
+        });
+        cx.run_until_parked();
+        let message = monocode_core::mono::Message {
+            id: "mono-message".into(),
+            text: "Hello".into(),
+            sent_at: None,
+            internal: false,
+            error: None,
+            attachments: Vec::new(),
+        };
+        chat.update(cx, |chat, cx| {
+            chat.turn.set_stopping(true);
+            assert!(!chat.mono_dispatch(&message, cx));
+            chat.turn.set_stopping(false);
+            chat.accounts.set_switching_for_test(true);
+            assert!(!chat.mono_dispatch(&message, cx));
+            chat.accounts.set_switching_for_test(false);
+            chat.settings.usage_limit = Some(Default::default());
+            assert!(!chat.mono_dispatch(&message, cx));
+            chat.settings.usage_limit = None;
+            assert!(!chat.turn.busy());
+            assert!(chat.mono_dispatch(&message, cx));
+            assert!(chat.turn.busy());
+        });
+    }
 
     #[gpui::test]
     fn long_reports_preserve_card_and_follow_up_positions(cx: &mut TestAppContext) {
@@ -1291,73 +1321,125 @@ mod tests {
             "A finding\n".repeat(26),
             "**Habit report**\n\n🙂 café 漢字\n\n".repeat(100),
         ] {
-            let mut store = Store::open_monocode(Path::new(":memory:")).unwrap();
+            let store = Store::open(Path::new(":memory:")).unwrap();
             let session = store.create("codex", "/project").unwrap();
             let mut history = Transcript::default();
-            history.begin("user");
+            history.begin(RowRole::User);
             history.append("Earlier question");
-            history.begin("assistant");
+            history.begin(RowRole::Assistant);
             history.append("Earlier reply");
             store.write_rows(session.id, 0, &history.rows).unwrap();
-            let chat = cx.new(|cx| Conversation::new(session, Arc::new(Mutex::new(store)), cx));
-            chat.update(cx, |chat, cx| {
-                chat.loaded = true;
+            let chat = cx.new(|cx| Conversation::new(session, Database::new(store), cx));
+            let rows = chat.update(cx, |chat, cx| {
+                chat.turn.set_loaded(true);
                 chat.transcript
                     .update(cx, |view, cx| view.patch(0, history.rows.clone(), cx));
-                chat.mono_post("assistant", report.clone(), cx).unwrap();
+                chat.mono_post(RowRole::Assistant, report.clone(), cx)
+                    .unwrap();
                 let card_index = chat.mono_rows(cx).len();
                 let mut card = json!({
                     "id":"report-card", "type":"document", "documentId":"report-document",
                     "title":"Bug triage", "summary":"Detailed findings 🙂. ".repeat(200),
                 });
-                chat.mono_post("mono-card", card.to_string(), cx).unwrap();
+                chat.mono_post(RowRole::MonoCard, card.to_string(), cx)
+                    .unwrap();
                 card["title"] = json!("Updated bug triage");
                 chat.mono_patch_card(card_index, "report-card", card.clone(), cx)
                     .unwrap();
-                chat.mono_post("assistant", "Another report".into(), cx)
+                chat.mono_post(RowRole::Assistant, "Another report".into(), cx)
                     .unwrap();
 
-                let rows = chat.mono_rows(cx);
-                assert_eq!(&rows[..history.rows.len()], history.rows);
-                assert_eq!(rows[history.rows.len()].role, "mono-system");
+                let rows = chat.mono_rows(cx).to_vec();
+                assert_eq!(&rows[..history.rows.len()], history.rows.as_slice());
+                assert_eq!(rows[history.rows.len()].role, RowRole::MonoSystem);
                 assert_eq!(
                     rows[history.rows.len()..card_index]
                         .iter()
-                        .filter(|row| row.role == "assistant")
+                        .filter(|row| row.role == RowRole::Assistant)
                         .map(|row| row.text.as_str())
                         .collect::<String>(),
                     report,
                 );
                 assert!(
                     rows.iter()
-                        .filter(|row| row.role == "assistant")
+                        .filter(|row| row.role == RowRole::Assistant)
                         .all(|row| {
                             row.text.len() <= monocode_core::transcript::ROW_BYTES
                                 && row.text.matches('\n').count() <= 12
                         })
                 );
-                assert_eq!(rows.iter().filter(|row| row.role == "mono-card").count(), 1);
+                assert_eq!(
+                    rows.iter()
+                        .filter(|row| row.role == RowRole::MonoCard)
+                        .count(),
+                    1
+                );
                 assert_eq!(
                     serde_json::from_str::<serde_json::Value>(&rows[card_index].text).unwrap(),
                     card,
                 );
                 assert_eq!(rows.last().unwrap().text, "Another report");
+                (card_index, card, rows)
+            });
+            cx.run_until_parked();
+            chat.read_with(cx, |chat, _| {
+                let (card_index, card, rows) = &rows;
                 let mut reloaded = locked(&chat.store)
                     .unwrap()
                     .load(chat.summary.id)
                     .unwrap()
                     .rows;
                 assert_eq!(
-                    serde_json::from_str::<serde_json::Value>(&reloaded[card_index].text).unwrap(),
-                    card,
+                    serde_json::from_str::<serde_json::Value>(&reloaded[*card_index].text).unwrap(),
+                    *card,
                 );
                 // Restoring the card id can change JSON object field order.
-                reloaded[card_index].text = rows[card_index].text.clone();
+                reloaded[*card_index].text = rows[*card_index].text.clone();
                 assert_eq!(
-                    reloaded, rows,
+                    reloaded, *rows,
                     "reloading keeps the displayed rows and their message boundaries",
                 );
             });
         }
+    }
+
+    #[gpui::test]
+    fn ui_mutations_queue_off_the_store_mutex(cx: &mut TestAppContext) {
+        let dir = crate::shell::scratch_dir::ScratchDir::new("conv-nonblocking");
+        let store = Store::open(&dir.join("native.db")).unwrap();
+        let session = store.create("claude", "/work/app").unwrap();
+        let id = session.id;
+        let db = Database::new(store);
+        let chat = cx.new(|cx| Conversation::new(session, db.clone(), cx));
+
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn({
+            let db = db.clone();
+            move || {
+                let _guard = db.lock().unwrap();
+                held_tx.send(()).unwrap();
+                let _ = done_rx.recv();
+            }
+        });
+        held_rx.recv().unwrap();
+
+        crate::store::forbid_store_locks(|| {
+            chat.update(cx, |chat, cx| {
+                chat.turn.set_loaded(true);
+                chat.mono_post(RowRole::Assistant, "Queued status".into(), cx)
+                    .unwrap();
+                assert!(chat.apply_model_pick(&crate::pickers::ModelPicked(Kind::Codex, None), cx));
+                assert!(!chat.submit_edited(cx));
+            });
+        });
+
+        let _ = done_tx.send(());
+        holder.join().unwrap();
+        cx.run_until_parked();
+
+        let loaded = db.read(|s| Ok((s.session(id)?, s.load(id)?))).unwrap();
+        assert_eq!(loaded.0.unwrap().provider, "codex");
+        assert_eq!(loaded.1.rows.last().unwrap().text, "Queued status");
     }
 }

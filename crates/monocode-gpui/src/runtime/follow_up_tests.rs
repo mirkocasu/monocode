@@ -1,30 +1,13 @@
+use super::mock_provider::Fixture;
 use super::*;
+use monocode_core::transcript::Role as RowRole;
 use monocode_core::{agent::Decision, follow_up::Message};
-use std::{os::unix::fs::PermissionsExt, path::PathBuf};
-
-struct Fixture(PathBuf);
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
 
 #[test]
 fn accepted_steer_publishes_its_working_receipt_before_provider_output() {
-    let fixture = Fixture(std::env::temp_dir().join(format!(
-        "monocode-runtime-steer-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    )));
-    std::fs::create_dir_all(&fixture.0).unwrap();
-    let binary = fixture.0.join("mock-provider");
-    std::fs::write(
-        &binary,
-        r#"#!/usr/bin/env python3
-import json, os, sys, time
+    let fixture = Fixture::new("steer");
+    let binary = fixture.mock_provider(
+        r#"import json, os, sys, time
 def send(value):
     print(json.dumps(value), flush=True)
 for line in sys.stdin:
@@ -48,10 +31,8 @@ for line in sys.stdin:
         send({'method': 'turn/completed', 'params': {'turn': {'status': 'completed'}}})
         break
 "#,
-    )
-    .unwrap();
-    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let store = Store::open_monocode(&fixture.0.join("sessions.db")).unwrap();
+    );
+    let store = Store::open(&fixture.0.join("sessions.db")).unwrap();
     let summary = store.create("codex", fixture.0.to_str().unwrap()).unwrap();
     let session = summary.id;
     let message = Message {
@@ -69,7 +50,7 @@ for line in sys.stdin:
             },
         )
         .unwrap();
-    let store = Arc::new(Mutex::new(store));
+    let store = Database::new(store);
     let worker_store = store.clone();
     let (updates, receive) = async_channel::bounded(64);
     let (controls, control_rx) = std::sync::mpsc::channel();
@@ -78,7 +59,8 @@ for line in sys.stdin:
             TurnInput {
                 summary,
                 prompt: "Start working".into(),
-                settings: Settings {
+                settings: Settings::default(),
+                launch: TurnRequest {
                     text_only: true,
                     turn_model: Some(monocode_core::agent::TurnInfo {
                         provider: "codex".into(),
@@ -92,7 +74,7 @@ for line in sys.stdin:
             worker_store,
             Arc::new(AtomicBool::new(false)),
             updates,
-            |_| Some(binary),
+            |_| Some(binary.clone()),
         );
     });
     let mut receipt_seen = false;
@@ -108,10 +90,10 @@ for line in sys.stdin:
                 })
                 .unwrap();
         }
-        if !update.finished && update.follow_up_delivered.contains(&message.id) {
+        if !update.finished() && update.follow_up_delivered.contains(&message.id) {
             let prompt = update.rows.iter().position(Row::is_prompt).unwrap();
             let response = update.rows.last().unwrap();
-            assert_eq!(response.role, "assistant");
+            assert_eq!(response.role, RowRole::Assistant);
             assert!(response.first && response.text.is_empty());
             assert!(prompt < update.rows.len() - 1);
             assert_eq!(update.rows[prompt].sent_at, message.sent_at);
@@ -120,19 +102,19 @@ for line in sys.stdin:
             let saved = store.load(session).unwrap();
             assert_eq!(saved.rows.last().unwrap(), response);
             let turn = saved.rows.len() - 1;
-            let settings = store.agent_settings(session).unwrap().unwrap();
-            assert_eq!(settings.turns[&turn].provider, "codex");
-            assert_eq!(settings.turns[&turn].model, "Chosen Model");
-            assert!(!settings.turns[&turn].has_duration());
+            let receipts = store.turn_receipts(session).unwrap();
+            assert_eq!(receipts[&turn].provider, "codex");
+            assert_eq!(receipts[&turn].model, "Chosen Model");
+            assert!(!receipts[&turn].has_duration());
             assert_eq!(
-                settings.turns[&turn].joined_turn,
+                receipts[&turn].joined_turn,
                 Some(1),
                 "the accepted steer keeps its original run after reload"
             );
             receipt_seen = true;
             std::fs::write(fixture.0.join("receipt-observed"), "ready").unwrap();
         }
-        if update.finished {
+        if update.finished() {
             break update.status;
         }
     };
@@ -141,6 +123,6 @@ for line in sys.stdin:
     assert!(receipt_seen);
     let saved = locked(&store).unwrap().load(session).unwrap();
     let after = saved.rows.iter().find(|row| row.text == "After").unwrap();
-    assert_eq!(after.role, "assistant");
+    assert_eq!(after.role, RowRole::Assistant);
     assert_eq!(saved.rows.last(), Some(after));
 }

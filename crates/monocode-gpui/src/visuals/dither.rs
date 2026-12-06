@@ -1,98 +1,9 @@
-//! Ordered dithering for charts: a tone in [0, 1]
-//! becomes a share of inked 3px cells through a 4×4 Bayer matrix, so fills
-//! read as halftone texture instead of flat translucent colour.
+//! Chart helpers over the halftone grid: scales, curves, labels, the hover
+//! readout and the entrance clock.
+use super::halftone::{Grid, light};
 use crate::theme::content;
-use gpui::{
-    App, Bounds, BoxShadow, Corners, FontWeight, Hsla, Pixels, Point, TextRun, Window, fill, point,
-    px, size,
-};
-
-/// Cell side in logical pixels.
-pub(crate) const CELL: f32 = 3.;
-const BAYER4: [u8; 16] = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
-
-/// Whether the cell at (col, row) is inked for `tone`. Thresholds sit
-/// halfway between steps, so a tone of 0.25 inks exactly a quarter.
-pub(crate) fn inked(col: i32, row: i32, tone: f32) -> bool {
-    tone > (BAYER4[((row & 3) * 4 + (col & 3)) as usize] as f32 + 0.5) / 16.
-}
-
-/// Whether the interface draws dark ink on a light surface. Glows turn
-/// muddy there, so they are softer.
-pub(crate) fn light() -> bool {
-    content(1.).l < 0.5
-}
-
-/// A grid of cells from a pixel-snapped origin.
-pub(crate) struct Grid {
-    pub origin: Point<Pixels>,
-    pub cols: i32,
-    pub rows: i32,
-}
-impl Grid {
-    pub fn new(origin: Point<Pixels>, width: f32, height: f32) -> Self {
-        Self {
-            origin: point(px(origin.x.as_f32().round()), px(origin.y.as_f32().round())),
-            cols: (width / CELL).floor().max(0.) as i32,
-            rows: (height / CELL).floor().max(0.) as i32,
-        }
-    }
-    /// The centre of a cell, relative to the origin.
-    pub fn center(col: i32, row: i32) -> (f32, f32) {
-        ((col as f32 + 0.5) * CELL, (row as f32 + 0.5) * CELL)
-    }
-    /// Paints each cell `ink` colours, one quad per horizontal run of a colour.
-    pub fn paint(&self, window: &mut Window, mut ink: impl FnMut(i32, i32) -> Option<Hsla>) {
-        for row in 0..self.rows {
-            let mut run: Option<(i32, Hsla)> = None;
-            for col in 0..=self.cols {
-                let next = if col < self.cols { ink(col, row) } else { None };
-                if let (Some((_, a)), Some(b)) = (run, next)
-                    && a == b
-                {
-                    continue;
-                }
-                if let Some((start, color)) = run {
-                    window.paint_quad(fill(
-                        Bounds::new(
-                            self.origin + point(px(start as f32 * CELL), px(row as f32 * CELL)),
-                            size(px((col - start) as f32 * CELL), px(CELL)),
-                        ),
-                        color,
-                    ));
-                }
-                run = next.map(|c| (col, c));
-            }
-        }
-    }
-}
-
-/// A soft bloom over `bounds`, inside as well as around it, so it shows
-/// through the gaps of a dithered fill painted on top.
-pub(crate) fn glow(window: &mut Window, bounds: Bounds<Pixels>, color: Hsla, strength: f32) {
-    let mut color = color;
-    color.a = strength * if light() { 0.4 } else { 1. };
-    // A drop shadow skips its own element; shrinking the element to a line
-    // and spreading back out covers the whole rectangle.
-    let spread = bounds.size.width.min(bounds.size.height) / 2.;
-    window.paint_drop_shadows(
-        Bounds::new(
-            bounds.origin + point(spread, spread),
-            size(
-                bounds.size.width - spread * 2.,
-                bounds.size.height - spread * 2.,
-            ),
-        ),
-        Corners::default(),
-        &[BoxShadow {
-            color,
-            offset: point(px(0.), px(0.)),
-            blur_radius: px(14.),
-            spread_radius: spread,
-            inset: false,
-        }],
-    );
-}
+use gpui::{App, Bounds, FontWeight, Hsla, Pixels, Point, TextRun, Window, fill, point, px, size};
+use std::{cell::Cell, rc::Rc, time::Instant};
 
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Align {
@@ -131,7 +42,7 @@ impl Label {
             font.family = crate::fonts::mono().into();
         }
         font.weight = self.weight;
-        font.features = crate::right_panel::tabular();
+        font.features = crate::ui::tabular();
         let run = TextRun {
             len: text.len(),
             font,
@@ -183,20 +94,39 @@ impl Label {
 }
 
 /// A visual's entrance clock: charts draw themselves in once, from when the
-/// visual first appeared, unless the system asks for reduced motion.
-#[derive(Clone, Copy)]
-pub(crate) struct Motion(pub std::time::Instant);
+/// visual is first painted, unless the system asks for reduced motion. Clones
+/// share the clock, so a view rebuilt for the same visual does not replay it.
+#[derive(Clone, Default)]
+pub(crate) struct Motion(Rc<Cell<Option<Instant>>>);
 impl Motion {
+    /// A clock that started at `at`.
+    pub fn since(at: Instant) -> Self {
+        Self(Rc::new(Cell::new(Some(at))))
+    }
     /// Eased progress, 0 to 1, of a step lasting `ms` that starts `delay` ms
-    /// in. Asks for another frame until it settles.
-    pub fn at(&self, delay: f32, ms: f32, window: &mut Window, cx: &App) -> f32 {
+    /// in. Keeps the view repainting on the shared clock until it settles; any
+    /// number of steps in one paint share its single frame.
+    pub fn at(&self, delay: f32, ms: f32, window: &mut Window, cx: &mut App) -> f32 {
         if cx.reduce_motion() {
             return 1.;
         }
-        let t = ((self.0.elapsed().as_secs_f32() * 1000. - delay) / ms).clamp(0., 1.);
-        if t < 1. {
-            window.request_animation_frame();
+        let eased = self.progress(delay, ms, crate::motion::now(cx));
+        if eased < 1. {
+            crate::pulse::request(crate::pulse::Rate::Smooth, window, cx);
         }
+        eased
+    }
+    #[cfg(test)]
+    pub(crate) fn same_clock(&self, other: &Motion) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+    fn progress(&self, delay: f32, ms: f32, now: Instant) -> f32 {
+        let start = self.0.get().unwrap_or_else(|| {
+            self.0.set(Some(now));
+            now
+        });
+        let t = ((now.saturating_duration_since(start).as_secs_f32() * 1000. - delay) / ms)
+            .clamp(0., 1.);
         // A quartic ease-out.
         1. - (1. - t).powi(4)
     }
@@ -213,13 +143,48 @@ pub(crate) fn pointer(bounds: Bounds<Pixels>, window: &Window) -> Option<(f32, f
     })
 }
 
-/// A chart canvas that repaints as the pointer moves over it and leaves.
-pub(crate) fn hoverable(id: gpui::SharedString) -> gpui::Stateful<gpui::Div> {
-    use gpui::{InteractiveElement, StatefulInteractiveElement, div};
+/// A chart canvas drawn by `paint`, which repaints as the pointer moves over
+/// it and leaves. The paint is live paint, so the pointer redraws only the
+/// chart, not the view it sits in.
+pub(crate) fn hoverable(
+    id: gpui::SharedString,
+    paint: impl Fn(Bounds<Pixels>, &mut Window, &mut App) + 'static,
+) -> gpui::Stateful<gpui::Div> {
+    use gpui::{
+        InteractiveElement, ParentElement, StatefulInteractiveElement, Styled, canvas, div,
+    };
+    let view = Rc::new(Cell::new(None));
+    let repaint = {
+        let view = view.clone();
+        move |cx: &mut App| {
+            if let Some(view) = view.get() {
+                cx.notify_live(view);
+            }
+        }
+    };
+    let paint = Rc::new(paint);
     div()
         .id(id)
-        .on_mouse_move(|_, window, _| window.refresh())
-        .on_hover(|_, window, _| window.refresh())
+        .on_mouse_move({
+            let repaint = repaint.clone();
+            move |_, _, cx| repaint(cx)
+        })
+        .on_hover(move |_, _, cx| repaint(cx))
+        .child(
+            canvas(
+                |_, _, _| {},
+                move |bounds, _, window, cx| {
+                    view.set(Some(window.current_view()));
+                    let paint = paint.clone();
+                    window.paint_live(
+                        bounds,
+                        move |bounds, window, cx| paint(bounds, window, cx),
+                        cx,
+                    );
+                },
+            )
+            .size_full(),
+        )
 }
 
 /// The details card next to a hovered point: a title, then one row per
@@ -258,7 +223,7 @@ pub(crate) fn readout(
     // The same surface as the app's popovers: frosted glass over the chart
     // in dark themes, an opaque card in light ones.
     let card = Bounds::new(point(px(x), px(y)), size(px(width), px(height)));
-    crate::popover::paint_surface(card, window);
+    crate::ui::paint_card(card, window);
     head.paint(
         title,
         point(px(x + pad), px(y + pad + 7.)),
@@ -358,35 +323,7 @@ impl Scale {
     }
     /// A tick label: compact, with only the decimals the step needs.
     pub fn label(&self, value: f64) -> String {
-        compact(value, self.step)
-    }
-}
-
-/// 1.2K, 48K, 3.4M; plain numbers keep `step`'s decimals.
-pub(super) fn compact(value: f64, step: f64) -> String {
-    let trim = |s: String| {
-        if s.contains('.') {
-            s.trim_end_matches('0').trim_end_matches('.').to_owned()
-        } else {
-            s
-        }
-    };
-    let abs = value.abs();
-    if abs >= 1e9 {
-        format!("{}B", trim(format!("{:.1}", value / 1e9)))
-    } else if abs >= 1e6 {
-        format!("{}M", trim(format!("{:.1}", value / 1e6)))
-    } else if abs >= 1e4 {
-        format!("{}K", trim(format!("{:.1}", value / 1e3)))
-    } else {
-        // As many decimals as the step has: 0.25 needs two, 0.5 one.
-        let decimals = (0..4)
-            .find(|d| {
-                let scaled = step.abs() * 10f64.powi(*d);
-                (scaled - scaled.round()).abs() < 1e-6
-            })
-            .unwrap_or(4) as usize;
-        trim(format!("{value:.decimals$}"))
+        crate::ui::compact(value, self.step)
     }
 }
 
@@ -464,6 +401,12 @@ impl Curve {
             + (-2. * t3 + 3. * t2) * self.ys[k + 1]
             + (t3 - t2) * h * self.ms[k + 1]
     }
+    /// The curve's y at the centre of each of `cols` grid columns.
+    pub fn columns(&self, cols: i32) -> Vec<f32> {
+        (0..cols)
+            .map(|col| self.at(Grid::center(col, 0).0))
+            .collect()
+    }
     /// Points along the curve every `step` px, for stroking.
     pub fn samples(&self, step: f32) -> Vec<[f32; 2]> {
         let (a, b) = (self.first_x(), self.last_x());
@@ -534,15 +477,115 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tones_ink_their_share_of_a_tile() {
-        for steps in 0..=16 {
-            let tone = steps as f32 / 16.;
-            let count = (0..4)
-                .flat_map(|y| (0..4).map(move |x| (x, y)))
-                .filter(|&(x, y)| inked(x, y, tone))
-                .count();
-            assert_eq!(count, steps);
+    fn the_entrance_starts_at_first_paint_and_is_shared_by_clones() {
+        let motion = Motion::default();
+        let first_paint = Instant::now() + std::time::Duration::from_secs(5);
+        assert_eq!(motion.progress(0., 1000., first_paint), 0.);
+        let rebuilt = motion.clone();
+        let later = first_paint + std::time::Duration::from_millis(500);
+        let halfway = rebuilt.progress(0., 1000., later);
+        assert!(halfway > 0.9 && halfway < 1.);
+        assert_eq!(
+            motion.progress(0., 1000., first_paint + std::time::Duration::from_secs(2)),
+            1.
+        );
+        assert_eq!(
+            Motion::default().progress(0., 1000., later),
+            0.,
+            "a new clock starts over"
+        );
+    }
+
+    #[gpui::test]
+    fn the_pointer_over_a_chart_repaints_only_the_chart(cx: &mut gpui::TestAppContext) {
+        use gpui::{Context, Render, div, point, prelude::*};
+        use std::cell::Cell;
+
+        struct Chart {
+            renders: Rc<Cell<usize>>,
+            hovers: Rc<Cell<usize>>,
         }
+        impl Render for Chart {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders.set(self.renders.get() + 1);
+                let hovers = self.hovers.clone();
+                div().size(px(200.)).child(
+                    hoverable("chart".into(), move |bounds, window, _| {
+                        if pointer(bounds, window).is_some() {
+                            hovers.set(hovers.get() + 1);
+                        }
+                    })
+                    .size_full(),
+                )
+            }
+        }
+        let (renders, hovers) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(0)));
+        let (_, cx) = cx.add_window_view(|_, _| Chart {
+            renders: renders.clone(),
+            hovers: hovers.clone(),
+        });
+        cx.run_until_parked();
+        let rendered = renders.get();
+        for x in [40., 60., 80.] {
+            cx.simulate_mouse_move(point(px(x), px(50.)), None, Default::default());
+            cx.run_until_parked();
+        }
+        assert_eq!(renders.get(), rendered, "nothing renders for the pointer");
+        assert!(hovers.get() >= 3, "each move repaints the hovered chart");
+    }
+
+    #[gpui::test]
+    fn a_chart_entrance_leases_one_shared_frame_however_many_steps_it_has(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{Context, Render, canvas, div, prelude::*};
+        use std::{cell::Cell, time::Duration};
+
+        struct Bars {
+            motion: Motion,
+            paints: Rc<Cell<usize>>,
+        }
+        impl Render for Bars {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let (motion, paints) = (self.motion.clone(), self.paints.clone());
+                div().size(px(100.)).child(
+                    canvas(
+                        |_, _, _| {},
+                        move |_, _, window, cx| {
+                            paints.set(paints.get() + 1);
+                            // One bar per category, each with its own delay.
+                            for bar in 0..8 {
+                                motion.at(bar as f32 * 30., 700., window, cx);
+                            }
+                        },
+                    )
+                    .size_full(),
+                )
+            }
+        }
+        cx.update(|cx| cx.set_reduce_motion(false));
+        let paints = Rc::new(Cell::new(0));
+        let (_view, cx) = cx.add_window_view(|_, _| Bars {
+            motion: Motion::default(),
+            paints: paints.clone(),
+        });
+        cx.run_until_parked();
+        let first = paints.get();
+        assert!(first > 0);
+        let queued = cx.update(|window, cx| window.simulate_next_frame(cx));
+        assert_eq!(queued, 0, "no display-rate frame is requested per step");
+        assert!(cx.update(|_, cx| crate::pulse::running(cx)));
+        cx.executor().advance_clock(crate::motion::FRAME_30 * 3);
+        cx.run_until_parked();
+        assert!(paints.get() > first, "the entrance repaints on the clock");
+        cx.executor().advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+        cx.executor().advance_clock(crate::motion::FRAME_30 * 40);
+        cx.run_until_parked();
+        assert!(
+            !cx.update(|_, cx| crate::pulse::running(cx)),
+            "a finished entrance releases the clock"
+        );
     }
 
     #[test]
@@ -552,9 +595,16 @@ mod tests {
         assert_eq!(scale.ticks(), [0., 20., 40., 60., 80.]);
         let flat = Scale::nice([5., 5.], false);
         assert!(flat.max > flat.min);
-        assert_eq!(compact(48_210., 1.), "48.2K");
-        assert_eq!(compact(0.25, 0.25), "0.25");
-        assert_eq!(compact(2_500_000., 1.), "2.5M");
+    }
+
+    #[test]
+    fn a_column_reads_the_curve_at_its_centre() {
+        let curve = Curve::new(&[[0., 10.], [30., 0.], [60., 25.]]);
+        let columns = curve.columns(20);
+        assert_eq!(columns.len(), 20);
+        for (col, y) in columns.iter().enumerate() {
+            assert_eq!(*y, curve.at(Grid::center(col as i32, 0).0));
+        }
     }
 
     #[test]

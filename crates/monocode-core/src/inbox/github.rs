@@ -1,129 +1,149 @@
-//! GitHub Inbox models and parsers shared with the original implementation.
-use serde::{Deserialize, Serialize};
-use std::{
-    path::Path,
-    time::{SystemTime, UNIX_EPOCH},
+//! GitHub through the `gh` CLI: nothing is stored, `gh` holds the sign-in.
+use super::adapter::{
+    cached_repos, list_by_repo, validate_item, validate_kind, Adapter, Credentials, ListRequest,
+    Listing, Ttl,
 };
+use super::{
+    Check, Checks, Comment, Commit, Details, Diff, DiffFile, Item, Label, Person, Provider,
+};
+use super::{Status, Thread};
+use crate::scm::split_github_repo;
+use serde::Deserialize;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
 const MAX_PR_DIFF_BYTES: usize = 2 * 1024 * 1024;
-#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct GitHubLabel {
-    pub name: String,
-    pub color: String,
+/// `gh auth status` asks GitHub; a refresh and a heartbeat right after it do not.
+const STATUS_TTL: Duration = Duration::from_secs(60);
+static STATUS: Ttl<Status> = Ttl::new();
+
+pub(super) struct Github<'a> {
+    pub cwd: &'a Path,
 }
 
-#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct GitHubAssignee {
-    pub login: String,
-    pub avatar_url: String,
+impl Github<'_> {
+    fn project<'a>(&'a self, item: &'a Item) -> &'a Path {
+        if item.project_path.is_empty() {
+            self.cwd
+        } else {
+            Path::new(&item.project_path)
+        }
+    }
 }
 
-#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct GitHubWorkItem {
-    pub kind: String,
-    pub number: i64,
-    pub title: String,
-    pub url: String,
-    pub state: String,
-    pub state_reason: String,
-    pub created_at: String,
-    pub updated_at: String,
-    pub labels: Vec<GitHubLabel>,
-    pub assignees: Vec<GitHubAssignee>,
-    pub draft: bool,
-    pub repo: String,
+impl Adapter for Github<'_> {
+    fn status(&self) -> Result<Status, String> {
+        Ok(cached_status(
+            &self.cwd.to_string_lossy(),
+            Instant::now(),
+            || {
+                let installed = crate::util::env::resolve_gui_binary("gh").is_some();
+                let authenticated = installed
+                    && super::run_gh(
+                        self.cwd,
+                        &["auth", "status", "--active", "--hostname", "github.com"],
+                        true,
+                    )
+                    .is_ok();
+                Status {
+                    installed,
+                    authenticated,
+                    connected: authenticated,
+                    ..Default::default()
+                }
+            },
+        ))
+    }
+
+    /// There is nothing to store: asking again is the whole of "connecting".
+    fn connect(&self, _: Credentials) -> Result<Status, String> {
+        STATUS.clear();
+        self.status()
+    }
+
+    fn disconnect(&self, _url: &str) -> Result<Status, String> {
+        STATUS.clear();
+        self.status()
+    }
+
+    fn list(&self, request: &ListRequest) -> Result<Listing, String> {
+        let filters = &request.state.filters;
+        list_by_repo(
+            Provider::GitHub,
+            request,
+            |project| {
+                cached_repos(Provider::GitHub, Path::new(""), project, || {
+                    git_github_repositories_for(project)
+                })
+                .ok()
+            },
+            |project, repo, kind| {
+                git_github_work_items_for(
+                    project,
+                    repo,
+                    kind,
+                    filters.assigned_to_me,
+                    filters.fetch_state(),
+                    request.limit,
+                )
+            },
+            |_| Ok(vec![]),
+        )
+    }
+
+    fn details(&self, item: &Item) -> Result<Details, String> {
+        git_github_work_item_details_for(self.project(item), &item.repo, &item.kind, item.number)
+    }
+
+    fn thread(&self, item: &Item) -> Result<Thread, String> {
+        git_github_work_item_thread_for(self.project(item), &item.repo, &item.kind, item.number)
+    }
+
+    fn comment(&self, item: &Item, body: &str, reply_to: &str) -> Result<String, String> {
+        git_github_work_item_comment_for(
+            self.project(item),
+            &item.repo,
+            &item.kind,
+            item.number,
+            body,
+            reply_to,
+        )
+    }
+
+    fn diff(&self, item: &Item) -> Result<Diff, String> {
+        git_github_pr_diff_for(self.project(item), &item.repo, item.number)
+    }
+
+    fn checks(&self, item: &Item) -> Result<Checks, String> {
+        git_github_pr_checks_for(self.project(item), &item.repo, item.number)
+    }
+
+    fn action(&self, item: &Item, action: &str) -> Result<Item, String> {
+        let mut updated =
+            git_github_pr_action_for(self.project(item), &item.repo, item.number, action)?;
+        updated.project_path = item.project_path.clone();
+        Ok(updated)
+    }
 }
 
-#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct GitHubWorkItemDetails {
-    pub body: String,
-    pub author: String,
-    pub author_avatar_url: String,
-    pub base_ref_name: String,
-    pub head_ref_name: String,
-    pub review_decision: String,
-}
-
-#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct GitHubWorkItemComment {
-    pub id: String,
-    pub kind: String,
-    pub author: String,
-    pub author_avatar_url: String,
-    pub body: String,
-    pub created_at: String,
-    pub url: String,
-    pub state: String,
-    pub path: String,
-    pub line: Option<i64>,
-    pub resolved: bool,
-    pub thread_id: String,
-    pub replies: Vec<GitHubWorkItemComment>,
-}
-
-#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct GitHubWorkItemCommit {
-    pub oid: String,
-    pub message_headline: String,
-    pub author: String,
-    pub committed_date: String,
-    pub url: String,
-}
-
-#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct GitHubWorkItemThread {
-    pub comments: Vec<GitHubWorkItemComment>,
-    pub commits: Vec<GitHubWorkItemCommit>,
-    pub truncated: bool,
-    pub review_decision: String,
-    pub base_ref_name: String,
-    pub head_ref_name: String,
-}
-
-#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct GitHubPrFile {
-    pub path: String,
-    pub additions: i64,
-    pub deletions: i64,
-}
-
-#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct GitHubPrDiff {
-    pub additions: i64,
-    pub deletions: i64,
-    pub files: Vec<GitHubPrFile>,
-    pub patch: String,
-    pub truncated: bool,
-}
-
-#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct GitHubPrCheck {
-    pub name: String,
-    pub workflow: String,
-    pub state: String,
-    pub url: Option<String>,
-    pub started_at: Option<String>,
-    pub completed_at: Option<String>,
-}
-
-#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct GitHubPrChecks {
-    pub head_oid: String,
-    pub checks: Vec<GitHubPrCheck>,
+/// Only a signed-in answer is kept: after `gh auth login` in a terminal the
+/// next refresh finds GitHub.
+fn cached_status(key: &str, now: Instant, ask: impl FnOnce() -> Status) -> Status {
+    let status = STATUS
+        .get_or_try_insert(key, STATUS_TTL, now, || Ok(ask()))
+        .unwrap_or_default();
+    if !status.connected {
+        STATUS.forget(key);
+    }
+    status
 }
 
 pub(super) fn git_github_repositories_for(root: &Path) -> Result<Vec<String>, String> {
-    let json = gh_checked(root, &["repo", "view", "--json", "nameWithOwner,parent"])?;
+    let json = super::run_gh(
+        root,
+        &["repo", "view", "--json", "nameWithOwner,parent"],
+        false,
+    )?;
     parse_github_repositories(&json)
 }
 
@@ -159,19 +179,24 @@ fn parse_github_repositories(json: &str) -> Result<Vec<String>, String> {
     Ok(repos)
 }
 
+fn item_fields(kind: &str) -> &'static str {
+    if kind == "pr" {
+        "number,title,url,state,createdAt,updatedAt,labels,assignees,isDraft"
+    } else {
+        "number,title,url,state,stateReason,createdAt,updatedAt,labels,assignees"
+    }
+}
+
 pub(super) fn git_github_work_items_for(
     root: &Path,
     repo: &str,
     kind: &str,
     assigned_to_me: bool,
     state: &str,
-    search: &str,
     limit: u32,
-) -> Result<Vec<GitHubWorkItem>, String> {
+) -> Result<Vec<Item>, String> {
     let kind = kind.trim();
-    if kind != "issue" && kind != "pr" {
-        return Err("Unknown GitHub task kind".into());
-    }
+    validate_kind(kind, Provider::GitHub)?;
     let (owner, name) = split_github_repo(repo)?;
     let repo = format!("{owner}/{name}");
     let state = if state.trim().eq_ignore_ascii_case("all") {
@@ -180,11 +205,7 @@ pub(super) fn git_github_work_items_for(
         "open"
     };
     let limit = limit.clamp(1, 100).to_string();
-    let fields = if kind == "pr" {
-        "number,title,url,state,createdAt,updatedAt,labels,assignees,isDraft"
-    } else {
-        "number,title,url,state,stateReason,createdAt,updatedAt,labels,assignees"
-    };
+    let fields = item_fields(kind);
     let mut args = vec![
         kind.to_string(),
         "list".into(),
@@ -201,13 +222,8 @@ pub(super) fn git_github_work_items_for(
         args.push("--assignee".into());
         args.push("@me".into());
     }
-    let search = search.trim();
-    if !search.is_empty() {
-        args.push("--search".into());
-        args.push(search.to_string());
-    }
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let json = gh_checked(root, &refs)?;
+    let json = super::run_gh(root, &refs, false)?;
     parse_github_work_items(&json, kind, &repo)
 }
 
@@ -216,25 +232,20 @@ pub(super) fn git_github_work_item_for(
     repo: &str,
     kind: &str,
     number: i64,
-) -> Result<GitHubWorkItem, String> {
+) -> Result<Item, String> {
     let kind = kind.trim();
-    if kind != "issue" && kind != "pr" {
-        return Err("Unknown GitHub task kind".into());
-    }
+    validate_kind(kind, Provider::GitHub)?;
     if number <= 0 {
         return Err("GitHub task number must be positive".into());
     }
     let (owner, name) = split_github_repo(repo)?;
     let repo = format!("{owner}/{name}");
     let number = number.to_string();
-    let fields = if kind == "pr" {
-        "number,title,url,state,createdAt,updatedAt,labels,assignees,isDraft"
-    } else {
-        "number,title,url,state,stateReason,createdAt,updatedAt,labels,assignees"
-    };
-    let json = gh_checked(
+    let fields = item_fields(kind);
+    let json = super::run_gh(
         root,
         &[kind, "view", &number, "--repo", &repo, "--json", fields],
+        false,
     )?;
     parse_github_work_item(&json, kind, &repo)
 }
@@ -264,12 +275,12 @@ pub(super) fn git_github_pr_action_for(
     repo: &str,
     number: i64,
     action: &str,
-) -> Result<GitHubWorkItem, String> {
+) -> Result<Item, String> {
     let args = github_pr_action_args(repo, number, action)?;
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     // Successful mutation commands do not always write to stdout. Their exit
     // status confirms the action ran; the follow-up view fetches the new state.
-    gh_run(root, &refs, true)?;
+    super::run_gh(root, &refs, true)?;
     git_github_work_item_for(root, repo, "pr", number)
 }
 
@@ -278,14 +289,9 @@ pub(super) fn git_github_work_item_details_for(
     repo: &str,
     kind: &str,
     number: i64,
-) -> Result<GitHubWorkItemDetails, String> {
+) -> Result<Details, String> {
     let kind = kind.trim();
-    if kind != "issue" && kind != "pr" {
-        return Err("Unknown GitHub task kind".into());
-    }
-    if number <= 0 {
-        return Err("Invalid GitHub item number".into());
-    }
+    validate_item(kind, number, Provider::GitHub)?;
     let (owner, name) = split_github_repo(repo)?;
     let repo = format!("{owner}/{name}");
     let number = number.to_string();
@@ -294,14 +300,15 @@ pub(super) fn git_github_work_item_details_for(
     } else {
         "body,author"
     };
-    let json = gh_checked(
+    let json = super::run_gh(
         root,
         &[kind, "view", &number, "--repo", &repo, "--json", fields],
+        false,
     )?;
     parse_github_work_item_details(&json)
 }
 
-fn parse_github_work_item_details(json: &str) -> Result<GitHubWorkItemDetails, String> {
+fn parse_github_work_item_details(json: &str) -> Result<Details, String> {
     #[derive(Deserialize)]
     struct Author {
         #[serde(default)]
@@ -324,7 +331,7 @@ fn parse_github_work_item_details(json: &str) -> Result<GitHubWorkItemDetails, S
     let row: Row = serde_json::from_str(json).map_err(|error| error.to_string())?;
     let author = row.author.map(|author| author.login).unwrap_or_default();
     let author_avatar_url = github_avatar_url(&author);
-    Ok(GitHubWorkItemDetails {
+    Ok(Details {
         body: row.body,
         author,
         author_avatar_url,
@@ -441,14 +448,9 @@ pub(super) fn git_github_work_item_thread_for(
     repo: &str,
     kind: &str,
     number: i64,
-) -> Result<GitHubWorkItemThread, String> {
+) -> Result<Thread, String> {
     let kind = kind.trim();
-    if kind != "issue" && kind != "pr" {
-        return Err("Unknown GitHub task kind".into());
-    }
-    if number <= 0 {
-        return Err("Invalid GitHub item number".into());
-    }
+    validate_item(kind, number, Provider::GitHub)?;
     let (owner, name) = split_github_repo(repo)?;
     let query = if kind == "pr" {
         GITHUB_PR_THREAD_QUERY
@@ -458,7 +460,7 @@ pub(super) fn git_github_work_item_thread_for(
     let owner_field = format!("owner={owner}");
     let name_field = format!("name={name}");
     let number_field = format!("number={number}");
-    let json = gh_checked(
+    let json = super::run_gh(
         root,
         &[
             "api",
@@ -472,6 +474,7 @@ pub(super) fn git_github_work_item_thread_for(
             "-F",
             &number_field,
         ],
+        false,
     )?;
     parse_github_work_item_thread(&json, kind)
 }
@@ -482,12 +485,7 @@ fn github_comment_input<'a>(
     body: &'a str,
 ) -> Result<(&'a str, &'a str), String> {
     let kind = kind.trim();
-    if kind != "issue" && kind != "pr" {
-        return Err("Unknown GitHub task kind".into());
-    }
-    if number <= 0 {
-        return Err("Invalid GitHub item number".into());
-    }
+    validate_item(kind, number, Provider::GitHub)?;
     let body = body.trim();
     if body.is_empty() {
         return Err("Comment cannot be empty".into());
@@ -512,7 +510,7 @@ pub(super) fn git_github_work_item_comment_for(
     }
     let number = number.to_string();
     with_temp_markdown(body, |path| {
-        let output = gh_checked(
+        let output = super::run_gh(
             root,
             &[
                 kind,
@@ -523,6 +521,7 @@ pub(super) fn git_github_work_item_comment_for(
                 "--body-file",
                 path,
             ],
+            false,
         )?;
         github_url_from_output(&output, "GitHub did not return a comment URL")
     })
@@ -539,7 +538,7 @@ pub(super) fn git_github_review_reply_for(
     let thread_field = format!("threadId={thread_id}");
     with_temp_markdown(body, |path| {
         let body_field = format!("body=@{path}");
-        let json = gh_checked(
+        let json = super::run_gh(
             root,
             &[
                 "api",
@@ -551,6 +550,7 @@ pub(super) fn git_github_review_reply_for(
                 "-F",
                 &body_field,
             ],
+            false,
         )?;
         parse_github_review_reply_url(&json)
     })
@@ -560,16 +560,9 @@ fn with_temp_markdown(
     body: &str,
     run: impl FnOnce(&str) -> Result<String, String>,
 ) -> Result<String, String> {
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let path = std::env::temp_dir().join(format!("monocode-comment-{stamp}.md"));
-    std::fs::write(&path, body).map_err(|error| error.to_string())?;
-    let path_str = path.to_string_lossy().into_owned();
-    let result = run(&path_str);
-    let _ = std::fs::remove_file(&path);
-    result
+    let path = crate::util::fsx::private_temp("monocode-comment.md", body.as_bytes())
+        .map_err(|error| error.to_string())?;
+    run(&path.to_string_lossy())
 }
 
 fn valid_github_node_id(id: &str) -> bool {
@@ -619,24 +612,6 @@ fn parse_github_review_reply_url(json: &str) -> Result<String, String> {
         return Ok(url.to_string());
     }
     Err("GitHub did not return a comment URL".into())
-}
-
-fn split_github_repo(slug: &str) -> Result<(String, String), String> {
-    let slug = slug.trim();
-    let Some((owner, name)) = slug.split_once('/') else {
-        return Err("GitHub did not return a repository".into());
-    };
-    let owner = owner.trim();
-    let name = name.trim();
-    if owner.is_empty()
-        || name.is_empty()
-        || name.contains('/')
-        || owner.chars().any(char::is_whitespace)
-        || name.chars().any(char::is_whitespace)
-    {
-        return Err("GitHub did not return a repository".into());
-    }
-    Ok((owner.to_string(), name.to_string()))
 }
 
 #[derive(Deserialize)]
@@ -792,7 +767,7 @@ struct GithubGraphqlActor {
     login: String,
 }
 
-fn parse_github_work_item_thread(json: &str, kind: &str) -> Result<GitHubWorkItemThread, String> {
+fn parse_github_work_item_thread(json: &str, kind: &str) -> Result<Thread, String> {
     let envelope: GithubGraphqlEnvelope =
         serde_json::from_str(json).map_err(|error| error.to_string())?;
     let graphql_error = envelope
@@ -835,7 +810,7 @@ fn parse_github_work_item_thread(json: &str, kind: &str) -> Result<GitHubWorkIte
                         .unwrap_or(author.name)
                 })
                 .unwrap_or_default();
-            Some(GitHubWorkItemCommit {
+            Some(Commit {
                 oid: commit.oid,
                 message_headline: commit.message_headline,
                 author,
@@ -883,7 +858,7 @@ fn parse_github_work_item_thread(json: &str, kind: &str) -> Result<GitHubWorkIte
             .cmp(&b.created_at)
             .then_with(|| a.id.cmp(&b.id))
     });
-    Ok(GitHubWorkItemThread {
+    Ok(Thread {
         comments,
         commits,
         truncated,
@@ -913,7 +888,7 @@ fn github_comment_id(kind: &str, id: &str, author: &str, created_at: &str) -> St
     format!("{kind}:{author}:{created_at}")
 }
 
-fn github_issue_comment(comment: GithubGraphqlComment) -> Option<GitHubWorkItemComment> {
+fn github_issue_comment(comment: GithubGraphqlComment) -> Option<Comment> {
     github_mapped_comment(comment, "comment", "", false)
 }
 
@@ -922,7 +897,7 @@ fn github_mapped_comment(
     kind: &str,
     fallback_path: &str,
     resolved: bool,
-) -> Option<GitHubWorkItemComment> {
+) -> Option<Comment> {
     if comment.is_minimized {
         return None;
     }
@@ -933,7 +908,7 @@ fn github_mapped_comment(
     } else {
         comment.path.trim().to_string()
     };
-    Some(GitHubWorkItemComment {
+    Some(Comment {
         id: github_comment_id(kind, &comment.id, &author, &created_at),
         kind: kind.to_string(),
         author_avatar_url: github_avatar_url(&author),
@@ -941,16 +916,14 @@ fn github_mapped_comment(
         body: comment.body,
         created_at,
         url: comment.url,
-        state: String::new(),
         path,
         line: comment.line.or(comment.original_line),
         resolved,
-        thread_id: String::new(),
-        replies: Vec::new(),
+        ..Comment::default()
     })
 }
 
-fn github_review_comment(review: GithubGraphqlReview) -> Option<GitHubWorkItemComment> {
+fn github_review_comment(review: GithubGraphqlReview) -> Option<Comment> {
     let state = review.state.trim().to_uppercase();
     if state.is_empty() || state == "PENDING" {
         return None;
@@ -969,7 +942,7 @@ fn github_review_comment(review: GithubGraphqlReview) -> Option<GitHubWorkItemCo
         return None;
     }
     let author = github_actor_login(review.author);
-    Some(GitHubWorkItemComment {
+    Some(Comment {
         id: github_comment_id("review", &review.id, &author, &created_at),
         kind: "review".into(),
         author_avatar_url: github_avatar_url(&author),
@@ -978,15 +951,11 @@ fn github_review_comment(review: GithubGraphqlReview) -> Option<GitHubWorkItemCo
         created_at,
         url: review.url,
         state,
-        path: String::new(),
-        line: None,
-        resolved: false,
-        thread_id: String::new(),
-        replies: Vec::new(),
+        ..Comment::default()
     })
 }
 
-fn github_review_thread(thread: GithubGraphqlReviewThread) -> Option<GitHubWorkItemComment> {
+fn github_review_thread(thread: GithubGraphqlReviewThread) -> Option<Comment> {
     let thread_id = thread.id.trim().to_string();
     let mut mapped = thread.comments.nodes.into_iter().filter_map(|comment| {
         github_mapped_comment(comment, "review_comment", &thread.path, thread.is_resolved)
@@ -1019,42 +988,33 @@ fn github_avatar_url(login: &str) -> String {
     format!("https://avatars.githubusercontent.com/{encoded}?s=64")
 }
 
-pub(super) fn git_github_pr_diff_for(
-    root: &Path,
-    repo: &str,
-    number: i64,
-    full_context: bool,
-) -> Result<GitHubPrDiff, String> {
+pub(super) fn git_github_pr_diff_for(root: &Path, repo: &str, number: i64) -> Result<Diff, String> {
     if number <= 0 {
         return Err("Invalid pull request number".into());
     }
     let (owner, name) = split_github_repo(repo)?;
     let repo = format!("{owner}/{name}");
     let number = number.to_string();
-    let fields = if full_context {
-        "files,additions,deletions,baseRefOid,headRefOid"
-    } else {
-        "files,additions,deletions"
-    };
-    let json = gh_run(
+    let json = super::run_gh(
         root,
-        &["pr", "view", &number, "--repo", &repo, "--json", fields],
+        &[
+            "pr",
+            "view",
+            &number,
+            "--repo",
+            &repo,
+            "--json",
+            "files,additions,deletions",
+        ],
         false,
     )?;
     let mut diff = parse_github_pr_diff_meta(&json)?;
-    let (patch, truncated) = if full_context {
-        let (base, head) = parse_github_pr_oids(&json)?;
-        git_diff_full_context(root, &base, &head)?
-    } else {
-        (
-            gh_run(root, &["pr", "diff", &number, "--repo", &repo], true)?,
-            false,
-        )
-    };
-    if truncated || patch.len() > MAX_PR_DIFF_BYTES {
-        diff.truncated = true;
-    } else {
-        diff.patch = patch;
+    match crate::util::gh::gh(root)?
+        .args(["pr", "diff", &number, "--repo", &repo])
+        .run_capped(MAX_PR_DIFF_BYTES)?
+    {
+        Some(patch) => diff.patch = patch,
+        None => diff.truncated = true,
     }
     if diff.additions == 0 && diff.deletions == 0 {
         diff.additions = diff.files.iter().map(|file| file.additions).sum();
@@ -1063,30 +1023,14 @@ pub(super) fn git_github_pr_diff_for(
     Ok(diff)
 }
 
-fn parse_github_pr_oids(json: &str) -> Result<(String, String), String> {
-    #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Row {
-        base_ref_oid: String,
-        head_ref_oid: String,
-    }
-    let row: Row = serde_json::from_str(json).map_err(|error| error.to_string())?;
-    let base = row.base_ref_oid.trim();
-    let head = row.head_ref_oid.trim();
-    if base.is_empty() || head.is_empty() {
-        return Err("Pull request is missing base or head commit".into());
-    }
-    Ok((base.to_string(), head.to_string()))
-}
-
 pub(super) fn git_github_pr_checks_for(
     root: &Path,
     repo: &str,
     number: i64,
-) -> Result<GitHubPrChecks, String> {
+) -> Result<Checks, String> {
     let args = github_pr_checks_args(repo, number)?;
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let json = gh_checked(root, &refs)?;
+    let json = super::run_gh(root, &refs, false)?;
     parse_github_pr_checks(&json)
 }
 
@@ -1137,7 +1081,7 @@ struct GitHubStatusCheckRow {
     completed_at: Option<String>,
 }
 
-fn parse_github_pr_checks(json: &str) -> Result<GitHubPrChecks, String> {
+fn parse_github_pr_checks(json: &str) -> Result<Checks, String> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Row {
@@ -1151,7 +1095,7 @@ fn parse_github_pr_checks(json: &str) -> Result<GitHubPrChecks, String> {
     if head_oid.is_empty() {
         return Err("Pull request is missing head commit".into());
     }
-    Ok(GitHubPrChecks {
+    Ok(Checks {
         head_oid,
         checks: row
             .status_check_rollup
@@ -1162,14 +1106,14 @@ fn parse_github_pr_checks(json: &str) -> Result<GitHubPrChecks, String> {
     })
 }
 
-fn github_pr_check_from_row(row: GitHubStatusCheckRow) -> GitHubPrCheck {
+fn github_pr_check_from_row(row: GitHubStatusCheckRow) -> Check {
     let is_status_context = if row.typename.is_empty() {
         !row.context.is_empty()
     } else {
         row.typename.eq_ignore_ascii_case("StatusContext")
     };
     if is_status_context {
-        return GitHubPrCheck {
+        return Check {
             name: row.context,
             workflow: String::new(),
             state: github_check_conclusion_state(&row.state),
@@ -1178,7 +1122,7 @@ fn github_pr_check_from_row(row: GitHubStatusCheckRow) -> GitHubPrCheck {
             completed_at: None,
         };
     }
-    GitHubPrCheck {
+    Check {
         name: row.name,
         workflow: row.workflow_name,
         state: github_check_state(&row.status, row.conclusion.as_deref().unwrap_or_default()),
@@ -1213,7 +1157,7 @@ fn github_check_conclusion_state(value: &str) -> String {
     }
 }
 
-fn parse_github_pr_diff_meta(json: &str) -> Result<GitHubPrDiff, String> {
+fn parse_github_pr_diff_meta(json: &str) -> Result<Diff, String> {
     #[derive(Deserialize)]
     struct FileRow {
         path: String,
@@ -1232,28 +1176,23 @@ fn parse_github_pr_diff_meta(json: &str) -> Result<GitHubPrDiff, String> {
         files: Vec<FileRow>,
     }
     let row: Row = serde_json::from_str(json).map_err(|error| error.to_string())?;
-    Ok(GitHubPrDiff {
+    Ok(Diff {
         additions: row.additions,
         deletions: row.deletions,
         files: row
             .files
             .into_iter()
-            .map(|file| GitHubPrFile {
+            .map(|file| DiffFile {
                 path: file.path,
                 additions: file.additions,
                 deletions: file.deletions,
             })
             .collect(),
-        patch: String::new(),
-        truncated: false,
+        ..Diff::default()
     })
 }
 
-fn parse_github_work_items(
-    json: &str,
-    kind: &str,
-    repo: &str,
-) -> Result<Vec<GitHubWorkItem>, String> {
+fn parse_github_work_items(json: &str, kind: &str, repo: &str) -> Result<Vec<Item>, String> {
     #[derive(Deserialize)]
     struct RowLabel {
         name: String,
@@ -1287,7 +1226,8 @@ fn parse_github_work_items(
     let rows: Vec<Row> = serde_json::from_str(json).map_err(|error| error.to_string())?;
     Ok(rows
         .into_iter()
-        .map(|row| GitHubWorkItem {
+        .map(|row| Item {
+            provider: Provider::GitHub,
             kind: kind.to_string(),
             number: row.number,
             title: row.title,
@@ -1299,7 +1239,7 @@ fn parse_github_work_items(
             labels: row
                 .labels
                 .into_iter()
-                .map(|label| GitHubLabel {
+                .map(|label| Label {
                     name: label.name,
                     color: label.color,
                 })
@@ -1307,18 +1247,19 @@ fn parse_github_work_items(
             assignees: row
                 .assignees
                 .into_iter()
-                .map(|assignee| GitHubAssignee {
+                .map(|assignee| Person {
                     avatar_url: github_avatar_url(&assignee.login),
                     login: assignee.login,
                 })
                 .collect(),
             draft: row.is_draft,
             repo: repo.to_string(),
+            ..Item::default()
         })
         .collect())
 }
 
-fn parse_github_work_item(json: &str, kind: &str, repo: &str) -> Result<GitHubWorkItem, String> {
+fn parse_github_work_item(json: &str, kind: &str, repo: &str) -> Result<Item, String> {
     let wrapped = format!("[{json}]");
     parse_github_work_items(&wrapped, kind, repo)?
         .into_iter()
@@ -1326,26 +1267,156 @@ fn parse_github_work_item(json: &str, kind: &str, repo: &str) -> Result<GitHubWo
         .ok_or_else(|| "GitHub did not return a work item".into())
 }
 
-fn gh_checked(root: &Path, args: &[&str]) -> Result<String, String> {
-    super::run_gh(root, args, false)
-}
-fn gh_run(root: &Path, args: &[&str], allow_empty: bool) -> Result<String, String> {
-    super::run_gh(root, args, allow_empty)
-}
-fn git_diff_full_context(root: &Path, base: &str, head: &str) -> Result<(String, bool), String> {
-    let output = super::run_git(
-        root,
-        &[
-            "diff",
-            "--no-color",
-            "--no-ext-diff",
-            "-U999999",
-            &format!("{base}...{head}"),
-        ],
-    )?;
-    if output.len() > MAX_PR_DIFF_BYTES {
-        Ok((String::new(), true))
-    } else {
-        Ok((output, false))
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_signed_out_answer_is_asked_again_and_a_signed_in_one_is_kept() {
+        let key = "/test/cached-status";
+        let now = Instant::now();
+        let asked = std::cell::Cell::new(0);
+        let ask = |connected: bool| {
+            cached_status(key, now, || {
+                asked.set(asked.get() + 1);
+                Status {
+                    connected,
+                    ..Status::default()
+                }
+            })
+        };
+        assert!(!ask(false).connected);
+        assert!(ask(true).connected, "signed in from a terminal since");
+        assert!(ask(false).connected, "kept until it expires");
+        assert_eq!(asked.get(), 2);
+        STATUS.forget(key);
+    }
+
+    #[test]
+    fn a_recorded_pull_request_list_fills_the_shared_item() {
+        let json = r#"[{"number":42,"title":"Add dark mode","url":"https://github.com/acme/app/pull/42",
+            "state":"OPEN","createdAt":"2026-10-01T08:00:00Z","updatedAt":"2026-10-02T09:30:00Z",
+            "labels":[{"id":"L1","name":"ui","color":"ff00ff","description":""}],
+            "assignees":[{"login":"ada","id":"U1","name":"Ada"}],"isDraft":true}]"#;
+        let items = parse_github_work_items(json, "pr", "acme/app").unwrap();
+        assert_eq!(
+            items,
+            [Item {
+                provider: Provider::GitHub,
+                kind: "pr".into(),
+                number: 42,
+                title: "Add dark mode".into(),
+                url: "https://github.com/acme/app/pull/42".into(),
+                state: "open".into(),
+                created_at: "2026-10-01T08:00:00Z".into(),
+                updated_at: "2026-10-02T09:30:00Z".into(),
+                labels: vec![Label {
+                    name: "ui".into(),
+                    color: "ff00ff".into()
+                }],
+                assignees: vec![Person {
+                    login: "ada".into(),
+                    avatar_url: "https://avatars.githubusercontent.com/ada?s=64".into()
+                }],
+                draft: true,
+                repo: "acme/app".into(),
+                ..Item::default()
+            }]
+        );
+    }
+
+    #[test]
+    fn recorded_details_and_checks_fill_the_shared_types() {
+        let details = parse_github_work_item_details(
+            r#"{"body":"Ship it","author":{"login":"ada"},"baseRefName":"main",
+                "headRefName":"dark","reviewDecision":"APPROVED"}"#,
+        )
+        .unwrap();
+        assert_eq!(details.body, "Ship it");
+        assert_eq!(details.author, "ada");
+        assert_eq!(
+            details.author_avatar_url,
+            "https://avatars.githubusercontent.com/ada?s=64"
+        );
+        assert_eq!(
+            (
+                details.base_ref_name.as_str(),
+                details.head_ref_name.as_str()
+            ),
+            ("main", "dark")
+        );
+        assert_eq!(details.review_decision, "APPROVED");
+
+        let checks = parse_github_pr_checks(
+            r#"{"headRefOid":"abc123","statusCheckRollup":[
+                {"__typename":"CheckRun","name":"build","workflowName":"CI","status":"COMPLETED",
+                 "conclusion":"SUCCESS","detailsUrl":"https://ci/1","startedAt":"2026-10-02T09:00:00Z",
+                 "completedAt":"2026-10-02T09:05:00Z"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(checks.head_oid, "abc123");
+        assert_eq!(
+            checks.checks,
+            [Check {
+                name: "build".into(),
+                workflow: "CI".into(),
+                state: "pass".into(),
+                url: Some("https://ci/1".into()),
+                started_at: Some("2026-10-02T09:00:00Z".into()),
+                completed_at: Some("2026-10-02T09:05:00Z".into()),
+            }]
+        );
+    }
+
+    #[test]
+    fn a_recorded_issue_thread_fills_the_shared_comment() {
+        let json = r#"{"data":{"repository":{"issue":{"comments":{"totalCount":1,"nodes":[
+            {"id":"IC_1","author":{"login":"ada"},"body":"Looks good","createdAt":"2026-10-02T10:00:00Z",
+             "url":"https://github.com/acme/app/issues/7#issuecomment-1","isMinimized":false}]}}}}}"#;
+        let thread = parse_github_work_item_thread(json, "issue").unwrap();
+        assert!(!thread.truncated);
+        assert_eq!(
+            thread.comments,
+            [Comment {
+                id: "IC_1".into(),
+                kind: "comment".into(),
+                author: "ada".into(),
+                author_avatar_url: "https://avatars.githubusercontent.com/ada?s=64".into(),
+                body: "Looks good".into(),
+                created_at: "2026-10-02T10:00:00Z".into(),
+                url: "https://github.com/acme/app/issues/7#issuecomment-1".into(),
+                ..Comment::default()
+            }]
+        );
+    }
+
+    #[test]
+    fn a_pull_request_diff_summary_fills_the_shared_diff() {
+        let diff = parse_github_pr_diff_meta(
+            r#"{"additions":3,"deletions":1,"files":[{"path":"a.rs","additions":3,"deletions":1}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            diff,
+            Diff {
+                additions: 3,
+                deletions: 1,
+                files: vec![DiffFile {
+                    path: "a.rs".into(),
+                    additions: 3,
+                    deletions: 1
+                }],
+                ..Diff::default()
+            }
+        );
+    }
+
+    #[test]
+    fn a_repository_and_its_fork_parent_are_both_listed() {
+        let repos = parse_github_repositories(
+            r#"{"nameWithOwner":"me/app","parent":{"name":"app","owner":{"login":"acme"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(repos, ["me/app", "acme/app"]);
     }
 }

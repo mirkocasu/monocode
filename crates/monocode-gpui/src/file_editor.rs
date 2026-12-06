@@ -1,28 +1,42 @@
-//! Native FileEditor/FilePane previews. Disk work and syntax parsing stay off
+//! The file editor and its previews. Disk work and syntax parsing stay off
 //! the UI thread; drafts, selections and scrolling belong to each live tab.
 use crate::{
-    git_status::{GitChanged, ProjectGit},
+    git_status::{GitChanged, ProjectGit, checkout},
     input::{self, Input},
-    right_panel::{icon_action, stroke},
+    schedule,
     theme::*,
-    transcript::TranscriptView,
+    ui::{icon_action, stroke},
 };
 use gpui::{
     AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, Image, ImageCacheError,
     ImageFormat, ImageSource, KeyBinding, ObjectFit, PromptLevel, RenderImage, Role, SharedString,
     Subscription, Task, Window, actions, div, img, prelude::*, px, rgb,
 };
-use monocode_core::files::document::{self, Document, TextDocument};
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use monocode_core::files::document::{self, Document, FileStat, LineEnding, TextDocument};
+use std::{
+    cell::Cell,
+    path::{Path, PathBuf},
+    rc::Rc,
+    sync::Arc,
+    time::Duration,
+};
 
+pub(crate) mod analysis;
 mod chrome;
 mod diff;
+mod file_actions;
+pub(crate) use file_actions::reveal;
+pub(crate) mod limits;
 mod media;
+#[cfg(test)]
+pub(crate) use media::is_covered;
+pub(crate) use media::set_covered;
 #[cfg(test)]
 #[path = "file_editor/tests.rs"]
 mod parity_tests;
 mod search;
 mod selection;
+mod syntax;
 
 actions!(
     file_editor,
@@ -31,8 +45,6 @@ actions!(
         ToggleWordWrap,
         ReloadFile,
         Save,
-        Find,
-        Replace,
         FindNext,
         FindPrevious,
         DismissSearch,
@@ -41,10 +53,10 @@ actions!(
         Regex,
         Format,
         PreviousChange,
-        NextChange,
-        RevertChange
+        NextChange
     ]
 );
+pub(crate) use crate::commands::actions::editor::{Find, Replace};
 pub(crate) fn bind(cx: &mut App) {
     let m = if cfg!(target_os = "macos") {
         "cmd"
@@ -53,8 +65,6 @@ pub(crate) fn bind(cx: &mut App) {
     };
     cx.bind_keys([
         KeyBinding::new(&format!("{m}-s"), Save, Some("FileEditor")),
-        KeyBinding::new(&format!("{m}-f"), Find, Some("FileEditor")),
-        KeyBinding::new(&format!("{m}-alt-f"), Replace, Some("FileEditor")),
         KeyBinding::new("alt-shift-f", Format, Some("FileEditor")),
         KeyBinding::new("alt-z", ToggleWordWrap, Some("FileEditor")),
         KeyBinding::new("alt-c", MatchCase, Some("FileEditor")),
@@ -68,34 +78,41 @@ pub(crate) fn bind(cx: &mut App) {
         KeyBinding::new(&format!("{m}-shift-g"), FindPrevious, Some("FileEditor")),
         KeyBinding::new("escape", DismissSearch, Some("FileEditor")),
     ]);
+    crate::commands::bind(crate::commands::Scope::FileEditor, cx);
 }
 #[derive(Clone, Debug, PartialEq, gpui::Action)]
 #[action(namespace = file_editor, no_json)]
 pub(crate) struct OpenPath(pub String);
 
-/// File links may include a one-based line and column (`:12:4` or `#L12`).
-pub(crate) fn file_location(raw: &str, cwd: &str) -> (String, Option<(usize, usize)>) {
-    let mut path = raw.strip_prefix("file://").unwrap_or(raw).to_owned();
-    let mut location = None;
-    if let Some((file, line)) = path.rsplit_once("#L")
+const RELEASE_HIDDEN: Duration = Duration::from_secs(60);
+const AUTOSAVE_DELAY: Duration = Duration::from_secs(1);
+const ANALYSIS_DEBOUNCE: Duration = Duration::from_millis(150);
+
+/// A file link split from its one-based line and column (`:12:4` or `#L12`).
+pub(crate) fn split_location(link: &str) -> (&str, Option<(usize, usize)>) {
+    if let Some((file, line)) = link.rsplit_once("#L")
         && let Ok(line) = line.split('-').next().unwrap_or("").parse::<usize>()
     {
-        location = Some((line.max(1), 1));
-        path = file.into();
-    } else if let Some((prefix, number)) = path.rsplit_once(':')
+        return (file, Some((line.max(1), 1)));
+    }
+    if let Some((prefix, number)) = link.rsplit_once(':')
         && let Ok(last) = number.parse::<usize>()
     {
         if let Some((file, line)) = prefix.rsplit_once(':')
             && let Ok(line) = line.parse::<usize>()
         {
-            location = Some((line.max(1), last.max(1)));
-            path = file.into();
-        } else {
-            location = Some((last.max(1), 1));
-            path = prefix.into();
+            return (file, Some((line.max(1), last.max(1))));
         }
+        return (prefix, Some((last.max(1), 1)));
     }
-    if raw.starts_with("file://") || raw.contains('%') {
+    (link, None)
+}
+
+/// File links may include a one-based line and column (`:12:4` or `#L12`).
+pub(crate) fn file_location(raw: &str, cwd: &str) -> (String, Option<(usize, usize)>) {
+    let (file, location) = split_location(raw.strip_prefix("file://").unwrap_or(raw));
+    let mut path = file.to_owned();
+    if raw.starts_with("file://") {
         let bytes = path.as_bytes();
         let mut decoded = Vec::new();
         let mut at = 0;
@@ -114,29 +131,52 @@ pub(crate) fn file_location(raw: &str, cwd: &str) -> (String, Option<(usize, usi
         }
         path = String::from_utf8_lossy(&decoded).into_owned();
     }
-    let path = document::resolve_path(std::path::Path::new(&path), std::path::Path::new(cwd));
+    let path =
+        monocode_core::files::resolve_path(std::path::Path::new(&path), std::path::Path::new(cwd));
     (path.to_string_lossy().into_owned(), location)
 }
 
 pub(crate) enum FileEvent {
-    Dirty,
+    DirtyChanged,
     Saved,
     SaveFailed,
-    WordWrap(bool),
     AddToChat(String),
+}
+
+enum Body {
+    Opening,
+    Text(TextDocument),
+    Media {
+        preview: Entity<media::MediaPreview>,
+        _events: Subscription,
+    },
+    Unsupported(String),
+    /// The file could not be read and nothing was shown before.
+    Failed(String),
 }
 
 pub(crate) struct FileEditor {
     pub path: String,
     git: Entity<ProjectGit>,
-    cwd: String,
+    /// The checkout this editor opened in, for when the shared model has
+    /// moved on to one that doesn't hold the file.
+    opened_in: String,
     git_original: Option<String>,
     git_staged: bool,
-    git_line_ending: &'static str,
+    git_line_ending: LineEnding,
     git_task: Option<Task<()>>,
+    /// One baseline read at a time: a request made meanwhile reads again
+    /// when it returns.
+    git_reread: bool,
+    #[cfg(test)]
+    git_reads: usize,
+    /// The analysis pass in flight; edits made meanwhile ask for one more.
     analysis: Option<Task<()>>,
+    analysis_again: bool,
+    #[cfg(test)]
+    analysis_passes: usize,
     /// The Tree-sitter parser and last tree, reused by each incremental pass.
-    syntax: Arc<std::sync::Mutex<Option<crate::editor_syntax::Session>>>,
+    syntax: Arc<std::sync::Mutex<Option<crate::file_editor::syntax::Session>>>,
     focus: FocusHandle,
     pub input: Entity<Input>,
     selection: selection::Selection,
@@ -147,35 +187,47 @@ pub(crate) struct FileEditor {
     match_case: bool,
     whole_word: bool,
     regex: bool,
-    search_invalid: bool,
+    search_problem: Option<search::Problem>,
     search_task: Option<Task<()>>,
-    matches: Vec<crate::editor_analysis::SearchMatch>,
+    #[cfg(test)]
+    searches: usize,
+    matches: Vec<crate::file_editor::analysis::SearchMatch>,
     autosave: Option<Task<()>>,
+    /// An autosave came due during IME composition or a save.
+    autosave_waiting: bool,
+    observed_autosave: bool,
     formatting: Option<Task<()>>,
-    pub show_diff: bool,
+    show_diff: bool,
     change_index: usize,
     match_index: usize,
-    document: Option<TextDocument>,
-    image: Option<Arc<Image>>,
-    media: Option<Entity<media::MediaPreview>>,
-    media_events: Option<Subscription>,
+    body: Body,
     /// Each edit renders a fresh sprite; the one it replaces is given back.
     svg_preview: Option<Arc<RenderImage>>,
     svg_failed: bool,
     svg_render: Option<Task<()>>,
-    unsupported: Option<String>,
-    error: Option<String>,
+    /// The raster width the pane showing the SVG asked for when last painted,
+    /// and the width the sprite was rendered at.
+    svg_wanted: Rc<Cell<u32>>,
+    svg_width: Option<u32>,
+    /// A failed save, stage or edit, shown above the body.
+    notice: Option<String>,
     disk_changed: bool,
     loading: bool,
     pub saving: bool,
     pub dirty: bool,
     visible: bool,
+    /// Drops the parse kept for incremental analysis once a tab has stayed
+    /// hidden for a while.
+    hidden: Option<Task<()>>,
     preview: bool,
-    markdown: Option<Entity<TranscriptView>>,
+    markdown: Option<Entity<crate::markdown::Page>>,
     markdown_source: SharedString,
     navigation: Option<(usize, usize)>,
     _subscriptions: Vec<Subscription>,
-    _poll: Task<()>,
+    /// What the file looked like when it was last read, so a poll that finds
+    /// the same reads nothing.
+    stat: Option<FileStat>,
+    poll: schedule::JobId,
 }
 impl EventEmitter<FileEvent> for FileEditor {}
 impl Focusable for FileEditor {
@@ -218,10 +270,14 @@ impl FileEditor {
             }),
             cx.observe(&input, |this, _, cx| {
                 this.observe_code_selection(cx);
+                if this.autosave_waiting && !this.saving && !this.input.read(cx).is_composing() {
+                    this.autosave_waiting = false;
+                    this.schedule_autosave(cx);
+                }
                 cx.notify();
             }),
             cx.subscribe(&input, |this, _, event: &input::Rejected, cx| {
-                this.error = Some(event.0.into());
+                this.notice = Some(event.0.into());
                 cx.notify();
             }),
             cx.subscribe(&search, |this, _, _: &input::Changed, cx| {
@@ -236,50 +292,66 @@ impl FileEditor {
             cx.subscribe(&replacement, |this, _, _: &input::Submitted, cx| {
                 this.replace_matches(false, cx)
             }),
-            cx.subscribe(&git, |this, _, _: &GitChanged, cx| {
-                if this.visible {
+            cx.subscribe(&git, |this, _, changed: &GitChanged, cx| {
+                if this.visible && (changed.status || changed.project) {
                     this.refresh_git(cx);
                 }
             }),
             cx.observe_global::<crate::settings::Preferences>(|this, cx| {
-                let wrap = cx.global::<crate::settings::Preferences>().file_word_wrap;
-                this.input
-                    .update(cx, |input, cx| input.set_word_wrap(wrap, cx));
-                this.schedule_autosave(cx);
-                cx.notify();
+                let wrap = crate::settings::Preferences::word_wrap_in(cx);
+                let autosave = crate::settings::Preferences::autosave_in(cx);
+                let mut changed = false;
+                if this.input.read(cx).word_wrap() != wrap {
+                    this.input
+                        .update(cx, |input, cx| input.set_word_wrap(wrap, cx));
+                    changed = true;
+                }
+                if this.observed_autosave != autosave {
+                    this.observed_autosave = autosave;
+                    this.schedule_autosave(cx);
+                    changed = true;
+                }
+                if changed {
+                    cx.notify();
+                }
             }),
         ];
-        let poll = cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(Duration::from_secs(2)).await;
-                if this
-                    .update(cx, |this, cx| {
-                        if this.visible && !this.saving {
-                            this.load(false, cx);
-                            this.refresh_git(cx);
-                        }
-                    })
-                    .is_err()
-                {
-                    break;
+        let poll = schedule::every(
+            cx,
+            Duration::from_secs(2),
+            schedule::Rule::Visible,
+            |this: &mut Self, _, cx| {
+                if !this.visible {
+                    return schedule::Next::Idle;
                 }
-            }
-        });
+                if !this.saving && !this.watches_itself(cx) {
+                    this.load(false, cx);
+                }
+                schedule::Next::Every
+            },
+        );
         cx.on_release(|this, cx| {
             if let Some(image) = this.svg_preview.take() {
-                cx.drop_image(image, None);
+                crate::image_memory::release([image], cx);
             }
         })
         .detach();
+        input.update(cx, |input, _| input.set_editor_diff(false, true));
         Self {
             path,
-            cwd: git.read(cx).project().to_owned(),
+            opened_in: git.read(cx).project().to_owned(),
             git,
             git_original: None,
             git_staged: false,
-            git_line_ending: "\n",
+            git_line_ending: LineEnding::Lf,
             git_task: None,
+            git_reread: false,
+            #[cfg(test)]
+            git_reads: 0,
             analysis: None,
+            analysis_again: false,
+            #[cfg(test)]
+            analysis_passes: 0,
             syntax: Default::default(),
             focus: cx.focus_handle(),
             input,
@@ -291,42 +363,58 @@ impl FileEditor {
             match_case: false,
             whole_word: false,
             regex: false,
-            search_invalid: false,
+            search_problem: None,
             search_task: None,
+            #[cfg(test)]
+            searches: 0,
             autosave: None,
+            autosave_waiting: false,
+            observed_autosave: crate::settings::Preferences::autosave_in(cx),
             formatting: None,
             show_diff: false,
             change_index: 0,
             matches: Vec::new(),
             match_index: 0,
-            document: None,
-            image: None,
-            media: None,
-            media_events: None,
+            body: Body::Opening,
             svg_preview: None,
             svg_failed: false,
             svg_render: None,
-            unsupported: None,
-            error: None,
+            svg_wanted: Rc::default(),
+            svg_width: None,
+            notice: None,
             disk_changed: false,
             loading: false,
             saving: false,
             dirty: false,
             visible: false,
+            hidden: None,
             preview: false,
             markdown: None,
             markdown_source: "".into(),
             navigation: None,
             _subscriptions: subscriptions,
-            _poll: poll,
+            stat: None,
+            poll,
         }
     }
     pub(crate) fn navigate(&mut self, line: usize, column: usize, cx: &mut Context<Self>) {
         self.navigation = Some((line, column));
         self.apply_navigation(cx);
     }
+    fn document(&self) -> Option<&TextDocument> {
+        match &self.body {
+            Body::Text(document) => Some(document),
+            _ => None,
+        }
+    }
+    fn media(&self) -> Option<&Entity<media::MediaPreview>> {
+        match &self.body {
+            Body::Media { preview: media, .. } => Some(media),
+            _ => None,
+        }
+    }
     fn apply_navigation(&mut self, cx: &mut Context<Self>) {
-        if self.document.is_none() {
+        if self.document().is_none() {
             return;
         }
         let Some((line, column)) = self.navigation.take() else {
@@ -335,19 +423,19 @@ impl FileEditor {
         self.preview = false;
         self.input.update(cx, |input, cx| {
             let mut start = 0;
-            for _ in 1..line.min(input.content.len() + 1) {
-                if let Some(n) = input.content[start..].find('\n') {
+            for _ in 1..line.min(input.text().len() + 1) {
+                if let Some(n) = input.text()[start..].find('\n') {
                     start += n + 1;
                 } else {
-                    start = input.content.len();
+                    start = input.text().len();
                     break;
                 }
             }
-            let end = input.content[start..]
+            let end = input.text()[start..]
                 .find('\n')
-                .map_or(input.content.len(), |n| start + n);
+                .map_or(input.text().len(), |n| start + n);
             let at = start
-                + input.content[start..end]
+                + input.text()[start..end]
                     .char_indices()
                     .nth(column.saturating_sub(1))
                     .map_or(end - start, |(at, _)| at);
@@ -361,25 +449,42 @@ impl FileEditor {
     }
     pub(crate) fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
         let was = self.visible;
+        if was == visible {
+            return;
+        }
         self.visible = visible;
         if !visible {
             self.selection.dismiss();
+            if was {
+                let syntax = self.syntax.clone();
+                let executor = cx.background_executor().clone();
+                self.hidden = Some(cx.background_executor().spawn(async move {
+                    executor.timer(RELEASE_HIDDEN).await;
+                    if let Ok(mut session) = syntax.lock() {
+                        *session = None;
+                    }
+                }));
+            }
+        } else {
+            self.hidden = None;
         }
-        if let Some(media) = &self.media {
+        if let Some(media) = self.media() {
             media.update(cx, |m, cx| m.set_visible(visible, cx));
         }
-        if visible && !was {
+        if visible {
+            schedule::wake(self.poll, cx);
             self.load(false, cx);
             self.refresh_git(cx);
         }
     }
+    /// A local PDF is watched by its own reader, which settles a rebuild
+    /// before showing it.
+    fn watches_itself(&self, cx: &App) -> bool {
+        self.media()
+            .is_some_and(|media| media.read(cx).watches_itself())
+    }
     fn is_markdown(&self) -> bool {
-        matches!(
-            PathBuf::from(&self.path)
-                .extension()
-                .and_then(|s| s.to_str()),
-            Some("md" | "mdx" | "markdown")
-        )
+        crate::syntax::is_markdown(&self.path)
     }
     fn load(&mut self, force: bool, cx: &mut Context<Self>) {
         if self.loading || self.saving {
@@ -387,234 +492,175 @@ impl FileEditor {
         }
         self.loading = true;
         let path = PathBuf::from(&self.path);
-        let work = cx
-            .background_executor()
-            .spawn(async move { document::read_document(&path).and_then(media::prepare_document) });
+        let shown = self
+            .media()
+            .filter(|_| !force)
+            .and_then(|media| media.read(cx).modified());
+        let seen = self.stat.filter(|_| !force);
+        let work = cx.background_executor().spawn(async move {
+            let (stat, document) = document::read_document_if_changed(&path, shown, seen)?;
+            Ok::<_, String>((stat, document.map(media::prepare).transpose()?))
+        });
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
                 this.loading = false;
                 match result {
-                    Ok(Document::Text(doc)) => {
-                        if !force
-                            && this
-                                .document
-                                .as_ref()
-                                .is_some_and(|old| old.disk == doc.disk)
-                        {
-                            return;
+                    Ok((stat, Some(loaded))) => {
+                        this.stat = stat;
+                        this.show(loaded, force, cx);
+                        // A changed file has a new gutter; one that did not
+                        // change is covered by `GitChanged`.
+                        if !force && this.visible {
+                            this.refresh_git(cx);
                         }
-                        if this.dirty && !force {
-                            this.disk_changed = true;
-                            cx.notify();
-                            return;
-                        }
-                        this.error = None;
-                        this.disk_changed = false;
-                        this.image = None;
-                        this.media = None;
-                        this.unsupported = None;
-                        let first = this.document.is_none();
-                        let text = doc.text.clone();
-                        this.document = Some(doc);
-                        this.input.update(cx, |input, cx| {
-                            input.reload_file(text, !first && !force, cx);
-                        });
-                        this.dirty = false;
-                        if first && !this.show_diff && (this.is_markdown() || this.is_svg()) {
-                            this.preview = cx
-                                .try_global::<crate::settings::Preferences>()
-                                .is_none_or(|prefs| prefs.file_view_mode != "source");
-                        }
-                        this.apply_navigation(cx);
-                        this.update_preview(cx);
-                        this.schedule_analysis(cx);
-                        cx.emit(FileEvent::Dirty);
                     }
-                    Ok(Document::Image {
-                        bytes,
-                        format,
-                        width,
-                        height,
-                        original_size,
-                    }) => {
-                        if this.dirty && !force {
-                            this.disk_changed = true;
-                            cx.notify();
-                            return;
-                        }
-                        let byte_size = original_size;
-                        let file_format = if format == "tiff" { "avif" } else { format };
-                        let format = match format {
-                            "jpeg" => ImageFormat::Jpeg,
-                            "webp" => ImageFormat::Webp,
-                            "gif" => ImageFormat::Gif,
-                            "bmp" => ImageFormat::Bmp,
-                            "ico" => ImageFormat::Ico,
-                            "tiff" => ImageFormat::Tiff,
-                            _ => ImageFormat::Png,
-                        };
-                        let image = Arc::new(Image::from_bytes(format, bytes));
-                        if this
-                            .image
-                            .as_ref()
-                            .is_some_and(|old| old.id() == image.id())
-                        {
-                            return;
-                        }
-                        // A rewritten image keeps its preview, and with it the
-                        // reader's zoom and position.
-                        if let Some(media) = this
-                            .media
-                            .as_ref()
-                            .filter(|m| m.read(cx).is_image() && !force)
-                        {
-                            media.update(cx, |m, cx| {
-                                m.replace_image(
-                                    image.clone(),
-                                    width,
-                                    height,
-                                    byte_size,
-                                    file_format,
-                                    cx,
-                                )
-                            });
-                        } else {
-                            this.media = Some(cx.new(|cx| {
-                                media::MediaPreview::image(
-                                    this.path.clone(),
-                                    image.clone(),
-                                    width,
-                                    height,
-                                    byte_size,
-                                    file_format,
-                                    cx,
-                                )
-                            }));
-                        }
-                        this.image = Some(image);
-                        this.dirty = false;
-                        this.disk_changed = false;
-                        cx.emit(FileEvent::Dirty);
-                        this.document = None;
-                        this.unsupported = None;
-                        this.error = None;
-                    }
-                    Ok(Document::Video {
-                        size,
-                        modified,
-                        source,
-                    }) => {
-                        if this.dirty && !force {
-                            this.disk_changed = true;
-                            cx.notify();
-                            return;
-                        }
-                        let same = this
-                            .media
-                            .as_ref()
-                            .is_some_and(|m| m.read(cx).same_video(size, modified));
-                        if !same || force {
-                            this.media = Some(cx.new(|cx| {
-                                media::MediaPreview::video(
-                                    this.path.clone(),
-                                    size,
-                                    modified,
-                                    source,
-                                    cx,
-                                )
-                            }));
-                        }
-                        if let Some(media) = &this.media {
-                            media.update(cx, |m, cx| m.set_visible(this.visible, cx));
-                            this.media_events =
-                                Some(cx.subscribe(media, |this, _, _: &media::MediaEvent, cx| {
-                                    this.load(true, cx)
-                                }));
-                        }
-                        this.document = None;
-                        this.image = None;
-                        this.unsupported = None;
-                        this.error = None;
-                        this.dirty = false;
-                        this.disk_changed = false;
-                        cx.emit(FileEvent::Dirty);
-                    }
-                    Ok(Document::Pdf {
-                        size,
-                        modified,
-                        source,
-                    }) => {
-                        if this.dirty && !force {
-                            this.disk_changed = true;
-                            cx.notify();
-                            return;
-                        }
-                        let existing = this
-                            .media
-                            .as_ref()
-                            .filter(|m| m.read(cx).is_pdf() && !force)
-                            .cloned();
-                        if let Some(media) = existing {
-                            media.update(cx, |m, cx| {
-                                m.pdf_changed(size, modified, source, false, cx)
-                            });
-                        } else {
-                            let media = cx.new(|cx| {
-                                media::MediaPreview::pdf(
-                                    this.path.clone(),
-                                    size,
-                                    modified,
-                                    source,
-                                    cx,
-                                )
-                            });
-                            media.update(cx, |m, cx| m.set_visible(this.visible, cx));
-                            this.media_events =
-                                Some(cx.subscribe(&media, |this, _, _: &media::MediaEvent, cx| {
-                                    this.load(true, cx)
-                                }));
-                            this.media = Some(media);
-                            cx.emit(FileEvent::Dirty);
-                        }
-                        this.document = None;
-                        this.image = None;
-                        this.unsupported = None;
-                        this.error = None;
-                        this.dirty = false;
-                        this.disk_changed = false;
-                    }
-                    Ok(Document::Unsupported(reason)) => {
-                        if this.dirty && !force {
-                            this.disk_changed = true;
-                            cx.notify();
-                            return;
-                        }
-                        this.media = None;
-                        this.unsupported = Some(reason);
-                        this.disk_changed = false;
-                        this.document = None;
-                        this.image = None;
-                        this.error = None;
-                        this.dirty = false;
-                        cx.emit(FileEvent::Dirty);
-                    }
-                    Err(error) => {
-                        this.error = Some(error);
-                    }
+                    Ok((_, None)) => {}
+                    Err(error) => this.load_failed(error, cx),
                 }
-                cx.notify();
             });
         })
         .detach();
     }
-    fn edited(&mut self, cx: &mut Context<Self>) {
-        self.selection.dismiss();
-        let Some(doc) = &self.document else { return };
-        let dirty = self.input.read(cx).content.as_ref() != doc.text;
+    fn unchanged(&self, loaded: &media::Loaded, cx: &App) -> bool {
+        match (&self.body, loaded) {
+            (Body::Text(old), media::Loaded::Document(Document::Text(new))) => old.disk == new.disk,
+            (Body::Media { preview: media, .. }, media::Loaded::Image(file)) => {
+                media.read(cx).shows_image(&file.image)
+            }
+            (Body::Media { preview: media, .. }, media::Loaded::Document(document)) => {
+                media.read(cx).shows(document)
+            }
+            (Body::Unsupported(old), media::Loaded::Document(Document::Unsupported(new))) => {
+                old == new
+            }
+            _ => false,
+        }
+    }
+    fn show(&mut self, loaded: media::Loaded, force: bool, cx: &mut Context<Self>) {
+        if !force && self.unchanged(&loaded, cx) {
+            if self.disk_changed {
+                self.disk_changed = false;
+                self.schedule_autosave(cx);
+                cx.notify();
+            }
+            return;
+        }
+        if self.dirty && !force {
+            if !self.disk_changed {
+                self.disk_changed = true;
+                cx.notify();
+            }
+            return;
+        }
+        self.notice = None;
+        self.disk_changed = false;
+        let first = self.document().is_none();
+        match loaded {
+            media::Loaded::Document(Document::Text(doc)) => {
+                let text = doc.text.clone();
+                self.body = Body::Text(doc);
+                self.input.update(cx, |input, cx| {
+                    input.reload_file(text, !first && !force, cx);
+                });
+                if first && !self.show_diff && (self.is_markdown() || self.is_svg()) {
+                    self.preview = crate::settings::Preferences::view_mode_in(cx)
+                        == crate::settings::FileViewMode::Preview;
+                }
+                self.apply_navigation(cx);
+                self.update_preview(cx);
+                self.schedule_analysis(cx);
+            }
+            media::Loaded::Image(file) => {
+                // A rewritten image keeps its preview, and with it the
+                // reader's zoom and position.
+                match self.media().filter(|m| m.read(cx).is_image() && !force) {
+                    Some(media) => media.update(cx, |m, cx| m.replace_image(file, cx)),
+                    None => {
+                        let path = self.path.clone();
+                        self.show_media(cx.new(|cx| media::MediaPreview::image(path, file, cx)), cx)
+                    }
+                }
+            }
+            media::Loaded::Document(Document::Video {
+                size,
+                modified,
+                source,
+            }) => {
+                let path = self.path.clone();
+                self.show_media(
+                    cx.new(|cx| media::MediaPreview::video(path, size, modified, source, cx)),
+                    cx,
+                );
+            }
+            media::Loaded::Document(Document::Pdf {
+                size,
+                modified,
+                source,
+            }) => match self.media().filter(|m| m.read(cx).is_pdf() && !force) {
+                Some(media) => media.update(cx, |m, cx| m.pdf_changed(size, modified, source, cx)),
+                None => {
+                    let path = self.path.clone();
+                    self.show_media(
+                        cx.new(|cx| media::MediaPreview::pdf(path, size, modified, source, cx)),
+                        cx,
+                    );
+                }
+            },
+            media::Loaded::Document(Document::Unsupported(reason)) => {
+                self.body = Body::Unsupported(reason);
+            }
+            media::Loaded::Document(Document::Image { .. }) => {
+                unreachable!("images are prepared")
+            }
+        }
+        self.set_dirty(false, cx);
+        cx.notify();
+    }
+    fn show_media(&mut self, media: Entity<media::MediaPreview>, cx: &mut Context<Self>) {
+        let visible = self.visible;
+        media.update(cx, |m, cx| m.set_visible(visible, cx));
+        let events = cx.subscribe(
+            &media,
+            |this, _, event: &media::MediaEvent, cx| match event {
+                media::MediaEvent::Retry => this.load(true, cx),
+                media::MediaEvent::Failed(error) => {
+                    this.notice = Some(error.clone());
+                    cx.notify();
+                }
+            },
+        );
+        self.body = Body::Media {
+            preview: media,
+            _events: events,
+        };
+    }
+    /// A read error replaces only a placeholder; a shown file stays up, a
+    /// text one with the error above it.
+    fn load_failed(&mut self, error: String, cx: &mut Context<Self>) {
+        match &self.body {
+            Body::Text(_) if self.notice.as_ref() != Some(&error) => self.notice = Some(error),
+            Body::Opening => self.body = Body::Failed(error),
+            Body::Failed(old) if *old != error => self.body = Body::Failed(error),
+            _ => return,
+        }
+        cx.notify();
+    }
+    fn set_dirty(&mut self, dirty: bool, cx: &mut Context<Self>) {
         if self.dirty != dirty {
             self.dirty = dirty;
-            cx.emit(FileEvent::Dirty);
+            cx.emit(FileEvent::DirtyChanged);
+        }
+    }
+    fn edited(&mut self, cx: &mut Context<Self>) {
+        self.selection.dismiss();
+        let Some(doc) = self.document() else { return };
+        let dirty = self.input.read(cx).text().as_ref() != doc.text;
+        self.set_dirty(dirty, cx);
+        // A disk rewrite skipped while dirty cached its stat; forget it once
+        // clean so the next poll reads and applies the file on disk.
+        if !self.dirty && self.disk_changed {
+            self.stat = None;
         }
         self.schedule_analysis(cx);
         self.schedule_autosave(cx);
@@ -627,41 +673,70 @@ impl FileEditor {
         }
         cx.notify();
     }
+    /// The checkout the file belongs to: the shared model's while the file
+    /// is inside it, else the one this editor opened in.
+    pub(super) fn checkout_root(&self, cx: &App) -> Option<PathBuf> {
+        let path = Path::new(&self.path);
+        [self.git.read(cx).project(), self.opened_in.as_str()]
+            .into_iter()
+            .filter(|root| checkout(root).is_some())
+            .map(Path::new)
+            .filter(|root| path.strip_prefix(root).is_ok())
+            .max_by_key(|root| root.as_os_str().len())
+            .map(Path::to_path_buf)
+    }
     fn refresh_git(&mut self, cx: &mut Context<Self>) {
-        let cwd = PathBuf::from(&self.cwd);
+        let Some(cwd) = self.checkout_root(cx) else {
+            return;
+        };
         let Ok(relative) = PathBuf::from(&self.path)
             .strip_prefix(&cwd)
             .map(|p| p.to_string_lossy().into_owned())
         else {
             return;
         };
+        if self.git_task.is_some() {
+            self.git_reread = true;
+            return;
+        }
+        #[cfg(test)]
+        {
+            self.git_reads += 1;
+        }
+        // Whether only the index differs from HEAD is already known to the
+        // shared model, which keeps it fresh.
+        let known = {
+            let git = self.git.read(cx);
+            (Path::new(git.project()) == cwd)
+                .then(|| git.index.clone())
+                .flatten()
+                .map(|index| {
+                    index
+                        .files
+                        .iter()
+                        .find(|f| f.relative == relative)
+                        .is_some_and(|f| f.staged && !f.unstaged)
+                })
+        };
         let work = cx.background_executor().spawn(async move {
-            let files = monocode_core::scm::diff_files(&cwd).ok()?;
-            let staged = files
-                .files
-                .iter()
-                .find(|f| f.relative == relative)
-                .is_some_and(|f| f.staged && !f.unstaged);
+            let staged = match known {
+                Some(staged) => staged,
+                None => monocode_core::scm::diff_files(&cwd)
+                    .ok()?
+                    .files
+                    .iter()
+                    .find(|f| f.relative == relative)
+                    .is_some_and(|f| f.staged && !f.unstaged),
+            };
             let diff = monocode_core::scm::file_diff(&cwd, &relative, staged).ok()?;
-            (!diff.binary && !diff.too_large).then(|| {
-                (
-                    diff.original.replace("\r\n", "\n").replace('\r', "\n"),
-                    staged,
-                    if diff.original.contains("\r\n") {
-                        "\r\n"
-                    } else if diff.original.contains('\r') {
-                        "\r"
-                    } else {
-                        "\n"
-                    },
-                )
-            })
+            (!diff.binary && !diff.too_large).then(|| (LineEnding::split(&diff.original), staged))
         });
         self.git_task = Some(cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
-                let original = result.map(|(original, staged, line_ending)| {
+                let original = result.map(|((original, line_ending), staged)| {
                     this.git_staged = staged;
+                    this.push_diff_state(cx);
                     this.git_line_ending = line_ending;
                     original
                 });
@@ -669,42 +744,76 @@ impl FileEditor {
                     this.git_original = original;
                     this.schedule_analysis(cx);
                 }
+                this.git_task = None;
+                if std::mem::take(&mut this.git_reread) {
+                    this.refresh_git(cx);
+                }
             });
         }));
     }
     fn schedule_analysis(&mut self, cx: &mut Context<Self>) {
-        let text = self.input.read(cx).content.clone();
+        if self.analysis.is_some() {
+            self.analysis_again = true;
+            return;
+        }
+        #[cfg(test)]
+        {
+            self.analysis_passes += 1;
+        }
+        let text = self.input.read(cx).text().clone();
         let original = self.git_original.clone();
         let path = self.path.clone();
-        let syntax = crate::editor_syntax::supports(&path).then(|| self.syntax.clone());
+        let syntax = self.syntax.clone();
         self.analysis = Some(cx.spawn(async move |this, cx| {
-            // An incremental parse costs about a frame, so native analysis
-            // runs per edit. The QuickJS fallback reparses everything, so it
-            // waits for a pause in typing.
-            if syntax.is_none() {
-                cx.background_executor()
-                    .timer(Duration::from_millis(150))
-                    .await;
-            }
-            let source = text.clone();
-            let base = original.clone();
-            let work = cx.background_executor().spawn(async move {
-                match syntax {
-                    Some(syntax) => {
-                        crate::editor_syntax::analyze(&syntax, &path, &source, base.as_deref())
+            let (source, base, file) = (text.clone(), original.clone(), path.clone());
+            let native = cx
+                .background_executor()
+                .spawn(async move {
+                    crate::file_editor::syntax::analyze(&syntax, &file, &source, base.as_deref())
+                })
+                .await;
+            let result = match native {
+                Some(analysis) => Some(Ok(analysis)),
+                None => {
+                    // QuickJS reparses everything, so it waits for a pause in
+                    // typing.
+                    cx.background_executor().timer(ANALYSIS_DEBOUNCE).await;
+                    let typing = this
+                        .update(cx, |this, _| this.analysis_again)
+                        .unwrap_or(true);
+                    if typing {
+                        None
+                    } else {
+                        let (source, base) = (text.clone(), original.clone());
+                        Some(
+                            cx.background_executor()
+                                .spawn(async move {
+                                    crate::file_editor::analysis::analyze(
+                                        &path,
+                                        &source,
+                                        base.as_deref(),
+                                    )
+                                })
+                                .await,
+                        )
                     }
-                    None => crate::editor_analysis::analyze(&path, &source, base.as_deref()),
                 }
-            });
-            let result = work.await;
+            };
             let _ = this.update(cx, |this, cx| {
-                if this.input.read(cx).content == text && this.git_original == original {
+                this.analysis = None;
+                if let Some(result) = result
+                    && *this.input.read(cx).text() == text
+                    && this.git_original == original
+                {
                     match result {
                         Ok(analysis) => this
                             .input
                             .update(cx, |input, cx| input.set_editor_analysis(analysis, cx)),
                         Err(error) => eprintln!("monocode: editor analysis failed: {error}"),
                     }
+                }
+                if std::mem::take(&mut this.analysis_again) {
+                    this.schedule_analysis(cx);
                 }
             });
         }));
@@ -713,30 +822,22 @@ impl FileEditor {
         let wrap = !self.input.read(cx).word_wrap();
         self.input
             .update(cx, |input, cx| input.set_word_wrap(wrap, cx));
-        cx.emit(FileEvent::WordWrap(wrap));
+        crate::settings::Preferences::set_word_wrap(wrap, cx);
         cx.notify();
     }
     fn schedule_autosave(&mut self, cx: &mut Context<Self>) {
         self.autosave = None;
-        if !self.dirty
-            || self.disk_changed
-            || !cx
-                .try_global::<crate::settings::Preferences>()
-                .is_some_and(|p| p.autosave)
-        {
+        if !self.dirty || self.disk_changed || !crate::settings::Preferences::autosave_in(cx) {
             return;
         }
         self.autosave = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(Duration::from_secs(1)).await;
+            cx.background_executor().timer(AUTOSAVE_DELAY).await;
             let _ = this.update(cx, |this, cx| {
-                if this.dirty
-                    && !this.disk_changed
-                    && cx
-                        .try_global::<crate::settings::Preferences>()
-                        .is_some_and(|p| p.autosave)
+                this.autosave = None;
+                if this.dirty && !this.disk_changed && crate::settings::Preferences::autosave_in(cx)
                 {
                     if this.input.read(cx).is_composing() || this.saving {
-                        this.schedule_autosave(cx);
+                        this.autosave_waiting = true;
                     } else {
                         this.save(cx);
                     }
@@ -745,20 +846,20 @@ impl FileEditor {
         }));
     }
     fn format_document(&mut self, cx: &mut Context<Self>) {
-        if self.document.is_none() || self.saving || self.input.read(cx).is_composing() {
+        if self.document().is_none() || self.saving || self.input.read(cx).is_composing() {
             return;
         }
-        let source = self.input.read(cx).content.clone();
+        let source = self.input.read(cx).text().clone();
         let at = self.input.read(cx).selection_range().end;
         let path = self.path.clone();
         self.formatting = Some(cx.spawn(async move |this, cx| {
             let text = source.clone();
             let result = cx
                 .background_executor()
-                .spawn(async move { crate::editor_analysis::format(&path, &text, at) })
+                .spawn(async move { crate::file_editor::analysis::format(&path, &text, at) })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if this.input.read(cx).content == source
+                if *this.input.read(cx).text() == source
                     && !this.input.read(cx).is_composing()
                     && let Ok(Some(result)) = result
                     && result.formatted != source.as_ref()
@@ -771,26 +872,24 @@ impl FileEditor {
         }));
     }
     pub(crate) fn save(&mut self, cx: &mut Context<Self>) {
-        if self.saving || self.input.read(cx).is_composing() || self.document.is_none() {
+        if self.saving || self.input.read(cx).is_composing() || self.document().is_none() {
             return;
         }
-        let source = self.input.read(cx).content.clone();
+        let source = self.input.read(cx).text().clone();
         let at = self.input.read(cx).selection_range().end;
         let path = self.path.clone();
-        let format = cx
-            .try_global::<crate::settings::Preferences>()
-            .is_none_or(|p| p.format_on_save);
+        let format = crate::settings::Preferences::format_on_save_in(cx);
         self.saving = true;
-        self.error = None;
+        self.notice = None;
         cx.spawn(async move |this, cx| {
             if format {
                 let text = source.clone();
                 let result = cx
                     .background_executor()
-                    .spawn(async move { crate::editor_analysis::format(&path, &text, at) })
+                    .spawn(async move { crate::file_editor::analysis::format(&path, &text, at) })
                     .await;
                 let _ = this.update(cx, |this, cx| {
-                    if this.input.read(cx).content == source
+                    if *this.input.read(cx).text() == source
                         && !this.input.read(cx).is_composing()
                         && let Ok(Some(result)) = result
                         && result.formatted != source.as_ref()
@@ -807,16 +906,20 @@ impl FileEditor {
                 });
             }
             let Ok(Some((path, doc, saved))) = this.update(cx, |this, cx| {
-                if this.input.read(cx).is_composing() {
+                let composing = this.input.read(cx).is_composing();
+                // A load that finished meanwhile can have replaced the text
+                // with another kind of file.
+                let Some(doc) = this.document().filter(|_| !composing).cloned() else {
                     this.saving = false;
-                    this.schedule_autosave(cx);
+                    this.autosave_waiting |= composing;
                     cx.emit(FileEvent::SaveFailed);
+                    cx.notify();
                     return None;
-                }
+                };
                 Some((
                     PathBuf::from(&this.path),
-                    this.document.clone()?,
-                    this.input.read(cx).content.to_string(),
+                    doc,
+                    this.input.read(cx).text().to_string(),
                 ))
             }) else {
                 return;
@@ -828,19 +931,30 @@ impl FileEditor {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.saving = false;
+                if std::mem::take(&mut this.autosave_waiting) {
+                    this.schedule_autosave(cx);
+                }
                 match result {
                     Ok(disk) => {
-                        if let Some(doc) = &mut this.document {
+                        if let Body::Text(doc) = &mut this.body {
                             doc.disk = disk;
                             doc.text = saved;
                         }
                         this.disk_changed = false;
                         this.edited(cx);
-                        this.git.update(cx, |git, cx| git.changed(cx));
+                        this.git.update(cx, |git, cx| {
+                            git.changed(
+                                crate::fs_watch::Touched {
+                                    content: true,
+                                    ..Default::default()
+                                },
+                                cx,
+                            )
+                        });
                         cx.emit(FileEvent::Saved);
                     }
                     Err(error) => {
-                        this.error = Some(error);
+                        this.notice = Some(error);
                         cx.emit(FileEvent::SaveFailed);
                     }
                 }
@@ -869,78 +983,101 @@ impl FileEditor {
         })
         .detach();
     }
+    fn reveal(&mut self, cx: &mut Context<Self>) {
+        let reveal = file_actions::reveal(std::path::Path::new(&self.path), cx);
+        cx.spawn(async move |this, cx| {
+            if let Err(error) = reveal.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.notice = Some(error);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+    /// The pane showing the SVG changed size: render it again at the width it
+    /// now shows, so a small icon is sharp and a huge drawing is not kept huge.
+    fn svg_resized(&mut self, cx: &mut Context<Self>) {
+        let wanted = Some(self.svg_wanted.get()).filter(|width| *width > 0);
+        if wanted != self.svg_width {
+            self.update_preview(cx);
+        }
+    }
     fn is_svg(&self) -> bool {
-        PathBuf::from(&self.path)
-            .extension()
-            .is_some_and(|s| s.eq_ignore_ascii_case("svg"))
+        crate::syntax::is_svg(&self.path)
     }
     fn update_preview(&mut self, cx: &mut Context<Self>) {
         if self.preview && self.is_svg() {
-            let bytes = self.input.read(cx).content.as_bytes().to_vec();
+            let bytes = self.input.read(cx).text().as_bytes().to_vec();
             let renderer = cx.svg_renderer();
-            let work = cx.background_executor().spawn(async move {
-                Image::from_bytes(ImageFormat::Svg, bytes)
-                    .to_image_data(renderer)
-                    .ok()
-            });
+            let width = Some(self.svg_wanted.get()).filter(|width| *width > 0);
+            self.svg_width = width;
+            let work = cx
+                .background_executor()
+                .spawn(async move { crate::image_memory::decode_svg(&bytes, &renderer, width) });
             self.svg_render = Some(cx.spawn(async move |this, cx| {
                 let image = work.await;
                 let _ = this.update(cx, |this, cx| {
                     this.svg_failed = image.is_none();
                     if let Some(old) = std::mem::replace(&mut this.svg_preview, image) {
-                        cx.drop_image(old, None);
+                        crate::image_memory::release([old], cx);
                     }
                     cx.notify();
                 });
             }));
         }
         if self.preview && self.is_markdown() {
-            let text = self.input.read(cx).content.clone();
+            let text = self.input.read(cx).text().clone();
             if self.markdown.is_none() || self.markdown_source != text {
                 self.markdown_source = text.clone();
                 let base = PathBuf::from(&self.path)
                     .parent()
                     .map(|p| p.to_string_lossy().into_owned());
-                self.markdown = Some(cx.new(|cx| {
-                    let mut view = TranscriptView::document(text.to_string(), cx);
-                    view.file_link_base = base;
-                    view
-                }));
+                self.markdown =
+                    Some(cx.new(|_| crate::markdown::Page::new(&text, base.as_deref())));
             }
         }
     }
     fn toggle_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.selection.dismiss();
         self.preview = !self.preview;
-        if cx.has_global::<crate::settings::Preferences>() {
-            cx.update_global::<crate::settings::Preferences, _>(|prefs, _| {
-                prefs.file_view_mode = if self.preview { "preview" } else { "source" }.into();
-            });
-        }
+        let mode = if self.preview {
+            crate::settings::FileViewMode::Preview
+        } else {
+            crate::settings::FileViewMode::Source
+        };
+        crate::settings::Preferences::set_view_mode(mode, cx);
         self.update_preview(cx);
         window.focus(&self.focus_handle(cx), cx);
         cx.notify();
     }
     fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.document.is_none() {
+        if self.document().is_none() {
             return;
         }
         self.preview = false;
         if !self.search_open {
+            self.search_open = true;
             let input = self.input.read(cx);
-            let selected = input.content[input.selection_range()].to_owned();
+            let selected = input.text()[input.selection_range()].to_owned();
             if !selected.is_empty() && !selected.contains('\n') {
                 self.search.update(cx, |i, cx| i.set_text(selected, cx));
+            } else if !self.search.read(cx).text().is_empty() {
+                // Closing Find dropped the matches of the query still in it.
+                self.find_matches(cx);
             }
         }
-        self.search_open = true;
         window.focus(&self.search.focus_handle(cx), cx);
         cx.notify();
     }
     fn find_matches(&mut self, cx: &mut Context<Self>) {
-        let source = self.input.read(cx).content.clone();
-        let query = self.search.read(cx).content.clone();
-        let replacement = self.replacement.read(cx).content.clone();
+        #[cfg(test)]
+        {
+            self.searches += 1;
+        }
+        let source = self.input.read(cx).text().clone();
+        let query = self.search.read(cx).text().clone();
+        let replacement = self.replacement.read(cx).text().clone();
         let (case, word, regex) = (self.match_case, self.whole_word, self.regex);
         let previous = self
             .matches
@@ -953,23 +1090,21 @@ impl FileEditor {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    crate::editor_analysis::search(&text, &query, &replacement, case, word, regex)
+                    crate::file_editor::analysis::search(
+                        &text,
+                        &query,
+                        &replacement,
+                        case,
+                        word,
+                        regex,
+                    )
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if this.input.read(cx).content != source {
+                if *this.input.read(cx).text() != source {
                     return;
                 }
-                match result {
-                    Ok(result) => {
-                        this.matches = result.matches;
-                        this.search_invalid = result.invalid;
-                    }
-                    Err(_) => {
-                        this.matches.clear();
-                        this.search_invalid = true;
-                    }
-                }
+                (this.matches, this.search_problem) = search::outcome(result);
                 this.match_index = this
                     .matches
                     .iter()
@@ -1002,7 +1137,7 @@ impl FileEditor {
         if self.input.read(cx).is_composing() || self.matches.is_empty() {
             return;
         }
-        let mut text = self.input.read(cx).content.to_string();
+        let mut text = self.input.read(cx).text().to_string();
         let cursor = if all {
             for m in self.matches.iter().rev() {
                 text.replace_range(m.from..m.to, &m.insert);
@@ -1014,7 +1149,7 @@ impl FileEditor {
             m.from + m.insert.len()
         };
         self.input.update(cx, |i, cx| {
-            i.replace_bytes(0..i.content.len(), &text, cursor, cx)
+            i.replace_bytes(0..i.text().len(), &text, cursor, cx)
         });
     }
     fn step_change(&mut self, backwards: bool, cx: &mut Context<Self>) {
@@ -1032,13 +1167,12 @@ impl FileEditor {
             .update(cx, |i, cx| i.select_range(from..from, cx));
         cx.notify();
     }
-    fn revert_change(&mut self, cx: &mut Context<Self>) {
-        self.apply_change(false, cx);
-    }
     fn dismiss_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.search_open {
             self.search_open = false;
             self.search_task = None;
+            self.matches.clear();
+            self.search_problem = None;
             self.input
                 .update(cx, |i, cx| i.set_search_matches(Vec::new(), cx));
             window.focus(&self.input.focus_handle(cx), cx);
@@ -1048,9 +1182,43 @@ impl FileEditor {
         }
     }
 }
+impl FileEditor {
+    #[cfg(test)]
+    pub(crate) fn showing_diff(&self) -> bool {
+        self.show_diff
+    }
+    pub(crate) fn set_show_diff(&mut self, show: bool, cx: &mut Context<Self>) {
+        if self.show_diff != show {
+            self.show_diff = show;
+            self.push_diff_state(cx);
+            cx.notify();
+        }
+    }
+    fn push_diff_state(&self, cx: &mut Context<Self>) {
+        let (diff, can_stage) = (self.show_diff, !self.git_staged);
+        self.input
+            .update(cx, |input, _| input.set_editor_diff(diff, can_stage));
+    }
+}
+/// Reports the raster width the SVG pane needs, a multiple of 256 device
+/// pixels so a drag does not render at every width.
+fn svg_pane_probe(wanted: Rc<Cell<u32>>, editor: gpui::WeakEntity<FileEditor>) -> impl IntoElement {
+    gpui::canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let width = (bounds.size.width.as_f32() - 32.).max(1.) * window.scale_factor();
+            let width = ((width / 256.).ceil() as u32 * 256).clamp(256, 4096);
+            if wanted.replace(width) != width {
+                crate::frame::after_paint(&editor, window, |this, cx| this.svg_resized(cx));
+            }
+        },
+    )
+    .absolute()
+    .size_full()
+}
 impl gpui::Render for FileEditor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let ready = self.document.is_some();
+        let ready = self.document().is_some();
         let controls = ready.then(|| {
             div()
                 .flex_shrink_0()
@@ -1064,9 +1232,6 @@ impl gpui::Render for FileEditor {
                 .into_any_element()
         });
         let selection_menu = self.code_selection_menu(window, cx);
-        self.input.update(cx, |i, _| {
-            i.set_editor_diff(self.show_diff, !self.git_staged)
-        });
         if ((!ready || self.preview) && self.input.focus_handle(cx).is_focused(window))
             || (!self.search_open
                 && (self.search.focus_handle(cx).is_focused(window)
@@ -1077,143 +1242,105 @@ impl gpui::Render for FileEditor {
         if ready && !self.preview && self.focus.is_focused(window) {
             window.focus(&self.input.focus_handle(cx), cx);
         }
-        let preview_image: Option<ImageSource> = match &self.image {
-            Some(image) => Some(image.clone().into()),
-            None if self.preview && self.svg_failed => {
-                Some(ImageSource::Custom(Arc::new(|_, _| {
-                    Some(Err(ImageCacheError::Asset("Invalid SVG".into())))
-                })))
-            }
-            None if self.preview => self.svg_preview.clone().map(ImageSource::Render),
-            None => None,
+        let svg_preview: Option<ImageSource> = if !self.preview {
+            None
+        } else if self.svg_failed {
+            Some(ImageSource::Custom(Arc::new(|_, _| {
+                Some(Err(ImageCacheError::Asset("Invalid SVG".into())))
+            })))
+        } else {
+            self.svg_preview.clone().map(ImageSource::Render)
         };
-        let body: AnyElement = if let Some(media) = &self.media {
-            media.clone().into_any_element()
-        } else if let Some(image) = preview_image {
-            div()
-                .size_full()
-                .p_4()
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(
-                    img(image)
-                        .size_full()
-                        .object_fit(ObjectFit::Contain)
-                        .with_fallback(|| {
-                            div()
-                                .text_size(px(12.))
-                                .text_color(content(0.5))
-                                .child("Couldn’t decode this image")
-                                .into_any_element()
-                        }),
-                )
-                .into_any_element()
-        } else if ready {
-            if self.preview {
-                self.markdown
+        let body: AnyElement = match &self.body {
+            Body::Media { preview: media, .. } => media.clone().into_any_element(),
+            Body::Text(_) => match svg_preview {
+                Some(image) => div()
+                    .relative()
+                    .size_full()
+                    .p_4()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(svg_pane_probe(
+                        self.svg_wanted.clone(),
+                        cx.entity().downgrade(),
+                    ))
+                    .child(
+                        img(image)
+                            .size_full()
+                            .object_fit(ObjectFit::Contain)
+                            .with_fallback(|| {
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(content(0.5))
+                                    .child("Couldn’t decode this image")
+                                    .into_any_element()
+                            }),
+                    )
+                    .into_any_element(),
+                None if self.preview => self
+                    .markdown
                     .clone()
                     .map(|m| m.into_any_element())
-                    .unwrap_or_else(|| div().into_any_element())
-            } else {
-                self.input.clone().into_any_element()
+                    .unwrap_or_else(|| div().into_any_element()),
+                None => self.input.clone().into_any_element(),
+            },
+            Body::Opening | Body::Unsupported(_) | Body::Failed(_) => {
+                let message = match &self.body {
+                    Body::Unsupported(message) | Body::Failed(message) => message.clone(),
+                    _ => "Opening file…".into(),
+                };
+                let local = file_actions::is_local(&self.path);
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap_2()
+                    .p_6()
+                    .text_size(px(12.))
+                    .text_color(content(0.5))
+                    .child(message)
+                    .when(!(self.loading && matches!(self.body, Body::Opening)), |d| {
+                        d.when(local, |d| {
+                            d.child(
+                                file_actions::button("open-file-externally", "Open externally")
+                                    .hover(|s| s.bg(content(0.1)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        file_actions::open_externally(&this.path, cx)
+                                    })),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    file_actions::button("retry-file", "Retry")
+                                        .bg(content(0.1))
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| this.load(true, cx)),
+                                        ),
+                                )
+                                .when(local, |d| {
+                                    d.child(
+                                        file_actions::button("reveal-file", "Reveal")
+                                            .bg(content(0.1))
+                                            .on_click(
+                                                cx.listener(|this, _, _, cx| this.reveal(cx)),
+                                            ),
+                                    )
+                                })
+                                .child(file_actions::copy_path_button(
+                                    "copy-file-path",
+                                    self.path.clone(),
+                                )),
+                        )
+                    })
+                    .into_any_element()
             }
-        } else {
-            div()
-                .size_full()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap_2()
-                .p_6()
-                .text_size(px(12.))
-                .text_color(content(0.5))
-                .child(
-                    self.unsupported
-                        .clone()
-                        .or(self.error.clone())
-                        .unwrap_or_else(|| "Opening file…".into()),
-                )
-                .when(!self.loading, |d| {
-                    d.child(
-                        div()
-                            .id("open-file-externally")
-                            .role(Role::Button)
-                            .aria_label("Open externally")
-                            .px_3()
-                            .py_1()
-                            .rounded_md()
-                            .hover(|s| s.bg(content(0.1)))
-                            .child("Open externally")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                cx.open_url(&format!(
-                                    "file://{}",
-                                    this.path
-                                        .replace('%', "%25")
-                                        .replace(' ', "%20")
-                                        .replace('#', "%23")
-                                        .replace('?', "%3F")
-                                ))
-                            })),
-                    )
-                })
-                .when(!self.loading, |d| {
-                    d.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .id("retry-file")
-                                    .role(Role::Button)
-                                    .aria_label("Retry")
-                                    .px_3()
-                                    .py_1()
-                                    .rounded_md()
-                                    .bg(content(0.1))
-                                    .child("Retry")
-                                    .on_click(cx.listener(|this, _, _, cx| this.load(true, cx))),
-                            )
-                            .child(
-                                div()
-                                    .id("reveal-file")
-                                    .role(Role::Button)
-                                    .aria_label("Reveal")
-                                    .px_3()
-                                    .py_1()
-                                    .rounded_md()
-                                    .bg(content(0.1))
-                                    .child("Reveal")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        let path = PathBuf::from(&this.path);
-                                        cx.background_executor()
-                                            .spawn(async move {
-                                                let _ = monocode_core::files::reveal_path(&path);
-                                            })
-                                            .detach();
-                                    })),
-                            )
-                            .child(
-                                div()
-                                    .id("copy-file-path")
-                                    .role(Role::Button)
-                                    .aria_label("Copy path")
-                                    .px_3()
-                                    .py_1()
-                                    .rounded_md()
-                                    .bg(content(0.1))
-                                    .child("Copy path")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                                            this.path.clone(),
-                                        ))
-                                    })),
-                            ),
-                    )
-                })
-                .into_any_element()
         };
         div()
             .id("file-editor")
@@ -1244,7 +1371,7 @@ impl gpui::Render for FileEditor {
                     cx.stop_propagation();
                     return;
                 }
-                if let Some(media) = &this.media {
+                if let Some(media) = this.media() {
                     media.update(cx, |m, cx| m.zoom_key(event, cx));
                 }
             }))
@@ -1283,7 +1410,6 @@ impl gpui::Render for FileEditor {
             }))
             .on_action(cx.listener(|this, _: &PreviousChange, _, cx| this.step_change(true, cx)))
             .on_action(cx.listener(|this, _: &NextChange, _, cx| this.step_change(false, cx)))
-            .on_action(cx.listener(|this, _: &RevertChange, _, cx| this.revert_change(cx)))
             .on_action(cx.listener(|this, _: &FindNext, _, cx| this.step_match(false, cx)))
             .on_action(cx.listener(|this, _: &FindPrevious, _, cx| this.step_match(true, cx)))
             .on_action(cx.listener(|this, _: &DismissSearch, w, cx| this.dismiss_search(w, cx)))
@@ -1293,7 +1419,7 @@ impl gpui::Render for FileEditor {
             })
             .when(self.search_open, |d| d.child(self.search_panel(cx)))
             .when_some(
-                self.error.clone().filter(|_| ready).or_else(|| {
+                self.notice.clone().or_else(|| {
                     self.disk_changed
                         .then(|| "File changed on disk. Reload to use the new version.".into())
                 }),
@@ -1303,7 +1429,7 @@ impl gpui::Render for FileEditor {
                             .px_3()
                             .py_2()
                             .text_size(px(12.))
-                            .text_color(rgb(0xfbbf24))
+                            .text_color(rgb(crate::ui::WARNING))
                             .child(error),
                     )
                 },
@@ -1322,33 +1448,49 @@ mod tests {
         Bounds, EntityInputHandler, TestAppContext, VisualTestContext, WindowBounds, WindowOptions,
         point, size,
     };
+    fn git_command(root: &Path, args: &[&str]) -> std::process::Command {
+        let mut command = std::process::Command::new("git");
+        command
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .current_dir(root);
+        command
+    }
+    fn run_git(root: &Path, args: &[&str]) {
+        let result = git_command(root, args).output().unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+
+    #[test]
+    fn file_editor_git_tests_isolate_git_config() {
+        let command = git_command(Path::new("."), &["status"]);
+        let envs: std::collections::HashMap<_, _> = command
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_str()?, v?.to_str()?)))
+            .collect();
+        assert_eq!(envs.get("GIT_CONFIG_GLOBAL"), Some(&"/dev/null"));
+        assert_eq!(envs.get("GIT_CONFIG_NOSYSTEM"), Some(&"1"));
+    }
+
     #[gpui::test]
     fn file_overview_tracks_unsaved_syntax_and_staged_or_unstaged_git_baselines(
         cx: &mut TestAppContext,
     ) {
-        let root =
-            std::env::temp_dir().join(format!("monocode-file-overview-{}", std::process::id()));
-        std::fs::create_dir_all(&root).unwrap();
-        let git = |args: &[&str]| {
-            let result = std::process::Command::new("git")
-                .args([
-                    "-c",
-                    "user.name=Test",
-                    "-c",
-                    "user.email=test@example.com",
-                    "-c",
-                    "commit.gpgsign=false",
-                ])
-                .args(args)
-                .current_dir(&root)
-                .output()
-                .unwrap();
-            assert!(
-                result.status.success(),
-                "{}",
-                String::from_utf8_lossy(&result.stderr)
-            );
-        };
+        let root = crate::shell::scratch_dir::ScratchDir::new("file-overview");
+        let git = |args: &[&str]| run_git(&root, args);
         git(&["init"]);
         let path = root.join("sample.js");
         let base = "const value = 1;\n";
@@ -1357,19 +1499,27 @@ mod tests {
         git(&["commit", "-m", "base"]);
         let changed = "const value = ;\n";
         std::fs::write(&path, changed).unwrap();
+        let project = cx.new(|cx| ProjectGit::new(root.to_string_lossy().into_owned(), cx));
         let window = cx.update(|cx| {
+            let project = project.clone();
             cx.open_window(Default::default(), |_, cx| {
-                let project = cx.new(|cx| ProjectGit::new(root.to_string_lossy().into_owned(), cx));
                 cx.new(|cx| FileEditor::new(path.to_string_lossy().into_owned(), project, cx))
             })
             .unwrap()
         });
+        // Nothing watches the checkout here: the shared model is told to read
+        // after each change made outside the editor.
+        let reread = |cx: &mut TestAppContext| {
+            project.update(cx, |project, cx| project.reload(cx));
+            cx.run_until_parked();
+        };
+        reread(cx);
         window
             .update(cx, |view, _, cx| view.set_visible(true, cx))
             .unwrap();
         let finish_analysis = |cx: &mut TestAppContext| {
             cx.run_until_parked();
-            cx.executor().advance_clock(Duration::from_millis(200));
+            cx.executor().advance_clock(ANALYSIS_DEBOUNCE);
             cx.run_until_parked();
         };
         finish_analysis(cx);
@@ -1380,7 +1530,7 @@ mod tests {
                 assert_eq!(input.editor_analysis().changes.len(), 1);
                 assert!(!input.editor_analysis().diagnostics.is_empty());
                 view.input.update(cx, |input, cx| {
-                    input.select_range(0..input.content.len(), cx);
+                    input.select_range(0..input.text().len(), cx);
                     input.replace_text_in_range(None, base, w, cx);
                 });
             })
@@ -1394,6 +1544,7 @@ mod tests {
             })
             .unwrap();
         git(&["add", "."]);
+        reread(cx);
         window
             .update(cx, |view, _, cx| view.refresh_git(cx))
             .unwrap();
@@ -1408,6 +1559,7 @@ mod tests {
             })
             .unwrap();
         std::fs::write(&path, "const value = 2;\n").unwrap();
+        reread(cx);
         window
             .update(cx, |view, _, cx| view.refresh_git(cx))
             .unwrap();
@@ -1422,7 +1574,140 @@ mod tests {
                 assert_eq!(view.input.read(cx).editor_analysis().changes.len(), 1);
             })
             .unwrap();
-        std::fs::remove_dir_all(root).unwrap();
+    }
+    fn temp_repo(name: &str) -> crate::shell::scratch_dir::ScratchDir {
+        let root = crate::shell::scratch_dir::ScratchDir::new(name);
+        let git = |args: &[&str]| run_git(&root, args);
+        git(&["init"]);
+        std::fs::write(root.join("a.txt"), "one\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "base"]);
+        std::fs::write(root.join("a.txt"), "two\n").unwrap();
+        root
+    }
+
+    #[gpui::test]
+    fn the_baseline_reads_what_is_staged_from_the_shared_index(cx: &mut TestAppContext) {
+        let root = temp_repo("editor-index");
+        let project = cx.new(|cx| ProjectGit::new(root.to_string_lossy().into_owned(), cx));
+        cx.run_until_parked();
+        // The checkout says the file is unstaged. The model is the only
+        // authority the editor asks, so what it says is what is shown.
+        project.update(cx, |project, _| {
+            let mut index = (**project.index.as_ref().unwrap()).clone();
+            index.files[0].staged = true;
+            index.files[0].unstaged = false;
+            project.index = Some(std::sync::Arc::new(index));
+        });
+        let view = cx.new(|cx| {
+            FileEditor::new(
+                root.join("a.txt").to_string_lossy().into_owned(),
+                project,
+                cx,
+            )
+        });
+        view.update(cx, |view, cx| view.set_visible(true, cx));
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert!(view.git_staged, "staged-only comes from the model's index");
+        });
+    }
+
+    #[gpui::test]
+    fn staging_a_change_while_the_model_shows_another_checkout_rereads_the_baseline(
+        cx: &mut TestAppContext,
+    ) {
+        let root = temp_repo("editor-stage-elsewhere");
+        let project = cx.new(|cx| ProjectGit::new(root.to_string_lossy().into_owned(), cx));
+        cx.run_until_parked();
+        let window = cx.update(|cx| {
+            let project = project.clone();
+            let path = root.join("a.txt").to_string_lossy().into_owned();
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|cx| FileEditor::new(path, project, cx))
+            })
+            .unwrap()
+        });
+        window
+            .update(cx, |view, _, cx| view.set_visible(true, cx))
+            .unwrap();
+        let settle = |cx: &mut TestAppContext| {
+            cx.run_until_parked();
+            cx.executor().advance_clock(ANALYSIS_DEBOUNCE);
+            cx.run_until_parked();
+        };
+        settle(cx);
+        // The active session moved to a folder with no checkout.
+        project.update(cx, |project, cx| project.set_project("~".into(), cx));
+        settle(cx);
+        window
+            .update(cx, |view, _, cx| {
+                assert_eq!(view.git_original.as_deref(), Some("one\n"));
+                assert!(!view.git_staged);
+                view.apply_change(true, cx);
+            })
+            .unwrap();
+        settle(cx);
+        window
+            .update(cx, |view, _, _| {
+                assert!(
+                    view.git_staged,
+                    "the baseline is reread although the model reads another checkout"
+                );
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn baseline_reads_do_not_pile_up(cx: &mut TestAppContext) {
+        let root = temp_repo("editor-pileup");
+        let project = cx.new(|cx| ProjectGit::new(root.to_string_lossy().into_owned(), cx));
+        cx.run_until_parked();
+        let view = cx.new(|cx| {
+            FileEditor::new(
+                root.join("a.txt").to_string_lossy().into_owned(),
+                project,
+                cx,
+            )
+        });
+        view.update(cx, |view, cx| view.set_visible(true, cx));
+        cx.run_until_parked();
+        let before = view.read_with(cx, |view, _| view.git_reads);
+        view.update(cx, |view, cx| {
+            for _ in 0..5 {
+                view.refresh_git(cx);
+            }
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(
+                view.git_reads - before,
+                2,
+                "one read under way and one more for everything asked meanwhile"
+            );
+            assert!(view.git_task.is_none() && !view.git_reread);
+        });
+    }
+
+    #[gpui::test]
+    fn the_editor_follows_the_shared_checkout_while_it_holds_the_file(cx: &mut TestAppContext) {
+        let git = cx.new(|cx| ProjectGit::new("/work/app".into(), cx));
+        let view =
+            cx.new(|cx| FileEditor::new_deferred("/work/app/sub/a.rs".into(), git.clone(), cx));
+        let root = |cx: &mut TestAppContext| view.read_with(cx, |view, cx| view.checkout_root(cx));
+        assert_eq!(root(cx), Some(PathBuf::from("/work/app")));
+        git.update(cx, |git, cx| git.set_project("/work/app/sub".into(), cx));
+        assert_eq!(
+            root(cx),
+            Some(PathBuf::from("/work/app/sub")),
+            "the references follow the root the breadcrumb shows"
+        );
+        git.update(cx, |git, cx| git.set_project("/elsewhere".into(), cx));
+        assert_eq!(
+            root(cx),
+            Some(PathBuf::from("/work/app")),
+            "a model that moved away leaves the file in the checkout it opened in"
+        );
     }
     #[test]
     fn file_links_resolve_relative_paths_and_line_locations() {
@@ -1442,16 +1727,19 @@ mod tests {
             file_location("/tmp/a.rs:0", "/project"),
             ("/tmp/a.rs".into(), Some((1, 1)))
         );
+        assert_eq!(
+            file_location("/tmp/a%20b.txt", "/project"),
+            ("/tmp/a%20b.txt".into(), None),
+            "only file URLs are percent-decoded"
+        );
     }
 
     #[gpui::test]
     fn remembered_preview_mode_keeps_focus_and_find_switches_to_source(cx: &mut TestAppContext) {
         for (extension, source_mode) in [("md", false), ("svg", false), ("md", true), ("svg", true)]
         {
-            let path = std::env::temp_dir().join(format!(
-                "monocode-preview-focus-{}.{extension}",
-                std::process::id()
-            ));
+            let scratch = crate::shell::scratch_dir::ScratchDir::new("preview-focus");
+            let path = scratch.join(format!("preview.{extension}"));
             std::fs::write(
                 &path,
                 if extension == "md" {
@@ -1463,10 +1751,11 @@ mod tests {
             .unwrap();
             let file = path.to_string_lossy().into_owned();
             let window = cx.update(|cx| {
-                let prefs = crate::settings::Preferences {
-                    file_view_mode: if source_mode { "source" } else { "preview" }.into(),
-                    ..Default::default()
-                };
+                let prefs =
+                    crate::settings::Preferences::from(monocode_core::prefs_schema::Preferences {
+                        file_view_mode: if source_mode { "source" } else { "preview" }.into(),
+                        ..Default::default()
+                    });
                 cx.set_global(prefs);
                 input::bind(cx);
                 bind(cx);
@@ -1510,13 +1799,13 @@ mod tests {
                     assert!(e.search.focus_handle(cx).is_focused(w));
                 })
                 .unwrap();
-            std::fs::remove_file(path).unwrap();
         }
     }
 
     #[gpui::test]
     fn editor_load_find_save_and_external_edits_preserve_the_draft(cx: &mut TestAppContext) {
-        let path = std::env::temp_dir().join(format!("monocode-editor-{}.rs", std::process::id()));
+        let scratch = crate::shell::scratch_dir::ScratchDir::new("editor");
+        let path = scratch.join("editor.rs");
         std::fs::write(&path, "fn hello() {}\r\n// hello 🙂\r\n").unwrap();
         let file = path.to_string_lossy().into_owned();
         let window = cx.update(|cx| {
@@ -1543,10 +1832,10 @@ mod tests {
         cx.run_until_parked();
         window
             .update(cx, |e, w, cx| {
-                assert!(e.document.is_some());
+                assert!(e.document().is_some());
                 assert!(!e.dirty);
                 assert_eq!(
-                    e.input.read(cx).content.as_ref(),
+                    e.input.read(cx).text().as_ref(),
                     "fn hello() {}\n// hello 🙂\n"
                 );
                 e.open_search(w, cx);
@@ -1591,7 +1880,7 @@ mod tests {
             .update(cx, |e, _, cx| {
                 assert!(e.disk_changed);
                 assert!(e.dirty);
-                assert!(e.input.read(cx).content.contains("draft"));
+                assert!(e.input.read(cx).text().contains("draft"));
                 e.save(cx);
             })
             .unwrap();
@@ -1599,7 +1888,7 @@ mod tests {
         window
             .update(cx, |e, _, _| {
                 assert!(e.dirty);
-                assert!(e.error.as_ref().unwrap().contains("changed on disk"));
+                assert!(e.notice.as_ref().unwrap().contains("changed on disk"));
             })
             .unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "external\n");
@@ -1607,12 +1896,74 @@ mod tests {
         window.update(cx, |e, _, cx| e.load(true, cx)).unwrap();
         cx.run_until_parked();
         window
-            .update(cx, |e, _, _| {
-                assert!(e.image.is_some());
+            .update(cx, |e, _, cx| {
+                assert!(e.media().is_some_and(|m| m.read(cx).is_image()));
                 assert!(!e.dirty);
-                assert!(e.document.is_none());
+                assert!(e.document().is_none());
             })
             .unwrap();
-        std::fs::remove_file(path).unwrap();
+    }
+
+    #[gpui::test]
+    fn an_external_change_reloads_once_edits_are_undone(cx: &mut TestAppContext) {
+        let scratch = crate::shell::scratch_dir::ScratchDir::new("editor-undo-reload");
+        let path = scratch.join("note.txt");
+        std::fs::write(&path, "original\n").unwrap();
+        let file = path.to_string_lossy().into_owned();
+        let window = cx.update(|cx| {
+            input::bind(cx);
+            bind(cx);
+            cx.open_window(Default::default(), |_, cx| {
+                let git = cx.new(|cx| ProjectGit::new(scratch.to_string_lossy().into_owned(), cx));
+                cx.new(|cx| FileEditor::new(file, git, cx))
+            })
+            .unwrap()
+        });
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+        window
+            .update(cx, |e, w, cx| {
+                assert_eq!(e.input.read(cx).text().as_ref(), "original\n");
+                e.input.update(cx, |i, cx| {
+                    i.replace_text_in_range(None, "draft ", w, cx);
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |e, _, _| {
+                assert!(e.dirty);
+            })
+            .unwrap();
+        std::fs::write(&path, "from agent\n").unwrap();
+        window.update(cx, |e, _, cx| e.load(false, cx)).unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |e, w, cx| {
+                assert!(e.disk_changed);
+                assert!(e.dirty);
+                assert_eq!(e.input.read(cx).text().as_ref(), "draft original\n");
+                // Undo the unsaved draft so the buffer matches the last loaded text again.
+                e.input.update(cx, |i, cx| {
+                    i.select_range(0..i.text().len(), cx);
+                    i.replace_text_in_range(None, "original\n", w, cx);
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |e, _, cx| {
+                assert!(!e.dirty);
+                e.load(false, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |e, _, cx| {
+                assert_eq!(e.input.read(cx).text().as_ref(), "from agent\n");
+                assert!(!e.disk_changed);
+                assert!(!e.dirty);
+            })
+            .unwrap();
     }
 }

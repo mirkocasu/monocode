@@ -2,7 +2,7 @@
 use super::DesktopPreferences;
 #[cfg(any(target_os = "macos", target_os = "linux", test))]
 use rusqlite::{types::ValueRef, Connection, OpenFlags};
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 use std::path::PathBuf;
 use std::{collections::BTreeMap, path::Path};
 
@@ -11,10 +11,13 @@ impl DesktopPreferences {
         #[cfg(target_os = "macos")]
         {
             let _ = data_dir;
-            crate::accounts::home()
+            crate::util::env::home()
                 .map(|home| {
                     Self::load_webkit(
-                        &home.join("Library/WebKit/com.monocode.desktop/WebsiteData/Default"),
+                        &home
+                            .join("Library/WebKit")
+                            .join(super::DESKTOP_BUNDLE_ID)
+                            .join("WebsiteData/Default"),
                     )
                 })
                 .unwrap_or_default()
@@ -121,18 +124,16 @@ impl DesktopPreferences {
                 values.insert(key, value);
             }
         }
-        Ok(Self {
-            available: !values.is_empty(),
-            values,
-        })
+        let available = !values.is_empty();
+        Ok(Self::new(values, available))
     }
 
-    #[cfg(any(windows, test))]
+    #[cfg(windows)]
     pub(super) fn load_webview2() -> Self {
         let Some(base) = std::env::var_os("LOCALAPPDATA") else {
             return Self::default();
         };
-        let root = PathBuf::from(base).join("com.monocode.desktop");
+        let root = PathBuf::from(base).join(super::DESKTOP_BUNDLE_ID);
         Self::load_webview2_from(&root)
     }
 
@@ -209,10 +210,8 @@ impl DesktopPreferences {
                 }
             }
         }
-        Ok(Self {
-            available: !values.is_empty(),
-            values,
-        })
+        let available = !values.is_empty();
+        Ok(Self::new(values, available))
     }
 }
 
@@ -426,7 +425,7 @@ mod tests {
         let loaded = DesktopPreferences::load_webkitgtk(root.path());
         assert_eq!(
             loaded.json("monocode.recentProjects"),
-            Some(serde_json::json!(projects))
+            Some(&serde_json::json!(projects))
         );
         loaded.apply_workspace(&mut workspace);
         assert_eq!(workspace["projects"].as_array().unwrap().len(), 8);
@@ -465,14 +464,6 @@ mod tests {
             decode_chromium_string(b"monocode.workspaceTheme").as_deref(),
             Some("monocode.workspaceTheme")
         );
-    }
-
-    #[test]
-    fn webview2_loader_is_quiet_without_an_edge_profile() {
-        let loaded = DesktopPreferences::load_webview2();
-        if !loaded.available {
-            assert!(loaded.values.is_empty());
-        }
     }
 
     fn assert_webview2_read_preserves_source(keep_open: bool) {

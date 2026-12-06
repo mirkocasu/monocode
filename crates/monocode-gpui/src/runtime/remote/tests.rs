@@ -1,5 +1,6 @@
 use super::*;
 use monocode_core::remote::{Connections, Machine};
+use monocode_core::transcript::Role as RowRole;
 use std::{
     io::{BufRead, BufReader, Write},
     net::TcpListener,
@@ -14,13 +15,13 @@ impl Directory {
     fn new() -> Self {
         let path = std::env::temp_dir().join(format!(
             "monocode-remote-runtime-{}",
-            monocode_core::mono::new_id()
+            monocode_core::util::ids::new_id()
         ));
         std::fs::create_dir_all(&path).unwrap();
         Self(path)
     }
     fn store(&self) -> Database {
-        Arc::new(Mutex::new(Store::open(&self.0.join("native.db")).unwrap()))
+        Database::new(Store::open(&self.0.join("native.db")).unwrap())
     }
 }
 impl Drop for Directory {
@@ -237,7 +238,7 @@ fn attachment_upload_is_bounded_journaled_and_retries_the_same_uuid() {
     let store = dir.store();
     let mut binding = binding(&store);
     let file = dir.0.join("image.png");
-    std::fs::write(&file, vec![b'x'; ATTACHMENT_CHUNK_BYTES + 13]).unwrap();
+    std::fs::write(&file, vec![b'x'; HOST_ATTACHMENT_CHUNK_BYTES + 13]).unwrap();
     let (references, uploads) = prepare_attachments(std::slice::from_ref(&file), "send").unwrap();
     let id = references[0]["id"].as_str().unwrap().to_owned();
     assert_eq!(id.len(), 36);
@@ -262,7 +263,7 @@ fn attachment_upload_is_bounded_journaled_and_retries_the_same_uuid() {
             .unwrap();
         assert_eq!(params["id"], durable.uploads[0].id);
         let data = STANDARD.decode(params["data"].as_str().unwrap()).unwrap();
-        assert!(data.len() <= ATTACHMENT_CHUNK_BYTES);
+        assert!(data.len() <= HOST_ATTACHMENT_CHUNK_BYTES);
         let offset = params["offset"].as_u64().unwrap() as usize;
         let mut bytes = received.lock().unwrap();
         if offset == bytes.len() {
@@ -285,11 +286,14 @@ fn attachment_upload_is_bounded_journaled_and_retries_the_same_uuid() {
         .unwrap();
     upload_pending(&host.client, &host.machine.id, &store, &mut restored).unwrap();
     assert!(restored.uploads.is_empty());
-    assert_eq!(bytes.lock().unwrap().len(), ATTACHMENT_CHUNK_BYTES + 13);
+    assert_eq!(
+        bytes.lock().unwrap().len(),
+        HOST_ATTACHMENT_CHUNK_BYTES + 13
+    );
     let huge = dir.0.join("huge.bin");
     std::fs::File::create(&huge)
         .unwrap()
-        .set_len(MAX_ATTACHMENT_BYTES + 1)
+        .set_len(HOST_ATTACHMENT_BYTES as u64 + 1)
         .unwrap();
     assert!(prepare_attachments(&[huge], "too-big").is_err());
     assert!(prepare_attachments(&vec![file; 21], "too-many").is_err());
@@ -359,7 +363,7 @@ fn attaching_never_replays_pending_sends_or_stops_a_run_when_receiver_closes() {
     });
     let (tx, rx) = async_channel::unbounded();
     let (_controls_tx, controls) = std::sync::mpsc::channel();
-    let settings = Settings {
+    let turn = TurnRequest {
         remote_action: Some(json!({"type":"attach"})),
         ..Default::default()
     };
@@ -371,7 +375,8 @@ fn attaching_never_replays_pending_sends_or_stops_a_run_when_receiver_closes() {
             client,
             summary,
             String::new(),
-            settings,
+            Settings::default(),
+            turn,
             controls,
             worker_store,
             Arc::new(AtomicBool::new(false)),
@@ -379,7 +384,7 @@ fn attaching_never_replays_pending_sends_or_stops_a_run_when_receiver_closes() {
         )
     });
     let next = receive(&rx);
-    assert!(!next.finished);
+    assert!(!next.finished());
     assert_eq!(next.rows[0].text, "Original message");
     drop(rx);
     worker.join().unwrap();
@@ -427,7 +432,7 @@ fn explicit_stop_is_journaled_once_for_the_observed_run() {
     });
     let (tx, rx) = async_channel::unbounded();
     let (_controls_tx, controls) = std::sync::mpsc::channel();
-    let settings = Settings {
+    let turn = TurnRequest {
         remote_action: Some(json!({"type":"attach"})),
         ..Default::default()
     };
@@ -438,7 +443,8 @@ fn explicit_stop_is_journaled_once_for_the_observed_run() {
             client,
             summary,
             String::new(),
-            settings,
+            Settings::default(),
+            turn,
             controls,
             store,
             Arc::new(AtomicBool::new(true)),
@@ -446,7 +452,7 @@ fn explicit_stop_is_journaled_once_for_the_observed_run() {
         )
     });
     loop {
-        if receive(&rx).finished {
+        if receive(&rx).finished() {
             break;
         }
     }
@@ -609,10 +615,13 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
     let settings = Settings {
         model: Some("codex:fixture-model".into()),
         effort: Some("high".into()),
+        ..Default::default()
+    };
+    let attachments = TurnRequest {
         attachments: vec![attachment],
         ..Default::default()
     };
-    let run_action = |settings: Settings, text: &str| {
+    let run_action = |settings: Settings, turn: TurnRequest, text: &str| {
         let (tx, rx) = async_channel::unbounded();
         let (_controls_tx, controls) = std::sync::mpsc::channel();
         let worker_client = client.clone();
@@ -625,6 +634,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
                 worker_summary,
                 text,
                 settings,
+                turn,
                 controls,
                 worker_store,
                 Arc::new(AtomicBool::new(false)),
@@ -633,11 +643,12 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
         });
         let mut rows = Vec::new();
         loop {
-            let update = receive(&rx);
+            let mut update = receive(&rx);
+            let finished = update.finished();
             if !update.rows.is_empty() {
-                rows = update.rows;
+                rows = std::mem::take(&mut update.rows);
             }
-            if update.finished {
+            if finished {
                 assert_eq!(update.status, "Ready");
                 break;
             }
@@ -645,10 +656,11 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
         worker.join().unwrap();
         rows
     };
-    let rows = run_action(settings, "Hello fixture");
+    let rows = run_action(settings, attachments, "Hello fixture");
     assert!(
         rows.iter()
-            .any(|row| row.role == "assistant" && row.text.contains("Native fixture completed"))
+            .any(|row| row.role == RowRole::Assistant
+                && row.text.contains("Native fixture completed"))
     );
     let binding = locked(&store)
         .unwrap()
@@ -657,7 +669,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
         .unwrap();
     assert!(binding.outbox.is_empty() && binding.uploads.is_empty());
     let session_id = binding.session_id.as_deref().unwrap();
-    let snapshot = client.load_session(&machine.id, session_id, None).unwrap();
+    let snapshot = client.load_session(&machine.id, session_id).unwrap();
     assert_eq!(
         snapshot["session"]["modelSettings"]["reasoningEffort"],
         "high"
@@ -674,11 +686,14 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
     );
     let draft = Settings {
         model: Some("codex:fixture-model".into()),
+        ..Default::default()
+    };
+    let keep = TurnRequest {
         remote_action: Some(json!({"type":"draft"})),
         ..Default::default()
     };
-    run_action(draft, "Keep this draft");
-    let snapshot = client.load_session(&machine.id, session_id, None).unwrap();
+    run_action(draft, keep, "Keep this draft");
+    let snapshot = client.load_session(&machine.id, session_id).unwrap();
     let draft = snapshot["session"]["blocks"]
         .as_array()
         .unwrap()
@@ -687,11 +702,14 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
         .unwrap();
     let remove = Settings {
         model: Some("codex:fixture-model".into()),
+        ..Default::default()
+    };
+    let removal = TurnRequest {
         remote_action: Some(json!({"type":"removeDraft","draftBlockId":draft["id"]})),
         ..Default::default()
     };
-    run_action(remove, "");
-    let snapshot = client.load_session(&machine.id, session_id, None).unwrap();
+    run_action(remove, removal, "");
+    let snapshot = client.load_session(&machine.id, session_id).unwrap();
     assert!(
         !snapshot["session"]["blocks"]
             .as_array()
@@ -746,7 +764,8 @@ fn ambiguous_legacy_requests_block_direct_send_and_retry_before_transport() {
             client.clone(),
             binding.summary.clone(),
             "new message".into(),
-            Settings {
+            Settings::default(),
+            TurnRequest {
                 remote_action: Some(json!({"type":action})),
                 ..Default::default()
             },
@@ -756,7 +775,7 @@ fn ambiguous_legacy_requests_block_direct_send_and_retry_before_transport() {
             tx,
         );
         let result = receive(&rx);
-        assert!(result.finished);
+        assert!(result.finished());
         assert_eq!(result.status, "Recover the original request");
         assert_eq!(
             locked(&store)
@@ -819,7 +838,7 @@ fn observer_reports_a_host_title_change_once_and_never_writes_it_back() {
     });
     let (tx, rx) = async_channel::unbounded();
     let (_controls_tx, controls) = std::sync::mpsc::channel();
-    let settings = Settings {
+    let turn = TurnRequest {
         remote_action: Some(json!({"type":"attach"})),
         ..Default::default()
     };
@@ -831,7 +850,8 @@ fn observer_reports_a_host_title_change_once_and_never_writes_it_back() {
             client,
             summary,
             String::new(),
-            settings,
+            Settings::default(),
+            turn,
             controls,
             saved,
             Arc::new(AtomicBool::new(false)),
@@ -842,7 +862,7 @@ fn observer_reports_a_host_title_change_once_and_never_writes_it_back() {
     loop {
         let next = receive(&rx);
         titles.push(next.title.clone());
-        if next.finished {
+        if next.finished() {
             break;
         }
     }
@@ -869,4 +889,261 @@ fn observer_reports_a_host_title_change_once_and_never_writes_it_back() {
             .title,
         "Named by the host"
     );
+}
+
+fn observe(
+    host: &Host,
+    store: &Database,
+    summary: monocode_core::store::Session,
+    turn: TurnRequest,
+    cancel: bool,
+) -> Vec<Update> {
+    let (tx, rx) = async_channel::unbounded();
+    let (_controls_tx, controls) = std::sync::mpsc::channel();
+    let client = host.client.clone();
+    let worker_store = store.clone();
+    let worker = thread::spawn(move || {
+        run_with_client(
+            client,
+            summary,
+            String::new(),
+            Settings::default(),
+            turn,
+            controls,
+            worker_store,
+            Arc::new(AtomicBool::new(cancel)),
+            tx,
+        )
+    });
+    let mut updates = Vec::new();
+    loop {
+        let next = receive(&rx);
+        let finished = next.finished();
+        updates.push(next);
+        if finished {
+            break;
+        }
+    }
+    worker.join().unwrap();
+    updates
+}
+fn attach() -> TurnRequest {
+    TurnRequest {
+        remote_action: Some(json!({"type":"attach"})),
+        ..Default::default()
+    }
+}
+fn bound_session(store: &Database) -> RemoteSession {
+    let mut bound = binding(store);
+    bound.session_id = Some("host-session".into());
+    journal(store, &bound).unwrap();
+    bound
+}
+fn with_blocks(mut value: Value, blocks: usize) -> Value {
+    value["session"]["blocks"] = json!(
+        (0..blocks)
+            .map(|ix| json!({"id":format!("u{ix}"),"role":"user","text":format!("Message {ix}")}))
+            .collect::<Vec<_>>()
+    );
+    value
+}
+
+#[test]
+fn polls_that_find_the_same_revision_publish_and_store_nothing() {
+    let dir = Directory::new();
+    let store = dir.store();
+    let bound = bound_session(&store);
+    let mut polls = 0;
+    let host = Host::new(move |_| {
+        polls += 1;
+        // Three polls of one running revision, then the turn ends.
+        Some(if polls < 4 {
+            json!({"kind":"snapshot","value":snapshot("running",1)})
+        } else {
+            json!({"kind":"snapshot","value":snapshot("idle",2)})
+        })
+    });
+    let updates = observe(&host, &store, bound.summary.clone(), attach(), false);
+    assert_eq!(
+        updates
+            .iter()
+            .map(|u| u.status.as_str())
+            .collect::<Vec<_>>(),
+        ["Working…", "Ready"],
+        "the quiet polls told the view nothing"
+    );
+}
+
+#[test]
+fn a_run_the_host_has_accepted_but_not_started_is_waited_for() {
+    let dir = Directory::new();
+    let store = dir.store();
+    let mut bound = bound_session(&store);
+    bound
+        .outbox
+        .push(json!({"type":"send","commandId":"queued","sessionId":"host-session","text":"go"}));
+    journal(&store, &bound).unwrap();
+    let mut polls = 0;
+    let host = Host::new(move |request| {
+        if request["method"] == "commands.dispatch" {
+            let command = &request["params"];
+            return Some(
+                json!({"commandId":command["commandId"],"sessionId":"host-session","revision":2}),
+            );
+        }
+        polls += 1;
+        // The host still shows the revision from before the command.
+        Some(match polls {
+            1 | 2 => json!({"kind":"snapshot","value":snapshot("idle",1)}),
+            3 => json!({"kind":"snapshot","value":snapshot("running",2)}),
+            _ => json!({"kind":"snapshot","value":snapshot("idle",3)}),
+        })
+    });
+    let turn = TurnRequest {
+        remote_action: Some(json!({"type":"retry"})),
+        ..Default::default()
+    };
+    let updates = observe(&host, &store, bound.summary.clone(), turn, false);
+    let finished = updates.iter().position(Update::finished).unwrap();
+    assert_eq!(finished, updates.len() - 1);
+    assert!(
+        updates[..finished].iter().all(|u| u.status == "Working…"),
+        "the turn was reported over before the run began"
+    );
+    assert!(updates.len() >= 4, "{} updates", updates.len());
+}
+
+fn host_that_accepts_but_never_starts(store: &Database) -> (Host, monocode_core::store::Session) {
+    let mut bound = bound_session(store);
+    bound
+        .outbox
+        .push(json!({"type":"send","commandId":"queued","sessionId":"host-session","text":"go"}));
+    journal(store, &bound).unwrap();
+    let host = Host::new(move |request| {
+        if request["method"] == "commands.dispatch" {
+            let command = &request["params"];
+            return Some(
+                json!({"commandId":command["commandId"],"sessionId":"host-session","revision":2}),
+            );
+        }
+        Some(json!({"kind":"snapshot","value":snapshot("idle",1)}))
+    });
+    (host, bound.summary)
+}
+
+#[test]
+fn stop_before_an_accepted_run_starts_ends_the_turn() {
+    let dir = Directory::new();
+    let store = dir.store();
+    let (host, summary) = host_that_accepts_but_never_starts(&store);
+    let (tx, rx) = async_channel::unbounded();
+    let (_controls_tx, controls) = std::sync::mpsc::channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let client = host.client.clone();
+    let worker_store = store.clone();
+    let worker_cancel = cancel.clone();
+    let worker = thread::spawn(move || {
+        run_with_client(
+            client,
+            summary,
+            String::new(),
+            Settings::default(),
+            TurnRequest {
+                remote_action: Some(json!({"type":"retry"})),
+                ..Default::default()
+            },
+            controls,
+            worker_store,
+            worker_cancel,
+            tx,
+        )
+    });
+    let first = receive(&rx);
+    assert!(!first.finished());
+    cancel.store(true, Ordering::Relaxed);
+    let mut last = first;
+    while !last.finished() {
+        last = receive(&rx);
+    }
+    assert_eq!(last.status, "Ready");
+    worker.join().unwrap();
+}
+
+#[test]
+fn a_run_that_never_starts_ends_the_turn_after_the_wait() {
+    let dir = Directory::new();
+    let store = dir.store();
+    let (host, summary) = host_that_accepts_but_never_starts(&store);
+    let turn = TurnRequest {
+        remote_action: Some(json!({"type":"retry"})),
+        ..Default::default()
+    };
+    let updates = observe(&host, &store, summary, turn, false);
+    assert_eq!(updates.last().unwrap().status, "Ready");
+}
+
+#[test]
+fn rows_the_host_removes_during_a_run_are_dropped_from_the_view() {
+    let dir = Directory::new();
+    let store = dir.store();
+    let bound = bound_session(&store);
+    let mut polls = 0;
+    let host = Host::new(move |_| {
+        polls += 1;
+        let value = match polls {
+            1 => with_blocks(snapshot("running", 1), 3),
+            2 => with_blocks(snapshot("running", 2), 2),
+            _ => with_blocks(snapshot("idle", 3), 2),
+        };
+        Some(json!({"kind":"snapshot","value":value}))
+    });
+    let updates = observe(&host, &store, bound.summary.clone(), attach(), false);
+    let shown = |blocks| {
+        monocode_core::store::Store::project_remote_snapshot(
+            &with_blocks(snapshot("idle", 1), blocks),
+            "env",
+            Some("host-session"),
+        )
+        .unwrap()
+        .0
+        .rows
+        .len()
+    };
+    let (before, after) = (shown(3), shown(2));
+    assert!(after < before);
+    assert_eq!(updates[0].truncate, None);
+    assert_eq!(updates[0].rows.len(), before);
+    assert_eq!(updates[1].truncate, Some(after));
+    assert!(updates[2..].iter().all(|u| u.truncate.is_none()));
+}
+
+#[test]
+fn attachments_from_one_remote_conversation_load_it_once() {
+    let mut value = snapshot("idle", 1);
+    value["session"]["blocks"][0]["attachments"] = json!([
+        {"id":"a1","name":"a.png","size":3,"mimeType":"image/png","kind":"image"},
+        {"id":"a2","name":"b.png","size":4,"mimeType":"image/png","kind":"image"},
+    ]);
+    let mut qualified = value.clone();
+    monocode_core::remote::attachments::qualify_snapshot(&mut qualified, "env", "host-session");
+    let sources: Vec<PathBuf> = (0..2)
+        .map(|ix| {
+            PathBuf::from(
+                qualified["session"]["blocks"][0]["attachments"][ix]["path"]
+                    .as_str()
+                    .unwrap(),
+            )
+        })
+        .collect();
+    let loads = Arc::new(AtomicUsize::new(0));
+    let counted = loads.clone();
+    let host = Host::new(move |_| {
+        counted.fetch_add(1, Ordering::Relaxed);
+        Some(json!({"kind":"snapshot","value":value}))
+    });
+    let (references, uploads) =
+        prepare_for_session(&host.client, &host.machine.id, "env", &sources, "send").unwrap();
+    assert_eq!(references.len(), 2);
+    assert!(uploads.is_empty(), "the host already has both");
+    assert_eq!(loads.load(Ordering::Relaxed), 1);
 }

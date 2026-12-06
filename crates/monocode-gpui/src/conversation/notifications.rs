@@ -1,21 +1,24 @@
 //! Read-only notification snapshots and request-specific approval actions.
 
-use super::*;
+use super::{Conversation, SessionChanged};
 use crate::notifications::approvals::{InputKind, PendingInput};
+use gpui::{Context, Focusable, Window};
+use monocode_core::agent::{Control, Decision};
 
 impl Conversation {
     pub(crate) fn notification_was_cancelled(&self) -> bool {
-        self.notification_cancelled
+        self.turn.notification_cancelled()
     }
     pub(crate) fn pending_notification_inputs(&self, cx: &gpui::App) -> Vec<PendingInput> {
-        self.approvals
+        self.turn
+            .approvals()
             .iter()
             .map(|approval| PendingInput {
                 request_id: approval.id.clone(),
                 kind: InputKind::Approval,
                 label: approval.title.clone(),
             })
-            .chain(self.questions.iter().map(|(card, _)| {
+            .chain(self.turn.questions().iter().map(|(card, _)| {
                 let question = card.read(cx);
                 PendingInput {
                     request_id: question.id().to_owned(),
@@ -28,7 +31,7 @@ impl Conversation {
 
     /// The host also checks the active tab and pane before suppressing a notice.
     pub(crate) fn composer_focused(&self, window: &Window, cx: &gpui::App) -> bool {
-        self.input.focus_handle(cx).is_focused(window)
+        self.composer.input().focus_handle(cx).is_focused(window)
     }
 
     pub(crate) fn notification_reply_body(&self, cx: &gpui::App) -> String {
@@ -45,7 +48,8 @@ impl Conversation {
         cx: &mut Context<Self>,
     ) -> bool {
         let Some(index) = self
-            .approvals
+            .turn
+            .approvals()
             .iter()
             .position(|approval| approval.id == request_id)
         else {
@@ -54,12 +58,14 @@ impl Conversation {
         if !matches!(
             decision,
             Decision::Allow | Decision::Session | Decision::Deny
-        ) || (matches!(decision, Decision::Session) && !self.approvals[index].can_remember)
+        ) || (matches!(decision, Decision::Session)
+            && !self.turn.approvals()[index].can_remember)
         {
             return false;
         }
-        let Some(controls) = &self.controls else {
-            self.status = "The provider is no longer waiting for this approval".into();
+        let Some(controls) = self.turn.controls() else {
+            self.turn
+                .set_status("The provider is no longer waiting for this approval");
             cx.notify();
             return false;
         };
@@ -70,22 +76,27 @@ impl Conversation {
             })
             .is_err()
         {
-            self.status = "The provider is no longer waiting for this approval".into();
+            self.turn
+                .set_status("The provider is no longer waiting for this approval");
             cx.notify();
             return false;
         }
-        self.approvals.remove(index);
-        self.status = if !self.approvals.is_empty() {
-            "Waiting for approval"
-        } else if !self.questions.is_empty() {
-            "Waiting for your answer"
-        } else {
-            "Working…"
-        }
-        .into();
+        self.turn.remove_approval(index);
+        self.turn.set_status(self.turn_status());
         // Request-level observers need an update even if another request remains.
-        cx.emit(SessionChanged);
+        cx.emit(SessionChanged::Marks);
         cx.notify();
         true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn push_approval_for_test(
+        &mut self,
+        approval: monocode_core::agent::Approval,
+        cx: &mut Context<Self>,
+    ) {
+        self.turn.push_approval(approval);
+        cx.emit(SessionChanged::Marks);
+        cx.notify();
     }
 }

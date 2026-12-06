@@ -75,19 +75,35 @@ static COMMIT_LINE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?m)^\[[^\]\n]* ([0-9a-f]{7,40})\] ").unwrap());
 static GH_PR: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?:^|[\s;&|(])gh\s+pr\s+(create|merge|review)\b").unwrap());
-static PR_URL: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/(\d+)").unwrap()
-});
 /// How `gh` names a pull request in its confirmations: `owner/repo#123`.
 static PR_NAME: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\b([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)\b").unwrap());
 
 /// The pull request a URL or `gh` confirmation in `text` names.
 fn pull_request(text: &str) -> Option<String> {
-    PR_URL
-        .captures(text)
-        .or_else(|| PR_NAME.captures(text))
-        .map(|c| format!("{}#{}", &c[1], &c[2]))
+    text.match_indices("github.com/")
+        .find_map(|(start, host)| {
+            crate::user_links::github_work_item_path(&text[start + host.len()..])
+                .filter(|link| link.kind == "pr")
+                .map(|link| format!("{}#{}", link.repo, link.number))
+        })
+        .or_else(|| {
+            PR_NAME
+                .captures(text)
+                .map(|c| format!("{}#{}", &c[1], &c[2]))
+        })
+}
+
+/// What a saved tool call must mention for `found` to possibly find a
+/// contribution in it: `git ... commit`, `gh pr ...` and GitHub's own tools,
+/// whose names are lowercased before they are compared. A backfill uses these
+/// to skip history without parsing it, so everything `found` detects must
+/// stay covered.
+pub const MENTIONS: [&str; 6] = ["commit", "gh pr", "github", "GitHub", "Github", "GITHUB"];
+
+/// Whether a saved tool call's text mentions one of `MENTIONS`.
+pub fn may_contribute(text: &str) -> bool {
+    MENTIONS.iter().any(|needle| text.contains(needle))
 }
 
 /// The contributions a finished tool call made. Only successful calls whose
@@ -305,29 +321,23 @@ pub fn resolve(found: &Found, session: i64, cwd: &Path, at: u64) -> Contribution
 }
 
 /// When a pull request named `owner/repo#123` merged, if it has (Unix ms).
-/// Asks GitHub through `gh`, so it is for background checks only.
-pub fn merged_at(pull_request: &str) -> Result<Option<u64>, String> {
+/// Asks GitHub through `gh`.
+pub fn merged_at_blocking(pull_request: &str) -> Result<Option<u64>, String> {
     let (repo, number) = pull_request.split_once('#').ok_or("Not a pull request")?;
-    let binary = crate::scm::shell::resolve_gui_binary("gh").ok_or("GitHub CLI not found")?;
-    let mut cmd = std::process::Command::new(binary);
-    cmd.args([
-        "pr",
-        "view",
-        number,
-        "--repo",
-        repo,
-        "--json",
-        "state,mergedAt",
-    ])
-    .env("GH_PROMPT_DISABLED", "1");
-    crate::scm::shell::apply_gui_env(&mut cmd);
-    crate::process::configure_child(&mut cmd);
-    let output = cmd.output().map_err(|e| e.to_string())?;
-    if !output.status.success() {
-        return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
-    }
-    let value: serde_json::Value =
-        serde_json::from_slice(&output.stdout).map_err(|e| e.to_string())?;
+    let root = crate::util::env::home().unwrap_or_else(std::env::temp_dir);
+    let output = crate::util::gh::gh(&root)
+        .map_err(|_| "GitHub CLI not found")?
+        .args([
+            "pr",
+            "view",
+            number,
+            "--repo",
+            repo,
+            "--json",
+            "state,mergedAt",
+        ])
+        .run()?;
+    let value: serde_json::Value = serde_json::from_str(&output).map_err(|e| e.to_string())?;
     if value["state"] != "MERGED" {
         return Ok(None);
     }
@@ -373,6 +383,50 @@ mod tests {
         assert!(run("git commit --amend --no-edit", "[main 9e8d7c6] Fix")[0].amend);
         assert!(run("git commit -m x", "nothing to commit, working tree clean").is_empty());
         assert!(run("git status", "[main 3f2a91c] Fix login").is_empty());
+    }
+
+    #[test]
+    fn everything_found_is_covered_by_the_backfill_prefilter() {
+        let commit = "[main 3f2a91c] Fix login";
+        let pr = "https://github.com/acme/app/pull/42\n";
+        let mut calls = Vec::new();
+        for (command, output) in [
+            ("git commit -m x", commit),
+            ("git -c core.hooksPath=x commit -m x", commit),
+            ("git -C repo commit -m x", commit),
+            ("cd repo && git -ccore.hooksPath=x commit -m x", commit),
+            ("gh pr create --fill", pr),
+            ("gh pr merge 42", "merged pull request acme/app#42"),
+            (
+                "gh pr review 42 --approve",
+                "Approved pull request acme/app#42",
+            ),
+        ] {
+            let mut tool = ToolCall::new("call-1", "Bash");
+            tool.input = serde_json::json!({ "command": command }).to_string();
+            tool.output = output.into();
+            tool.state = ToolState::Completed;
+            calls.push(tool);
+        }
+        for name in [
+            "mcp__github__add_review_to_pr",
+            "mcp__GitHub__create_pull_request",
+            "mcp__codex_apps__github_add_review_to_pr",
+            "github_merge_pull_request",
+        ] {
+            let mut tool = ToolCall::new("call-2", name);
+            tool.input = serde_json::json!({"owner":"acme","repo":"app","pull_number":7,"pr_number":7,"repo_full_name":"acme/app"}).to_string();
+            tool.state = ToolState::Completed;
+            calls.push(tool);
+        }
+        for tool in calls {
+            assert!(!found(&tool).is_empty(), "{}: nothing found", tool.input);
+            let saved = serde_json::to_string(&tool).unwrap();
+            assert!(may_contribute(&saved), "{saved}");
+        }
+        assert!(!may_contribute(
+            r#"{"name":"Bash","input":"{\"command\":\"ls\"}"}"#
+        ));
     }
 
     #[test]
@@ -507,7 +561,7 @@ mod tests {
         ] {
             let mut tool = ToolCall::new("commit-1", "exec_command");
             tool.input = input.to_string();
-            tool.output = output.clone();
+            tool.output = output.clone().into();
             tool.state = ToolState::Completed;
             let commits = found(&tool);
             assert_eq!(commits.len(), 1, "{input}");
@@ -556,6 +610,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let git = |args: &[&str]| crate::git::git(dir.path(), args).unwrap();
         git(&["init", "-q"]);
+        git(&["config", "commit.gpgsign", "false"]);
         git(&["config", "user.email", "mono@example.com"]);
         git(&["config", "user.name", "Mono"]);
         std::fs::write(dir.path().join("a.txt"), "one\ntwo\n").unwrap();

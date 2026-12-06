@@ -1,4 +1,5 @@
-//! Native Markdown model for AgentMarkdown's Streamdown elements.
+//! The Markdown model of a message: blocks and inline runs parsed from text,
+//! repaired while it streams.
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use std::{iter::Peekable, ops::Range, sync::Arc};
 
@@ -78,220 +79,271 @@ pub(crate) struct BlockTree {
 pub(crate) struct MarkdownParser {
     source: String,
     tree: BlockTree,
-    display: Vec<(Arc<TopBlock>, BlockTree)>,
-    full_display: Option<DisplayCache>,
-    display_full: bool,
+    /// The source holds a reference definition, which can change links
+    /// anywhere in it, so every change reparses it whole.
+    definitions: bool,
+    display: Option<Display>,
     display_dirty: bool,
-    full_only: bool,
+    summary: std::sync::OnceLock<String>,
     #[cfg(test)]
     parsed_bytes: usize,
+    #[cfg(test)]
+    mended_bytes: usize,
 }
 impl MarkdownParser {
-    pub fn new() -> Self {
-        Self::default()
-    }
     pub fn set_text(&mut self, text: &str) {
         if self.source == text {
             return;
         }
         let append = text.starts_with(&self.source);
         self.display_dirty = true;
-        // The display mender treats raw HTML as prose and can observe fence
-        // markers that the canonical parser hides inside HTML. Preserve that
-        // whole-source context instead of repairing those blocks separately.
-        self.display_full = if append {
-            self.display_full || text[self.source.len()..].contains(['<', '`'])
-        } else {
-            text.contains(['<', '`'])
-        };
-        // Reference definitions can change links anywhere in the document.
-        // Check the new bytes (including a split `]:`) and use a full parse
-        // for that uncommon case, including definitions inside containers.
-        self.full_only = if append {
-            self.full_only
-                || text.as_bytes()[self.source.len().saturating_sub(1)..]
-                    .windows(2)
-                    .any(|pair| pair == b"]:")
-        } else {
-            text.contains("]:")
-        };
-        let mut boundary = 0;
-        if append && !self.full_only && self.tree.blocks.len() > 2 {
-            // Keep two trailing blocks reparsable: an append can turn a
-            // paragraph into a table/heading or merge it into a loose list.
-            let n = self.tree.blocks.len();
-            boundary = self.tree.blocks[n - 2].range.start;
-            let previous = self.tree.blocks[n - 3].range.start;
-            let between = &text[previous..boundary];
-            if matches!(
-                self.tree.blocks[n - 3].block,
-                Block::List { .. } | Block::BlockQuote { .. }
-            ) && between[between.trim_end().len()..].matches('\n').count() < 2
-            {
-                boundary = previous;
-            }
-            boundary = text[..boundary].rfind('\n').map_or(0, |at| at + 1);
+        self.summary = Default::default();
+        if !append {
+            self.display = None;
+            self.source.clear();
+            self.tree = BlockTree::default();
+            self.definitions = false;
         }
-        self.source
-            .truncate(if append { self.source.len() } else { 0 });
         self.source.push_str(&text[self.source.len()..]);
+        let boundary = if self.definitions {
+            0
+        } else {
+            reparse_boundary(&self.tree, &self.source)
+        };
+        self.reparse(boundary);
+    }
+    fn reparse(&mut self, boundary: usize) {
         #[cfg(test)]
         {
-            self.parsed_bytes += text.len() - boundary;
+            self.parsed_bytes += self.source.len() - boundary;
         }
+        let (blocks, definitions) = parse_at(&self.source[boundary..], boundary, false);
+        if definitions && !self.definitions && boundary > 0 {
+            self.definitions = true;
+            return self.reparse(0);
+        }
+        self.definitions |= definitions;
         self.tree.blocks.retain(|block| block.range.end <= boundary);
-        self.tree
-            .blocks
-            .extend(parse_at(&text[boundary..], boundary, false).blocks);
-        // Display repairs flush at blank lines, not Markdown block borders.
-        // Adjacent blocks may therefore share one synthetic closer.
-        self.display_full |= self.tree.blocks.windows(2).any(|pair| {
-            let between = &text[pair[0].range.start..pair[1].range.start];
-            between[between.trim_end().len()..].matches('\n').count() < 2
-        });
-        self.display.truncate(
-            self.tree
-                .blocks
-                .iter()
-                .zip(&self.display)
-                .take_while(|(block, (old, _))| Arc::ptr_eq(block, old))
-                .count(),
-        );
+        self.tree.blocks.extend(blocks.blocks);
     }
     pub fn tree(&self) -> &BlockTree {
         &self.tree
     }
+    /// What `summarize` makes of the tree, kept until the text changes.
+    pub fn summary(&self, summarize: impl FnOnce(&BlockTree) -> String) -> &str {
+        self.summary.get_or_init(|| summarize(&self.tree))
+    }
+    /// The tree of `mend_stream(source)`: unfinished Markdown closed for
+    /// display while it streams. Only the source since the last settled line
+    /// is repaired again, and only the blocks that repair touches are parsed.
     pub fn display_tree(&mut self) -> BlockTree {
-        if self.full_only || self.display_full {
-            if !self.display_dirty {
-                return self
-                    .full_display
-                    .as_ref()
-                    .map_or_else(|| self.tree.clone(), |display| display.tree.clone());
-            }
-            self.display_dirty = false;
-            self.display = Vec::new();
-            let repaired = mend_stream(&self.source);
-            if repaired == self.source {
-                self.full_display = None;
-                return self.tree.clone();
-            }
-            let display = self.full_display.get_or_insert_with(|| DisplayCache {
-                source: self.source.clone(),
-                tree: self.tree.clone(),
-            });
-            display.set_text(repaired);
-            // Unrepaired prefix blocks share canonical storage, including on
-            // the next commit when its closing marker has finally arrived.
-            for (display, canonical) in display.tree.blocks.iter_mut().zip(&self.tree.blocks) {
-                if !Arc::ptr_eq(display, canonical) && display == canonical {
-                    *display = canonical.clone();
-                }
-            }
+        let display = self.display.get_or_insert_with(Display::default);
+        if !std::mem::take(&mut self.display_dirty) {
             return display.tree.clone();
         }
-        self.full_display = None;
-        for (index, block) in self.tree.blocks.iter().enumerate().skip(self.display.len()) {
-            let end = self
+        #[cfg(test)]
+        {
+            self.mended_bytes += self.source.len() - display.mend.source;
+        }
+        let settled = display.mend.text.len();
+        let tail = display.mend.advance(&self.source);
+        let clean = display.mend.clean && tail == self.source[display.mend.source..];
+        // The settled text only grows, so the old and new repairs share at
+        // least its old length.
+        let mut common = settled;
+        let rest = display.mend.text[settled..].bytes().chain(tail.bytes());
+        common += rest
+            .zip(display.tail.bytes())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let unchanged = common == display.mend.text.len() + tail.len()
+            && common == settled + display.tail.len()
+            && !display.tree.blocks.is_empty();
+        display.tail = tail;
+        if clean {
+            display.tree = self.tree.clone();
+            display.definitions |= self.definitions;
+        } else if !unchanged {
+            let (settled, tail) = (display.mend.text.as_str(), display.tail.as_str());
+            let boundary = if display.definitions {
+                0
+            } else {
+                display_boundary(&display.tree, settled, tail, common)
+            };
+            let from = |at: usize| {
+                let mut text = settled.get(at..).unwrap_or_default().to_owned();
+                text.push_str(&tail[at.saturating_sub(settled.len())..]);
+                text
+            };
+            let text = from(boundary);
+            #[cfg(test)]
+            {
+                self.parsed_bytes += text.len();
+            }
+            let (mut blocks, definitions) = parse_at(&text, boundary, false);
+            if definitions && !display.definitions {
+                display.definitions = true;
+                if boundary > 0 {
+                    blocks = parse_at(&from(0), 0, false).0;
+                    display.tree.blocks.clear();
+                }
+            }
+            // Blocks no repair touched share canonical storage, so rows built
+            // for them survive the end of the stream.
+            for block in &mut blocks.blocks {
+                let at = self
+                    .tree
+                    .blocks
+                    .partition_point(|canonical| canonical.range.start < block.range.start);
+                if let Some(canonical) = self.tree.blocks.get(at)
+                    && canonical == block
+                {
+                    *block = canonical.clone();
+                }
+            }
+            display
                 .tree
                 .blocks
-                .get(index + 1)
-                .map_or(self.source.len(), |next| next.range.start);
-            let source = &self.source[block.range.start..end];
-            let repaired = mend_stream(source);
-            let display = if repaired == source {
-                BlockTree {
-                    blocks: vec![block.clone()],
-                }
-            } else {
-                parse_full(&repaired)
-            };
-            self.display.push((block.clone(), display));
+                .retain(|block| block.range.end <= boundary);
+            display.tree.blocks.extend(blocks.blocks);
         }
-        BlockTree {
-            blocks: self
-                .display
-                .iter()
-                .flat_map(|(_, tree)| tree.blocks.iter().cloned())
-                .collect(),
-        }
+        display.tree.clone()
     }
     pub fn finish_display(&mut self) {
-        self.display = Vec::new();
-        self.full_display = None;
+        self.display = None;
         self.display_dirty = true;
     }
 }
 
-/// Synthetic closing markers may change at the tail of a display repair.
-/// Keep the prefix before that edit and preserve whole-source fence context.
-#[derive(Default)]
-struct DisplayCache {
-    source: String,
-    tree: BlockTree,
+/// Where an append to `text`, whose old tree is `tree`, must reparse from:
+/// it can turn the last paragraph into a table or a heading, or merge it into
+/// a loose list, so the last two blocks stay open.
+fn reparse_boundary(tree: &BlockTree, text: &str) -> usize {
+    let n = tree.blocks.len();
+    if n <= 2 {
+        return 0;
+    }
+    let mut boundary = tree.blocks[n - 2].range.start;
+    let previous = tree.blocks[n - 3].range.start;
+    let between = &text[previous..boundary];
+    if matches!(
+        tree.blocks[n - 3].block,
+        Block::List { .. } | Block::BlockQuote { .. }
+    ) && between[between.trim_end().len()..].matches('\n').count() < 2
+    {
+        boundary = previous;
+    }
+    text[..boundary].rfind('\n').map_or(0, |at| at + 1)
 }
-impl DisplayCache {
-    fn set_text(&mut self, text: String) {
-        if self.source == text {
-            return;
+/// Where a repair, `settled` then `tail`, that changed after byte `common`
+/// must reparse from. Synthetic closers can change anywhere after that point,
+/// not only at the end, so three blocks before it are parsed again.
+fn display_boundary(tree: &BlockTree, settled: &str, tail: &str, common: usize) -> usize {
+    let prefix = tree
+        .blocks
+        .partition_point(|block| block.range.end <= common);
+    if prefix < 3 {
+        return 0;
+    }
+    let at = tree.blocks[prefix - 3].range.start;
+    let line = match at.checked_sub(settled.len()) {
+        Some(at) => tail[..at].rfind('\n').map(|at| settled.len() + at),
+        None => None,
+    };
+    line.or_else(|| settled[..at.min(settled.len())].rfind('\n'))
+        .map_or(0, |at| at + 1)
+}
+
+/// The streaming display of one message: its repair so far and its tree.
+#[derive(Default)]
+struct Display {
+    mend: Mend,
+    /// The repair of the source after `mend.source`, as last parsed.
+    tail: String,
+    tree: BlockTree,
+    definitions: bool,
+}
+
+/// Repairs prose blocks of a streaming answer (closing unfinished emphasis,
+/// links and the like) while leaving literal fences untouched. Repairs affect
+/// only the display tree, never stored text. This is the repair up to a settled
+/// line, which no later byte changes.
+struct Mend {
+    source: usize,
+    text: String,
+    /// Whether `text` is the source unchanged.
+    clean: bool,
+    fence: Option<(u8, usize)>,
+}
+impl Default for Mend {
+    fn default() -> Self {
+        Self {
+            source: 0,
+            text: String::new(),
+            clean: true,
+            fence: None,
         }
-        let common = self
-            .source
-            .bytes()
-            .zip(text.bytes())
-            .take_while(|(a, b)| a == b)
-            .count();
-        let prefix = self
-            .tree
-            .blocks
-            .partition_point(|block| block.range.end <= common);
-        let boundary = if text.contains("]:") || self.source.contains("]:") || prefix < 3 {
-            0
-        } else {
-            let at = self.tree.blocks[prefix - 3].range.start;
-            text[..at].rfind('\n').map_or(0, |at| at + 1)
-        };
-        self.tree.blocks.retain(|block| block.range.end <= boundary);
-        self.tree
-            .blocks
-            .extend(parse_at(&text[boundary..], boundary, false).blocks);
-        self.source = text;
+    }
+}
+impl Mend {
+    /// Settle every complete line of `source` after the settled part that
+    /// ends a prose block or belongs to a fence, and return the repair of
+    /// the rest.
+    fn advance(&mut self, source: &str) -> String {
+        let mut out = String::new();
+        let mut prose = String::new();
+        let mut fence = self.fence;
+        let mut at = self.source;
+        for line in source[self.source..].split_inclusive('\n') {
+            let trimmed = line.trim_start_matches(' ');
+            let indent = line.len() - trimmed.len();
+            let marker = trimmed.as_bytes().first().copied().unwrap_or(0);
+            let width = trimmed.bytes().take_while(|b| *b == marker).count();
+            let is_fence = indent <= 3 && matches!(marker, b'`' | b'~') && width >= 3;
+            if let Some((opened, count)) = fence {
+                out.push_str(line);
+                if is_fence
+                    && marker == opened
+                    && width >= count
+                    && trimmed[width..].trim().is_empty()
+                {
+                    fence = None;
+                }
+            } else if is_fence {
+                out.push_str(&mend_prose(&prose));
+                prose.clear();
+                out.push_str(line);
+                fence = Some((marker, width));
+            } else {
+                prose.push_str(line);
+                if line.trim().is_empty() {
+                    out.push_str(&mend_prose(&prose));
+                    prose.clear();
+                }
+            }
+            at += line.len();
+            if prose.is_empty() && line.ends_with('\n') {
+                self.clean &= out == source[self.source..at];
+                self.text.push_str(&out);
+                out.clear();
+                self.source = at;
+                self.fence = fence;
+            }
+        }
+        out.push_str(&mend_prose(&prose));
+        out
     }
 }
 
-// streamingMarkdown.ts / remend: repair prose blocks while leaving literal
-// fences untouched. Repairs affect only the display tree, never stored text.
+#[cfg(test)]
 fn mend_stream(source: &str) -> String {
-    let mut out = String::with_capacity(source.len() + 32);
-    let mut prose = String::new();
-    let mut fence = None;
-    for line in source.split_inclusive('\n') {
-        let trimmed = line.trim_start_matches(' ');
-        let indent = line.len() - trimmed.len();
-        let marker = trimmed.as_bytes().first().copied().unwrap_or(0);
-        let width = trimmed.bytes().take_while(|b| *b == marker).count();
-        let is_fence = indent <= 3 && matches!(marker, b'`' | b'~') && width >= 3;
-        if let Some((opened, count)) = fence {
-            out.push_str(line);
-            if is_fence && marker == opened && width >= count && trimmed[width..].trim().is_empty()
-            {
-                fence = None;
-            }
-        } else if is_fence {
-            out.push_str(&mend_prose(&prose));
-            prose.clear();
-            out.push_str(line);
-            fence = Some((marker, width));
-        } else {
-            prose.push_str(line);
-            if line.trim().is_empty() {
-                out.push_str(&mend_prose(&prose));
-                prose.clear();
-            }
-        }
-    }
-    out.push_str(&mend_prose(&prose));
-    out
+    let mut mend = Mend::default();
+    let tail = mend.advance(source);
+    mend.text + &tail
+}
+#[cfg(test)]
+thread_local! {
+    static PROSE_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 fn mend_prose(source: &str) -> String {
     let mut text = source.to_owned();
@@ -299,6 +351,12 @@ fn mend_prose(source: &str) -> String {
     let mut brackets = Vec::new();
     let mut code = None;
     let mut at = 0;
+    // Only an unfinished tag at the very end of the text is hidden: no
+    // space and no `>` follows it.
+    let end = text.trim_end().len();
+    let last_break = text[..end].rfind(|c: char| c == '>' || c.is_whitespace());
+    // Whether the current line is blank up to `scanned`.
+    let (mut scanned, mut line_blank) = (0, true);
     while at < text.len() {
         let byte = text.as_bytes()[at];
         if byte == b'\\' {
@@ -323,7 +381,8 @@ fn mend_prose(source: &str) -> String {
             continue;
         }
         if byte == b'<'
-            && !text[at..].contains('>')
+            && at < end
+            && last_break.is_none_or(|last| last < at)
             && text[at + 1..]
                 .trim_start_matches('/')
                 .chars()
@@ -375,16 +434,23 @@ fn mend_prose(source: &str) -> String {
             let n = text[at..].bytes().take_while(|b| *b == byte).count();
             let previous = text[..at].chars().next_back();
             let next = text[at + n..].chars().next();
-            let line_start = text[..at]
-                .rsplit('\n')
-                .next()
-                .unwrap_or("")
-                .trim()
-                .is_empty();
-            let line_rest = text[at..].split('\n').next().unwrap_or("");
+            #[cfg(test)]
+            PROSE_SCANS.with(|scans| scans.set(scans.get() + at - scanned));
+            for c in text[scanned..at].chars() {
+                if c == '\n' {
+                    line_blank = true;
+                } else if !c.is_whitespace() {
+                    line_blank = false;
+                }
+            }
+            scanned = at;
+            let line_start = line_blank;
             let rule = n >= 3
                 && line_start
-                && line_rest
+                && text[at..]
+                    .split('\n')
+                    .next()
+                    .unwrap_or("")
                     .chars()
                     .all(|c| c == byte as char || c.is_whitespace());
             let list = line_start && n == 1 && byte == b'*' && next.is_none_or(char::is_whitespace);
@@ -432,19 +498,17 @@ fn mend_prose(source: &str) -> String {
 }
 type Events<'a> = Peekable<std::vec::IntoIter<Event<'a>>>;
 pub(crate) fn parse_full(text: &str) -> BlockTree {
-    parse_with_breaks(text, false)
+    parse_at(text, 0, false).0
 }
 
-/// Notes preserve prose line breaks, matching AgentMarkdown's hardBreaks flag.
+/// Notes preserve prose line breaks.
 pub(crate) fn parse_full_hard_breaks(text: &str) -> BlockTree {
-    parse_with_breaks(text, true)
+    parse_at(text, 0, true).0
 }
 
-fn parse_with_breaks(text: &str, hard_breaks: bool) -> BlockTree {
-    parse_at(text, 0, hard_breaks)
-}
-
-fn parse_at(text: &str, base: usize, hard_breaks: bool) -> BlockTree {
+/// The blocks of `text`, placed at `base`, and whether it defines a link
+/// reference.
+fn parse_at(text: &str, base: usize, hard_breaks: bool) -> (BlockTree, bool) {
     let parser = Parser::new_ext(
         text,
         Options::ENABLE_TABLES
@@ -456,7 +520,8 @@ fn parse_at(text: &str, base: usize, hard_breaks: bool) -> BlockTree {
     let mut pending = Vec::new();
     let mut depth = 0usize;
     let mut start = 0;
-    for (event, range) in parser.into_offset_iter() {
+    let mut events = parser.into_offset_iter();
+    for (event, range) in events.by_ref() {
         if pending.is_empty() {
             start = range.start;
         }
@@ -481,7 +546,8 @@ fn parse_at(text: &str, base: usize, hard_breaks: bool) -> BlockTree {
                 }));
         }
     }
-    tree
+    let definitions = events.reference_definitions().iter().next().is_some();
+    (tree, definitions)
 }
 fn blocks(events: &mut Events<'_>, until: Option<TagEnd>, depth: usize) -> Vec<Block> {
     let mut out = Vec::new();
@@ -490,8 +556,8 @@ fn blocks(events: &mut Events<'_>, until: Option<TagEnd>, depth: usize) -> Vec<B
             Event::End(end) if until == Some(end) => break,
             Event::Start(tag) if depth < 32 => match tag {
                 Tag::Paragraph => {
-                    if let Some(visual) = placed_visual(events) {
-                        out.push(visual);
+                    if let Some(placed) = placed_visual(events) {
+                        out.extend(placed);
                         continue;
                     }
                     out.push(Block::Paragraph {
@@ -648,9 +714,10 @@ fn blocks(events: &mut Events<'_>, until: Option<TagEnd>, depth: usize) -> Vec<B
     }
     out
 }
-/// A paragraph that is only a `visual:` image places that visual. Consumes
-/// the paragraph when it matches; leaves the events untouched otherwise.
-fn placed_visual(events: &mut Events<'_>) -> Option<Block> {
+/// A paragraph that starts with a `visual:` image places that visual, and
+/// what follows the image on its line stays a paragraph. Consumes the
+/// paragraph when it matches; leaves the events untouched otherwise.
+fn placed_visual(events: &mut Events<'_>) -> Option<Vec<Block>> {
     let id = match events.peek()? {
         Event::Start(Tag::Image { dest_url, .. }) => dest_url
             .strip_prefix("visual:")
@@ -673,13 +740,37 @@ fn placed_visual(events: &mut Events<'_>) -> Option<Block> {
             _ => {}
         }
     }
-    // Anything after the image on the same line stays prose.
-    let rest = inlines(events, TagEnd::Paragraph);
-    let rest: String = rest.iter().map(|r| r.text.as_str()).collect();
-    if !rest.trim().is_empty() {
-        caption = format!("{caption} {}", rest.trim()).trim().to_owned();
+    let mut placed = vec![Block::Visual { id, caption }];
+    let mut rest = inlines(events, TagEnd::Paragraph);
+    if let Some(first) = rest.first_mut() {
+        first.text = first.text.trim_start().to_owned();
     }
-    Some(Block::Visual { id, caption })
+    if rest.iter().any(|run| !run.text.trim().is_empty()) {
+        placed.push(Block::Paragraph { runs: rest });
+    }
+    Some(placed)
+}
+
+/// The ids of the visuals `tree` places in its prose: the one grammar that
+/// decides both which visual rows an answer hides and which it draws.
+pub(crate) fn placed_visuals(tree: &BlockTree) -> Vec<&str> {
+    fn collect<'a>(blocks: impl Iterator<Item = &'a Block>, out: &mut Vec<&'a str>) {
+        for block in blocks {
+            match block {
+                Block::Visual { id, .. } => out.push(id),
+                Block::List { items, .. } => {
+                    for item in items {
+                        collect(item.iter(), out);
+                    }
+                }
+                Block::BlockQuote { children } => collect(children.iter(), out),
+                _ => {}
+            }
+        }
+    }
+    let mut out = Vec::new();
+    collect(tree.blocks.iter().map(|top| &top.block), &mut out);
+    out
 }
 fn inlines(events: &mut Events<'_>, end: TagEnd) -> Vec<InlineRun> {
     let mut out = Vec::new();
@@ -757,6 +848,56 @@ mod note_break_tests {
             panic!("expected code")
         };
         assert_eq!(code, "one\ntwo\n");
+    }
+}
+
+#[cfg(test)]
+mod visual_tests {
+    use super::*;
+
+    fn text(runs: &[InlineRun]) -> String {
+        runs.iter().map(|run| run.text.as_str()).collect()
+    }
+
+    #[test]
+    fn text_after_a_placed_visual_stays_prose() {
+        let tree = parse_full("![Chart](visual:x) — revenue grew 12%\n\nNext");
+        let [first, second, third] = &tree.blocks[..] else {
+            panic!("{:?}", tree.blocks)
+        };
+        assert_eq!(
+            first.block,
+            Block::Visual {
+                id: "x".into(),
+                caption: "Chart".into()
+            }
+        );
+        let Block::Paragraph { runs } = &second.block else {
+            panic!("{:?}", second.block)
+        };
+        assert_eq!(text(runs), "— revenue grew 12%");
+        assert!(matches!(third.block, Block::Paragraph { .. }));
+    }
+
+    #[test]
+    fn only_an_image_that_starts_a_paragraph_places_a_visual() {
+        for placed in [
+            "![x](visual:a)",
+            "![x](visual:a \"title\")",
+            "- ![x](visual:a)\n\n- second",
+            "> ![x](visual:a)",
+        ] {
+            assert_eq!(placed_visuals(&parse_full(placed)), ["a"], "{placed}");
+        }
+        for plain in [
+            "see ![x](visual:a).",
+            "[x](visual:a)",
+            "`![x](visual:a)`",
+            "```\n![x](visual:a)\n```",
+            &format!("![x](visual:{})", "a".repeat(97)),
+        ] {
+            assert!(placed_visuals(&parse_full(plain)).is_empty(), "{plain}");
+        }
     }
 }
 

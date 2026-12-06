@@ -1,8 +1,9 @@
-//! Port of TerminalView.tsx: a login shell on a PTY, emulated by
-//! alacritty_terminal and painted as a grid of cell-snapped text runs.
+//! A login shell on a PTY, emulated by alacritty_terminal and painted as a grid
+//! of cell-snapped text runs.
 mod shell;
 use shell::default_shell;
 
+use crate::schedule::{self, Next, Rule};
 use crate::theme::*;
 use alacritty_terminal::{
     event::{Event as TermEvent, EventListener, WindowSize},
@@ -60,10 +61,10 @@ pub(crate) fn bind(cx: &mut App) {
 }
 
 const FONT_SIZE: f32 = 13.;
-/// TerminalView's `scrollback`, retained for every open terminal.
+/// Lines of scrollback retained for every open terminal.
 const SCROLLBACK: usize = 2000;
 const PADDING: f32 = 8.;
-/// The web build's WebLinksAddon URL pattern.
+/// What counts as a URL in terminal output.
 const URL_PATTERN: &str = r#"(https?|HTTPS?)://[^\s"'!*(){}|\\^<>`]*[^\s"':,.!?{}|\\^~\[\]`()<>]"#;
 
 /// Wakeups, titles and replies from the PTY thread.
@@ -80,6 +81,10 @@ struct GridSize {
     columns: usize,
     lines: usize,
 }
+const INITIAL_SIZE: GridSize = GridSize {
+    columns: 80,
+    lines: 24,
+};
 impl Dimensions for GridSize {
     fn total_lines(&self) -> usize {
         self.lines
@@ -123,9 +128,15 @@ pub(crate) struct Terminal {
     pub foreground: Option<String>,
     pub exited: bool,
     size: GridSize,
+    /// The cell size the PTY was last told about.
+    cell: Size<gpui::Pixels>,
     geometry: Rc<Cell<Option<Geometry>>>,
     master_fd: i32,
     shell_pid: u32,
+    /// The PTY is still being started off the UI thread; what is written to
+    /// it meanwhile waits in `pending_input`.
+    starting: bool,
+    pending_input: Vec<u8>,
     selecting: bool,
     selection_pointer: Option<gpui::Point<gpui::Pixels>>,
     selection_scroll: Option<Task<()>>,
@@ -133,11 +144,21 @@ pub(crate) struct Terminal {
     url_regex: Option<RegexSearch>,
     /// The pointer over the grid, for underlining the link beneath it.
     hover: Option<gpui::Point<gpui::Pixels>>,
+    /// The link under `hover`, found when the pointer moves or the grid changes.
+    hover_link: Option<Link>,
+    hover_link_stale: bool,
     /// The link a plain click pressed; releasing on it opens it.
     pressed_link: Option<Link>,
-    pub(crate) visible: bool,
+    visible: bool,
+    /// Drawn this frame; output that nobody sees leaves the window alone.
+    on_screen: bool,
     _events: Task<()>,
-    _poll: Task<()>,
+    poll: schedule::JobId,
+    /// A foreground lookup is still running.
+    looking: bool,
+    foreground_cache: ForegroundCache,
+    #[cfg(test)]
+    foreground_polls: usize,
 }
 impl EventEmitter<TerminalEvent> for Terminal {}
 impl Focusable for Terminal {
@@ -146,16 +167,42 @@ impl Focusable for Terminal {
     }
 }
 
-struct Spawned {
-    term: Arc<FairMutex<Term<Listener>>>,
+/// What the PTY thread needs to reach the shell once it runs.
+struct Started {
     sender: Option<EventLoopSender>,
     master_fd: i32,
     shell_pid: u32,
-    events: async_channel::Receiver<TermEvent>,
 }
-/// Start the login shell on a PTY with TerminalView's environment. A failure
-/// is written into the grid, as TerminalView prints it.
-fn spawn(cwd: &str, size: GridSize, id: u64) -> Spawned {
+impl Drop for Started {
+    fn drop(&mut self) {
+        hang_up(self.sender.take(), self.shell_pid);
+    }
+}
+/// What a closing terminal does to its shell: stop the event loop and send
+/// the hangup the shell and its job expect.
+fn hang_up(sender: Option<EventLoopSender>, shell_pid: u32) {
+    if let Some(sender) = sender {
+        let _ = sender.send(Msg::Shutdown);
+    }
+    #[cfg(unix)]
+    if shell_pid > 1 {
+        let pid = shell_pid as i32;
+        unsafe {
+            libc::kill(pid, libc::SIGHUP);
+            libc::kill(-pid, libc::SIGHUP);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = shell_pid;
+}
+
+fn fresh_term(
+    size: GridSize,
+) -> (
+    Arc<FairMutex<Term<Listener>>>,
+    Listener,
+    async_channel::Receiver<TermEvent>,
+) {
     let (tx, rx) = async_channel::unbounded();
     let listener = Listener(tx);
     let config = Config {
@@ -167,14 +214,29 @@ fn spawn(cwd: &str, size: GridSize, id: u64) -> Spawned {
         ..Config::default()
     };
     let term = Arc::new(FairMutex::new(Term::new(config, &size, listener.clone())));
+    (term, listener, rx)
+}
+
+/// Start the login shell on a PTY. A failure is written into the grid.
+/// Resolving the login shell's PATH and forking can block, so this runs off the
+/// UI thread; the theme's lightness is read by the caller because the tokens
+/// live there.
+fn start(
+    term: &Arc<FairMutex<Term<Listener>>>,
+    listener: Listener,
+    cwd: &str,
+    size: GridSize,
+    id: u64,
+    light: bool,
+) -> Started {
     let workdir = working_dir(cwd);
-    let search_path = monocode_core::scm::terminal_search_path();
+    let search_path = monocode_core::util::env::gui_search_path();
     let (program, args) = default_shell(&search_path);
     let mut env = HashMap::new();
     for (key, value) in [
         ("TERM", "xterm-256color".to_owned()),
         ("COLORTERM", "truecolor".to_owned()),
-        ("COLORFGBG", "15;0".to_owned()),
+        ("COLORFGBG", color_fg_bg(light).to_owned()),
         ("TERM_PROGRAM", "MonoCode".to_owned()),
         ("PATH", search_path),
         ("PWD", workdir.to_string_lossy().into_owned()),
@@ -212,59 +274,44 @@ fn spawn(cwd: &str, size: GridSize, id: u64) -> Spawned {
                     Some(sender)
                 }
                 Err(error) => {
-                    write_note(&term, &format!("\x1b[31m{error}\x1b[0m"));
+                    write_note(term, &format!("\x1b[31m{error}\x1b[0m"));
                     None
                 }
             }
         }
         Err(error) => {
             write_note(
-                &term,
+                term,
                 &format!("\x1b[31mCould not start the shell ({program}): {error}\x1b[0m"),
             );
             None
         }
     };
-    Spawned {
-        term,
+    Started {
         sender,
         master_fd,
         shell_pid,
-        events: rx,
-    }
-}
-
-fn detached(size: GridSize) -> Spawned {
-    let (tx, rx) = async_channel::unbounded();
-    let term = Term::new(Config::default(), &size, Listener(tx));
-    Spawned {
-        term: Arc::new(FairMutex::new(term)),
-        sender: None,
-        master_fd: -1,
-        shell_pid: 0,
-        events: rx,
     }
 }
 
 impl Terminal {
     pub(crate) fn new(cwd: String, cx: &mut Context<Self>) -> Self {
-        let size = GridSize {
-            columns: 80,
-            lines: 24,
-        };
-        let Spawned {
-            term,
-            sender,
-            master_fd,
-            shell_pid,
-            events: rx,
-        } = if cfg!(test) {
-            // GPUI's deterministic test scheduler rejects wakeups from the
-            // PTY thread; UI tests run the dock without a shell behind it.
-            detached(size)
-        } else {
-            spawn(&cwd, size, cx.entity_id().as_u64())
-        };
+        let size = INITIAL_SIZE;
+        let (term, listener, rx) = fresh_term(size);
+        let id = cx.entity_id().as_u64();
+        let starting = crate::outside::live(cx);
+        if starting {
+            let (term, light) = (term.clone(), is_light());
+            let cwd = cwd.clone();
+            let started = cx
+                .background_executor()
+                .spawn(async move { start(&term, listener, &cwd, size, id, light) });
+            cx.spawn(async move |this, cx| {
+                let started = started.await;
+                let _ = this.update(cx, |this, cx| this.attach(started, cx));
+            })
+            .detach();
+        }
         let events = cx.spawn(async move |this, cx| {
             while let Ok(event) = rx.recv().await {
                 // Output arrives in bursts; one repaint covers the burst.
@@ -284,60 +331,57 @@ impl Terminal {
                 }
             }
         });
-        // TerminalView's 1s foreground poll; a hidden dock has no title to paint.
-        let poll = cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(Duration::from_secs(1)).await;
-                let Ok(Some((fd, pid))) = this.update(cx, |this, _| {
-                    (this.visible && !this.exited).then_some((this.master_fd, this.shell_pid))
-                }) else {
-                    if this.update(cx, |_, _| ()).is_err() {
-                        break;
-                    }
-                    continue;
-                };
-                let label = cx
-                    .background_executor()
-                    .spawn(async move { foreground_label(fd, pid) })
-                    .await;
-                if this
-                    .update(cx, |this, cx| this.set_foreground(label, cx))
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        });
+        // Polls the foreground process each second; a hidden dock has no title
+        // to paint.
+        let poll = schedule::every(
+            cx,
+            Duration::from_secs(1),
+            Rule::Visible,
+            Self::poll_foreground,
+        );
         Self {
             context_menu: None,
             term,
-            sender,
+            sender: None,
             focus: cx.focus_handle(),
             title: default_title(&cwd),
             cwd,
             foreground: None,
             exited: false,
             size,
+            cell: gpui::size(px(8.), px(16.)),
             geometry: Rc::default(),
-            master_fd,
-            shell_pid,
+            master_fd: -1,
+            shell_pid: 0,
+            starting,
+            pending_input: Vec::new(),
             selecting: false,
             selection_pointer: None,
             selection_scroll: None,
             scroll_remainder: 0.,
             url_regex: RegexSearch::new(URL_PATTERN).ok(),
             hover: None,
+            hover_link: None,
+            hover_link_stale: false,
             pressed_link: None,
             visible: true,
+            on_screen: true,
             _events: events,
-            _poll: poll,
+            poll,
+            looking: false,
+            foreground_cache: ForegroundCache::default(),
+            #[cfg(test)]
+            foreground_polls: 0,
         }
     }
 
     fn on_event(&mut self, event: TermEvent, cx: &mut Context<Self>) {
         match event {
             TermEvent::Wakeup | TermEvent::MouseCursorDirty | TermEvent::CursorBlinkingChange => {
-                cx.notify()
+                self.hover_link_stale = true;
+                if self.on_screen {
+                    cx.notify()
+                }
             }
             TermEvent::PtyWrite(text) => self.write(text.into_bytes()),
             TermEvent::ColorRequest(index, format) => {
@@ -385,6 +429,132 @@ impl Terminal {
         }
         cx.notify();
     }
+    /// A terminal shows while its project's dock does. Hidden, it neither
+    /// polls its foreground command nor follows the pointer.
+    pub(crate) fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        if self.visible == visible {
+            return;
+        }
+        self.visible = visible;
+        if visible {
+            schedule::wake(self.poll, cx);
+        }
+    }
+    /// Whether the terminal is drawn. The grid keeps taking output while it
+    /// is not, and showing it again repaints once.
+    pub(crate) fn set_on_screen(&mut self, on_screen: bool, cx: &mut Context<Self>) {
+        if self.on_screen == on_screen {
+            return;
+        }
+        self.on_screen = on_screen;
+        if on_screen {
+            cx.notify();
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn output_arrived(&mut self, cx: &mut Context<Self>) {
+        self.on_event(TermEvent::Wakeup, cx);
+    }
+    #[cfg(test)]
+    pub(crate) fn is_on_screen(&self) -> bool {
+        self.on_screen
+    }
+    #[cfg(test)]
+    pub(crate) fn is_visible(&self) -> bool {
+        self.visible
+    }
+    #[cfg(test)]
+    pub(crate) fn foreground_polls(&self) -> usize {
+        self.foreground_polls
+    }
+    #[cfg(test)]
+    pub(crate) fn set_test_pty(&mut self, master_fd: i32, shell_pid: u32) {
+        self.master_fd = master_fd;
+        self.shell_pid = shell_pid;
+    }
+    fn check_foreground(&mut self, cx: &mut Context<Self>) -> Option<i32> {
+        match foreground_group(self.master_fd, self.shell_pid) {
+            None => {
+                self.foreground_cache = ForegroundCache::default();
+                self.set_foreground(None, cx);
+                None
+            }
+            Some(group) => match self.foreground_cache.get(group) {
+                Some(label) => {
+                    self.set_foreground(label, cx);
+                    None
+                }
+                None => Some(group),
+            },
+        }
+    }
+    /// Hidden terminals park `poll_foreground`, so close confirmation probes
+    /// the live PTY on demand; returns `Some(group)` only when `foreground_label`
+    /// must be resolved off the UI thread.
+    pub(crate) fn probe_hidden_foreground(&mut self, cx: &mut Context<Self>) -> Option<i32> {
+        if self.visible || self.exited || self.master_fd < 0 {
+            return None;
+        }
+        self.check_foreground(cx)
+    }
+    pub(crate) fn apply_probed_foreground(
+        &mut self,
+        group: i32,
+        label: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.exited || self.master_fd < 0 {
+            return;
+        }
+        match foreground_group(self.master_fd, self.shell_pid) {
+            None => {
+                self.foreground_cache = ForegroundCache::default();
+                self.set_foreground(None, cx);
+            }
+            Some(current) if current == group => {
+                self.foreground_cache.set(group, label.clone());
+                self.set_foreground(label, cx);
+            }
+            Some(current) => {
+                if let Some(cached) = self.foreground_cache.get(current) {
+                    self.set_foreground(cached, cx);
+                } else if label.is_some() {
+                    self.set_foreground(label, cx);
+                }
+            }
+        }
+    }
+    fn poll_foreground(&mut self, _: schedule::Tick, cx: &mut Context<Self>) -> Next {
+        #[cfg(test)]
+        {
+            self.foreground_polls += 1;
+        }
+        if self.exited {
+            return Next::Done;
+        }
+        if !self.visible {
+            return Next::Idle;
+        }
+        if self.looking {
+            return Next::Every;
+        }
+        if let Some(group) = self.check_foreground(cx) {
+            self.looking = true;
+            let work = cx
+                .background_executor()
+                .spawn(async move { foreground_label(group) });
+            cx.spawn(async move |this, cx| {
+                let label = work.await;
+                let _ = this.update(cx, |this, cx| {
+                    this.looking = false;
+                    this.foreground_cache.set(group, label.clone());
+                    this.set_foreground(label, cx);
+                });
+            })
+            .detach();
+        }
+        Next::Every
+    }
     fn set_foreground(&mut self, label: Option<String>, cx: &mut Context<Self>) {
         if label == self.foreground {
             return;
@@ -406,8 +576,12 @@ impl Terminal {
         }
         self.set_foreground(None, cx);
     }
-    fn write(&self, bytes: impl Into<Cow<'static, [u8]>>) {
-        if let Some(sender) = &self.sender {
+    /// Until the shell is attached, what would reach it waits, including
+    /// the replies the grid gives to the shell's first queries.
+    fn write(&mut self, bytes: impl Into<Cow<'static, [u8]>>) {
+        if self.starting {
+            self.pending_input.extend_from_slice(&bytes.into());
+        } else if let Some(sender) = &self.sender {
             let _ = sender.send(Msg::Input(bytes.into()));
         }
     }
@@ -419,7 +593,24 @@ impl Terminal {
             term.scroll_display(Scroll::Bottom);
             term.selection = None;
         }
+        self.hover_link_stale = true;
         self.write(bytes);
+        cx.notify();
+    }
+    /// The shell is up: it learns the grid size the view settled on while it
+    /// started, then receives whatever was typed meanwhile.
+    fn attach(&mut self, mut started: Started, cx: &mut Context<Self>) {
+        self.starting = false;
+        self.sender = started.sender.take();
+        self.master_fd = started.master_fd;
+        self.shell_pid = std::mem::take(&mut started.shell_pid);
+        if self.size != INITIAL_SIZE {
+            self.send_size();
+        }
+        if !self.pending_input.is_empty() {
+            let bytes = std::mem::take(&mut self.pending_input);
+            self.write(bytes);
+        }
         cx.notify();
     }
     /// Types `command` at the prompt and runs it. The footer names it at
@@ -439,13 +630,18 @@ impl Terminal {
             return;
         }
         self.size = next;
+        self.cell = cell;
+        self.hover_link_stale = true;
         self.term.lock().resize(next);
+        self.send_size();
+    }
+    fn send_size(&self) {
         if let Some(sender) = &self.sender {
             let _ = sender.send(Msg::Resize(WindowSize {
-                num_lines: lines as u16,
-                num_cols: columns as u16,
-                cell_width: cell.width.as_f32() as u16,
-                cell_height: cell.height.as_f32() as u16,
+                num_lines: self.size.lines as u16,
+                num_cols: self.size.columns as u16,
+                cell_width: self.cell.width.as_f32() as u16,
+                cell_height: self.cell.height.as_f32() as u16,
             }));
         }
     }
@@ -541,6 +737,17 @@ impl Terminal {
             GridPoint::new(y as usize, Column(x as usize)),
         );
         link_at(&term, self.url_regex.as_mut()?, at)
+    }
+    /// Only the link underline depends on the pointer, so the view repaints
+    /// when the link under it changes, not on every move.
+    fn hover_to(&mut self, position: Option<gpui::Point<gpui::Pixels>>, cx: &mut Context<Self>) {
+        self.hover = position;
+        let link = position.and_then(|position| self.link_at(position));
+        self.hover_link_stale = false;
+        if link != self.hover_link {
+            self.hover_link = link;
+            cx.notify();
+        }
     }
     fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus, cx);
@@ -642,6 +849,7 @@ impl Terminal {
             term.grid().display_offset() != before
         };
         if changed {
+            self.hover_link_stale = true;
             if let Some((at, side)) = self.grid_point(position)
                 && let Some(selection) = self.term.lock().selection.as_mut()
             {
@@ -695,24 +903,17 @@ impl Terminal {
             self.write(key.repeat(lines.unsigned_abs() as usize));
         } else {
             self.term.lock().scroll_display(Scroll::Delta(lines));
+            self.hover_link_stale = true;
             cx.notify();
         }
     }
 }
 impl Drop for Terminal {
     fn drop(&mut self) {
-        if let Some(sender) = self.sender.take() {
-            let _ = sender.send(Msg::Shutdown);
-        }
-        // The hangup a closing shell expects, for it and its job.
-        #[cfg(unix)]
-        if self.shell_pid > 1 && !self.exited {
-            let pid = self.shell_pid as i32;
-            unsafe {
-                libc::kill(pid, libc::SIGHUP);
-                libc::kill(-pid, libc::SIGHUP);
-            }
-        }
+        hang_up(
+            self.sender.take(),
+            if self.exited { 0 } else { self.shell_pid },
+        );
     }
 }
 
@@ -726,14 +927,11 @@ impl Render for Terminal {
             .size_full()
             .cursor(gpui::CursorStyle::IBeam)
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
-                if this.hover != Some(event.position) {
-                    this.hover = Some(event.position);
-                    cx.notify();
-                }
+                this.hover_to(Some(event.position), cx)
             }))
             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                if !hovered && this.hover.take().is_some() {
-                    cx.notify();
+                if !hovered {
+                    this.hover_to(None, cx)
                 }
             }))
             .on_key_down(cx.listener(|this, event, _, cx| this.key_down(event, cx)))
@@ -844,8 +1042,11 @@ impl Element for Grid {
         let (term, link) = self.terminal.update(cx, |t, _| {
             t.resize(columns, lines, cell);
             t.geometry.set(Some(Geometry { origin, cell }));
-            let link = t.hover.and_then(|position| t.link_at(position));
-            (t.term.clone(), link)
+            if t.hover_link_stale {
+                t.hover_link_stale = false;
+                t.hover_link = t.hover.and_then(|position| t.link_at(position));
+            }
+            (t.term.clone(), t.hover_link.clone())
         });
 
         let term = term.lock();
@@ -871,7 +1072,7 @@ impl Element for Grid {
                 other => Some(color(other, colors, false)),
             };
             if cell.flags.contains(Flags::INVERSE) {
-                let back = bg.unwrap_or(rgb(CHAT).into());
+                let back = bg.unwrap_or_else(surface);
                 bg = Some(fg);
                 fg = back;
             }
@@ -1134,7 +1335,7 @@ fn link_at<T>(term: &Term<T>, regex: &mut RegexSearch, at: GridPoint) -> Option<
         })
         .filter(|link| is_web_link(&link.uri))
 }
-/// Only HTTP(S) opens, as TerminalView's `openTerminalLink` allows.
+/// Only HTTP(S) links open.
 fn is_web_link(uri: &str) -> bool {
     let lower = uri.get(..8).unwrap_or(uri).to_ascii_lowercase();
     lower.starts_with("http://") || lower.starts_with("https://")
@@ -1149,18 +1350,59 @@ fn write_note(term: &Arc<FairMutex<Term<Listener>>>, text: &str) {
     parser.advance(&mut *term.lock(), text.as_bytes());
 }
 
-/// TerminalView's ANSI_DARK palette.
-const ANSI: [u32; 16] = [
+/// The ANSI palette for dark themes.
+const ANSI_DARK: [u32; 16] = [
     0x1d2428, 0xf87171, 0x4ade80, 0xfbbf24, 0x60a5fa, 0xc084fc, 0x22d3ee, 0xe8eef2, 0x64748b,
     0xfca5a5, 0x86efac, 0xfde68a, 0x93c5fd, 0xd8b4fe, 0x67e8f9, 0xf8fafc,
 ];
-/// oscColors(): what a CLI asking for colours is told.
-const OSC_FOREGROUND: u32 = TEXT;
-const OSC_BACKGROUND: u32 = 0x171717;
+/// The same hues darkened to stay readable on the light theme's pale surface,
+/// where white and bright white must be ink-like greys.
+const ANSI_LIGHT: [u32; 16] = [
+    0x1d2428, 0xdc2626, 0x16a34a, 0xb45309, 0x2563eb, 0x9333ea, 0x0e7490, 0x6b7280, 0x475569,
+    0xb91c1c, 0x15803d, 0x92400e, 0x1d4ed8, 0x7e22ce, 0x155e75, 0x1f2937,
+];
+fn ansi(light: bool) -> &'static [u32; 16] {
+    if light { &ANSI_LIGHT } else { &ANSI_DARK }
+}
+fn rgb_value(color: Hsla) -> u32 {
+    let color = color.to_rgb();
+    let channel = |value: f32| (value.clamp(0., 1.) * 255.).round() as u32;
+    (channel(color.r) << 16) | (channel(color.g) << 8) | channel(color.b)
+}
+/// What a CLI asking for colours (OSC 10/11) is told, from the theme: the dark
+/// values are fixed and the light ones are the theme's own ink and opaque
+/// surface.
+fn osc_foreground() -> u32 {
+    if is_light() {
+        rgb_value(content(1.))
+    } else {
+        TEXT
+    }
+}
+fn osc_background() -> u32 {
+    if is_light() {
+        rgb_value(background_base())
+    } else {
+        0x171717
+    }
+}
+/// The surface colour a cell shows where it has no background of its own.
+fn surface() -> Hsla {
+    if is_light() {
+        background_base()
+    } else {
+        rgb(CHAT).into()
+    }
+}
 
-fn indexed_rgb(index: u8) -> u32 {
+/// xterm's hint for CLIs that read the background from the environment.
+fn color_fg_bg(light: bool) -> &'static str {
+    if light { "0;15" } else { "15;0" }
+}
+
+fn indexed_rgb(index: u8, light: bool) -> u32 {
     match index {
-        0..=15 => ANSI[index as usize],
+        0..=15 => ansi(light)[index as usize],
         16..=231 => {
             let i = index - 16;
             let level = |v: u8| if v == 0 { 0 } else { 55 + v as u32 * 40 };
@@ -1188,14 +1430,14 @@ fn color_rgb(index: usize, colors: &Colors) -> Rgb {
         return rgb;
     }
     to_rgb(match index {
-        0..=255 => indexed_rgb(index as u8),
-        256 => OSC_FOREGROUND,
-        257 => OSC_BACKGROUND,
+        0..=255 => indexed_rgb(index as u8, is_light()),
+        257 => osc_background(),
         258 => ACCENT,
-        _ => OSC_FOREGROUND,
+        _ => osc_foreground(),
     })
 }
 fn color(value: AnsiColor, colors: &Colors, foreground: bool) -> Hsla {
+    let palette = ansi(is_light());
     let dim = |c: u32| {
         let mut h: Hsla = rgb(c).into();
         h.a *= 0.66;
@@ -1203,8 +1445,10 @@ fn color(value: AnsiColor, colors: &Colors, foreground: bool) -> Hsla {
     };
     match value {
         AnsiColor::Spec(spec) => rgb(hex(spec)).into(),
-        AnsiColor::Indexed(index) => colors[index as usize]
-            .map_or_else(|| rgb(indexed_rgb(index)).into(), |c| rgb(hex(c)).into()),
+        AnsiColor::Indexed(index) => colors[index as usize].map_or_else(
+            || rgb(indexed_rgb(index, is_light())).into(),
+            |c| rgb(hex(c)).into(),
+        ),
         AnsiColor::Named(name) => {
             if let Some(c) = colors[name] {
                 return rgb(hex(c)).into();
@@ -1214,28 +1458,29 @@ fn color(value: AnsiColor, colors: &Colors, foreground: bool) -> Hsla {
                 NamedColor::DimForeground => content(0.66),
                 NamedColor::Background => {
                     if foreground {
-                        rgb(CHAT).into()
+                        surface()
                     } else {
                         gpui::transparent_black()
                     }
                 }
                 NamedColor::Cursor => accent_color(),
-                NamedColor::DimBlack => dim(ANSI[0]),
-                NamedColor::DimRed => dim(ANSI[1]),
-                NamedColor::DimGreen => dim(ANSI[2]),
-                NamedColor::DimYellow => dim(ANSI[3]),
-                NamedColor::DimBlue => dim(ANSI[4]),
-                NamedColor::DimMagenta => dim(ANSI[5]),
-                NamedColor::DimCyan => dim(ANSI[6]),
-                NamedColor::DimWhite => dim(ANSI[7]),
-                other => rgb(ANSI[(other as usize).min(15)]).into(),
+                NamedColor::DimBlack => dim(palette[0]),
+                NamedColor::DimRed => dim(palette[1]),
+                NamedColor::DimGreen => dim(palette[2]),
+                NamedColor::DimYellow => dim(palette[3]),
+                NamedColor::DimBlue => dim(palette[4]),
+                NamedColor::DimMagenta => dim(palette[5]),
+                NamedColor::DimCyan => dim(palette[6]),
+                NamedColor::DimWhite => dim(palette[7]),
+                other => rgb(palette[(other as usize).min(15)]).into(),
             }
         }
     }
 }
 
-/// Bytes a keystroke sends, or None to leave it to the app's bindings.
-/// Includes terminalKeys.ts's macOS editing shortcuts.
+/// Bytes a keystroke sends, or None to leave it to the app's bindings. Includes
+/// the macOS editing shortcuts: command moves to the line's start or end and
+/// deletes the line, option moves by word.
 pub(crate) fn key_bytes(keystroke: &Keystroke, mode: TermMode) -> Option<Vec<u8>> {
     let m = &keystroke.modifiers;
     let key = keystroke.key.as_str();
@@ -1345,7 +1590,7 @@ pub(crate) fn key_bytes(keystroke: &Keystroke, mode: TermMode) -> Option<Vec<u8>
         };
         return meta(&[code]);
     }
-    // Option is Meta (`macOptionIsMeta`): the key itself, after ESC.
+    // Option is Meta: the key itself, after ESC.
     if m.alt {
         let text = if key == "space" {
             " ".to_owned()
@@ -1376,33 +1621,34 @@ fn default_title(cwd: &str) -> String {
         name
     }
 }
-fn home() -> Option<std::path::PathBuf> {
-    std::env::var_os("HOME").map(std::path::PathBuf::from)
-}
 fn working_dir(cwd: &str) -> std::path::PathBuf {
-    let path = match cwd.strip_prefix("~") {
-        Some(rest) => home().map_or_else(|| cwd.into(), |h| h.join(rest.trim_start_matches('/'))),
-        None => std::path::PathBuf::from(cwd),
-    };
+    let path = monocode_core::util::env::expand_home(cwd);
     if path.is_dir() {
         path
     } else {
-        home().unwrap_or(path)
+        monocode_core::util::env::home().unwrap_or(path)
     }
 }
-/// pty.rs's foreground_label: the command holding the terminal, unless it
-/// is the shell itself.
+/// The process group holding the terminal, unless it is the shell's own.
 #[cfg(unix)]
-fn foreground_label(master_fd: i32, shell_pid: u32) -> Option<String> {
+fn foreground_group(master_fd: i32, shell_pid: u32) -> Option<i32> {
     if master_fd < 0 {
         return None;
     }
-    let pgrp = unsafe { libc::tcgetpgrp(master_fd) };
-    if pgrp <= 0 || pgrp == shell_pid as i32 {
-        return None;
-    }
+    let group = unsafe { libc::tcgetpgrp(master_fd) };
+    (group > 0 && group != shell_pid as i32).then_some(group)
+}
+#[cfg(not(unix))]
+fn foreground_group(_: i32, _: u32) -> Option<i32> {
+    None
+}
+
+/// pty.rs's foreground_label: the command running in a process group, unless
+/// it is a shell.
+#[cfg(unix)]
+pub(crate) fn foreground_label(group: i32) -> Option<String> {
     let output = std::process::Command::new("ps")
-        .args(["-p", &pgrp.to_string(), "-o", "args="])
+        .args(["-p", &group.to_string(), "-o", "args="])
         .output()
         .ok()?;
     if !output.status.success() {
@@ -1412,8 +1658,26 @@ fn foreground_label(master_fd: i32, shell_pid: u32) -> Option<String> {
     (!is_shell_name(&label)).then_some(label)
 }
 #[cfg(not(unix))]
-fn foreground_label(_: i32, _: u32) -> Option<String> {
+pub(crate) fn foreground_label(_: i32) -> Option<String> {
     None
+}
+
+/// The label of the process group last looked up: a command that runs for
+/// hours is named once, not by a process spawned every second.
+#[derive(Default)]
+struct ForegroundCache(Option<(i32, Option<String>)>);
+impl ForegroundCache {
+    /// The label of `group` if it was looked up, `Some(None)` for a group
+    /// that has no label.
+    fn get(&self, group: i32) -> Option<Option<String>> {
+        match &self.0 {
+            Some((cached, label)) if *cached == group => Some(label.clone()),
+            _ => None,
+        }
+    }
+    fn set(&mut self, group: i32, label: Option<String>) {
+        self.0 = Some((group, label));
+    }
 }
 /// Interpreters name the script they run: `node vite.js` reads `vite.js`.
 pub(crate) fn command_label(args: &str) -> Option<String> {
@@ -1442,12 +1706,7 @@ pub(crate) fn command_label(args: &str) -> Option<String> {
 pub(crate) fn agent_cli(label: &str) -> Option<&'static str> {
     // Script launchers report the script: `codex.js` is Codex.
     let name = label.split('.').next()?;
-    match name {
-        "cursor-agent" | "agent" => return Some("cursor"),
-        "pi-coding-agent" => return Some("pi"),
-        _ => {}
-    }
-    monocode_core::provider::Kind::parse(name).map(|kind| kind.id())
+    monocode_core::provider::Kind::from_cli(name).map(|kind| kind.id())
 }
 impl Terminal {
     /// The agent CLI holding this terminal, if any.
@@ -1607,7 +1866,7 @@ mod tests {
         assert_eq!(bytes("pagedown"), Some(b"\x1b[6~".to_vec()));
         assert_eq!(bytes("f5"), Some(b"\x1b[15~".to_vec()));
         assert_eq!(bytes("shift-tab"), Some(b"\x1b[Z".to_vec()));
-        // terminalKeys.ts
+        // macOS editing shortcuts
         assert_eq!(bytes("alt-left"), Some(b"\x1bb".to_vec()));
         assert_eq!(bytes("alt-right"), Some(b"\x1bf".to_vec()));
         assert_eq!(bytes("cmd-left"), Some(b"\x01".to_vec()));
@@ -1635,6 +1894,26 @@ mod tests {
         assert_eq!(agent_cli("vim"), None);
     }
     #[test]
+    fn a_command_that_keeps_running_is_looked_up_once() {
+        let mut cache = ForegroundCache::default();
+        let lookups = std::cell::Cell::new(0);
+        let label = |cache: &mut ForegroundCache, group| {
+            cache.get(group).unwrap_or_else(|| {
+                lookups.set(lookups.get() + 1);
+                let label = Some(format!("job-{group}"));
+                cache.set(group, label.clone());
+                label
+            })
+        };
+        for _ in 0..30 {
+            assert_eq!(label(&mut cache, 400).as_deref(), Some("job-400"));
+        }
+        assert_eq!(lookups.get(), 1, "one `ps` for thirty polls");
+        assert_eq!(label(&mut cache, 512).as_deref(), Some("job-512"));
+        assert_eq!(lookups.get(), 2, "a new job is named again");
+    }
+
+    #[test]
     fn foreground_labels_name_the_script_an_interpreter_runs() {
         assert_eq!(
             command_label("node /x/node_modules/.bin/vite --port 3000").as_deref(),
@@ -1655,15 +1934,108 @@ mod tests {
     }
 
     #[test]
-    fn colours_follow_the_dark_palette_and_xterm_cube() {
-        assert_eq!(indexed_rgb(1), 0xf87171);
-        assert_eq!(indexed_rgb(16), 0x000000);
-        assert_eq!(indexed_rgb(196), 0xff0000);
-        assert_eq!(indexed_rgb(232), 0x080808);
-        assert_eq!(indexed_rgb(255), 0xeeeeee);
+    fn indexed_colours_follow_the_dark_palette_and_xterm_cube() {
+        assert_eq!(indexed_rgb(1, false), 0xf87171);
+        assert_eq!(indexed_rgb(16, false), 0x000000);
+        assert_eq!(indexed_rgb(196, false), 0xff0000);
+        assert_eq!(indexed_rgb(232, false), 0x080808);
+        assert_eq!(indexed_rgb(255, false), 0xeeeeee);
+        assert_eq!(color_fg_bg(false), "15;0");
+    }
+
+    #[test]
+    fn light_theme_palette_replies_and_inverse_fallback_follow_the_theme() {
+        let light = crate::settings::Preferences::from(monocode_core::prefs_schema::Preferences {
+            theme: "light".into(),
+            ..Default::default()
+        });
+        crate::theme::configure(&light.theme_input(), false);
         let colors = Colors::default();
-        assert_eq!(hex(color_rgb(257, &colors)), OSC_BACKGROUND);
-        assert_eq!(hex(color_rgb(258, &colors)), ACCENT);
+        let background = hex(color_rgb(257, &colors));
+        let foreground = hex(color_rgb(256, &colors));
+        let luminance = |value: u32| {
+            let channel = |shift: u32| ((value >> shift) & 0xff) as f32 / 255.;
+            0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
+        };
+        assert!(luminance(background) > 0.8, "{background:06x}");
+        assert!(luminance(foreground) < 0.4, "{foreground:06x}");
+        assert_eq!(background, rgb_value(background_base()));
+        assert_eq!(color_fg_bg(true), "0;15");
+        for index in [7, 15] {
+            assert!(
+                luminance(hex(color_rgb(index, &colors))) < 0.5,
+                "ANSI {index} must stay readable on the light surface"
+            );
+        }
+        assert_ne!(indexed_rgb(7, true), indexed_rgb(7, false));
+        let inverse_fallback = surface();
+        assert!(inverse_fallback.l > 0.8, "{inverse_fallback:?}");
+        crate::theme::configure(
+            &crate::settings::Preferences::default().theme_input(),
+            false,
+        );
+        assert!(surface().l < 0.2);
+    }
+
+    #[gpui::test]
+    fn hovering_repaints_only_when_the_link_underneath_changes(cx: &mut gpui::TestAppContext) {
+        let view = cx.new(|cx| Terminal::new("/tmp".into(), cx));
+        let repaints = Rc::new(Cell::new(0));
+        let seen = repaints.clone();
+        let _watch = cx.update(|cx| cx.observe(&view, move |_, _| seen.set(seen.get() + 1)));
+        view.update(cx, |terminal, _| {
+            let cell = size(px(8.), px(16.));
+            terminal.resize(30, 4, cell);
+            terminal.geometry.set(Some(Geometry {
+                origin: point(px(0.), px(0.)),
+                cell,
+            }));
+            write_note(&terminal.term, "plain words https://example.com/a tail");
+        });
+        let hover = |column: Option<usize>, cx: &mut gpui::TestAppContext| {
+            let position = column.map(|column| point(px(column as f32 * 8. + 1.), px(1.)));
+            view.update(cx, |terminal, cx| terminal.hover_to(position, cx));
+            cx.run_until_parked();
+            repaints.get()
+        };
+        assert_eq!(hover(Some(1), cx), 0);
+        assert_eq!(hover(Some(3), cx), 0);
+        assert_eq!(hover(Some(9), cx), 0, "plain text has no underline to move");
+        assert_eq!(hover(Some(15), cx), 1, "entering the link underlines it");
+        assert_eq!(hover(Some(20), cx), 1);
+        assert_eq!(hover(Some(25), cx), 1, "moving along the same link is free");
+        view.read_with(cx, |terminal, _| {
+            assert_eq!(
+                terminal.hover_link.as_ref().map(|link| link.uri.as_str()),
+                Some("https://example.com/a")
+            );
+        });
+        assert_eq!(hover(Some(1), cx), 2, "leaving the link clears it");
+        assert_eq!(hover(None, cx), 2);
+    }
+
+    #[gpui::test]
+    fn input_typed_while_the_shell_starts_is_kept_for_it(cx: &mut gpui::TestAppContext) {
+        let view = cx.new(|cx| Terminal::new("/tmp".into(), cx));
+        view.update(cx, |terminal, cx| {
+            terminal.starting = true;
+            terminal.run("ls -la", cx);
+            terminal.input(b"x".to_vec(), cx);
+            // The shell's first device-attributes query is answered by the
+            // grid before the UI has attached the PTY.
+            terminal.on_event(TermEvent::PtyWrite("\x1b[?6c".into()), cx);
+            assert_eq!(terminal.pending_input, b"ls -la\rx\x1b[?6c");
+            terminal.attach(
+                Started {
+                    sender: None,
+                    master_fd: -1,
+                    shell_pid: 0,
+                },
+                cx,
+            );
+            assert!(!terminal.starting);
+            assert!(terminal.pending_input.is_empty());
+        });
     }
 
     #[test]
@@ -1673,12 +2045,14 @@ mod tests {
             columns: 60,
             lines: 10,
         };
-        let spawned = spawn(&dir, size, 1);
-        let sender = spawned.sender.expect("the shell started");
-        assert!(spawned.shell_pid > 1);
+        let (term, listener, events) = fresh_term(size);
+        let mut started = start(&term, listener, &dir, size, 1, false);
+        let sender = started.sender.take().expect("the shell started");
+        let (master_fd, shell_pid) = (started.master_fd, std::mem::take(&mut started.shell_pid));
+        assert!(shell_pid > 1);
         let _ = sender.send(Msg::Input(Cow::Borrowed(b"printf 'mono%scode\\n' -\r")));
         let screen = || {
-            let term = spawned.term.lock();
+            let term = term.lock();
             let grid = term.grid();
             (0..grid.screen_lines())
                 .map(|line| {
@@ -1698,15 +2072,17 @@ mod tests {
             }
         }
         assert!(seen, "{}", screen());
-        assert_eq!(spawned.term.lock().columns(), 60);
+        assert_eq!(term.lock().columns(), 60);
         // The shell owns the foreground while it waits at a prompt.
-        assert_eq!(foreground_label(spawned.master_fd, spawned.shell_pid), None);
+        assert_eq!(foreground_group(master_fd, shell_pid), None);
         let _ = sender.send(Msg::Input(Cow::Borrowed(b"exit\r")));
         let mut exited = false;
         for _ in 0..250 {
             std::thread::sleep(Duration::from_millis(20));
-            if let Ok(TermEvent::ChildExit(_)) = spawned.events.try_recv() {
-                exited = true;
+            while let Ok(event) = events.try_recv() {
+                exited |= matches!(event, TermEvent::ChildExit(_));
+            }
+            if exited {
                 break;
             }
         }

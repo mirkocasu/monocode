@@ -1,8 +1,35 @@
 //! The three application destinations share one navigation and focus boundary.
-use super::*;
+use super::{MenuTarget, Shell, session_loading, tabs::TAB_CLOSE_MIN_WIDTH};
+use crate::inbox_service::{Changed, InboxService};
+use crate::tab_tile::title_tab_plate;
+use crate::theme::*;
+use crate::ui::icon;
 use crate::{automations, inbox, notes};
+use crate::{
+    popover::Anchor,
+    store::locked,
+    tab_tile::{Face, NARROW_TAB, TAB_TILE, TAB_TILE_GAP, mark_tile},
+    workspace::TitleTab,
+};
+use gpui::prelude::*;
+use gpui::{
+    AnyElement, App, Context, Focusable, MouseButton, MouseDownEvent, Role, SharedString,
+    StyleRefinement, Window, div, px,
+};
 
 pub(super) use crate::workspace::AppView;
+
+pub(super) struct SurfaceTab {
+    pub(super) tab: TitleTab,
+    pub(super) menu: MenuTarget,
+    pub(super) label: &'static str,
+    pub(super) icon: &'static str,
+    pub(super) id: SharedString,
+    /// Hover group that reveals the close button.
+    pub(super) group: &'static str,
+    pub(super) close_id: SharedString,
+    pub(super) active: bool,
+}
 
 impl Shell {
     pub(super) fn app_view_open(&self) -> bool {
@@ -23,17 +50,48 @@ impl Shell {
         width: f32,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
-        let active = self.active_app_view == Some(view);
+        let label = view.label();
+        self.surface_title_tab(
+            SurfaceTab {
+                tab: TitleTab::App(view),
+                menu: MenuTarget::AppTab(view),
+                label,
+                icon: view.icon(),
+                id: format!("app-title-tab-{label}").into(),
+                group: "app-title-tab",
+                close_id: format!("close-app-tab-{label}").into(),
+                active: self.active_app_view == Some(view),
+            },
+            width,
+            cx,
+        )
+    }
+
+    /// A title bar tab for a page that has no conversation behind it.
+    pub(super) fn surface_title_tab(
+        &self,
+        spec: SurfaceTab,
+        width: f32,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let SurfaceTab {
+            tab,
+            menu,
+            label,
+            icon: icon_name,
+            id,
+            group,
+            close_id,
+            active,
+        } = spec;
         let close = active || width >= TAB_CLOSE_MIN_WIDTH;
+        let (tab_id, close_selector) = (id.clone(), close_id.clone());
         div()
-            .id(SharedString::from(format!(
-                "app-title-tab-{}",
-                view.label()
-            )))
-            .debug_selector(move || format!("app-title-tab-{}", view.label()))
-            .group("app-title-tab")
+            .id(id)
+            .debug_selector(move || tab_id.to_string())
+            .group(group)
             .role(Role::Tab)
-            .aria_label(view.label())
+            .aria_label(label)
             .aria_selected(active)
             .cursor_pointer()
             .w(px(width))
@@ -52,13 +110,13 @@ impl Shell {
                         d.px(px(((width - TAB_TILE.w) / 2.).max(0.)))
                     })
                     .gap(px(TAB_TILE_GAP))
-                    .group_hover("app-title-tab", |s| {
+                    .group_hover(group, |s| {
                         s.text_color(content(1.)).bg(title_tab_fill(active, true))
                     })
                     .child(mark_tile(
                         &TAB_TILE,
                         Face::Neutral,
-                        icon(view.icon(), 14.).text_color(crate::tab_tile::tile_ink()),
+                        icon(icon_name, 14.).text_color(crate::tab_tile::tile_ink()),
                     ))
                     .child(
                         div()
@@ -66,19 +124,17 @@ impl Shell {
                             .flex_1()
                             .truncate()
                             .text_size(px(TITLE_TAB_TEXT_SIZE))
-                            .child(view.label()),
+                            .child(label),
                     ),
             )
             .when(close, |d| {
+                let closing = tab.clone();
                 d.child(
                     div()
-                        .id(SharedString::from(format!(
-                            "close-app-tab-{}",
-                            view.label()
-                        )))
-                        .debug_selector(move || format!("close-app-tab-{}", view.label()))
+                        .id(close_id)
+                        .debug_selector(move || close_selector.to_string())
                         .role(Role::Button)
-                        .aria_label(format!("Close {}", view.label()))
+                        .aria_label(format!("Close {label}"))
                         .absolute()
                         .right_1()
                         .top(px(10.))
@@ -88,45 +144,38 @@ impl Shell {
                         .items_center()
                         .justify_center()
                         .opacity(0.)
-                        .group_hover("app-title-tab", |s| s.opacity(1.))
+                        .group_hover(group, |s| s.opacity(1.))
                         .hover(|s| s.bg(content(0.1)))
                         .child(icon("close", 12.))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
-                            this.close_title_tabs(&[TitleTab::App(view)], None, window, cx);
+                            this.close_title_tabs(std::slice::from_ref(&closing), None, window, cx);
                         })),
                 )
             })
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, event, _, cx| {
-                    this.start_tab_drag(TitleTab::App(view), event, cx)
-                }),
-            )
+            .on_mouse_down(MouseButton::Left, {
+                let tab = tab.clone();
+                cx.listener(move |this, event, _, cx| this.start_tab_drag(tab.clone(), event, cx))
+            })
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                    this.open_menu(
-                        MenuTarget::AppTab(view),
-                        Anchor::Point(event.position),
-                        window,
-                        cx,
-                    )
+                    this.open_menu(menu.clone(), Anchor::Point(event.position), window, cx)
                 }),
             )
-            .on_mouse_up(
-                MouseButton::Middle,
+            .on_mouse_up(MouseButton::Middle, {
+                let tab = tab.clone();
                 cx.listener(move |this, _, window, cx| {
                     cx.stop_propagation();
-                    this.close_title_tabs(&[TitleTab::App(view)], None, window, cx);
-                }),
-            )
+                    this.close_title_tabs(std::slice::from_ref(&tab), None, window, cx);
+                })
+            })
             .on_click(cx.listener(move |this, _, window, cx| {
-                if std::mem::take(&mut this.skip_tab_click) {
+                if this.tabs.take_skip_click() {
                     return;
                 }
-                this.open_title_tab(&TitleTab::App(view), window, cx);
+                this.open_title_tab(&tab, window, cx);
             }))
     }
     /// Reads how many notes the store holds for the sidebar's Notes row.
@@ -179,7 +228,7 @@ impl Shell {
         if let Some(tab) = self.active_title_tab(cx) {
             self.remember_title_tab(tab);
         }
-        self.persist(cx);
+        self.reconcile_navigation(cx);
         cx.notify();
     }
 
@@ -203,7 +252,7 @@ impl Shell {
             self.leave_app_views(cx);
         }
         self.active_app_view = Some(view);
-        if !self.workspace.classic_layout {
+        if !self.layout_mode().is_classic() {
             self.remember_title_tab(TitleTab::App(view));
             self.reveal_active_tab(cx);
         }
@@ -211,15 +260,33 @@ impl Shell {
         self.sync_right_panel(cx);
         self.invalidate_chrome(cx);
         self.focus_app_view(window, cx);
-        self.persist(cx);
+        self.save(cx);
         cx.notify();
     }
 
+    /// The open app view, drawn again only when it changes itself: Shell's
+    /// own redraws reuse what it drew.
     pub(super) fn app_view_body(&self) -> Option<AnyElement> {
+        let view = self.active_app_view_handle()?;
+        Some(
+            view.cached(StyleRefinement::default().size_full())
+                .into_any_element(),
+        )
+    }
+
+    fn active_app_view_handle(&self) -> Option<gpui::AnyView> {
         match self.active_app_view? {
-            AppView::Notes => self.notes.clone().map(IntoElement::into_any_element),
-            AppView::Inbox => self.inbox.clone().map(IntoElement::into_any_element),
-            AppView::Automations => self.automations.clone().map(IntoElement::into_any_element),
+            AppView::Notes => self.notes.clone().map(Into::into),
+            AppView::Inbox => self.inbox.clone().map(Into::into),
+            AppView::Automations => self.automations.clone().map(Into::into),
+        }
+    }
+
+    /// The open app view shows times relative to now ("3m", a run's
+    /// minutes): the session clock draws it again.
+    pub(super) fn tick_app_view(&self, cx: &mut App) {
+        if let Some(view) = self.active_app_view_handle() {
+            cx.notify(view.entity_id());
         }
     }
 
@@ -240,8 +307,9 @@ impl Shell {
 
     pub(super) fn open_notes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.prepare_app_view(window, cx);
-        if self.notes.is_none() {
-            let view = cx.new(|cx| notes::Notes::new(self.store.clone(), cx));
+        let fresh = self.notes.is_none();
+        if fresh {
+            let view = cx.new(|cx| notes::Notes::new(self.store.clone(), window, cx));
             self.app_view_events.push(cx.subscribe_in(
                 &view,
                 window,
@@ -264,11 +332,12 @@ impl Shell {
         }
         if let Some(notes) = &self.notes {
             let cwd = self.workspace.project.clone();
-            let projects = self.workspace.projects.clone();
+            let projects = self.workspace.projects().to_vec();
             notes.update(cx, |notes, cx| {
-                notes.set_appearances(self.workspace.project_appearance.clone(), cx);
                 notes.set_context(cwd, projects, cx);
-                notes.refresh(cx);
+                if !fresh {
+                    notes.refresh(cx);
+                }
             });
         }
         self.show_app_view(AppView::Notes, window, cx);
@@ -278,16 +347,39 @@ impl Shell {
         self.prepare_app_view(window, cx);
         self.ensure_background_inbox(window, cx);
         if let Some(inbox) = &self.inbox {
-            inbox.update(cx, |inbox, cx| inbox.refresh(cx));
+            inbox.update(cx, |inbox, cx| inbox.refresh_on_open(cx));
         }
         self.show_app_view(AppView::Inbox, window, cx);
     }
 
+    /// See [`inbox::Inbox::heartbeat_items`]; None while no Inbox exists.
+    pub(crate) fn inbox_for_heartbeat(
+        &self,
+        projects: &[String],
+        since: u64,
+        cx: &App,
+    ) -> Option<(Vec<monocode_core::inbox::Item>, u64)> {
+        self.inbox
+            .as_ref()?
+            .read(cx)
+            .heartbeat_items(projects, since)
+    }
+
     pub(super) fn ensure_background_inbox(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.inbox.is_none() {
-            let projects = self.workspace.projects.iter().map(Into::into).collect();
+            let projects = self.workspace.projects().iter().map(Into::into).collect();
             let cwd = self.workspace.project.clone().into();
-            let view = cx.new(|cx| inbox::Inbox::new(self.store.clone(), projects, cwd, cx));
+            let connections = cx.new(|_| InboxService::default());
+            let view = cx.new(|cx| {
+                inbox::Inbox::new(
+                    self.store.clone(),
+                    connections.clone(),
+                    projects,
+                    cwd,
+                    window,
+                    cx,
+                )
+            });
             self.app_view_events.push(cx.subscribe_in(
                 &view,
                 window,
@@ -297,51 +389,50 @@ impl Shell {
                     inbox::Event::StartSession { item, prompt } => {
                         this.start_inbox_session(item.as_ref().clone(), prompt.clone(), cx);
                     }
-                    inbox::Event::ItemsChanged(items) => {
-                        this.inbox_automation_events(items.clone(), cx)
+                    // The Inbox notifies on every keystroke and selection; the
+                    // shell shows only its unread mark.
+                    inbox::Event::UnreadChanged => {
+                        this.invalidate_chrome(cx);
+                        cx.notify();
                     }
                 },
             ));
-            self.app_view_events
-                .push(cx.observe(&view, |this, inbox, cx| {
+            self.app_view_events.push(cx.subscribe(
+                &connections,
+                |this, service, _: &Changed, cx| {
                     if let Some(automations) = &this.automations {
-                        let connections = inbox
-                            .read(cx)
-                            .connection_statuses()
-                            .into_iter()
-                            .map(|(provider, (connected, _))| (provider, connected))
-                            .collect();
+                        let connected = service.read(cx).connected();
                         automations
-                            .update(cx, |view, cx| view.set_trigger_connections(connections, cx));
+                            .update(cx, |view, cx| view.set_trigger_connections(connected, cx));
                     }
-                    this.invalidate_chrome(cx);
                     this.sync_settings(cx);
                     cx.notify();
-                }));
+                },
+            ));
+            self.inbox_connections = Some(connections);
             self.inbox = Some(view);
         }
         if let Some(inbox) = &self.inbox {
-            let projects = self.workspace.projects.iter().map(Into::into).collect();
+            let projects = self.workspace.projects().iter().map(Into::into).collect();
             let cwd = self.workspace.project.clone().into();
             inbox.update(cx, |inbox, cx| {
-                inbox.set_appearances(self.workspace.project_appearance.clone(), cx);
                 inbox.set_context(projects, cwd, cx);
             });
         }
     }
 
     pub(super) fn open_automations(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(service) = self.automation_state.service.clone() else {
-            self.automation_state.open_requested = Some(self.navigation_revision);
-            self.initialize_automations(cx);
-            return;
-        };
         self.prepare_app_view(window, cx);
-        if self.automations.is_none() {
+        // The trigger menu offers the providers the Inbox has connected.
+        if crate::outside::live(cx) {
+            self.ensure_background_inbox(window, cx);
+        }
+        let fresh = self.automations.is_none();
+        if fresh {
             let cwd = self.workspace.project.clone();
-            let projects = self.workspace.projects.clone();
-            let view = cx.new(|cx| automations::Automations::new(service, cwd, projects, cx));
-            view.update(cx, |view, cx| view.set_database(self.store.clone(), cx));
+            let projects = self.workspace.projects().to_vec();
+            let view =
+                cx.new(|cx| automations::Automations::new(self.store.clone(), cwd, projects, cx));
             self.app_view_events.push(cx.subscribe_in(
                 &view,
                 window,
@@ -351,11 +442,22 @@ impl Shell {
                         this.launch_automation(run.as_ref().clone(), true, cx)
                     }
                     automations::Event::OpenSession(id) => {
-                        let native = locked(&this.store)
-                            .ok()
-                            .and_then(|store| store.resolve_existing_session_id(id));
-                        if let Some(id) = native {
-                            this.open(id, window, cx);
+                        if let Some(native) = this.store.resolve_existing_session_id_cached(id) {
+                            this.open(native, window, cx);
+                        } else {
+                            let store = this.store.clone();
+                            let id = id.clone();
+                            let work = cx.background_executor().spawn(async move {
+                                store.resolve_existing_session_id_reading(&id)
+                            });
+                            cx.spawn_in(window, async move |this, cx| {
+                                if let Ok(Some(native)) = work.await {
+                                    let _ = this.update_in(cx, |this, window, cx| {
+                                        this.open(native, window, cx)
+                                    });
+                                }
+                            })
+                            .detach();
                         }
                     }
                 },
@@ -364,26 +466,24 @@ impl Shell {
         }
         if let Some(view) = &self.automations {
             let cwd = self.workspace.project.clone();
-            let projects = self.workspace.projects.clone();
+            let projects = self.workspace.projects().to_vec();
             view.update(cx, |view, cx| {
-                view.set_appearances(self.workspace.project_appearance.clone(), cx);
                 let connections = self
-                    .inbox
+                    .inbox_connections
                     .as_ref()
-                    .map(|inbox| inbox.read(cx).connection_statuses())
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|(provider, (connected, _))| (provider, connected))
-                    .collect();
+                    .map(|service| service.read(cx).connected())
+                    .unwrap_or_default();
                 view.set_trigger_connections(connections, cx);
                 view.set_context(cwd, projects, cx);
-                view.refresh(cx);
+                if !fresh {
+                    view.refresh(cx);
+                }
             });
         }
         self.show_app_view(AppView::Automations, window, cx);
     }
 
-    fn note_to_chat(
+    pub(super) fn note_to_chat(
         &mut self,
         note: monocode_core::notes::Note,
         window: &mut Window,
@@ -395,34 +495,22 @@ impl Shell {
             .filter(|path| !path.is_empty())
             .unwrap_or_else(|| self.workspace.project.clone());
         let choice = self.new_chat_choice(&cwd);
-        let kind = choice.kind;
+        let defaults = session_loading::NewSessionDefaults::read(choice, &cwd, cx);
         let store = self.store.clone();
-        let settings = monocode_core::agent::Settings {
-            model: choice.model,
-            effort: crate::conversation::preferred_effort(kind.id(), cx),
-            access: self
-                .workspace
-                .preferences
-                .default_access
-                .as_deref()
-                .map(monocode_core::agent::AccessMode::from_id)
-                .unwrap_or_default(),
-            account: crate::accounts::get(cx)
-                .map(|accounts| accounts.read(cx).selected(kind, &cwd))
-                .unwrap_or_default(),
-            ..Default::default()
-        };
         self.leave_app_views(cx);
         self.navigation_revision += 1;
         let revision = self.navigation_revision;
         let work = cx.background_executor().spawn(async move {
             let store = locked(&store)?;
-            let mut summary = store.create(kind.id(), &cwd)?;
-            if !note.title.trim().is_empty() {
-                store.title(summary.id, &note.title)?;
-                summary.title = note.title.clone();
-            }
-            store.save_agent_settings(summary.id, &settings)?;
+            let title = (!note.title.trim().is_empty()).then(|| note.title.clone());
+            let (summary, settings) = defaults.create_with(
+                &store,
+                &cwd,
+                session_loading::NewSessionOverrides {
+                    title,
+                    ..Default::default()
+                },
+            )?;
             Ok::<_, String>((summary, settings, note))
         });
         cx.spawn(async move |this, cx| {
@@ -431,16 +519,18 @@ impl Shell {
                 Ok((summary, settings, note)) => {
                     let id = summary.id;
                     this.add(summary, cx);
-                    this.sessions[&id].update(cx, |view, cx| {
-                        view.seed_new_settings(settings, cx);
-                        view.input.update(cx, |input, cx| {
-                            input.set_text(format!("@note/{} ", note.slug), cx)
+                    if let Some(view) = this.sessions.view(id).cloned() {
+                        view.update(cx, |view, cx| {
+                            view.seed_new_settings(settings, cx);
+                            view.input().update(cx, |input, cx| {
+                                input.set_text(format!("@note/{} ", note.slug), cx)
+                            });
                         });
-                    });
+                    }
                     if this.navigation_revision == revision {
                         this.activate_session(id, window, cx);
                     }
-                    this.persist(cx);
+                    this.save(cx);
                 }
                 Err(error) => {
                     this.error = Some(error);
@@ -453,7 +543,7 @@ impl Shell {
         self.focus_active(window, cx);
     }
 
-    fn start_inbox_session(
+    pub(super) fn start_inbox_session(
         &mut self,
         item: monocode_core::inbox::Item,
         prompt: String,
@@ -465,22 +555,7 @@ impl Shell {
             item.project_path.clone()
         };
         let choice = self.new_chat_choice(&cwd);
-        let kind = choice.kind;
-        let settings = monocode_core::agent::Settings {
-            model: choice.model,
-            effort: crate::conversation::preferred_effort(kind.id(), cx),
-            access: self
-                .workspace
-                .preferences
-                .default_access
-                .as_deref()
-                .map(monocode_core::agent::AccessMode::from_id)
-                .unwrap_or_default(),
-            account: crate::accounts::get(cx)
-                .map(|accounts| accounts.read(cx).selected(kind, &cwd))
-                .unwrap_or_default(),
-            ..Default::default()
-        };
+        let defaults = session_loading::NewSessionDefaults::read(choice, &cwd, cx);
         let store = self.store.clone();
         self.navigation_revision += 1;
         let revision = self.navigation_revision;
@@ -489,12 +564,15 @@ impl Shell {
                 return Err("Choose a project folder before starting work on this item".into());
             }
             let store = locked(&store)?;
-            let mut summary = store.create(kind.id(), &cwd)?;
-            summary.title = format!("{} · {}", item.reference(), item.title);
-            summary.work_item = Some(item.work_item());
-            store.title(summary.id, &summary.title)?;
-            store.set_work_item(summary.id, summary.work_item.as_ref())?;
-            store.save_agent_settings(summary.id, &settings)?;
+            let (summary, settings) = defaults.create_with(
+                &store,
+                &cwd,
+                session_loading::NewSessionOverrides {
+                    title: Some(format!("{} · {}", item.reference(), item.title)),
+                    work_item: Some(item.work_item()),
+                    ..Default::default()
+                },
+            )?;
             Ok::<_, String>((summary, settings, prompt))
         });
         cx.spawn(async move |this, cx| {
@@ -503,12 +581,13 @@ impl Shell {
                 Ok((summary, settings, prompt)) => {
                     let id = summary.id;
                     this.add(summary, cx);
-                    this.sessions[&id]
-                        .update(cx, |view, cx| view.quick_submit(prompt, settings, cx));
+                    if let Some(view) = this.sessions.view(id).cloned() {
+                        view.update(cx, |view, cx| view.quick_submit(prompt, settings, cx));
+                    }
                     if this.navigation_revision == revision {
                         this.activate_session(id, window, cx);
                     }
-                    this.persist(cx);
+                    this.save(cx);
                 }
                 Err(error) => {
                     this.error = Some(error);

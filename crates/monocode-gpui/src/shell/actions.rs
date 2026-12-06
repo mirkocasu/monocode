@@ -1,8 +1,20 @@
 //! Actions: saved project commands the footer runs in a dock terminal with
 //! one click. The button shows the last action run; its chevron lists the
 //! rest and opens the editor.
-use super::*;
+use super::{MenuTarget, Shell, terminals};
+use crate::theme::*;
+use crate::ui::icon;
 use crate::workspace::{ACTION_ICONS, ProjectAction};
+use crate::{
+    input,
+    popover::{Anchor, MenuAction, MenuItem, popover},
+};
+use gpui::prelude::*;
+use gpui::{
+    AnyElement, Context, Entity, Focusable, FontWeight, Role, SharedString, Subscription, Window,
+    div, px, rgb,
+};
+use monocode_core::util::paths::is_remote_path;
 
 pub(super) struct ActionDialog {
     /// The action being edited, or `None` for a new one.
@@ -35,7 +47,7 @@ impl Shell {
     /// sits idle at a prompt and opening a fresh one otherwise.
     pub(super) fn run_action(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let project = self.workspace.project.clone();
-        if project.starts_with("remote://") {
+        if is_remote_path(&project) {
             self.error = Some("Actions are not available on remote projects.".into());
             cx.notify();
             return;
@@ -46,9 +58,10 @@ impl Shell {
         self.workspace
             .last_actions
             .insert(project.clone(), action.id.clone());
+        self.action_terminals.retain(|_, t| t.upgrade().is_some());
         self.ensure_terminals(&project, cx);
         let key = (project.clone(), action.id.clone());
-        let live = self.terminals.get(&project).cloned().unwrap_or_default();
+        let live = self.live_terminals_for(&project);
         let reuse = self
             .action_terminals
             .get(&key)
@@ -60,30 +73,26 @@ impl Shell {
             });
         let reveal = self.workspace.preferences.action_opens_terminal;
         // The right panel shows the terminal instead of the dock.
-        let in_panel = self.terminal_in_panel(cx);
-        let viewport = self.viewport();
-        let dock = self.workspace.docks.entry(project.clone()).or_default();
-        let was_open = dock.open && !dock.terminals.is_empty();
+        let in_panel = self.terminal_placement(cx) == terminals::Placement::Panel;
+        let was_open = self
+            .workspace
+            .dock(&project)
+            .is_some_and(|dock| dock.open && !dock.is_empty());
         let terminal = match reuse {
             Some((ix, terminal)) => {
                 if reveal {
-                    dock.active = ix;
-                    dock.open |= !in_panel;
+                    self.workspace.dock_set_active_index(&project, ix);
+                    if !in_panel {
+                        self.workspace.dock_set_open(&project, true);
+                    }
                 }
                 terminal
             }
             None => {
                 let cwd = self.terminal_cwd(cx);
-                let dock = self.workspace.docks.entry(project.clone()).or_default();
-                dock.size = dock.side.clamp(dock.size, viewport);
-                dock.add(cwd.clone());
-                // `add` opens the dock; a background run leaves it as it was.
-                dock.open = (reveal && !in_panel) || was_open;
-                let terminal = self.spawn_terminal(cwd, cx);
-                self.terminals
-                    .entry(project.clone())
-                    .or_default()
-                    .push(terminal.clone());
+                // Opening shows the dock when reveal applies; a background run keeps it as it was.
+                let open = (reveal && !in_panel) || was_open;
+                let terminal = self.add_dock_terminal(&project, cwd, open, cx);
                 self.action_terminals.insert(key, terminal.downgrade());
                 terminal
             }
@@ -92,16 +101,15 @@ impl Shell {
         if reveal && in_panel {
             self.show_panel_terminal(window, cx);
         } else if reveal {
-            if let Some(dock) = self.workspace.docks.get(&project) {
-                self.dock_tab_scroll.scroll_to_item(dock.active);
-            }
+            self.reveal_dock_tab(&project);
             if !was_open {
                 self.slide_dock(true, cx);
             }
             self.focus_terminal(window, cx);
             self.fit_sidebar(cx);
         }
-        self.persist(cx);
+        self.invalidate_chrome(cx);
+        self.save(cx);
         cx.notify();
     }
 
@@ -155,14 +163,14 @@ impl Shell {
 
     /// The footer's split button: run the current action, or pick another.
     pub(super) fn actions_button(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if self.workspace.project.starts_with("remote://") {
+        if is_remote_path(&self.workspace.project) {
             return None;
         }
-        let classic = self.workspace.boxy_layout();
+        let squared = self.layout_mode().squared();
         let current = self.current_action().cloned();
         let menu_open = self.menu_open(&MenuTarget::Actions);
         // Each part rounds fully inside the frame's 2px inset.
-        let outer = if classic { 6. } else { 10. };
+        let outer = if squared { 6. } else { 10. };
         let segment = |id: &'static str| {
             div()
                 .id(id)
@@ -177,7 +185,7 @@ impl Shell {
                 .group_hover("footer-actions", |s| s.text_color(content(0.8)))
                 .hover(|s| s.bg(content(0.08)).text_color(content(1.)))
         };
-        let pad = px(if classic { 4. } else { 6. });
+        let pad = px(if squared { 4. } else { 6. });
         let main = match &current {
             Some(action) => {
                 let id = action.id.clone();
@@ -254,7 +262,12 @@ impl Shell {
             .and_then(|id| self.project_actions().iter().find(|a| a.id == *id))
             .cloned();
         let name = cx.new(|cx| input::Input::field("Action name", "Test", content(0.3), cx));
-        let command = cx.new(input::Input::action_command);
+        let command = cx.new(|cx| {
+            input::Input::textarea(cx)
+                .label("Command")
+                .placeholder("bun test")
+                .rows(60., 120.)
+        });
         if let Some(action) = &existing {
             name.update(cx, |i, cx| i.set_text(action.name.clone(), cx));
             command.update(cx, |i, cx| i.set_text(action.command.clone(), cx));
@@ -307,8 +320,8 @@ impl Shell {
         let Some(dialog) = &mut self.action_dialog else {
             return;
         };
-        let name = dialog.name.read(cx).content.trim().to_owned();
-        let command = dialog.command.read(cx).content.trim().to_owned();
+        let name = dialog.name.read(cx).text().trim().to_owned();
+        let command = dialog.command.read(cx).text().trim().to_owned();
         if name.is_empty() || command.is_empty() {
             dialog.error = Some("Give the action a name and a command.".into());
             cx.notify();
@@ -330,7 +343,7 @@ impl Shell {
             None => actions.push(action.clone()),
         }
         self.workspace.last_actions.insert(project, action.id);
-        self.persist(cx);
+        self.save(cx);
         self.close_action_dialog(window, cx);
     }
     fn delete_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -348,7 +361,7 @@ impl Shell {
             self.workspace.last_actions.remove(&project);
         }
         self.action_terminals.remove(&(project, id));
-        self.persist(cx);
+        self.save(cx);
         self.close_action_dialog(window, cx);
     }
 
@@ -431,7 +444,7 @@ impl Shell {
                 .child(crate::modal::scrim("action-scrim"))
                 .child(
                     popover("action-modal", anchor)
-                        .modal_surface(self.workspace.boxy_layout())
+                        .modal_surface(self.layout_mode().squared())
                         .width(width)
                         .gap(0.)
                         .priority(60)
@@ -498,7 +511,7 @@ impl Shell {
                                                 .id("action-error")
                                                 .role(Role::Alert)
                                                 .text_size(px(11.))
-                                                .text_color(rgb(0xf87171))
+                                                .text_color(rgb(crate::ui::DANGER))
                                                 .child(error.clone()),
                                             None => div()
                                                 .id("action-help")
@@ -560,6 +573,43 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     #[gpui::test]
+    fn a_closed_action_terminal_leaves_no_entry_behind(cx: &mut gpui::TestAppContext) {
+        let (window, _, _) = crate::shell::tests::window(cx);
+        let action = |id: &str| crate::workspace::ProjectAction {
+            id: id.into(),
+            name: id.into(),
+            command: "true".into(),
+            icon: "play".into(),
+        };
+        window
+            .update(cx, |shell, window, cx| {
+                let project = shell.workspace.project.clone();
+                shell
+                    .workspace
+                    .actions
+                    .insert(project, vec![action("build"), action("test")]);
+                shell.run_action("build", window, cx);
+                assert_eq!(shell.action_terminals.len(), 1);
+                let terminal = shell.live_terminals()[0].clone();
+                terminal.update(cx, |t, _| t.foreground = None);
+                shell.close_terminal(0, window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, window, cx| {
+                shell.run_action("test", window, cx);
+                let keys: Vec<_> = shell
+                    .action_terminals
+                    .keys()
+                    .map(|k| k.1.as_str())
+                    .collect();
+                assert_eq!(keys, ["test"]);
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
     fn saved_actions_run_in_one_reused_terminal(cx: &mut gpui::TestAppContext) {
         let (window, _, _) = crate::shell::tests::window(cx);
         window
@@ -581,17 +631,17 @@ mod tests {
                 );
 
                 shell.run_action(&action.id, window, cx);
-                assert_eq!(shell.terminals[&project].len(), 1);
-                assert!(shell.workspace.docks[&project].open);
+                assert_eq!(shell.live_terminals_for(&project).len(), 1);
+                assert!(shell.workspace.dock(&project).unwrap().open);
                 // The terminal is still busy with the first run, so a second
                 // run opens another; once idle, it is reused.
                 shell.run_action(&action.id, window, cx);
-                assert_eq!(shell.terminals[&project].len(), 2);
-                for t in &shell.terminals[&project] {
+                assert_eq!(shell.live_terminals_for(&project).len(), 2);
+                for t in shell.live_terminals_for(&project) {
                     t.update(cx, |t, _| t.foreground = None);
                 }
                 shell.run_action(&action.id, window, cx);
-                assert_eq!(shell.terminals[&project].len(), 2);
+                assert_eq!(shell.live_terminals_for(&project).len(), 2);
                 shell.open_action_dialog(Some(action.id), window, cx);
             })
             .unwrap();

@@ -1,5 +1,6 @@
 use super::*;
 use gpui::{TestAppContext, WindowBounds, WindowOptions, point};
+use monocode_core::transcript::Role as RowRole;
 
 fn row(role: &str, text: &str) -> Row {
     Row {
@@ -7,6 +8,7 @@ fn row(role: &str, text: &str) -> Row {
         text: text.into(),
         first: true,
         sent_at: None,
+        action: None,
     }
 }
 
@@ -28,7 +30,7 @@ fn chat_mode(cx: &mut TestAppContext, mono: bool) -> gpui::WindowHandle<Transcri
                 cx.new(|_| {
                     let mut view = TranscriptView::new();
                     if mono {
-                        view.mono_mode("cat", 0xe86b5f, "MonoCat");
+                        view.mono_mode("cat", 0xe86b5f, "MonoCat", cards::stub());
                     }
                     view
                 })
@@ -78,7 +80,10 @@ fn ordinary_send_keeps_the_previous_anchor_until_its_prompt_arrives(cx: &mut Tes
                 }
                 let before = view.list.logical_scroll_top();
                 view.streaming(true, cx);
-                assert_eq!(view.anchor_turn, Some(2));
+                assert_eq!(
+                    view.mode.chat().unwrap().anchor_turn,
+                    Some(PromptAnchor::Prompt(2))
+                );
                 assert_eq!(view.list.is_following_tail(), !reading_history);
                 before
             })
@@ -92,11 +97,17 @@ fn ordinary_send_keeps_the_previous_anchor_until_its_prompt_arrives(cx: &mut Tes
                 assert_eq!(after.item_ix, before.item_ix);
                 assert_eq!(after.offset_in_item, before.offset_in_item);
                 assert_eq!(view.follow.offset, 0.);
-                assert!(view.prompt_rise.is_none());
+                assert!(view.mode.chat().unwrap().prompt_rise.is_none());
                 view.patch(4, vec![row("user", "New prompt")], cx);
-                assert_eq!(view.anchor_turn, Some(4));
-                assert_eq!(view.prompt_rise.map(|(at, _)| at), Some(4));
-                assert!(view.prompt_rise_pending);
+                assert_eq!(
+                    view.mode.chat().unwrap().anchor_turn,
+                    Some(PromptAnchor::Prompt(4))
+                );
+                assert_eq!(
+                    view.mode.chat().unwrap().prompt_rise.map(|(at, _)| at),
+                    Some(PromptAnchor::Prompt(4))
+                );
+                assert!(view.mode.chat().unwrap().prompt_rise_pending);
                 assert!(view.list.is_following_tail());
                 assert!(view.follow.measured.is_none());
             })
@@ -110,7 +121,7 @@ fn mono_new_turn_keeps_its_pending_message_below_the_previous_answer(cx: &mut Te
         cx.update(|cx| cx.set_reduce_motion(reduced));
         let view = cx.new(|_| {
             let mut view = TranscriptView::new();
-            view.mono_mode("cat", 0xe86b5f, "MonoCat");
+            view.mono_mode("cat", 0xe86b5f, "MonoCat", cards::stub());
             view
         });
         view.update(cx, |view, cx| {
@@ -131,7 +142,7 @@ fn mono_new_turn_keeps_its_pending_message_below_the_previous_answer(cx: &mut Te
             );
             let assert_order = |view: &TranscriptView| {
                 let answer = view.rows.iter().position(|r| {
-                    r.key.0 == 1 && matches!(r.body, Body::Markdown(_))
+                    r.key.at == 1 && matches!(r.body, Body::Markdown(_))
                 }).unwrap();
                 let pending = view.rows.iter().position(|r| matches!(r.body, Body::Pending(0))).unwrap();
                 assert!(pending > answer, "a new turn must stay below the previous final answer, including while delivery starts");
@@ -141,10 +152,11 @@ fn mono_new_turn_keeps_its_pending_message_below_the_previous_answer(cx: &mut Te
             view.streaming(true, cx);
             assert_order(view);
 
-            let entrance = view.pending_entrances.get("next").copied();
+            let entrance = view.mode.mono().unwrap().pending_entrances.get("next").copied();
             view.submit_prompt(
                 "Next prompt",
-                &monocode_core::agent::Settings {
+                &Default::default(),
+                &monocode_core::agent::TurnRequest {
                     mono_message_id: Some("next".into()),
                     ..Default::default()
                 },
@@ -152,7 +164,7 @@ fn mono_new_turn_keeps_its_pending_message_below_the_previous_answer(cx: &mut Te
             );
             assert!(!view.rows.iter().any(|r| matches!(r.body, Body::Pending(_))),
                 "the optimistic prompt replaces its pending bubble before storage acknowledges it");
-            assert_eq!(view.entrances.get(&2).copied(), entrance,
+            assert_eq!(view.indexed.entrances.get(&2).copied(), entrance,
                 "delivery must keep the pending bubble's animation clock");
             let keys: Vec<_> = view.rows.iter().map(|r| r.key).collect();
             let accepted = view.source[2..].to_vec();
@@ -161,7 +173,7 @@ fn mono_new_turn_keeps_its_pending_message_below_the_previous_answer(cx: &mut Te
             assert_eq!(view.rows.iter().map(|r| r.key).collect::<Vec<_>>(), keys,
                 "storage acceptance must not move or duplicate the prompt");
             assert_eq!(view.mono_activity(), Some((3, "Thinking…".into())));
-            assert_eq!(view.entrances.get(&2).copied(), entrance);
+            assert_eq!(view.indexed.entrances.get(&2).copied(), entrance);
 
             view.set_pending(vec![PendingMessage {
                 id: "follow-up".into(), text: "Another detail".into(), error: None,
@@ -205,7 +217,7 @@ fn mono_pending_messages_show_thinking_and_keep_the_same_height_on_delivery(
                         }],
                         cx,
                     );
-                    view.pending_entrances.insert(
+                    view.mode.mono_mut().unwrap().pending_entrances.insert(
                         "next".into(),
                         Instant::now() - std::time::Duration::from_secs(1),
                     );
@@ -243,7 +255,8 @@ fn mono_pending_messages_show_thinking_and_keep_the_same_height_on_delivery(
                     view.streaming(true, cx);
                     view.submit_prompt(
                         "Next prompt",
-                        &monocode_core::agent::Settings {
+                        &Default::default(),
+                        &monocode_core::agent::TurnRequest {
                             mono_message_id: Some("next".into()),
                             ..Default::default()
                         },
@@ -279,7 +292,7 @@ fn mono_steered_bubbles_align_and_stay_together_after_the_answer_and_reload(
                     vec![row("user", "what"), row("assistant", "")],
                     cx,
                 );
-                view.entrances.clear();
+                view.indexed.entrances.clear();
                 view.set_pending(
                     vec![PendingMessage {
                         id: "steer".into(),
@@ -290,7 +303,7 @@ fn mono_steered_bubbles_align_and_stay_together_after_the_answer_and_reload(
                     }],
                     cx,
                 );
-                view.pending_entrances.insert(
+                view.mode.mono_mut().unwrap().pending_entrances.insert(
                     "steer".into(),
                     Instant::now() - std::time::Duration::from_secs(1),
                 );
@@ -335,7 +348,7 @@ fn mono_steered_bubbles_align_and_stay_together_after_the_answer_and_reload(
                 .iter()
                 .enumerate()
                 .filter(|(_, row)| matches!(row.body, Body::Plain(_)))
-                .map(|(ix, row)| (ix, row.key.0))
+                .map(|(ix, row)| (ix, row.key.at))
                 .collect();
             assert_eq!(
                 users.iter().map(|(_, at)| *at).collect::<Vec<_>>(),
@@ -353,7 +366,7 @@ fn mono_steered_bubbles_align_and_stay_together_after_the_answer_and_reload(
                 "both user messages stay before the Mono reply"
             );
             assert_eq!(view.mono_group_start(3), 1);
-            let (response, _) = view.response_rows(1);
+            let response = &view.source[view.response_range(1)];
             assert!(
                 response
                     .iter()
@@ -364,7 +377,7 @@ fn mono_steered_bubbles_align_and_stay_together_after_the_answer_and_reload(
                 !view
                     .rows
                     .iter()
-                    .any(|row| row.key.0 == 1 && matches!(row.body, Body::Markdown(_))),
+                    .any(|row| row.key.at == 1 && matches!(row.body, Body::Markdown(_))),
                 "nothing was said between the user's messages"
             );
         };
@@ -389,7 +402,7 @@ fn mono_steered_bubbles_align_and_stay_together_after_the_answer_and_reload(
                 view.streaming(false, cx);
                 assert_group(view);
                 (
-                    view.source.clone(),
+                    view.history_rows().to_vec(),
                     serde_json::to_string(&view.turns).unwrap(),
                 )
             })
@@ -397,7 +410,7 @@ fn mono_steered_bubbles_align_and_stay_together_after_the_answer_and_reload(
         assert_alignment(cx);
         let restored = cx.new(|cx| {
             let mut view = TranscriptView::new();
-            view.mono_mode("cat", 0xe86b5f, "MonoCat");
+            view.mono_mode("cat", 0xe86b5f, "MonoCat", cards::stub());
             view.turns = serde_json::from_str(&receipts).unwrap();
             view.restore_history(rows, cx);
             view
@@ -424,7 +437,7 @@ fn a_steer_after_the_mono_spoke_reads_in_order_as_a_new_turn(cx: &mut TestAppCon
     cx.update(|cx| cx.set_reduce_motion(true));
     let view = cx.new(|_| {
         let mut view = TranscriptView::new();
-        view.mono_mode("cat", 0xe86b5f, "MonoCat");
+        view.mono_mode("cat", 0xe86b5f, "MonoCat", cards::stub());
         view
     });
     view.update(cx, |view, cx| {
@@ -452,7 +465,7 @@ fn a_steer_after_the_mono_spoke_reads_in_order_as_a_new_turn(cx: &mut TestAppCon
             view.rows
                 .iter()
                 .position(|r| {
-                    r.key.0 == key
+                    r.key.at == key
                         && if user {
                             matches!(r.body, Body::Plain(_))
                         } else {
@@ -481,7 +494,7 @@ fn mono_follow_ups_stay_above_thinking_until_the_final_answer(cx: &mut TestAppCo
     cx.update(|cx| cx.set_reduce_motion(true));
     let view = cx.new(|_| {
         let mut view = TranscriptView::new();
-        view.mono_mode("cat", 0xe86b5f, "MonoCat");
+        view.mono_mode("cat", 0xe86b5f, "MonoCat", cards::stub());
         view
     });
     view.update(cx, |view, cx| {
@@ -574,13 +587,12 @@ fn optimistic_prompt_anchors_once_and_worker_acceptance_keeps_its_entrance(
             );
             view.visible = true;
             view.streaming(true, cx);
-            view.submit_prompt(
-                "New question",
-                &monocode_core::agent::Settings::default(),
-                cx,
+            view.submit_prompt("New question", &Default::default(), &Default::default(), cx);
+            assert_eq!(
+                view.mode.chat().unwrap().anchor_turn,
+                Some(PromptAnchor::Prompt(2))
             );
-            assert_eq!(view.anchor_turn, Some(2));
-            assert_eq!(view.introduced_prompt, Some(2));
+            assert_eq!(view.mode.chat().unwrap().introduced_prompt, Some(2));
             assert!(
                 view.rows
                     .iter()
@@ -591,16 +603,20 @@ fn optimistic_prompt_anchors_once_and_worker_acceptance_keeps_its_entrance(
                     .iter()
                     .any(|row| matches!(row.body, Body::WorkLine { .. }))
             );
-            let entrance = view.prompt_rise;
+            let entrance = view.mode.chat().unwrap().prompt_rise;
             assert!(entrance.is_some());
             let accepted = view.source[2..].to_vec();
             view.patch(2, accepted, cx);
             assert_eq!(view.source.len(), 4);
             assert_eq!(
-                view.prompt_rise, entrance,
+                view.mode.chat().unwrap().prompt_rise,
+                entrance,
                 "saving must not restart the message animation"
             );
-            assert_eq!(view.anchor_turn, Some(2));
+            assert_eq!(
+                view.mode.chat().unwrap().anchor_turn,
+                Some(PromptAnchor::Prompt(2))
+            );
         })
         .unwrap();
 }
@@ -620,7 +636,7 @@ fn ordinary_short_replies_fill_the_prompt_spacer_without_moving_the_chat(cx: &mu
                 cx,
             );
             view.visible = true;
-            view.prompt_rise = None;
+            view.mode.chat_mut().unwrap().prompt_rise = None;
         })
         .unwrap();
     render(window, cx);
@@ -652,7 +668,7 @@ fn ordinary_overflow_glides_and_keeps_settling_after_streaming_ends(cx: &mut Tes
     let window = chat_mode(cx, false);
     window
         .update(cx, |view, _, cx| {
-            view.anchor_prompts = false;
+            view.mode.chat_mut().unwrap().anchor_prompts = false;
             view.smooth_reveal = false;
             view.streaming(true, cx);
             view.visible = false;
@@ -688,7 +704,8 @@ fn ordinary_overflow_glides_and_keeps_settling_after_streaming_ends(cx: &mut Tes
     window
         .update(cx, |view, _, cx| {
             view.streaming(false, cx);
-            view.follow.last_frame = Some(Instant::now() - std::time::Duration::from_millis(16));
+            view.follow.last_frame =
+                Some(crate::motion::now(cx) - std::time::Duration::from_millis(16));
         })
         .unwrap();
     render(window, cx);
@@ -707,7 +724,7 @@ fn ordinary_height_collapse_eases_back_and_a_new_prompt_resets_follow(cx: &mut T
     let window = chat_mode(cx, false);
     window
         .update(cx, |view, _, cx| {
-            view.anchor_prompts = false;
+            view.mode.chat_mut().unwrap().anchor_prompts = false;
             view.smooth_reveal = false;
             view.streaming(true, cx);
             view.visible = false;
@@ -741,8 +758,9 @@ fn ordinary_height_collapse_eases_back_and_a_new_prompt_resets_follow(cx: &mut T
         })
         .unwrap();
     window
-        .update(cx, |view, _, _| {
-            view.follow.last_frame = Some(Instant::now() - std::time::Duration::from_millis(16));
+        .update(cx, |view, _, cx| {
+            view.follow.last_frame =
+                Some(crate::motion::now(cx) - std::time::Duration::from_millis(16));
         })
         .unwrap();
     render(window, cx);
@@ -786,14 +804,20 @@ fn input_chat(cx: &mut TestAppContext, text: &str) -> gpui::WindowHandle<SubmitC
             },
             |_, cx| {
                 cx.new(|cx| {
-                    let input = cx.new(crate::input::Input::new);
+                    let input = cx.new(|cx| {
+                        crate::input::Input::new(cx)
+                            .rows(crate::input::LINE_HEIGHT, crate::input::MAX_HEIGHT)
+                    });
                     input.update(cx, |input, cx| {
-                        input.mono_composer("MonoCat", cx);
+                        input.set_label("Message MonoCat");
+                        input.set_placeholder("Message MonoCat", cx);
+                        input.set_font_size(13.);
+                        input.set_rows(crate::input::LINE_HEIGHT, 144., cx);
                         input.set_text(text.to_owned(), cx);
                     });
                     let transcript = cx.new(|cx| {
                         let mut view = TranscriptView::new();
-                        view.mono_mode("cat", 0xe86b5f, "MonoCat");
+                        view.mono_mode("cat", 0xe86b5f, "MonoCat", cards::stub());
                         view.patch(
                             0,
                             vec![row("user", "Earlier"), row("assistant", "Done")],
@@ -823,7 +847,6 @@ fn input_height_changes_preserve_the_chats_painted_position_and_follow_momentum(
         .update(cx, |chat, _, cx| {
             let text = chat.input.update(cx, |input, cx| input.take(cx)).unwrap();
             chat.transcript.update(cx, |view, cx| {
-                view.follow.frame_elapsed = Some(0.);
                 view.streaming(true, cx);
                 view.patch(2, vec![row("user", &text), row("assistant", "")], cx);
             });
@@ -847,10 +870,11 @@ fn input_height_changes_preserve_the_chats_painted_position_and_follow_momentum(
     );
     let mut previous = entering;
     for _ in 0..12 {
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(16));
         let offset = window
             .update(cx, |chat, _, cx| {
                 chat.transcript.update(cx, |view, cx| {
-                    view.follow.frame_elapsed = Some(16.);
                     cx.notify();
                     view.follow.offset
                 })
@@ -882,7 +906,6 @@ fn input_height_changes_preserve_the_chats_painted_position_and_follow_momentum(
                 view.streaming(false, cx);
                 view.follow.until = None;
                 view.follow.last_frame = None;
-                view.follow.frame_elapsed = Some(0.);
                 cx.notify();
             });
             cx.notify();
@@ -935,19 +958,19 @@ fn multiline_sends_keep_sliding_when_the_composer_shrinks_and_delivery_is_immedi
                 chat.transcript.update(cx, |view, cx| {
                     view.set_pending(vec![PendingMessage {id:"queued".into(),text:sent.clone().into(),error:None,sent_at:None,attachments:Vec::new()}], cx);
                     let born = Instant::now() - std::time::Duration::from_millis(10);
-                    view.pending_entrances.insert("queued".into(), born);
+                    view.mode.mono_mut().unwrap().pending_entrances.insert("queued".into(), born);
                     if remove_first {
                         view.set_pending(Vec::new(), cx);
                     }
                     view.streaming(true, cx);
                     let mut delivered = monocode_core::transcript::Transcript::default();
-                    delivered.begin("user");
+                    delivered.begin(RowRole::User);
                     delivered.append(&sent);
-                    delivered.begin("assistant");
+                    delivered.begin(RowRole::Assistant);
                     for row in &mut delivered.rows {row.sent_at=None;}
                     view.patch(2, delivered.rows, cx);
                     view.set_pending(Vec::new(), cx);
-                    assert_eq!(view.entrances.get(&2), Some(&born),
+                    assert_eq!(view.indexed.entrances.get(&2), Some(&born),
                         "delivery must continue the queued entrance, including split multiline messages");
                 });
                 cx.notify();
@@ -971,7 +994,8 @@ fn multiline_sends_keep_sliding_when_the_composer_shrinks_and_delivery_is_immedi
                         );
                         // Sample the beginning of the retained entrance, independently of scroll easing.
                         view.follow.reset();
-                        view.entrances
+                        view.indexed
+                            .entrances
                             .insert(2, Instant::now() - std::time::Duration::from_millis(10));
                         cx.notify();
                     })
@@ -994,7 +1018,7 @@ fn multiline_sends_keep_sliding_when_the_composer_shrinks_and_delivery_is_immedi
                 .update(cx, |chat, window, cx| {
                     let entering = top(window);
                     chat.transcript.update(cx, |view, cx| {
-                        view.entrances.remove(&2);
+                        view.indexed.entrances.remove(&2);
                         cx.notify();
                     });
                     entering
@@ -1018,7 +1042,7 @@ fn delivery_does_not_restart_settled_bubbles_or_override_reduced_motion(cx: &mut
         for remove_first in [false, true] {
             let view = cx.new(|_| {
                 let mut view = TranscriptView::new();
-                view.mono_mode("cat", 0xe86b5f, "MonoCat");
+                view.mono_mode("cat", 0xe86b5f, "MonoCat", cards::stub());
                 view
             });
             view.update(cx, |view, cx| {
@@ -1035,7 +1059,7 @@ fn delivery_does_not_restart_settled_bubbles_or_override_reduced_motion(cx: &mut
                     cx,
                 );
                 if !reduced {
-                    view.pending_entrances.insert(
+                    view.mode.mono_mut().unwrap().pending_entrances.insert(
                         "q".into(),
                         Instant::now() - std::time::Duration::from_secs(1),
                     );
@@ -1045,12 +1069,12 @@ fn delivery_does_not_restart_settled_bubbles_or_override_reduced_motion(cx: &mut
                 }
                 view.streaming(true, cx);
                 let mut delivered = monocode_core::transcript::Transcript::default();
-                delivered.begin("user");
+                delivered.begin(RowRole::User);
                 delivered.append(&text);
                 assert!(delivered.rows.len() > 1);
                 view.patch(0, delivered.rows, cx);
                 assert!(
-                    !view.entrances.contains_key(&0),
+                    !view.indexed.entrances.contains_key(&0),
                     "settled and reduced-motion messages stay settled on delivery"
                 );
             });
@@ -1097,7 +1121,7 @@ fn sending_the_next_message_keeps_the_previous_reply_settled(cx: &mut TestAppCon
                 answer.iter().all(|key| !view.motions.contains_key(key)),
                 "delivering the new prompt must not replay the previous answer's entrance"
             );
-            assert!(!view.entrances.contains_key(&1));
+            assert!(!view.indexed.entrances.contains_key(&1));
         })
         .unwrap();
 }
@@ -1109,7 +1133,7 @@ fn mono_name_badge_stays_visible_after_the_live_ticker_finishes(cx: &mut TestApp
         .update(cx, |view, _, cx| {
             view.streaming(true, cx);
             view.patch(0, vec![row("user", "Hello"), row("assistant", "")], cx);
-            view.entrances.clear();
+            view.indexed.entrances.clear();
         })
         .unwrap();
     render(window, cx);
@@ -1123,7 +1147,7 @@ fn mono_name_badge_stays_visible_after_the_live_ticker_finishes(cx: &mut TestApp
             view.patch(1, vec![row("assistant", "Here is the reply")], cx);
             view.streaming(false, cx);
             assert!(
-                view.entrances.contains_key(&1),
+                view.indexed.entrances.contains_key(&1),
                 "the response itself still enters"
             );
         })
@@ -1175,7 +1199,7 @@ fn mono_badge_ticker_tracks_work_at_the_top_of_the_turn(cx: &mut TestAppContext)
                 vec![row("user", "Next message"), row("assistant", "")],
                 cx,
             );
-            view.entrances.clear();
+            view.indexed.entrances.clear();
         })
         .unwrap();
     render(window, cx);
@@ -1222,7 +1246,7 @@ fn mono_badge_ticker_tracks_work_at_the_top_of_the_turn(cx: &mut TestAppContext)
                     id: "work".into(),
                     name: name.into(),
                     input: input.into(),
-                    output: String::new(),
+                    output: Default::default(),
                     state: ToolState::Running,
                     panel: None,
                     display: None,
@@ -1232,14 +1256,14 @@ fn mono_badge_ticker_tracks_work_at_the_top_of_the_turn(cx: &mut TestAppContext)
                     vec![row("tool", &serde_json::to_string(&tool).unwrap())],
                     cx,
                 );
-                view.entrances.clear();
+                view.indexed.entrances.clear();
                 assert_eq!(view.mono_activity(), Some((3, label.into())));
             })
             .unwrap();
         render(window, cx);
         let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
         let ticker = visual.debug_bounds("mono-turn-ticker").unwrap();
-        let opening = visual.debug_bounds("mono-prose-3-16").unwrap();
+        let opening = visual.debug_bounds("mono-prose-3-Prose(0)").unwrap();
         assert!(
             ticker.bottom() <= opening.top(),
             "activity stays in the header above the reply"
@@ -1254,7 +1278,7 @@ fn mono_badge_ticker_tracks_work_at_the_top_of_the_turn(cx: &mut TestAppContext)
             assert!(
                 view.rows
                     .iter()
-                    .any(|row| row.key.0 == 5 && matches!(row.body, Body::Markdown(_)))
+                    .any(|row| row.key.at == 5 && matches!(row.body, Body::Markdown(_)))
             );
         })
         .unwrap();
@@ -1278,7 +1302,7 @@ fn mono_reply_dividers_separate_messages_and_let_cards_do_the_job(cx: &mut TestA
             let view = cx.new(|_| {
                 let mut view = TranscriptView::new();
                 if mono {
-                    view.mono_mode("cat", 0xe86b5f, "MonoCat");
+                    view.mono_mode("cat", 0xe86b5f, "MonoCat", cards::stub());
                 }
                 view
             });
@@ -1330,7 +1354,7 @@ fn mono_reply_divider_waits_for_the_reply_and_disappears_when_a_card_arrives(
 ) {
     let view = cx.new(|_| {
         let mut view = TranscriptView::new();
-        view.mono_mode("cat", 0xe86b5f, "MonoCat");
+        view.mono_mode("cat", 0xe86b5f, "MonoCat", cards::stub());
         view
     });
     view.update(cx, |view, cx| {
@@ -1415,8 +1439,8 @@ fn mono_reply_divider_paints_a_short_dithered_zigzag(cx: &mut TestAppContext) {
     render(window, cx);
     let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
     let divider = visual.debug_bounds("mono-response-divider").unwrap();
-    let opening = visual.debug_bounds("mono-prose-1-17").unwrap();
-    let reply = visual.debug_bounds("mono-prose-3-16").unwrap();
+    let opening = visual.debug_bounds("mono-prose-1-Prose(1)").unwrap();
+    let reply = visual.debug_bounds("mono-prose-3-Prose(0)").unwrap();
     assert!(divider.top() >= opening.bottom());
     assert!(divider.bottom() <= reply.top());
     window
@@ -1461,13 +1485,13 @@ fn mono_notifications_show_only_the_final_message_live_and_after_reload(cx: &mut
     let visible = |view: &TranscriptView, at: usize| {
         view.rows
             .iter()
-            .any(|row| row.key.0 == at && matches!(row.body, Body::Markdown(_)))
+            .any(|row| row.key.at == at && matches!(row.body, Body::Markdown(_)))
     };
     for history in [false, true] {
         for tools in [false, true] {
             let view = cx.new(|_| {
                 let mut view = TranscriptView::new();
-                view.mono_mode("cat", 0xe86b5f, "MonoCat");
+                view.mono_mode("cat", 0xe86b5f, "MonoCat", cards::stub());
                 view
             });
             let (source, opening, progress, answer, report) = view.update(cx, |view, cx| {
@@ -1530,7 +1554,7 @@ fn mono_notifications_show_only_the_final_message_live_and_after_reload(cx: &mut
                 assert!(!visible(view, opening));
                 assert!(!visible(view, progress));
                 assert!(visible(view, answer));
-                let activity = view.response_rows(view.mono_group_start(opening)).0;
+                let activity = &view.source[view.response_range(view.mono_group_start(opening))];
                 assert!(
                     activity
                         .iter()
@@ -1551,12 +1575,18 @@ fn mono_notifications_show_only_the_final_message_live_and_after_reload(cx: &mut
                     "a later report preserves the earlier final reply"
                 );
                 assert!(visible(view, report));
-                (view.source.clone(), opening, progress, answer, report)
+                (
+                    view.history_rows().to_vec(),
+                    opening,
+                    progress,
+                    answer,
+                    report,
+                )
             });
 
             let reloaded = cx.new(|_| {
                 let mut view = TranscriptView::new();
-                view.mono_mode("cat", 0xe86b5f, "MonoCat");
+                view.mono_mode("cat", 0xe86b5f, "MonoCat", cards::stub());
                 view
             });
             reloaded.update(cx, |view, cx| {
@@ -1580,8 +1610,9 @@ fn a_notification_continuing_a_turn_does_not_move_the_chat(cx: &mut TestAppConte
     tool.input = serde_json::json!({
         "cmd": "'/Applications/Monocode Native.app/Contents/MacOS/monocode-gpui' app sessions.start --json '{}'"
     }).to_string();
-    tool.output =
-        serde_json::json!({"ok": true, "result": {"sessionId": 776, "accepted": true}}).to_string();
+    tool.output = serde_json::json!({"ok": true, "result": {"sessionId": 776, "accepted": true}})
+        .to_string()
+        .into();
     tool.state = ToolState::Completed;
     window
         .update(cx, |view, _, cx| {
@@ -1593,6 +1624,7 @@ fn a_notification_continuing_a_turn_does_not_move_the_chat(cx: &mut TestAppConte
                         state: "done",
                         harness: "codex".into(),
                         cwd: "/repo".into(),
+                        project: "repo".into(),
                     },
                 )]),
                 cx,
@@ -1661,7 +1693,7 @@ fn a_notification_continuing_a_turn_does_not_move_the_chat(cx: &mut TestAppConte
             let reply = view
                 .rows
                 .iter()
-                .position(|row| row.key.0 == 6 && matches!(row.body, Body::Markdown(_)))
+                .position(|row| row.key.at == 6 && matches!(row.body, Body::Markdown(_)))
                 .unwrap();
             assert!(
                 launch < reply,
@@ -1678,7 +1710,7 @@ fn a_notification_continuing_a_turn_does_not_move_the_chat(cx: &mut TestAppConte
                 !view
                     .rows
                     .iter()
-                    .any(|row| row.key.0 == 4 && matches!(row.body, Body::Markdown(_)))
+                    .any(|row| row.key.at == 4 && matches!(row.body, Body::Markdown(_)))
             );
         })
         .unwrap();
@@ -1687,8 +1719,8 @@ fn a_notification_continuing_a_turn_does_not_move_the_chat(cx: &mut TestAppConte
     render(window, cx);
     let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
     let card = visual.debug_bounds("mono-launch-card-776").unwrap();
-    let opening = visual.debug_bounds("mono-prose-2-16").unwrap();
-    let answer = visual.debug_bounds("mono-prose-6-16").unwrap();
+    let opening = visual.debug_bounds("mono-prose-2-Prose(0)").unwrap();
+    let answer = visual.debug_bounds("mono-prose-6-Prose(0)").unwrap();
     let above = card.top() - opening.bottom();
     let below = answer.top() + px(12.) - card.bottom();
     assert_eq!(above, px(12.));
@@ -1786,7 +1818,7 @@ fn measurements_follow_surviving_rows_across_footer_changes_and_window_boundarie
         slack: 0.,
         rows: rows
             .iter()
-            .map(|(key, height)| ((*key, 0), *height))
+            .map(|(key, height)| (RowKey::new(*key, Slot::WorkLine), *height))
             .collect(),
     };
     let old = measure(&[(0, 60.), (1, 28.), (2, 28.)]);
@@ -1874,7 +1906,7 @@ fn a_document_and_final_reply_preserve_position_then_glide_up_without_reversing(
     let before = window
         .update(cx, |view, window, _| {
             view.follow.reset();
-            view.entrances.clear();
+            view.indexed.entrances.clear();
             bubble_top(window)
         })
         .unwrap();
@@ -1906,7 +1938,7 @@ fn a_document_and_final_reply_preserve_position_then_glide_up_without_reversing(
             let reply = "Here is another paragraph about the finished document.\n\n".repeat(100);
             view.patch(3, vec![row("assistant", &reply)], cx);
             view.streaming(false, cx);
-            view.entrances.clear();
+            view.indexed.entrances.clear();
             view.follow.last_frame = None;
         })
         .unwrap();
@@ -2026,7 +2058,7 @@ fn closing_work_above_the_answer_moves_it_one_way(cx: &mut TestAppContext) {
             source.extend((4..8).map(|ix| tool(ix, true)));
             source.push(row("assistant", "Here is the answer."));
             view.patch(0, source, cx);
-            view.work_folds.insert(1, true);
+            view.indexed.work_folds.insert(1, true);
             view.rebuild(0, cx);
             view.streaming(true, cx);
             view.visible = true;
@@ -2038,7 +2070,7 @@ fn closing_work_above_the_answer_moves_it_one_way(cx: &mut TestAppContext) {
         .update(cx, |view, _, cx| {
             assert!(view.list.is_following_tail());
             // The work line's click handler.
-            view.work_folds.insert(1, false);
+            view.indexed.work_folds.insert(1, false);
             view.list.pause_following_tail();
             view.rebuild(1, cx);
             view.rows
@@ -2080,9 +2112,9 @@ fn tool(ix: usize, done: bool) -> Row {
             name: "Bash".into(),
             input: format!(r#"{{"command":"rg pattern-{ix} src"}}"#),
             output: if done {
-                "match\n".repeat(6)
+                "match\n".repeat(6).into()
             } else {
-                String::new()
+                Default::default()
             },
             state: if done {
                 ToolState::Completed
@@ -2150,7 +2182,7 @@ fn the_line_being_read_never_moves_back_down_as_work_folds(cx: &mut TestAppConte
     let mut t = 0u64;
     let mut events = script.into_iter().peekable();
     let mut next_at = 0u64;
-    let mut prev: Option<((usize, usize), f32)> = None;
+    let mut prev: Option<(RowKey, f32)> = None;
     while t < 9000 {
         if let Some((delay, _, _)) = events.peek() {
             if t >= next_at + delay {
@@ -2243,7 +2275,7 @@ fn a_line_being_read_that_folds_into_the_work_line_keeps_the_reader_in_its_turn(
     render(window, cx);
     window
         .update(cx, |view, _, _| {
-            let ix = view.rows.iter().position(|r| r.key.0 >= 37).unwrap();
+            let ix = view.rows.iter().position(|r| r.key.at >= 37).unwrap();
             view.list.scroll_to(ListOffset {
                 item_ix: ix,
                 offset_in_item: px(13.),
@@ -2275,13 +2307,13 @@ fn a_line_being_read_that_folds_into_the_work_line_keeps_the_reader_in_its_turn(
             let expected = if view.rows.iter().any(|r| r.key == read) {
                 top.key == read
             } else {
-                matches!(top.body, Body::WorkLine { .. }) && top.key.0 == 34
+                matches!(top.body, Body::WorkLine { .. }) && top.key.at == 34
             };
             assert!(
                 expected,
                 "the reader moved from {read:?} to {:?} {}",
                 top.key,
-                view.source[top.key.0]
+                view.source[top.key.at]
                     .text
                     .chars()
                     .take(20)
@@ -2326,7 +2358,7 @@ fn a_trimmed_final_message_keeps_the_reader_on_its_own_prose_not_its_actions(
             let ix = view
                 .rows
                 .iter()
-                .rposition(|r| r.key.0 == 1 && matches!(r.body, Body::Markdown(_)))
+                .rposition(|r| r.key.at == 1 && matches!(r.body, Body::Markdown(_)))
                 .unwrap();
             view.list.scroll_to(ListOffset {
                 item_ix: ix,
@@ -2353,11 +2385,11 @@ fn a_trimmed_final_message_keeps_the_reader_on_its_own_prose_not_its_actions(
             assert!(
                 view.rows
                     .iter()
-                    .any(|r| r.key.0 == 1 && matches!(r.body, Body::Actions { .. }))
+                    .any(|r| r.key.at == 1 && matches!(r.body, Body::Actions { .. }))
             );
             let top = &view.rows[view.list.logical_scroll_top().item_ix];
             assert!(
-                top.key.0 == 1 && matches!(top.body, Body::Markdown(_)),
+                top.key.at == 1 && matches!(top.body, Body::Markdown(_)),
                 "the reader moved from {read:?} to {:?}",
                 top.key
             );
@@ -2388,7 +2420,7 @@ fn long_user_messages_clamp_to_four_lines_until_shown_in_full(cx: &mut TestAppCo
                 ("user", lines(30)),
                 ("assistant", "Ok.".to_owned()),
             ] {
-                source.begin(role);
+                source.begin(role.into());
                 source.append(&text);
             }
             view.patch(0, source.rows, cx);
@@ -2403,7 +2435,7 @@ fn long_user_messages_clamp_to_four_lines_until_shown_in_full(cx: &mut TestAppCo
     let height = |view: &TranscriptView, start: usize| -> (usize, f32) {
         let rows: Vec<_> = (0..view.rows.len())
             .filter(|&ix| {
-                view.rows[ix].key.0 == start && matches!(view.rows[ix].body, Body::Plain(_))
+                view.rows[ix].key.at == start && matches!(view.rows[ix].body, Body::Plain(_))
             })
             .collect();
         let height = rows
@@ -2520,7 +2552,7 @@ fn an_anchored_prompt_stays_put_while_new_prose_folds_the_work_above(cx: &mut Te
         render(window, cx);
         window
             .update(cx, |view, _, _| {
-                let ix = view.rows.iter().position(|r| r.key.0 == 2).unwrap();
+                let ix = view.rows.iter().position(|r| r.key.at == 2).unwrap();
                 let top = view
                     .list
                     .bounds_for_item(ix)
@@ -2577,7 +2609,7 @@ fn replacing_work_near_the_viewport_limit_keeps_the_prompt_anchored(cx: &mut Tes
     let top = window
         .update(cx, |view, _, cx| {
             assert!(view.follow.measured.as_ref().unwrap().footer > BOTTOM_INSET);
-            let ix = view.rows.iter().position(|r| r.key.0 == 2).unwrap();
+            let ix = view.rows.iter().position(|r| r.key.at == 2).unwrap();
             let top = f32::from(view.list.bounds_for_item(ix).unwrap().top());
             view.patch(
                 7,
@@ -2594,7 +2626,7 @@ fn replacing_work_near_the_viewport_limit_keeps_the_prompt_anchored(cx: &mut Tes
         render(window, cx);
         window
             .update(cx, |view, _, _| {
-                let ix = view.rows.iter().position(|r| r.key.0 == 2).unwrap();
+                let ix = view.rows.iter().position(|r| r.key.at == 2).unwrap();
                 let actual = view
                     .list
                     .bounds_for_item(ix)
@@ -2646,7 +2678,7 @@ fn replacing_work_near_the_viewport_limit_keeps_the_prompt_anchored(cx: &mut Tes
     render(window, cx);
     window
         .update(cx, |view, _, _| {
-            let ix = view.rows.iter().position(|r| r.key.0 == 2).unwrap();
+            let ix = view.rows.iter().position(|r| r.key.at == 2).unwrap();
             assert!((f32::from(view.list.bounds_for_item(ix).unwrap().top()) - top).abs() < 0.5);
             assert_eq!(
                 view.follow.offset, 0.,
@@ -2675,10 +2707,10 @@ fn empty_and_unrevealed_replacements_do_not_reopen_previous_work(cx: &mut TestAp
                 cx,
             );
             view.visible = true;
-            assert_eq!(view.fold_targets[&1], Some(4));
+            assert_eq!(view.indexed.fold_targets[&1], Some(4));
             view.patch(5, vec![row("assistant", "")], cx);
             assert_eq!(
-                view.fold_targets[&1],
+                view.indexed.fold_targets[&1],
                 Some(4),
                 "an empty placeholder must keep the current block"
             );
@@ -2690,15 +2722,15 @@ fn empty_and_unrevealed_replacements_do_not_reopen_previous_work(cx: &mut TestAp
             );
             view.patch(5, vec![row("assistant", "The next progress message.")], cx);
             assert_eq!(
-                view.fold_targets[&1],
+                view.indexed.fold_targets[&1],
                 Some(4),
                 "paced text must be visible before it replaces the current block"
             );
-            view.reveals.get_mut(&5).unwrap().settle(Instant::now());
+            view.indexed.reveals.get_mut(&5).unwrap().settle();
             view.rebuild(5, cx);
-            assert_eq!(view.fold_targets[&1], Some(5));
+            assert_eq!(view.indexed.fold_targets[&1], Some(5));
             assert!(
-                !view.rows.iter().any(|r| r.key == (4, 16)),
+                !view.rows.iter().any(|r| r.key == RowKey::prose(4, 0)),
                 "the old prose must leave layout when its replacement appears"
             );
         })
@@ -2729,14 +2761,14 @@ fn a_mono_opening_sentence_already_shown_does_not_enter_again_when_the_run_ends(
                 "the opening sentence is on screen"
             );
             view.patch(3, vec![row("assistant", "Started it.")], cx);
-            view.entrances.clear();
+            view.indexed.entrances.clear();
             view.streaming(false, cx);
             assert!(
-                !view.entrances.contains_key(&1),
+                !view.indexed.entrances.contains_key(&1),
                 "the opening sentence must not flash in again"
             );
             assert!(
-                view.entrances.contains_key(&3),
+                view.indexed.entrances.contains_key(&3),
                 "the reply held back while working still appears"
             );
         })
@@ -2768,7 +2800,7 @@ fn reinstall_after_eviction(
     cx: &mut TestAppContext,
     reading: bool,
     grown: bool,
-) -> ((String, usize, f32), bool, bool) {
+) -> ((String, Slot, f32), bool, bool) {
     cx.update(|cx| cx.set_reduce_motion(true));
     let window = chat_mode(cx, false);
     window
@@ -2783,15 +2815,15 @@ fn reinstall_after_eviction(
         let at = view.list.logical_scroll_top();
         let row = &view.rows[at.item_ix];
         (
-            view.source[row.key.0].text.clone(),
-            row.key.1,
+            view.source[row.key.at].text.clone(),
+            row.key.slot,
             f32::from(at.offset_in_item),
         )
     };
     window
         .update(cx, |view, _, _| {
             if reading {
-                let ix = view.rows.iter().position(|r| r.key.0 == 15).unwrap();
+                let ix = view.rows.iter().position(|r| r.key.at == 15).unwrap();
                 view.list.scroll_to(ListOffset {
                     item_ix: ix,
                     offset_in_item: px(13.),
@@ -2853,4 +2885,463 @@ fn a_reinstalled_history_keeps_following_the_tail(cx: &mut TestAppContext) {
         assert!(same, "the list stopped following the tail at {after:?}");
         assert!(consumed, "the suspended position is still pending");
     }
+}
+
+fn agent_run(state: ToolState) -> Row {
+    let mut call = ToolCall::new("agent", "Agent");
+    call.state = state;
+    call.panel = Some(monocode_core::tool::tasks::Panel::Agent(Default::default()));
+    row("tool", &serde_json::to_string(&call).unwrap())
+}
+
+#[gpui::test]
+fn a_saved_draft_survives_a_rebuild_beside_a_cancelled_agent_run(cx: &mut TestAppContext) {
+    let draft = |at| monocode_core::follow_up::Message {
+        id: "draft".into(),
+        text: "Try again with the other branch".into(),
+        at,
+        ..Default::default()
+    };
+    // Opening a chat restores the draft before its history arrives.
+    let view = cx.new(|_| TranscriptView::new());
+    view.update(cx, |view, cx| {
+        view.set_saved_draft(Some(draft(3)), cx);
+        view.patch(
+            0,
+            vec![
+                row("user", "Delegate it"),
+                agent_run(ToolState::Cancelled),
+                row("assistant", "The run was cancelled."),
+            ],
+            cx,
+        );
+        assert!(matches!(view.rows.last().unwrap().body, Body::SavedDraft));
+        assert!(
+            view.rows
+                .iter()
+                .any(|row| matches!(row.body, Body::Tool { .. })),
+            "the cancelled run keeps its row"
+        );
+    });
+    // Stopping a live run cancels it, then the unsent input is saved.
+    let view = cx.new(|_| TranscriptView::new());
+    view.update(cx, |view, cx| {
+        view.streaming(true, cx);
+        view.patch(
+            0,
+            vec![row("user", "Delegate it"), agent_run(ToolState::Running)],
+            cx,
+        );
+        view.stop_streaming(cx);
+        view.introduce_saved_draft(draft(2), cx);
+        assert!(matches!(view.rows.last().unwrap().body, Body::SavedDraft));
+    });
+}
+
+#[gpui::test]
+fn a_quick_stop_and_restart_leaves_one_working_clock(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(|_, _| TranscriptView::new());
+    view.update(cx, |view, cx| {
+        view.patch(0, vec![row("user", "Question")], cx);
+        for _ in 0..3 {
+            view.streaming(true, cx);
+            view.streaming(false, cx);
+        }
+        view.streaming(true, cx);
+    });
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(1100));
+    cx.run_until_parked();
+    view.update(cx, |view, cx| {
+        assert_eq!(view.working_ticks, 1, "one tick a second while it runs");
+        view.streaming(false, cx);
+    });
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(3));
+    cx.run_until_parked();
+    view.update(cx, |view, _| assert_eq!(view.working_ticks, 1));
+}
+
+#[gpui::test]
+fn the_working_clock_stops_ticking_while_the_app_is_hidden_and_resumes_when_it_returns(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        // The shell holds these for the window; the test lets them live on.
+        std::mem::forget(crate::schedule::follow_window(window, cx));
+        TranscriptView::new()
+    });
+    view.update(cx, |view, cx| view.streaming(true, cx));
+    cx.simulate_visibility_change(gpui::WindowVisibility::Hidden);
+    cx.run_until_parked();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(30));
+    cx.run_until_parked();
+    view.update(cx, |view, _| assert_eq!(view.working_ticks, 0));
+    cx.simulate_visibility_change(gpui::WindowVisibility::Visible);
+    cx.run_until_parked();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(2));
+    cx.run_until_parked();
+    view.update(cx, |view, _| assert!(view.working_ticks >= 1));
+}
+
+#[gpui::test]
+fn the_working_clock_ticks_without_rendering_the_transcript(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let window = chat_mode(cx, false);
+    let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+    visual.update(|window, _| window.activate_window());
+    window
+        .update(visual, |view, _, cx| {
+            view.patch(0, vec![row("user", "Question")], cx);
+            view.streaming(true, cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    let passes = window
+        .update(visual, |view, _, _| view.render_passes)
+        .unwrap();
+    visual
+        .executor()
+        .advance_clock(std::time::Duration::from_millis(3100));
+    visual.run_until_parked();
+    window
+        .update(visual, |view, _, _| {
+            assert_eq!(view.working_ticks, 3);
+            assert_eq!(
+                view.render_passes, passes,
+                "only the clock's title repaints"
+            );
+        })
+        .unwrap();
+}
+
+#[gpui::test]
+fn stopping_a_run_rebuilds_its_turn_once(cx: &mut TestAppContext) {
+    let view = cx.new(|_| TranscriptView::new());
+    view.update(cx, |view, cx| {
+        view.streaming(true, cx);
+        view.patch(0, vec![row("user", "Search"), tool(0, false)], cx);
+        let before = view.rebuild_passes;
+        view.stop_streaming(cx);
+        assert_eq!(view.rebuild_passes, before + 1);
+        let cancelled = tool_call(&view.source, 1).unwrap();
+        assert_eq!(cancelled.state, ToolState::Cancelled);
+        assert!(
+            matches!(
+                view.rows.iter().find_map(|row| match row.body {
+                    Body::Phase { active, .. } => Some(active),
+                    _ => None,
+                }),
+                Some(false)
+            ),
+            "the one rebuild shows the settled turn"
+        );
+
+        // A stop that arrives after the run has ended still settles its tools.
+        view.patch(2, vec![row("user", "Again"), tool(1, false)], cx);
+        let before = view.rebuild_passes;
+        view.stop_streaming(cx);
+        assert_eq!(view.rebuild_passes, before + 1);
+        assert_eq!(
+            tool_call(&view.source, 3).unwrap().state,
+            ToolState::Cancelled
+        );
+    });
+}
+
+#[gpui::test]
+fn a_settled_reply_reads_its_prose_once_across_frames_and_later_patches(cx: &mut TestAppContext) {
+    let window = chat_mode(cx, false);
+    window
+        .update(cx, |view, _, cx| {
+            view.smooth_reveal = false;
+            view.patch(
+                0,
+                vec![
+                    row("user", "First question"),
+                    tool(0, true),
+                    row("assistant", "First answer."),
+                ],
+                cx,
+            );
+        })
+        .unwrap();
+    for _ in 0..3 {
+        render(window, cx);
+    }
+    window
+        .update(cx, |view, _, cx| {
+            assert_eq!(view.prose_passes, 1);
+            assert_eq!(view.response_range(1), 0..3);
+            assert_eq!(view.response_prose(1).as_ref(), "First answer.");
+            view.streaming(true, cx);
+            view.patch(3, vec![row("user", "Second question")], cx);
+        })
+        .unwrap();
+    render(window, cx);
+    let settled = window.update(cx, |view, _, _| view.prose_passes).unwrap();
+    for text in ["Second", "Second answer", "Second answer, longer."] {
+        window
+            .update(cx, |view, _, cx| {
+                view.patch(4, vec![row("assistant", text)], cx)
+            })
+            .unwrap();
+        render(window, cx);
+    }
+    window
+        .update(cx, |view, _, cx| {
+            assert_eq!(
+                view.prose_passes, settled,
+                "the reply above is not read again while the next one streams"
+            );
+            view.streaming(false, cx);
+        })
+        .unwrap();
+    render(window, cx);
+    window
+        .update(cx, |view, _, cx| {
+            assert_eq!(view.response_prose(4).as_ref(), "Second answer, longer.");
+            // A rewritten reply is read again.
+            view.patch(2, vec![row("assistant", "First answer, edited.")], cx);
+            assert_eq!(view.response_prose(1).as_ref(), "First answer, edited.");
+        })
+        .unwrap();
+}
+
+#[gpui::test]
+fn resizing_the_pane_keeps_the_selected_text(cx: &mut TestAppContext) {
+    let window = chat_mode(cx, false);
+    window
+        .update(cx, |view, _, cx| {
+            view.patch(
+                0,
+                vec![
+                    row("user", "Question"),
+                    row("assistant", "An answer with words to select."),
+                ],
+                cx,
+            );
+        })
+        .unwrap();
+    render(window, cx);
+    window
+        .update(cx, |view, _, _| {
+            let answer = view
+                .rows
+                .iter()
+                .find(|row| matches!(row.body, Body::Markdown(_)))
+                .unwrap()
+                .key;
+            view.select_for_test(answer, 3..9);
+            assert_eq!(view.selected_text().as_deref(), Some("answer"));
+        })
+        .unwrap();
+    let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+    visual.simulate_resize(size(px(640.), px(480.)));
+    visual.run_until_parked();
+    window
+        .update(visual, |view, _, _| {
+            assert_eq!(view.viewport.size.width, px(640.));
+            assert_eq!(view.selected_text().as_deref(), Some("answer"));
+            assert!(view.selection_menu_hidden_for_test());
+        })
+        .unwrap();
+}
+
+fn message_starts(view: &TranscriptView) -> Vec<usize> {
+    view.messages.iter().map(|m| m.display_start).collect()
+}
+
+#[gpui::test]
+fn animation_frames_read_the_rows_only_while_some_move(cx: &mut TestAppContext) {
+    let window = chat_mode(cx, false);
+    window
+        .update(cx, |view, _, cx| {
+            view.smooth_reveal = false;
+            view.visible = false;
+            view.patch(
+                0,
+                vec![
+                    row("user", "Search"),
+                    tool(0, true),
+                    tool(1, true),
+                    tool(2, true),
+                    row("assistant", &"A paragraph of the answer.\n\n".repeat(40)),
+                    row("user", "Next"),
+                    row("assistant", &"Another paragraph.\n\n".repeat(40)),
+                ],
+                cx,
+            );
+            view.indexed.work_folds.insert(1, true);
+            view.rebuild(0, cx);
+            view.visible = true;
+        })
+        .unwrap();
+    render(window, cx);
+    window
+        .update(cx, |view, _, cx| {
+            assert!(view.motions.is_empty());
+            for _ in 0..5 {
+                view.animate_frame(cx);
+            }
+            assert_eq!(view.row_scans, 0, "nothing moves, so no row is read");
+
+            view.toggle_phase(1, true, cx);
+            assert!(!view.motions.is_empty());
+            let before = view.row_scans;
+            view.animate_frame(cx);
+            assert!(
+                (1..=2).contains(&(view.row_scans - before)),
+                "one pass finds the moving rows, whatever their number"
+            );
+
+            // Read the next prompt while the opened steps close above it.
+            for motion in view.motions.values_mut() {
+                motion.start -= std::time::Duration::from_secs(10);
+            }
+            view.animate_frame(cx);
+            assert!(view.motions.is_empty());
+            let next = view
+                .rows
+                .iter()
+                .position(|row| row.key.at == 5)
+                .expect("the next prompt");
+            view.list.pause_following_tail();
+            view.list.scroll_to(ListOffset {
+                item_ix: next,
+                offset_in_item: px(3.),
+            });
+            let steps = view
+                .rows
+                .iter()
+                .filter(|row| matches!(row.body, Body::Tool { .. }))
+                .count();
+            assert_eq!(steps, 3);
+            view.toggle_phase(1, false, cx);
+            for motion in view.motions.values_mut() {
+                motion.start -= std::time::Duration::from_secs(10);
+            }
+            view.animate_frame(cx);
+            assert!(
+                !view
+                    .rows
+                    .iter()
+                    .any(|row| matches!(row.body, Body::Tool { .. })),
+                "the closed steps left"
+            );
+            let top = view.list.logical_scroll_top();
+            assert_eq!(top.item_ix, next - steps);
+            assert_eq!(view.rows[top.item_ix].key.at, 5);
+            assert_eq!(top.offset_in_item, px(3.));
+            let indexed = message_starts(view);
+            view.index_messages();
+            assert_eq!(indexed, message_starts(view));
+        })
+        .unwrap();
+}
+
+#[gpui::test]
+fn a_changed_tail_reindexes_messages_as_a_full_pass_would(cx: &mut TestAppContext) {
+    let view = cx.new(|_| TranscriptView::new());
+    view.update(cx, |view, cx| {
+        let check = |view: &mut TranscriptView| {
+            let indexed = message_starts(view);
+            view.index_messages();
+            assert_eq!(indexed, message_starts(view));
+        };
+        view.smooth_reveal = false;
+        view.patch(
+            0,
+            vec![
+                row("user", "Earlier"),
+                row("reasoning", ""),
+                row("assistant", "Earlier answer."),
+                row("user", "Delegate, then search"),
+            ],
+            cx,
+        );
+        check(view);
+        view.streaming(true, cx);
+        // A failed run is lifted below the turn's other work.
+        view.patch(
+            4,
+            vec![agent_run(ToolState::Failed), row("reasoning", "")],
+            cx,
+        );
+        check(view);
+        view.patch(6, vec![tool(0, false)], cx);
+        check(view);
+        view.patch(6, vec![tool(0, true), row("assistant", "Found")], cx);
+        check(view);
+        view.patch(7, vec![row("assistant", "Found it.\n\nDone.")], cx);
+        check(view);
+        view.streaming(false, cx);
+        check(view);
+        view.set_saved_draft(
+            Some(monocode_core::follow_up::Message {
+                id: "draft".into(),
+                text: "Later".into(),
+                at: 8,
+                ..Default::default()
+            }),
+            cx,
+        );
+        check(view);
+    });
+}
+
+#[gpui::test]
+fn a_released_history_keeps_no_live_phase_windows(cx: &mut TestAppContext) {
+    let window = chat_mode(cx, false);
+    window
+        .update(cx, |view, _, cx| {
+            view.streaming(true, cx);
+            view.patch(
+                0,
+                vec![row("user", "Search"), tool(0, true), tool(1, false)],
+                cx,
+            );
+        })
+        .unwrap();
+    render(window, cx);
+    window
+        .update(cx, |view, _, cx| {
+            assert_eq!(
+                view.indexed.phase_scrolls.len(),
+                1,
+                "the live phase has a window"
+            );
+            view.patch(2, vec![tool(1, true), row("assistant", "Done.")], cx);
+            view.streaming(false, cx);
+            view.visible(false, cx);
+            assert!(view.suspend_history(cx));
+            assert!(view.indexed.phase_scrolls.is_empty());
+        })
+        .unwrap();
+}
+
+#[gpui::test]
+fn a_growing_activity_keeps_the_view_and_its_rows(cx: &mut TestAppContext) {
+    let window = chat_mode(cx, false);
+    window
+        .update(cx, |view, _, cx| {
+            view.set_activity(vec![tool(0, true), tool(1, true)], cx);
+        })
+        .unwrap();
+    render(window, cx);
+    window
+        .update(cx, |view, _, cx| {
+            let generation = view.history_generation;
+            view.set_activity(vec![tool(0, true), tool(1, true), tool(2, false)], cx);
+            assert_eq!(view.source.len(), 3);
+            assert_eq!(
+                view.history_generation, generation,
+                "an appended step patches the rows instead of replacing them"
+            );
+            view.set_activity(vec![tool(0, true)], cx);
+            assert_eq!(view.source.len(), 1, "a shorter list replaces the rows");
+        })
+        .unwrap();
 }

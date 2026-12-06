@@ -1,11 +1,12 @@
-//! ACP lifecycle shared by Cursor, Grok, OpenCode, Antigravity, fx, Hermes and Devin.
-//! Mirrors the ACP adapters in src/integrations/harness/providers. Providers own
-//! filesystem/terminal access; we never claim client capabilities we cannot serve.
+//! ACP lifecycle shared by Cursor, Grok, Antigravity, fx, Hermes and Devin.
+//! Providers own filesystem/terminal access; we never claim client
+//! capabilities we cannot serve.
 use super::*;
 use std::collections::VecDeque;
+use std::io::Seek;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum Stage {
+pub(super) enum Stage {
     #[default]
     Initialize,
     Authenticate,
@@ -23,7 +24,11 @@ struct BackgroundDispatch {
     call_id: String,
     delegation_id: String,
     transcripts: Vec<String>,
+    /// Each manifest's size and time when last read, and whether it said its
+    /// work was done, so an unchanged file is not parsed again.
+    manifests: HashMap<String, ManifestRead>,
 }
+type ManifestRead = (u64, Option<std::time::SystemTime>, bool);
 #[derive(Default)]
 pub(super) struct State {
     sequence: u64,
@@ -35,7 +40,8 @@ pub(super) struct State {
     settings_applied: bool,
     tool_kinds: HashMap<String, String>,
     pending_method: &'static str,
-    pending_params: Value,
+    /// The `value` the pending request sets, which the reply handler compares.
+    pending_value: Value,
     deadline: Option<Instant>,
     cancelling: bool,
     background: HashMap<String, BackgroundDispatch>,
@@ -58,7 +64,7 @@ pub(super) fn configure(command: &mut Command, request: &Request) -> Result<(), 
         }
         Kind::Grok => {
             command.arg("--no-auto-update");
-            if settings.plan || settings.access == AccessMode::ReadOnly {
+            if access::planning(settings) {
                 command.args(["--permission-mode", "plan"]);
             }
             command.args(["agent", "--no-leader"]);
@@ -99,11 +105,14 @@ pub(super) fn configure(command: &mut Command, request: &Request) -> Result<(), 
 impl Protocol {
     /// The native visual tools, plus a Mono's app tool.
     fn mcp_servers(&self) -> Value {
-        let settings = &self.request.settings;
-        let mut servers = crate::visual_bridge::acp_servers(&settings.environment);
+        let turn = &self.request.turn;
+        let mut servers = crate::visual_bridge::acp_servers(&turn.environment);
         if let (Some(list), Some(app)) = (
             servers.as_array_mut(),
-            crate::mono::bridge::acp_server(settings.mono.as_ref(), &settings.environment),
+            crate::mono::bridge::acp_server(
+                turn.mono.as_ref().map(|mono| mono.executable.as_path()),
+                &turn.environment,
+            ),
         ) {
             list.push(app);
         }
@@ -136,10 +145,11 @@ impl Protocol {
                 stdin,
             )?;
         }
-        // Tauri rejects the local prompt promise immediately after notifying;
-        // ACP does not promise a response to a cancelled prompt.
-        self.done = true;
+        // A cancelled prompt keeps streaming updates until the agent answers
+        // the prompt request, so that turn settles before its process is reused.
+        self.done = self.acp.stage != Stage::Prompt;
         if self.acp.session.is_empty() {
+            self.done = true;
             return Ok(());
         }
         write_json(
@@ -169,12 +179,18 @@ impl Protocol {
                 .background_poll
                 .is_none_or(|poll| Instant::now() >= poll)
         {
-            self.acp.background_poll = Some(Instant::now() + Duration::from_millis(500));
+            self.acp.background_poll = Some(Instant::now() + deadlines::ACP_BACKGROUND_POLL);
             let mut events = self.acp_background(stdin)?;
             events.append(&mut self.acp.notices);
             return Ok(events);
         }
         Ok(std::mem::take(&mut self.acp.notices))
+    }
+
+    #[cfg(test)]
+    pub(super) fn acp_prompting(&mut self, session: &str) {
+        self.acp.stage = Stage::Prompt;
+        self.acp.session = session.into();
     }
 
     pub(super) fn acp_active_session(&self) -> Option<&str> {
@@ -193,39 +209,15 @@ impl Protocol {
         self.acp.sequence += 1;
         self.acp.stage = stage;
         self.acp.pending_method = method;
-        self.acp.pending_params = params.clone();
-        let seconds = if self.probe {
-            match (self.request.kind, stage) {
-                (Kind::Devin, Stage::ThoughtProbe) => Some(5),
-                (Kind::Cursor | Kind::Grok | Kind::Antigravity, _) => Some(12),
-                (Kind::Hermes, _) => Some(20),
-                (Kind::Devin, _) => Some(30),
-                _ => None,
-            }
-        } else {
-            match (self.request.kind, stage) {
-                (Kind::Cursor, _) => None,
-                (Kind::Grok | Kind::Fx | Kind::Antigravity, Stage::Initialize) => Some(12),
-                (Kind::Hermes | Kind::Devin, Stage::Initialize) => Some(20),
-                (Kind::Grok, Stage::Authenticate) => Some(15),
-                (Kind::Devin, Stage::Authenticate) => {
-                    Some(if params["_meta"]["api_key"].is_string() {
-                        20
-                    } else {
-                        300
-                    })
-                }
-                (Kind::Devin, Stage::New) if self.probe => Some(30),
-                (_, Stage::New | Stage::Load | Stage::Resume) => Some(45),
-                (Kind::Grok | Kind::Fx | Kind::Antigravity, Stage::Configure) => Some(15),
-                (Kind::Hermes | Kind::Devin, Stage::Configure) => Some(20),
-                (_, Stage::Prompt) => Some(30 * 60),
-                (Kind::Devin, Stage::ThoughtProbe) => Some(5),
-                (Kind::Devin, Stage::DeleteProbe) => Some(30),
-                _ => None,
-            }
-        };
-        self.acp.deadline = seconds.map(|seconds| Instant::now() + Duration::from_secs(seconds));
+        self.acp.pending_value = params["value"].clone();
+        let api_key = params["_meta"]["api_key"].is_string();
+        self.acp.deadline = deadlines::acp_request(
+            self.request.kind,
+            stage,
+            self.operation == Operation::Models,
+            api_key,
+        )
+        .map(|after| Instant::now() + after);
         write_json(
             stdin,
             json!({"jsonrpc":"2.0","id":self.acp.sequence,"method":method,"params":params}),
@@ -310,7 +302,7 @@ impl Protocol {
                 json!({"sessionId":self.acp.session,"modeId":mode}),
                 stdin,
             )
-        } else if self.compact && self.request.kind == Kind::Grok {
+        } else if self.operation == Operation::Compact && self.request.kind == Kind::Grok {
             self.acp_send(
                 Stage::Prompt,
                 "_x.ai/compact_conversation",
@@ -329,7 +321,7 @@ impl Protocol {
     fn acp_options(&mut self, setup: &Value) -> Result<(), String> {
         let kind = self.request.kind;
         let settings = &self.request.settings;
-        let planning = settings.plan || settings.access == AccessMode::ReadOnly;
+        let planning = access::planning(settings);
         let mode = match kind {
             Kind::Antigravity => {
                 if planning {
@@ -371,16 +363,8 @@ impl Protocol {
                     "code"
                 }
             }
-            Kind::OpenCode => {
-                if planning {
-                    "plan"
-                } else {
-                    "build"
-                }
-            }
-            // Cursor's Tauri adapter enforces planning in request_permission;
-            // it does not require or change the server's session mode.
-            Kind::Cursor => "",
+            // Cursor enforces planning in request_permission; it does not
+            // require or change the server's session mode.
             _ => "",
         };
         let modes = setup["modes"]["availableModes"].as_array();
@@ -399,7 +383,7 @@ impl Protocol {
             .unwrap_or_default();
         let selected_model = self.request.model.as_ref().map(|model| {
             if kind == Kind::Devin {
-                let (model, spent) = super::devin::model_value(setup, model, settings);
+                let (model, spent) = crate::catalog::devin::model_value(setup, model, settings);
                 self.acp.spent_effort = spent;
                 model
             } else {
@@ -517,7 +501,8 @@ impl Protocol {
                 config_choices(&option["options"], &mut choices);
                 if !choices.is_empty() && !choices.contains(&value) {
                     let Some(nearest) = (if matches!(id.as_str(), "effort" | "reasoning") {
-                        nearest_effort(&value, &choices)
+                        crate::agent::Effort::nearest(&value, &choices)
+                            .map(|effort| effort.id().to_owned())
                     } else {
                         None
                     }) else {
@@ -591,7 +576,7 @@ impl Protocol {
                 // older model method, then tolerates unsupported controls.
                 if kind == Kind::Cursor {
                     if method == "session/set_config_option"
-                        && self.acp.pending_params["value"]
+                        && self.acp.pending_value
                             == self
                                 .request
                                 .model
@@ -639,9 +624,9 @@ impl Protocol {
                     self.question(
                         v["id"].clone(),
                         if self.request.kind == Kind::Cursor {
-                            "cursor"
+                            QuestionReply::Cursor
                         } else {
-                            "grok"
+                            QuestionReply::Grok
                         },
                         v["params"].clone(),
                         &mut events,
@@ -686,25 +671,10 @@ impl Protocol {
                     {
                         permission["_monocodeOneTime"] = true.into();
                     }
-                    self.approvals
-                        .insert(id.clone(), (v["id"].clone(), "acp".into(), permission));
-                    let read = matches!(kind, Some("read" | "search"));
-                    let planning = self.probe
-                        || self.request.settings.plan
-                        || self.request.settings.access == AccessMode::ReadOnly;
-                    let access = self.request.settings.access;
-                    let auto = self.request.kind == Kind::Fx
-                        || access == AccessMode::FullAccess
-                        || (access == AccessMode::Auto
-                            && self.request.kind != Kind::Antigravity
-                            && self.request.kind != Kind::Devin)
-                        || (access == AccessMode::AutoAcceptEdits
-                            && if self.request.kind == Kind::Antigravity {
-                                kind == Some("edit")
-                            } else {
-                                self.request.kind != Kind::Devin
-                                    && !matches!(kind, Some("execute" | "other" | "fetch"))
-                            });
+                    self.approvals.insert(
+                        id.clone(),
+                        (v["id"].clone(), ApprovalReply::Acp, permission),
+                    );
                     if self.acp.stage != Stage::Prompt || self.acp.cancelling {
                         self.approvals.remove(&id);
                         write_json(
@@ -713,20 +683,13 @@ impl Protocol {
                         )?;
                         return Ok(events);
                     }
-                    if planning || auto {
-                        self.respond(
-                            Control {
-                                id,
-                                decision: if (planning && !read) || self.probe {
-                                    Decision::Deny
-                                } else if self.request.kind == Kind::Fx && !planning {
-                                    Decision::Session
-                                } else {
-                                    Decision::Allow
-                                },
-                            },
-                            stdin,
-                        )?;
+                    let asked = access::Asked::Acp {
+                        tool: kind,
+                        probe: self.operation == Operation::Models,
+                    };
+                    let decided = access::decide(self.request.kind, &self.request.settings, asked);
+                    if let Some(decision) = decided {
+                        self.respond(Control { id, decision }, stdin)?;
                     } else {
                         events.push(Event::Approval(Approval {
                             id,
@@ -778,7 +741,7 @@ impl Protocol {
         };
         match self.acp.stage {
             Stage::Initialize => {
-                if self.probe && self.request.kind == Kind::Cursor {
+                if self.operation == Operation::Models && self.request.kind == Kind::Cursor {
                     self.acp_send(
                         Stage::ListModels,
                         "cursor/list_available_models",
@@ -816,9 +779,9 @@ impl Protocol {
                             .find(|id| !id.trim().is_empty()).unwrap_or("devin-browser")});
                         if let Some(key) = super::devin::api_key() {
                             params["_meta"] = json!({"api_key":key});
-                        } else if self.probe
-                            || self.command_probe
-                            || self.request.settings.text_only
+                        } else if self.operation == Operation::Models
+                            || self.operation == Operation::Commands
+                            || self.request.turn.text_only
                         {
                             return Err("Devin is not logged in. Run devin auth login in a terminal, then retry.".into());
                         }
@@ -857,7 +820,7 @@ impl Protocol {
                     .filter(|id| !id.is_empty())
                     .ok_or("Provider returned no session id")?
                     .into();
-                if self.probe {
+                if self.operation == Operation::Models {
                     self.catalog_result = Some(result.clone());
                     if self.request.kind == Kind::Devin {
                         if result["configOptions"].as_array().is_some_and(|options| {
@@ -866,12 +829,13 @@ impl Protocol {
                                     || option["category"] == "thought_level"
                             })
                         }) {
-                            self.acp.probe_models = super::devin::model_choices(result)
+                            self.acp.probe_models = crate::catalog::devin::model_choices(result)
                                 .into_iter()
                                 .map(|(value, _)| value)
                                 .filter(|value| !value.starts_with("fusion-"))
                                 .collect();
-                            self.acp.probe_budget = Some(Instant::now() + Duration::from_secs(20));
+                            self.acp.probe_budget =
+                                Some(Instant::now() + deadlines::DEVIN_THOUGHT_PROBES);
                         }
                         self.acp_probe_next(stdin)?;
                     } else {
@@ -919,7 +883,7 @@ impl Protocol {
             Stage::Background => {}
             Stage::ThoughtProbe => {
                 if let Some(catalog) = self.catalog_result.as_mut() {
-                    let model = self.acp.pending_params["value"].as_str().unwrap_or("");
+                    let model = self.acp.pending_value.as_str().unwrap_or("");
                     catalog["_monocodeThoughtLevels"][model] = result.clone();
                 }
                 self.acp_probe_next(stdin)?;
@@ -1004,17 +968,13 @@ impl Protocol {
                 if kind == "tool_call_content_chunk" {
                     call.append_output(&output);
                 } else if !output.is_empty() {
-                    call.output = output;
+                    call.output = output.into();
                 }
                 if let Some(raw) = tool.get("rawOutput").filter(|_| call.output.is_empty()) {
-                    call.output = content_text(raw);
+                    call.output = content_text(raw).into();
                 }
-                call.bound_output();
-                match tool["status"].as_str() {
-                    Some("completed") => call.state = ToolState::Completed,
-                    Some("failed") => call.state = ToolState::Failed,
-                    Some("cancelled" | "canceled" | "aborted") => call.state = ToolState::Cancelled,
-                    _ => {}
+                if let Some(state) = tool["status"].as_str().and_then(ToolState::from_status) {
+                    call.state = state;
                 }
                 if self
                     .acp
@@ -1070,9 +1030,8 @@ impl Protocol {
         let finished: Vec<_> = self
             .acp
             .background
-            .iter()
-            .filter(|(_, dispatch)| background_finished(dispatch))
-            .map(|(id, _)| id.clone())
+            .iter_mut()
+            .filter_map(|(id, dispatch)| background_finished(dispatch).then(|| id.clone()))
             .collect();
         if finished.is_empty() {
             return Ok(Vec::new());
@@ -1088,14 +1047,9 @@ impl Protocol {
                 events.push(Event::Tool(tool.clone()));
             }
             for path in dispatch.transcripts {
-                let tail = std::fs::read_to_string(&path).unwrap_or_default();
-                let offset = tail
-                    .char_indices()
-                    .rev()
-                    .nth(5_999)
-                    .map(|(index, _)| index)
-                    .unwrap_or(0);
-                reports.push(json!({"delegationId":dispatch.delegation_id,"path":path,"tail":&tail[offset..]}));
+                let tail = transcript_tail(&path);
+                reports
+                    .push(json!({"delegationId":dispatch.delegation_id,"path":path,"tail":tail}));
             }
         }
         let prompt = format!(
@@ -1103,8 +1057,7 @@ impl Protocol {
             serde_json::to_string_pretty(&reports).unwrap_or_default()
         );
         self.acp.message += 1;
-        self.text_key = None;
-        events.push(Event::BeginAssistant);
+        events.push(self.between_answers(Event::BeginAssistant));
         self.acp_send(
             Stage::Prompt,
             "session/prompt",
@@ -1154,16 +1107,7 @@ fn setting_option<'a>(options: &'a [Value], setting: &str) -> Option<&'a Value> 
             options.iter().find(|option| {
                 let id = config_id(option);
                 match setting.as_str() {
-                    "effort" | "reasoning" => {
-                        matches!(
-                            id,
-                            "effort"
-                                | "reasoning"
-                                | "reasoning_effort"
-                                | "thought_level"
-                                | "thinking_level"
-                        ) || (option["category"] == "thought_level" && id != "thinking")
-                    }
+                    "effort" | "reasoning" => crate::catalog::acp_effort_option(id, option),
                     "fast" | "fastmode" => id.to_lowercase().contains("fast"),
                     "context" | "contextwindow" => matches!(id, "context" | "context_size"),
                     _ => false,
@@ -1181,17 +1125,6 @@ fn config_choices(options: &Value, choices: &mut Vec<String>) {
         }
     }
 }
-fn nearest_effort(value: &str, choices: &[String]) -> Option<String> {
-    let order = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
-    let requested = order.iter().position(|effort| *effort == value)?;
-    order
-        .iter()
-        .enumerate()
-        .filter(|(_, effort)| choices.iter().any(|choice| choice == **effort))
-        .min_by_key(|(index, _)| index.abs_diff(requested))
-        .map(|(_, effort)| (*effort).into())
-}
-
 fn background_dispatch(update: &Value) -> Option<BackgroundDispatch> {
     let tool = update
         .get("toolCall")
@@ -1244,6 +1177,7 @@ fn background_dispatch(update: &Value) -> Option<BackgroundDispatch> {
                 .unwrap_or(id)
                 .into(),
             transcripts,
+            manifests: HashMap::new(),
         });
     }
     None
@@ -1260,7 +1194,30 @@ fn collect_background_content(content: &Value, output: &mut Vec<Value>) {
         collect_background_content(&content["content"], output);
     }
 }
-fn background_finished(dispatch: &BackgroundDispatch) -> bool {
+/// The last 6000 characters of a subagent's transcript, without reading the
+/// rest of it.
+fn transcript_tail(path: &str) -> String {
+    const CHARS: usize = 6_000;
+    // Enough bytes for CHARS characters and one cut in half at the start.
+    const BYTES: u64 = 4 * CHARS as u64 + 4;
+    let read = || -> std::io::Result<Vec<u8>> {
+        let mut file = std::fs::File::open(path)?;
+        let length = file.metadata()?.len();
+        file.seek(std::io::SeekFrom::Start(length.saturating_sub(BYTES)))?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        Ok(bytes)
+    };
+    let text = String::from_utf8_lossy(&read().unwrap_or_default()).into_owned();
+    let offset = text
+        .char_indices()
+        .rev()
+        .nth(CHARS - 1)
+        .map(|(index, _)| index)
+        .unwrap_or(0);
+    text[offset..].to_owned()
+}
+fn background_finished(dispatch: &mut BackgroundDispatch) -> bool {
     let manifests: Vec<_> = dispatch
         .transcripts
         .iter()
@@ -1271,23 +1228,39 @@ fn background_finished(dispatch: &BackgroundDispatch) -> bool {
         .collect();
     !manifests.is_empty()
         && manifests.iter().all(|path| {
-            std::fs::read_to_string(path)
+            let meta = std::fs::metadata(path).ok();
+            let stamp = meta.as_ref().map(|meta| (meta.len(), meta.modified().ok()));
+            if let (Some(&(length, modified, finished)), Some(stamp)) =
+                (dispatch.manifests.get(path), stamp)
+            {
+                if (length, modified) == stamp {
+                    return finished;
+                }
+            }
+            let finished = std::fs::read_to_string(path)
                 .ok()
                 .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-                .is_some_and(|manifest| {
-                    manifest["completed"] == true
-                        && manifest["tasks"].as_array().is_some_and(|tasks| {
-                            !tasks.is_empty()
-                                && tasks.iter().all(|task| {
-                                    task["status"].as_str().is_some_and(|status| {
-                                        !status.is_empty()
-                                            && !matches!(
-                                                status.to_lowercase().as_str(),
-                                                "running" | "pending" | "finalizing"
-                                            )
-                                    })
-                                })
-                        })
+                .is_some_and(|manifest| manifest_finished(&manifest));
+            if let Some((length, modified)) = stamp {
+                dispatch
+                    .manifests
+                    .insert(path.clone(), (length, modified, finished));
+            }
+            finished
+        })
+}
+fn manifest_finished(manifest: &Value) -> bool {
+    manifest["completed"] == true
+        && manifest["tasks"].as_array().is_some_and(|tasks| {
+            !tasks.is_empty()
+                && tasks.iter().all(|task| {
+                    task["status"].as_str().is_some_and(|status| {
+                        !status.is_empty()
+                            && !matches!(
+                                status.to_lowercase().as_str(),
+                                "running" | "pending" | "finalizing"
+                            )
+                    })
                 })
         })
 }
@@ -1416,8 +1389,59 @@ pub(super) fn respond(
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn dispatch_in(dir: &Path) -> BackgroundDispatch {
+        BackgroundDispatch {
+            call_id: "call".into(),
+            delegation_id: "run".into(),
+            transcripts: vec![dir.join("a.jsonl").display().to_string()],
+            manifests: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn an_unchanged_manifest_is_not_read_again_and_a_changed_one_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("manifest.json");
+        let running = r#"{"completed":false,"tasks":[{"status":"running"}]}"#;
+        let done = r#"{"completed":true ,"tasks":[{"status":"done   "}]}"#;
+        assert_eq!(running.len(), done.len());
+        std::fs::write(&path, running).unwrap();
+        let before = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let mut dispatch = dispatch_in(dir.path());
+        assert!(!background_finished(&mut dispatch));
+        std::fs::write(&path, done).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(before)
+            .unwrap();
+        assert!(!background_finished(&mut dispatch));
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(before + Duration::from_secs(5))
+            .unwrap();
+        assert!(background_finished(&mut dispatch));
+    }
+
+    #[test]
+    fn only_the_end_of_a_long_transcript_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.jsonl");
+        let text: String = (0..40_000).map(|i| ['é', '日', 'x'][i % 3]).collect();
+        std::fs::write(&path, &text).unwrap();
+        let tail = transcript_tail(path.to_str().unwrap());
+        assert_eq!(tail.chars().count(), 6_000);
+        assert!(text.ends_with(&tail));
+        std::fs::write(&path, "short").unwrap();
+        assert_eq!(transcript_tail(path.to_str().unwrap()), "short");
+        assert_eq!(transcript_tail("/missing/transcript"), "");
+    }
     fn protocol(kind: Kind) -> Protocol {
         Protocol::new(Request {
+            owner: None,
             kind,
             binary: "unused".into(),
             cwd: "/tmp".into(),
@@ -1425,11 +1449,45 @@ mod tests {
             provider_id: None,
             model: None,
             settings: Default::default(),
+            turn: Default::default(),
         })
+    }
+    #[test]
+    fn a_sent_prompt_is_not_kept_while_waiting_for_its_reply() {
+        let mut p = protocol(Kind::Cursor);
+        let images = "x".repeat(1 << 20);
+        let params = json!({"sessionId":"s","prompt":[{"type":"image","data":images}]});
+        let mut out = Vec::new();
+        p.acp_send(Stage::Prompt, "session/prompt", params, &mut out)
+            .unwrap();
+        assert!(out.len() > 1 << 20);
+        assert!(p.acp.pending_value.is_null());
     }
     fn last(out: &mut Vec<u8>) -> Value {
         let text = String::from_utf8(std::mem::take(out)).unwrap();
         serde_json::from_str(text.lines().last().unwrap()).unwrap()
+    }
+    /// Answers the handshake on the wire until the prompt is out, returning
+    /// the methods the provider was asked for on the way.
+    fn prompting(mut p: Protocol) -> (Protocol, Vec<String>) {
+        let mut out = Vec::new();
+        let mut methods = Vec::new();
+        p.acp_session(&mut out).unwrap();
+        loop {
+            let request = last(&mut out);
+            let method = request["method"].as_str().unwrap().to_owned();
+            methods.push(method.clone());
+            if method == "session/prompt" {
+                return (p, methods);
+            }
+            let result = if methods.len() == 1 {
+                json!({"sessionId":"s","modes":{"availableModes":[{"id":"agent"},{"id":"plan"}]}})
+            } else {
+                json!({})
+            };
+            p.frame(json!({"id":request["id"],"result":result}), &mut out)
+                .unwrap();
+        }
     }
     #[test]
     fn every_acp_provider_runs_its_native_session_lifecycle() {
@@ -1541,21 +1599,27 @@ mod tests {
     }
     #[test]
     fn tool_updates_preserve_identity_input_and_partial_results() {
-        let mut p = protocol(Kind::Cursor);
-        p.acp.stage = Stage::Prompt;
-        p.acp.session = "s".into();
+        let (mut p, _) = prompting(protocol(Kind::Cursor));
+        let mut last_tool = None;
         for update in [
             json!({"sessionUpdate":"tool_call","toolCallId":"t","title":"Read","kind":"read","rawInput":{"path":"file.rs"}}),
             json!({"sessionUpdate":"tool_call_update","toolCallId":"t","content":[{"type":"content","content":{"type":"text","text":"contents"}}]}),
             json!({"sessionUpdate":"tool_call_update","toolCallId":"t","status":"completed"}),
         ] {
-            p.frame(
-                json!({"method":"session/update","params":{"sessionId":"s","update":update}}),
-                &mut Vec::new(),
-            )
-            .unwrap();
+            let events = p
+                .frame(
+                    json!({"method":"session/update","params":{"sessionId":"s","update":update}}),
+                    &mut Vec::new(),
+                )
+                .unwrap();
+            for event in events {
+                if let Event::Tool(tool) = event {
+                    last_tool = Some(tool);
+                }
+            }
         }
-        let tool = &p.tools["t"];
+        let tool = last_tool.expect("the tool call was never reported");
+        assert_eq!(tool.id, "t");
         assert_eq!(tool.name, "Read");
         assert!(tool.input.contains("file.rs"));
         assert_eq!(tool.output, "contents");
@@ -1567,14 +1631,17 @@ mod tests {
         let raw = json!({"command":"/bin/zsh -lc 'cat src/main.rs'","future":true});
         protocol.acp_update(&json!({"sessionUpdate":"tool_call","toolCallId":"shell","kind":"execute","title":"Inspect project","rawInput":raw}), &mut Vec::new());
         let call = &protocol.tools["shell"];
-        assert_eq!(call.summary(), ("Read".into(), "src/main.rs".into()));
+        assert_eq!(
+            call.summary(),
+            (crate::tool::ToolAction::Read, "src/main.rs".into())
+        );
         assert_eq!(
             serde_json::from_str::<Value>(&call.input_detail()).unwrap(),
             raw
         );
         protocol.acp_update(&json!({"sessionUpdate":"tool_call_update","toolCallId":"shell","status":"completed","content":{"text":"contents"}}), &mut Vec::new());
         let call = &protocol.tools["shell"];
-        assert_eq!(call.summary().0, "Read");
+        assert_eq!(call.summary().0, crate::tool::ToolAction::Read);
         assert_eq!(call.output, "contents");
         assert_eq!(
             serde_json::from_str::<Value>(&call.input_detail()).unwrap(),
@@ -1583,7 +1650,7 @@ mod tests {
         protocol.acp_update(&json!({"sessionUpdate":"tool_call","toolCallId":"file","kind":"read","title":"Inspect file","locations":[{"path":"src/lib.rs","line":18}]}), &mut Vec::new());
         let shown = protocol.tools["file"].presentation();
         assert_eq!(
-            (shown.action.as_str(), shown.target.as_str()),
+            (shown.action.label(), shown.target.as_str()),
             ("Read", "src/lib.rs")
         );
         assert_eq!(shown.start_line, Some(18));
@@ -1591,9 +1658,9 @@ mod tests {
     #[test]
     fn planning_denies_execution_even_in_full_access() {
         let mut p = protocol(Kind::Antigravity);
-        p.acp.stage = Stage::Prompt;
         p.request.settings.plan = true;
         p.request.settings.access = AccessMode::FullAccess;
+        let (mut p, _) = prompting(p);
         let mut out = Vec::new();
         let events = p.frame(json!({"id":"permission","method":"session/request_permission","params":{"toolCall":{"kind":"execute"},"options":[{"kind":"allow_once","optionId":"yes"},{"kind":"reject_once","optionId":"no"}]}}),&mut out).unwrap();
         assert!(events.is_empty());
@@ -1601,15 +1668,20 @@ mod tests {
     }
     #[test]
     fn sparse_permission_requests_keep_the_tool_preview() {
-        let mut p = protocol(Kind::Devin);
-        p.acp.stage = Stage::Prompt;
-        let mut tool = ToolCall::new("t", "Write example.rs");
-        tool.input = "{\"path\":\"example.rs\"}".into();
-        tool.output = "+ new content".into();
-        p.tools.insert("t".into(), tool);
-        p.acp.tool_kinds.insert("t".into(), "edit".into());
+        let (mut p, _) = prompting(protocol(Kind::Devin));
+        p.frame(
+            json!({"method":"session/update","params":{"sessionId":"s","update":{
+                "sessionUpdate":"tool_call","toolCallId":"t","title":"Write example.rs","kind":"edit",
+                "rawInput":{"path":"example.rs"},
+                "content":[{"type":"content","content":{"type":"text","text":"+ new content"}}]
+            }}}),
+            &mut Vec::new(),
+        )
+        .unwrap();
         let events = p.frame(json!({"id":99,"method":"session/request_permission","params":{"toolCall":{"toolCallId":"t"},"options":[{"kind":"allow_once","optionId":"yes"},{"kind":"reject_once","optionId":"no"}]}}),&mut Vec::new()).unwrap();
-        let Event::Approval(request) = &events[0] else {
+        let Some(Event::Approval(request)) =
+            events.iter().find(|e| matches!(e, Event::Approval(_)))
+        else {
             panic!("expected approval")
         };
         assert_eq!(request.title, "Allow file changes?");
@@ -1685,16 +1757,8 @@ mod tests {
                 .map(|a| a.to_string_lossy().into_owned())
                 .collect();
             assert_eq!(args, vec!["acp"]);
-            p.acp.session = "saved".into();
-            p.acp_options(&json!({})).unwrap();
-            p.acp_options(&json!({"modes":{"availableModes":[{"id":"agent"},{"id":"plan"}]}}))
-                .unwrap();
-            assert!(p
-                .acp
-                .options
-                .iter()
-                .all(|(method, _)| *method != "session/set_mode"));
-            p.acp.stage = Stage::Prompt;
+            let (mut p, methods) = prompting(p);
+            assert!(!methods.iter().any(|method| method == "session/set_mode"));
             let mut out = Vec::new();
             let events = p.frame(json!({"id":"permission","method":"session/request_permission","params":{"toolCall":{"kind":"execute"},"options":[{"kind":"allow_once","optionId":"yes"},{"kind":"reject_once","optionId":"no"}]}}), &mut out).unwrap();
             assert!(events.is_empty());

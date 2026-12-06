@@ -1,16 +1,71 @@
-use super::{Session, Store};
+use super::{
+    shared::{blocks, parse, sql},
+    Session, Store,
+};
+use crate::transcript::{Role, Row};
 use rusqlite::OptionalExtension;
 
 impl Store {
+    /// Counts a write of `blocks` only when its work blocks differ from the
+    /// last one's. Called by every history write; a session that never had
+    /// work blocks keeps no stamp.
+    pub(super) fn stamp_work(&self, id: i64, blocks: &[serde_json::Value]) -> Result<(), String> {
+        let work: String = blocks
+            .iter()
+            .filter(|block| crate::mono::work::is_candidate(block))
+            .map(|block| block.to_string())
+            .collect();
+        let key = super::keys::work_stamp(id);
+        let previous = self.setting(&key)?;
+        if work.is_empty() && previous.is_none() {
+            return Ok(());
+        }
+        self.stamp_work_from_raw(id, &key, previous.as_deref().unwrap_or(""), &work)
+    }
+    pub(super) fn stamp_work_from_raw(
+        &self,
+        _id: i64,
+        key: &str,
+        previous: &str,
+        work: &str,
+    ) -> Result<(), String> {
+        let fingerprint = crate::util::ids::content_hash(work);
+        let (count, last) = previous.split_once(':').unwrap_or(("0", ""));
+        if last == fingerprint {
+            return Ok(());
+        }
+        let count = count.parse::<u64>().unwrap_or(0) + 1;
+        self.save_setting(key, &format!("{count}:{fingerprint}"))
+    }
+    pub fn save_mono_body(&self, mono: &str, id: &str, body: &str) -> Result<(), String> {
+        self.save_setting(&super::keys::mono_document(mono, id), body)
+    }
+    pub fn mono_body(&self, mono: &str, id: &str) -> Result<Option<String>, String> {
+        self.setting(&super::keys::mono_document(mono, id))
+    }
+    /// A visual a Mono published in its chat `session`, with its body. The
+    /// roster keeps visuals without one until the Mono's work is next read.
+    pub fn mono_visual(
+        &self,
+        session: i64,
+        id: &str,
+    ) -> Result<Option<crate::mono::Document>, String> {
+        Ok(self.mono_work(session)?.and_then(|(documents, _)| {
+            documents
+                .into_iter()
+                .find(|d| d.id == id && d.kind == "visual")
+        }))
+    }
+    /// Removes every body a Mono wrote, when the Mono itself is deleted.
+    pub fn forget_mono_bodies(&self, mono: &str) -> Result<(), String> {
+        self.forget_settings(
+            &format!("{}{mono}", super::keys::MONO_DOCUMENT),
+            &format!("{}{mono}:", super::keys::MONO_DOCUMENT),
+        )
+    }
     /// Look up an existing Mono conversation independently of the sidebar.
     /// Hidden sessions are valid conversations and must never be replaced.
     pub fn mono_session(&self, id: i64) -> Result<Option<Session>, String> {
-        if !self.uses_monocode_schema() {
-            return Ok(self
-                .sessions()?
-                .into_iter()
-                .find(|session| session.id == id));
-        }
         let original = self.persisted_session_id(id)?;
         let columns = [
             "title".to_string(),
@@ -18,13 +73,13 @@ impl Store {
             "cwd".into(),
             "provider_session_id".into(),
             "updated_at".into(),
-            self.shared_field(
+            self.column_or(
                 "has_user_message",
                 "CASE WHEN blocks_json!='[]' THEN 1 ELSE 0 END",
             ),
-            self.shared_field("archived", "0"),
-            self.shared_field("pinned", "0"),
-            self.shared_field("linked_work_item_json", "NULL"),
+            self.column_or("archived", "0"),
+            self.column_or("pinned", "0"),
+            self.column_or("linked_work_item_json", "NULL"),
         ]
         .join(",");
         self.conn
@@ -51,21 +106,72 @@ impl Store {
             .optional()
             .map_err(|e| e.to_string())
     }
-    /// Cheap freshness token; the blocks themselves are loaded only on change.
-    pub fn mono_work_revision(&self, id: i64) -> Result<Option<(u64, u64, u64)>, String> {
-        if !self.uses_monocode_schema() {
-            return Ok(None);
+    /// The transcript from its `turns`-th last user prompt on, for a recap,
+    /// within an indexed Mono's window as [`Store::load`] would read it.
+    /// Blocks are read newest first until enough prompts were seen. Unlike
+    /// [`Store::load`] this records nothing about the session: a recap must
+    /// not vouch for a copy an open conversation is about to save.
+    pub fn recent_turns(&self, session: i64, turns: usize) -> Result<Vec<Row>, String> {
+        if let Some(remote) = self.remote_session(session)? {
+            return match remote.session_id {
+                Some(_) => Err(super::HOST_OWNED.into()),
+                None => Ok(Vec::new()),
+            };
         }
+        let original = self.persisted_session_id(session)?;
+        let indexed = self.is_indexed(&original)?;
+        let mut query = sql(self.conn.prepare(if indexed {
+            "SELECT block_json FROM mono_blocks WHERE session_id=?1 AND seq>=?2 ORDER BY seq DESC"
+        } else {
+            // Blocks that are not objects project to no rows.
+            "SELECT each.value FROM sessions, json_each(sessions.blocks_json) AS each
+             WHERE sessions.id=?1 AND each.type='object' ORDER BY each.key DESC"
+        }))?;
+        let mut records = if indexed {
+            let from = self.window_start(session, &original)?;
+            sql(query.query(rusqlite::params![original, from]))?
+        } else {
+            sql(query.query([&original]))?
+        };
+        let mut newest_first = Vec::new();
+        let mut prompts = 0;
+        while prompts < turns.max(1) {
+            let Some(record) = sql(records.next())? else {
+                break;
+            };
+            let block: serde_json::Value = parse(&sql(record.get::<_, String>(0))?)?;
+            let rows = blocks::project(std::slice::from_ref(&block))?;
+            prompts += rows
+                .iter()
+                .filter(|row| row.role == Role::User && row.first)
+                .count();
+            newest_first.push(rows);
+        }
+        let rows: Vec<Row> = newest_first.into_iter().rev().flatten().collect();
+        let skip = rows.len() - crate::mono::recap::last_turns(&rows, turns).len();
+        Ok(rows.into_iter().skip(skip).collect())
+    }
+    /// Cheap freshness token; the blocks themselves are loaded only on change.
+    /// Streaming flushes bump `updated_at` constantly, so the first part is
+    /// the stamp of the writes that touched cards, launches or visuals.
+    pub fn mono_work_revision(&self, id: i64) -> Result<Option<(u64, u64, u64)>, String> {
         let original = self.persisted_session_id(id)?;
-        let updated: i64 = self
+        let exists: bool = self
             .conn
             .query_row(
-                "SELECT updated_at FROM sessions WHERE id=?1",
+                "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1)",
                 [original],
                 |r| r.get(0),
             )
             .map_err(|e| e.to_string())?;
-        let notes = if super::shared::has_table(&self.conn, "notes")? {
+        if !exists {
+            return Err("Session not found".into());
+        }
+        let updated = self
+            .setting(&super::keys::work_stamp(id))?
+            .and_then(|text| text.split(':').next()?.parse::<u64>().ok())
+            .unwrap_or(0) as i64;
+        let notes = if self.has_table("notes")? {
             self.conn
                 .query_row(
                     "SELECT updated_at FROM notes ORDER BY updated_at DESC LIMIT 1",
@@ -97,7 +203,7 @@ impl Store {
         id: &str,
         body: bool,
     ) -> Result<Option<crate::mono::Document>, String> {
-        if !self.uses_monocode_schema() || !super::shared::has_table(&self.conn, "notes")? {
+        if !self.has_table("notes")? {
             return Ok(None);
         }
         let has_kind: bool = self.conn.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('notes') WHERE name='artifact_kind')", [], |r| r.get(0)).map_err(|e| e.to_string())?;
@@ -131,11 +237,8 @@ impl Store {
     /// Metadata comes from the saved conversation, in both indexed Mono history
     /// and older sessions.blocks_json. No provider rollout is opened here.
     pub fn mono_work(&self, id: i64) -> Result<Option<crate::mono::Work>, String> {
-        if !self.uses_monocode_schema() {
-            return Ok(None);
-        }
         let original = self.persisted_session_id(id)?;
-        let indexed = super::shared::has_table(&self.conn, "mono_transcripts")?
+        let indexed = self.has_table("mono_transcripts")?
             && self
                 .conn
                 .query_row(
@@ -151,17 +254,7 @@ impl Store {
         } else {
             "SELECT value AS block,key AS seq FROM sessions,json_each(sessions.blocks_json) WHERE sessions.id=?1"
         };
-        let query = format!(
-            r#"SELECT json_object('id',json_extract(block,'$.id'),'role',json_extract(block,'$.role'),
-            'artifactCards',json_extract(block,'$.artifactCards'),'monoSpawnedSessions',json_extract(block,'$.monoSpawnedSessions'),
-            'text',CASE WHEN json_extract(block,'$.role') IN ('tool','visual') THEN json_extract(block,'$.text') ELSE '' END,
-            'sentAt',json_extract(block,'$.sentAt'),
-            'tool',CASE WHEN json_extract(block,'$.role')='tool' THEN json_extract(block,'$.tool') ELSE NULL END)
-            FROM ({source}) WHERE json_type(block,'$.artifactCards')='array' OR json_type(block,'$.monoSpawnedSessions')='array'
-            OR json_extract(block,'$.role')='visual'
-            OR (json_extract(block,'$.role')='tool' AND json_extract(block,'$.tool.status') IN ('completed','success')
-                AND COALESCE(json_extract(block,'$.tool.preview.title'),json_extract(block,'$.tool.title'),json_extract(block,'$.text'),'') LIKE '%monocode%app%sessions.%') ORDER BY seq"#
-        );
+        let query = crate::mono::work::candidates_query(source);
         let mut statement = self.conn.prepare(&query).map_err(|e| e.to_string())?;
         let values = statement
             .query_map([&original], |r| r.get::<_, String>(0))
@@ -220,7 +313,7 @@ impl Store {
             for value in values {
                 let external = value["sessionId"].as_str().unwrap();
                 // Retain deleted references too: unavailable filtering needs them.
-                let session_id = self.shared_register(external)?;
+                let session_id = self.register(external)?;
                 if launches
                     .iter()
                     .any(|l: &crate::mono::Launch| l.session_id == session_id)
@@ -233,7 +326,10 @@ impl Store {
                     title: value["title"].as_str().unwrap().into(),
                     harness: value["harness"].as_str().unwrap().into(),
                     model: value["model"].as_str().map(str::to_owned),
-                    origin_turn: index as u64,
+                    origin: crate::mono::Origin {
+                        session: 0,
+                        turn: index as u64,
+                    },
                     notify_on_complete: false,
                     completed: true,
                     dismissed: false,
@@ -250,8 +346,181 @@ mod tests {
     use std::path::Path;
 
     #[test]
+    fn recent_turns_keep_the_last_exchanges_of_a_session() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let session = store.create("codex", "/project").unwrap();
+        let row = |role: &str, text: &str, first: bool| Row {
+            role: role.into(),
+            text: text.into(),
+            first,
+            sent_at: None,
+            action: None,
+        };
+        let tool = serde_json::to_string(&crate::tool::ToolCall::new("t", "Bash")).unwrap();
+        let mut rows = Vec::new();
+        for turn in 0..50 {
+            rows.push(row("user", &format!("ask {turn}"), true));
+            rows.push(row("tool", &tool, true));
+            rows.push(row("assistant", &format!("reply {turn}"), true));
+        }
+        store.write_rows(session.id, 0, &rows).unwrap();
+        let recent = store.recent_turns(session.id, 2).unwrap();
+        assert_eq!(recent.len(), 6);
+        assert_eq!(recent[0].text, "ask 48");
+        let full = store.load(session.id).unwrap().rows;
+        assert_eq!(
+            crate::mono::heartbeat::brief(&recent),
+            crate::mono::heartbeat::brief(&full)
+        );
+        assert_eq!(
+            store.recent_turns(session.id, 99).unwrap().len(),
+            rows.len()
+        );
+        let empty = store.create("codex", "/project").unwrap();
+        assert!(store.recent_turns(empty.id, 2).unwrap().is_empty());
+    }
+
+    /// A long history with tool steps, drafts and internal notes between the
+    /// prompts, as a blob or as an indexed Mono.
+    fn long_session(store: &Store, indexed: bool) -> (i64, String) {
+        use serde_json::json;
+        let id = store.create("codex", "/project").unwrap().id;
+        let original = store.persisted_session_id(id).unwrap();
+        if indexed {
+            super::super::desktop_contract::tests::create_mono_tables(&store.conn);
+            store
+                .conn
+                .execute("INSERT INTO mono_transcripts VALUES(?1)", [&original])
+                .unwrap();
+        }
+        let blocks = (0..60)
+            .flat_map(|turn| {
+                [
+                    json!({"id":format!("ask-{turn}"),"role":"user","text":format!("Ask {turn}"),"sentAt":turn}),
+                    json!({"id":format!("note-{turn}"),"role":"assistant","internal":true,"text":"hidden"}),
+                    json!({"id":format!("step-{turn}"),"role":"assistant","text":format!("Looking {turn}")}),
+                    json!({"id":format!("reply-{turn}"),"role":"assistant","text":format!("Reply {turn} café")}),
+                ]
+            })
+            .chain([json!({"id":"draft","role":"user","draft":true,"text":"unsent"})])
+            .collect::<Vec<_>>();
+        store.store_blocks(id, &blocks).unwrap();
+        (id, original)
+    }
+
+    #[test]
+    fn recent_turns_match_the_tail_of_a_full_load() {
+        for indexed in [false, true] {
+            let store = Store::open(Path::new(":memory:")).unwrap();
+            let (id, _) = long_session(&store, indexed);
+            let full = store.load(id).unwrap().rows;
+            for turns in [0, 1, 2, 5, 59, 60, 200] {
+                assert_eq!(
+                    store.recent_turns(id, turns).unwrap(),
+                    crate::mono::recap::last_turns(&full, turns),
+                    "indexed: {indexed}, turns: {turns}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_recap_of_a_stored_history_does_not_parse_all_of_it() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let (id, _) = long_session(&store, false);
+        store.shared.full_block_parses.set(0);
+        assert_eq!(store.recent_turns(id, 2).unwrap()[0].text, "Ask 58");
+        assert_eq!(store.shared.full_block_parses.get(), 0);
+
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let (id, original) = long_session(&store, true);
+        // Older blocks are never read: one that cannot be parsed is no matter.
+        store
+            .conn
+            .execute(
+                "UPDATE mono_blocks SET block_json='{' WHERE session_id=?1 AND seq=200",
+                [&original],
+            )
+            .unwrap();
+        assert!(store.load(id).is_err());
+        assert_eq!(store.recent_turns(id, 2).unwrap()[0].text, "Ask 58");
+    }
+
+    #[test]
+    fn a_recap_skips_stored_blocks_that_are_not_objects_as_a_load_does() {
+        use serde_json::json;
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let id = store.create("codex", "/project").unwrap().id;
+        let blocks = [
+            json!({"id":"ask","role":"user","text":"Ask"}),
+            json!("stray"),
+            json!(7),
+            json!({"id":"reply","role":"assistant","text":"Done"}),
+        ];
+        store.store_blocks(id, &blocks).unwrap();
+        let full = store.load(id).unwrap().rows;
+        assert_eq!(full.len(), 2);
+        assert_eq!(store.recent_turns(id, 1).unwrap(), full);
+    }
+
+    #[test]
+    fn a_recap_of_an_indexed_mono_stops_where_its_window_starts() {
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("monocode.db");
+        let id = {
+            let store = Store::open(&path).unwrap();
+            let id = store.create("codex", "/project").unwrap().id;
+            let original = store.persisted_session_id(id).unwrap();
+            super::super::desktop_contract::tests::create_mono_tables(&store.conn);
+            store
+                .conn
+                .execute("INSERT INTO mono_transcripts VALUES(?1)", [&original])
+                .unwrap();
+            // Two prompts, then more habit reports than a window holds turns.
+            let blocks = (0..2)
+                .flat_map(|turn| {
+                    [
+                        json!({"id":format!("ask-{turn}"),"role":"user","text":format!("Ask {turn}")}),
+                        json!({"id":format!("reply-{turn}"),"role":"assistant","text":"Done"}),
+                    ]
+                })
+                .chain((0..super::super::PAGE_TURNS).map(|run| {
+                    json!({"id":format!("habit-{run}"),"role":"assistant","text":format!("Report {run}"),"monoHabit":{"at":run}})
+                }))
+                .collect::<Vec<_>>();
+            store.store_blocks(id, &blocks).unwrap();
+            id
+        };
+        let store = Store::open(&path).unwrap();
+        let recap = store.recent_turns(id, 2).unwrap();
+        let window = store.load(id).unwrap().rows;
+        assert_eq!(recap, crate::mono::recap::last_turns(&window, 2));
+        assert_eq!(recap[0].text, "Report 0");
+    }
+
+    #[test]
+    fn a_recap_does_not_hide_a_change_from_another_window() {
+        for indexed in [false, true] {
+            let store = Store::open(Path::new(":memory:")).unwrap();
+            let (id, original) = long_session(&store, indexed);
+            let mut open = store.load(id).unwrap();
+            let edit = if indexed {
+                "UPDATE mono_blocks SET block_json=json_set(block_json,'$.text','Edited') WHERE session_id=?1 AND seq=1"
+            } else {
+                "UPDATE sessions SET blocks_json=json_set(blocks_json,'$[0].text','Edited') WHERE id=?1"
+            };
+            store.conn.execute(edit, [&original]).unwrap();
+            store.recent_turns(id, 2).unwrap();
+            let from = open.begin(Role::User);
+            open.append("Continue");
+            let error = store.write_rows(id, from, &open.rows[from..]).unwrap_err();
+            assert!(error.contains("changed in another window"), "{error}");
+        }
+    }
+    #[test]
     fn hidden_mono_summary_preserves_original_session_and_provider() {
-        let store = Store::open_monocode(Path::new(":memory:")).unwrap();
+        let store = Store::open(Path::new(":memory:")).unwrap();
         let session = store.create("claude", "/project").unwrap();
         let original = store.persisted_session_id(session.id).unwrap();
         store.conn.execute(
@@ -273,9 +542,33 @@ mod tests {
         );
     }
     #[test]
+    fn streaming_text_does_not_change_the_work_revision_but_a_visual_does() {
+        use serde_json::json;
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let mono = store.create("claude", "/mono").unwrap();
+        let stamp = |store: &Store| store.mono_work_revision(mono.id).unwrap().unwrap().0;
+        let visual = json!({"id":"v","title":"Chart","source":"x"}).to_string();
+        let mut blocks = vec![json!({"id":"a","role":"assistant","text":"Working"})];
+        store.store_blocks(mono.id, &blocks).unwrap();
+        assert!(
+            store
+                .setting(&crate::store::keys::work_stamp(mono.id))
+                .unwrap()
+                .is_none(),
+            "a session without work blocks keeps no stamp row"
+        );
+        let before = stamp(&store);
+        blocks[0]["text"] = json!("Working on it, and more");
+        store.store_blocks(mono.id, &blocks).unwrap();
+        assert_eq!(stamp(&store), before);
+        blocks.push(json!({"id":"b","role":"visual","text":visual,"sentAt":3}));
+        store.store_blocks(mono.id, &blocks).unwrap();
+        assert_ne!(stamp(&store), before);
+    }
+    #[test]
     fn published_visuals_become_mono_visual_documents() {
         use serde_json::json;
-        let store = Store::open_monocode(Path::new(":memory:")).unwrap();
+        let store = Store::open(Path::new(":memory:")).unwrap();
         let mono = store.create("claude", "/mono").unwrap();
         let original = store.persisted_session_id(mono.id).unwrap();
         let visual = |title: &str| {
@@ -305,12 +598,15 @@ mod tests {
         let loaded: crate::visual::VisualDocument =
             serde_json::from_str(&documents[0].body).unwrap();
         assert_eq!(loaded.title, "Deploys per week");
+        let one = store.mono_visual(mono.id, "visual:deploys").unwrap();
+        assert_eq!(one.as_ref(), Some(&documents[0]));
+        assert!(store.mono_visual(mono.id, "deploys").unwrap().is_none());
     }
     #[test]
     fn desktop_work_uses_saved_block_references_and_note_bodies_without_mutation() {
         use serde_json::json;
         for indexed in [false, true] {
-            let store = Store::open_monocode(Path::new(":memory:")).unwrap();
+            let store = Store::open(Path::new(":memory:")).unwrap();
             let mono = store.create("codex", "/mono").unwrap();
             let child = store.create("claude", "/moved-project").unwrap();
             let original = store.persisted_session_id(mono.id).unwrap();
@@ -348,7 +644,7 @@ mod tests {
                     )
                     .unwrap();
             }
-            let before = store.shared_blocks(mono.id).unwrap();
+            let before = store.session_blocks(mono.id).unwrap();
             let (documents, launches) = store.mono_work(mono.id).unwrap().unwrap();
             assert_eq!(documents.len(), 1);
             assert_eq!(documents[0].title, "Saved title");
@@ -373,7 +669,7 @@ mod tests {
                     .cwd,
                 "/moved-project"
             );
-            assert_eq!(store.shared_blocks(mono.id).unwrap(), before);
+            assert_eq!(store.session_blocks(mono.id).unwrap(), before);
             assert!(store.mono_work_revision(mono.id).unwrap().is_some());
         }
     }

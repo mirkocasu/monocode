@@ -78,7 +78,9 @@ impl Note {
         self.source_cwd
             .as_deref()
             .filter(|cwd| is_project(cwd))
-            .is_none_or(|cwd| crate::files::path_key(cwd) == crate::files::path_key(scope))
+            .is_none_or(|cwd| {
+                crate::util::paths::path_key(cwd) == crate::util::paths::path_key(scope)
+            })
     }
 
     pub fn preview(&self) -> String {
@@ -107,17 +109,12 @@ impl Note {
                 break;
             }
         }
-        let text = parts.join(" ");
-        if text.chars().count() > 120 {
-            format!("{}…", text.chars().take(119).collect::<String>())
-        } else {
-            text
-        }
+        crate::util::text::truncate(&parts.join(" "), 120)
     }
 }
 
 pub fn is_project(cwd: &str) -> bool {
-    let path = crate::files::path_key(cwd);
+    let path = crate::util::paths::path_key(cwd);
     if path.trim().is_empty()
         || path == "~"
         || path == "/"
@@ -139,8 +136,8 @@ pub fn is_project(cwd: &str) -> bool {
     {
         return false;
     }
-    crate::accounts::home()
-        .is_none_or(|home| crate::files::path_key(&home.to_string_lossy()) != path)
+    crate::util::env::home()
+        .is_none_or(|home| crate::util::paths::path_key(&home.to_string_lossy()) != path)
 }
 
 pub fn normalize_tags(tags: &[String]) -> Vec<String> {
@@ -166,6 +163,16 @@ pub fn normalize_tags(tags: &[String]) -> Vec<String> {
         }
     }
     result
+}
+
+pub fn normalize_title(title: &str) -> String {
+    let sliced: String = title.trim().chars().take(MAX_TITLE).collect();
+    let sliced = sliced.trim();
+    if sliced.is_empty() {
+        "Untitled".into()
+    } else {
+        sliced.into()
+    }
 }
 
 pub fn title(text: &str) -> String {
@@ -222,7 +229,8 @@ fn unwrap_markdown(text: &str) -> String {
         .to_owned()
 }
 
-/// The same prompt boundary as `injectNotePrompt` in the desktop composer.
+/// Prepends the notes to the prompt behind the boundary the desktop composer
+/// uses, so either app recognises the other's.
 pub fn inject_prompt(text: &str, notes: &[Note]) -> String {
     if notes.is_empty() {
         return text.into();
@@ -242,17 +250,6 @@ pub fn inject_prompt(text: &str, notes: &[Note]) -> String {
         })
         .collect::<Vec<_>>();
     format!("{}\n\n---\n{}", text.trim_end(), blocks.join("\n"))
-}
-
-pub fn compose_message(note: &Note, text: &str) -> String {
-    inject_prompt(
-        if text.trim().is_empty() {
-            "Use this note."
-        } else {
-            text.trim()
-        },
-        std::slice::from_ref(note),
-    )
 }
 
 pub fn slugs_in_text(text: &str) -> Vec<String> {
@@ -282,4 +279,27 @@ pub fn image_markdown(asset: &NoteImageAsset) -> String {
         .replace('[', "\\[")
         .replace(']', "\\]");
     format!("![{alt}]({})", asset.markdown_path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn titles_and_tags_are_trimmed_to_the_one_set_of_limits() {
+        assert_eq!(normalize_title("  A title  "), "A title");
+        assert_eq!(normalize_title("   "), "Untitled");
+        assert_eq!(
+            normalize_title(&"é".repeat(MAX_TITLE + 40)).chars().count(),
+            MAX_TITLE
+        );
+        let tags = normalize_tags(&[
+            " #Design Notes ".into(),
+            "design-notes".into(),
+            "x".repeat(MAX_TAG_LENGTH + 10),
+        ]);
+        assert_eq!(tags[0], "design-notes");
+        assert_eq!(tags.len(), 2);
+        assert_eq!(tags[1].len(), MAX_TAG_LENGTH);
+    }
 }

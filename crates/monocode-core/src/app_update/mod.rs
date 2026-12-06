@@ -1,6 +1,7 @@
 //! Native app updates. Uses the same Minisign keys and package signatures as
-//! Tauri. The native feed is additionally signed, binding version, channel and
-//! platform to the package; it cannot dispatch a production Tauri update.
+//! the desktop app. The native feed is additionally signed, binding version,
+//! channel and platform to the package; it cannot dispatch a production
+//! desktop update.
 mod install;
 #[cfg(test)]
 mod tests;
@@ -19,6 +20,20 @@ use std::{
 
 pub const APP_ID: &str = "dev.usemono.gpui";
 pub const CHANNEL: &str = "native-preview";
+/// The version being installed, kept until the relaunched app shows it once.
+pub const INSTALLED_UPDATE_KEY: &str = "monocode.installedUpdate";
+/// The installed version's release notes, for What's New after the relaunch.
+pub const RELEASE_NOTES_KEY: &str = "monocode.nativeReleaseNotes";
+/// The bundle, executable and Info.plist keys scripts/bundle-native-macos.sh
+/// writes; an update archive is checked against them.
+#[cfg(any(target_os = "macos", test))]
+const BUNDLE: &str = "Monocode Native.app";
+#[cfg(any(target_os = "macos", test))]
+const EXECUTABLE: &str = "Contents/MacOS/monocode-gpui";
+#[cfg(any(target_os = "macos", test))]
+const BUNDLE_ID_KEY: &str = "CFBundleIdentifier";
+#[cfg(any(target_os = "macos", test))]
+const VERSION_KEY: &str = "MonocodeNativeVersion";
 const MAX_FEED: u64 = 2 * 1024 * 1024;
 const MAX_PACKAGE: u64 = 1024 * 1024 * 1024;
 
@@ -44,6 +59,17 @@ impl PackageKind {
     }
 }
 
+/// The string value of `key` in an Info.plist.
+#[cfg(any(target_os = "macos", test))]
+fn plist_string<'a>(plist: &'a str, key: &str) -> Option<&'a str> {
+    let (_, value) = plist.split_once(&format!("<key>{key}</key>"))?;
+    let (value, _) = value
+        .trim_start()
+        .strip_prefix("<string>")?
+        .split_once("</string>")?;
+    Some(value)
+}
+
 #[derive(Clone, Debug)]
 pub struct Installation {
     pub kind: PackageKind,
@@ -61,7 +87,7 @@ impl Installation {
                 .ok_or("Cannot locate the app bundle")?;
             let plist = std::fs::read_to_string(app.join("Contents/Info.plist"))
                 .map_err(|_| "Updates require an installed Monocode Native app bundle")?;
-            if !plist.contains(&format!("<string>{APP_ID}</string>")) {
+            if plist_string(&plist, BUNDLE_ID_KEY) != Some(APP_ID) {
                 return Err("This is not a Monocode Native bundle".into());
             }
             Ok(Self {
@@ -366,7 +392,7 @@ impl Update {
         let signature =
             Signature::decode(&decoded(&self.artifact.signature)?).map_err(|e| e.to_string())?;
         let key = decode_key(&self.public_key)?;
-        // Tauri's signer emits prehashed Minisign signatures, allowing bounded
+        // The signer emits prehashed Minisign signatures, allowing bounded
         // memory verification even for large app bundles.
         let mut verifier = key.verify_stream(&signature).map_err(|e| e.to_string())?;
         let mut file = File::open(path).map_err(|e| e.to_string())?;

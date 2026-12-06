@@ -22,13 +22,7 @@ pub struct Update {
     pub latest: String,
 }
 fn package(kind: Kind) -> Option<&'static str> {
-    match kind {
-        Kind::Claude => Some("@anthropic-ai/claude-code"),
-        Kind::Codex => Some("@openai/codex"),
-        Kind::OpenCode => Some("opencode-ai"),
-        Kind::Pi => Some("@earendil-works/pi-coding-agent"),
-        _ => None,
-    }
+    kind.facts().npm_package
 }
 pub fn parse_version(text: &str) -> Option<String> {
     regex::Regex::new(r"\d+\.\d+\.\d+")
@@ -46,11 +40,11 @@ pub fn compare_versions(a: &str, b: &str) -> Ordering {
     parts(a).cmp(&parts(b))
 }
 fn cwd() -> PathBuf {
-    crate::accounts::home().unwrap_or_else(|| PathBuf::from("/"))
+    crate::util::env::home().unwrap_or_else(|| PathBuf::from("/"))
 }
 fn installed(kind: Kind) -> Result<String, String> {
     let path = provider::resolve(kind).ok_or("CLI could not be resolved")?;
-    let output = cli::output(
+    let output = cli::output_blocking(
         &path,
         &["--version".into()],
         &cwd(),
@@ -100,14 +94,13 @@ pub fn find_updates(hidden: &[String]) -> Vec<Update> {
 /// Use exactly the resolved CLI's own updater, then verify its actual version
 /// and refresh models before reporting success (exit status alone is insufficient).
 pub fn run_update(update: &Update) -> Result<String, String> {
-    let args: &[&str] = match update.harness {
-        Kind::Claude | Kind::Codex => &["update"],
-        Kind::OpenCode => &["upgrade"],
-        Kind::Pi => &["update", "--self"],
-        _ => return Err("No updater for harness".into()),
-    };
+    let args = update
+        .harness
+        .facts()
+        .update_args
+        .ok_or("No updater for harness")?;
     let path = provider::resolve(update.harness).ok_or("CLI could not be resolved")?;
-    cli::output(
+    cli::output_blocking(
         &path,
         &args.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
         &cwd(),
@@ -129,7 +122,7 @@ pub fn run_update(update: &Update) -> Result<String, String> {
     // default account here would start a cold CLI on an account that may not
     // be in use, and that start may refresh (and rotate) its OAuth token.
     if update.harness != Kind::Claude {
-        catalog::models(update.harness)?;
+        catalog::models_for_blocking(update.harness, &Default::default())?;
     }
     Ok(version)
 }

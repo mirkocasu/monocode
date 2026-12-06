@@ -19,7 +19,7 @@ pub struct NativeSubcommand {
     pub usage: Option<String>,
 }
 
-pub fn native_invocation(kind: Kind, name: &str) -> String {
+fn native_invocation(kind: Kind, name: &str) -> String {
     if matches!(name, "plan" | "compact" | "add-to-folder" | "visualize") {
         format!("{}:{name}", kind.id())
     } else {
@@ -41,20 +41,26 @@ pub fn native_prompt(kind: Kind, text: &str) -> String {
     text.into()
 }
 
-/// OMP and Devin own slash arguments, including @file-like text. Expanding a
-/// local skill or mention ahead of them would turn a command into normal text.
+/// Whether the provider takes this prompt as its own slash command. OMP and
+/// Devin own slash arguments, including @file-like text: expanding a local
+/// skill or mention ahead of them would turn a command into normal text.
+pub fn is_raw_command(kind: Kind, text: &str) -> bool {
+    kind.facts().own_slash_commands && native_prompt(kind, text).trim_start().starts_with('/')
+}
+
 pub fn prepare_prompt(
     kind: Kind,
     text: &str,
     cwd: &str,
     attachments: &[PathBuf],
+    disabled_skills: &[String],
 ) -> Result<String, String> {
-    let text = native_prompt(kind, text);
-    if matches!(kind, Kind::Omp | Kind::Devin) && text.trim_start().starts_with('/') {
+    if is_raw_command(kind, text) {
         crate::composer::validate_attachments(attachments)?;
-        return Ok(text);
+        return Ok(native_prompt(kind, text));
     }
-    crate::composer::prepare_prompt(&text, cwd, attachments)
+    let text = native_prompt(kind, text);
+    crate::composer::prepare_prompt(&text, cwd, attachments, disabled_skills)
 }
 
 pub(super) fn parse_commands(kind: Kind, rows: &Value) -> Vec<NativeCommand> {
@@ -152,12 +158,12 @@ pub fn compact(
         return Err("Send a message before compacting this chat.".into());
     }
     request.prompt = "/compact".into();
-    request.settings.attachments.clear();
-    run_operation(request, cancel, None, false, true, false, emit).map(|_| ())
+    request.turn.attachments.clear();
+    run_operation(request, cancel, None, Operation::Compact, emit).map(|_| ())
 }
 
-/// Pi-family command discovery is an isolated no-session RPC, matching
-/// piSkills.ts. It never submits an empty prompt or resumes the main session.
+/// Pi-family command discovery is an isolated no-session RPC. It never
+/// submits an empty prompt or resumes the main session.
 pub fn discover_commands(
     mut request: Request,
     cancel: Arc<AtomicBool>,
@@ -167,9 +173,9 @@ pub fn discover_commands(
     }
     request.provider_id = None;
     request.prompt.clear();
-    request.settings.attachments.clear();
+    request.turn.attachments.clear();
     let mut commands = Vec::new();
-    run_operation(request, cancel, None, false, false, true, |events| {
+    run_operation(request, cancel, None, Operation::Commands, |events| {
         for event in events {
             if let Event::Commands(discovered) = event {
                 commands = discovered;
@@ -205,6 +211,20 @@ impl Protocol {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_providers_that_own_slash_commands_take_a_prompt_raw() {
+        for kind in Kind::ALL {
+            let raw = matches!(kind, Kind::Omp | Kind::Devin);
+            assert_eq!(is_raw_command(kind, "  /model gpt"), raw, "{}", kind.id());
+            assert!(!is_raw_command(kind, "fix /model"));
+        }
+        assert!(!is_raw_command(Kind::Unknown, "/model"));
+        assert!(is_raw_command(
+            Kind::Omp,
+            &format!("/{}:plan", Kind::Omp.id())
+        ));
+    }
     #[test]
     fn native_escape_only_rewrites_reserved_leading_commands() {
         assert_eq!(
@@ -248,6 +268,7 @@ mod tests {
                 Kind::Omp,
                 "/omp:plan @missing-file",
                 "/missing-project",
+                &[],
                 &[]
             )
             .unwrap(),
@@ -258,6 +279,7 @@ mod tests {
                 Kind::Devin,
                 "/custom @missing-file",
                 "/missing-project",
+                &[],
                 &[]
             )
             .unwrap(),
@@ -268,15 +290,17 @@ mod tests {
     fn pi_command_probe_never_starts_or_resumes_a_user_prompt() {
         for kind in [Kind::Pi, Kind::Omp] {
             let mut protocol = Protocol::new(Request {
+                owner: None,
                 kind,
                 binary: "unused".into(),
                 cwd: "/tmp".into(),
                 prompt: String::new(),
                 provider_id: None,
                 model: None,
-                settings: Settings::default(),
+                settings: Default::default(),
+                turn: Default::default(),
             });
-            protocol.command_probe = true;
+            protocol.operation = Operation::Commands;
             let mut output = Vec::new();
             protocol.pi_start(&mut output).unwrap();
             let wire = String::from_utf8(output).unwrap();
@@ -296,15 +320,17 @@ mod tests {
     fn pi_compaction_is_an_rpc_and_its_acknowledgement_reports_context() {
         for kind in [Kind::Pi, Kind::Omp] {
             let mut protocol = Protocol::new(Request {
+                owner: None,
                 kind,
                 binary: "unused".into(),
                 cwd: "/tmp".into(),
                 prompt: "/compact".into(),
                 provider_id: Some("session".into()),
                 model: None,
-                settings: Settings::default(),
+                settings: Default::default(),
+                turn: Default::default(),
             });
-            protocol.compact = true;
+            protocol.operation = Operation::Compact;
             let mut output = Vec::new();
             protocol
                 .frame(
@@ -335,15 +361,17 @@ mod tests {
     #[test]
     fn codex_compaction_resumes_without_starting_a_prompt_turn() {
         let mut protocol = Protocol::new(Request {
+            owner: None,
             kind: Kind::Codex,
             binary: "unused".into(),
             cwd: "/tmp".into(),
             prompt: "/compact".into(),
             provider_id: Some("thread".into()),
             model: None,
-            settings: Settings::default(),
+            settings: Default::default(),
+            turn: Default::default(),
         });
-        protocol.compact = true;
+        protocol.operation = Operation::Compact;
         let mut output = Vec::new();
         protocol
             .frame(

@@ -1,23 +1,25 @@
 //! Original application destinations replace the project workspace temporarily.
-use super::*;
+use super::{Shell, app_views};
+use crate::theme::*;
+use crate::ui::titlebar_drag_area;
+use crate::ui::{icon, icon_button};
+use gpui::prelude::*;
+use gpui::{AnyElement, App, Context, Entity, FontWeight, MouseButton, Role, Window, div, px};
 
 impl Shell {
     pub(super) fn classic_surface_open(&self, cx: &App) -> bool {
-        self.workspace.classic_layout
-            && (self.settings.is_some()
-                || self.app_view_open()
-                || self.search_page()
-                || self.mono_active(cx))
+        self.layout_mode().is_classic() && self.workspace_covered(cx)
     }
 
     pub(super) fn session_sidebar_available(&self, cx: &App) -> bool {
         !self.classic_surface_open(cx)
     }
 
-    pub(super) fn classic_app_surface_header(&self, cx: &App) -> AnyElement {
-        let view = self
-            .active_app_view
-            .expect("an application destination is open");
+    pub(super) fn classic_app_surface_header(
+        &self,
+        view: app_views::AppView,
+        cx: &App,
+    ) -> AnyElement {
         let inset = if !self.workspace.project_rail_open {
             self.strip_lead(cx) + 6.
         } else {
@@ -61,8 +63,11 @@ impl Shell {
             .into_any_element()
     }
 
-    pub(super) fn classic_mono_header(&self, cx: &mut Context<Self>) -> AnyElement {
-        let monos = self.monos.as_ref().expect("a Mono is open").clone();
+    pub(super) fn classic_mono_header(
+        &self,
+        monos: Entity<crate::monos::Monos>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let open = self.workspace.right_panel_open;
         let compact = !self.workspace.project_rail_open;
         let title = monos
@@ -142,10 +147,13 @@ impl Shell {
                 self.remember_title_tab(tab);
             }
             self.invalidate_chrome(cx);
-            self.persist(cx);
+            self.save(cx);
             cx.notify();
         } else {
             self.visit(-1, window, cx);
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

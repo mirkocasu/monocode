@@ -1,12 +1,15 @@
-//! LiveAgentsPreview.tsx: the sidebar's card of working and unseen finished
-//! sessions, across every project.
-use super::*;
+//! The sidebar's card of working and unseen finished sessions, across every
+//! project.
+use super::Shell;
+use crate::theme::*;
+use crate::ui::{icon, provider_icon};
+use crate::{schedule, schedule::Next, schedule::Rule};
+use gpui::prelude::*;
+use gpui::{AnyElement, App, BoxShadow, Context, FontWeight, Role, div, px, rgb};
 
 const LIVE_AGENT_MIN: usize = 2;
 const LIVE_AGENT_CAP: usize = 4;
 // Tailwind amber-400 and emerald-400.
-const AMBER: u32 = 0xfbbf24;
-const EMERALD: u32 = 0x34d399;
 
 struct LiveAgent {
     id: i64,
@@ -20,7 +23,7 @@ struct LiveAgent {
     done: bool,
 }
 
-/// liveAgents.ts's formatLiveElapsed.
+/// Elapsed time as `45s`, `3m 5s` or `2h 10m`.
 fn live_elapsed(ms: u64) -> String {
     let seconds = ((ms + 500) / 1000).max(1);
     if seconds < 60 {
@@ -57,18 +60,18 @@ impl Shell {
             .order
             .iter()
             .filter_map(|id| {
-                let view = self.sessions.get(id)?.read(cx);
-                let done = !view.busy && self.unseen_finished.contains(id);
-                if view.summary.archived || !(view.responding() || done) {
+                let view = self.sessions.view(*id)?.read(cx);
+                let done = !view.is_busy() && self.sessions.is_unseen_finished(*id);
+                if view.summary().archived || !(view.responding() || done) {
                     return None;
                 }
                 let (tool, started_at, duration_ms) =
-                    view.transcript.read(cx).live_turn(&view.summary.cwd);
+                    view.transcript().read(cx).live_turn(&view.summary().cwd);
                 let needs_approval = view.needs_approval();
                 Some(LiveAgent {
                     id: *id,
-                    cwd: view.summary.cwd.clone(),
-                    provider: view.summary.provider.clone(),
+                    cwd: view.summary().cwd.clone(),
+                    provider: view.summary().provider.clone(),
                     title: view.display_title(),
                     activity: if needs_approval {
                         "Need approval".into()
@@ -84,7 +87,7 @@ impl Shell {
                 })
             })
             .collect();
-        // compareLiveAgents: approvals first, finished last, then oldest first.
+        // Approvals first, finished last, then oldest first.
         agents.sort_by_key(|a| (!a.needs_approval, a.done, a.started_at.unwrap_or(u64::MAX)));
         agents
     }
@@ -98,8 +101,6 @@ impl Shell {
             Vec::new()
         };
         let shown = agents.len() >= LIVE_AGENT_MIN;
-        self.live_marks
-            .retain(|id, _| shown && agents.iter().any(|a| a.id == *id && !a.done));
         let ticking = shown && agents.iter().any(|a| !a.done && a.started_at.is_some());
         let now = monocode_core::time::now_ms();
         self.live_next_change = agents
@@ -110,27 +111,22 @@ impl Shell {
             .min()
             .unwrap_or(1000);
         if !ticking {
-            self.live_tick = None;
+            if let Some(tick) = self.live_tick.take() {
+                schedule::cancel(tick, cx);
+            }
         } else if self.live_tick.is_none() {
-            self.live_tick = Some(cx.spawn(async move |this, cx| {
-                loop {
-                    let Ok(wait) = this.update(cx, |this, _| this.live_next_change) else {
-                        break;
-                    };
-                    cx.background_executor()
-                        .timer(std::time::Duration::from_millis(wait.max(50)))
-                        .await;
-                    // The card only matters while someone is looking at the app.
-                    let result = this.update(cx, |this, cx| {
-                        if crate::pulse::app_active(cx) {
-                            this.notify_sidebar(cx);
-                        }
-                    });
-                    if result.is_err() {
-                        break;
-                    }
-                }
-            }));
+            // The card only matters while someone is looking at the app.
+            self.live_tick = Some(schedule::every(
+                cx,
+                std::time::Duration::from_millis(self.live_next_change.max(50)),
+                Rule::Visible,
+                |this: &mut Shell, _, cx| {
+                    this.repaint_sidebar(cx);
+                    Next::After(std::time::Duration::from_millis(
+                        this.live_next_change.max(50),
+                    ))
+                },
+            ));
         }
         if !shown {
             self.live_agents_expanded = false;
@@ -153,7 +149,7 @@ impl Shell {
                 .aria_label(format!("{count} working agents"))
                 .flex_shrink_0()
                 .px_2()
-                .when(self.workspace.boxy_layout(), |d| d.pb_2())
+                .when(self.layout_mode().squared(), |d| d.pb_2())
                 .child(
                     div()
                         .overflow_hidden()
@@ -243,7 +239,7 @@ impl Shell {
                                     })
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.live_agents_expanded = !this.live_agents_expanded;
-                                        this.notify_sidebar(cx);
+                                        this.repaint_sidebar(cx);
                                     })),
                             )
                         }),
@@ -259,7 +255,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let id = agent.id;
-        let project = self.project_label(&agent.cwd);
+        let project = self.project_label(&agent.cwd, cx);
         let elapsed = if agent.done {
             agent.duration_ms.map(live_elapsed)
         } else {
@@ -271,32 +267,20 @@ impl Shell {
             || (self.workspace.active == Some(id) && !self.mono_active(cx));
         let status: AnyElement = if agent.needs_approval {
             icon("alert-circle", 12.)
-                .text_color(rgb(AMBER))
+                .text_color(rgb(crate::ui::WARNING))
                 .into_any_element()
         } else if agent.done {
             icon("check", 12.)
-                .text_color(rgb(EMERALD))
+                .text_color(rgb(crate::ui::SUCCESS))
                 .into_any_element()
         } else {
-            let provider = agent.provider.clone();
-            let mark = self
-                .live_marks
-                .entry(id)
-                .or_insert_with(|| {
-                    cx.new(|cx| {
-                        let mut mark = SessionMark::tab(provider.clone());
-                        mark.set(&provider, MarkState::Working, cx);
-                        mark
-                    })
-                })
-                .clone();
             div()
                 .size(px(12.))
                 .flex_shrink_0()
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(mark)
+                .child(crate::ui::live::spinner(crate::pulse::Rate::Smooth))
                 .into_any_element()
         };
         let label = [
@@ -330,7 +314,7 @@ impl Shell {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(self.project_mark(&agent.cwd, 8.))
+                    .child(self.project_mark(&agent.cwd, 8., cx))
                     .child(
                         div()
                             .flex_1()
@@ -354,9 +338,9 @@ impl Shell {
                     .text_size(px(11.))
                     .line_height(px(14.))
                     .text_color(if agent.needs_approval {
-                        rgb(AMBER).into()
+                        rgb(crate::ui::WARNING).into()
                     } else if agent.done {
-                        rgb(EMERALD).into()
+                        rgb(crate::ui::SUCCESS).into()
                     } else {
                         content(0.5)
                     })

@@ -1,12 +1,27 @@
 //! Compact semantic tool captions with clickable file targets.
-use super::{TranscriptView, tasks};
+use super::{Presented, TranscriptView, tasks};
 use crate::theme::*;
+use crate::ui::icon;
 use gpui::{AnyElement, Context, Div, Role, div, prelude::*, px, rgb};
-use monocode_core::tool::{CommandStep, ToolCall, ToolState};
+use monocode_core::tool::{CommandStep, ToolAction, ToolCall, ToolPresentation, ToolState};
+
+/// A step's file path as a button: it lights up on hover and opens the file
+/// without toggling the step it sits in.
+fn file_link<E: StatefulInteractiveElement + Styled>(element: E, path: String) -> E {
+    element
+        .role(Role::Button)
+        .aria_label(format!("Open {path}"))
+        .cursor_pointer()
+        .hover(|style| style.text_color(rgb(crate::ui::LINK_HOVER)))
+        .on_click(move |_, window, cx| {
+            cx.stop_propagation();
+            window.dispatch_action(Box::new(crate::file_editor::OpenPath(path.clone())), cx);
+        })
+}
 
 /// Shell plumbing that says nothing about what a chained command was for.
 fn is_noise(step: &CommandStep) -> bool {
-    step.action == "Run"
+    step.action == ToolAction::Run
         && matches!(
             step.command.split_whitespace().next(),
             Some("cd" | "pwd" | "echo" | "printf" | "true" | "false" | "sleep" | "clear")
@@ -30,6 +45,52 @@ fn command_label(command: &str) -> String {
     }
 }
 
+/// A chained command's chips, one per distinct step that says something, and
+/// its steps in order, each with the target a click opens.
+type Chip<'a> = (&'a ToolAction, String, Option<String>);
+type Step = (Option<&'static str>, String, Option<String>);
+fn command_parts<'a>(
+    shown: &'a ToolPresentation,
+    link: &dyn Fn(&str, Option<u64>) -> String,
+) -> (Vec<Chip<'a>>, Vec<Step>) {
+    let mut seen = std::collections::HashSet::new();
+    let chips = shown
+        .steps
+        .iter()
+        .filter(|step| !is_noise(step))
+        .filter_map(|step| {
+            let (label, path) = match step.action {
+                ToolAction::Read | ToolAction::List => (
+                    step.target
+                        .rsplit(['/', '\\'])
+                        .find(|part| !part.is_empty())
+                        .unwrap_or(&step.target)
+                        .to_owned(),
+                    step.file_path
+                        .as_deref()
+                        .map(|path| link(path, step.start_line)),
+                ),
+                ToolAction::Find => (step.target.clone(), None),
+                _ => (command_label(&step.command), None),
+            };
+            seen.insert((&step.action, label.clone()))
+                .then_some((&step.action, label, path))
+        })
+        .collect();
+    let steps = shown
+        .steps
+        .iter()
+        .map(|step| {
+            let path = step
+                .file_path
+                .as_deref()
+                .map(|path| link(path, step.start_line));
+            (step.op, step.command.clone(), path)
+        })
+        .collect();
+    (chips, steps)
+}
+
 /// A shared fixed box keeps overflow counts aligned with the pattern pills.
 fn search_pill() -> Div {
     div()
@@ -44,132 +105,149 @@ fn search_pill() -> Div {
         .bg(content(0.06))
 }
 
+/// Which tool rows show their steps or error. Opening one draws it at once,
+/// so it is plain state with no motion.
+#[derive(Default)]
+pub(super) struct ToolDetails(std::collections::HashSet<(usize, String)>);
+impl ToolDetails {
+    pub(super) fn is_open(&self, start: usize, id: &str) -> bool {
+        self.0.contains(&(start, id.to_owned()))
+    }
+    pub(super) fn toggle(&mut self, start: usize, id: &str) {
+        let key = (start, id.to_owned());
+        if !self.0.remove(&key) {
+            self.0.insert(key);
+        }
+    }
+    /// Forgets rows from source row `len` on.
+    pub(super) fn retain_sources(&mut self, len: usize) {
+        self.0.retain(|(start, _)| *start < len);
+    }
+    /// Follows the rows to their new numbers; `None` forgets a row's tools.
+    pub(super) fn renumber(&mut self, f: &dyn Fn(usize) -> Option<usize>) {
+        self.0 = std::mem::take(&mut self.0)
+            .into_iter()
+            .filter_map(|(start, id)| Some((f(start)?, id)))
+            .collect();
+    }
+}
+
 impl TranscriptView {
-    /// `tiled`: the row leads with its own tile, so the line drops the
-    /// inline logo a Monocode tool would otherwise carry.
+    /// A tool still runs only while its turn streams, or while the chat runs
+    /// it outside a turn: a row that an app quit left Running must not
+    /// animate.
+    pub(super) fn running_live(&self, tool: &ToolCall, start: usize) -> bool {
+        tool.state == ToolState::Running
+            && (self.streaming && start >= self.live_start
+                || self.tool_outside_turn.as_deref() == Some(tool.id.as_str()))
+    }
+    /// The chat starts the tool `id` with no turn streaming.
+    pub(crate) fn run_tool_outside_turn(&mut self, id: &str) {
+        self.tool_outside_turn = Some(id.to_owned());
+    }
+
+    /// A compaction or handoff reads as a status line, not as a tool step.
+    fn milestone_line(&self, tool: &Presented, start: usize, identity: &str) -> AnyElement {
+        let running = self.running_live(tool, start);
+        let failed = tool.state == ToolState::Failed;
+        let label = tool.summary().0.to_string();
+        div()
+            .id(gpui::SharedString::from(format!("tool:{identity}")))
+            .debug_selector(move || format!("tool-{start}"))
+            .role(Role::Group)
+            .aria_label(label.clone())
+            .flex()
+            .w_full()
+            .min_w_0()
+            .items_center()
+            .gap_2()
+            .py_1()
+            .line_height(px(20.))
+            .text_color(if failed {
+                rgb(crate::ui::DANGER).into()
+            } else {
+                content(0.55)
+            })
+            .child(if running {
+                div()
+                    .size(px(14.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(crate::ui::live::spinner(crate::pulse::Rate::Half))
+                    .into_any_element()
+            } else {
+                let glyph = match tool.state {
+                    ToolState::Completed => "check",
+                    ToolState::Failed => "close",
+                    _ => "minus",
+                };
+                icon(glyph, 14.)
+                    .text_color(if failed {
+                        rgb(crate::ui::DANGER).into()
+                    } else {
+                        content(0.45)
+                    })
+                    .into_any_element()
+            })
+            .child(div().min_w_0().truncate().child(if running {
+                crate::ui::live::shimmer(label, self.started_at)
+            } else {
+                div().child(label).into_any_element()
+            }))
+            .into_any_element()
+    }
+
+    /// `scope` and `width` place a step inside an agent panel. `tiled`: the
+    /// row leads with its own tile, so the line drops the inline logo a
+    /// Monocode tool would otherwise carry.
     pub(super) fn tool(
         &mut self,
-        tool: ToolCall,
-        start: usize,
-        tiled: bool,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        self.tool_line(tool, start, None, None, tiled, cx)
-    }
-
-    pub(super) fn tool_in(
-        &mut self,
-        tool: ToolCall,
-        start: usize,
-        scope: Option<&str>,
-        width: Option<gpui::Pixels>,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        self.tool_line(tool, start, scope, width, false, cx)
-    }
-
-    fn tool_line(
-        &mut self,
-        tool: ToolCall,
+        tool: &Presented,
         start: usize,
         scope: Option<&str>,
         width: Option<gpui::Pixels>,
         tiled: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        if let Some(panel) = tasks::render(self, &tool, start, width, cx) {
+        if let Some(panel) = tasks::render(self, tool, start, width, cx) {
             return panel;
         }
         let identity = scope.map_or_else(|| start.to_string(), |scope| format!("{start}:{scope}"));
         if tool.is_milestone() {
-            let running = tool.state == ToolState::Running;
-            let failed = tool.state == ToolState::Failed;
-            let label = tool.summary().0;
-            return div()
-                .id(gpui::SharedString::from(format!("tool:{identity}")))
-                .debug_selector(move || format!("tool-{start}"))
-                .role(Role::Group)
-                .aria_label(label.clone())
-                .flex()
-                .w_full()
-                .min_w_0()
-                .items_center()
-                .gap_2()
-                .py_1()
-                .line_height(px(20.))
-                .text_color(if failed {
-                    rgb(0xf87171).into()
-                } else {
-                    content(0.55)
-                })
-                .child(if running {
-                    div()
-                        .size(px(14.))
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(crate::session_mark::spinner(
-                            gpui::SharedString::from(format!("compaction-loader:{identity}")),
-                            crate::pulse::Rate::Half,
-                        ))
-                        .into_any_element()
-                } else {
-                    let glyph = match tool.state {
-                        ToolState::Completed => "check",
-                        ToolState::Failed => "close",
-                        _ => "minus",
-                    };
-                    icon(glyph, 14.)
-                        .text_color(if failed {
-                            rgb(0xf87171).into()
-                        } else {
-                            content(0.45)
-                        })
-                        .into_any_element()
-                })
-                .child(div().min_w_0().truncate().child(if running {
-                    crate::activity::shimmer(label, self.started_at.elapsed().as_secs_f32())
-                } else {
-                    div().child(label).into_any_element()
-                }))
-                .into_any_element();
+            return self.milestone_line(tool, start, &identity);
         }
-        let shown = tool.presentation_in(self.file_link_base.as_deref());
+        let shown = &tool.presentation;
         let visual = tool.visual_step().is_some();
         let failed = matches!(tool.state, ToolState::Failed | ToolState::Cancelled);
-        let is_search =
-            matches!(shown.action.as_str(), "Find" | "Search") && !shown.target.is_empty();
-        let action = if is_search { "Search" } else { &shown.action };
-        let is_file = matches!(shown.action.as_str(), "Read" | "Edit" | "Write" | "List");
+        let is_search = matches!(shown.action, ToolAction::Find | ToolAction::Search)
+            && !shown.target.is_empty();
+        let action = if is_search {
+            "Search"
+        } else {
+            shown.action.label()
+        };
+        let is_file = matches!(
+            shown.action,
+            ToolAction::Read | ToolAction::Edit | ToolAction::Write | ToolAction::List
+        );
+        let link = |path: &str, line: Option<u64>| {
+            crate::markdown::file_target(
+                path,
+                self.file_link_base.as_deref().unwrap_or(""),
+                line.map(|line| line as usize),
+            )
+        };
         let target_path = if is_file {
-            shown.file_path.as_deref().map(|path| {
-                let (path, location) = crate::file_editor::file_location(
-                    path,
-                    self.file_link_base.as_deref().unwrap_or(""),
-                );
-                if location.is_none() {
-                    shown
-                        .start_line
-                        .map_or(path.clone(), |line| format!("{path}:{line}"))
-                } else {
-                    location.map_or(path.clone(), |(line, col)| format!("{path}:{line}:{col}"))
-                }
-            })
+            shown
+                .file_path
+                .as_deref()
+                .map(|path| link(path, shown.start_line))
         } else {
             None
         };
-        let link = |path: &str, line: Option<u64>| {
-            let (path, location) = crate::file_editor::file_location(
-                path,
-                self.file_link_base.as_deref().unwrap_or(""),
-            );
-            match location {
-                Some((line, col)) => format!("{path}:{line}:{col}"),
-                None => line.map_or(path.clone(), |line| format!("{path}:{line}")),
-            }
-        };
-        let chain = shown.action == "Run" && !shown.steps.is_empty();
+        let chain = shown.action == ToolAction::Run && !shown.steps.is_empty();
         let caption = match (&shown.description, chain) {
             (Some(description), true) => description.clone(),
             _ => format!("{action} {}", shown.target),
@@ -181,55 +259,14 @@ impl TranscriptView {
             ToolState::Cancelled => "Cancelled",
         };
         // Chained commands and failures share one disclosure: steps, then error.
-        let error_key = format!("tool-detail:{start}:{}", tool.id);
-        let error_open = self.agent_panels.part_open(&error_key, false);
+        let error_open = self.tool_details.is_open(start, &tool.id);
         let has_error = failed && !tool.output.trim().is_empty();
         let has_detail = has_error || chain;
-        let chips = if chain {
-            let mut seen = std::collections::HashSet::new();
-            let chips: Vec<_> = shown
-                .steps
-                .iter()
-                .filter(|step| !is_noise(step))
-                .filter_map(|step| {
-                    let (label, path) = match step.action {
-                        "Read" | "List" => (
-                            step.target
-                                .rsplit(['/', '\\'])
-                                .find(|part| !part.is_empty())
-                                .unwrap_or(&step.target)
-                                .to_owned(),
-                            step.file_path
-                                .as_deref()
-                                .map(|path| link(path, step.start_line)),
-                        ),
-                        "Find" => (step.target.clone(), None),
-                        _ => (command_label(&step.command), None),
-                    };
-                    seen.insert((step.action, label.clone()))
-                        .then_some((step.action, label, path))
-                })
-                .collect();
-            chips
+        let (chips, steps) = if chain {
+            command_parts(shown, &link)
         } else {
-            Vec::new()
+            Default::default()
         };
-        let steps = if chain {
-            shown
-                .steps
-                .iter()
-                .map(|step| {
-                    let path = step
-                        .file_path
-                        .as_deref()
-                        .map(|path| link(path, step.start_line));
-                    (step.op, step.command.clone(), path)
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let error_detail = tool.output.clone();
         let summary = div()
             .id(gpui::SharedString::from(format!("tool:{identity}")))
             .debug_selector(move || format!("tool-{start}"))
@@ -242,17 +279,17 @@ impl TranscriptView {
             .gap_1p5()
             .py_1()
             .line_height(px(20.))
-            // React's activity rows are always bare: no status glyph, only
-            // a failure stays marked. Monocode's own tools carry its logo.
+            // Activity rows are bare: no status glyph, only a failure stays
+            // marked. Monocode's own tools carry its logo.
             .when(visual && !tiled, |d| {
-                d.child(crate::activity::glyph("monocode", 14.))
+                d.child(crate::ui::tool_glyph("monocode", 14., None))
             })
-            .when(shown.action != "Run", |d| {
+            .when(shown.action != ToolAction::Run, |d| {
                 d.child(
                     div()
                         .flex_shrink_0()
                         .text_color(if failed {
-                            rgb(0xf87171).into()
+                            rgb(crate::ui::DANGER).into()
                         } else {
                             content(0.5)
                         })
@@ -274,7 +311,7 @@ impl TranscriptView {
                             d.font_family(crate::fonts::mono()).text_size(px(12.))
                         })
                         .text_color(if failed {
-                            rgb(0xff6467).into()
+                            rgb(crate::ui::DANGER).into()
                         } else {
                             content(0.7)
                         })
@@ -303,7 +340,7 @@ impl TranscriptView {
                                         .bg(content(0.))
                                         .border_color(content(0.12))
                                         .text_color(if failed {
-                                            rgb(0xff6467).into()
+                                            rgb(crate::ui::DANGER).into()
                                         } else {
                                             content(0.5)
                                         })
@@ -317,28 +354,16 @@ impl TranscriptView {
                         })
                         .when(is_file, |d| {
                             d.rounded(px(4.)).px_1().bg(content(0.06)).child(
-                                if shown.action == "List" {
+                                if shown.action == ToolAction::List {
                                     icon("folder", 16.).into_any_element()
                                 } else {
                                     crate::activity::file_icon(&shown.target, 16.)
                                 },
                             )
                         })
-                        .when_some(target_path, |d, path| {
-                            d.role(Role::Button)
-                                .aria_label(format!("Open {path}"))
-                                .cursor_pointer()
-                                .hover(|style| style.text_color(rgb(0x7dd3fc)))
-                                .on_click(move |_, window, cx| {
-                                    cx.stop_propagation();
-                                    window.dispatch_action(
-                                        Box::new(crate::file_editor::OpenPath(path.clone())),
-                                        cx,
-                                    );
-                                })
-                        })
+                        .when_some(target_path, file_link)
                         .when(!is_search && !chain, |d| {
-                            d.child(div().min_w_0().truncate().child(shown.target))
+                            d.child(div().min_w_0().truncate().child(shown.target.clone()))
                         })
                         .when(chain, |d| {
                             let hidden = chips.len().saturating_sub(3);
@@ -372,14 +397,20 @@ impl TranscriptView {
                                             .text_size(px(12.))
                                             .gap_1()
                                             .px_1p5()
-                                            .when(matches!(action, "Read" | "List"), |d| {
-                                                d.child(if action == "List" {
-                                                    icon("folder", 14.).into_any_element()
-                                                } else {
-                                                    crate::activity::file_icon(&label, 14.)
-                                                })
-                                            })
-                                            .when(action == "Find", |d| {
+                                            .when(
+                                                matches!(
+                                                    action,
+                                                    ToolAction::Read | ToolAction::List
+                                                ),
+                                                |d| {
+                                                    d.child(if *action == ToolAction::List {
+                                                        icon("folder", 14.).into_any_element()
+                                                    } else {
+                                                        crate::activity::file_icon(&label, 14.)
+                                                    })
+                                                },
+                                            )
+                                            .when(*action == ToolAction::Find, |d| {
                                                 d.child(
                                                     icon("search", 12.)
                                                         .text_color(content(0.45))
@@ -387,21 +418,7 @@ impl TranscriptView {
                                                 )
                                             })
                                             .child(div().min_w_0().truncate().child(label.clone()))
-                                            .when_some(path, |d, path| {
-                                                d.role(Role::Button)
-                                                    .aria_label(format!("Open {path}"))
-                                                    .cursor_pointer()
-                                                    .hover(|style| style.text_color(rgb(0x7dd3fc)))
-                                                    .on_click(move |_, window, cx| {
-                                                        cx.stop_propagation();
-                                                        window.dispatch_action(
-                                                            Box::new(crate::file_editor::OpenPath(
-                                                                path.clone(),
-                                                            )),
-                                                            cx,
-                                                        );
-                                                    })
-                                            })
+                                            .when_some(path, file_link)
                                     },
                                 ))
                                 .when(hidden > 0, |d| {
@@ -419,7 +436,7 @@ impl TranscriptView {
                                             .bg(content(0.))
                                             .border_color(content(0.12))
                                             .text_color(if failed {
-                                                rgb(0xff6467).into()
+                                                rgb(crate::ui::DANGER).into()
                                             } else {
                                                 content(0.5)
                                             })
@@ -434,10 +451,14 @@ impl TranscriptView {
                 ),
             )
             .when(failed, |d| {
-                d.child(icon("close", 14.).text_color(rgb(0xff6467)).flex_shrink_0())
+                d.child(
+                    icon("close", 14.)
+                        .text_color(rgb(crate::ui::DANGER))
+                        .flex_shrink_0(),
+                )
             })
             .when(has_detail, |d| {
-                let toggle_key = error_key.clone();
+                let id = tool.id.clone();
                 d.cursor_pointer()
                     .child(
                         div()
@@ -460,14 +481,15 @@ impl TranscriptView {
                                     14.,
                                 )
                                 .text_color(if has_error {
-                                    rgb(0xf87171).into()
+                                    rgb(crate::ui::DANGER).into()
                                 } else {
                                     content(0.4)
                                 }),
                             ),
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.toggle_agent_part(toggle_key.clone(), !error_open, start, cx);
+                        this.tool_details.toggle(start, &id);
+                        this.resize_source_rows(start, cx);
                     }))
             });
         div()
@@ -512,21 +534,7 @@ impl TranscriptView {
                                             .text_color(content(0.6))
                                             .child(command),
                                     )
-                                    .when_some(path, |d, path| {
-                                        d.role(Role::Button)
-                                            .aria_label(format!("Open {path}"))
-                                            .cursor_pointer()
-                                            .hover(|style| style.text_color(rgb(0x7dd3fc)))
-                                            .on_click(move |_, window, cx| {
-                                                cx.stop_propagation();
-                                                window.dispatch_action(
-                                                    Box::new(crate::file_editor::OpenPath(
-                                                        path.clone(),
-                                                    )),
-                                                    cx,
-                                                );
-                                            })
-                                    })
+                                    .when_some(path, file_link)
                             },
                         )),
                 )
@@ -539,8 +547,8 @@ impl TranscriptView {
                         .font_family(crate::fonts::mono())
                         .text_size(px(12.))
                         .line_height(px(20.))
-                        .text_color(rgb(0xf87171))
-                        .child(error_detail),
+                        .text_color(rgb(crate::ui::DANGER))
+                        .child(tool.output.to_string()),
                 )
             })
             .into_any_element()
@@ -552,6 +560,7 @@ mod tests {
     use super::*;
     use crate::transcript::Body;
     use gpui::{TestAppContext, point};
+    use monocode_core::transcript::Role as RowRole;
     use monocode_core::transcript::Row;
 
     #[gpui::test]
@@ -568,11 +577,11 @@ mod tests {
             call.input = r#"{"command":"rg -n 'model_settings_menu|render_model_settings|self.models|models.clone' src"}"#.into();
             call.state = ToolState::Completed;
             view.patch(0, vec![
-                Row { role: "user".into(), text: "Find model settings".into(), first: true, sent_at: None },
-                Row { role: "tool".into(), text: serde_json::to_string(&call).unwrap(), first: true, sent_at: None },
+                Row { role: RowRole::User, text: "Find model settings".into(), first: true, sent_at: None, action: None },
+                Row { role: RowRole::Tool, text: serde_json::to_string(&call).unwrap(), first: true, sent_at: None, action: None },
             ], cx);
-            view.work_folds.insert(1, true);
-            view.phases.insert(1, true);
+            view.indexed.work_folds.insert(1, true);
+            view.indexed.phases.insert(1, true);
             view.rebuild(0, cx);
         }).unwrap();
         let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
@@ -595,13 +604,6 @@ mod tests {
             assert_eq!(more.center().y, first.center().y);
             assert!(more.right() <= row.right());
             assert!(visual.debug_bounds("tool-search-pill-1-2").is_none());
-            assert!(visual.debug_bounds("tool-input-toggle-1").is_none());
-            visual.simulate_click(more.center(), Default::default());
-            visual.run_until_parked();
-            assert_eq!(
-                visual.debug_bounds("tool-1").unwrap().size.height,
-                row.size.height
-            );
         }
     }
 
@@ -623,11 +625,11 @@ mod tests {
             .to_string();
             call.state = ToolState::Completed;
             view.patch(0, vec![
-                Row { role: "user".into(), text: "Check the build".into(), first: true, sent_at: None },
-                Row { role: "tool".into(), text: serde_json::to_string(&call).unwrap(), first: true, sent_at: None },
+                Row { role: RowRole::User, text: "Check the build".into(), first: true, sent_at: None, action: None },
+                Row { role: RowRole::Tool, text: serde_json::to_string(&call).unwrap(), first: true, sent_at: None, action: None },
             ], cx);
-            view.work_folds.insert(1, true);
-            view.phases.insert(1, true);
+            view.indexed.work_folds.insert(1, true);
+            view.indexed.phases.insert(1, true);
             view.rebuild(0, cx);
         }).unwrap();
         let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
@@ -658,6 +660,153 @@ mod tests {
     }
 
     #[gpui::test]
+    fn opening_tool_details_starts_no_panel_motion(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|_| TranscriptView::new())
+            })
+            .unwrap()
+        });
+        window.update(cx, |view, _, cx| {
+            let mut call = ToolCall::new("chain", "Bash");
+            call.input = serde_json::json!({
+                "command": "cd /repo && git status --short && cat package.json && sed -n '1,260p' scripts/build-native.mjs",
+            })
+            .to_string();
+            call.state = ToolState::Completed;
+            view.patch(0, vec![
+                Row { role: "user".into(), text: "Check the build".into(), first: true, sent_at: None, action: None },
+                Row { role: "tool".into(), text: serde_json::to_string(&call).unwrap(), first: true, sent_at: None, action: None },
+                Row { role: "assistant".into(), text: "Done".into(), first: true, sent_at: None, action: None },
+            ], cx);
+            view.indexed.work_folds.insert(1, true);
+            view.indexed.phases.insert(1, true);
+            view.rebuild(0, cx);
+        }).unwrap();
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+        let row = visual.debug_bounds("tool-1").expect("chain row");
+        visual.update(|_, cx| cx.set_reduce_motion(false));
+        visual.simulate_click(
+            point(row.right() - px(8.), row.center().y),
+            Default::default(),
+        );
+        window
+            .update(visual, |view, _, _| {
+                assert!(view.tool_details.is_open(1, "chain"));
+                assert!(!view.agent_panels.animating());
+            })
+            .unwrap();
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("tool-steps-1").is_some());
+        window
+            .update(visual, |view, _, cx| {
+                view.replace_history(Vec::new(), cx);
+                assert!(!view.tool_details.is_open(1, "chain"));
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn a_running_tool_left_by_an_interrupted_turn_is_not_live(cx: &mut TestAppContext) {
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|_| TranscriptView::new())
+            })
+            .unwrap()
+        });
+        window
+            .update(cx, |view, _, cx| {
+                let mut call = ToolCall::new("run", "Bash");
+                call.input = r#"{"command":"npm run build"}"#.into();
+                call.state = ToolState::Running;
+                let row = |role: &str, text: String| Row {
+                    role: role.into(),
+                    text,
+                    first: true,
+                    sent_at: None,
+                    action: None,
+                };
+                view.patch(
+                    0,
+                    vec![
+                        row("user", "Build".into()),
+                        row("tool", serde_json::to_string(&call).unwrap()),
+                    ],
+                    cx,
+                );
+                assert!(!view.running_live(&call, 1));
+                view.streaming(true, cx);
+                assert!(!view.running_live(&call, 1));
+                view.patch(
+                    2,
+                    vec![
+                        row("user", "Again".into()),
+                        row("tool", serde_json::to_string(&call).unwrap()),
+                    ],
+                    cx,
+                );
+                assert!(view.running_live(&call, 3));
+                assert!(!view.running_live(&call, 1));
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn a_manual_compaction_runs_live_without_a_turn(cx: &mut TestAppContext) {
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|_| TranscriptView::new())
+            })
+            .unwrap()
+        });
+        let row = |role: &str, text: String| Row {
+            role: role.into(),
+            text,
+            first: true,
+            sent_at: None,
+            action: None,
+        };
+        let stale = ToolCall::new("manual-compaction-1", "contextCompaction");
+        let compaction = ToolCall::new("manual-compaction-2", "contextCompaction");
+        window
+            .update(cx, |view, _, cx| {
+                view.patch(
+                    0,
+                    vec![
+                        row("user", "Work".into()),
+                        row("assistant", "Done".into()),
+                        row("tool", serde_json::to_string(&stale).unwrap()),
+                    ],
+                    cx,
+                );
+                view.run_tool_outside_turn(&compaction.id);
+                view.patch(
+                    3,
+                    vec![row("tool", serde_json::to_string(&compaction).unwrap())],
+                    cx,
+                );
+                assert!(!view.streaming);
+                assert!(view.running_live(&compaction, 3));
+                assert!(!view.running_live(&stale, 2));
+            })
+            .unwrap();
+        let mut done = compaction.clone();
+        done.state = ToolState::Completed;
+        window
+            .update(cx, |view, _, cx| {
+                view.patch(
+                    3,
+                    vec![row("tool", serde_json::to_string(&done).unwrap())],
+                    cx,
+                );
+                assert!(!view.running_live(&done, 3));
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
     fn grouped_tool_rows_stay_compact_when_clicked(cx: &mut TestAppContext) {
         cx.update(|cx| cx.set_reduce_motion(true));
         let window = cx.update(|cx| {
@@ -673,6 +822,7 @@ mod tests {
                     text,
                     first: true,
                     sent_at: None,
+                    action: None,
                 };
                 let mut call = ToolCall::new("read", "commandExecution");
                 call.input = r#"{"command":"/bin/zsh -lc 'cat src/lib.rs'","cwd":"/repo"}"#.into();
@@ -692,8 +842,8 @@ mod tests {
                     ],
                     cx,
                 );
-                view.work_folds.insert(1, true);
-                view.phases.insert(1, true);
+                view.indexed.work_folds.insert(1, true);
+                view.indexed.phases.insert(1, true);
                 view.rebuild(0, cx);
             })
             .unwrap();
@@ -710,7 +860,7 @@ mod tests {
         visual.run_until_parked();
         window
             .update(visual, |view, _, _| {
-                assert!(!view.expanded.contains(&1));
+                assert!(!view.tool_details.is_open(1, "read"));
                 let calls: Vec<_> = view
                     .rows
                     .iter()
@@ -720,12 +870,11 @@ mod tests {
                     })
                     .collect();
                 assert_eq!(calls.len(), 2);
-                assert_eq!(calls[0].presentation().action, "Read");
+                assert_eq!(calls[0].presentation().action, ToolAction::Read);
                 assert_eq!(calls[1].state, ToolState::Failed);
             })
             .unwrap();
         assert!(visual.debug_bounds("tool-target-1").is_some());
-        assert!(visual.debug_bounds("tool-input-toggle-1").is_none());
     }
 
     #[gpui::test]
@@ -744,6 +893,7 @@ mod tests {
                     text: text.into(),
                     first: true,
                     sent_at: None,
+                    action: None,
                 };
                 let tool = |id: &str, name: &str, input: &str| {
                     let mut call = ToolCall::new(id, name);
@@ -769,9 +919,9 @@ mod tests {
                     ],
                     cx,
                 );
-                view.work_folds.insert(1, true);
-                view.phases.insert(2, true);
-                view.expanded.insert(6);
+                view.indexed.work_folds.insert(1, true);
+                view.indexed.phases.insert(2, true);
+                view.indexed.expanded.insert(6);
                 view.rebuild(0, cx);
                 let phases: Vec<_> = view
                     .rows
@@ -782,8 +932,8 @@ mod tests {
                     })
                     .collect();
                 assert_eq!(phases, [("Ran 2 commands · Explored the project", 2)]);
-                assert!(!view.rows.iter().any(|row| row.key.0 == 4));
-                let thought: Vec<_> = view.rows.iter().filter(|row| row.key.0 == 6).collect();
+                assert!(!view.rows.iter().any(|row| row.key.at == 4));
+                let thought: Vec<_> = view.rows.iter().filter(|row| row.key.at == 6).collect();
                 assert!(
                     thought
                         .iter()
@@ -821,6 +971,7 @@ mod tests {
                 text: text.into(),
                 first: true,
                 sent_at: None,
+                action: None,
             };
             view.streaming(true, cx);
             view.patch(
@@ -832,7 +983,7 @@ mod tests {
                 ],
                 cx,
             );
-            view.phases.insert(1, true);
+            view.indexed.phases.insert(1, true);
             view.rebuild(0, cx);
             assert_eq!(
                 view.rows
@@ -859,6 +1010,7 @@ mod tests {
             text,
             first: true,
             sent_at: None,
+            action: None,
         };
         let step = |id: &str, state: ToolState| {
             let mut call = ToolCall::new(id, "Bash");
@@ -880,7 +1032,7 @@ mod tests {
         };
         view.update(cx, |view, cx| {
             view.smooth_reveal = false;
-            view.work_folds.insert(1, true);
+            view.indexed.work_folds.insert(1, true);
             view.streaming(true, cx);
             view.patch(
                 0,
@@ -901,9 +1053,160 @@ mod tests {
             assert_eq!(header(view), Some(false), "an answer settles the header");
 
             cx.set_reduce_motion(true);
-            view.work_folds.insert(1, false);
+            view.indexed.work_folds.insert(1, false);
             view.rebuild(1, cx);
             assert_eq!(header(view), None, "collapsed work hides the header too");
         });
+    }
+
+    #[gpui::test]
+    fn a_patch_reads_only_the_tool_rows_it_changed(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let view = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|_| TranscriptView::new())
+            })
+            .unwrap()
+        });
+        let row = |role: &str, text: String| Row {
+            role: role.into(),
+            text,
+            first: true,
+            sent_at: None,
+            action: None,
+        };
+        let tool = |id: &str, output: &str| {
+            let mut call = ToolCall::new(id, "Bash");
+            call.input = r#"{"command":"ls"}"#.into();
+            call.output = output.into();
+            call.state = ToolState::Running;
+            serde_json::to_string(&call).unwrap()
+        };
+        view.update(cx, |view, _, cx| {
+            view.streaming(true, cx);
+            view.patch(
+                0,
+                vec![
+                    row("user", "List".into()),
+                    row("tool", tool("a", "")),
+                    row("tool", tool("b", "")),
+                    row("assistant", "Looking".into()),
+                ],
+                cx,
+            );
+            let read = view.tool_cache.decoded;
+            assert!(read >= 2, "both tools were read");
+
+            view.patch(3, vec![row("assistant", "Looking at it".into())], cx);
+            assert_eq!(view.tool_cache.decoded, read, "prose does not read a tool");
+
+            view.patch(2, vec![row("tool", tool("b", "Cargo.toml\n"))], cx);
+            assert_eq!(view.tool_cache.decoded, read + 1, "only the changed tool");
+            let source = view.source.clone();
+            let shown = view.tool_cache.get(&source, 2, None).unwrap();
+            assert_eq!(shown.output.as_str(), "Cargo.toml\n");
+            assert_eq!(view.tool_cache.decoded, read + 1);
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
+    fn a_tool_row_follows_the_folder_its_targets_are_shortened_by(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let view = cx.new(|_| TranscriptView::new());
+        let mut read = ToolCall::new("read", "Read");
+        read.input = r#"{"file_path":"/repo/src/lib.rs"}"#.into();
+        read.state = ToolState::Completed;
+        let shown = |view: &TranscriptView| {
+            view.rows
+                .iter()
+                .find_map(|row| match &row.body {
+                    Body::Tool { call, .. } => Some(call.presentation.clone()),
+                    _ => None,
+                })
+                .expect("a tool row")
+        };
+        view.update(cx, |view, cx| {
+            view.file_link_base = Some("/repo".into());
+            view.patch(
+                0,
+                vec![
+                    Row {
+                        role: RowRole::User,
+                        text: "Inspect".into(),
+                        first: true,
+                        sent_at: None,
+                        action: None,
+                    },
+                    Row {
+                        role: RowRole::Tool,
+                        text: serde_json::to_string(&read).unwrap(),
+                        first: true,
+                        sent_at: None,
+                        action: None,
+                    },
+                ],
+                cx,
+            );
+            view.indexed.work_folds.insert(1, true);
+            view.indexed.phases.insert(1, true);
+            view.rebuild(0, cx);
+            assert_eq!(shown(view), read.presentation_in(Some("/repo")));
+            view.set_file_link_base("/elsewhere".into(), cx);
+            assert_eq!(shown(view), read.presentation_in(Some("/elsewhere")));
+            assert_ne!(shown(view), read.presentation_in(Some("/repo")));
+        });
+    }
+
+    #[gpui::test]
+    fn drawing_a_tool_row_again_does_not_read_its_call_again(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|_| TranscriptView::new())
+            })
+            .unwrap()
+        });
+        window
+            .update(cx, |view, _, cx| {
+                let row = |role: &str, text: String| Row {
+                    role: role.into(),
+                    text,
+                    first: true,
+                    sent_at: None,
+                    action: None,
+                };
+                let mut read = ToolCall::new("read", "Read");
+                read.input = r#"{"file_path":"/repo/src/lib.rs"}"#.into();
+                read.output = "pub fn main() {}\n".repeat(2_000).into();
+                read.state = ToolState::Completed;
+                view.patch(
+                    0,
+                    vec![
+                        row("user", "Inspect".into()),
+                        row("tool", serde_json::to_string(&read).unwrap()),
+                        row("tool", serde_json::to_string(&read).unwrap()),
+                        row("assistant", "Done".into()),
+                    ],
+                    cx,
+                );
+                view.indexed.work_folds.insert(1, true);
+                view.indexed.phases.insert(1, true);
+                view.rebuild(0, cx);
+            })
+            .unwrap();
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("tool-1").is_some(), "the tool is drawn");
+        let presented = crate::transcript::presented::PRESENTED.with(|count| count.get());
+        for _ in 0..5 {
+            window.update(visual, |_, _, cx| cx.notify()).unwrap();
+            visual.run_until_parked();
+            assert!(visual.debug_bounds("tool-1").is_some());
+        }
+        assert_eq!(
+            crate::transcript::presented::PRESENTED.with(|count| count.get()),
+            presented
+        );
     }
 }

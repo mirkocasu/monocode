@@ -2,8 +2,9 @@
 //! Normal focused inputs keep the keymap's context ordering. Resolve from the
 //! live keymap, including user overrides, rather than maintaining another list
 //! of physical shortcuts.
-use super::*;
+use super::Shell;
 use gpui::{Action, KeyContext, Keystroke, WeakEntity};
+use gpui::{App, KeyBinding, Subscription, Window};
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
@@ -25,14 +26,12 @@ pub(super) struct Shortcuts {
     _native: Option<macos::NativeKeys>,
 }
 
+/// The command table's actions, plus the app-wide keys main and the app menu
+/// bind: Quit and Minimize.
 fn workspace_action(action: &dyn Action) -> bool {
-    let name = action.name();
-    (name.starts_with("workspace::")
-        && !matches!(
-            name,
-            "workspace::FocusNext" | "workspace::FocusPrevious" | "workspace::DismissMenu"
-        ))
-        || name == "application::Quit"
+    crate::commands::is_command_action(action)
+        || action.name() == "application::Quit"
+        || action.partial_eq(&super::MinimizeWindow)
 }
 
 /// Keymap owns precedence, disabled bindings, physical-key matching and chords.
@@ -132,6 +131,13 @@ pub(super) fn install(owner: WeakEntity<Shell>, window: &Window, cx: &mut App) -
 mod tests {
     use gpui::TestAppContext;
 
+    #[test]
+    fn minimize_is_still_forwarded_when_focus_is_lost() {
+        assert!(super::workspace_action(&super::super::MinimizeWindow));
+        assert!(super::workspace_action(&super::super::ToggleSidebar));
+        assert!(!super::workspace_action(&super::super::FocusNext));
+    }
+
     #[gpui::test]
     fn lost_focus_shortcuts_follow_live_remaps_and_disabled_bindings(cx: &mut TestAppContext) {
         cx.update(|cx| {
@@ -183,7 +189,7 @@ mod tests {
                         .preferences
                         .keybindings
                         .insert("App: Toggle Sidebar".into(), binding);
-                    crate::settings::apply_keybindings(&shell.workspace.preferences, cx);
+                    crate::commands::apply(&shell.workspace.preferences.keybindings, cx);
                     window.focus(&orphan, cx);
                 })
                 .unwrap();

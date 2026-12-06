@@ -1,5 +1,6 @@
 //! Select the rendered text, retaining byte anchors instead of shaped history.
 use super::*;
+use crate::ui::icon;
 use gpui::{
     AnyElement, App, Element, ElementId, GlobalElementId, InspectorElementId, LayoutId,
     MouseButton, Point, TextLayout, WeakEntity,
@@ -9,7 +10,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Position {
-    row: (usize, usize),
+    row: RowKey,
     byte: usize,
 }
 #[derive(Clone, Copy)]
@@ -32,10 +33,10 @@ struct State {
     quote: bool,
     drag: Option<Drag>,
     menu: Option<Point<Pixels>>,
-    layouts: HashMap<((usize, usize), usize, usize), Fragment>,
+    layouts: HashMap<(RowKey, usize, usize), Fragment>,
 }
 struct Fragment {
-    row: (usize, usize),
+    row: RowKey,
     response: usize,
     offset: usize,
     text: SharedString,
@@ -48,7 +49,7 @@ pub(super) struct Selection(Rc<RefCell<State>>);
 pub(crate) struct TextSelection {
     state: Selection,
     view: WeakEntity<TranscriptView>,
-    row: (usize, usize),
+    row: RowKey,
     response: usize,
     offset: usize,
     quote: bool,
@@ -82,13 +83,7 @@ impl Selection {
     pub(super) fn begin_frame(&self) {
         self.0.borrow_mut().layouts.clear();
     }
-    fn range(
-        &self,
-        row: (usize, usize),
-        response: usize,
-        offset: usize,
-        len: usize,
-    ) -> Range<usize> {
+    fn range(&self, row: RowKey, response: usize, offset: usize, len: usize) -> Range<usize> {
         let s = self.0.borrow();
         let (Some(a), Some(b)) = (s.anchor, s.head) else {
             return 0..0;
@@ -114,8 +109,7 @@ impl Selection {
     }
 }
 const MENU_DELAY: std::time::Duration = std::time::Duration::from_millis(300);
-/// The top centre of the selection's first line, as React anchors to the
-/// range's first client rect rather than the pointer.
+/// The top centre of the selection's first line, rather than the pointer.
 fn menu_anchor(state: &State) -> Option<Point<Pixels>> {
     let (a, b) = (state.anchor?, state.head?);
     let (start, end) = if a < b { (a, b) } else { (b, a) };
@@ -174,6 +168,23 @@ fn unit(text: &str, byte: usize, granularity: Granularity) -> Range<usize> {
                 .map_or(text.len(), |ix| byte + ix);
             start..end
         }
+    }
+}
+impl crate::markdown::SelectionHost for TextSelection {
+    fn with_text(&self, text: SharedString) -> crate::markdown::Selection {
+        crate::markdown::Selection::new(self.clone().with_text(text))
+    }
+    fn with_cursor(&self, cursor: gpui::CursorStyle) -> crate::markdown::Selection {
+        crate::markdown::Selection::new(self.clone().with_cursor(cursor))
+    }
+    fn offset(&self, offset: usize) -> crate::markdown::Selection {
+        crate::markdown::Selection::new(TextSelection::offset(self, offset))
+    }
+    fn has_selection(&self) -> bool {
+        TextSelection::has_selection(self)
+    }
+    fn wrap(&self, text: SharedString, layout: TextLayout, child: AnyElement) -> AnyElement {
+        TextSelection::wrap(self, text, layout, child)
     }
 }
 impl TextSelection {
@@ -373,20 +384,22 @@ impl TranscriptView {
     }
     pub(super) fn text_selection(
         &self,
-        row: (usize, usize),
+        row: RowKey,
         response: usize,
         quote: bool,
         cx: &Context<Self>,
-    ) -> Option<TextSelection> {
-        (!self.document).then(|| TextSelection {
-            state: self.selection.clone(),
-            view: cx.weak_entity(),
-            row,
-            response,
-            offset: 0,
-            quote,
-            row_text: None,
-            cursor: gpui::CursorStyle::IBeam,
+    ) -> Option<crate::markdown::Selection> {
+        (!self.mode.is_document_like()).then(|| {
+            crate::markdown::Selection::new(TextSelection {
+                state: self.selection.clone(),
+                view: cx.weak_entity(),
+                row,
+                response,
+                offset: 0,
+                quote,
+                row_text: None,
+                cursor: gpui::CursorStyle::IBeam,
+            })
         })
     }
     pub(super) fn move_selection(
@@ -498,11 +511,13 @@ impl TranscriptView {
             return None;
         }
         let (a, b) = if a < b { (a, b) } else { (b, a) };
-        let mut parts = Vec::new();
+        let mut parts = String::new();
         for row in self.rows.iter().filter(|row| {
             row.key >= a.row
                 && row.key <= b.row
-                && self.messages[row.message].start == state.response
+                && row
+                    .owner(&self.messages)
+                    .is_some_and(|message| message.start == state.response)
         }) {
             let text = match &row.body {
                 Body::Markdown(md) => crate::markdown::selection_text(md),
@@ -521,10 +536,13 @@ impl TranscriptView {
                 text.len()
             };
             if start <= end {
-                parts.push(text[start..end].to_owned())
+                if !parts.is_empty() && !matches!(&row.body, Body::Markdown(md) if md.continued) {
+                    parts.push('\n');
+                }
+                parts.push_str(&text[start..end]);
             }
         }
-        let text = parts.join("\n").trim().to_owned();
+        let text = parts.trim().to_owned();
         (!text.is_empty()).then_some(text)
     }
     pub(super) fn copy_selection(
@@ -589,7 +607,7 @@ impl TranscriptView {
                 d.child(
                     button("selection-chat", "Add to chat", "comment-add").on_click(cx.listener(
                         move |this, _, window, cx| {
-                            if this.mono {
+                            if this.mode.is_mono() {
                                 cx.emit(MonoResponseAction::Quote {
                                     text: text.clone(),
                                     window: window.window_handle(),
@@ -607,7 +625,7 @@ impl TranscriptView {
                 d.child(
                     button("selection-note", "Add to notes", "response-note").on_click(
                         cx.listener(move |this, _, _, cx| {
-                            if this.note_pending.insert(turn) {
+                            if this.indexed.note_pending.insert(turn) {
                                 cx.emit(ResponseRequest::SaveNote {
                                     turn,
                                     text: note.clone(),
@@ -619,24 +637,19 @@ impl TranscriptView {
                     ),
                 )
             })
-            .when_some(
-                self.note_feedback
-                    .get(&turn)
-                    .and_then(|result| result.as_ref().err()),
-                |d, error| {
-                    d.child(
-                        div()
-                            .id("selection-note-error")
-                            .role(Role::Alert)
-                            .max_w(px(280.))
-                            .px_2p5()
-                            .py_1()
-                            .text_size(px(11.))
-                            .text_color(rgb(0xf87171))
-                            .child(format!("Could not save note: {error}")),
-                    )
-                },
-            );
+            .when_some(self.indexed.note_error.get(&turn), |d, error| {
+                d.child(
+                    div()
+                        .id("selection-note-error")
+                        .role(Role::Alert)
+                        .max_w(px(280.))
+                        .px_2p5()
+                        .py_1()
+                        .text_size(px(11.))
+                        .text_color(rgb(crate::ui::DANGER))
+                        .child(format!("Could not save note: {error}")),
+                )
+            });
         let weak = cx.weak_entity();
         Some(
             popover("transcript-selection", Anchor::Point(position))
@@ -656,6 +669,27 @@ impl TranscriptView {
 }
 
 #[cfg(test)]
+impl TranscriptView {
+    /// Select `bytes` of row `row`, with the menu open, as a finished drag does.
+    pub(super) fn select_for_test(&mut self, row: RowKey, bytes: Range<usize>) {
+        let mut state = self.selection.0.borrow_mut();
+        state.response = row.at;
+        state.anchor = Some(Position {
+            row,
+            byte: bytes.start,
+        });
+        state.head = Some(Position {
+            row,
+            byte: bytes.end,
+        });
+        state.menu = Some(gpui::point(px(10.), px(10.)));
+    }
+    pub(super) fn selection_menu_hidden_for_test(&self) -> bool {
+        self.selection.0.borrow().menu.is_none()
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use gpui::TestAppContext;
@@ -665,7 +699,7 @@ mod tests {
     ) {
         let view = cx.new(|_| TranscriptView::new());
         view.update(cx,|view,cx|{
-            view.patch(0,vec![Row{role:"assistant".into(),text:"Hello **café**.\n\n```rs\nlet x = 1;\n```\n\nTail".into(),first:true,sent_at:None},Row{role:"user".into(),text:"Next".into(),first:true,sent_at:None},Row{role:"assistant".into(),text:"Other response".into(),first:true,sent_at:None}],cx);
+            view.patch(0,vec![Row{role:"assistant".into(),text:"Hello **café**.\n\n```rs\nlet x = 1;\n```\n\nTail".into(),first:true,sent_at:None, action: None},Row{role:"user".into(),text:"Next".into(),first:true,sent_at:None, action: None},Row{role:"assistant".into(),text:"Other response".into(),first:true,sent_at:None, action: None}],cx);
             let first=view.rows.iter().find(|row|matches!(&row.body,Body::Markdown(md) if crate::markdown::selection_text(md)=="Hello café.")).unwrap().key;
             let code=view.rows.iter().find(|row|matches!(&row.body,Body::Markdown(md) if matches!(md.part,Part::Code{..}))).unwrap().key;
             {let mut selection=view.selection.0.borrow_mut();selection.response=0;selection.quote=true;selection.anchor=Some(Position{row:first,byte:6});selection.head=Some(Position{row:code,byte:10});}
@@ -682,23 +716,61 @@ mod tests {
             let mut state = selection.0.borrow_mut();
             state.response = 5;
             state.anchor = Some(Position {
-                row: (5, 2),
+                row: RowKey::prose(5, 2),
                 byte: 8,
             });
             state.head = Some(Position {
-                row: (5, 0),
+                row: RowKey::prose(5, 0),
                 byte: 3,
             });
         }
-        assert_eq!(selection.range((5, 0), 5, 0, 10), 3..10);
-        assert_eq!(selection.range((5, 1), 5, 0, 20), 0..20);
-        assert_eq!(selection.range((5, 2), 5, 4, 20), 0..4);
-        assert_eq!(selection.range((5, 1), 6, 0, 20), 0..0);
+        assert_eq!(selection.range(RowKey::prose(5, 0), 5, 0, 10), 3..10);
+        assert_eq!(selection.range(RowKey::prose(5, 1), 5, 0, 20), 0..20);
+        assert_eq!(selection.range(RowKey::prose(5, 2), 5, 4, 20), 0..4);
+        assert_eq!(selection.range(RowKey::prose(5, 1), 6, 0, 20), 0..0);
     }
     #[test]
     fn unicode_anchors_do_not_split_composed_graphemes() {
         assert_eq!(snap("e\u{301}🙂", 2), 0);
         assert_eq!(snap("e\u{301}🙂", 4), 3);
         assert_eq!(word("hello café", 7), 6..11);
+    }
+    #[gpui::test]
+    fn a_paragraph_split_for_storage_copies_as_one_paragraph(cx: &mut TestAppContext) {
+        let view = cx.new(|_| TranscriptView::new());
+        let paragraph = "word ".repeat(1000).trim_end().to_owned();
+        view.update(cx, |view, cx| {
+            view.patch(
+                0,
+                vec![Row {
+                    role: "assistant".into(),
+                    text: paragraph.clone(),
+                    first: true,
+                    sent_at: None,
+                    action: None,
+                }],
+                cx,
+            );
+            let parts: Vec<_> = view
+                .rows
+                .iter()
+                .filter(|row| matches!(row.body, Body::Markdown(_)))
+                .map(|row| row.key)
+                .collect();
+            assert!(parts.len() > 1);
+            {
+                let mut selection = view.selection.0.borrow_mut();
+                selection.response = 0;
+                selection.anchor = Some(Position {
+                    row: parts[0],
+                    byte: 0,
+                });
+                selection.head = Some(Position {
+                    row: *parts.last().unwrap(),
+                    byte: usize::MAX,
+                });
+            }
+            assert_eq!(view.selected_text(), Some(paragraph));
+        });
     }
 }

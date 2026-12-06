@@ -21,8 +21,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use crate::util::ids::content_hash;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 /// Where Monos lived before they had their name; moved on first use.
 const INDEX_FILE: &str = "index.json";
@@ -34,7 +34,32 @@ const HEARTBEAT_FILE: &str = "heartbeat.json";
 /// Larger than anything that would load: the soul and memory both have far
 /// smaller prompt budgets, this only stops a runaway write.
 const FILE_MAX: usize = 256 * 1024;
-pub const CONFLICT: &str = "conflict";
+
+/// Why [`save`] did not write.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SaveError {
+    /// The file is no longer the version the caller read.
+    Conflict,
+    Failed(String),
+}
+impl std::fmt::Display for SaveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Conflict => f.write_str("conflict"),
+            Self::Failed(error) => f.write_str(error),
+        }
+    }
+}
+impl From<SaveError> for String {
+    fn from(error: SaveError) -> Self {
+        error.to_string()
+    }
+}
+impl From<String> for SaveError {
+    fn from(error: String) -> Self {
+        Self::Failed(error)
+    }
+}
 
 /// Serializes index updates, so two Monos opening at once cannot both read
 /// the old index and drop each other's entry.
@@ -71,7 +96,7 @@ pub struct AgentFile {
 pub struct AgentFiles {
     pub id: String,
     pub dir: String,
-    /// Absent until the app seeds it; the seed needs the user's old settings.
+    /// Absent until [`crate::mono::load_files`] seeds the default soul.
     pub soul: Option<String>,
     pub soul_hash: String,
     pub memory: String,
@@ -122,40 +147,10 @@ fn topics(dir: &Path) -> Vec<String> {
     names
 }
 
-pub fn content_hash(text: &str) -> String {
-    Sha256::digest(text.as_bytes())
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
-}
-
-/// Write beside the target and rename over it, so a crash mid-write leaves
-/// the old file whole. Owner-only, since memory can hold personal details.
-fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
-    use std::io::Write;
-
-    let temp = path.with_extension("md.tmp");
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options
-        .open(&temp)
-        .map_err(|e| format!("{}: {e}", temp.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        // A temporary file left by an older version may have wider permissions.
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))
-            .map_err(|e| format!("{}: {e}", temp.display()))?;
-    }
-    file.write_all(text.as_bytes())
-        .map_err(|e| format!("{}: {e}", temp.display()))?;
-    drop(file);
-    std::fs::rename(&temp, path).map_err(|e| format!("{}: {e}", path.display()))
+/// Owner-only, since memory can hold personal details.
+fn write_private(path: &Path, text: &str) -> Result<(), String> {
+    crate::util::fsx::write_private(path, text.as_bytes())
+        .map_err(|e| format!("{}: {e}", path.display()))
 }
 
 fn read_optional(path: &Path) -> Result<Option<String>, String> {
@@ -166,11 +161,17 @@ fn read_optional(path: &Path) -> Result<Option<String>, String> {
     }
 }
 
-fn read_index(root: &Path) -> AgentIndex {
-    std::fs::read_to_string(root.join(INDEX_FILE))
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default()
+/// The desktop app's index of Mono folders. One that cannot be read is an
+/// error: reading it as empty would start a Mono over in a new folder while
+/// its memory sits in the old one.
+fn read_index(root: &Path) -> Result<AgentIndex, String> {
+    let path = root.join(INDEX_FILE);
+    match std::fs::read_to_string(&path) {
+        Ok(text) => serde_json::from_str(&text)
+            .map_err(|e| format!("Cannot read the Mono index {}: {e}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(AgentIndex::default()),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
 }
 
 fn valid_id(id: &str) -> bool {
@@ -194,7 +195,7 @@ fn agent_dir(root: &Path, mono: &str, legacy_project: Option<&str>) -> Result<Pa
     std::fs::create_dir_all(dir.join(MEMORY_DIR)).map_err(|e| format!("{}: {e}", dir.display()))?;
     let memory = dir.join(MEMORY_FILE);
     if !memory.exists() {
-        write_atomic(&memory, "")?;
+        write_private(&memory, "")?;
     }
     Ok(dir)
 }
@@ -203,7 +204,7 @@ fn agent_dir(root: &Path, mono: &str, legacy_project: Option<&str>) -> Result<Pa
 /// the index so no other Mono can take it too.
 fn adopt_legacy_folder(root: &Path, dir: &Path, project: &str) -> Result<(), String> {
     let _guard = INDEX_LOCK.lock().map_err(|e| e.to_string())?;
-    let mut index = read_index(root);
+    let mut index = read_index(root)?;
     let Some(position) = index
         .agents
         .iter()
@@ -265,9 +266,9 @@ pub fn save(
     relative: &str,
     text: &str,
     expected_hash: Option<&str>,
-) -> Result<String, String> {
+) -> Result<String, SaveError> {
     if text.len() > FILE_MAX {
-        return Err(format!("{relative} is too large"));
+        return Err(format!("{relative} is too large").into());
     }
     let _guard = FILES_LOCK.lock().map_err(|e| e.to_string())?;
     let dir = agent_dir(root, mono, legacy_project)?;
@@ -275,10 +276,10 @@ pub fn save(
     if let Some(expected) = expected_hash {
         let current = read_optional(&path)?.unwrap_or_default();
         if content_hash(&current) != expected {
-            return Err(CONFLICT.into());
+            return Err(SaveError::Conflict);
         }
     }
-    write_atomic(&path, text)?;
+    write_private(&path, text)?;
     Ok(content_hash(text))
 }
 
@@ -286,54 +287,60 @@ pub fn save(
 mod tests {
     use super::*;
 
-    fn temp_root() -> PathBuf {
-        let root = std::env::temp_dir().join(format!("mono-{}", crate::mono::new_id()));
-        std::fs::create_dir_all(&root).unwrap();
-        root
+    fn temp_root() -> tempfile::TempDir {
+        tempfile::tempdir().unwrap()
     }
 
     #[test]
     fn creates_one_folder_per_mono_with_empty_memory() {
         let root = temp_root();
-        let first = load(&root, "mono-a", None).unwrap();
-        let again = load(&root, "mono-a", None).unwrap();
-        let other = load(&root, "mono-b", None).unwrap();
+        let first = load(root.path(), "mono-a", None).unwrap();
+        let again = load(root.path(), "mono-a", None).unwrap();
+        let other = load(root.path(), "mono-b", None).unwrap();
         assert_eq!(first.id, "mono-a");
         assert_eq!(first.dir, again.dir);
         assert_ne!(first.dir, other.dir);
         assert_eq!(first.soul, None);
         assert_eq!(first.memory, "");
         assert!(Path::new(&first.dir).join("memory").is_dir());
-        assert!(load(&root, "../x", None).is_err());
-        std::fs::remove_dir_all(root).unwrap();
+        assert!(load(root.path(), "../x", None).is_err());
     }
 
     #[test]
     fn takes_over_the_folder_its_project_had_once() {
         let root = temp_root();
-        let old = root.join("old-id");
+        let old = root.path().join("old-id");
         std::fs::create_dir_all(old.join("memory")).unwrap();
         std::fs::write(old.join(MEMORY_FILE), "- kept").unwrap();
         std::fs::write(
-            root.join(INDEX_FILE),
+            root.path().join(INDEX_FILE),
             r#"{"agents":[{"id":"old-id","projects":["/code/app"]}]}"#,
         )
         .unwrap();
-        let adopted = load(&root, "mono-a", Some("/code/app")).unwrap();
+        let adopted = load(root.path(), "mono-a", Some("/code/app")).unwrap();
         assert_eq!(adopted.memory, "- kept");
         assert!(!old.exists());
         // Another Mono naming the same project starts fresh.
-        let other = load(&root, "mono-b", Some("/code/app")).unwrap();
+        let other = load(root.path(), "mono-b", Some("/code/app")).unwrap();
         assert_eq!(other.memory, "");
-        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_unreadable_index_is_reported_instead_of_starting_over() {
+        let root = temp_root();
+        std::fs::create_dir_all(root.path().join("old-id")).unwrap();
+        std::fs::write(root.path().join(INDEX_FILE), "{not json").unwrap();
+        let error = load(root.path(), "mono-a", Some("/code/app")).unwrap_err();
+        assert!(error.contains("Mono index"), "{error}");
+        assert!(!root.path().join("mono-a").exists());
     }
 
     #[test]
     fn refuses_to_overwrite_a_changed_file() {
         let root = temp_root();
-        let files = load(&root, "m", None).unwrap();
+        let files = load(root.path(), "m", None).unwrap();
         let hash = save(
-            &root,
+            root.path(),
             "m",
             None,
             MEMORY_FILE,
@@ -343,50 +350,39 @@ mod tests {
         .unwrap();
         assert_eq!(
             save(
-                &root,
+                root.path(),
                 "m",
                 None,
                 MEMORY_FILE,
                 "- b",
                 Some(&files.memory_hash)
             ),
-            Err(CONFLICT.into())
+            Err(SaveError::Conflict)
         );
-        save(&root, "m", None, MEMORY_FILE, "- c", Some(&hash)).unwrap();
-        save(&root, "m", None, SOUL_FILE, "soul", None).unwrap();
-        let loaded = load(&root, "m", None).unwrap();
+        save(root.path(), "m", None, MEMORY_FILE, "- c", Some(&hash)).unwrap();
+        save(root.path(), "m", None, SOUL_FILE, "soul", None).unwrap();
+        let loaded = load(root.path(), "m", None).unwrap();
         assert_eq!(loaded.memory, "- c");
         assert_eq!(loaded.soul.as_deref(), Some("soul"));
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(unix)]
     #[test]
-    fn writes_private_files_even_with_a_leftover_public_temp_file() {
+    fn saved_memory_is_private_even_over_a_public_file() {
         use std::os::unix::fs::PermissionsExt;
 
         let root = temp_root();
-        let path = root.join(MEMORY_FILE);
-        write_atomic(&path, "private memory").unwrap();
+        let dir = root.path().join("m");
+        std::fs::create_dir_all(dir.join(MEMORY_DIR)).unwrap();
+        let path = dir.join(MEMORY_FILE);
+        std::fs::write(&path, "- a").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        save(root.path(), "m", None, MEMORY_FILE, "- private", None).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "- private");
         assert_eq!(
             std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600
         );
-
-        let temp = path.with_extension("md.tmp");
-        std::fs::write(&temp, "leftover").unwrap();
-        std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o644)).unwrap();
-        write_atomic(&path, "new private memory").unwrap();
-        assert_eq!(
-            std::fs::read_to_string(&path).unwrap(),
-            "new private memory"
-        );
-        assert_eq!(
-            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-        assert!(!temp.exists());
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -394,11 +390,11 @@ mod tests {
         use std::sync::{Arc, Barrier};
 
         let root = temp_root();
-        let hash = save(&root, "m", None, HABITS_FILE, "[]", None).unwrap();
+        let hash = save(root.path(), "m", None, HABITS_FILE, "[]", None).unwrap();
         let barrier = Arc::new(Barrier::new(8));
         let claims: Vec<_> = (0..8)
             .map(|index| {
-                let root = root.clone();
+                let root = root.path().to_path_buf();
                 let hash = hash.clone();
                 let barrier = barrier.clone();
                 std::thread::spawn(move || {
@@ -419,25 +415,35 @@ mod tests {
             .collect();
         assert_eq!(winners.len(), 1);
         for (_, result) in results.iter().filter(|(_, result)| result.is_err()) {
-            assert_eq!(result.as_ref().unwrap_err(), CONFLICT);
+            assert_eq!(result.as_ref().unwrap_err(), &SaveError::Conflict);
         }
-        let saved = read(&root, "m", None, HABITS_FILE).unwrap();
+        let saved = read(root.path(), "m", None, HABITS_FILE).unwrap();
         assert_eq!(saved.text.as_ref(), Some(&winners[0].0));
         assert_eq!(saved.hash, content_hash(&winners[0].0));
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn reads_and_writes_topics_inside_the_folder_only() {
         let root = temp_root();
-        save(&root, "m", None, "memory/releases.md", "# Releases", None).unwrap();
-        save(&root, "m", None, "memory/archive.md", "- old", None).unwrap();
-        let loaded = load(&root, "m", None).unwrap();
+        save(
+            root.path(),
+            "m",
+            None,
+            "memory/releases.md",
+            "# Releases",
+            None,
+        )
+        .unwrap();
+        save(root.path(), "m", None, "memory/archive.md", "- old", None).unwrap();
+        let loaded = load(root.path(), "m", None).unwrap();
         assert_eq!(loaded.topics, vec!["releases".to_string()]);
-        let topic = read(&root, "m", None, "memory/releases.md").unwrap();
+        let topic = read(root.path(), "m", None, "memory/releases.md").unwrap();
         assert_eq!(topic.text.as_deref(), Some("# Releases"));
-        assert_eq!(read(&root, "m", None, "memory/none.md").unwrap().text, None);
-        save(&root, "m", None, "habits.json", "[]", None).unwrap();
+        assert_eq!(
+            read(root.path(), "m", None, "memory/none.md").unwrap().text,
+            None
+        );
+        save(root.path(), "m", None, "habits.json", "[]", None).unwrap();
         for path in [
             "../x.md",
             "memory/../SOUL.md",
@@ -445,8 +451,10 @@ mod tests {
             "memory/.hidden.md",
             "notes.md",
         ] {
-            assert!(save(&root, "m", None, path, "x", None).is_err(), "{path}");
+            assert!(
+                save(root.path(), "m", None, path, "x", None).is_err(),
+                "{path}"
+            );
         }
-        std::fs::remove_dir_all(root).unwrap();
     }
 }

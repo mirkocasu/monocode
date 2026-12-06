@@ -1,11 +1,183 @@
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::scm::shell::dirs_home;
-fn expand_home(path: &str) -> PathBuf {
-    crate::scm::expand_home(Path::new(path))
+use crate::accounts::Profile;
+use crate::provider::Kind;
+use crate::util::env::{expand_home, home, xdg_config_home};
+
+mod edit;
+
+/// A tool whose MCP servers Monocode lists and adds. Claude Desktop keeps a
+/// config file but has no CLI, so it is not a provider [`Kind`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+pub enum Provider {
+    #[serde(rename = "claude")]
+    Claude,
+    #[serde(rename = "claude_desktop")]
+    ClaudeDesktop,
+    #[serde(rename = "codex")]
+    Codex,
+    #[serde(rename = "cursor")]
+    Cursor,
+    #[serde(rename = "opencode")]
+    OpenCode,
+}
+
+impl Provider {
+    pub const ALL: [Self; 5] = [
+        Self::Claude,
+        Self::ClaudeDesktop,
+        Self::Codex,
+        Self::Cursor,
+        Self::OpenCode,
+    ];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::ClaudeDesktop => "claude_desktop",
+            Self::Codex => "codex",
+            Self::Cursor => "cursor",
+            Self::OpenCode => "opencode",
+        }
+    }
+
+    pub fn parse(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|provider| provider.id() == id)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ClaudeDesktop => "Claude Desktop",
+            provider => provider.kind().label(),
+        }
+    }
+
+    /// The provider family, whose icon this one shows.
+    pub fn kind(self) -> Kind {
+        match self {
+            Self::Claude | Self::ClaudeDesktop => Kind::Claude,
+            Self::Codex => Kind::Codex,
+            Self::Cursor => Kind::Cursor,
+            Self::OpenCode => Kind::OpenCode,
+        }
+    }
+
+    /// The CLI that signs in to this provider's servers.
+    fn cli(self) -> Option<Kind> {
+        (self != Self::ClaudeDesktop).then(|| self.kind())
+    }
+
+    /// Where a server can be added, the default first.
+    pub fn scopes(self) -> &'static [Scope] {
+        match self {
+            Self::Claude => &[Scope::Local, Scope::Project, Scope::User],
+            Self::Codex | Self::ClaudeDesktop => &[Scope::User],
+            Self::Cursor | Self::OpenCode => &[Scope::Project, Scope::User],
+        }
+    }
+
+    /// Whether a server with this transport can be signed in to from here.
+    pub fn can_sign_in(self, transport: &str) -> bool {
+        self.cli().is_some()
+            && !transport.is_empty()
+            && !matches!(transport, "stdio" | "local" | "ws")
+    }
+
+    /// Only Claude's CLI removes servers; the others are edited in their files.
+    pub fn can_remove(self) -> bool {
+        self == Self::Claude
+    }
+}
+
+impl std::fmt::Display for Provider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.id())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Scope {
+    Local,
+    Project,
+    User,
+}
+
+impl Scope {
+    pub const ALL: [Self; 3] = [Self::Local, Self::Project, Self::User];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Project => "project",
+            Self::User => "user",
+        }
+    }
+
+    pub fn parse(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|scope| scope.id() == id)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Local => "Local",
+            Self::Project => "Project",
+            Self::User => "User",
+        }
+    }
+}
+
+impl std::fmt::Display for Scope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.id())
+    }
+}
+
+/// The accounts a project runs Claude and Codex with. Their CLIs and config
+/// files are where its servers live.
+#[derive(Clone, Debug, Default)]
+pub struct Accounts {
+    pub claude: Profile,
+    pub codex: Profile,
+}
+
+impl Accounts {
+    fn profile(&self, kind: Kind) -> Option<&Profile> {
+        match kind {
+            Kind::Claude => Some(&self.claude),
+            Kind::Codex => Some(&self.codex),
+            _ => None,
+        }
+    }
+
+    fn apply(&self, kind: Kind, command: &mut std::process::Command) -> Result<(), String> {
+        match self.profile(kind) {
+            Some(profile) => profile.apply(kind, command),
+            None => Ok(()),
+        }
+    }
+
+    /// Claude keeps `.claude.json` in its config folder when one is set, and
+    /// in the home folder otherwise.
+    fn claude_json(&self, home: &Path, config_dir: Option<PathBuf>) -> Result<PathBuf, String> {
+        Ok(self
+            .claude
+            .directory(Kind::Claude)?
+            .or(config_dir)
+            .unwrap_or_else(|| home.to_path_buf())
+            .join(".claude.json"))
+    }
+}
+
+/// OpenCode reads its user config through xdg-basedir on every platform.
+fn opencode_user_dir() -> Result<PathBuf, String> {
+    xdg_config_home()
+        .map(|dir| dir.join("opencode"))
+        .ok_or_else(|| "Home directory not found".into())
 }
 
 fn claude_desktop_config(home: &Path) -> PathBuf {
@@ -26,7 +198,25 @@ fn claude_desktop_config(home: &Path) -> PathBuf {
     }
 }
 
-fn server_from_json(provider: &str, name: &str, config: &str) -> Result<(String, Value), String> {
+fn check_name(provider: Provider, name: &str) -> Result<(), String> {
+    if name.trim().is_empty() || name.chars().any(char::is_control) {
+        return Err("Server name cannot be empty or contain control characters".into());
+    }
+    if provider != Provider::OpenCode
+        && !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err("Server name must use letters, numbers, hyphens, or underscores".into());
+    }
+    Ok(())
+}
+
+fn server_from_json(
+    provider: Provider,
+    name: &str,
+    config: &str,
+) -> Result<(String, Value), String> {
     let value: Value = serde_json::from_str(config).map_err(|e| format!("Invalid JSON: {e}"))?;
     let (name, mut server) = if let Some(servers) = value.get("mcpServers") {
         let servers = servers.as_object().ok_or("mcpServers must be an object")?;
@@ -41,20 +231,11 @@ fn server_from_json(provider: &str, name: &str, config: &str) -> Result<(String,
     } else {
         (name.trim().to_owned(), value)
     };
-    if name.is_empty() || name.chars().any(char::is_control) {
-        return Err("Server name cannot be empty or contain control characters".into());
-    }
-    if provider != "opencode"
-        && !name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    {
-        return Err("Server name must use letters, numbers, hyphens, or underscores".into());
-    }
+    check_name(provider, &name)?;
     if !server.is_object() {
         return Err("Server configuration must be an object".into());
     }
-    if provider == "opencode" {
+    if provider == Provider::OpenCode {
         if let Some(parts) = server.get("command").and_then(Value::as_array) {
             let parts = parts
                 .iter()
@@ -90,79 +271,75 @@ fn server_from_json(provider: &str, name: &str, config: &str) -> Result<(String,
     Ok((name, server))
 }
 
-pub fn mcp_add(
-    cwd: String,
-    provider: String,
-    scope: String,
-    name: String,
-    config: String,
+/// Add the server `config` describes (one server, or an `mcpServers` map
+/// holding one) to `provider` at `scope` for the project at `cwd`.
+pub fn add(
+    cwd: &str,
+    accounts: &Accounts,
+    provider: Provider,
+    scope: Scope,
+    name: &str,
+    config: &str,
 ) -> Result<(), String> {
-    let (name, server) = server_from_json(&provider, &name, &config)?;
-    let binary_path = crate::provider::resolve(crate::provider::Kind::from_id(&provider))
-        .map(|p| p.to_string_lossy().into_owned());
-    {
-        let home = dirs_home().ok_or("Home directory not found")?;
-        let project = expand_home(&cwd);
-        if !project.is_dir() {
-            return Err("Project directory does not exist".into());
+    let (name, server) = server_from_json(provider, name, config)?;
+    let home = home().ok_or("Home directory not found")?;
+    let project = expand_home(cwd);
+    if !project.is_dir() {
+        return Err("Project directory does not exist".into());
+    }
+    if !provider.scopes().contains(&scope) {
+        return Err("Unsupported scope for this provider".into());
+    }
+    match provider {
+        Provider::Cursor => {
+            let root = if scope == Scope::User {
+                &home
+            } else {
+                &project
+            };
+            write_json_server(&root.join(".cursor/mcp.json"), &name, server)
         }
-        match provider.as_str() {
-            "cursor" | "claude_desktop" => {
-                let path = match (provider.as_str(), scope.as_str()) {
-                    ("cursor", "user") => Path::new(&home).join(".cursor/mcp.json"),
-                    ("cursor", "project") => project.join(".cursor/mcp.json"),
-                    ("claude_desktop", "user") => claude_desktop_config(Path::new(&home)),
-                    _ => return Err("Unsupported scope for this provider".into()),
-                };
-                if provider == "claude_desktop" && server.get("command").is_none() {
-                    return Err("Claude Desktop local configuration requires a command".into());
-                }
-                write_json_server(&path, &name, server)
+        Provider::ClaudeDesktop => {
+            if server.get("command").is_none() {
+                return Err("Claude Desktop local configuration requires a command".into());
             }
-            "opencode" => {
-                if !matches!(scope.as_str(), "user" | "project") {
-                    return Err("Invalid OpenCode MCP scope".into());
-                }
-                let major = opencode_major_version(&cwd, binary_path.as_deref())?;
-                let override_path = std::env::var_os("OPENCODE_CONFIG").map(PathBuf::from);
-                let path = opencode_config_path(
-                    Path::new(&home),
-                    &project,
-                    &scope,
-                    override_path.as_deref(),
-                );
-                write_opencode_server(&path, &name, server, major)
-            }
-            "claude" | "codex" => add_mcp_via_cli(
-                &provider,
-                &scope,
-                &cwd,
-                &name,
-                &server,
-                binary_path.as_deref(),
-            ),
-            _ => Err("Unsupported MCP provider".into()),
+            write_json_server(&claude_desktop_config(&home), &name, server)
+        }
+        Provider::OpenCode => {
+            let major = opencode_major_version(cwd)?;
+            let override_path = std::env::var_os("OPENCODE_CONFIG").map(PathBuf::from);
+            let path = opencode_config_path(
+                &opencode_user_dir()?,
+                &project,
+                scope,
+                override_path.as_deref(),
+            );
+            write_opencode_server(&path, &name, server, major)
+        }
+        Provider::Claude | Provider::Codex => {
+            let args = add_args(provider, scope, &name, &server)?;
+            run_cli(provider, accounts, args, cwd, Duration::from_secs(30)).map(drop)
         }
     }
 }
 
 fn opencode_config_path(
-    home: &Path,
+    user_dir: &Path,
     project: &Path,
-    scope: &str,
+    scope: Scope,
     override_path: Option<&Path>,
 ) -> PathBuf {
-    if scope == "user" {
+    if scope == Scope::User {
         if let Some(path) = override_path {
             return path.to_path_buf();
         }
     }
-    let directory = if scope == "user" {
-        home.join(".config/opencode")
+    let directory = if scope == Scope::User {
+        user_dir.to_path_buf()
     } else {
         project.to_path_buf()
     };
-    let candidates: &[&str] = if scope == "user" {
+    let candidates: &[&str] = if scope == Scope::User {
         &["opencode.json", "opencode.jsonc"]
     } else {
         &[
@@ -361,12 +538,16 @@ fn write_json_server(path: &Path, name: &str, server: Value) -> Result<(), Strin
     })
 }
 
+/// Add to a config file through `update`, under a lock beside it. A symlink
+/// is followed so the file it points to changes, and a file with comments or
+/// trailing commas is edited in place so they survive.
 fn write_json_config(
     path: &Path,
     update: impl FnOnce(&mut Value) -> Result<(), String>,
 ) -> Result<(), String> {
     let parent = path.parent().ok_or("Invalid config path")?;
     std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    // The lock stays beside the link, out of the folder it points into.
     let lock_path = parent.join(format!(
         ".{}.lock",
         path.file_name()
@@ -381,156 +562,160 @@ fn write_json_config(
         .open(lock_path)
         .map_err(|e| e.to_string())?;
     lock.lock().map_err(|e| e.to_string())?;
-    let mut root: Value = if path.exists() {
-        let raw = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
-        serde_json::from_str(&raw)
-            .or_else(|_| serde_json::from_str(&strip_jsonc(&raw)))
-            .map_err(|e| format!("Existing config is invalid JSON: {e}"))?
+    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let raw = if path.exists() {
+        Some(std::fs::read_to_string(&path).map_err(|e| e.to_string())?)
     } else {
-        serde_json::json!({})
+        None
     };
+    let mut root: Value = match &raw {
+        Some(raw) => crate::util::jsonc::parse(raw)
+            .map_err(|e| format!("Existing config is invalid JSON: {e}"))?,
+        None => serde_json::json!({}),
+    };
+    let before = root.clone();
     update(&mut root)?;
-    let encoded = serde_json::to_vec_pretty(&root).map_err(|e| e.to_string())?;
-    let temporary = parent.join(format!(
-        ".{}.{}.tmp",
-        path.file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("mcp"),
-        rand::random::<u128>()
-    ));
-    let result = (|| -> std::io::Result<()> {
-        use std::io::Write;
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
+    let encoded = match raw {
+        Some(raw) if serde_json::from_str::<Value>(&raw).is_err() => {
+            edit::added_member(&before, &root)
+                .and_then(|(at, key, value)| edit::insert_member(&raw, &at, &key, &value))
+                .filter(|edited| crate::util::jsonc::parse(edited).ok().as_ref() == Some(&root))
+                .ok_or("Could not add the server without rewriting this file's comments")?
+                .into_bytes()
         }
-        let mut file = options.open(&temporary)?;
-        file.write_all(&encoded)?;
-        file.sync_all()?;
-        std::fs::rename(&temporary, path)
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temporary);
-    }
-    result.map_err(|e| e.to_string())
+        _ => serde_json::to_vec_pretty(&root).map_err(|e| e.to_string())?,
+    };
+    crate::util::fsx::write_private(&path, &encoded).map_err(|e| e.to_string())
 }
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct McpConnection {
-    pub provider: String,
+    pub provider: Provider,
     pub name: String,
-    pub scope: String,
+    pub scope: Scope,
     pub config_path: String,
     pub transport: String,
     pub enabled: bool,
 }
 
-pub fn mcp_discover(cwd: String) -> Result<Vec<McpConnection>, String> {
-    {
-        let home = dirs_home().ok_or("Home directory not found")?;
-        let project = expand_home(&cwd);
-        let codex_home = std::env::var_os("CODEX_HOME").map(PathBuf::from);
-        let desktop_config = claude_desktop_config(Path::new(&home));
-        let opencode_config = std::env::var_os("OPENCODE_CONFIG").map(PathBuf::from);
-        Ok(discover(
-            Path::new(&home),
-            &project,
-            codex_home.as_deref(),
-            &desktop_config,
-            opencode_config.as_deref(),
-        ))
-    }
+/// Every server configured for the project at `cwd`, from the files each
+/// provider reads for it and for `accounts`.
+pub fn discover(cwd: &str, accounts: &Accounts) -> Result<Vec<McpConnection>, String> {
+    let home = home().ok_or("Home directory not found")?;
+    let claude_config_dir = std::env::var_os("CLAUDE_CONFIG_DIR")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from);
+    let opencode_config = std::env::var_os("OPENCODE_CONFIG").map(PathBuf::from);
+    Ok(discover_in(&Locations {
+        claude_json: accounts.claude_json(&home, claude_config_dir)?,
+        codex_home: accounts.codex.home(Kind::Codex)?,
+        desktop_config: claude_desktop_config(&home),
+        opencode_user_dir: opencode_user_dir()?,
+        opencode_config,
+        project: expand_home(cwd),
+        home,
+    }))
 }
 
-fn discover(
-    home: &Path,
-    project: &Path,
-    codex_home_override: Option<&Path>,
-    desktop_config: &Path,
-    opencode_config: Option<&Path>,
-) -> Vec<McpConnection> {
+struct Locations {
+    home: PathBuf,
+    project: PathBuf,
+    claude_json: PathBuf,
+    codex_home: PathBuf,
+    desktop_config: PathBuf,
+    opencode_user_dir: PathBuf,
+    opencode_config: Option<PathBuf>,
+}
+
+fn discover_in(at: &Locations) -> Vec<McpConnection> {
     let mut connections = Vec::new();
-    let claude = home.join(".claude.json");
-    if let Some(config) = read_json(&claude) {
+    if let Some(config) = crate::accounts::claude_json::read(&at.claude_json) {
         add_json_servers(
             &mut connections,
-            "claude",
-            "user",
-            &claude,
+            Provider::Claude,
+            Scope::User,
+            &at.claude_json,
             config.get("mcpServers"),
         );
-        add_json_servers(
-            &mut connections,
-            "claude",
-            "local",
-            &claude,
-            config
-                .get("projects")
-                .and_then(|projects| projects.get(project.to_string_lossy().as_ref()))
-                .and_then(|entry| entry.get("mcpServers")),
-        );
+        for key in claude_project_keys(&at.project) {
+            add_json_servers(
+                &mut connections,
+                Provider::Claude,
+                Scope::Local,
+                &at.claude_json,
+                config
+                    .get("projects")
+                    .and_then(|projects| projects.get(&key))
+                    .and_then(|entry| entry.get("mcpServers")),
+            );
+        }
     }
-    let cursor = home.join(".cursor/mcp.json");
-    add_json_file(&mut connections, "cursor", "user", &cursor, "mcpServers");
+    let cursor = at.home.join(".cursor/mcp.json");
     add_json_file(
         &mut connections,
-        "claude_desktop",
-        "user",
-        desktop_config,
+        Provider::Cursor,
+        Scope::User,
+        &cursor,
         "mcpServers",
     );
-
-    let codex_home = codex_home_override
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| home.join(".codex"));
+    add_json_file(
+        &mut connections,
+        Provider::ClaudeDesktop,
+        Scope::User,
+        &at.desktop_config,
+        "mcpServers",
+    );
     add_toml_file(
         &mut connections,
-        "codex",
-        "user",
-        &codex_home.join("config.toml"),
+        Provider::Codex,
+        Scope::User,
+        &at.codex_home.join("config.toml"),
     );
 
     for file in ["opencode.json", "opencode.jsonc"] {
         add_json_file(
             &mut connections,
-            "opencode",
-            "user",
-            &home.join(".config/opencode").join(file),
+            Provider::OpenCode,
+            Scope::User,
+            &at.opencode_user_dir.join(file),
             "mcp",
         );
     }
-    if let Some(custom) = opencode_config {
-        add_json_file(&mut connections, "opencode", "user", custom, "mcp");
+    if let Some(custom) = &at.opencode_config {
+        add_json_file(
+            &mut connections,
+            Provider::OpenCode,
+            Scope::User,
+            custom,
+            "mcp",
+        );
     }
 
     // Project configuration is inherited from parent directories. Stop at the
     // repository boundary so an unrelated parent project is not shown.
-    for directory in project.ancestors() {
-        if directory == home {
+    for directory in at.project.ancestors() {
+        if directory == at.home {
             break;
         }
         add_json_file(
             &mut connections,
-            "claude",
-            "project",
+            Provider::Claude,
+            Scope::Project,
             &directory.join(".mcp.json"),
             "mcpServers",
         );
         add_json_file(
             &mut connections,
-            "cursor",
-            "project",
+            Provider::Cursor,
+            Scope::Project,
             &directory.join(".cursor/mcp.json"),
             "mcpServers",
         );
         add_toml_file(
             &mut connections,
-            "codex",
-            "project",
+            Provider::Codex,
+            Scope::Project,
             &directory.join(".codex/config.toml"),
         );
         for file in [
@@ -541,8 +726,8 @@ fn discover(
         ] {
             add_json_file(
                 &mut connections,
-                "opencode",
-                "project",
+                Provider::OpenCode,
+                Scope::Project,
                 &directory.join(file),
                 "mcp",
             );
@@ -552,20 +737,44 @@ fn discover(
         }
     }
     connections.sort_by(|a, b| {
-        (&a.provider, &a.name, &a.scope, &a.config_path).cmp(&(
-            &b.provider,
+        (a.provider, &a.name, a.scope, &a.config_path).cmp(&(
+            b.provider,
             &b.name,
-            &b.scope,
+            b.scope,
             &b.config_path,
         ))
+    });
+    connections.dedup_by(|a, b| {
+        (a.provider, &a.name, a.scope, &a.config_path)
+            == (b.provider, &b.name, b.scope, &b.config_path)
     });
     connections
 }
 
+/// The keys Claude may file `project` under in `.claude.json`: the path as
+/// given, the resolved path its process sees as cwd, and that path's
+/// repository root.
+fn claude_project_keys(project: &Path) -> Vec<String> {
+    let mut keys = vec![project.to_string_lossy().into_owned()];
+    if let Ok(resolved) = project.canonicalize() {
+        let root = resolved
+            .ancestors()
+            .find(|dir| dir.join(".git").exists())
+            .map(Path::to_path_buf);
+        for path in [Some(resolved), root].into_iter().flatten() {
+            let key = path.to_string_lossy().into_owned();
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
+        }
+    }
+    keys
+}
+
 fn add_json_file(
     connections: &mut Vec<McpConnection>,
-    provider: &str,
-    scope: &str,
+    provider: Provider,
+    scope: Scope,
     path: &Path,
     key: &str,
 ) {
@@ -576,15 +785,15 @@ fn add_json_file(
 
 fn add_json_servers(
     connections: &mut Vec<McpConnection>,
-    provider: &str,
-    scope: &str,
+    provider: Provider,
+    scope: Scope,
     path: &Path,
     servers: Option<&Value>,
 ) {
     // OpenCode 2.x nests the map under mcp.servers; older versions use mcp.
     // A server can itself be named "servers", so inspect the nested shape.
     let servers = servers.map(|value| {
-        if provider == "opencode" {
+        if provider == Provider::OpenCode {
             if let Some(nested) = value.get("servers").and_then(Value::as_object) {
                 if nested.values().all(Value::is_object) {
                     return &value["servers"];
@@ -600,13 +809,16 @@ fn add_json_servers(
         if !config.is_object() {
             continue;
         }
-        if provider == "opencode" && name == "timeout" && is_opencode_timeout_settings(config) {
+        if provider == Provider::OpenCode
+            && name == "timeout"
+            && is_opencode_timeout_settings(config)
+        {
             continue;
         }
         connections.push(McpConnection {
-            provider: provider.into(),
+            provider,
             name: name.clone(),
-            scope: scope.into(),
+            scope,
             config_path: path.to_string_lossy().into_owned(),
             transport: transport(config).into(),
             enabled: config.get("enabled").and_then(Value::as_bool) != Some(false)
@@ -615,7 +827,12 @@ fn add_json_servers(
     }
 }
 
-fn add_toml_file(connections: &mut Vec<McpConnection>, provider: &str, scope: &str, path: &Path) {
+fn add_toml_file(
+    connections: &mut Vec<McpConnection>,
+    provider: Provider,
+    scope: Scope,
+    path: &Path,
+) {
     let Some(raw) = std::fs::read_to_string(path).ok() else {
         return;
     };
@@ -627,9 +844,9 @@ fn add_toml_file(connections: &mut Vec<McpConnection>, provider: &str, scope: &s
     };
     for (name, entry) in servers {
         connections.push(McpConnection {
-            provider: provider.into(),
+            provider,
             name: name.clone(),
-            scope: scope.into(),
+            scope,
             config_path: path.to_string_lossy().into_owned(),
             transport: if entry.get("url").is_some() {
                 "http"
@@ -656,110 +873,31 @@ fn transport(config: &Value) -> &str {
 }
 
 fn read_json(path: &Path) -> Option<Value> {
-    let raw = std::fs::read_to_string(path).ok()?;
-    serde_json::from_str(&raw)
-        .or_else(|_| serde_json::from_str(&strip_jsonc(&raw)))
-        .ok()
+    crate::util::jsonc::parse(&std::fs::read_to_string(path).ok()?).ok()
 }
 
-/// Remove JSONC comments and trailing commas without touching quoted text.
-fn strip_jsonc(raw: &str) -> String {
-    let bytes = raw.as_bytes();
-    let mut clean = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    let mut quoted = false;
-    while index < bytes.len() {
-        let byte = bytes[index];
-        if quoted {
-            clean.push(byte);
-            if byte == b'\\' && index + 1 < bytes.len() {
-                index += 1;
-                clean.push(bytes[index]);
-            } else if byte == b'"' {
-                quoted = false;
-            }
-        } else if byte == b'"' {
-            quoted = true;
-            clean.push(byte);
-        } else if byte == b'/' && bytes.get(index + 1) == Some(&b'/') {
-            index += 2;
-            while index < bytes.len() && bytes[index] != b'\n' {
-                index += 1;
-            }
-            clean.push(b'\n');
-        } else if byte == b'/' && bytes.get(index + 1) == Some(&b'*') {
-            index += 2;
-            while index + 1 < bytes.len() && !(bytes[index] == b'*' && bytes[index + 1] == b'/') {
-                index += 1;
-            }
-            index = (index + 1).min(bytes.len() - 1);
-        } else {
-            clean.push(byte);
-        }
-        index += 1;
-    }
-    let mut result = Vec::with_capacity(clean.len());
-    quoted = false;
-    let mut escaped = false;
-    for (index, byte) in clean.iter().enumerate() {
-        if quoted {
-            if escaped {
-                escaped = false;
-            } else if *byte == b'\\' {
-                escaped = true;
-            } else if *byte == b'"' {
-                quoted = false;
-            }
-        } else if *byte == b'"' {
-            quoted = true;
-        }
-        if !quoted
-            && *byte == b','
-            && clean[index + 1..]
-                .iter()
-                .find(|b| !b.is_ascii_whitespace())
-                .is_some_and(|b| *b == b'}' || *b == b']')
-        {
-            continue;
-        }
-        result.push(*byte);
-    }
-    String::from_utf8(result).unwrap_or_default()
-}
-
-use std::time::Duration;
-fn resolve_mcp_binary(provider: &str, path: Option<&str>) -> Result<PathBuf, String> {
-    path.map(PathBuf::from)
-        .or_else(|| crate::provider::resolve(crate::provider::Kind::from_id(provider)))
-        .ok_or_else(|| format!("{provider} CLI not installed"))
-}
-fn mcp_command(
-    binary: PathBuf,
+/// Run `provider`'s CLI in `cwd` as the account it uses there.
+fn run_cli(
+    provider: Provider,
+    accounts: &Accounts,
     args: Vec<String>,
-    cwd: String,
+    cwd: &str,
     timeout: Duration,
 ) -> Result<String, String> {
-    crate::cli::output(&binary, &args, &expand_home(&cwd), timeout)
-}
-pub(crate) fn add_mcp_via_cli(
-    provider: &str,
-    scope: &str,
-    cwd: &str,
-    name: &str,
-    config: &serde_json::Value,
-    binary_path: Option<&str>,
-) -> Result<(), String> {
-    let (binary, args) = mcp_add_args(provider, scope, name, config, binary_path)?;
-    mcp_command(binary, args, cwd.to_owned(), Duration::from_secs(30))?;
-    Ok(())
+    let kind = provider.cli().ok_or("Unsupported MCP provider")?;
+    let binary =
+        crate::provider::resolve(kind).ok_or_else(|| format!("{provider} CLI not installed"))?;
+    crate::cli::output_blocking_with(&binary, &args, &expand_home(cwd), timeout, |command| {
+        accounts.apply(kind, command)
+    })
 }
 
-pub(crate) fn opencode_major_version(cwd: &str, binary_path: Option<&str>) -> Result<u32, String> {
-    let binary = resolve_mcp_binary("opencode", binary_path)?;
-    let version = mcp_command(
-        binary,
+fn opencode_major_version(cwd: &str) -> Result<u32, String> {
+    let version = run_cli(
+        Provider::OpenCode,
+        &Accounts::default(),
         vec!["--version".into()],
-        cwd.to_owned(),
+        cwd,
         Duration::from_secs(10),
     )?;
     version
@@ -775,38 +913,23 @@ pub(crate) fn opencode_major_version(cwd: &str, binary_path: Option<&str>) -> Re
         .ok_or_else(|| format!("Unsupported OpenCode version: {version}"))
 }
 
-fn mcp_add_args(
-    provider: &str,
-    scope: &str,
+fn add_args(
+    provider: Provider,
+    scope: Scope,
     name: &str,
     config: &serde_json::Value,
-    binary_path: Option<&str>,
-) -> Result<(PathBuf, Vec<String>), String> {
-    if provider == "claude" {
-        if !matches!(scope, "local" | "project" | "user") {
-            return Err("Invalid Claude MCP scope".into());
-        }
-        let binary = resolve_mcp_binary("claude", binary_path)?;
+) -> Result<Vec<String>, String> {
+    if provider == Provider::Claude {
         let config = serde_json::to_string(config).map_err(|e| e.to_string())?;
-        return Ok((
-            binary,
-            vec![
-                "mcp".into(),
-                "add-json".into(),
-                name.into(),
-                config,
-                "--scope".into(),
-                scope.into(),
-            ],
-        ));
+        return Ok(vec![
+            "mcp".into(),
+            "add-json".into(),
+            name.into(),
+            config,
+            "--scope".into(),
+            scope.id().into(),
+        ]);
     }
-    if provider == "codex" && scope != "user" {
-        return Err("Codex CLI adds user-scoped servers only".into());
-    }
-    let binary = match provider {
-        "codex" => resolve_mcp_binary("codex", binary_path)?,
-        _ => return Err("Unsupported MCP provider".into()),
-    };
     let object = config
         .as_object()
         .ok_or("Server configuration must be an object")?;
@@ -863,7 +986,7 @@ fn mcp_add_args(
             );
         }
     }
-    Ok((binary, args))
+    Ok(args)
 }
 
 fn mcp_key_values(
@@ -887,65 +1010,153 @@ fn mcp_key_values(
     Ok(args)
 }
 
-pub fn login(cwd: &str, provider: &str, name: &str) -> Result<(), String> {
+/// Sign in to a remote server through `provider`'s CLI.
+pub fn login(cwd: &str, accounts: &Accounts, provider: Provider, name: &str) -> Result<(), String> {
     if name.trim().is_empty() || name.chars().any(char::is_control) {
         return Err("Invalid MCP server name".into());
     }
     let action = match provider {
-        "claude" | "codex" | "cursor" => "login",
-        "opencode" => "auth",
-        _ => return Err("Unsupported MCP provider".into()),
+        Provider::OpenCode => "auth",
+        _ => "login",
     };
-    mcp_command(
-        resolve_mcp_binary(provider, None)?,
+    run_cli(
+        provider,
+        accounts,
         vec!["mcp".into(), action.into(), name.into()],
-        cwd.into(),
+        cwd,
         Duration::from_secs(180),
     )
-    .map(|_| ())
+    .map(drop)
 }
-pub fn remove(cwd: &str, name: &str, scope: &str) -> Result<(), String> {
-    if name.is_empty()
-        || !name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    {
-        return Err("Invalid MCP server name".into());
+
+pub fn remove(
+    cwd: &str,
+    accounts: &Accounts,
+    provider: Provider,
+    scope: Scope,
+    name: &str,
+) -> Result<(), String> {
+    if !provider.can_remove() {
+        return Err(format!(
+            "Remove {name} in its {} config file",
+            provider.label()
+        ));
     }
-    if !matches!(scope, "local" | "project" | "user") {
-        return Err("Invalid MCP scope".into());
-    }
-    mcp_command(
-        resolve_mcp_binary("claude", None)?,
+    check_name(provider, name).map_err(|_| "Invalid MCP server name")?;
+    run_cli(
+        provider,
+        accounts,
         vec![
             "mcp".into(),
             "remove".into(),
             name.into(),
             "--scope".into(),
-            scope.into(),
+            scope.id().into(),
         ],
-        cwd.into(),
+        cwd,
         Duration::from_secs(30),
     )
-    .map(|_| ())
+    .map(drop)
 }
-pub fn claude_health(cwd: &str) -> Result<String, String> {
-    mcp_command(
-        resolve_mcp_binary("claude", None)?,
+/// One server's line in `claude mcp list`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServerHealth {
+    pub name: String,
+    /// "Connected", "Needs authentication", "Failed", "Disabled" or "Configured".
+    pub status: &'static str,
+    pub http: bool,
+}
+
+/// Claude Code's own check of each server it knows for `cwd`.
+pub fn claude_health(cwd: &str, accounts: &Accounts) -> Result<Vec<ServerHealth>, String> {
+    run_cli(
+        Provider::Claude,
+        accounts,
         vec!["mcp".into(), "list".into()],
-        cwd.into(),
+        cwd,
         Duration::from_secs(30),
     )
+    .map(|output| parse_health(&output))
+}
+
+fn parse_health(output: &str) -> Vec<ServerHealth> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let (name, detail) = line.split_once(": ")?;
+            let name = name.trim();
+            if name.is_empty()
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            {
+                return None;
+            }
+            let lower = detail.to_lowercase();
+            let status = if lower.contains("connected") {
+                "Connected"
+            } else if lower.contains("authentication") || lower.contains("needs auth") {
+                "Needs authentication"
+            } else if lower.contains("failed") {
+                "Failed"
+            } else if lower.contains("disabled") {
+                "Disabled"
+            } else {
+                "Configured"
+            };
+            Some(ServerHealth {
+                name: name.into(),
+                status,
+                http: lower.contains("http"),
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn locations(home: &Path, project: &Path, desktop: &Path, opencode: &Path) -> Locations {
+        Locations {
+            home: home.into(),
+            project: project.into(),
+            claude_json: home.join(".claude.json"),
+            codex_home: home.join(".codex"),
+            desktop_config: desktop.into(),
+            opencode_user_dir: opencode.into(),
+            opencode_config: None,
+        }
+    }
+
+    #[test]
+    fn health_lines_become_statuses() {
+        let output = "Checking MCP server health...\n\n\
+            docs: npx docs-server - ✓ Connected\n\
+            linear: https://mcp.linear.app/sse (HTTP) - ⚠ Needs authentication\n\
+            broken: node broken.js - ✗ Failed to connect\n\
+            My Server: npx other - ✓ Connected\n\
+            quiet: npx quiet\n";
+        let health = |name: &str, status, http| ServerHealth {
+            name: name.into(),
+            status,
+            http,
+        };
+        assert_eq!(
+            parse_health(output),
+            [
+                health("docs", "Connected", false),
+                health("linear", "Needs authentication", true),
+                health("broken", "Failed", false),
+                health("quiet", "Configured", false),
+            ]
+        );
+    }
+
     #[test]
     fn parses_single_server_from_standard_json() {
         let (name, server) = server_from_json(
-            "claude",
+            Provider::Claude,
             "",
             r#"{"mcpServers":{"docs":{"command":"npx","args":["server"]}}}"#,
         )
@@ -953,13 +1164,13 @@ mod tests {
         assert_eq!(name, "docs");
         assert_eq!(server["command"], "npx");
         assert!(server_from_json(
-            "claude",
+            Provider::Claude,
             "",
             r#"{"mcpServers":{"one":{"command":"npx"},"two":{"command":"node"}}}"#
         )
         .is_err());
         assert!(server_from_json(
-            "claude",
+            Provider::Claude,
             "different",
             r#"{"mcpServers":{"docs":{"command":"npx"}}}"#
         )
@@ -969,7 +1180,7 @@ mod tests {
     #[test]
     fn accepts_opencode_names_and_command_arrays() {
         let (name, server) = server_from_json(
-            "opencode",
+            Provider::OpenCode,
             "docs server",
             r#"{"type":"local","command":["npx","-y","server"]}"#,
         )
@@ -977,24 +1188,26 @@ mod tests {
         assert_eq!(name, "docs server");
         assert_eq!(server["command"], "npx");
         assert_eq!(server["args"], serde_json::json!(["-y", "server"]));
-        assert!(server_from_json("claude", "docs server", r#"{"command":"npx"}"#).is_err());
-        assert!(server_from_json("opencode", "docs", r#"{"command":[]}"#).is_err());
+        assert!(server_from_json(Provider::Claude, "docs server", r#"{"command":"npx"}"#).is_err());
+        assert!(server_from_json(Provider::OpenCode, "docs", r#"{"command":[]}"#).is_err());
     }
 
     #[test]
     fn writes_opencode_one_config_with_environment() {
-        let root =
-            std::env::temp_dir().join(format!("monocode-opencode-one-{}", rand::random::<u128>()));
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path().to_path_buf();
         let path = root.join("opencode.jsonc");
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(&path, "{\n // keep this setting\n \"theme\": \"dark\", \"mcp\": {\"existing\": {\"type\": \"remote\", \"url\": \"https://example.com\"},},\n}").unwrap();
         let (_, server) = server_from_json(
-            "opencode",
+            Provider::OpenCode,
             "docs",
             r#"{"type":"local","command":["npx","-y","docs"],"environment":{"TOKEN":"{env:DOCS_TOKEN}"},"enabled":true}"#,
         ).unwrap();
         write_opencode_server(&path, "docs", server, 1).unwrap();
-        let config: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("// keep this setting"));
+        let config = crate::util::jsonc::parse(&raw).unwrap();
         assert_eq!(config["theme"], "dark");
         assert_eq!(config["mcp"]["existing"]["url"], "https://example.com");
         assert_eq!(
@@ -1009,16 +1222,15 @@ mod tests {
         assert!(
             write_opencode_server(&path, "docs", serde_json::json!({"command":"npx"}), 1).is_err()
         );
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn writes_opencode_two_config_and_normalizes_standard_env() {
-        let root =
-            std::env::temp_dir().join(format!("monocode-opencode-two-{}", rand::random::<u128>()));
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path().to_path_buf();
         let path = root.join("opencode.json");
         let (_, server) = server_from_json(
-            "opencode",
+            Provider::OpenCode,
             "docs",
             r#"{"mcpServers":{"docs":{"command":"npx","args":["docs"],"env":{"TOKEN":"{env:DOCS_TOKEN}"},"enabled":false}}}"#,
         ).unwrap();
@@ -1034,15 +1246,12 @@ mod tests {
         );
         assert_eq!(config["mcp"]["servers"]["docs"]["disabled"], true);
         assert!(config["mcp"]["docs"].is_null());
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn adds_opencode_two_server_without_changing_existing_timeouts_or_servers() {
-        let root = std::env::temp_dir().join(format!(
-            "monocode-opencode-timeout-{}",
-            rand::random::<u128>()
-        ));
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path().to_path_buf();
         let path = root.join("opencode.json");
         std::fs::create_dir_all(&root).unwrap();
         let original = serde_json::json!({
@@ -1062,7 +1271,6 @@ mod tests {
             2,
         );
         let config: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        std::fs::remove_dir_all(root).unwrap();
 
         result.unwrap();
         assert_eq!(config["mcp"]["timeout"], original["mcp"]["timeout"]);
@@ -1082,10 +1290,8 @@ mod tests {
             serde_json::json!({"type": "remote", "url": "https://old.example/mcp"}),
             serde_json::json!({"type": "local", "command": ["node", "server.js"]}),
         ] {
-            let root = std::env::temp_dir().join(format!(
-                "monocode-opencode-legacy-timeout-{}",
-                rand::random::<u128>()
-            ));
+            let scratch = tempfile::tempdir().unwrap();
+            let root = scratch.path().to_path_buf();
             let path = root.join("opencode.json");
             std::fs::create_dir_all(&root).unwrap();
             let original = serde_json::to_vec(&serde_json::json!({
@@ -1101,7 +1307,6 @@ mod tests {
                 2,
             );
             let contents = std::fs::read(&path).unwrap();
-            std::fs::remove_dir_all(root).unwrap();
 
             assert_eq!(
                 result,
@@ -1118,10 +1323,8 @@ mod tests {
             serde_json::json!({"catalog": 30000.0}),
             serde_json::json!({}),
         ] {
-            let root = std::env::temp_dir().join(format!(
-                "monocode-opencode-timeout-only-{}",
-                rand::random::<u128>()
-            ));
+            let scratch = tempfile::tempdir().unwrap();
+            let root = scratch.path().to_path_buf();
             let path = root.join("opencode.json");
             std::fs::create_dir_all(&root).unwrap();
             std::fs::write(
@@ -1137,7 +1340,6 @@ mod tests {
                 2,
             );
             let config: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-            std::fs::remove_dir_all(root).unwrap();
 
             result.unwrap();
             assert_eq!(config["mcp"]["timeout"], timeout);
@@ -1150,35 +1352,66 @@ mod tests {
 
     #[test]
     fn chooses_existing_opencode_jsonc_and_custom_user_config() {
-        let root =
-            std::env::temp_dir().join(format!("monocode-opencode-path-{}", rand::random::<u128>()));
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path().to_path_buf();
         let home = root.join("home");
         let project = root.join("project");
         std::fs::create_dir_all(&project).unwrap();
         std::fs::write(project.join("opencode.jsonc"), "{}").unwrap();
         assert_eq!(
-            opencode_config_path(&home, &project, "project", None),
+            opencode_config_path(&home, &project, Scope::Project, None),
             project.join("opencode.jsonc")
         );
         std::fs::remove_file(project.join("opencode.jsonc")).unwrap();
         std::fs::create_dir_all(project.join(".opencode")).unwrap();
         std::fs::write(project.join(".opencode/opencode.jsonc"), "{}").unwrap();
         assert_eq!(
-            opencode_config_path(&home, &project, "project", None),
+            opencode_config_path(&home, &project, Scope::Project, None),
             project.join(".opencode/opencode.jsonc")
         );
         let custom = root.join("custom.jsonc");
         assert_eq!(
-            opencode_config_path(&home, &project, "user", Some(&custom)),
+            opencode_config_path(&home, &project, Scope::User, Some(&custom)),
             custom
         );
-        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn opencode_user_servers_live_in_the_xdg_config_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let xdg = root.path().join("cfg/opencode");
+        let project = root.path().join("project");
+        std::fs::create_dir_all(home.join(".config/opencode")).unwrap();
+        std::fs::create_dir_all(&xdg).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(root.path().join(".git")).unwrap();
+        let server =
+            |name: &str| format!(r#"{{"mcp":{{"{name}":{{"type":"local","command":["node"]}}}}}}"#);
+        std::fs::write(xdg.join("opencode.json"), server("xdg")).unwrap();
+        std::fs::write(
+            home.join(".config/opencode/opencode.json"),
+            server("unread"),
+        )
+        .unwrap();
+        let found = discover_in(&locations(
+            &home,
+            &project,
+            &root.path().join("desktop.json"),
+            &xdg,
+        ));
+        let names: Vec<_> = found.iter().map(|entry| entry.name.as_str()).collect();
+        assert_eq!(names, ["xdg"]);
+        assert_eq!(
+            opencode_config_path(&xdg, &project, Scope::User, None),
+            xdg.join("opencode.json")
+        );
     }
 
     #[test]
     fn concurrent_additions_keep_every_server() {
-        let root =
-            std::env::temp_dir().join(format!("monocode-mcp-lock-{}", rand::random::<u128>()));
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path().to_path_buf();
         let path = root.join(".cursor/mcp.json");
         std::thread::scope(|scope| {
             for index in 0..8 {
@@ -1195,7 +1428,6 @@ mod tests {
         });
         let value: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(value["mcpServers"].as_object().unwrap().len(), 8);
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(unix)]
@@ -1203,8 +1435,8 @@ mod tests {
     fn replacing_config_restricts_permissions() {
         use std::os::unix::fs::PermissionsExt;
 
-        let root =
-            std::env::temp_dir().join(format!("monocode-mcp-mode-{}", rand::random::<u128>()));
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path().to_path_buf();
         let path = root.join("mcp.json");
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(&path, r#"{"mcpServers":{}}"#).unwrap();
@@ -1214,13 +1446,12 @@ mod tests {
             std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600
         );
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn writes_server_without_discarding_other_configuration() {
-        let root =
-            std::env::temp_dir().join(format!("monocode-mcp-write-{}", rand::random::<u128>()));
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path().to_path_buf();
         let path = root.join(".cursor/mcp.json");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(
@@ -1234,13 +1465,12 @@ mod tests {
         assert_eq!(value["mcpServers"]["existing"]["command"], "node");
         assert_eq!(value["mcpServers"]["new"]["command"], "npx");
         assert!(write_json_server(&path, "new", serde_json::json!({"command":"npx"})).is_err());
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn adds_to_existing_cursor_jsonc() {
-        let root =
-            std::env::temp_dir().join(format!("monocode-mcp-jsonc-{}", rand::random::<u128>()));
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path().to_path_buf();
         let path = root.join(".cursor/mcp.json");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(
@@ -1249,26 +1479,154 @@ mod tests {
         )
         .unwrap();
         write_json_server(&path, "new", serde_json::json!({"command":"npx"})).unwrap();
-        let value: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("// existing server"));
+        let value = crate::util::jsonc::parse(&raw).unwrap();
         assert_eq!(value["mcpServers"]["old"]["command"], "node");
         assert_eq!(value["mcpServers"]["new"]["command"], "npx");
-        std::fs::remove_dir_all(root).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
-    fn jsonc_preserves_urls_and_removes_comments_and_trailing_commas() {
-        let input = r#"{"mcp":{"servers":{"docs":{"url":"https://example.com/mcp",},},}, // comment
-        }"#;
-        let value: Value = serde_json::from_str(&strip_jsonc(input)).unwrap();
+    fn adding_through_a_symlink_changes_the_linked_file() {
+        let root = tempfile::tempdir().unwrap();
+        let dotfiles = root.path().join("dotfiles/mcp.json");
+        std::fs::create_dir_all(dotfiles.parent().unwrap()).unwrap();
+        std::fs::write(&dotfiles, "{\n  // shared\n  \"mcpServers\": {}\n}\n").unwrap();
+        let link = root.path().join(".cursor/mcp.json");
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&dotfiles, &link).unwrap();
+
+        write_json_server(&link, "new", serde_json::json!({"command":"npx"})).unwrap();
+
+        assert!(std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
         assert_eq!(
-            value["mcp"]["servers"]["docs"]["url"],
-            "https://example.com/mcp"
+            std::fs::read_dir(dotfiles.parent().unwrap())
+                .unwrap()
+                .count(),
+            1
+        );
+        let raw = std::fs::read_to_string(&dotfiles).unwrap();
+        assert!(raw.contains("// shared"));
+        assert_eq!(
+            crate::util::jsonc::parse(&raw).unwrap()["mcpServers"]["new"]["command"],
+            "npx"
         );
     }
 
     #[test]
+    fn rewriting_plain_json_keeps_the_key_order() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("mcp.json");
+        std::fs::write(
+            &path,
+            r#"{"zeta":1,"mcpServers":{"old":{"command":"node"}},"alpha":2}"#,
+        )
+        .unwrap();
+        write_json_server(&path, "new", serde_json::json!({"command":"npx"})).unwrap();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let at = |key: &str| raw.find(&format!("\"{key}\"")).unwrap();
+        assert!(at("zeta") < at("mcpServers") && at("mcpServers") < at("alpha"));
+        assert!(at("old") < at("new"));
+    }
+
+    #[test]
+    fn a_selected_claude_account_supplies_its_config_and_cli_environment() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let accounts = Accounts {
+            claude: Profile::new("work", root.path()),
+            ..Default::default()
+        };
+        let profile = root.path().join("provider-accounts/claude/work");
+        assert_eq!(
+            accounts.claude_json(&home, None).unwrap(),
+            profile.join(".claude.json")
+        );
+        assert_eq!(
+            Accounts::default()
+                .claude_json(&home, Some(root.path().join("cfg")))
+                .unwrap(),
+            root.path().join("cfg/.claude.json")
+        );
+        assert_eq!(
+            Accounts::default().claude_json(&home, None).unwrap(),
+            home.join(".claude.json")
+        );
+
+        let mut command = std::process::Command::new("claude");
+        accounts.apply(Kind::Claude, &mut command).unwrap();
+        let config_dir = command
+            .get_envs()
+            .find(|(key, _)| *key == "CLAUDE_CONFIG_DIR")
+            .and_then(|(_, value)| value);
+        assert_eq!(config_dir, Some(profile.as_os_str()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claude_local_servers_are_found_under_the_resolved_project_path() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let real = root.path().join("real/app");
+        std::fs::create_dir_all(real.join(".git")).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        let link = root.path().join("link");
+        std::os::unix::fs::symlink(root.path().join("real"), &link).unwrap();
+        let mut projects = serde_json::Map::new();
+        projects.insert(
+            real.canonicalize().unwrap().to_string_lossy().into_owned(),
+            serde_json::json!({"mcpServers": {"local": {"command": "npx"}}}),
+        );
+        std::fs::write(
+            home.join(".claude.json"),
+            serde_json::json!({ "projects": projects }).to_string(),
+        )
+        .unwrap();
+        let found = discover_in(&locations(
+            &home,
+            &link.join("app"),
+            &root.path().join("desktop.json"),
+            &root.path().join("opencode"),
+        ));
+        let names: Vec<_> = found
+            .iter()
+            .map(|server| (server.name.as_str(), server.scope))
+            .collect();
+        assert_eq!(names, [("local", Scope::Local)]);
+    }
+
+    #[test]
+    fn capabilities_and_scopes_come_from_the_provider() {
+        assert_eq!(Provider::ClaudeDesktop.kind(), Kind::Claude);
+        assert_eq!(Provider::ClaudeDesktop.label(), "Claude Desktop");
+        assert!(!Provider::ClaudeDesktop.can_sign_in("http"));
+        assert!(Provider::Cursor.can_sign_in("http"));
+        assert!(!Provider::Codex.can_sign_in("stdio"));
+        assert!(Provider::Claude.can_remove() && !Provider::Codex.can_remove());
+        assert_eq!(Provider::Codex.scopes(), [Scope::User]);
+        assert_eq!(
+            Provider::parse("claude_desktop"),
+            Some(Provider::ClaudeDesktop)
+        );
+        assert_eq!(Provider::parse("grok"), None);
+        assert!(remove(
+            "/",
+            &Accounts::default(),
+            Provider::Cursor,
+            Scope::User,
+            "docs"
+        )
+        .is_err());
+    }
+
+    #[test]
     fn discovers_provider_configs_without_exposing_credentials() {
-        let root = std::env::temp_dir().join(format!("monocode-mcp-{}", rand::random::<u128>()));
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path().to_path_buf();
         let home = root.join("home");
         let project = root.join("project");
         std::fs::create_dir_all(home.join(".cursor")).unwrap();
@@ -1292,14 +1650,16 @@ mod tests {
             "[mcp_servers.three]\nurl = 'https://example.com'\n",
         )
         .unwrap();
-        let codex_raw = std::fs::read_to_string(home.join(".codex/config.toml")).unwrap();
-        let codex_config: toml::Value = toml::from_str(&codex_raw).unwrap();
-        assert!(codex_config.get("mcp_servers").is_some());
         std::fs::write(home.join(".config/opencode/opencode.jsonc"), "{\"mcp\": {\"servers\": {\"four\": {\"type\": \"remote\", \"url\": \"https://example.com\",},},}}").unwrap();
-        let found = discover(&home, &project, None, &desktop, None);
+        let found = discover_in(&locations(
+            &home,
+            &project,
+            &desktop,
+            &home.join(".config/opencode"),
+        ));
         let names: Vec<_> = found
             .iter()
-            .map(|entry| (entry.provider.as_str(), entry.name.as_str()))
+            .map(|entry| (entry.provider.id(), entry.name.as_str()))
             .collect();
         assert_eq!(
             names,
@@ -1312,7 +1672,6 @@ mod tests {
             ]
         );
         assert!(!serde_json::to_string(&found).unwrap().contains("secret"));
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1330,8 +1689,8 @@ mod tests {
             let mut found = Vec::new();
             add_json_servers(
                 &mut found,
-                "opencode",
-                "project",
+                Provider::OpenCode,
+                Scope::Project,
                 Path::new("opencode.json"),
                 Some(&servers),
             );
@@ -1363,8 +1722,8 @@ mod tests {
             let mut found = Vec::new();
             add_json_servers(
                 &mut found,
-                "opencode",
-                "project",
+                Provider::OpenCode,
+                Scope::Project,
                 Path::new("opencode.json"),
                 Some(&serde_json::json!({"timeout":timeouts})),
             );
@@ -1373,8 +1732,8 @@ mod tests {
         let mut found = Vec::new();
         add_json_servers(
             &mut found,
-            "opencode",
-            "project",
+            Provider::OpenCode,
+            Scope::Project,
             Path::new("opencode.json"),
             Some(&serde_json::json!({"timeout":{"type":"local","command":["node"]}})),
         );
@@ -1384,8 +1743,8 @@ mod tests {
 
     #[test]
     fn discovery_preserves_codex_enablement() {
-        let root =
-            std::env::temp_dir().join(format!("monocode-mcp-enabled-{}", rand::random::<u128>()));
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path().to_path_buf();
         std::fs::create_dir_all(&root).unwrap();
         let path = root.join("config.toml");
         std::fs::write(
@@ -1393,7 +1752,7 @@ mod tests {
             "[mcp_servers.off]\ncommand = 'node'\nenabled = false\n[mcp_servers.on]\ncommand = 'node'\n",
         ).unwrap();
         let mut found = Vec::new();
-        add_toml_file(&mut found, "codex", "user", &path);
+        add_toml_file(&mut found, Provider::Codex, Scope::User, &path);
         assert_eq!(found.len(), 2);
         assert!(
             !found
@@ -1409,12 +1768,12 @@ mod tests {
                 .unwrap()
                 .enabled
         );
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn does_not_duplicate_home_configs_or_hide_a_server_named_servers() {
-        let root = std::env::temp_dir().join(format!("monocode-mcp-{}", rand::random::<u128>()));
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path().to_path_buf();
         let project = root.join("work/notes");
         std::fs::create_dir_all(root.join(".cursor")).unwrap();
         std::fs::create_dir_all(&project).unwrap();
@@ -1423,10 +1782,14 @@ mod tests {
             r#"{"mcpServers":{"servers":{"command":"npx"},"docs":{"command":"node"}}}"#,
         )
         .unwrap();
-        let found = discover(&root, &project, None, &root.join("desktop.json"), None);
+        let found = discover_in(&locations(
+            &root,
+            &project,
+            &root.join("desktop.json"),
+            &root.join(".config/opencode"),
+        ));
         assert_eq!(found.len(), 2);
-        assert!(found.iter().all(|server| server.scope == "user"));
+        assert!(found.iter().all(|server| server.scope == Scope::User));
         assert!(found.iter().any(|server| server.name == "servers"));
-        std::fs::remove_dir_all(root).unwrap();
     }
 }

@@ -1,15 +1,14 @@
+use crate::ui::AnchorSlot;
+use crate::ui::{icon, provider_icon};
 use crate::{
-    popover::{Anchor, AnchorSlot, Side, popover},
+    popover::{Anchor, Side, popover},
     theme::*,
 };
 use gpui::{
     App, Context, FocusHandle, FontWeight, KeyBinding, Role, Window, actions, div, prelude::*, px,
     rgb,
 };
-#[cfg(test)]
-use monocode_core::usage::{FetchError, Snapshot};
 use monocode_core::{provider::Kind, usage};
-use std::time::{Duration, Instant};
 
 mod resets;
 
@@ -24,21 +23,10 @@ pub(crate) fn bind(cx: &mut App) {
     ]);
 }
 
-use crate::accounts::{Cached as CachedUsage, Key};
-
-fn index(kind: Kind) -> usize {
-    match kind {
-        Kind::Codex => 0,
-        Kind::Claude => 1,
-        _ => {
-            2 + Kind::ALL
-                .iter()
-                .filter(|k| !matches!(k, Kind::Codex | Kind::Claude))
-                .position(|k| *k == kind)
-                .unwrap()
-        }
-    }
-}
+use crate::accounts::{
+    AccountEvent, AccountUiEvent, Cached as CachedUsage, Key, UsageWatch, WindowPresentation,
+    display_preferences,
+};
 
 /// Its own cached surface: clock ticks and probe completions don't rebuild chat.
 pub(crate) struct UsageFooter {
@@ -48,19 +36,22 @@ pub(crate) struct UsageFooter {
     session: Option<i64>,
     show_accounts: bool,
     confirm_reset: Option<String>,
-    _accounts_observation: Option<gpui::Subscription>,
-    _account_events: Option<gpui::Subscription>,
-    cache: [CachedUsage; Kind::ALL.len()],
+    _data_observation: Option<gpui::Subscription>,
+    _ui_observation: Option<gpui::Subscription>,
+    _data_events: Option<gpui::Subscription>,
+    _ui_events: Option<gpui::Subscription>,
+    _prefs_observation: gpui::Subscription,
+    _usage_watch: Option<UsageWatch>,
     anchor: AnchorSlot,
     trigger: FocusHandle,
     refresh_focus: FocusHandle,
     details: FocusHandle,
+    auth_focus: FocusHandle,
     previous_focus: Option<FocusHandle>,
     open: bool,
     /// UsageFooter's `footer` variant: the classic layout's bordered strip.
     classic: bool,
-    show_remaining: bool,
-    _clock: gpui::Task<()>,
+    last_show_remaining: bool,
 }
 impl UsageFooter {
     pub(crate) fn context(
@@ -77,105 +68,100 @@ impl UsageFooter {
         self.session = session;
         if self.key != key {
             self.kind = kind;
-            self.key = key;
+            self.key = key.clone();
             self.open = false;
-            self.show_accounts = false;
+            self.hide_accounts(cx);
             self.confirm_reset = None;
-            self.cache[index(kind)] = Default::default();
+            self._ui_observation = None;
+            if let Some(center) = crate::accounts::ui(cx) {
+                center.update(cx, |center, cx| center.clear_footer_auth(cx));
+            }
+            self._usage_watch = crate::accounts::get(cx)
+                .map(|data| data.update(cx, |data, cx| data.watch_key(key, cx)));
             self.refresh(false, cx);
             cx.notify();
         }
     }
     pub(crate) fn new(kind: Kind, cx: &mut Context<Self>) -> Self {
-        let clock = cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_secs(30))
-                    .await;
-                if this
-                    .update(cx, |this, cx| {
-                        this.refresh(false, cx);
-                        cx.notify();
+        let key = Key::new(kind, Default::default(), None);
+        let data_observation =
+            crate::accounts::get(cx).map(|data| cx.observe(&data, |_, _, cx| cx.notify()));
+        let usage_watch = crate::accounts::get(cx)
+            .map(|data| data.update(cx, |data, cx| data.watch_key(key.clone(), cx)));
+        let data_events = crate::accounts::get(cx).map(|data| {
+            cx.subscribe(&data, |_, _, event: &AccountEvent, cx| {
+                if matches!(event, AccountEvent::Select { .. }) {
+                    cx.spawn(async move |this, cx| {
+                        let _ = this.update_in(cx, |this, window, cx| this.dismiss(window, cx));
                     })
-                    .is_err()
-                {
-                    break;
+                    .detach();
                 }
-            }
-        });
-        let observation = crate::accounts::get(cx).map(|center| {
-            cx.observe(&center, |this, center, cx| {
-                if let Some(state) = center.read(cx).usage.get(&this.key).cloned() {
-                    this.cache[index(this.kind)] = state;
-                }
-                cx.notify();
             })
         });
+        let ui_events = crate::accounts::ui(cx).map(|center| {
+            cx.subscribe(&center, |_, _, event: &AccountUiEvent, cx| {
+                if matches!(event, AccountUiEvent::AuthStarted | AccountUiEvent::Manage) {
+                    cx.spawn(async move |this, cx| {
+                        let _ = this.update_in(cx, |this, window, cx| this.dismiss(window, cx));
+                    })
+                    .detach();
+                }
+            })
+        });
+        let last_show_remaining = display_preferences(cx).1;
+        let prefs_observation = cx.observe_global::<crate::settings::Preferences>(|this, cx| {
+            let remaining = display_preferences(cx).1;
+            if this.last_show_remaining != remaining {
+                this.last_show_remaining = remaining;
+                cx.notify();
+            }
+        });
+        cx.on_release(|this, cx| this.hide_accounts(cx)).detach();
         let mut this = Self {
-            _account_events: crate::accounts::get(cx).map(|center| {
-                cx.subscribe(
-                    &center,
-                    |_this, center, event: &crate::accounts::AccountEvent, cx| {
-                        let modal_auth =
-                            matches!(event, crate::accounts::AccountEvent::AuthStarted)
-                                && center.read(cx).has_modal_auth();
-                        if modal_auth
-                            || matches!(
-                                event,
-                                crate::accounts::AccountEvent::Select { .. }
-                                    | crate::accounts::AccountEvent::PickerDismiss
-                                    | crate::accounts::AccountEvent::Manage
-                            )
-                        {
-                            cx.spawn(async move |this, cx| {
-                                let _ =
-                                    this.update_in(cx, |this, window, cx| this.dismiss(window, cx));
-                            })
-                            .detach();
-                        }
-                    },
-                )
-            }),
             kind,
-            key: Key::new(kind, Default::default(), None),
+            key,
             project: String::new(),
             session: None,
             show_accounts: false,
             confirm_reset: None,
-            _accounts_observation: observation,
-            cache: Default::default(),
+            _data_observation: data_observation,
+            _ui_observation: None,
+            _data_events: data_events,
+            _ui_events: ui_events,
+            _prefs_observation: prefs_observation,
+            _usage_watch: usage_watch,
             anchor: AnchorSlot::default(),
             trigger: cx.focus_handle(),
             refresh_focus: cx.focus_handle(),
             details: cx.focus_handle(),
+            auth_focus: cx.focus_handle(),
             previous_focus: None,
             open: false,
             classic: false,
-            show_remaining: false,
-            _clock: clock,
+            last_show_remaining,
         };
         this.refresh(false, cx);
         this
     }
-    pub(crate) fn set_remaining(&mut self, remaining: bool, cx: &mut Context<Self>) {
-        if self.show_remaining != remaining {
-            self.show_remaining = remaining;
-            cx.notify();
+    fn hide_accounts(&mut self, cx: &mut App) {
+        if std::mem::take(&mut self.show_accounts)
+            && let Some(center) = crate::accounts::ui(cx)
+        {
+            center.update(cx, |center, cx| center.close_picker(cx));
         }
     }
-    fn display_percent(&self, used: f64) -> f64 {
-        if self.show_remaining {
-            100. - used
-        } else {
-            used
-        }
+    fn show_remaining(&self, cx: &App) -> bool {
+        display_preferences(cx).1
     }
-    fn percent_label(&self, used: f64) -> String {
-        format!(
-            "{:.0}% {}",
-            self.display_percent(used),
-            if self.show_remaining { "left" } else { "used" }
-        )
+    fn account_removed(&self, cx: &App) -> bool {
+        self.key.profile.id != monocode_core::accounts::DEFAULT
+            && crate::accounts::get(cx)
+                .is_some_and(|data| !data.read(cx).exists(self.kind, &self.key.profile.id))
+    }
+    fn cached_usage(&self, cx: &App) -> CachedUsage {
+        crate::accounts::get(cx)
+            .and_then(|data| data.read(cx).cached(&self.key).cloned())
+            .unwrap_or_default()
     }
     pub(crate) fn set_classic(&mut self, classic: bool, cx: &mut Context<Self>) {
         if self.classic != classic {
@@ -187,58 +173,20 @@ impl UsageFooter {
     pub(crate) fn provider(&mut self, kind: Kind, cx: &mut Context<Self>) {
         if self.kind != kind {
             self.kind = kind;
-            self.key = Key::new(kind, Default::default(), None);
+            let key = Key::new(kind, Default::default(), None);
+            self.key = key.clone();
             self.open = false;
+            self._usage_watch = crate::accounts::get(cx)
+                .map(|data| data.update(cx, |data, cx| data.watch_key(key, cx)));
             self.refresh(false, cx);
             cx.notify();
         }
     }
     fn refresh(&mut self, force: bool, cx: &mut Context<Self>) {
-        if let Some(center) = crate::accounts::get(cx) {
+        if let Some(data) = crate::accounts::get(cx) {
             let key = self.key.clone();
-            center.update(cx, |center, cx| center.refresh(key.clone(), force, cx));
-            if let Some(state) = center.read(cx).usage.get(&key).cloned() {
-                self.cache[index(self.kind)] = state;
-            }
-            cx.notify();
-            return;
+            data.update(cx, |data, cx| data.refresh(key, force, cx));
         }
-        if cfg!(test) {
-            return;
-        }
-        let slot = index(self.kind);
-        let state = &mut self.cache[slot];
-        let reset = state.snapshot.as_ref().is_some_and(|s| {
-            s.windows.iter().any(|w| {
-                w.resets_at
-                    .is_some_and(|at| at > s.updated_at && at <= usage::now_ms())
-            })
-        });
-        let interval = if reset { 300 } else { 900 };
-        if state.fetching
-            || (!force
-                && state
-                    .attempted
-                    .is_some_and(|at| at.elapsed() < Duration::from_secs(interval)))
-        {
-            return;
-        }
-        state.fetching = true;
-        state.attempted = Some(Instant::now());
-        let kind = self.kind;
-        let work = cx
-            .background_executor()
-            .spawn(async move { usage::fetch(kind) });
-        cx.spawn(async move |this, cx| {
-            let result = work.await;
-            let _ = this.update(cx, |this, cx| {
-                // Store by the requested provider, even if the user changed tabs.
-                this.cache[slot].complete(result);
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
     }
     #[cfg(test)]
     pub(crate) fn kind(&self) -> Kind {
@@ -250,20 +198,18 @@ impl UsageFooter {
         } else {
             self.previous_focus = window.focused(cx).filter(|f| *f != self.trigger);
             self.open = true;
-            self.show_accounts = false;
-            if let Some(center) = crate::accounts::get(cx) {
+            self.hide_accounts(cx);
+            self._ui_observation =
+                crate::accounts::ui(cx).map(|ui| cx.observe(&ui, |_, _, cx| cx.notify()));
+            if let Some(center) = crate::accounts::ui(cx) {
+                center.update(cx, |center, _| center.hide_emails());
+            }
+            if let Some(data) = crate::accounts::get(cx) {
                 let kind = self.kind;
                 let key = self.key.clone();
-                center.update(cx, |center, cx| {
-                    if center
-                        .reset_actions
-                        .get(&key)
-                        .is_some_and(|a| !a.applying() && a.row.is_none())
-                    {
-                        center.reset_actions.remove(&key);
-                    }
-                    center.hide_emails();
-                    center.load_provider(kind, false, cx);
+                data.update(cx, |data, cx| {
+                    data.clear_stale_reset_action(&key);
+                    data.load_provider(kind, false, cx);
                 });
             }
             window.focus(&self.details, cx);
@@ -275,37 +221,36 @@ impl UsageFooter {
             return;
         }
         self.open = false;
+        self.hide_accounts(cx);
         self.confirm_reset = None;
+        self._ui_observation = None;
+        if let Some(center) = crate::accounts::ui(cx) {
+            center.update(cx, |center, cx| center.clear_footer_auth(cx));
+        }
         window.focus(self.previous_focus.as_ref().unwrap_or(&self.trigger), cx);
         cx.notify();
     }
     fn login_view(&self, cx: &App) -> bool {
-        let state = &self.cache[index(self.kind)];
+        if self.account_removed(cx) {
+            return false;
+        }
+        let state = self.cached_usage(cx);
         monocode_core::accounts::login_arguments(
             self.kind,
             monocode_core::accounts::AuthAction::SignIn,
         )
         .is_some()
             && state.snapshot.as_ref().is_none_or(|s| s.windows.is_empty())
-            && (state.error.as_ref().is_some_and(|e| e.unavailable)
-                || crate::accounts::get(cx).is_some_and(|center| {
-                    center
-                        .read(cx)
-                        .has_footer_auth(self.kind, &self.key.profile.id)
+            && (state.error.as_ref().is_some_and(|e| e.auth_required)
+                || crate::accounts::ui(cx).is_some_and(|ui| {
+                    ui.read(cx)
+                        .has_footer_auth(self.kind, &self.key.profile.id, cx)
                 }))
     }
-    /// React's AccountSwitchRow, above the sign-in panel.
+    /// The account switch row, above the sign-in panel.
     fn account_row(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let label = crate::accounts::get(cx)
-            .and_then(|center| {
-                center
-                    .read(cx)
-                    .book
-                    .list(self.kind)
-                    .into_iter()
-                    .find(|a| a.id == self.key.profile.id)
-            })
-            .map(|a| a.label)
+            .and_then(|data| data.read(cx).account_label(self.kind, &self.key.profile.id))
             .unwrap_or_else(|| "Removed account".into());
         div()
             .id("usage-switch-account")
@@ -336,25 +281,31 @@ impl UsageFooter {
     }
     fn details(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         if self.show_accounts
-            && let Some(center) = crate::accounts::get(cx)
+            && let Some(center) = crate::accounts::ui(cx)
         {
             let kind = self.kind;
             let selected = self.key.profile.id.clone();
             let project = self.project.clone();
             let session = self.session;
-            let weak = cx.weak_entity();
+            let weak_back = cx.weak_entity();
+            let weak_dismiss = cx.weak_entity();
             let picker = center.update(cx, |center, cx| {
                 center.picker(
-                    kind,
-                    &selected,
-                    &project,
-                    session,
+                    crate::accounts::ui::PickerTarget {
+                        kind,
+                        selected: &selected,
+                        project: &project,
+                        session,
+                    },
                     move |window, cx| {
-                        let _ = weak.update(cx, |this, cx| {
-                            this.show_accounts = false;
+                        let _ = weak_back.update(cx, |this, cx| {
+                            this.hide_accounts(cx);
                             window.focus(&this.details, cx);
                             cx.notify();
                         });
+                    },
+                    move |window, cx| {
+                        let _ = weak_dismiss.update(cx, |this, cx| this.dismiss(window, cx));
                     },
                     cx,
                 )
@@ -373,10 +324,10 @@ impl UsageFooter {
         }
 
         if self.login_view(cx)
-            && let Some(center) = crate::accounts::get(cx)
+            && let Some(center) = crate::accounts::ui(cx)
         {
             let panel = center.update(cx, |center, cx| {
-                center.footer_auth_panel(self.kind, &self.key.profile.id, cx)
+                center.footer_auth_panel(self.kind, &self.key.profile.id, &self.auth_focus, cx)
             });
             return div()
                 .id("usage-details-content")
@@ -395,8 +346,10 @@ impl UsageFooter {
                 .child(panel)
                 .into_any_element();
         }
-        let state = &self.cache[index(self.kind)];
-        let now = usage::now_ms();
+        let removed = self.account_removed(cx);
+        let state = self.cached_usage(cx);
+        let show_remaining = self.show_remaining(cx);
+        let now = monocode_core::time::now_ms() as i64;
         let updated = match &state.snapshot {
             Some(snapshot) if snapshot.updated_at > 0 => {
                 match (now - snapshot.updated_at).max(0) / 60_000 {
@@ -484,7 +437,7 @@ impl UsageFooter {
                     }),
             )
             .when(
-                state.error.is_some() && (has_windows || self.has_banked_resets()),
+                state.error.is_some() && (has_windows || self.has_banked_resets(cx)),
                 |d| {
                     d.child(
                         div()
@@ -492,16 +445,17 @@ impl UsageFooter {
                             .rounded_lg()
                             .px(px(10.))
                             .py_2()
-                            .bg(gpui::rgba(0xfbbf241a))
+                            .bg(crate::ui::warning(0.1))
                             .text_size(px(10.))
                             .line_height(px(16.))
-                            .text_color(rgb(0xfcd34d))
+                            .text_color(rgb(crate::ui::WARNING_TEXT))
                             .child("Couldn’t refresh. Showing the last available snapshot."),
                     )
                 },
             )
-            .when(!has_windows && !self.has_banked_resets(), |d| {
-                let loading = state.fetching || (state.snapshot.is_none() && state.error.is_none());
+            .when(!has_windows && !self.has_banked_resets(cx), |d| {
+                let loading = !removed
+                    && (state.fetching || (state.snapshot.is_none() && state.error.is_none()));
                 d.child(
                     div()
                         .rounded_lg()
@@ -517,24 +471,36 @@ impl UsageFooter {
                             div()
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(content(0.65))
-                                .child(if loading {
+                                .child(if removed {
+                                    "Account removed"
+                                } else if loading {
                                     "Loading usage…"
-                                } else if state.error.as_ref().is_some_and(|e| e.unavailable) {
+                                } else if state.error.as_ref().is_some_and(|e| e.auth_required) {
                                     "Not connected"
                                 } else {
                                     "Usage unavailable"
                                 }),
                         )
-                        .children(state.error.as_ref().map(|error| {
-                            div()
-                                .mt_1()
-                                .max_w(px(240.))
-                                .text_center()
-                                .text_size(px(10.))
-                                .line_height(px(16.))
-                                .text_color(content(0.4))
-                                .child(error.message.clone())
-                        })),
+                        .children(
+                            if removed {
+                                Some(
+                                    "This account was removed. Switch accounts to continue."
+                                        .to_owned(),
+                                )
+                            } else {
+                                state.error.as_ref().map(|error| error.message.clone())
+                            }
+                            .map(|message| {
+                                div()
+                                    .mt_1()
+                                    .max_w(px(240.))
+                                    .text_center()
+                                    .text_size(px(10.))
+                                    .line_height(px(16.))
+                                    .text_color(content(0.4))
+                                    .child(message)
+                            }),
+                        ),
                 )
             })
             .child(
@@ -542,7 +508,7 @@ impl UsageFooter {
                     .flex()
                     .flex_col()
                     .gap(px(6.))
-                    .children(windows.map(|w| self.window_card(w, now))),
+                    .children(windows.map(|w| self.window_card(w, now, show_remaining))),
             )
             .children(
                 state
@@ -584,18 +550,9 @@ impl UsageFooter {
     fn account_line(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let kind = self.kind;
         let id = self.key.profile.id.clone();
-        let center = crate::accounts::get(cx);
-        let label = center
-            .as_ref()
-            .and_then(|center| {
-                center
-                    .read(cx)
-                    .book
-                    .list(kind)
-                    .into_iter()
-                    .find(|a| a.id == id)
-            })
-            .map(|a| a.label)
+        let center = crate::accounts::ui(cx);
+        let label = crate::accounts::get(cx)
+            .and_then(|data| data.read(cx).account_label(kind, &id))
             .unwrap_or_else(|| "Removed account".into());
         let subtitle = center
             .and_then(|center| center.update(cx, |center, cx| center.subtitle(kind, &id, cx)));
@@ -631,7 +588,7 @@ impl UsageFooter {
     fn open_accounts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.confirm_reset = None;
         self.show_accounts = true;
-        if let Some(center) = crate::accounts::get(cx) {
+        if let Some(center) = crate::accounts::ui(cx) {
             center.update(cx, |center, cx| {
                 center.open_picker(
                     self.kind,
@@ -645,15 +602,8 @@ impl UsageFooter {
         }
         cx.notify();
     }
-    fn window_card(&self, w: &usage::Window, now: i64) -> gpui::Div {
-        let used = w.used_percent.clamp(0., 100.);
-        let shown = self.display_percent(used);
-        let label = match w.minutes {
-            1_440 => "Daily limit",
-            10_080 => "Weekly limit",
-            43_200 => "Monthly limit",
-            _ => "5-hour limit",
-        };
+    fn window_card(&self, w: &usage::Window, now: i64, show_remaining: bool) -> gpui::Div {
+        let presentation = WindowPresentation::new(w, now, show_remaining);
         div()
             .rounded_lg()
             .bg(content(0.045))
@@ -671,20 +621,13 @@ impl UsageFooter {
                         div()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(content(0.65))
-                            .child(label),
+                            .child(w.title()),
                     )
                     .child(
                         div()
                             .flex_shrink_0()
                             .font_weight(FontWeight::MEDIUM)
-                            .child(format!(
-                                "{shown:.0}% {}",
-                                if self.show_remaining {
-                                    "remaining"
-                                } else {
-                                    "used"
-                                }
-                            )),
+                            .child(presentation.long_label()),
                     ),
             )
             .child(
@@ -698,9 +641,9 @@ impl UsageFooter {
                     .child(
                         div()
                             .h_full()
-                            .w(gpui::relative(shown as f32 / 100.))
+                            .w(gpui::relative(presentation.fraction()))
                             .rounded_full()
-                            .bg(usage_color(used)),
+                            .bg(usage_color(presentation.used)),
                     ),
             )
             .child(
@@ -714,29 +657,24 @@ impl UsageFooter {
                     .text_color(content(0.4))
                     .child(format!(
                         "{:.0}% {}",
-                        100. - shown,
-                        if self.show_remaining {
-                            "used"
-                        } else {
-                            "remaining"
-                        }
+                        100. - presentation.shown,
+                        if show_remaining { "used" } else { "remaining" }
                     ))
                     .child(div().truncate().child(w.reset_label(now))),
             )
     }
     fn suggestion(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
-        let center = crate::accounts::get(cx)?;
-        let account = center
-            .read(cx)
-            .suggestion(self.kind, &self.key.profile.id)?;
+        let data = crate::accounts::get(cx)?;
+        let account = data.read(cx).suggestion(self.kind, &self.key.profile.id)?;
         let kind = self.kind;
         let project = self.project.clone();
         let session = self.session;
-        let (status, exhausted) = {
-            let center = center.read(cx);
+        let (status, exhausted, working) = {
+            let data = data.read(cx);
             (
-                center.status(kind, &account.id),
-                center.status(kind, &self.key.profile.id).tone == crate::accounts::Tone::Exhausted,
+                data.status(kind, &account.id),
+                data.status(kind, &self.key.profile.id).tone == crate::accounts::Tone::Exhausted,
+                data.working(),
             )
         };
         Some(
@@ -789,10 +727,10 @@ impl UsageFooter {
                         ),
                 )
                 .child(
-                    crate::settings::widgets::primary_button(
+                    crate::ui::primary_button(
                         "switch-suggested-account",
                         "Switch account",
-                        false,
+                        working,
                     )
                     .h_7()
                     .flex_shrink_0()
@@ -800,11 +738,13 @@ impl UsageFooter {
                     .rounded_md()
                     .text_size(px(11.))
                     .child("Switch")
-                    .on_click(cx.listener(move |_, _, _, cx| {
-                        center.update(cx, |center, cx| {
-                            center.choose(kind, account.id.clone(), project.clone(), session, cx)
-                        });
-                    })),
+                    .when(!working, |d| {
+                        d.on_click(cx.listener(move |_, _, _, cx| {
+                            data.update(cx, |data, cx| {
+                                data.choose(kind, account.id.clone(), project.clone(), session, cx)
+                            });
+                        }))
+                    }),
                 )
                 .into_any_element(),
         )
@@ -813,51 +753,59 @@ impl UsageFooter {
 use crate::accounts::ui::bar_color as usage_color;
 impl Render for UsageFooter {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let state = &self.cache[index(self.kind)];
-        let now = usage::now_ms();
-        let label = if let Some(snapshot) = &state.snapshot {
+        let removed = self.account_removed(cx);
+        let state = self.cached_usage(cx);
+        let show_remaining = self.show_remaining(cx);
+        let now = monocode_core::time::now_ms() as i64;
+        let label = if removed {
+            "account removed".into()
+        } else if let Some(snapshot) = &state.snapshot {
             snapshot
                 .windows
                 .iter()
                 .map(|w| {
-                    format!(
-                        "{:.0}% {}",
-                        self.display_percent(w.used_percent),
-                        w.countdown(now)
-                    )
+                    let presentation = WindowPresentation::new(w, now, show_remaining);
+                    format!("{:.0}% {}", presentation.shown, w.countdown(now))
                 })
                 .collect::<Vec<_>>()
                 .join(" · ")
         } else if state.fetching || state.error.is_none() {
             "···".into()
-        } else if state.error.as_ref().is_some_and(|e| e.unavailable) {
+        } else if state.error.as_ref().is_some_and(|e| e.auth_required) {
             "not connected".into()
         } else {
             "usage unavailable".into()
         };
-        let description = state
-            .snapshot
-            .as_ref()
-            .map(|s| {
-                s.windows
-                    .iter()
-                    .map(|w| {
-                        format!(
-                            "{} · {}",
-                            self.percent_label(w.used_percent),
-                            w.reset_label(now)
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join(" · ")
+        let description = if removed {
+            "This account was removed. Switch accounts to continue.".into()
+        } else {
+            state
+                .snapshot
+                .as_ref()
+                .map(|s| {
+                    s.windows
+                        .iter()
+                        .map(|w| {
+                            let presentation = WindowPresentation::new(w, now, show_remaining);
+                            format!("{} · {}", presentation.short_label(), w.reset_label(now))
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" · ")
+                })
+                .or_else(|| state.error.as_ref().map(|e| e.message.clone()))
+                .unwrap_or_else(|| "Loading usage".into())
+        };
+        let fetching = !removed && state.fetching;
+        let tightest = (!removed)
+            .then(|| {
+                state.snapshot.as_ref().and_then(|s| {
+                    s.windows
+                        .iter()
+                        .map(|w| w.effective_used_percent(now))
+                        .reduce(f64::max)
+                })
             })
-            .or_else(|| state.error.as_ref().map(|e| e.message.clone()))
-            .unwrap_or_else(|| "Loading usage".into());
-        let fetching = state.fetching;
-        let tightest = state
-            .snapshot
-            .as_ref()
-            .and_then(|s| s.windows.iter().map(|w| w.used_percent).reduce(f64::max));
+            .flatten();
         let weak = cx.weak_entity();
         let classic = self.classic;
         div()
@@ -899,7 +847,8 @@ impl Render for UsageFooter {
                     .hover(|s| s.bg(content(0.1)).text_color(content(1.)))
                     .child(self.anchor.probe())
                     .child(provider_icon(self.kind.id(), 12.))
-                    .when_some(tightest, |d, percent| {
+                    .when_some(tightest, |d, used| {
+                        let presentation = WindowPresentation::from_used(used, show_remaining);
                         d.child(
                             div()
                                 .w(px(32.))
@@ -910,9 +859,9 @@ impl Render for UsageFooter {
                                 .child(
                                     div()
                                         .h_full()
-                                        .w(gpui::relative(percent as f32 / 100.))
+                                        .w(gpui::relative(presentation.fraction()))
                                         .rounded_full()
-                                        .bg(usage_color(percent)),
+                                        .bg(usage_color(presentation.used)),
                                 ),
                         )
                     })
@@ -972,28 +921,44 @@ impl Render for UsageFooter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use monocode_core::usage::Snapshot;
+    use std::{path::Path, sync::Arc};
+
     #[gpui::test]
     fn details_open_with_keyboard_escape_restores_focus_and_provider_caches_stay_separate(
         cx: &mut gpui::TestAppContext,
     ) {
-        cx.update(bind);
+        let store = crate::store::Database::new(
+            monocode_core::store::Store::open(Path::new(":memory:")).unwrap(),
+        );
+        cx.update(|cx| {
+            bind(cx);
+            crate::accounts::install(store, cx);
+        });
+        let data = cx.update(|cx| crate::accounts::get(cx).unwrap());
         let window = cx.update(|cx| {
             cx.open_window(Default::default(), |_, cx| {
                 cx.new(|cx| UsageFooter::new(Kind::Codex, cx))
             })
             .unwrap()
         });
-        window
-            .update(cx, |footer, w, cx| {
-                footer.cache[0].complete(Ok(Snapshot {
-                    windows: vec![usage::Window {
+        data.update(cx, |data, cx| {
+            data.set_usage_entry(
+                Key::new(Kind::Codex, Default::default(), None),
+                Snapshot {
+                    windows: vec![monocode_core::usage::Window {
                         used_percent: 28.,
                         minutes: 300,
                         resets_at: None,
                     }],
-                    updated_at: usage::now_ms(),
+                    updated_at: monocode_core::time::now_ms() as i64,
                     ..Default::default()
-                }));
+                },
+                cx,
+            );
+        });
+        window
+            .update(cx, |footer, w, cx| {
                 w.focus(&footer.trigger, cx);
             })
             .unwrap();
@@ -1014,45 +979,261 @@ mod tests {
                 assert!(!footer.open);
                 assert!(footer.trigger.is_focused(w));
                 footer.provider(Kind::Claude, cx);
-                assert!(footer.cache[index(footer.kind)].snapshot.is_none());
-                // A late Codex response belongs to Codex, while Claude stays in view.
-                footer.cache[0].complete(Ok(Snapshot {
-                    windows: vec![usage::Window {
+                assert!(footer.cached_usage(cx).snapshot.is_none());
+            })
+            .unwrap();
+        // A late Codex response belongs to Codex, while Claude stays in view.
+        data.update(cx, |data, cx| {
+            data.set_usage_entry(
+                Key::new(Kind::Codex, Default::default(), None),
+                Snapshot {
+                    windows: vec![monocode_core::usage::Window {
                         used_percent: 42.,
                         minutes: 300,
                         resets_at: None,
                     }],
-                    updated_at: usage::now_ms(),
+                    updated_at: monocode_core::time::now_ms() as i64,
                     ..Default::default()
-                }));
-                assert!(footer.cache[index(footer.kind)].snapshot.is_none());
+                },
+                cx,
+            );
+        });
+        window
+            .update(cx, |footer, _, cx| {
+                assert!(footer.cached_usage(cx).snapshot.is_none());
                 footer.provider(Kind::Codex, cx);
                 assert_eq!(
-                    footer.cache[0].snapshot.as_ref().unwrap().windows[0].used_percent,
+                    footer.cached_usage(cx).snapshot.as_ref().unwrap().windows[0].used_percent,
                     42.
                 );
             })
             .unwrap();
     }
-    #[test]
-    fn failed_refresh_keeps_snapshot_but_sign_out_clears_it() {
-        let mut state = CachedUsage {
-            snapshot: Some(Snapshot::default()),
-            fetching: true,
-            ..Default::default()
-        };
-        state.complete(Err(FetchError {
-            message: "Offline".into(),
-            unavailable: false,
-        }));
-        assert!(state.snapshot.is_some());
-        assert!(!state.fetching);
-        state.complete(Err(FetchError {
-            message: "Signed out".into(),
-            unavailable: true,
-        }));
-        assert!(state.snapshot.is_none());
-        state.complete(Ok(Snapshot::default()));
-        assert!(state.error.is_none());
+
+    #[gpui::test]
+    fn picker_dismiss_and_manage_events_close_the_usage_popover(cx: &mut gpui::TestAppContext) {
+        let store = crate::store::Database::new(
+            monocode_core::store::Store::open(Path::new(":memory:")).unwrap(),
+        );
+        cx.update(|cx| {
+            bind(cx);
+            crate::accounts::install(store, cx);
+        });
+        let ui = cx.update(|cx| crate::accounts::ui(cx).unwrap());
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|cx| UsageFooter::new(Kind::Codex, cx))
+            })
+            .unwrap()
+        });
+        window
+            .update(cx, |footer, window, cx| {
+                footer.toggle(window, cx);
+                footer.open_accounts(window, cx);
+                assert!(footer.open);
+                assert!(footer.show_accounts);
+            })
+            .unwrap();
+        assert!(ui.read_with(cx, |ui, cx| ui.modal_open(cx)));
+        cx.refresh().unwrap();
+        cx.simulate_keystrokes(window.into(), "escape");
+        cx.run_until_parked();
+        assert!(
+            !ui.read_with(cx, |ui, cx| ui.modal_open(cx)),
+            "dismissing the popover closes the picker"
+        );
+        window
+            .update(cx, |footer, window, cx| {
+                assert!(!footer.open);
+                footer.toggle(window, cx);
+                footer.open_accounts(window, cx);
+                assert!(footer.open);
+            })
+            .unwrap();
+        ui.update(cx, |_, cx| {
+            cx.emit(AccountUiEvent::Manage);
+        });
+        cx.run_until_parked();
+        window
+            .update(cx, |footer, _, _| {
+                assert!(!footer.open);
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn providers_without_usage_source_do_not_trigger_login_panel_and_removed_accounts_do_not_spin(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let store = crate::store::Database::new(
+            monocode_core::store::Store::open(Path::new(":memory:")).unwrap(),
+        );
+        cx.update(|cx| {
+            bind(cx);
+            crate::accounts::install(store, cx);
+        });
+        let data = cx.update(|cx| crate::accounts::get(cx).unwrap());
+        data.update(cx, |data, _| {
+            data.set_usage_fetcher(Arc::new(|kind, profile, _| {
+                monocode_core::usage::fetch_for(kind, profile, None)
+            }));
+        });
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|cx| UsageFooter::new(Kind::Cursor, cx))
+            })
+            .unwrap()
+        });
+        cx.run_until_parked();
+        window
+            .update(cx, |footer, _, cx| {
+                assert!(
+                    !footer.login_view(cx),
+                    "Cursor has no usage API and must not show Authentication required"
+                );
+            })
+            .unwrap();
+
+        // A removed non-default account must report removed instead of loading/login.
+        let added = data.update(cx, |data, _| data.add_test_account(Kind::Codex, "Work"));
+        window
+            .update(cx, |footer, _, cx| {
+                let profile = data.read(cx).profile(&added.id);
+                footer.context(Kind::Codex, profile, None, "/p".into(), None, cx);
+                assert!(!footer.account_removed(cx));
+            })
+            .unwrap();
+        data.update(cx, |data, cx| {
+            data.replace_book_for_test(monocode_core::accounts::Book::default(), cx);
+        });
+        window
+            .update(cx, |footer, _, cx| {
+                assert!(footer.account_removed(cx));
+                assert!(!footer.login_view(cx));
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn typing_account_name_does_not_notify_closed_footer_or_account_data(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let store = crate::store::Database::new(
+            monocode_core::store::Store::open(Path::new(":memory:")).unwrap(),
+        );
+        cx.update(|cx| {
+            bind(cx);
+            crate::accounts::install(store, cx);
+        });
+        let data = cx.update(|cx| crate::accounts::get(cx).unwrap());
+        let ui = cx.update(|cx| crate::accounts::ui(cx).unwrap());
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|cx| UsageFooter::new(Kind::Codex, cx))
+            })
+            .unwrap()
+        });
+        let footer = window.entity(cx).unwrap();
+        let data_notifies = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let footer_notifies = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let d_count = data_notifies.clone();
+        let f_count = footer_notifies.clone();
+        cx.update(|cx| {
+            cx.observe(&data, move |_, _| {
+                d_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            })
+            .detach();
+            cx.observe(&footer, move |_, _| {
+                f_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            })
+            .detach();
+        });
+        window
+            .update(cx, |_, window, cx| {
+                ui.update(cx, |ui, cx| {
+                    ui.start_edit(Kind::Codex, None, false, window, cx);
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let d_before = data_notifies.load(std::sync::atomic::Ordering::SeqCst);
+        let f_before = footer_notifies.load(std::sync::atomic::Ordering::SeqCst);
+        ui.update(cx, |ui, cx| {
+            ui.set_editor_text_for_test("Work", cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            data_notifies.load(std::sync::atomic::Ordering::SeqCst),
+            d_before,
+            "typing account name must not notify AccountData"
+        );
+        assert_eq!(
+            footer_notifies.load(std::sync::atomic::Ordering::SeqCst),
+            f_before,
+            "typing account name in Settings must not notify closed UsageFooter"
+        );
+    }
+
+    #[gpui::test]
+    fn remaining_mode_and_expired_windows_render_consistently(cx: &mut gpui::TestAppContext) {
+        let store = crate::store::Database::new(
+            monocode_core::store::Store::open(Path::new(":memory:")).unwrap(),
+        );
+        cx.update(|cx| {
+            bind(cx);
+            let mut prefs = crate::settings::Preferences::default();
+            prefs.show_remaining_usage = true;
+            cx.set_global(prefs);
+            crate::accounts::install(store, cx);
+        });
+        let data = cx.update(|cx| crate::accounts::get(cx).unwrap());
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|cx| UsageFooter::new(Kind::Codex, cx))
+            })
+            .unwrap()
+        });
+        let now = monocode_core::time::now_ms() as i64;
+        data.update(cx, |data, cx| {
+            data.set_usage_entry(
+                Key::new(Kind::Codex, Default::default(), None),
+                Snapshot {
+                    windows: vec![
+                        monocode_core::usage::Window {
+                            used_percent: 95.,
+                            minutes: 300,
+                            resets_at: Some(now - 1_000),
+                        },
+                        monocode_core::usage::Window {
+                            used_percent: 80.,
+                            minutes: 10_080,
+                            resets_at: Some(now + 600_000),
+                        },
+                    ],
+                    updated_at: now,
+                    ..Default::default()
+                },
+                cx,
+            );
+        });
+        window
+            .update(cx, |footer, window, cx| {
+                footer.toggle(window, cx);
+            })
+            .unwrap();
+        cx.refresh().unwrap();
+        window
+            .update(cx, |footer, _, cx| {
+                assert!(footer.show_remaining(cx));
+                let snap = footer.cached_usage(cx).snapshot.unwrap();
+                let expired = WindowPresentation::new(&snap.windows[0], now, true);
+                let active = WindowPresentation::new(&snap.windows[1], now, true);
+                assert_eq!(expired.used, 0.);
+                assert_eq!(expired.shown, 100.);
+                assert_eq!(active.used, 80.);
+                assert_eq!(active.shown, 20.);
+                assert_eq!(active.short_label(), "20% left");
+            })
+            .unwrap();
     }
 }

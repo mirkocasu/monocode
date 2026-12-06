@@ -24,7 +24,7 @@ fn model() -> Model {
 
 #[test]
 fn operator_launch_applies_validated_overrides_without_transferring_app_access() {
-    let mut inherited = Settings {
+    let inherited = Settings {
         model: Some("test-model".into()),
         effort: Some("low".into()),
         operator: true,
@@ -34,9 +34,6 @@ fn operator_launch_applies_validated_overrides_without_transferring_app_access()
         worktree_cwd: Some("/existing".into()),
         ..Default::default()
     };
-    inherited
-        .environment
-        .insert("MONOCODE_APP_TOKEN".into(), "private".into());
     let input = json!({"prompt":"Review","model":"test-model","runtimeMode":"read-only","effort":"high","modelSettings":{"fast":"true","custom":"b","serviceTier":"fast"}});
     let settings = launch_settings(&input, "codex", inherited, Kind::Codex, &[model()]).unwrap();
     assert_eq!(settings.access, AccessMode::ReadOnly);
@@ -47,7 +44,6 @@ fn operator_launch_applies_validated_overrides_without_transferring_app_access()
     assert_eq!(settings.worktree_cwd.as_deref(), Some("/existing"));
     assert!(!settings.operator && !settings.orchestrator && !settings.plan);
     assert!(!settings.operator_enabled);
-    assert!(settings.environment.is_empty());
     for bad in [
         json!({"model":"unknown"}),
         json!({"modelSettings":{"custom":"invalid"}}),
@@ -68,19 +64,80 @@ fn operator_launch_applies_validated_overrides_without_transferring_app_access()
 }
 
 #[test]
+fn a_child_session_inherits_only_the_named_choices_of_its_caller() {
+    use crate::agent::{Handoff, ProviderSwitch};
+    // Every field is spelled out, so a field added to `Settings` cannot be
+    // forgotten here: the child must not get it unless `inherited` names it.
+    let caller = Settings {
+        account: crate::accounts::Profile {
+            id: "work".into(),
+            ..Default::default()
+        },
+        usage_limit: Some(Default::default()),
+        revision: 4,
+        model: Some("test-model".into()),
+        effort: Some("low".into()),
+        access: AccessMode::Auto,
+        fast: true,
+        service_tier: Some("fast".into()),
+        thinking: Some(true),
+        model_settings: HashMap::from([("custom".into(), "a".into())]),
+        plan: true,
+        operator: true,
+        operator_enabled: true,
+        orchestrator: true,
+        new_worktree: true,
+        worktree_base: Some("main".into()),
+        worktree_cwd: Some("/existing".into()),
+        worktree_removed: true,
+        handoff: Some(Handoff {
+            from: "claude".into(),
+            brief: "carry on".into(),
+        }),
+        pending_provider_switch: Some(ProviderSwitch::default()),
+    };
+    let child = launch_settings(
+        &json!({"prompt":"Review"}),
+        "codex",
+        caller,
+        Kind::Codex,
+        &[model()],
+    )
+    .unwrap();
+    let kept = serde_json::to_value(&child).unwrap();
+    let defaults = serde_json::to_value(Settings::default()).unwrap();
+    let mut inherited: Vec<_> = kept
+        .as_object()
+        .unwrap()
+        .iter()
+        .filter(|(key, value)| defaults[key.as_str()] != **value)
+        .map(|(key, _)| key.as_str())
+        .collect();
+    inherited.sort_unstable();
+    assert_eq!(
+        inherited,
+        [
+            "access",
+            "account",
+            "effort",
+            "fast",
+            "model",
+            "model_settings",
+            "revision",
+            "service_tier",
+            "thinking",
+            "worktree_base",
+            "worktree_cwd"
+        ]
+    );
+}
+
+#[test]
 fn operator_thread_access_survives_reopen_without_enabling_other_sessions() {
     let dir = tempfile::tempdir().unwrap();
-    for shared in [false, true] {
-        let path = dir
-            .path()
-            .join(if shared { "shared.db" } else { "native.db" });
-        let open = || {
-            if shared {
-                Store::open_monocode(&path).unwrap()
-            } else {
-                Store::open(&path).unwrap()
-            }
-        };
+    {
+        let path = dir.path().join("monocode.db");
+        let open = || Store::open(&path).unwrap();
         let store = open();
         let caller = store.create("codex", "/project").unwrap();
         let other = store.create("codex", "/project").unwrap();
@@ -176,7 +233,7 @@ fn conversation_pages_keep_source_cursors_prose_boundaries_and_character_caps() 
 
 #[test]
 fn operator_notes_support_desktop_ids_partial_updates_empty_bodies_and_pagination() {
-    let store = Store::open_monocode(Path::new(":memory:")).unwrap();
+    let store = Store::open(Path::new(":memory:")).unwrap();
     let caller = store.create("codex", "/project").unwrap();
     let original = store
         .upsert_note(&NoteUpsert {
@@ -279,17 +336,9 @@ fn operator_notes_support_desktop_ids_partial_updates_empty_bodies_and_paginatio
 #[test]
 fn launch_identity_and_unsent_prompt_survive_reopen_without_duplicate_sessions() {
     let dir = tempfile::tempdir().unwrap();
-    for shared in [false, true] {
-        let path = dir
-            .path()
-            .join(if shared { "shared.db" } else { "legacy.db" });
-        let open = || {
-            if shared {
-                Store::open_monocode(&path).unwrap()
-            } else {
-                Store::open(&path).unwrap()
-            }
-        };
+    {
+        let path = dir.path().join("monocode.db");
+        let open = || Store::open(&path).unwrap();
         let store = open();
         let caller = store.create("codex", "/project").unwrap();
         let (child, fresh) = store
@@ -334,4 +383,91 @@ fn launch_identity_and_unsent_prompt_survive_reopen_without_duplicate_sessions()
             )
             .unwrap();
     }
+}
+
+mod starting {
+    use super::*;
+    use std::sync::Mutex;
+
+    fn start<'a>(
+        input: &'a Value,
+        project: &'a str,
+        caller: i64,
+        request: &'a str,
+        link_caller: bool,
+    ) -> Start<'a> {
+        Start {
+            input,
+            prompt: "Review the diff",
+            project,
+            kind: Kind::Codex,
+            source_provider: "codex",
+            settings: Settings::default(),
+            caller,
+            request,
+            fingerprint: "fingerprint",
+            link_caller,
+        }
+    }
+
+    fn store() -> (Mutex<Store>, i64) {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let caller = store.create("codex", "/project").unwrap().id;
+        (Mutex::new(store), caller)
+    }
+
+    #[test]
+    fn a_title_over_the_limit_is_refused_before_a_session_exists() {
+        let (store, caller) = store();
+        let input = json!({"prompt":"x","title":"t".repeat(161)});
+        let error = start_session(&store, start(&input, "/project", caller, "r1", false))
+            .err()
+            .unwrap();
+        assert!(error.contains("title"), "{error}");
+        assert_eq!(store.lock().unwrap().sessions().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_failed_checkout_deletes_the_session_it_created() {
+        let (store, caller) = store();
+        let project = tempfile::tempdir().unwrap();
+        let project = project.path().to_str().unwrap();
+        let input = json!({"prompt":"x","workspaceMode":"worktree"});
+        assert!(
+            start_session(&store, start(&input, project, caller, "r2", true)).is_err(),
+            "a folder that is not a git repository has no worktree to create"
+        );
+        assert_eq!(store.lock().unwrap().sessions().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_retried_request_finds_the_session_it_started() {
+        let (store, caller) = store();
+        let input = json!({"prompt":"x","title":"Review"});
+        let first = start_session(&store, start(&input, "/project", caller, "r3", true)).unwrap();
+        assert!(first.fresh);
+        assert_eq!(first.summary.title, "Review");
+        assert!(first.summary.has_messages);
+        let again = start_session(&store, start(&input, "/project", caller, "r3", true)).unwrap();
+        assert!(!again.fresh);
+        assert_eq!(again.summary.id, first.summary.id);
+        assert_eq!(store.lock().unwrap().sessions().unwrap().len(), 2);
+    }
+}
+
+#[test]
+fn the_operator_prompt_and_validator_offer_the_same_actions() {
+    let prompt = operator_instructions("monocode");
+    for spec in &crate::mono::api::ACTIONS {
+        assert_eq!(
+            prompt.contains(&format!("{} ", spec.name))
+                || prompt.contains(&format!("/ {}", spec.name)),
+            spec.operator,
+            "{}",
+            spec.name
+        );
+        let validated = validate_operator(spec.name, &json!({}));
+        assert_eq!(validated.is_ok(), spec.operator, "{}", spec.name);
+    }
+    assert!(prompt.contains("monocode app ACTION"));
 }

@@ -1,37 +1,21 @@
 //! Shared project actions for ordinary Operator threads and resident Monos.
 //! Visibility and Mono-only capabilities belong to the caller, not launch JSON.
 use crate::{
-    agent::{AccessMode, Settings},
+    agent::{control, AccessMode, Settings},
     catalog::{Model, ModelControl},
+    mono::api::Action,
     provider::Kind,
     store::Store,
 };
 use serde_json::{json, Value};
 use std::collections::HashMap;
 
+pub mod ledger;
 #[cfg(test)]
 mod tests;
 
 pub fn validate_operator(action: &str, input: &Value) -> Result<(), String> {
-    if !matches!(
-        action,
-        "models.list"
-            | "sessions.list"
-            | "sessions.read"
-            | "sessions.start"
-            | "sessions.send"
-            | "sessions.draft"
-            | "sessions.stop"
-            | "sessions.archive"
-            | "sessions.delete"
-            | "folders.list"
-            | "folders.move"
-            | "notes.list"
-            | "notes.read"
-            | "notes.write"
-            | "worktrees.list"
-            | "worktrees.create"
-    ) {
+    if !Action::parse(action).is_some_and(|action| action.spec().operator) {
         return Err("Unknown Operator action. Run app help for project actions; memory, habits and artifacts require a Mono.".into());
     }
     crate::mono::api::validate(action, input)?;
@@ -39,6 +23,14 @@ pub fn validate_operator(action: &str, input: &Value) -> Result<(), String> {
         return Err("Completion notifications are only available in a Mono's chat".into());
     }
     Ok(())
+}
+
+/// What an Operator thread is told about the app CLI, ahead of its prompt.
+pub fn operator_instructions(cli: &str) -> String {
+    let actions = crate::mono::api::action_lines(|spec| spec.operator).join(", ");
+    format!(
+        "You have MonoCode app access for this project. Use the CLI: {cli} app ACTION --json JSON. Supported actions: {actions}. Scope is this thread's project. App credentials are in the environment; never print them. Respect the user’s request and selected access policy."
+    )
 }
 
 pub fn text(input: &Value, key: &str, max: usize) -> Result<String, String> {
@@ -59,27 +51,12 @@ pub fn prompt(input: &Value) -> Result<String, String> {
     }
     Ok(prompt)
 }
-pub fn fingerprint(action: &str, input: &Value) -> String {
-    crate::mono::files::content_hash(&format!("{action}:{input}"))
-}
-pub fn receipt_key(caller: i64, request: &str) -> String {
-    format!(
-        "operator-app-receipt:{caller}:{}",
-        crate::mono::files::content_hash(request)
-    )
-}
-
 /// Advertise precisely the IDs and values accepted by launch_settings.
 pub fn model_controls(kind: Kind, model: &Model) -> Vec<ModelControl> {
     let mut controls = model.controls.clone();
-    if !model.efforts.is_empty() && !controls.iter().any(|c| is_effort(&c.id)) {
+    if !model.efforts.is_empty() && !controls.iter().any(|c| control::is_effort(&c.id)) {
         controls.push(ModelControl {
-            id: if kind == Kind::Codex {
-                "reasoningEffort"
-            } else {
-                "effort"
-            }
-            .into(),
+            id: kind.facts().effort_key.into(),
             name: "Effort".into(),
             current: model.default_effort.clone().unwrap_or_default(),
             choices: model
@@ -90,8 +67,8 @@ pub fn model_controls(kind: Kind, model: &Model) -> Vec<ModelControl> {
         });
     }
     for (enabled, id, name) in [
-        (model.fast, "fast", "Fast mode"),
-        (model.thinking, "thinking", "Thinking"),
+        (model.fast, control::FAST, "Fast mode"),
+        (model.thinking, control::THINKING, "Thinking"),
     ] {
         if enabled && !controls.iter().any(|c| c.id == id) {
             controls.push(ModelControl {
@@ -102,12 +79,12 @@ pub fn model_controls(kind: Kind, model: &Model) -> Vec<ModelControl> {
             });
         }
     }
-    if !model.tiers.is_empty() && !controls.iter().any(|c| c.id == "serviceTier") {
+    if !model.tiers.is_empty() && !controls.iter().any(|c| c.id == control::SERVICE_TIER) {
         controls.push(ModelControl {
-            id: "serviceTier".into(),
+            id: control::SERVICE_TIER.into(),
             name: "Service tier".into(),
-            current: "default".into(),
-            choices: std::iter::once(("default".into(), "Default".into()))
+            current: control::DEFAULT_TIER.into(),
+            choices: std::iter::once((control::DEFAULT_TIER.into(), "Default".into()))
                 .chain(model.tiers.clone())
                 .collect(),
         });
@@ -118,39 +95,108 @@ pub fn model_controls(kind: Kind, model: &Model) -> Vec<ModelControl> {
 pub fn effort_choices(kind: Kind, model: &Model) -> Vec<(String, String)> {
     model_controls(kind, model)
         .into_iter()
-        .find(|c| is_effort(&c.id))
+        .find(|c| control::is_effort(&c.id))
         .map(|c| c.choices)
         .unwrap_or_default()
-}
-fn is_effort(key: &str) -> bool {
-    matches!(
-        key,
-        "effort" | "reasoning" | "reasoningEffort" | "reasoning_effort" | "variant"
-    )
 }
 pub fn model_description(kind: Kind, model: &Model) -> Value {
     json!({"id":model.id,"name":model.name,"settings":model_controls(kind,model).iter().map(|c| json!({"id":c.id,"label":c.name,"defaultValue":c.current,"options":c.choices.iter().map(|(value,label)|json!({"value":value,"label":label})).collect::<Vec<_>>()})).collect::<Vec<_>>()})
 }
 
+/// Cold catalog probes start a whole CLI each, so a few run at a time.
+const PARALLEL_PROBES: usize = 3;
+
 /// Discovery runs on workers, independently of which provider views are open.
 pub fn models_catalog(profiles: Vec<(Kind, crate::accounts::Profile)>) -> Result<Value, String> {
-    let jobs:Vec<_>=profiles.into_iter().map(|(kind,profile)|std::thread::spawn(move|| {
-        let available=crate::provider::resolve(kind).is_some();
-        let result=if available {crate::catalog::models_for(kind,&profile)}else{Ok(Vec::new())};
-        let (models,error)=match result {Ok(models)=>(models,None),Err(error)=>(Vec::new(),Some(error))};
-        json!({"id":kind.id(),"available":available,"models":models.iter().map(|m|model_description(kind,m)).collect::<Vec<_>>(),"error":error})
-    })).collect();
-    let harnesses = jobs
+    let describe = |(kind, profile): &(Kind, crate::accounts::Profile)| {
+        let available = crate::provider::resolve(*kind).is_some();
+        let result = if available {
+            crate::catalog::models_for_blocking(*kind, profile)
+        } else {
+            Ok(Vec::new())
+        };
+        let (models, error) = match result {
+            Ok(models) => (models, None),
+            Err(error) => (Vec::new(), Some(error)),
+        };
+        json!({"id":kind.id(),"available":available,"models":models.iter().map(|m|model_description(*kind,m)).collect::<Vec<_>>(),"error":error})
+    };
+    let harnesses = in_parallel(&profiles, PARALLEL_PROBES, describe)
         .into_iter()
-        .map(|j| j.join().map_err(|_| "Model discovery failed".to_owned()))
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(json!({"harnesses":harnesses,"runtimeModes":[
-        {"id":"read-only","label":"Read-only","description":"Inspect without changing files"},
-        {"id":"supervised","label":"Supervised","description":"Ask before changes requiring approval"},
-        {"id":"auto-accept-edits","label":"Auto-accept edits","description":"Allow file edits with approval for other actions"},
-        {"id":"auto","label":"Auto","description":"Review approvals automatically"},
-        {"id":"full-access","label":"Full access","description":"Allow actions with full access"}
-    ]}))
+        .collect::<Option<Vec<_>>>()
+        .ok_or("Model discovery failed")?;
+    let modes: Vec<_> = AccessMode::ALL
+        .into_iter()
+        .map(|mode| json!({"id":mode.id(),"label":mode.label(),"description":mode.description()}))
+        .collect();
+    Ok(json!({"harnesses":harnesses,"runtimeModes":modes}))
+}
+
+/// `work` over `items` on at most `workers` threads, in order. A job that
+/// panicked is None.
+fn in_parallel<T: Sync, R: Send>(
+    items: &[T],
+    workers: usize,
+    work: impl Fn(&T) -> R + Sync,
+) -> Vec<Option<R>> {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let results = std::sync::Mutex::new((0..items.len()).map(|_| None).collect::<Vec<_>>());
+    std::thread::scope(|scope| {
+        for _ in 0..workers.min(items.len()) {
+            scope.spawn(|| loop {
+                let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(item) = items.get(index) else {
+                    break;
+                };
+                let result =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(item))).ok();
+                results.lock().unwrap_or_else(|e| e.into_inner())[index] = result;
+            });
+        }
+    });
+    results.into_inner().unwrap_or_else(|e| e.into_inner())
+}
+
+/// What a child session takes from the session that starts it: the model
+/// choices and where it works. Every field is named, so a new `Settings` field
+/// is inherited only by being added here.
+fn inherited(caller: Settings) -> Settings {
+    let Settings {
+        account,
+        usage_limit: _,
+        revision,
+        model,
+        effort,
+        access,
+        fast,
+        service_tier,
+        thinking,
+        model_settings,
+        plan: _,
+        operator: _,
+        operator_enabled: _,
+        orchestrator: _,
+        new_worktree: _,
+        worktree_base,
+        worktree_cwd,
+        worktree_removed: _,
+        handoff: _,
+        pending_provider_switch: _,
+    } = caller;
+    Settings {
+        account,
+        revision,
+        model,
+        effort,
+        access,
+        fast,
+        service_tier,
+        thinking,
+        model_settings,
+        worktree_base,
+        worktree_cwd,
+        ..Default::default()
+    }
 }
 
 /// Account choice is supplied by the caller; transports and credentials are never
@@ -158,10 +204,11 @@ pub fn models_catalog(profiles: Vec<(Kind, crate::accounts::Profile)>) -> Result
 pub fn launch_settings(
     input: &Value,
     source_provider: &str,
-    mut settings: Settings,
+    caller: Settings,
     kind: Kind,
     models: &[Model],
 ) -> Result<Settings, String> {
+    let mut settings = inherited(caller);
     crate::mono::api::validate("sessions.start", input)?;
     let requested =
         optional_text(input, "model", 512)?.and_then(|m| crate::store::native_model(&m, kind.id()));
@@ -205,7 +252,7 @@ pub fn launch_settings(
         let model = selected.ok_or("No model settings available; run models.list first")?;
         let control = model_controls(kind, model)
             .into_iter()
-            .find(|c| is_effort(&c.id))
+            .find(|c| control::is_effort(&c.id))
             .ok_or("This model does not expose an effort setting")?;
         values.insert(control.id, effort);
     }
@@ -223,14 +270,14 @@ pub fn launch_settings(
                     "Invalid model setting {key}; run models.list for allowed values"
                 ));
             }
-            if is_effort(key) {
+            if control::is_effort(key) {
                 settings.effort = Some(value.clone());
             }
             match key.as_str() {
-                "fast" | "fastMode" => settings.fast = value == "true",
-                "thinking" => settings.thinking = Some(value == "true"),
-                "serviceTier" => {
-                    settings.service_tier = (value != "default").then(|| value.clone())
+                control::FAST | "fastMode" => settings.fast = value == "true",
+                control::THINKING => settings.thinking = Some(value == "true"),
+                control::SERVICE_TIER => {
+                    settings.service_tier = (value != control::DEFAULT_TIER).then(|| value.clone())
                 }
                 _ => (),
             }
@@ -247,26 +294,6 @@ pub fn launch_settings(
     if input.get("worktreeCwd").is_some() && workspace == "worktree" {
         return Err("worktreeCwd requires workspaceMode current".into());
     }
-    settings.mono = None;
-    settings.mono_message_id = None;
-    settings.mono_sent_at = None;
-    settings.operator = false;
-    settings.operator_enabled = false;
-    settings.orchestrator = false;
-    settings.plan = false;
-    settings.environment.clear();
-    settings.attachments.clear();
-    settings.turns.clear();
-    settings.internal_message = false;
-    settings.usage_limit = None;
-    settings.handoff = None;
-    settings.pending_provider_switch = None;
-    settings.remote_action = None;
-    settings.prepared_prompt = None;
-    settings.turn_model = None;
-    settings.text_only = false;
-    settings.worktree_removed = false;
-    settings.new_worktree = false;
     if workspace == "worktree" {
         settings.worktree_cwd = None;
     }
@@ -285,10 +312,13 @@ pub fn launch_checkout(
         let selected = snapshot
             .worktrees
             .into_iter()
-            .find(|w| !w.missing && crate::files::path_key(&w.path) == crate::files::path_key(&cwd))
+            .find(|w| {
+                !w.missing
+                    && crate::util::paths::path_key(&w.path) == crate::util::paths::path_key(&cwd)
+            })
             .ok_or("Worktree is unavailable in this project; run worktrees.list")?;
-        settings.worktree_cwd = (crate::files::path_key(&selected.path)
-            != crate::files::path_key(project))
+        settings.worktree_cwd = (crate::util::paths::path_key(&selected.path)
+            != crate::util::paths::path_key(project))
         .then_some(selected.path);
     } else if input["workspaceMode"] == "worktree" {
         settings.worktree_cwd = Some(
@@ -302,6 +332,100 @@ pub fn launch_checkout(
         );
     }
     Ok(())
+}
+
+/// A `sessions.start` request, after its caller checked who may start it.
+pub struct Start<'a> {
+    pub input: &'a Value,
+    pub prompt: &'a str,
+    pub project: &'a str,
+    pub kind: Kind,
+    /// The provider of the session that asks, whose settings `settings` are.
+    pub source_provider: &'a str,
+    pub settings: Settings,
+    pub caller: i64,
+    pub request: &'a str,
+    pub fingerprint: &'a str,
+    /// Remember `caller` as the session that started the new one.
+    pub link_caller: bool,
+}
+pub struct Started {
+    pub summary: crate::store::Session,
+    pub settings: Settings,
+    /// False when an earlier call with this request id already created it.
+    pub fresh: bool,
+}
+
+/// Runs on a worker. Validates everything before the session exists, and
+/// deletes it again if its checkout or configuration fails, so a rejected
+/// request leaves nothing behind.
+pub fn start_session(store: &std::sync::Mutex<Store>, request: Start) -> Result<Started, String> {
+    let Start {
+        input,
+        prompt,
+        project,
+        kind,
+        source_provider,
+        settings,
+        caller,
+        request: request_id,
+        fingerprint,
+        link_caller,
+    } = request;
+    let lock = || {
+        store
+            .lock()
+            .map_err(|_| "The store is unavailable".to_owned())
+    };
+    let wants_models = ["model", "modelSettings", "effort"]
+        .iter()
+        .any(|key| input.get(*key).is_some());
+    let models = if wants_models {
+        crate::catalog::models_for_blocking(kind, &settings.account)?
+    } else {
+        crate::catalog::cached_models_for(kind, &settings.account)
+            .map(|models| models.to_vec())
+            .unwrap_or_default()
+    };
+    let mut settings = launch_settings(input, source_provider, settings, kind, &models)?;
+    settings.revision = 0;
+    let title =
+        optional_text(input, "title", 160)?.unwrap_or_else(|| prompt.chars().take(160).collect());
+    let (mut summary, fresh) =
+        lock()?.create_app_session(caller, request_id, fingerprint, kind.id(), project)?;
+    if !fresh {
+        return Ok(Started {
+            summary,
+            settings,
+            fresh,
+        });
+    }
+    let configure = |summary: &mut crate::store::Session, settings: &mut Settings| {
+        // Worktree creation runs git, so the store is not held meanwhile.
+        launch_checkout(input, project, summary.id, settings)?;
+        let db = lock()?;
+        db.title(summary.id, &title)?;
+        summary.title = title.clone();
+        db.configure_agent(summary.id, kind.id(), settings)?;
+        if link_caller {
+            db.save_started_link(summary.id, caller)?;
+        }
+        db.prepare_app_prompt(summary.id, request_id, prompt)?;
+        summary.has_messages = true;
+        Ok::<_, String>(())
+    };
+    if let Err(error) = configure(&mut summary, &mut settings) {
+        let deleted = lock()?.delete(summary.id);
+        if let Ok(recordings) = deleted {
+            recordings.forget();
+        }
+        return Err(error);
+    }
+    Ok(Started {
+        summary,
+        settings,
+        fresh,
+    })
 }
 
 fn bounded(
@@ -328,7 +452,7 @@ fn capped(text: &str, max: usize) -> Value {
     let text = text.trim();
     json!({"text":text.chars().take(max).collect::<String>(),"truncated":text.chars().count()>max})
 }
-/// Tauri's prose-only exchanges, with canonical source block IDs as cursors.
+/// Prose-only exchanges, with canonical source block IDs as cursors.
 pub fn conversation_page(blocks: &[Value], input: &Value) -> Result<Value, String> {
     let limit = bounded(input, "limit", 3, 1, 3)?;
     let max = bounded(input, "maxChars", 1200, 200, 6000)?;
@@ -382,7 +506,7 @@ pub fn notes_action(
         note.source_cwd.as_deref().is_none_or(|cwd| {
             projects
                 .iter()
-                .any(|p| crate::files::path_key(p) == crate::files::path_key(cwd))
+                .any(|p| crate::util::paths::path_key(p) == crate::util::paths::path_key(cwd))
         })
     };
     let id = input
@@ -409,10 +533,10 @@ pub fn notes_action(
                 .iter()
                 .find(|n| {
                     (n.id == id
-                        || n.id == format!("gpui-note-{id}")
-                        || id.parse::<u64>().is_ok_and(|number| {
-                            crate::store::desktop_session_handle(&n.id) as u64 == number
-                        }))
+                        || n.id == crate::response::Note::desktop_id(id)
+                        || id
+                            .parse::<u64>()
+                            .is_ok_and(|number| crate::response::Note::names(&n.id, number)))
                         && allowed(n)
                 })
                 .ok_or("Note not found in this project")
@@ -445,7 +569,7 @@ pub fn notes_action(
     let id = current.map(|n| n.id.clone()).or(id).unwrap_or_else(|| {
         format!(
             "app-note-{caller}-{}",
-            crate::mono::files::content_hash(request)
+            crate::util::ids::content_hash(request)
         )
     });
     let note = store.upsert_note(&crate::notes::NoteUpsert {

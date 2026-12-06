@@ -1,6 +1,7 @@
-//! Native counterpart of HarnessUpdateNotice.tsx. The parent positions this
+//! The notice that a provider CLI has an update. The parent positions this
 //! entity in the shared top-right notification stack.
 use crate::theme::*;
+use crate::ui::{icon, provider_icon};
 use gpui::{Context, EventEmitter, Render, Role, Window, div, prelude::*, px};
 use monocode_core::{
     harness_updates::{self, Update},
@@ -33,7 +34,7 @@ impl HarnessUpdates {
             checking: false,
             generation: 0,
         };
-        if harness_updates::claim_launch_check() {
+        if crate::outside::live(cx) && harness_updates::claim_launch_check() {
             this.check_now(hidden, cx);
         }
         this
@@ -208,7 +209,7 @@ impl Render for HarnessUpdates {
                 line = line.child(
                     div()
                         .text_size(px(11.))
-                        .text_color(gpui::rgb(0x34d399))
+                        .text_color(gpui::rgb(crate::ui::SUCCESS))
                         .child(format!("✓ Updated to {version}")),
                 );
             } else {
@@ -245,15 +246,11 @@ impl Render for HarnessUpdates {
                             .items_center()
                             .gap(px(6.))
                             .when(updating, |el| {
-                                el.child(crate::pulse::looping(
-                                    "harness-update-spinner",
-                                    std::time::Duration::from_secs(1),
-                                    crate::pulse::Rate::Smooth,
-                                    move |delta| {
-                                        icon("loader", 12.).with_transformation(
-                                            gpui::Transformation::rotate(gpui::percentage(delta)),
-                                        )
-                                    },
+                                el.child(crate::ui::live::turning(
+                                    "loader",
+                                    12.,
+                                    crate::pulse::Rate::Half,
+                                    crate::theme::content(0.5),
                                 ))
                             })
                             .child(if updating {
@@ -276,7 +273,7 @@ impl Render for HarnessUpdates {
                     div()
                         .mt(px(6.))
                         .text_size(px(11.))
-                        .text_color(gpui::rgb(0xfca5a5))
+                        .text_color(gpui::rgb(crate::ui::DANGER_TEXT))
                         .child(error.clone()),
                 );
             }
@@ -301,5 +298,20 @@ impl Render for HarnessUpdates {
                 ),
             )
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[gpui::test]
+    fn a_context_that_is_not_live_checks_nothing_at_launch(cx: &mut gpui::TestAppContext) {
+        let updates = cx.new(|cx| HarnessUpdates::new(Vec::new(), cx));
+        assert!(!updates.read_with(cx, |updates, _| updates.checking));
+        assert!(
+            harness_updates::claim_launch_check(),
+            "the launch check is left for the live app"
+        );
     }
 }

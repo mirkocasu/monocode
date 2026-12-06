@@ -1,9 +1,13 @@
-//! SearchView.tsx/appSearch.ts: fuzzy titles and paths, literal message/content
-//! matches, stable identities, and the same per-scope ordering and limits.
+//! App search: fuzzy titles and paths, literal message/content matches, stable
+//! identities, and per-scope ordering and limits.
 pub mod project;
-use crate::{files::ProjectFile, store::Session, transcript::Row};
+use crate::{
+    files::{IndexedFile, ProjectIndex},
+    store::Session,
+    transcript::{message_end, message_text, Role, Row},
+};
 use std::{
-    collections::HashMap,
+    collections::{BinaryHeap, HashMap},
     ops::Range,
     sync::atomic::{AtomicBool, Ordering},
 };
@@ -114,82 +118,234 @@ pub fn recency(updated: u64) -> i64 {
     (24. * (1. - (crate::time::now_ms().saturating_sub(updated).min(week) as f64 / week as f64)))
         .round() as i64
 }
-pub fn project_name(path: &str) -> String {
-    path.trim_end_matches(['/', '\\'])
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(path)
-        .to_owned()
+fn is_boundary_byte(b: u8) -> bool {
+    matches!(b, b'/' | b'\\' | b'-' | b'_' | b'.' | b' ')
 }
-fn pretty_path(path: &str) -> String {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .and_then(|home| {
-            std::path::Path::new(path)
-                .strip_prefix(home)
-                .ok()
-                .map(|relative| {
-                    if relative.as_os_str().is_empty() {
-                        "~".into()
-                    } else {
-                        format!("~/{}", relative.display())
-                    }
-                })
-        })
-        .unwrap_or_else(|| path.to_owned())
+
+fn is_boundary_char(ch: char) -> bool {
+    matches!(ch, '/' | '\\' | '-' | '_' | '.' | ' ')
 }
-/// Port of shared/lib/fuzzy.ts. Positions are native UTF-8 byte ranges.
-pub fn fuzzy(query: &str, text: &str) -> Option<(i64, Vec<Range<usize>>)> {
-    let chars: Vec<_> = text
-        .char_indices()
-        .flat_map(|(at, ch)| ch.to_lowercase().map(move |lower| (at, ch, lower)))
-        .collect();
-    let mut score = 0;
-    let mut ranges = Vec::new();
-    for token in query.split_whitespace() {
-        let needle: Vec<_> = token.chars().flat_map(char::to_lowercase).collect();
-        let mut qi = 0;
-        let mut consecutive = 0;
-        for (ix, &(at, ch, lower)) in chars.iter().enumerate() {
-            if qi == needle.len() {
-                break;
+
+/// Pre-parsed, lowercased fuzzy query shared across all candidate checks in a search.
+pub struct FuzzyQuery {
+    tokens: Vec<Vec<char>>,
+    ascii_tokens: Option<Vec<Vec<u8>>>,
+}
+
+impl FuzzyQuery {
+    pub fn new(query: &str) -> Self {
+        let mut tokens: Vec<Vec<char>> = Vec::new();
+        let mut ascii = true;
+        for token in query.split_whitespace() {
+            if !token.is_ascii() {
+                ascii = false;
             }
-            if lower != needle[qi] {
-                consecutive = 0;
-                continue;
-            }
-            consecutive += 1;
-            score += 1 + consecutive * 4;
-            if ix == 0 || "/\\-_. ".contains(chars[ix - 1].1) {
-                score += 14;
-            } else if ch.is_ascii_uppercase() && !chars[ix - 1].1.is_ascii_uppercase() {
-                score += 10;
-            }
-            ranges.push(at..at + ch.len_utf8());
-            qi += 1;
+            tokens.push(token.chars().flat_map(char::to_lowercase).collect());
         }
-        if qi != needle.len() {
-            return None;
+        let ascii_tokens = ascii.then(|| {
+            tokens
+                .iter()
+                .map(|t| t.iter().map(|&c| c as u8).collect())
+                .collect()
+        });
+        Self {
+            tokens,
+            ascii_tokens,
         }
-        score -= chars.len() as i64 - needle.len() as i64;
     }
-    ranges.sort_by_key(|r| r.start);
-    ranges.dedup();
-    Some((score, ranges))
+
+    pub fn is_empty(&self) -> bool {
+        self.tokens.is_empty()
+    }
+
+    pub fn score(&self, text: &str) -> Option<i64> {
+        self.score_internal(text, None)
+    }
+
+    pub fn score_prelowercased(&self, text: &str, text_lower: &str) -> Option<i64> {
+        if self.tokens.is_empty() {
+            return Some(0);
+        }
+        if text.is_ascii() {
+            if let Some(ascii_tokens) = &self.ascii_tokens {
+                return self.score_ascii(text.as_bytes(), ascii_tokens, None);
+            }
+        }
+        for needle in &self.tokens {
+            let mut qi = 0;
+            for ch in text_lower.chars() {
+                if ch == needle[qi] {
+                    qi += 1;
+                    if qi == needle.len() {
+                        break;
+                    }
+                }
+            }
+            if qi != needle.len() {
+                return None;
+            }
+        }
+        self.score_internal(text, None)
+    }
+
+    pub fn score_with_ranges(&self, text: &str) -> Option<(i64, Vec<Range<usize>>)> {
+        let mut ranges = Vec::new();
+        let score = self.score_internal(text, Some(&mut ranges))?;
+        ranges.sort_by_key(|r| r.start);
+        ranges.dedup();
+        Some((score, ranges))
+    }
+
+    fn score_ascii(
+        &self,
+        bytes: &[u8],
+        ascii_tokens: &[Vec<u8>],
+        mut ranges: Option<&mut Vec<Range<usize>>>,
+    ) -> Option<i64> {
+        let mut score = 0i64;
+        for needle in ascii_tokens {
+            if bytes.len() < needle.len() {
+                return None;
+            }
+            let mut qi = 0;
+            let mut consecutive = 0i64;
+            for (ix, &b) in bytes.iter().enumerate() {
+                if qi == needle.len() {
+                    break;
+                }
+                if b.to_ascii_lowercase() != needle[qi] {
+                    consecutive = 0;
+                    continue;
+                }
+                consecutive += 1;
+                score += 1 + consecutive * 4;
+                if ix == 0 || is_boundary_byte(bytes[ix - 1]) {
+                    score += 14;
+                } else if b.is_ascii_uppercase() && !bytes[ix - 1].is_ascii_uppercase() {
+                    score += 10;
+                }
+                if let Some(out) = ranges.as_deref_mut() {
+                    out.push(ix..ix + 1);
+                }
+                qi += 1;
+            }
+            if qi != needle.len() {
+                return None;
+            }
+            score -= bytes.len() as i64 - needle.len() as i64;
+        }
+        Some(score)
+    }
+
+    fn score_internal(
+        &self,
+        text: &str,
+        mut ranges: Option<&mut Vec<Range<usize>>>,
+    ) -> Option<i64> {
+        if self.tokens.is_empty() {
+            return Some(0);
+        }
+        if text.is_ascii() {
+            if let Some(ascii_tokens) = &self.ascii_tokens {
+                return self.score_ascii(text.as_bytes(), ascii_tokens, ranges);
+            }
+        }
+
+        let mut total_lower_chars: Option<usize> = None;
+        let mut score = 0i64;
+        for needle in &self.tokens {
+            let mut qi = 0;
+            let mut consecutive = 0i64;
+            let mut prev_ch: Option<char> = None;
+            let mut lower_count = 0usize;
+            for (at, ch) in text.char_indices() {
+                if ch.is_ascii() {
+                    lower_count += 1;
+                    if qi < needle.len() {
+                        if ch.to_ascii_lowercase() == needle[qi] {
+                            consecutive += 1;
+                            score += 1 + consecutive * 4;
+                            if prev_ch.is_none_or(is_boundary_char) {
+                                score += 14;
+                            } else if ch.is_ascii_uppercase()
+                                && prev_ch.is_some_and(|p| !p.is_ascii_uppercase())
+                            {
+                                score += 10;
+                            }
+                            if let Some(out) = ranges.as_deref_mut() {
+                                out.push(at..at + 1);
+                            }
+                            qi += 1;
+                            if qi == needle.len() && total_lower_chars.is_some() {
+                                break;
+                            }
+                        } else {
+                            consecutive = 0;
+                        }
+                    }
+                    prev_ch = Some(ch);
+                } else {
+                    for lower in ch.to_lowercase() {
+                        lower_count += 1;
+                        if qi < needle.len() {
+                            if lower == needle[qi] {
+                                consecutive += 1;
+                                score += 1 + consecutive * 4;
+                                if prev_ch.is_none_or(is_boundary_char) {
+                                    score += 14;
+                                } else if ch.is_ascii_uppercase()
+                                    && prev_ch.is_some_and(|p| !p.is_ascii_uppercase())
+                                {
+                                    score += 10;
+                                }
+                                if let Some(out) = ranges.as_deref_mut() {
+                                    out.push(at..at + ch.len_utf8());
+                                }
+                                qi += 1;
+                            } else {
+                                consecutive = 0;
+                            }
+                        }
+                        prev_ch = Some(ch);
+                    }
+                    if qi == needle.len() && total_lower_chars.is_some() {
+                        break;
+                    }
+                }
+            }
+            if qi != needle.len() {
+                return None;
+            }
+            let total = *total_lower_chars.get_or_insert(lower_count);
+            score -= total as i64 - needle.len() as i64;
+        }
+        Some(score)
+    }
 }
+
+/// Positions are UTF-8 byte ranges.
+pub fn fuzzy(query: &str, text: &str) -> Option<(i64, Vec<Range<usize>>)> {
+    FuzzyQuery::new(query).score_with_ranges(text)
+}
+
+pub fn fuzzy_score(query: &str, text: &str) -> Option<i64> {
+    FuzzyQuery::new(query).score(text)
+}
+
 pub fn titles(rows: &[Session], query: &str) -> Vec<Hit> {
     if query.trim().is_empty() {
         return vec![];
     }
+    let fq = FuzzyQuery::new(query);
     rows.iter()
         .filter_map(|s| {
             let title = crate::session_title::display_title(&s.title, &s.provider);
-            let (score, highlights) = fuzzy(query, title)?;
+            let (score, highlights) = fq.score_with_ranges(title)?;
             Some(Hit {
                 id: format!("conversation:{}", s.id),
                 target: Target::Conversation(s.id),
                 title: title.into(),
-                meta: project_name(&s.cwd),
+                meta: crate::util::paths::basename(&s.cwd),
                 provider: s.provider.clone(),
                 highlights,
                 score: score + recency(s.updated_at),
@@ -199,20 +355,21 @@ pub fn titles(rows: &[Session], query: &str) -> Vec<Hit> {
         .collect()
 }
 pub fn projects(paths: &[String], query: &str) -> Vec<Hit> {
+    let fq = FuzzyQuery::new(query);
     paths
         .iter()
         .filter_map(|path| {
-            let title = project_name(path);
-            let (score, highlights) = if let Some((s, h)) = fuzzy(query, &title) {
+            let title = crate::util::paths::basename(path);
+            let (score, highlights) = if let Some((s, h)) = fq.score_with_ranges(&title) {
                 (s + 80, h)
             } else {
-                (fuzzy(query, path)?.0, vec![])
+                (fq.score(path)?, vec![])
             };
             Some(Hit {
                 id: format!("project:{path}"),
                 target: Target::Project(path.clone()),
                 title,
-                meta: pretty_path(path),
+                meta: crate::util::paths::tilde(path),
                 provider: String::new(),
                 highlights,
                 score,
@@ -221,60 +378,222 @@ pub fn projects(paths: &[String], query: &str) -> Vec<Hit> {
         })
         .collect()
 }
-pub fn filenames(files: &[ProjectFile], query: &str, recent: &[String]) -> Vec<Hit> {
-    let mut hits: Vec<_> = files
-        .iter()
-        .filter_map(|f| {
-            let (mut score, highlights) = if let Some((s, h)) = fuzzy(query, &f.name) {
-                (s + 400, h)
+
+struct HeapItem<'a, T> {
+    item: &'a T,
+    score: i64,
+    relative: &'a str,
+}
+
+impl<T> HeapItem<'_, T> {
+    fn cmp_worst(&self, other: &Self) -> std::cmp::Ordering {
+        other
+            .score
+            .cmp(&self.score)
+            .then_with(|| self.relative.len().cmp(&other.relative.len()))
+            .then_with(|| self.relative.cmp(other.relative))
+    }
+}
+
+impl<T> PartialEq for HeapItem<'_, T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp_worst(other) == std::cmp::Ordering::Equal
+    }
+}
+impl<T> Eq for HeapItem<'_, T> {}
+impl<T> PartialOrd for HeapItem<'_, T> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl<T> Ord for HeapItem<'_, T> {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.cmp_worst(other)
+    }
+}
+
+fn recent_boosts<'a>(recent: &'a [String], root: Option<&str>) -> HashMap<&'a str, i64> {
+    if recent.is_empty() {
+        return HashMap::new();
+    }
+    let mut map = HashMap::with_capacity(recent.len());
+    let root = root.map(|r| r.trim_end_matches('/'));
+    for (ix, path) in recent.iter().enumerate() {
+        let boost = (30 - ix.min(30)) as i64 * 8;
+        if let Some(root) = root {
+            if root.is_empty() {
+                map.entry(path.as_str()).or_insert(boost);
+            } else if let Some(rel) = path.strip_prefix(root).and_then(|s| s.strip_prefix('/')) {
+                map.entry(rel).or_insert(boost);
             } else {
-                (fuzzy(query, &f.relative)?.0, vec![])
-            };
-            if let Some(ix) = recent.iter().position(|p| p == &f.path) {
-                score += (30 - ix.min(30)) as i64 * 8;
+                map.entry(path.as_str()).or_insert(boost);
             }
-            Some(Hit {
-                id: format!("file:{}", f.path),
-                target: Target::File {
-                    path: f.path.clone(),
-                    location: None,
-                },
-                title: f.name.clone(),
-                meta: f.relative.clone(),
-                provider: String::new(),
-                highlights,
-                score,
-                updated_at: 0,
-            })
+        } else {
+            map.entry(path.as_str()).or_insert(boost);
+        }
+    }
+    map
+}
+
+fn rank_top_files<'a, T>(
+    items: &'a [T],
+    fq: &FuzzyQuery,
+    limit: usize,
+    cancel: Option<&AtomicBool>,
+    score_item: impl Fn(&'a T, &FuzzyQuery) -> Option<(i64, &'a str)>,
+    recent_boost: impl Fn(&T) -> i64,
+) -> Vec<(&'a T, i64)> {
+    if limit == 0 || items.is_empty() || cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Vec::new();
+    }
+    let mut heap: BinaryHeap<HeapItem<'a, T>> = BinaryHeap::with_capacity(limit);
+    for (ix, item) in items.iter().enumerate() {
+        if (ix & 255) == 0 && cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Vec::new();
+        }
+        let Some((base, relative)) = score_item(item, fq) else {
+            continue;
+        };
+        let candidate = HeapItem {
+            item,
+            score: base + recent_boost(item),
+            relative,
+        };
+        if heap.len() < limit {
+            heap.push(candidate);
+        } else if let Some(mut worst) = heap.peek_mut() {
+            if candidate.cmp_worst(&worst) == std::cmp::Ordering::Less {
+                *worst = candidate;
+            }
+        }
+    }
+    let mut winners = heap.into_vec();
+    winners.sort_unstable_by(|a, b| a.cmp_worst(b));
+    winners.into_iter().map(|w| (w.item, w.score)).collect()
+}
+
+fn score_file<'a>(file: &'a IndexedFile, fq: &FuzzyQuery) -> Option<(i64, &'a str)> {
+    let score = fq
+        .score_prelowercased(file.name(), file.name_lower())
+        .map(|s| s + 400)
+        .or_else(|| fq.score_prelowercased(file.relative(), file.relative_lower()))?;
+    Some((score, file.relative()))
+}
+
+/// Rank files from the shared per-root index using the single unified fuzzy
+/// ranker, keeping only the top `limit` winners without sorting all candidates.
+/// An empty query lists files alphabetically.
+pub fn rank_files<'a>(
+    index: &'a ProjectIndex,
+    query: &str,
+    limit: usize,
+    cancel: Option<&AtomicBool>,
+) -> Vec<&'a IndexedFile> {
+    let fq = FuzzyQuery::new(query);
+    if fq.is_empty() {
+        let mut files: Vec<_> = index.files().iter().collect();
+        files.sort_unstable_by(|a, b| a.relative().cmp(b.relative()));
+        files.truncate(limit);
+        return files;
+    }
+    rank_top_files(index.files(), &fq, limit, cancel, score_file, |_| 0)
+        .into_iter()
+        .map(|(file, _)| file)
+        .collect()
+}
+
+/// Build search [`Hit`]s for the top `limit` matching files in `index`.
+pub fn file_hits(
+    index: &ProjectIndex,
+    query: &str,
+    recent: &[String],
+    limit: usize,
+    cancel: Option<&AtomicBool>,
+) -> Vec<Hit> {
+    let fq = FuzzyQuery::new(query);
+    let recent = recent_boosts(recent, Some(index.root()));
+    rank_top_files(index.files(), &fq, limit, cancel, score_file, |f| {
+        recent.get(f.relative()).copied().unwrap_or(0)
+    })
+    .into_iter()
+    .map(|(f, score)| {
+        let path = index.full_path(f);
+        let highlights = fq
+            .score_with_ranges(f.name())
+            .map(|(_, h)| h)
+            .unwrap_or_default();
+        Hit {
+            id: format!("file:{path}"),
+            target: Target::File {
+                path,
+                location: None,
+            },
+            title: f.name().to_owned(),
+            meta: f.relative().to_owned(),
+            provider: String::new(),
+            highlights,
+            score,
+            updated_at: 0,
+        }
+    })
+    .collect()
+}
+
+/// A search regex, counted in tests so they can see how often one is built.
+pub(crate) fn compile(pattern: &str, case_insensitive: bool) -> Option<regex::Regex> {
+    #[cfg(test)]
+    COMPILED.with(|compiled| compiled.set(compiled.get() + 1));
+    regex::RegexBuilder::new(pattern)
+        .case_insensitive(case_insensitive)
+        .build()
+        .ok()
+}
+
+#[cfg(test)]
+thread_local! {
+    static COMPILED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Regexes this thread has built.
+#[cfg(test)]
+pub(crate) fn compiled() -> usize {
+    COMPILED.with(std::cell::Cell::get)
+}
+
+/// A case-insensitive literal query, compiled once for many texts.
+pub struct LiteralMatcher(Option<regex::Regex>);
+impl LiteralMatcher {
+    pub fn new(query: &str) -> Self {
+        Self(if query.is_empty() {
+            None
+        } else {
+            compile(&regex::escape(query), true)
         })
-        .collect();
-    hits.sort_by(|a, b| {
-        b.score
-            .cmp(&a.score)
-            .then(a.meta.len().cmp(&b.meta.len()))
-            .then(a.meta.cmp(&b.meta))
-    });
-    hits.truncate(40);
-    hits
+    }
+    pub fn ranges(&self, text: &str) -> Vec<Range<usize>> {
+        self.0.as_ref().map_or_else(Vec::new, |regex| {
+            regex.find_iter(text).map(|m| m.range()).collect()
+        })
+    }
+    fn first(&self, text: &str) -> Option<Range<usize>> {
+        self.0.as_ref()?.find(text).map(|m| m.range())
+    }
+    /// An empty query is found everywhere.
+    fn is_match(&self, text: &str) -> bool {
+        self.0.as_ref().is_none_or(|regex| regex.is_match(text))
+    }
 }
 pub fn literal_ranges(text: &str, query: &str) -> Vec<Range<usize>> {
-    if query.is_empty() {
-        return vec![];
-    }
-    regex::RegexBuilder::new(&regex::escape(query))
-        .case_insensitive(true)
-        .build()
-        .map(|r| r.find_iter(text).map(|m| m.range()).collect())
-        .unwrap_or_default()
+    LiteralMatcher::new(query).ranges(text)
 }
-pub fn snippet(text: &str, query: &str) -> String {
+pub fn snippet(text: &str, matcher: &LiteralMatcher) -> String {
     let compact = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let chars: Vec<_> = compact
         .char_indices()
         .map(|(i, _)| i)
         .chain(std::iter::once(compact.len()))
         .collect();
-    let found = literal_ranges(&compact, query).first().cloned();
+    let found = matcher.first(&compact);
     let (start, end) = if let Some(found) = found {
         let from = chars
             .partition_point(|&i| i < found.start)
@@ -294,39 +613,33 @@ pub fn snippet(text: &str, query: &str) -> String {
 pub fn message_hit(
     session: &Session,
     row: usize,
-    role: &str,
+    role: &Role,
     text: &str,
-    query: &str,
+    matcher: &LiteralMatcher,
     live: bool,
 ) -> Option<Hit> {
-    if !matches!(
-        role,
-        "user" | "assistant" | "tool" | "tasks" | "plan" | "image"
-    ) {
+    if !matches!(role, Role::User | Role::Assistant | Role::Tool) {
         return None;
     }
-    let text = if role == "tool" {
-        serde_json::from_str::<crate::tool::ToolCall>(text)
-            .ok()
-            .map(|t| {
-                let (a, b) = t.summary();
-                format!("{a}\n{b}\n{}\n{}", t.input, t.output)
-            })
-            .unwrap_or_else(|| text.to_owned())
-    } else {
-        text.to_owned()
-    };
-    if !text.to_lowercase().contains(&query.to_lowercase()) {
+    let decoded = (*role == Role::Tool)
+        .then(|| crate::transcript::decode_tool(text))
+        .flatten()
+        .map(|tool| {
+            let (a, b) = tool.summary();
+            format!("{a}\n{b}\n{}\n{}", tool.input, tool.output)
+        });
+    let text = decoded.as_deref().unwrap_or(text);
+    if !matcher.is_match(text) {
         return None;
     }
-    let title = snippet(&text, query);
+    let title = snippet(text, matcher);
     Some(Hit {
         id: format!("message:{}:{row}", session.id),
         target: Target::Message {
             session: session.id,
             row,
         },
-        highlights: literal_ranges(&title, query).into_iter().take(1).collect(),
+        highlights: matcher.first(&title).into_iter().collect(),
         title,
         meta: crate::session_title::display_title(&session.title, &session.provider).into(),
         provider: session.provider.clone(),
@@ -335,25 +648,20 @@ pub fn message_hit(
     })
 }
 pub fn messages(session: &Session, rows: &[Row], query: &str, cancel: &AtomicBool) -> Vec<Hit> {
+    let matcher = LiteralMatcher::new(query);
     let mut hits = vec![];
     let mut start = 0;
     while start < rows.len() && !cancel.load(Ordering::Acquire) {
-        let mut end = start + 1;
-        while end < rows.len() && !rows[end].first {
-            end += 1;
-        }
-        let text = rows[start..end]
-            .iter()
-            .map(|r| r.text.as_str())
-            .collect::<String>();
-        if let Some(hit) = message_hit(session, start, &rows[start].role, &text, query, true) {
+        let text = message_text(rows, start);
+        if let Some(hit) = message_hit(session, start, &rows[start].role, &text, &matcher, true) {
             hits.push(hit);
         }
-        start = end;
+        start = message_end(rows, start);
     }
     hits
 }
 pub fn content(matches: Vec<project::SearchMatch>, query: &str) -> Vec<Hit> {
+    let matcher = LiteralMatcher::new(query);
     matches
         .into_iter()
         .map(|m| Hit {
@@ -365,10 +673,7 @@ pub fn content(matches: Vec<project::SearchMatch>, query: &str) -> Vec<Hit> {
             title: m.preview.trim_end().to_owned(),
             meta: format!("{}:{}", m.relative, m.line),
             provider: String::new(),
-            highlights: literal_ranges(&m.preview, query)
-                .into_iter()
-                .take(1)
-                .collect(),
+            highlights: matcher.first(&m.preview).into_iter().collect(),
             score: 0,
             updated_at: 0,
         })

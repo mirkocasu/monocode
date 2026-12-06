@@ -2,12 +2,14 @@
 //! line follows its Git steps; once it settles, a card read from the commands
 //! it ran leads its Markdown reply.
 use super::*;
-use crate::conversation::git_actions::GitAction;
-use crate::right_panel::{DIFF_ADD, DIFF_DEL, format_integer, tabular};
+use crate::session_work::{GitAction, report_of, runs};
+use crate::ui::icon;
+use crate::ui::{format_integer, tabular};
 use gpui::{AnyElement, Div};
-use monocode_core::git::{
-    CommitFile,
-    report::{self, Report, Run, Step},
+use monocode_core::git::CommitFile;
+use monocode_core::transcript::{
+    Role as RowRole,
+    git_report::{self as report, Report, Step},
 };
 
 /// The card shows this many files before a "more" line.
@@ -27,48 +29,14 @@ impl GitCard {
     }
 }
 
-/// Commit-loaded file lists, by hash; `None` while one loads.
-pub(super) type CommitFiles = HashMap<String, Option<Arc<Vec<CommitFile>>>>;
+/// Commit-loaded file lists, by hash. A view that lets go of its history
+/// forgets them, so opening it again reads a failed commit once more.
+pub(super) type CommitFiles = HashMap<String, CommitFilesState>;
 
-/// The shell commands of `rows`' tool calls, with output and success.
-fn runs(rows: &[Row]) -> Vec<(String, String, bool)> {
-    rows.iter()
-        .filter(|row| row.role == "tool")
-        .filter_map(|row| serde_json::from_str::<ToolCall>(&row.text).ok())
-        .filter_map(|tool| {
-            let shown = tool.presentation();
-            if shown.action != "Run" && shown.command.is_none() {
-                return None;
-            }
-            let command = shown.command.unwrap_or(shown.target);
-            Some((command, tool.output, tool.state == ToolState::Completed))
-        })
-        .collect()
-}
-
-fn report_of(runs: &[(String, String, bool)]) -> Report {
-    let runs: Vec<_> = runs
-        .iter()
-        .map(|(command, output, ok)| Run {
-            command,
-            output,
-            ok: *ok,
-        })
-        .collect();
-    report::report(&runs)
-}
-
-/// The hash of the session's most recent commit, from any turn.
-pub(crate) fn latest_commit(rows: &[Row]) -> Option<String> {
-    rows.iter()
-        .rev()
-        .filter(|row| row.role == "tool" && row.text.contains("commit"))
-        .find_map(|row| {
-            report_of(&runs(std::slice::from_ref(row)))
-                .commits
-                .pop()
-                .map(|commit| commit.hash)
-        })
+pub(super) enum CommitFilesState {
+    Loading,
+    Loaded(Arc<Vec<CommitFile>>),
+    Unreadable,
 }
 
 fn live_label(action: GitAction, step: Step) -> &'static str {
@@ -98,12 +66,12 @@ fn counts(additions: u64, deletions: u64) -> Div {
         .font_features(tabular())
         .child(
             div()
-                .text_color(rgb(DIFF_ADD))
+                .text_color(crate::theme::diff_foreground(true))
                 .child(format!("+{}", format_integer(additions as i64))),
         )
         .child(
             div()
-                .text_color(rgb(DIFF_DEL))
+                .text_color(crate::theme::diff_foreground(false))
                 .child(format!("-{}", format_integer(deletions as i64))),
         )
 }
@@ -124,15 +92,16 @@ impl TranscriptView {
         turn_end: usize,
         final_answer: Option<usize>,
     ) -> Option<Arc<GitCard>> {
-        if self.mono || turn == 0 {
+        if self.mode.is_mono() || turn == 0 {
             return None;
         }
-        let prompt: String = self.source[prompt_start(&self.source, turn)..turn]
+        let mut prompts = self.source[prompt_start(&self.source, turn)..turn]
             .iter()
-            .filter(|row| row.role == "user")
-            .map(|row| row.text.as_str())
-            .collect();
-        let action = GitAction::from_message(&prompt)?;
+            .filter(|row| row.role == RowRole::User && row.first);
+        let action = prompts
+            .next()
+            .and_then(GitAction::of_row)
+            .filter(|_| prompts.next().is_none())?;
         let runs = runs(&self.source[turn..turn_end]);
         if self.streaming && turn_end == self.source.len() {
             let step = runs
@@ -177,7 +146,7 @@ impl TranscriptView {
         let commit = report.commits.last();
         let push = report.push.as_ref();
         let push_failed = push.is_some_and(|push| !push.ok);
-        let files = self.git_card_files(card, message_start, cx);
+        let (files, unreadable) = self.git_card_files(card, message_start, cx);
         let (additions, deletions) = if commit.is_some() {
             report.commits.iter().fold((0, 0), |(a, d), commit| {
                 (a + commit.additions, d + commit.deletions)
@@ -223,9 +192,9 @@ impl TranscriptView {
         let mut parts = 0;
         if let Some(commit) = commit {
             let copied = self
-                .copied_commit
-                .as_ref()
-                .is_some_and(|(hash, _)| *hash == commit.hash);
+                .mode
+                .chat()
+                .is_some_and(|chat| chat.copied_commit.is_shown(&commit.hash));
             let hash = commit.hash.clone();
             subtitle = subtitle.child(
                 div()
@@ -251,7 +220,7 @@ impl TranscriptView {
                     .hover(|s| s.bg(content(0.1)).text_color(content(1.)))
                     .child(if copied {
                         icon("check", 11.)
-                            .text_color(rgb(DIFF_ADD))
+                            .text_color(crate::theme::diff_foreground(true))
                             .into_any_element()
                     } else {
                         div().child(commit.hash.clone()).into_any_element()
@@ -260,21 +229,14 @@ impl TranscriptView {
                     .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.write_to_clipboard(ClipboardItem::new_string(hash.clone()));
-                        let born = Instant::now();
-                        this.copied_commit = Some((hash.clone(), born));
-                        cx.notify();
-                        cx.spawn(async move |this, cx| {
-                            cx.background_executor()
-                                .timer(std::time::Duration::from_secs(2))
-                                .await;
-                            let _ = this.update(cx, |this, cx| {
-                                if this.copied_commit.as_ref().is_some_and(|c| c.1 == born) {
-                                    this.copied_commit = None;
-                                    cx.notify();
-                                }
-                            });
-                        })
-                        .detach();
+                        if let Some(chat) = this.mode.chat_mut() {
+                            chat.copied_commit.flash(
+                                hash.clone(),
+                                super::RESPONSE_COPIED,
+                                |this| &mut this.mode.chat_mut().unwrap().copied_commit,
+                                cx,
+                            );
+                        }
                     })),
             );
             parts += 1;
@@ -310,11 +272,11 @@ impl TranscriptView {
                     .flex()
                     .items_center()
                     .gap(px(4.))
-                    .when(push_failed, |d| d.text_color(rgb(0xf87171)))
+                    .when(push_failed, |d| d.text_color(rgb(crate::ui::DANGER)))
                     .child(
                         icon(if push_failed { "close" } else { "cloud-upload" }, 12.).text_color(
                             if push_failed {
-                                rgb(0xf87171).into()
+                                rgb(crate::ui::DANGER).into()
                             } else {
                                 content(0.4)
                             },
@@ -361,9 +323,9 @@ impl TranscriptView {
         });
 
         let (badge, badge_color) = if push_failed {
-            ("close", rgb(0xf87171))
+            ("close", crate::ui::danger(1.))
         } else {
-            ("check", rgb(DIFF_ADD))
+            ("check", crate::theme::diff_foreground(true))
         };
         let header = div()
             .min_w_0()
@@ -456,10 +418,12 @@ impl TranscriptView {
             let path = base.as_deref().map_or_else(
                 || file.path.clone(),
                 |base| {
-                    std::path::Path::new(base)
-                        .join(&file.path)
-                        .to_string_lossy()
-                        .into_owned()
+                    monocode_core::files::resolve_path(
+                        std::path::Path::new(&file.path),
+                        std::path::Path::new(base),
+                    )
+                    .to_string_lossy()
+                    .into_owned()
                 },
             );
             div()
@@ -525,13 +489,28 @@ impl TranscriptView {
                     .border_color(content(0.06))
                     .bg(content(0.03))
                     .child(header)
-                    .when(!rows.is_empty(), |d| {
+                    .when(!rows.is_empty() || unreadable, |d| {
                         d.child(
                             div()
                                 .border_t_1()
                                 .border_color(content(0.05))
                                 .py_1()
                                 .children(rows)
+                                .when(unreadable, |d| {
+                                    d.child(
+                                        div()
+                                            .debug_selector(move || {
+                                                format!("git-card-unreadable-{message_start}")
+                                            })
+                                            .h(px(26.))
+                                            .px_3()
+                                            .flex()
+                                            .items_center()
+                                            .text_size(px(11.))
+                                            .text_color(content(0.4))
+                                            .child("Could not read the changed files"),
+                                    )
+                                })
                                 .when(hidden > 0, |d| {
                                     d.child(
                                         div()
@@ -587,17 +566,13 @@ impl TranscriptView {
                     .child(if still {
                         icon(action.icon(), 14.).into_any_element()
                     } else {
-                        crate::session_mark::spinner(
-                            ("git-live-loader", message_start),
-                            crate::pulse::Rate::Half,
-                        )
-                        .into_any_element()
+                        crate::ui::live::spinner(crate::pulse::Rate::Half).into_any_element()
                     }),
             )
             .child(div().min_w_0().truncate().child(if still {
                 div().child(label).into_any_element()
             } else {
-                crate::activity::shimmer(label, self.started_at.elapsed().as_secs_f32())
+                crate::ui::live::shimmer(label, self.started_at)
             }))
             .into_any_element()
     }
@@ -609,9 +584,9 @@ impl TranscriptView {
         card: &GitCard,
         message_start: usize,
         cx: &mut Context<Self>,
-    ) -> Vec<FileLine> {
+    ) -> (Vec<FileLine>, bool) {
         if card.report.commits.is_empty() {
-            return card
+            let files = card
                 .report
                 .staged
                 .iter()
@@ -621,11 +596,17 @@ impl TranscriptView {
                     lines: file.changes,
                 })
                 .collect();
+            return (files, false);
         }
         let mut files: Vec<FileLine> = Vec::new();
+        let mut unreadable = false;
         for commit in &card.report.commits {
-            match self.commit_files.get(&commit.hash) {
-                Some(Some(loaded)) => {
+            match self
+                .mode
+                .chat()
+                .and_then(|chat| chat.commit_files.get(&commit.hash))
+            {
+                Some(CommitFilesState::Loaded(loaded)) => {
                     for file in loaded.iter() {
                         let counts = file.additions.zip(file.deletions);
                         match files.iter_mut().find(|f| f.path == file.path) {
@@ -641,26 +622,39 @@ impl TranscriptView {
                         }
                     }
                 }
-                Some(None) => {}
+                Some(CommitFilesState::Loading) => {}
+                Some(CommitFilesState::Unreadable) => unreadable = true,
                 None => self.load_commit_files(commit.hash.clone(), message_start, cx),
             }
         }
-        files
+        (files, unreadable)
     }
 
     fn load_commit_files(&mut self, hash: String, message_start: usize, cx: &mut Context<Self>) {
         let Some(cwd) = self.file_link_base.clone() else {
             return;
         };
-        self.commit_files.insert(hash.clone(), None);
+        if let Some(chat) = self.mode.chat_mut() {
+            chat.commit_files
+                .insert(hash.clone(), CommitFilesState::Loading);
+        }
         let work_hash = hash.clone();
         let work = cx.background_executor().spawn(async move {
             monocode_core::git::commit_files(std::path::Path::new(&cwd), &work_hash)
         });
         cx.spawn(async move |this, cx| {
-            let files = work.await.unwrap_or_default();
+            let files = work.await.map_err(|error| {
+                eprintln!("monocode: commit files unreadable: {error}");
+            });
             let _ = this.update(cx, |this, cx| {
-                this.commit_files.insert(hash, Some(Arc::new(files)));
+                if let Some(chat) = this.mode.chat_mut() {
+                    chat.commit_files.insert(
+                        hash,
+                        files.map_or(CommitFilesState::Unreadable, |files| {
+                            CommitFilesState::Loaded(Arc::new(files))
+                        }),
+                    );
+                }
                 this.rebuild(message_start, cx);
             });
         })
@@ -688,6 +682,14 @@ mod tests {
             text,
             first: true,
             sent_at: None,
+            action: None,
+        }
+    }
+
+    fn pill(action: GitAction) -> Row {
+        Row {
+            action: Some(action.id().into()),
+            ..row("user", action.message().into())
         }
     }
 
@@ -725,7 +727,7 @@ mod tests {
                 view.patch(
                     0,
                     vec![
-                        row("user", "Commit and push your changes".into()),
+                        pill(GitAction::CommitPush),
                         row(
                             "tool",
                             bash("git status --short", " M a.rs\n", ToolState::Completed),
@@ -810,6 +812,78 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_commit_whose_files_cannot_be_read_says_so_and_is_read_again_when_reopened(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|_| TranscriptView::new())
+            })
+            .unwrap()
+        });
+        let folder = std::env::temp_dir().join(format!(
+            "monocode-commit-files-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&folder).unwrap();
+        let commit = "git commit -m \"Center the jump button\"";
+        let rows = || {
+            vec![
+                pill(GitAction::Commit),
+                row(
+                    "tool",
+                    bash(
+                        commit,
+                        "[main 3bb0c42] Center the jump button\n 1 file changed, 2 insertions(+), 1 deletion(-)\n",
+                        ToolState::Completed,
+                    ),
+                ),
+                row("assistant", "Committed `3bb0c42`.".into()),
+            ]
+        };
+        window
+            .update(cx, |view, _, cx| {
+                view.init_file_link_base(folder.to_string_lossy().into_owned());
+                view.patch(0, rows(), cx);
+            })
+            .unwrap();
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+        window
+            .update(visual, |view, _, _| {
+                assert!(matches!(
+                    view.mode.chat().unwrap().commit_files.get("3bb0c42"),
+                    Some(CommitFilesState::Unreadable)
+                ));
+            })
+            .unwrap();
+        assert!(visual.debug_bounds("git-card-unreadable-2").is_some());
+
+        window
+            .update(visual, |view, _, cx| {
+                view.visible(false, cx);
+                assert!(view.suspend_history(cx));
+                assert!(view.mode.chat().unwrap().commit_files.is_empty());
+                view.restore_history(rows(), cx);
+                view.visible(true, cx);
+            })
+            .unwrap();
+        visual.run_until_parked();
+        window
+            .update(visual, |view, _, _| {
+                assert!(matches!(
+                    view.mode.chat().unwrap().commit_files.get("3bb0c42"),
+                    Some(CommitFilesState::Unreadable)
+                ));
+            })
+            .unwrap();
+        assert!(visual.debug_bounds("git-card-unreadable-2").is_some());
+        std::fs::remove_dir_all(&folder).ok();
+    }
+
+    #[gpui::test]
     fn ordinary_turns_and_empty_results_keep_their_reply(cx: &mut TestAppContext) {
         cx.update(|cx| cx.set_reduce_motion(true));
         let window = cx.update(|cx| {
@@ -833,16 +907,255 @@ mod tests {
                             ),
                         ),
                         row("assistant", "Done".into()),
-                        row("user", "Commit your changes".into()),
+                        pill(GitAction::Commit),
                         row("assistant", "I changed nothing in this session.".into()),
                     ],
                     cx,
                 );
                 assert!(cards(view).is_empty());
-                assert_eq!(
-                    latest_commit(view.source_rows()).as_deref(),
-                    Some("abc1234"),
-                    "any turn's commit can still be pushed"
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn the_transcript_reports_only_the_rows_a_patch_changed(cx: &mut TestAppContext) {
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|_| TranscriptView::new())
+            })
+            .unwrap()
+        });
+        let edit = |path: &str| {
+            let mut call = ToolCall::new(path, "Edit");
+            call.input = serde_json::json!({ "file_path": path }).to_string();
+            call.state = ToolState::Completed;
+            row("tool", serde_json::to_string(&call).unwrap())
+        };
+        window
+            .update(cx, |view, _, cx| {
+                view.patch(0, vec![row("user", "Edit".into()), edit("/p/a.rs")], cx);
+                let first = view.read_work();
+                assert_eq!(first.paths, ["/p/a.rs"]);
+                assert_eq!(first.commit, Some(None));
+                assert_eq!(view.read_work(), Default::default(), "nothing changed");
+
+                view.patch(
+                    2,
+                    vec![
+                        edit("/p/b.rs"),
+                        row(
+                            "tool",
+                            bash(
+                                "git commit -m x",
+                                "[main abc1234] x\n 1 file changed\n",
+                                ToolState::Completed,
+                            ),
+                        ),
+                    ],
+                    cx,
+                );
+                let next = view.read_work();
+                assert_eq!(next.paths, ["/p/b.rs"], "the first turn is not read again");
+                assert_eq!(next.commit, Some(Some("abc1234".into())));
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn a_mono_transcript_reports_its_edits_too(cx: &mut TestAppContext) {
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|_| TranscriptView::new())
+            })
+            .unwrap()
+        });
+        let mut call = ToolCall::new("/p/a.rs", "Edit");
+        call.input = serde_json::json!({ "file_path": "/p/a.rs" }).to_string();
+        call.state = ToolState::Completed;
+        window
+            .update(cx, |view, _, cx| {
+                view.mono_mode("cat", 0xe86b5f, "MonoCat", super::super::cards::stub());
+                view.patch(
+                    0,
+                    vec![
+                        row("user", "Edit".into()),
+                        row("tool", serde_json::to_string(&call).unwrap()),
+                    ],
+                    cx,
+                );
+                assert_eq!(view.read_work().paths, ["/p/a.rs"]);
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn a_typed_message_equal_to_a_pill_label_is_not_a_pill_turn(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|_| TranscriptView::new())
+            })
+            .unwrap()
+        });
+        let commit = "git commit -m x";
+        let rows = |first: Row| {
+            vec![
+                first,
+                row(
+                    "tool",
+                    bash(
+                        commit,
+                        "[main abc1234] x\n 1 file changed\n",
+                        ToolState::Completed,
+                    ),
+                ),
+                row("assistant", "Committed `abc1234`.".into()),
+            ]
+        };
+        window
+            .update(cx, |view, _, cx| {
+                view.patch(0, rows(row("user", GitAction::Commit.message().into())), cx);
+            })
+            .unwrap();
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+        window
+            .update(visual, |view, _, cx| {
+                assert!(cards(view).is_empty(), "no card for typed text");
+                assert!(
+                    view.rows.iter().any(|row| matches!(
+                        row.body,
+                        Body::Tool { .. } | Body::Phase { .. } | Body::WorkLine { .. }
+                    )),
+                    "its work stays"
+                );
+                view.patch(0, rows(pill(GitAction::Commit)), cx);
+            })
+            .unwrap();
+        visual.run_until_parked();
+        window
+            .update(visual, |view, _, _| {
+                assert_eq!(cards(view).len(), 1, "the same turn from the pill");
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn pre_upgrade_git_action_turns_keep_their_icon_and_card_while_new_typed_ones_do_not(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|_| TranscriptView::new())
+            })
+            .unwrap()
+        });
+
+        // Every legacy pill action saved before `monocodeAction` existed recovers its action.
+        for action in GitAction::EVERY {
+            let snapshot = serde_json::json!({
+                "session": {
+                    "blocks": [
+                        {
+                            "id": "legacy-prompt",
+                            "role": "user",
+                            "text": action.message(),
+                            "sentAt": 100
+                        }
+                    ]
+                }
+            });
+            let (history, _) =
+                monocode_core::store::Store::project_remote_history(&snapshot).unwrap();
+            assert_eq!(
+                GitAction::of_row(&history.rows[0]),
+                Some(action),
+                "legacy {} prompt must keep its icon",
+                action.id()
+            );
+        }
+
+        // End-to-end: a pre-upgrade Commit turn renders both its prompt action and git card.
+        let legacy_snapshot = serde_json::json!({
+            "session": {
+                "blocks": [
+                    {
+                        "id": "legacy-user",
+                        "role": "user",
+                        "text": GitAction::Commit.message(),
+                        "sentAt": 100
+                    },
+                    {
+                        "id": "legacy-tool",
+                        "role": "tool",
+                        "text": "git commit -m \"Fix bug\"",
+                        "tool": {
+                            "callId": "call-1",
+                            "kind": "execute",
+                            "nativeName": "Bash",
+                            "nativeInput": "{\"command\":\"git commit -m \\\"Fix bug\\\"\"}",
+                            "title": "git commit -m \"Fix bug\"",
+                            "detail": "[main abc1234] Fix bug\n 1 file changed, 2 insertions(+)\n",
+                            "status": "completed"
+                        }
+                    },
+                    {
+                        "id": "legacy-answer",
+                        "role": "assistant",
+                        "text": "Committed `abc1234`."
+                    }
+                ]
+            }
+        });
+        let (legacy_history, _) =
+            monocode_core::store::Store::project_remote_history(&legacy_snapshot).unwrap();
+        window
+            .update(cx, |view, _, cx| {
+                view.patch(0, legacy_history.rows, cx);
+            })
+            .unwrap();
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+        window
+            .update(visual, |view, _, _| {
+                assert_eq!(GitAction::of_row(&view.source[0]), Some(GitAction::Commit));
+                let shown = cards(view);
+                assert_eq!(shown.len(), 1, "legacy pill turn restores its git card");
+                assert_eq!(shown[0].report.commits[0].hash, "abc1234");
+            })
+            .unwrap();
+        assert!(visual.debug_bounds("git-card-2").is_some());
+
+        // A newly saved typed message with the same text stays an ordinary turn after reload.
+        let store = monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap();
+        let session = store.create("codex", "/repo").unwrap();
+        let typed_rows = vec![
+            row("user", GitAction::Commit.message().into()),
+            row(
+                "tool",
+                bash(
+                    "git commit -m \"Fix bug\"",
+                    "[main abc1234] Fix bug\n 1 file changed, 2 insertions(+)\n",
+                    ToolState::Completed,
+                ),
+            ),
+            row("assistant", "Committed `abc1234`.".into()),
+        ];
+        store.write_rows(session.id, 0, &typed_rows).unwrap();
+        let reopened = store.open_conversation(session.id, false).unwrap();
+        window
+            .update(visual, |view, _, cx| {
+                view.patch(0, reopened.transcript.rows, cx);
+            })
+            .unwrap();
+        visual.run_until_parked();
+        window
+            .update(visual, |view, _, _| {
+                assert_eq!(GitAction::of_row(&view.source[0]), None);
+                assert!(
+                    cards(view).is_empty(),
+                    "newly saved typed text stays an ordinary turn after reload"
                 );
             })
             .unwrap();

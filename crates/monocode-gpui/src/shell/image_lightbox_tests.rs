@@ -1,6 +1,13 @@
 use super::*;
 use base64::Engine;
+use gpui::ClipboardItem;
 use gpui::{TestAppContext, VisualTestContext, point};
+use monocode_core::transcript::Role as RowRole;
+
+const ONE_PIXEL_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVO\
+RK5CYII=";
+const BLUE_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="640" height="480">
+<rect width="640" height="480" fill="#4da3f5"/></svg>"##;
 
 #[gpui::test]
 fn image_lightbox_opens_from_composer_and_sent_images_and_restores_focus(cx: &mut TestAppContext) {
@@ -11,16 +18,17 @@ fn image_lightbox_opens_from_composer_and_sent_images_and_restores_focus(cx: &mu
     });
     let (window, _, active) = super::tests::window(cx);
     let visual = &mut VisualTestContext::from_window(window.into(), cx);
-    let path = std::env::temp_dir().join(format!(
-        "monocode-lightbox-{}.png",
-        monocode_core::mono::new_id()
-    ));
-    std::fs::write(&path, base64::engine::general_purpose::STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=").unwrap()).unwrap();
+    let scratch = super::scratch_dir::ScratchDir::new("lightbox");
+    let path = scratch.join("image.png");
+    let png = base64::engine::general_purpose::STANDARD
+        .decode(ONE_PIXEL_PNG)
+        .unwrap();
+    std::fs::write(&path, png).unwrap();
     let input = window
         .update(visual, |shell, window, cx| {
-            let input = shell.sessions[&active].read(cx).input.clone();
+            let input = shell.sessions[&active].read(cx).input().clone();
             shell.sessions[&active].update(cx, |view, cx| {
-                view.input
+                view.input()
                     .update(cx, |input, cx| input.set_text("Keep this draft".into(), cx));
                 cx.notify();
             });
@@ -54,7 +62,7 @@ fn image_lightbox_opens_from_composer_and_sent_images_and_restores_focus(cx: &mu
     window
         .update(visual, |shell, w, cx| {
             assert!(input.focus_handle(cx).is_focused(w));
-            assert_eq!(input.read(cx).content.as_ref(), "Keep this draft");
+            assert_eq!(input.read(cx).text().as_ref(), "Keep this draft");
             assert!(shell.image_lightbox.is_none());
         })
         .unwrap();
@@ -68,24 +76,46 @@ fn image_lightbox_opens_from_composer_and_sent_images_and_restores_focus(cx: &mu
     assert!(visual.debug_bounds("composer-image-0").is_none());
     assert!(visual.debug_bounds("image-lightbox").is_none());
 
-    let data = base64::engine::general_purpose::STANDARD.encode(br##"<svg xmlns="http://www.w3.org/2000/svg" width="640" height="480"><rect width="640" height="480" fill="#4da3f5"/></svg>"##);
-    window.update(visual, |shell, _, cx| {
-        shell.sessions[&active].update(cx, |view, cx| {
-            view.summary.has_messages = true;
-            cx.notify();
-        });
-        let transcript = shell.sessions[&active].read(cx).transcript.clone();
-        transcript.update(cx, |view, cx| view.patch(0, vec![
-            monocode_core::transcript::Row { role: "user".into(), text: "Look at this".into(), first: true, sent_at: None },
-            monocode_core::transcript::Row { role: monocode_core::transcript::attachments::ROLE.into(), text: serde_json::json!([{"kind":"image", "name":"Persisted image", "mimeType":"image/svg+xml", "data":data}]).to_string(), first: true, sent_at: None },
-        ], cx));
-    }).unwrap();
+    let data = base64::engine::general_purpose::STANDARD.encode(BLUE_SVG);
+    let attachments = serde_json::json!([{
+        "kind": "image",
+        "name": "Persisted image",
+        "mimeType": "image/svg+xml",
+        "data": data,
+    }])
+    .to_string();
+    window
+        .update(visual, |shell, _, cx| {
+            shell.sessions[&active].update(cx, |view, cx| {
+                view.summary_mut().has_messages = true;
+                cx.notify();
+            });
+            let transcript = shell.sessions[&active].read(cx).transcript().clone();
+            let row = |role, text: &str| monocode_core::transcript::Row {
+                role,
+                text: text.into(),
+                first: true,
+                sent_at: None,
+                action: None,
+            };
+            transcript.update(cx, |view, cx| {
+                view.patch(
+                    0,
+                    vec![
+                        row(RowRole::User, "Look at this"),
+                        row(RowRole::Attachments, &attachments),
+                    ],
+                    cx,
+                )
+            });
+        })
+        .unwrap();
     visual.refresh().unwrap();
     let sent = visual.debug_bounds("transcript-image-0").unwrap();
     visual.simulate_click(sent.center(), Default::default());
     assert!(visual.debug_bounds("image-lightbox").is_some());
     assert!(visual.debug_bounds("lightbox-image").is_some());
-    // A press on the backdrop closes immediately, just like onMouseDown in React.
+    // A press on the backdrop closes immediately, before the release.
     visual.simulate_mouse_down(point(px(4.), px(4.)), MouseButton::Left, Default::default());
     visual.simulate_mouse_up(point(px(4.), px(4.)), MouseButton::Left, Default::default());
     assert!(visual.debug_bounds("image-lightbox").is_none());
@@ -94,5 +124,4 @@ fn image_lightbox_opens_from_composer_and_sent_images_and_restores_focus(cx: &mu
     let close = visual.debug_bounds("close-image-preview").unwrap();
     visual.simulate_click(close.center(), Default::default());
     assert!(visual.debug_bounds("image-lightbox").is_none());
-    std::fs::remove_file(path).unwrap();
 }

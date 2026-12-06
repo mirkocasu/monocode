@@ -1,10 +1,24 @@
-//! AddRemoteProjectDialog.tsx: browse host directories and remember their remote identity.
-use super::*;
-use crate::settings::widgets::secondary_button;
+//! The add-remote-project dialog: browse host directories and remember their
+//! remote identity.
+use super::Shell;
+use crate::theme::*;
+use crate::ui::icon;
+use crate::ui::secondary_button;
+use crate::{
+    input,
+    popover::{Anchor, popover},
+    store::{Database, locked},
+};
 use gpui::EventEmitter;
+use gpui::prelude::*;
+use gpui::{
+    AnyElement, App, Context, Entity, FocusHandle, Focusable, FontWeight, Role, SharedString,
+    Subscription, Window, div, px, rgb,
+};
 use monocode_core::remote::{Connections, Machine};
 use serde::Deserialize;
 use serde_json::json;
+use std::sync::Arc;
 
 pub(super) struct Open {
     picker: Entity<RemoteProjectPicker>,
@@ -178,7 +192,7 @@ impl RemoteProjectPicker {
         let Some(machine) = self.machine().cloned() else {
             return;
         };
-        let path = self.path.read(cx).content.trim().to_owned();
+        let path = self.path.read(cx).text().trim().to_owned();
         if path.is_empty() {
             return;
         }
@@ -272,15 +286,41 @@ impl RemoteProjectPicker {
 impl Render for RemoteProjectPicker {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let machine = self.machine().cloned();
-        let mut view = div().id("remote-project-picker").debug_selector(|| "remote-project-picker".into()).role(Role::Dialog).aria_label("Open folder on a machine")
+        let mut view = div()
+            .id("remote-project-picker")
+            .debug_selector(|| "remote-project-picker".into())
+            .role(Role::Dialog)
+            .aria_label("Open folder on a machine")
             .track_focus(&self.focus)
-            .p_4().flex().flex_col().gap_3().min_h_0().text_color(content(1.))
+            .p_4()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .min_h_0()
+            .text_color(content(1.))
             .on_key_down(cx.listener(|_, event: &gpui::KeyDownEvent, _, cx| {
-                if event.keystroke.key == "escape" { cx.stop_propagation(); cx.emit(Picked::Cancel); }
+                if event.keystroke.key == "escape" {
+                    cx.stop_propagation();
+                    cx.emit(Picked::Cancel);
+                }
             }))
-            .child(div().text_size(px(13.)).font_weight(FontWeight::MEDIUM).child("Open folder on a machine"))
-            .child(div().text_size(px(12.)).line_height(px(17.)).text_color(content(0.55))
-                .child("Sessions in this project run on that machine, using its checkout and its Codex or Claude Code sign-in. They keep running when you close MonoCode here."));
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .child("Open folder on a machine"),
+            )
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .line_height(px(17.))
+                    .text_color(content(0.55))
+                    .child(
+                        "Sessions in this project run on that machine, using its checkout and \
+                         its Codex or Claude Code sign-in. They keep running when you close \
+                         MonoCode here.",
+                    ),
+            );
         if !self.loaded {
             view = view.child(
                 div()
@@ -331,7 +371,7 @@ impl Render for RemoteProjectPicker {
                         .child(format!("On {}", machine.name)),
                 );
             }
-            let path = self.path.read(cx).content.trim().to_owned();
+            let path = self.path.read(cx).text().trim().to_owned();
             view = view.child(
                 div()
                     .flex()
@@ -361,7 +401,7 @@ impl Render for RemoteProjectPicker {
                         )
                         .child("Browse")
                         .on_click(cx.listener(|this, _, _, cx| {
-                            let path = this.path.read(cx).content.trim().to_owned();
+                            let path = this.path.read(cx).text().trim().to_owned();
                             if !path.is_empty() {
                                 this.browse(Some(path), cx);
                             }
@@ -421,7 +461,7 @@ impl Render for RemoteProjectPicker {
                     .role(Role::Alert)
                     .text_size(px(12.))
                     .line_height(px(17.))
-                    .text_color(rgb(0xf87171))
+                    .text_color(rgb(crate::ui::DANGER))
                     .child(self.error.clone()),
             );
         }
@@ -449,7 +489,7 @@ impl Render for RemoteProjectPicker {
                                 "open-remote-project",
                                 if self.opening { "Opening…" } else { "Open" },
                             ),
-                            self.opening || self.path.read(cx).content.trim().is_empty(),
+                            self.opening || self.path.read(cx).text().trim().is_empty(),
                         )
                         .on_click(cx.listener(|this, _, _, cx| this.open(cx))),
                     )
@@ -524,7 +564,7 @@ impl Shell {
                 .child(crate::modal::scrim("remote-project-scrim"))
                 .child(
                     popover("remote-project-modal", anchor)
-                        .modal_surface(self.workspace.boxy_layout())
+                        .modal_surface(self.layout_mode().squared())
                         .width(width)
                         .max_height(viewport.height.as_f32() * 0.7)
                         .gap(0.)

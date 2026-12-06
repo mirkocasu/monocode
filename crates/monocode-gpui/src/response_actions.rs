@@ -1,48 +1,8 @@
-use crate::{popover::AnchorSlot, theme::*};
+//! The small icon buttons under a transcript's messages.
+use crate::theme::*;
+use crate::ui::icon;
 use gpui::{Role, SharedString, div, prelude::*, px};
-use monocode_core::{
-    agent::Settings,
-    response::{Target, TransferKind},
-    transcript::Row,
-};
 
-pub(crate) enum Request {
-    RemotePlan {
-        id: String,
-        text: String,
-        build: bool,
-    },
-    QuoteSelection {
-        text: String,
-    },
-    EditLastTurn {
-        turn: usize,
-    },
-    Draft {
-        send: bool,
-    },
-    SaveNote {
-        turn: usize,
-        text: String,
-        selection: bool,
-    },
-    Target {
-        turn: usize,
-        kind: TransferKind,
-        anchor: AnchorSlot,
-    },
-}
-#[derive(Clone)]
-pub(crate) struct Transfer {
-    pub kind: TransferKind,
-    pub target: Target,
-    pub from: String,
-    pub turn: Vec<Row>,
-    pub through: Vec<Row>,
-    pub cwd: String,
-    pub title: String,
-    pub settings: Settings,
-}
 pub(crate) fn button(
     turn: usize,
     action: &'static str,

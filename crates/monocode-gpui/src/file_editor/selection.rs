@@ -1,8 +1,10 @@
-//! EditorSelectionMenu + editorSelection.ts: share a compact file/line reference.
+//! The selection menu: shares a compact file and line reference.
 use super::{FileEditor, FileEvent};
+use crate::ui::AnchorSlot;
+use crate::ui::icon;
 use crate::{
     input::Input,
-    popover::{Align, Anchor, AnchorSlot, Side, popover},
+    popover::{Align, Anchor, Side, popover},
     theme::*,
 };
 use gpui::{
@@ -117,7 +119,7 @@ impl FileEditor {
             return;
         }
         self.selection.pending = false;
-        if !self.visible || self.preview || self.document.is_none() {
+        if !self.visible || self.preview || self.document().is_none() {
             return;
         }
         let input = self.input.read(cx);
@@ -128,11 +130,12 @@ impl FileEditor {
         let Some(anchor) = input.selection_anchor() else {
             return;
         };
+        let root = self.checkout_root(cx);
         let path = Path::new(&self.path)
-            .strip_prefix(&self.cwd)
+            .strip_prefix(root.as_deref().unwrap_or(Path::new("")))
             .unwrap_or_else(|_| Path::new(&self.path))
             .to_string_lossy();
-        let Some(reference) = reference_for_selection(&path, &input.content, range.clone()) else {
+        let Some(reference) = reference_for_selection(&path, input.text(), range.clone()) else {
             return;
         };
         self.selection.target = Some(Target {
@@ -156,7 +159,7 @@ impl FileEditor {
             self.selection.dismiss();
         }
         self.selection.viewport = Some(viewport);
-        if !self.visible || self.preview || self.document.is_none() {
+        if !self.visible || self.preview || self.document().is_none() {
             return None;
         }
         if self.selection.pending
@@ -165,9 +168,8 @@ impl FileEditor {
         {
             // Layout first, then capture the caret after any scroll-to-selection.
             self.selection.scheduled = true;
-            let view = cx.entity().downgrade();
-            window.on_next_frame(move |_, cx| {
-                let _ = view.update(cx, |this, cx| this.capture_code_selection(cx));
+            crate::frame::after_paint(&cx.entity().downgrade(), window, |this, cx| {
+                this.capture_code_selection(cx)
             });
         }
         let target = self.selection.target.clone()?;
@@ -227,17 +229,13 @@ impl FileEditor {
         let slot = self.selection.surface.clone();
         let weak = cx.entity().downgrade();
         gpui::canvas(
-            move |bounds, _, cx| {
+            move |bounds, window, _| {
                 if slot.get().is_some_and(|old| old != bounds) {
-                    let _ = weak.update(cx, |this, cx| {
+                    crate::frame::after_paint(&weak, window, |this, cx| {
                         let was_open = this.selection.target.is_some();
                         this.selection.dismiss();
                         if was_open {
-                            // A notification sent while drawing is dropped.
-                            let weak = cx.entity().downgrade();
-                            cx.defer(move |cx| {
-                                let _ = weak.update(cx, |_, cx| cx.notify());
-                            });
+                            cx.notify();
                         }
                     });
                 }

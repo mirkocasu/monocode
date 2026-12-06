@@ -1,5 +1,10 @@
-use super::*;
-use crate::popover::{MenuAction, MenuItem};
+use super::{Monos, panels::OpenPicker};
+use crate::{
+    popover::{Anchor, Menu, MenuAction, MenuEvent, MenuItem},
+    store::locked,
+};
+use gpui::{AppContext, Context, Window};
+use monocode_core::{mono, provider::Kind};
 use serde::{Deserialize, Serialize};
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -47,7 +52,7 @@ impl Filters {
 }
 impl Monos {
     pub(super) fn filter_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let f = &self.session_filters;
+        let f = &self.surfaces.session_filters;
         let mut items: Vec<MenuItem> = vec![
             MenuAction::new("archived", "Show archived")
                 .checked(f.show_archived)
@@ -99,7 +104,7 @@ impl Monos {
         let menu = cx.new(|cx| Menu::new("Filter Mono sessions", items, window, cx).width(228.));
         let events = cx.subscribe(&menu, |this, _, event: &MenuEvent, cx| {
             if let MenuEvent::Picked(id, _) = event {
-                let f = &mut this.session_filters;
+                let f = &mut this.surfaces.session_filters;
                 match id.as_ref() {
                     "archived" => f.show_archived = !f.show_archived,
                     "unavailable" => f.show_unavailable = !f.show_unavailable,
@@ -120,19 +125,18 @@ impl Monos {
                 };
                 let store = this.store.clone();
                 let text = serde_json::to_string(f).unwrap_or_default();
-                cx.background_executor()
-                    .spawn(async move {
-                        let _ = locked(&store)
-                            .and_then(|db| db.save_setting("mono-session-filters", &text));
-                    })
-                    .detach();
+                let work = cx.background_executor().spawn(async move {
+                    locked(&store)?.save_setting("mono-session-filters", &text)
+                });
+                this.surface(work, cx);
             }
-            this.picker = None;
+            this.surfaces.overlays.picker = None;
             cx.notify();
         });
-        self.picker = Some(OpenPicker {
+        self.surfaces.overlays.picker = Some(OpenPicker {
+            schedule: None,
             menu,
-            anchor: Anchor::Slot(self.session_filter_anchor.clone()),
+            anchor: Anchor::Slot(self.surfaces.overlays.session_filter_anchor.clone()),
             width: 228.,
             align: crate::popover::Align::Start,
             _events: vec![events],

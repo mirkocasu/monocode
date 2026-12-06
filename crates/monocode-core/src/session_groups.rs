@@ -1,11 +1,10 @@
-//! The sidebar's session grouping: sessionFolders.ts, sessionReminders.ts and
-//! sessionWorkItem.ts's URL parsing, without their storage.
+//! The sidebar's session grouping: folders, reminders and linked work items,
+//! without their storage.
 use chrono::{Datelike, Duration, NaiveDateTime, NaiveTime};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::Path;
 
-/// sessionFolders.ts's `SessionFolder`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Folder {
     pub id: String,
@@ -152,8 +151,8 @@ pub enum Entry {
     Session(i64),
 }
 
-/// buildSessionList: pins lead, followed by reminders, folders and loose
-/// sessions. Reminder membership only changes this view.
+/// Pins lead, followed by reminders, folders and loose sessions. Reminder
+/// membership only changes this view.
 pub fn build_list(
     visible: &[i64],
     pinned: impl Fn(i64) -> bool,
@@ -205,8 +204,7 @@ pub fn build_list(
     entries
 }
 
-/// sessionListNavigationIds: the sessions as shown, folded groups skipped
-/// unless a search has opened them.
+/// The sessions as shown, folded groups skipped unless a search has opened them.
 pub fn navigation_ids(entries: &[Entry], expand_collapsed: bool) -> Vec<i64> {
     let mut ids = Vec::new();
     for entry in entries {
@@ -234,7 +232,7 @@ pub const REMINDER_PRESETS: [&str; 5] = [
     "reminder:next-week",
 ];
 
-/// reminderTime in local wall-clock time; None for a time already past.
+/// A preset's time in local wall-clock time; None for a time already past.
 pub fn reminder_at(preset: &str, now: NaiveDateTime) -> Option<NaiveDateTime> {
     let nine = NaiveTime::from_hms_opt(9, 0, 0)?;
     let at = match preset {
@@ -256,7 +254,7 @@ pub fn reminder_at(preset: &str, now: NaiveDateTime) -> Option<NaiveDateTime> {
     (at > now).then_some(at)
 }
 
-/// sessionReminderPresets: id, label and whether it can still be chosen.
+/// Each preset's id, label and whether it can still be chosen.
 pub fn reminder_presets(now: NaiveDateTime) -> Vec<(&'static str, String, bool)> {
     let clock = |hours| {
         reminder_at(hours, now)
@@ -284,12 +282,11 @@ pub fn reminder_presets(now: NaiveDateTime) -> Vec<(&'static str, String, bool)>
     ]
 }
 
-/// formatReminderTime: "Mon, Oct 19, 15:00".
+/// "Mon, Oct 19, 15:00".
 pub fn format_reminder(at: NaiveDateTime) -> String {
     at.format("%a, %b %-d, %-H:%M").to_string()
 }
 
-/// session.ts's `LinkedWorkItem`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkItem {
     /// "issue" or "pr".
@@ -299,52 +296,24 @@ pub struct WorkItem {
     pub url: String,
 }
 
-/// parseGithubWorkItemUrl: the first github.com issue or pull request URL.
+/// The first github.com issue or pull request URL in `text`.
 pub fn parse_github_work_item(text: &str) -> Option<WorkItem> {
-    let name = |s: &str| {
-        !s.is_empty()
-            && s.chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
-    };
     let lower = text.to_ascii_lowercase();
-    for (start, _) in lower.match_indices("github.com/") {
-        let scheme = &lower[..start];
-        if !(scheme.ends_with("https://") || scheme.ends_with("http://")) {
-            continue;
-        }
-        let mut parts = text[start + "github.com/".len()..].splitn(4, '/');
-        let (Some(owner), Some(repo), Some(kind), Some(rest)) =
-            (parts.next(), parts.next(), parts.next(), parts.next())
-        else {
-            continue;
-        };
-        let kind = match kind.to_ascii_lowercase().as_str() {
-            "pull" => "pr",
-            "issues" => "issue",
-            _ => continue,
-        };
-        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-        // `\b` after the number: it must not run on into a word.
-        let after = rest[digits.len()..].chars().next();
-        if !name(owner) || !name(repo) || after.is_some_and(|c| c.is_alphanumeric() || c == '_') {
-            continue;
-        }
-        let Some(number) = digits.parse::<u64>().ok().filter(|&n| n > 0) else {
-            continue;
-        };
-        let repo = format!("{owner}/{repo}");
-        let url = format!(
-            "https://github.com/{repo}/{}/{number}",
-            if kind == "pr" { "pull" } else { "issues" }
-        );
-        return Some(WorkItem {
-            kind: kind.into(),
-            repo,
-            number,
-            url,
-        });
-    }
-    None
+    lower
+        .match_indices("github.com/")
+        .find_map(|(start, host)| {
+            let scheme = &lower[..start];
+            if !(scheme.ends_with("https://") || scheme.ends_with("http://")) {
+                return None;
+            }
+            let link = crate::user_links::github_work_item_path(&text[start + host.len()..])?;
+            Some(WorkItem {
+                kind: link.kind.into(),
+                url: github_url(&link.repo, link.kind, link.number),
+                repo: link.repo,
+                number: link.number,
+            })
+        })
 }
 
 fn github_url(repo: &str, kind: &str, number: u64) -> String {
@@ -354,16 +323,11 @@ fn github_url(repo: &str, kind: &str, number: u64) -> String {
 
 fn valid_repo(repo: &str) -> bool {
     repo.split_once('/').is_some_and(|(owner, name)| {
-        [owner, name].iter().all(|part| {
-            !part.is_empty()
-                && part
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
-        })
+        crate::user_links::is_github_name(owner) && crate::user_links::is_github_name(name)
     })
 }
 
-/// sessionWorkItem.ts's explicitHint: "PR #12", "pull request 12", "issue 7".
+/// A numbered reference: "PR #12", "pull request 12", "issue 7".
 fn explicit_work_item_hint(message: &str) -> Option<(&'static str, u64)> {
     static PATTERNS: std::sync::LazyLock<[(&str, regex::Regex); 2]> =
         std::sync::LazyLock::new(|| {
@@ -386,7 +350,7 @@ fn references_current_pr(message: &str) -> bool {
     RE.is_match(message)
 }
 
-/// resolveLinkedWorkItem: a first message's explicit GitHub context, as one
+/// A first message's explicit GitHub context, as one
 /// stable identity. A URL wins; then a numbered reference (or the title
 /// model's hint) in the working copy's repository; then "this PR", meaning
 /// the current branch's pull request. Lookups that fail link nothing.
@@ -566,6 +530,29 @@ mod tests {
         ] {
             assert_eq!(parse_github_work_item(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn a_github_url_links_the_same_work_item_everywhere() {
+        for url in [
+            "https://github.com/acme/app/pull/12",
+            "https://github.com/acme/app/pull/12/files",
+            "https://github.com/acme/app/issues/7#issuecomment-1",
+            "https://github.com/acme/app/pull/012",
+            "https://github.com/acme/app/pull/9007199254740993",
+            "https://github.com/a%41/app/pull/3",
+            "https://github.com/acme/app/pull/12-fix",
+        ] {
+            let sidebar = parse_github_work_item(url).map(|item| (item.repo, item.number));
+            let preview = crate::user_links::parse_user_message_link(url)
+                .and_then(|found| found.link.github_work_item)
+                .map(|item| (item.repo, item.number));
+            assert_eq!(sidebar, preview, "{url}");
+        }
+        assert_eq!(
+            parse_github_work_item("https://github.com/acme/app/pull/012"),
+            None
+        );
     }
 
     #[test]

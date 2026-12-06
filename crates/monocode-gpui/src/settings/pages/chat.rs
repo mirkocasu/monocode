@@ -1,10 +1,10 @@
-//! ChatPage.
+//! The Chat page.
 use crate::settings::SettingsView;
 use gpui::{AnyElement, Context};
 
 impl SettingsView {
     pub(super) fn chat_page(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let p = self.prefs.clone();
+        let p = &self.prefs;
         let transcript = vec![
             self.row(
                 Some("transcript-layout"),
@@ -14,8 +14,11 @@ impl SettingsView {
                 vec![self.segmented(
                     "transcript-layout",
                     "Transcript layout",
-                    &p.transcript_layout,
-                    &[("full", "Full width"), ("chat", "Chat")],
+                    p.transcript_layout_mode().id(),
+                    &[
+                        (crate::settings::TranscriptLayout::Full.id(), "Full width"),
+                        (crate::settings::TranscriptLayout::Chat.id(), "Chat"),
+                    ],
                     cx,
                     |this, v, cx| this.update(cx, |p| p.transcript_layout = v.into()),
                 )],
@@ -25,56 +28,56 @@ impl SettingsView {
                 false,
                 "Anchor prompts to top",
                 Some("Place new prompts at the top, with replies below.".into()),
-                vec![self.toggle(
+                self.toggle(
                     "anchor-prompts",
                     "Anchor prompts to top",
                     p.anchor_prompts,
                     false,
                     cx,
                     |this, on, cx| this.update(cx, |p| p.anchor_prompts = on),
-                )],
+                ),
             ),
             self.row(
                 Some("paced-reveal"),
                 false,
                 "Smooth text reveal",
                 Some("Reveal incoming text gradually.".into()),
-                vec![self.toggle(
+                self.toggle(
                     "paced-reveal",
                     "Smooth text reveal",
                     p.paced_reveal,
                     false,
                     cx,
                     |this, on, cx| this.update(cx, |p| p.paced_reveal = on),
-                )],
+                ),
             ),
             self.row(
                 Some("collapse-tool-groups"),
                 false,
                 "Collapse tool groups",
                 Some("Keep tool groups closed, even while they run. Click a group to see its steps.".into()),
-                vec![self.toggle(
+                self.toggle(
                     "collapse-tool-groups",
                     "Collapse tool groups",
                     p.collapse_tool_groups,
                     false,
                     cx,
                     |this, on, cx| this.update(cx, |p| p.collapse_tool_groups = on),
-                )],
+                ),
             ),
             self.row(
                 Some("fold-finished-work"),
                 false,
                 "Fold finished work",
                 Some("Fold a finished reply's tool calls under \"worked for\". Turn off to keep text and tool groups inline.".into()),
-                vec![self.toggle(
+                self.toggle(
                     "fold-finished-work",
                     "Fold finished work",
                     p.fold_finished_work,
                     false,
                     cx,
                     |this, on, cx| this.update(cx, |p| p.fold_finished_work = on),
-                )],
+                ),
             ),
         ];
         let composer = vec![
@@ -86,8 +89,11 @@ impl SettingsView {
                 vec![self.segmented(
                     "follow-up",
                     "Follow-up behavior",
-                    &p.follow_up,
-                    &[("queue", "Queue"), ("steer", "Steer")],
+                    p.follow_up_mode().id(),
+                    &[
+                        (crate::settings::FollowUpMode::Queue.id(), "Queue"),
+                        (crate::settings::FollowUpMode::Steer.id(), "Steer"),
+                    ],
                     cx,
                     |this, v, cx| this.update(cx, |p| p.follow_up = v.into()),
                 )],
@@ -100,8 +106,11 @@ impl SettingsView {
                 vec![self.segmented(
                     "model-controls",
                     "Model controls",
-                    &p.model_controls,
-                    &[("menu", "Menu"), ("beside", "Beside")],
+                    p.model_controls_mode().id(),
+                    &[
+                        (crate::settings::ModelControls::Menu.id(), "Menu"),
+                        (crate::settings::ModelControls::Beside.id(), "Beside"),
+                    ],
                     cx,
                     |this, v, cx| this.update(cx, |p| p.model_controls = v.into()),
                 )],
@@ -111,14 +120,14 @@ impl SettingsView {
                 false,
                 "Autocorrect",
                 Some("Spell check and autocorrect prompts.".into()),
-                vec![self.toggle(
+                self.toggle(
                     "composer-autocorrect",
                     "Autocorrect",
                     p.autocorrect,
                     false,
                     cx,
                     |this, on, cx| this.update(cx, |p| p.autocorrect = on),
-                )],
+                ),
             ),
         ];
         let editor = vec![self.row(
@@ -126,14 +135,14 @@ impl SettingsView {
             true,
             "Format on save",
             Some("Format supported files with Prettier before saving.".into()),
-            vec![self.toggle(
+            self.toggle(
                 "format-on-save",
                 "Format on save",
                 p.format_on_save,
                 false,
                 cx,
                 |this, on, cx| this.update(cx, |p| p.format_on_save = on),
-            )],
+            ),
         )];
         let review = vec![self.row(
             Some("diff-view"),
@@ -143,8 +152,11 @@ impl SettingsView {
             vec![self.segmented(
                 "diff-view",
                 "Diff view",
-                &p.diff_view,
-                &[("editor", "Editor"), ("unified", "Unified")],
+                p.diff_view_mode().id(),
+                &[
+                    (crate::settings::DiffViewMode::Editor.id(), "Editor"),
+                    (crate::settings::DiffViewMode::Unified.id(), "Unified"),
+                ],
                 cx,
                 |this, v, cx| this.update(cx, |p| p.diff_view = v.into()),
             )],
@@ -155,14 +167,14 @@ impl SettingsView {
                 true,
                 "Composer mascot",
                 Some("Show the project mascot while an agent works.".into()),
-                vec![self.toggle(
+                self.toggle(
                     "composer-mascot",
                     "Composer mascot",
                     p.composer_mascot,
                     false,
                     cx,
                     |this, on, cx| this.update(cx, |p| p.composer_mascot = on),
-                )],
+                ),
             ),
             self.row(
                 Some("empty-session"),
@@ -172,8 +184,12 @@ impl SettingsView {
                 vec![self.segmented(
                     "empty-session",
                     "Empty session",
-                    &p.empty_session,
-                    &[("ink", "Ink"), ("games", "Games"), ("none", "Off")],
+                    p.empty_session_fill().id(),
+                    &[
+                        (crate::settings::EmptySession::Ink.id(), "Ink"),
+                        (crate::settings::EmptySession::Games.id(), "Games"),
+                        (crate::settings::EmptySession::None.id(), "Off"),
+                    ],
                     cx,
                     |this, v, cx| this.update(cx, |p| p.empty_session = v.into()),
                 )],

@@ -29,6 +29,29 @@ fn identity_projects_order_and_hidden_sessions_survive_restart() {
     assert_ne!(saved.monos[0].mascot, saved.monos[1].mascot);
 }
 #[test]
+fn saving_an_unchanged_roster_writes_nothing() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("native.sqlite");
+    let db = Store::open(&path).unwrap();
+    let mut roster = Roster::default();
+    let id = roster.create(vec!["/app".into()]).id.clone();
+    assert!(
+        roster.save(&db).unwrap(),
+        "the first save stores the roster"
+    );
+    assert!(
+        !roster.save(&db).unwrap(),
+        "an identical roster is not stored again"
+    );
+    roster.get_mut(&id).unwrap().name = "Ada".into();
+    assert!(roster.save(&db).unwrap());
+    let other = Store::open(&path).unwrap();
+    assert!(
+        !roster.save(&other).unwrap(),
+        "another handle on the same file sees what is already stored"
+    );
+}
+#[test]
 fn memory_supersedes_uniquely_redacts_and_archives_before_prompt_budget() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
@@ -64,6 +87,33 @@ fn memory_supersedes_uniquely_redacts_and_archives_before_prompt_budget() {
         1
     );
     assert!(memory::topic("../secret").is_err());
+}
+#[test]
+fn a_replacement_that_overflows_memory_is_not_the_entry_archived() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let id = "memory-replace";
+    let fact = |n: usize, len: usize| format!("fact {n:02} {}", "x".repeat(len));
+    let mut full = String::new();
+    for n in 0..47 {
+        full.push_str(&memory::entry(&fact(n, 490), "2026-10-18", None).unwrap());
+        full.push('\n');
+    }
+    assert!(full.len() <= memory::MAX_BYTES);
+    memory::edit(root, id, None, |_| Ok(full.clone())).unwrap();
+    let longer = memory::entry(&fact(0, 990), &memory::date(), None).unwrap();
+    memory::edit(root, id, None, |old| {
+        memory::replace(old, "fact 00 ", Some(&longer), &memory::date())
+    })
+    .unwrap();
+    let file = memory::read(root, id, None).unwrap().text.unwrap();
+    assert!(file.contains(&longer), "the new entry stays in MEMORY.md");
+    let archive = files::read(root, id, None, "memory/archive.md")
+        .unwrap()
+        .text
+        .unwrap();
+    assert!(!archive.contains(&fact(0, 990)));
+    assert!(archive.contains(&fact(1, 490)));
 }
 #[test]
 fn habit_updates_retry_conflicts_without_losing_other_edits() {
@@ -137,31 +187,6 @@ fn schedules_are_strictly_future_and_reject_invalid_fields() {
     assert_eq!(s.minute, 15);
 }
 #[test]
-fn delivery_receipt_is_saved_with_the_user_message() {
-    let temp = tempfile::tempdir().unwrap();
-    let path = temp.path().join("native.sqlite");
-    let mut db = Store::open(&path).unwrap();
-    let session = db.create("codex", "/project").unwrap();
-    let row = Row {
-        role: "user".into(),
-        text: "hello".into(),
-        first: true,
-        sent_at: None,
-    };
-    db.write_rows_with_message(session.id, 0, std::slice::from_ref(&row), Some("message-1"))
-        .unwrap();
-    drop(db);
-    let db = Store::open(&path).unwrap();
-    assert_eq!(db.load(session.id).unwrap().rows, vec![row]);
-    assert_eq!(
-        db.setting(&format!("mono-delivered:{}:message-1", session.id))
-            .unwrap()
-            .as_deref(),
-        Some("1")
-    );
-}
-
-#[test]
 fn context_shows_how_to_delegate_without_running_help() {
     let mono = Mono {
         projects: vec!["/repo".into()],
@@ -181,7 +206,6 @@ fn context_shows_how_to_delegate_without_running_help() {
     let start = r#"/Applications/Monocode.app/monocode app sessions.start --json '{"project":"<assigned path>","title":"<short title>","prompt":"<complete instructions>","notifyOnComplete":true}'"#;
     let rules = instructions(&mono, executable);
     assert!(rules.contains(start));
-    assert!(rules.contains("## Be quick"));
     assert!(rules.contains("- /repo"));
     // Without system instructions, the rules ride along in the message.
     let inline = context(&mono, &files, executable, false);
@@ -253,4 +277,214 @@ fn subsessions_normalize_away_when_everything_is_inherited() {
         ..Default::default()
     };
     assert_eq!(orphan.normalized(), None);
+}
+
+#[test]
+fn a_launch_origin_keeps_a_53_bit_session_id_and_reads_the_packed_form() {
+    let shared_schema_session = (1_i64 << 52) + 12_345;
+    let launch = |origin: Origin| Launch {
+        session_id: 9,
+        cwd: "/project".into(),
+        title: "Review".into(),
+        harness: "codex".into(),
+        model: None,
+        origin,
+        notify_on_complete: true,
+        completed: false,
+        dismissed: false,
+    };
+    let origin = Origin {
+        session: shared_schema_session,
+        turn: 7,
+    };
+    let saved = serde_json::to_string(&launch(origin)).unwrap();
+    let back: Launch = serde_json::from_str(&saved).unwrap();
+    assert_eq!(back.origin, origin);
+    assert!(back.awaits(shared_schema_session));
+    assert!(
+        !back.awaits(12_345),
+        "the low bits alone are not the session"
+    );
+
+    let mut legacy: serde_json::Value = serde_json::from_str(&saved).unwrap();
+    legacy.as_object_mut().unwrap().remove("origin");
+    legacy["originTurn"] = ((3_u64 << 32) | 9).into();
+    let migrated: Launch = serde_json::from_value(legacy).unwrap();
+    assert_eq!(
+        migrated.origin,
+        Origin {
+            session: 3,
+            turn: 9
+        }
+    );
+
+    let mut done = back;
+    done.completed = true;
+    assert!(!done.awaits(shared_schema_session));
+}
+
+fn written(id: &str, body: &str) -> Document {
+    Document {
+        id: id.into(),
+        kind: "document".into(),
+        title: "Plan".into(),
+        summary: String::new(),
+        body: body.into(),
+        created_at: 1,
+        updated_at: 2,
+    }
+}
+
+#[test]
+fn document_bodies_are_not_part_of_the_saved_roster() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = Store::open(&temp.path().join("native.sqlite")).unwrap();
+    let mut roster = Roster::default();
+    let id = roster.create(vec!["/app".into()]).id.clone();
+    let body = "x".repeat(200_000);
+    let mono = roster.get_mut(&id).unwrap();
+    mono.documents.push(written("plan", &body));
+    roster.save(&db).unwrap();
+    assert!(db.setting("mono-roster").unwrap().unwrap().len() < 10_000);
+    let loaded = Roster::load(&db).unwrap();
+    let document = &loaded.get(&id).unwrap().documents[0];
+    assert_eq!((document.title.as_str(), document.updated_at), ("Plan", 2));
+    assert!(document.body.is_empty());
+}
+
+#[test]
+fn bodies_saved_in_the_roster_by_an_earlier_build_move_to_their_own_rows() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = Store::open(&temp.path().join("native.sqlite")).unwrap();
+    let mut roster = Roster::default();
+    let id = roster.create(vec!["/app".into()]).id.clone();
+    let mono = roster.get_mut(&id).unwrap();
+    mono.documents.push(written("plan", "Step one"));
+    let mut legacy = serde_json::to_value(&roster).unwrap();
+    legacy["monos"][0]["documents"][0]["body"] = "Step one".into();
+    db.save_setting("mono-roster", &legacy.to_string()).unwrap();
+    let loaded = Roster::load(&db).unwrap();
+    assert!(loaded.get(&id).unwrap().documents[0].body.is_empty());
+    assert_eq!(
+        db.mono_body(&id, "plan").unwrap().as_deref(),
+        Some("Step one")
+    );
+    loaded.save(&db).unwrap();
+    assert_eq!(
+        db.mono_body(&id, "plan").unwrap().as_deref(),
+        Some("Step one")
+    );
+
+    // An earlier build sharing the database edits the document again.
+    legacy["monos"][0]["documents"][0]["body"] = "Step two".into();
+    db.save_setting("mono-roster", &legacy.to_string()).unwrap();
+    Roster::load(&db).unwrap();
+    assert_eq!(
+        db.mono_body(&id, "plan").unwrap().as_deref(),
+        Some("Step two")
+    );
+}
+
+#[test]
+fn a_body_moves_to_its_row_even_when_the_desktop_also_lists_the_mono() {
+    let temp = tempfile::tempdir().unwrap();
+    let id = "desktop-mono";
+    let preferences = crate::desktop_preferences::DesktopPreferences::from_values(&[(
+        "monocode:mono-roster",
+        serde_json::json!([{"id": id, "name": "Atlas"}]),
+    )]);
+    let db = Store::open_with_preferences(
+        &temp.path().join("native.sqlite"),
+        false,
+        std::sync::Arc::new(preferences),
+    )
+    .unwrap();
+    let legacy = serde_json::json!({"monos":[{"id":id,"documents":[{
+        "id":"plan","kind":"document","title":"Plan","summary":"",
+        "body":"Step one","createdAt":1,"updatedAt":2
+    }]}],"hiddenSessions":[]});
+    db.save_setting("mono-roster", &legacy.to_string()).unwrap();
+    let loaded = Roster::load(&db).unwrap();
+    assert_eq!(loaded.get(id).unwrap().name, "Atlas");
+    assert_eq!(
+        db.mono_body(id, "plan").unwrap().as_deref(),
+        Some("Step one")
+    );
+}
+
+/// The roster as builds from before document bodies had rows read it.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[allow(dead_code)]
+struct EarlierLaunch {
+    session_id: i64,
+    cwd: String,
+    title: String,
+    harness: String,
+    model: Option<String>,
+    origin_turn: u64,
+    notify_on_complete: bool,
+}
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[allow(dead_code)]
+struct EarlierDocument {
+    id: String,
+    kind: String,
+    title: String,
+    summary: String,
+    body: String,
+    created_at: u64,
+    updated_at: u64,
+}
+#[derive(serde::Deserialize)]
+#[allow(dead_code)]
+struct EarlierMono {
+    launches: Vec<EarlierLaunch>,
+    documents: Vec<EarlierDocument>,
+}
+
+#[test]
+fn an_earlier_build_sharing_the_database_still_reads_the_roster() {
+    let mut mono = Mono::default();
+    mono.documents.push(written("plan", "Step one"));
+    mono.launches.push(Launch {
+        session_id: 9,
+        cwd: "/project".into(),
+        title: "Review".into(),
+        harness: "codex".into(),
+        model: None,
+        origin: Origin {
+            session: 3,
+            turn: 9,
+        },
+        notify_on_complete: true,
+        completed: false,
+        dismissed: false,
+    });
+    let saved = serde_json::to_string(&mono).unwrap();
+    let earlier: EarlierMono = serde_json::from_str(&saved).unwrap();
+    assert_eq!(earlier.launches[0].origin_turn, (3 << 32) | 9);
+    assert!(earlier.documents[0].body.is_empty());
+    let back: Mono = serde_json::from_str(&saved).unwrap();
+    assert_eq!(back.launches, mono.launches);
+}
+
+#[test]
+fn refreshing_unchanged_work_reports_no_change_and_keeps_native_documents() {
+    let mut mono = Mono::default();
+    mono.documents.push(written("native", "kept"));
+    let work = || (vec![written("from-chat", "")], Vec::new());
+    let (documents, launches) = work();
+    assert!(mono.apply_work(documents, launches).unwrap());
+    let (documents, launches) = work();
+    assert!(!mono.apply_work(documents, launches).unwrap());
+    assert_eq!(
+        mono.documents
+            .iter()
+            .map(|d| d.id.as_str())
+            .collect::<Vec<_>>(),
+        ["native", "from-chat"]
+    );
+    assert_eq!(mono.documents[0].body, "kept");
 }

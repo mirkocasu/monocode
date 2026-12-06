@@ -1,10 +1,11 @@
 //! Visual-only tool captions shared by restored desktop blocks and live tools.
-use super::{ToolCall, ToolState};
+use super::{ToolAction, ToolCall, ToolState};
+use crate::util::json::first_text;
 use serde_json::Value;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToolPresentation {
-    pub action: String,
+    pub action: ToolAction,
     pub target: String,
     /// Original path, before shortening it against the working directory.
     pub file_path: Option<String>,
@@ -24,7 +25,7 @@ pub struct CommandStep {
     /// Operator joining this step to the previous one; `None` for the first.
     pub op: Option<&'static str>,
     pub command: String,
-    pub action: &'static str,
+    pub action: ToolAction,
     pub target: String,
     pub file_path: Option<String>,
     pub start_line: Option<u64>,
@@ -35,7 +36,7 @@ impl ToolPresentation {
     pub fn search_patterns(&self) -> Vec<&str> {
         let query = self.target.as_str();
         let single = || vec![query];
-        if self.action != "Find" || query.contains(['\\', '[', ']', '(', ')']) {
+        if self.action != ToolAction::Find || query.contains(['\\', '[', ']', '(', ')']) {
             return single();
         }
         if let Some(command) = &self.command {
@@ -71,13 +72,15 @@ impl ToolPresentation {
 pub(super) fn present(call: &ToolCall, fallback_cwd: Option<&str>) -> ToolPresentation {
     if call.is_compaction() {
         return ToolPresentation {
-            action: match call.state {
-                ToolState::Running => "Compacting context…",
-                ToolState::Completed => "Context compacted",
-                ToolState::Failed => "Context compaction failed",
-                ToolState::Cancelled => "Context compaction cancelled",
-            }
-            .into(),
+            action: ToolAction::Other(
+                match call.state {
+                    ToolState::Running => "Compacting context…",
+                    ToolState::Completed => "Context compacted",
+                    ToolState::Failed => "Context compaction failed",
+                    ToolState::Cancelled => "Context compaction cancelled",
+                }
+                .into(),
+            ),
             target: String::new(),
             file_path: None,
             start_line: None,
@@ -90,12 +93,12 @@ pub(super) fn present(call: &ToolCall, fallback_cwd: Option<&str>) -> ToolPresen
         let input = serde_json::from_str::<Value>(&call.input).unwrap_or(Value::Null);
         let from = input["from"].as_str().unwrap_or("the previous model");
         return ToolPresentation {
-            action: match call.state {
+            action: ToolAction::Other(match call.state {
                 ToolState::Running => format!("Transferring from {from}"),
                 ToolState::Completed => format!("Transferred from {from}"),
                 ToolState::Failed => format!("Transfer from {from} failed"),
                 ToolState::Cancelled => format!("Transfer from {from} cancelled"),
-            },
+            }),
             target: String::new(),
             file_path: None,
             start_line: None,
@@ -107,7 +110,7 @@ pub(super) fn present(call: &ToolCall, fallback_cwd: Option<&str>) -> ToolPresen
     if let Some(step) = visual_tool(&call.name) {
         let running = call.state == ToolState::Running;
         let input = serde_json::from_str::<Value>(&call.input).unwrap_or(Value::Null);
-        let title = string(&input, &["title"]).unwrap_or_else(|| "a chart".into());
+        let title = first_text(&input, &["title"]).unwrap_or_else(|| "a chart".into());
         let (action, target) = match step {
             VisualStep::Docs => (
                 if running { "Planning" } else { "Planned" },
@@ -120,7 +123,7 @@ pub(super) fn present(call: &ToolCall, fallback_cwd: Option<&str>) -> ToolPresen
             VisualStep::Show => (if running { "Drawing" } else { "Drew" }, title),
         };
         return ToolPresentation {
-            action: action.into(),
+            action: ToolAction::Other(action.into()),
             target,
             file_path: None,
             start_line: None,
@@ -136,7 +139,7 @@ pub(super) fn present(call: &ToolCall, fallback_cwd: Option<&str>) -> ToolPresen
             call.state == ToolState::Running,
         );
         return ToolPresentation {
-            action: action.into(),
+            action: ToolAction::Other(action.into()),
             target: target.into(),
             file_path: None,
             start_line: None,
@@ -152,11 +155,13 @@ pub(super) fn present(call: &ToolCall, fallback_cwd: Option<&str>) -> ToolPresen
     let mut records = Vec::new();
     inputs(&input, 0, &mut records);
     inputs(desktop, 0, &mut records);
-    let field = |keys: &[&str]| -> Option<String> { records.iter().find_map(|v| string(v, keys)) };
+    let field =
+        |keys: &[&str]| -> Option<String> { records.iter().find_map(|v| first_text(v, keys)) };
     let cwd = field(&["cwd", "workingDirectory", "working_directory"])
         .or_else(|| fallback_cwd.map(str::to_owned));
     let path = field(&[
         "file_path",
+        "notebook_path",
         "path",
         "filePath",
         "targetFile",
@@ -167,8 +172,10 @@ pub(super) fn present(call: &ToolCall, fallback_cwd: Option<&str>) -> ToolPresen
         "uri",
         "file",
     ])
-    .or_else(|| string(preview, &["path", "fileName"]))
-    .or_else(|| location(desktop).and_then(|v| string(v, &["path", "filePath", "uri", "file"])));
+    .or_else(|| first_text(preview, &["path", "fileName"]))
+    .or_else(|| {
+        location(desktop).and_then(|v| first_text(v, &["path", "filePath", "uri", "file"]))
+    });
     let query = field(&[
         "pattern",
         "query",
@@ -177,16 +184,16 @@ pub(super) fn present(call: &ToolCall, fallback_cwd: Option<&str>) -> ToolPresen
         "search_term",
         "regex",
     ])
-    .or_else(|| string(preview, &["query"]));
+    .or_else(|| first_text(preview, &["query"]));
     let start_line = records
         .iter()
         .find_map(|v| number(v, &["line", "offset", "startLine"]))
         .or_else(|| number(preview, &["startLine"]))
         .or_else(|| location(desktop).and_then(|v| number(v, &["line"])));
-    let title = string(desktop, &["title"]).unwrap_or_else(|| call.name.clone());
-    let kind = string(desktop, &["kind"])
+    let title = first_text(desktop, &["title"]).unwrap_or_else(|| call.name.clone());
+    let kind = first_text(desktop, &["kind"])
         .filter(|kind| kind != "other")
-        .or_else(|| string(preview, &["kind"]))
+        .or_else(|| first_text(preview, &["kind"]))
         .unwrap_or_default();
     let name = call.name.to_lowercase();
     let execute = matches!(
@@ -200,24 +207,24 @@ pub(super) fn present(call: &ToolCall, fallback_cwd: Option<&str>) -> ToolPresen
                 .iter()
                 .find_map(|key| command_value(&v[*key]))
         })
-        .or_else(|| string(&input, &["__command"]))
-        .or_else(|| execute.then(|| string(preview, &["title"])).flatten())
+        .or_else(|| first_text(&input, &["__command"]))
+        .or_else(|| execute.then(|| first_text(preview, &["title"])).flatten())
         .or_else(|| (execute && !input.is_object()).then(|| call.input.clone()));
     let command = raw_command
         .as_deref()
         .map(shell_command)
         .filter(|s| !s.is_empty());
+    let named = match name.as_str() {
+        "read" => Some(ToolAction::Read),
+        "write" => Some(ToolAction::Write),
+        "edit" | "multiedit" | "notebookedit" | "filechange" => Some(ToolAction::Edit),
+        "grep" => Some(ToolAction::Find),
+        "glob" => Some(ToolAction::List),
+        "websearch" => Some(ToolAction::Search),
+        _ => None,
+    };
     let mut shown = ToolPresentation {
-        action: match name.as_str() {
-            "read" => "Read",
-            "write" => "Write",
-            "edit" | "filechange" => "Edit",
-            "grep" => "Find",
-            "glob" => "List",
-            "websearch" => "Search",
-            _ => "",
-        }
-        .into(),
+        action: ToolAction::Run,
         target: String::new(),
         file_path: path.clone(),
         start_line,
@@ -235,53 +242,54 @@ pub(super) fn present(call: &ToolCall, fallback_cwd: Option<&str>) -> ToolPresen
                 .flatten()
                 .rev()
             {
-                let path = string(action, &["path"]);
+                let path = first_text(action, &["path"]);
                 let verb = match action["type"].as_str() {
-                    Some("read") if path.is_some() => "Read",
-                    Some("listFiles" | "list_files") if path.is_some() => "List",
-                    Some("search") if string(action, &["query"]).is_some() => "Find",
+                    Some("read") if path.is_some() => ToolAction::Read,
+                    Some("listFiles" | "list_files") if path.is_some() => ToolAction::List,
+                    Some("search") if first_text(action, &["query"]).is_some() => ToolAction::Find,
                     _ => continue,
                 };
-                shown.action = verb.into();
-                shown.target = if verb == "Find" {
-                    string(action, &["query"]).unwrap()
+                shown.target = if verb == ToolAction::Find {
+                    first_text(action, &["query"]).unwrap()
                 } else {
                     display_path(path.as_deref().unwrap(), cwd.as_deref())
                 };
+                shown.action = verb;
                 shown.file_path = path;
                 return shown;
             }
         }
         if let Some((action, target)) = readable_title(&title) {
-            shown.action = action.into();
-            shown.target = if action == "Find" {
+            let find = action == ToolAction::Find;
+            shown.action = action;
+            shown.target = if find {
                 query.unwrap_or_else(|| target.into())
             } else {
                 display_path(path.as_deref().unwrap_or(target), cwd.as_deref())
             };
-            if action != "Find" && shown.file_path.is_none() && looks_path(target) {
+            if !find && shown.file_path.is_none() && looks_path(target) {
                 shown.file_path = Some(target.into());
             }
             return shown;
         }
         if let Some(action) = shown.command.as_deref().and_then(app_cli_action) {
             let (action, target) = app_activity(action, call.state == ToolState::Running);
-            shown.action = action.into();
+            shown.action = ToolAction::Other(action.into());
             shown.target = target.into();
             return shown;
         }
         if let Some(intent) = shown.command.as_deref().and_then(shell_intent) {
-            shown.action = intent.action.into();
-            shown.target = if intent.action == "Find" {
+            shown.target = if intent.action == ToolAction::Find {
                 intent.target
             } else {
                 display_path(&intent.target, cwd.as_deref())
             };
+            shown.action = intent.action;
             shown.file_path = intent.path;
             shown.start_line = shown.start_line.or(intent.line);
             return shown;
         }
-        shown.action = "Run".into();
+        shown.action = ToolAction::Run;
         shown.steps = shown
             .command
             .as_deref()
@@ -299,26 +307,29 @@ pub(super) fn present(call: &ToolCall, fallback_cwd: Option<&str>) -> ToolPresen
         shown.file_path = None;
         return shown;
     }
-    if let Some((action, target)) = readable_title(&title) {
-        shown.action = action.into();
-        shown.target = target.into();
-    }
-    if shown.action.is_empty() {
-        shown.action = match kind.as_str() {
-            "read" => "Read",
-            "write" => "Write",
-            "edit" => "Edit",
-            "search" => "Find",
-            _ => &call.name,
+    let titled = readable_title(&title);
+    shown.action = match titled {
+        Some((action, target)) => {
+            shown.target = target.into();
+            action
         }
-        .into();
-    }
-    if matches!(shown.action.as_str(), "Read" | "Write" | "Edit" | "List") {
+        None => named.unwrap_or_else(|| match kind.as_str() {
+            "read" => ToolAction::Read,
+            "write" => ToolAction::Write,
+            "edit" => ToolAction::Edit,
+            "search" => ToolAction::Find,
+            _ => ToolAction::from_caption(&call.name),
+        }),
+    };
+    if matches!(
+        shown.action,
+        ToolAction::Read | ToolAction::Write | ToolAction::Edit | ToolAction::List
+    ) {
         shown.target = display_path(path.as_deref().unwrap_or(&shown.target), cwd.as_deref());
         if shown.file_path.is_none() && looks_path(&shown.target) {
             shown.file_path = Some(shown.target.clone());
         }
-    } else if matches!(shown.action.as_str(), "Find" | "Search") {
+    } else if matches!(shown.action, ToolAction::Find | ToolAction::Search) {
         shown.target = query.clone().unwrap_or_else(|| shown.target.clone());
         if shown.target.is_empty() && !input.is_object() {
             shown.target = call.input.clone();
@@ -355,7 +366,7 @@ pub fn visual_tool(name: &str) -> Option<VisualStep> {
         .or_else(|| name.rsplit_once(':'))
         .or_else(|| name.rsplit_once('.'))
         .unwrap_or(("", name));
-    if !server.is_empty() && !server.contains("monocode_visual") {
+    if !server.is_empty() && !server.contains(crate::visual_bridge::SERVER_NAME) {
         return None;
     }
     match tool {
@@ -372,7 +383,9 @@ pub fn app_tool(name: &str) -> bool {
     name.rsplit_once("__")
         .or_else(|| name.rsplit_once(':'))
         .or_else(|| name.rsplit_once('.'))
-        .is_some_and(|(server, tool)| server.contains("monocode_app") && tool == "app")
+        .is_some_and(|(server, tool)| {
+            server.contains(crate::mono::bridge::MCP_SERVER) && tool == "app"
+        })
 }
 
 /// The action of a Mono's app CLI call in a shell command:
@@ -389,33 +402,18 @@ pub fn app_cli_action(command: &str) -> Option<&str> {
 
 /// A caption for an app action: what it is doing while running, what it did
 /// once done, and what to.
-pub fn app_activity(action: &str, running: bool) -> (&'static str, &'static str) {
-    let (doing, done, target) = match action {
-        "memory.add" | "memory.replace" | "memory.remove" => ("Remembering", "Remembered", "that"),
-        "memory.read" | "memory.search" => ("Checking", "Checked", "memory"),
-        "sessions.start" => ("Starting", "Started", "a session"),
-        "sessions.send" | "sessions.draft" => ("Messaging", "Messaged", "a session"),
-        "sessions.list" | "sessions.read" => ("Checking", "Checked", "sessions"),
-        "sessions.stop" | "sessions.archive" | "sessions.delete" => {
-            ("Updating", "Updated", "a session")
-        }
-        "artifacts.write" => ("Writing", "Wrote", "a document"),
-        "artifacts.list" | "artifacts.read" => ("Reading", "Read", "documents"),
-        "notes.write" => ("Writing", "Wrote", "a note"),
-        "notes.list" | "notes.read" => ("Reading", "Read", "notes"),
-        "habits.list" => ("Checking", "Checked", "habits"),
-        "habits.run" => ("Running", "Ran", "a habit"),
-        a if a.starts_with("habits.") => ("Updating", "Updated", "habits"),
-        "soul.update" => ("Updating", "Updated", "instructions"),
-        "soul.read" => ("Checking", "Checked", "instructions"),
-        "models.list" => ("Checking", "Checked", "models"),
-        "chat.card" => ("Preparing", "Prepared", "a card"),
-        a if a.starts_with("worktrees.") || a.starts_with("folders.") => {
-            ("Organizing", "Organized", "the project")
-        }
-        _ => ("Using", "Used", "the app"),
-    };
-    (if running { doing } else { done }, target)
+fn app_activity(action: &str, running: bool) -> (&'static str, &'static str) {
+    let caption = crate::mono::api::Action::parse(action)
+        .map(|action| action.spec().caption)
+        .unwrap_or(crate::mono::api::Caption {
+            doing: "Using",
+            done: "Used",
+            target: "the app",
+        });
+    (
+        if running { caption.doing } else { caption.done },
+        caption.target,
+    )
 }
 
 fn location(value: &Value) -> Option<&Value> {
@@ -484,15 +482,6 @@ fn inputs<'a>(value: &'a Value, depth: usize, out: &mut Vec<&'a Value>) {
         inputs(&value[key], depth + 1, out);
     }
 }
-fn string(value: &Value, keys: &[&str]) -> Option<String> {
-    keys.iter().find_map(|key| {
-        value[*key]
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-    })
-}
 fn number(value: &Value, keys: &[&str]) -> Option<u64> {
     keys.iter()
         .find_map(|key| {
@@ -502,17 +491,24 @@ fn number(value: &Value, keys: &[&str]) -> Option<u64> {
         })
         .filter(|n| *n > 0)
 }
-fn readable_title(title: &str) -> Option<(&'static str, &str)> {
-    ["Read", "Find", "List", "Edit", "Write", "Search"]
-        .into_iter()
-        .find_map(|action| {
-            title
-                .strip_prefix(action)?
-                .strip_prefix(' ')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|target| (action, target))
-        })
+fn readable_title(title: &str) -> Option<(ToolAction, &str)> {
+    [
+        ToolAction::Read,
+        ToolAction::Find,
+        ToolAction::List,
+        ToolAction::Edit,
+        ToolAction::Write,
+        ToolAction::Search,
+    ]
+    .into_iter()
+    .find_map(|action| {
+        title
+            .strip_prefix(action.label())?
+            .strip_prefix(' ')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|target| (action, target))
+    })
 }
 fn looks_path(path: &str) -> bool {
     !path.is_empty()
@@ -524,11 +520,8 @@ fn looks_path(path: &str) -> bool {
 }
 fn display_path(path: &str, cwd: Option<&str>) -> String {
     let path = path.strip_prefix("file://").unwrap_or(path);
-    cwd.and_then(|cwd| path.strip_prefix(cwd.trim_end_matches(['/', '\\'])))
-        .and_then(|rest| rest.strip_prefix('/').or_else(|| rest.strip_prefix('\\')))
-        .filter(|rest| !rest.is_empty())
-        .unwrap_or(path)
-        .into()
+    cwd.and_then(|cwd| crate::util::paths::relative_to(path, cwd))
+        .unwrap_or_else(|| path.into())
 }
 /// Render argv faithfully enough to preserve quoted filenames in details.
 fn command_value(value: &Value) -> Option<String> {
@@ -586,15 +579,15 @@ pub(super) fn shell_command(command: &str) -> String {
     current
 }
 struct Intent {
-    action: &'static str,
+    action: ToolAction,
     target: String,
     path: Option<String>,
     line: Option<u64>,
 }
-fn intent(action: &'static str, target: String, line: Option<u64>) -> Intent {
+fn intent(action: ToolAction, target: String, line: Option<u64>) -> Intent {
     Intent {
+        path: (action != ToolAction::Find).then(|| target.clone()),
         action,
-        path: (action != "Find").then(|| target.clone()),
         target,
         line,
     }
@@ -669,11 +662,13 @@ fn command_steps(command: &str, cwd: Option<&str>) -> Vec<CommandStep> {
             CommandStep {
                 op: (index > 0).then_some(op.unwrap_or(";")),
                 command: part.into(),
-                action: intent.as_ref().map_or("Run", |i| i.action),
+                action: intent
+                    .as_ref()
+                    .map_or(ToolAction::Run, |i| i.action.clone()),
                 target: intent.as_ref().map_or_else(
                     || part.into(),
                     |i| {
-                        if i.action == "Find" {
+                        if i.action == ToolAction::Find {
                             i.target.clone()
                         } else {
                             display_path(&i.target, cwd)
@@ -783,7 +778,7 @@ fn shell_intent(command: &str) -> Option<Intent> {
                 if positional.len() != 1 {
                     return None;
                 }
-                Some(intent("Read", positional[0].clone(), None))
+                Some(intent(ToolAction::Read, positional[0].clone(), None))
             }
             "sed" => {
                 // Only a print-address script is known to be a read. Never sed -i.
@@ -802,10 +797,10 @@ fn shell_intent(command: &str) -> Option<Intent> {
                     return None;
                 }
                 let line = script.split(',').next()?.parse().ok();
-                Some(intent("Read", positional[1].clone(), line))
+                Some(intent(ToolAction::Read, positional[1].clone(), line))
             }
             "rg" if args.iter().any(|a| a == "--files") => {
-                Some(intent("Find", "files".into(), None))
+                Some(intent(ToolAction::Find, "files".into(), None))
             }
             "rg" | "grep" | "egrep" | "fgrep" | "ag" | "ack" => {
                 // Pattern files and replacement/preprocessor modes aren't simple searches.
@@ -820,10 +815,10 @@ fn shell_intent(command: &str) -> Option<Intent> {
                     .find(|pair| matches!(pair[0].as_str(), "-e" | "--regexp"))
                     .map(|pair| pair[1].clone())
                     .or_else(|| positional.first().cloned())?;
-                Some(intent("Find", query, None))
+                Some(intent(ToolAction::Find, query, None))
             }
             "ls" | "tree" if positional.len() == 1 => {
-                Some(intent("List", positional[0].clone(), None))
+                Some(intent(ToolAction::List, positional[0].clone(), None))
             }
             _ => return None,
         };
@@ -839,6 +834,17 @@ mod tests {
         let mut call = ToolCall::new("one", name);
         call.input = input.to_string();
         call
+    }
+
+    #[test]
+    fn every_app_action_has_its_own_caption() {
+        for spec in &crate::mono::api::ACTIONS {
+            let (running, target) = app_activity(spec.name, true);
+            let (done, _) = app_activity(spec.name, false);
+            assert_ne!((running, target), ("Using", "the app"), "{}", spec.name);
+            assert_ne!(running, done, "{}", spec.name);
+        }
+        assert_eq!(app_activity("nothing.here", false), ("Used", "the app"));
     }
 
     #[test]
@@ -862,7 +868,7 @@ mod tests {
         );
         let shown = running.presentation();
         assert_eq!(
-            (shown.action.as_str(), shown.target.as_str()),
+            (shown.action.label(), shown.target.as_str()),
             ("Starting", "a session")
         );
         let mut done = call(
@@ -872,7 +878,7 @@ mod tests {
         done.state = ToolState::Completed;
         let shown = done.presentation();
         assert_eq!(
-            (shown.action.as_str(), shown.target.as_str()),
+            (shown.action.label(), shown.target.as_str()),
             ("Remembered", "that")
         );
     }
@@ -937,7 +943,7 @@ mod tests {
         );
         let shown = call.presentation();
         assert_eq!(
-            (shown.action.as_str(), shown.target.as_str()),
+            (shown.action.label(), shown.target.as_str()),
             ("Find", "needle")
         );
         assert_eq!(shown.file_path.as_deref(), Some("/repo/src/a.rs"));
@@ -945,6 +951,22 @@ mod tests {
             display_path("/repository/file", Some("/repo")),
             "/repository/file"
         );
+    }
+    #[test]
+    fn a_session_at_the_filesystem_root_keeps_absolute_targets() {
+        let shown = call("Read", json!({"file_path":"/etc/hosts","cwd":"/"})).presentation();
+        assert_eq!(shown.target, "/etc/hosts");
+        let shown = call("Read", json!({"file_path":"C:\\x\\y.txt","cwd":"C:\\"})).presentation();
+        assert_eq!(shown.target, "C:\\x\\y.txt");
+    }
+    #[test]
+    fn targets_inside_the_project_ignore_windows_drive_case() {
+        let shown = call(
+            "Read",
+            json!({"file_path":"c:/Repo/src/a.rs","cwd":"C:/repo"}),
+        )
+        .presentation();
+        assert_eq!(shown.target, "src/a.rs");
     }
     #[test]
     fn read_supports_nested_arguments_and_line() {
@@ -964,7 +986,7 @@ mod tests {
         let call = call("commandExecution", input.clone());
         let shown = call.presentation();
         assert_eq!(
-            (shown.action.as_str(), shown.target.as_str()),
+            (shown.action.label(), shown.target.as_str()),
             ("Read", "src/my file.rs")
         );
         assert_eq!(shown.start_line, Some(12));
@@ -987,7 +1009,7 @@ mod tests {
             "head -n 20",
         ] {
             let shown = call("Bash", json!({"command":command})).presentation();
-            assert_eq!(shown.action, "Run", "{command}");
+            assert_eq!(shown.action, ToolAction::Run, "{command}");
             assert_eq!(shown.target, command);
             assert_eq!(shown.file_path, None);
         }
@@ -1000,7 +1022,7 @@ mod tests {
         )
         .presentation();
         assert_eq!(
-            (shown.action.as_str(), shown.target.as_str()),
+            (shown.action.label(), shown.target.as_str()),
             ("Find", "files")
         );
         let shown = call("commandExecution", json!({"command":"opaque", "parsed_cmd":[{"type":"read","path":"/repo/a.rs"}], "cwd":"/repo"})).presentation();
@@ -1025,18 +1047,49 @@ mod tests {
         );
     }
     #[test]
+    fn a_tool_named_after_a_verb_is_sorted_as_that_verb() {
+        let shown = call("Search", json!({"query":"release notes"})).presentation();
+        assert_eq!(shown.action, ToolAction::Search);
+        assert!(shown.action.is_research());
+        assert_eq!(shown.target, "release notes");
+        let other = call("Deploy", json!({})).presentation();
+        assert_eq!(other.action, ToolAction::Other("Deploy".into()));
+    }
+    #[test]
+    fn claude_multi_and_notebook_edits_read_as_edits_of_their_file() {
+        let multi = call(
+            "MultiEdit",
+            json!({"file_path":"/repo/src/a.rs","edits":[{"old_string":"a","new_string":"b"}],"cwd":"/repo"}),
+        );
+        let notebook = call(
+            "NotebookEdit",
+            json!({"notebook_path":"/repo/analysis.ipynb","new_source":"x = 1","cwd":"/repo"}),
+        );
+        for (call, target, path) in [
+            (multi, "src/a.rs", "/repo/src/a.rs"),
+            (notebook, "analysis.ipynb", "/repo/analysis.ipynb"),
+        ] {
+            let shown = call.presentation();
+            assert_eq!(shown.action, ToolAction::Edit, "{}", call.name);
+            assert!(shown.action.is_edit());
+            assert_eq!(shown.target, target);
+            assert_eq!(shown.file_path.as_deref(), Some(path));
+            assert_eq!(call.summary(), (ToolAction::Edit, target.into()));
+        }
+    }
+    #[test]
     fn chained_commands_split_into_captioned_steps() {
         let shown = call(
             "Bash",
             json!({"command":"git status --short && cat package.json && sed -n '1,260p' /repo/scripts/build.mjs; npm test || true", "cwd":"/repo", "description":"Inspect build scripts\nmore"}),
         )
         .presentation();
-        assert_eq!(shown.action, "Run");
+        assert_eq!(shown.action, ToolAction::Run);
         assert_eq!(shown.description.as_deref(), Some("Inspect build scripts"));
         let steps: Vec<_> = shown
             .steps
             .iter()
-            .map(|s| (s.op, s.action, s.target.as_str()))
+            .map(|s| (s.op, s.action.label(), s.target.as_str()))
             .collect();
         assert_eq!(
             steps,
@@ -1069,7 +1122,7 @@ mod tests {
             assert!(shown.steps.is_empty(), "{command}");
         }
         let shown = call("Bash", json!({"command":"cd src && cat a.rs"})).presentation();
-        assert_eq!(shown.action, "Read");
+        assert_eq!(shown.action, ToolAction::Read);
         assert!(shown.steps.is_empty());
     }
 }
@@ -1095,7 +1148,7 @@ mod visual_tests {
         call.state = ToolState::Completed;
         let shown = call.presentation();
         assert_eq!(
-            (shown.action.as_str(), shown.target.as_str()),
+            (shown.action.label(), shown.target.as_str()),
             ("Drew", "Stars per week")
         );
     }

@@ -1,14 +1,8 @@
 //! Desktop-compatible note persistence, deliberately separate from session handles.
 use super::Store;
-use crate::notes::{Note, NoteImageAsset, NoteUpsert, MAX_BODY};
+use crate::notes::{normalize_tags, normalize_title, Note, NoteImageAsset, NoteUpsert, MAX_BODY};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::{Component, Path, PathBuf};
-const TITLE_MAX: usize = 200;
-const TAG_MAX: usize = 48;
-const TAGS_MAX: usize = 20;
-fn now_millis() -> i64 {
-    crate::time::now_ms().min(i64::MAX as u64) as i64
-}
 pub fn ensure_notes_table(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS notes (
@@ -124,7 +118,7 @@ pub(crate) fn upsert_content(
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty());
-    let now = now_millis();
+    let now = super::shared::db_int(crate::time::now_ms());
 
     if let Some(existing) = get_content(conn, &note.id, kind)? {
         let project_cwd = source_cwd.map(str::to_string).or(existing.source_cwd);
@@ -237,40 +231,6 @@ fn read_note(row: &rusqlite::Row<'_>) -> rusqlite::Result<Note> {
     })
 }
 
-fn normalize_tags(tags: &[String]) -> Vec<String> {
-    let mut normalized = Vec::new();
-    for input in tags {
-        let tag = input
-            .trim()
-            .trim_start_matches('#')
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join("-")
-            .to_lowercase();
-        let tag: String = tag.chars().take(TAG_MAX).collect();
-        let tag = tag.trim_end_matches('-').to_string();
-        if tag.is_empty() || normalized.contains(&tag) {
-            continue;
-        }
-        normalized.push(tag);
-        if normalized.len() == TAGS_MAX {
-            break;
-        }
-    }
-    normalized
-}
-
-fn normalize_title(title: &str) -> String {
-    let trimmed = title.trim();
-    let sliced: String = trimmed.chars().take(TITLE_MAX).collect();
-    let sliced = sliced.trim().to_string();
-    if sliced.is_empty() {
-        "Untitled".into()
-    } else {
-        sliced
-    }
-}
-
 /// Lowercase ASCII words of `title` joined by single hyphens, untruncated.
 fn slug_words(title: &str) -> String {
     let mut out = String::new();
@@ -330,7 +290,7 @@ fn unique_slug(conn: &Connection, title: &str) -> rusqlite::Result<String> {
             return Ok(candidate);
         }
     }
-    Ok(format!("{base}-{}", now_millis()))
+    Ok(format!("{base}-{}", crate::time::now_ms()))
 }
 
 fn valid_id(id: &str) -> Result<(), String> {
@@ -346,9 +306,23 @@ fn valid_id(id: &str) -> Result<(), String> {
 }
 
 impl Store {
+    /// The writer, with the notes table created and migrated on first use.
+    fn notes_writer(&self) -> Result<&Connection, String> {
+        let conn = self.writer()?;
+        self.ensure_once("notes", || {
+            ensure_notes_table(conn).map_err(|e| e.to_string())
+        })?;
+        Ok(conn)
+    }
+
     /// Full-fidelity desktop notes. Artifacts in the same table are excluded.
     pub fn list_notes(&self) -> Result<Vec<Note>, String> {
-        let mut notes = if super::shared::has_table(&self.conn, "notes")? {
+        self.read_notes(None)
+    }
+
+    fn read_notes(&self, only: Option<&str>) -> Result<Vec<Note>, String> {
+        let revision = self.shared.read_cache.notes_revision();
+        let mut notes: Vec<Note> = if self.has_table("notes")? {
             let columns = self
                 .conn
                 .prepare("PRAGMA table_info(notes)")
@@ -367,47 +341,37 @@ impl Store {
             } else {
                 "'[]'"
             };
-            let kind = if columns.contains("content_kind") {
-                "WHERE content_kind='note'"
+            let mut filters = Vec::new();
+            if columns.contains("content_kind") {
+                filters.push("content_kind='note'");
+            }
+            if only.is_some() {
+                filters.push("id=?1");
+            }
+            let filter = if filters.is_empty() {
+                String::new()
             } else {
-                ""
+                format!("WHERE {}", filters.join(" AND "))
             };
-            let mut query = self.conn.prepare(&format!("SELECT id,slug,title,body,source_session_id,source_cwd,{tags},created_at,updated_at,{pending} FROM notes {kind} ORDER BY updated_at DESC,id ASC")).map_err(|e| e.to_string())?;
-            let rows = query.query_map([], read_note).map_err(|e| e.to_string())?;
+            let mut query = self.conn.prepare(&format!("SELECT id,slug,title,body,source_session_id,source_cwd,{tags},created_at,updated_at,{pending} FROM notes {filter} ORDER BY updated_at DESC,id ASC")).map_err(|e| e.to_string())?;
+            let rows = query
+                .query_map(rusqlite::params_from_iter(only), read_note)
+                .map_err(|e| e.to_string())?;
             rows.collect::<rusqlite::Result<Vec<_>>>()
                 .map_err(|e| e.to_string())?
         } else {
             Vec::new()
         };
-        // Keep early native prototype notes accessible without modifying data on read.
-        if self.shared.is_none() {
-            for note in self.legacy_notes()? {
-                let id = format!("gpui-note-{}", note.id);
-                if notes.iter().any(|saved| saved.id == id) {
-                    continue;
-                }
-                notes.push(Note {
-                    id,
-                    slug: format!("note-{}", note.id),
-                    title: note.title,
-                    body: note.body,
-                    tags: note.tags,
-                    source_session_id: (note.source_session != 0)
-                        .then(|| note.source_session.to_string()),
-                    source_cwd: (!note.source_cwd.is_empty()).then_some(note.source_cwd),
-                    slug_pending: false,
-                    created_at: note.id.min(i64::MAX as u64) as i64,
-                    updated_at: note.id.min(i64::MAX as u64) as i64,
-                });
-            }
-        }
         notes.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then(a.id.cmp(&b.id)));
+        if only.is_none() {
+            self.shared.read_cache.set_notes(notes.clone(), revision);
+        }
         Ok(notes)
     }
 
     pub fn get_note(&self, id: &str) -> Result<Option<Note>, String> {
         valid_id(id)?;
-        Ok(self.list_notes()?.into_iter().find(|note| note.id == id))
+        Ok(self.read_notes(Some(id))?.pop())
     }
 
     pub fn create_note(&self, cwd: Option<String>) -> Result<Note, String> {
@@ -434,32 +398,19 @@ impl Store {
         {
             valid_id(id)?;
         }
-        if self.shared.is_some() {
-            self.shared_writable()?;
-        }
-        ensure_notes_table(&self.conn).map_err(|e| e.to_string())?;
-        upsert_note(&self.conn, note).map_err(|e| e.to_string())
+        let conn = self.notes_writer()?;
+        let saved = upsert_note(conn, note).map_err(|e| e.to_string())?;
+        self.shared.read_cache.upsert_note(saved.clone());
+        Ok(saved)
     }
 
     pub fn delete_note(&self, id: &str) -> Result<(), String> {
         valid_id(id)?;
-        if self.shared.is_some() {
-            self.shared_writable()?;
+        let conn = self.writer()?;
+        if super::shared::table_exists(conn, "notes")? {
+            delete_note(self.notes_writer()?, id).map_err(|e| e.to_string())?;
         }
-        if super::shared::has_table(&self.conn, "notes")? {
-            ensure_notes_table(&self.conn).map_err(|e| e.to_string())?;
-            delete_note(&self.conn, id).map_err(|e| e.to_string())?;
-        }
-        if self.shared.is_none() {
-            if let Some(id) = id.strip_prefix("gpui-note-") {
-                self.conn
-                    .execute(
-                        "DELETE FROM native_settings WHERE key=?1",
-                        [format!("note:{id}")],
-                    )
-                    .map_err(|e| e.to_string())?;
-            }
-        }
+        self.shared.read_cache.remove_note(id);
         // A deleted row stays deleted even if best-effort asset cleanup fails.
         if let Some(root) = self.data_dir() {
             let _ = std::fs::remove_dir_all(root.join("note-assets").join(id));
@@ -487,23 +438,25 @@ impl Store {
         Ok(crate::notes::inject_prompt(text, &picked))
     }
 
-    pub(super) fn save_response_note(&self, note: &crate::response::Note) -> Result<(), String> {
+    pub fn save_note(&self, note: &crate::response::Note) -> Result<(), String> {
         if note.body.len() > MAX_BODY {
             return Err("Content is too large".into());
         }
-        let existing = self.list_notes()?.into_iter().find(|saved| {
-            saved.id == format!("gpui-note-{}", note.id)
-                || super::shared::handle(&saved.id) as u64 == note.id
-        });
+        let existing = self
+            .list_notes()?
+            .into_iter()
+            .find(|saved| crate::response::Note::names(&saved.id, note.id));
         let update = NoteUpsert {
             id: existing
                 .as_ref()
                 .map(|note| note.id.clone())
-                .unwrap_or_else(|| format!("gpui-note-{}", note.id)),
+                .unwrap_or_else(|| crate::response::Note::desktop_id(note.id)),
             title: note.title.clone(),
             body: note.body.clone(),
             tags: note.tags.clone(),
-            source_session_id: (note.source_session != 0)
+            // A native remote conversation has a negative handle and no
+            // desktop row a note could point at.
+            source_session_id: (note.source_session > 0)
                 .then(|| self.persisted_session_id(note.source_session).ok())
                 .flatten(),
             source_cwd: (!note.source_cwd.is_empty()).then(|| note.source_cwd.clone()),
@@ -511,11 +464,8 @@ impl Store {
         };
         // The legacy facade also edits older note rows carrying an artifact
         // subtype. Preserve it instead of reclassifying or duplicating the row.
-        if existing.is_some() && super::shared::has_table(&self.conn, "notes")? {
-            if self.shared.is_some() {
-                self.shared_writable()?;
-            }
-            ensure_notes_table(&self.conn).map_err(|e| e.to_string())?;
+        if existing.is_some() && self.has_table("notes")? {
+            self.notes_writer()?;
             let subtype: Option<String> = self
                 .conn
                 .query_row(
@@ -536,94 +486,104 @@ impl Store {
 
     pub fn save_note_image(&self, note_id: &str, source: &Path) -> Result<NoteImageAsset, String> {
         valid_id(note_id)?;
-        if self.shared.is_some() {
-            self.shared_writable()?;
-        }
+        self.writer()?;
         if self.get_note(note_id)?.is_none() {
             return Err("Note no longer exists".into());
         }
-        let source = source.canonicalize().map_err(|e| e.to_string())?;
-        let meta = source.metadata().map_err(|e| e.to_string())?;
-        if !meta.is_file() {
-            return Err("Drop an image file.".into());
-        }
-        if meta.len() > 20 * 1024 * 1024 {
-            return Err("Image is too large (maximum 20 MB).".into());
-        }
-        let extension = source
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        if !["png", "jpg", "jpeg", "gif", "webp", "svg"].contains(&extension.as_str()) {
-            return Err("Drop a PNG, JPG, GIF, WebP, or SVG image.".into());
-        }
-        let name = source
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned();
-        let stem = source
-            .file_stem()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .chars()
-            .map(|ch| {
-                if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
-                    ch
-                } else {
-                    '-'
-                }
-            })
-            .take(80)
-            .collect::<String>()
-            .trim_matches('-')
-            .to_owned();
-        let stem = if stem.is_empty() { "image" } else { &stem };
-        let filename = format!(
-            "{}-{:016x}-{stem}.{extension}",
-            crate::time::now_ms(),
-            rand::random::<u64>()
-        );
-        let root = self.data_dir().ok_or("Note image storage is unavailable")?;
-        let directory = root.join("note-assets").join(note_id);
-        std::fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
-        std::fs::copy(source, directory.join(&filename)).map_err(|e| e.to_string())?;
-        Ok(NoteImageAsset {
-            name,
-            markdown_path: format!("/note-assets/{note_id}/{filename}"),
-        })
+        copy_note_image(self.data_dir(), note_id, source)
     }
 
     pub fn note_image_path(&self, asset: &str) -> Result<PathBuf, String> {
-        let path = Path::new(asset.strip_prefix('/').ok_or("Invalid note image path")?);
-        let parts = path
-            .components()
-            .map(|part| match part {
-                Component::Normal(value) => value.to_str(),
-                _ => None,
-            })
-            .collect::<Option<Vec<_>>>()
-            .ok_or("Invalid note image path")?;
-        if parts.len() != 3 || parts[0] != "note-assets" {
-            return Err("Invalid note image path".into());
-        }
-        valid_id(parts[1])?;
-        if !parts[2]
-            .bytes()
-            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'-' | b'_' | b'.'))
-        {
-            return Err("Invalid note image path".into());
-        }
-        let path = self
-            .data_dir()
-            .ok_or("Note image storage is unavailable")?
-            .join(path);
-        if !path.is_file() {
-            return Err("Note image was not found".into());
-        }
-        Ok(path)
+        note_image_path(self.data_dir(), asset)
     }
+}
+
+pub fn copy_note_image(
+    data_dir: Option<&Path>,
+    note_id: &str,
+    source: &Path,
+) -> Result<NoteImageAsset, String> {
+    valid_id(note_id)?;
+    let source = source.canonicalize().map_err(|e| e.to_string())?;
+    let meta = source.metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file() {
+        return Err("Drop an image file.".into());
+    }
+    if meta.len() > 20 * 1024 * 1024 {
+        return Err("Image is too large (maximum 20 MB).".into());
+    }
+    let extension = source
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !["png", "jpg", "jpeg", "gif", "webp", "svg"].contains(&extension.as_str()) {
+        return Err("Drop a PNG, JPG, GIF, WebP, or SVG image.".into());
+    }
+    let name = source
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    let stem = source
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                ch
+            } else {
+                '-'
+            }
+        })
+        .take(80)
+        .collect::<String>()
+        .trim_matches('-')
+        .to_owned();
+    let stem = if stem.is_empty() { "image" } else { &stem };
+    let filename = format!(
+        "{}-{:016x}-{stem}.{extension}",
+        crate::time::now_ms(),
+        rand::random::<u64>()
+    );
+    let root = data_dir.ok_or("Note image storage is unavailable")?;
+    let directory = root.join("note-assets").join(note_id);
+    std::fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
+    std::fs::copy(source, directory.join(&filename)).map_err(|e| e.to_string())?;
+    Ok(NoteImageAsset {
+        name,
+        markdown_path: format!("/note-assets/{note_id}/{filename}"),
+    })
+}
+
+pub fn note_image_path(data_dir: Option<&Path>, asset: &str) -> Result<PathBuf, String> {
+    let path = Path::new(asset.strip_prefix('/').ok_or("Invalid note image path")?);
+    let parts = path
+        .components()
+        .map(|part| match part {
+            Component::Normal(value) => value.to_str(),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()
+        .ok_or("Invalid note image path")?;
+    if parts.len() != 3 || parts[0] != "note-assets" {
+        return Err("Invalid note image path".into());
+    }
+    valid_id(parts[1])?;
+    if !parts[2]
+        .bytes()
+        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'-' | b'_' | b'.'))
+    {
+        return Err("Invalid note image path".into());
+    }
+    let path = data_dir
+        .ok_or("Note image storage is unavailable")?
+        .join(path);
+    if !path.is_file() {
+        return Err("Note image was not found".into());
+    }
+    Ok(path)
 }
 
 #[cfg(test)]
@@ -652,7 +612,7 @@ mod tests {
             "design-notes".into(),
             "Rust".into(),
         ];
-        request.source_session_id = Some(session.id.to_string());
+        request.source_session_id = Some(store.persisted_session_id(session.id).unwrap());
         request.source_cwd = Some("/project".into());
         let saved = store.upsert_note(&request).unwrap();
         assert_eq!(saved.title, "A title");
@@ -753,7 +713,7 @@ mod tests {
     }
 
     #[test]
-    fn response_note_facade_and_legacy_settings_share_one_saved_identity() {
+    fn response_note_facade_keeps_one_saved_identity() {
         let store = store();
         let session = store.create("codex", "/project").unwrap();
         let mut response = crate::response::Note {
@@ -764,14 +724,6 @@ mod tests {
             source_session: session.id,
             source_cwd: "/project".into(),
         };
-        store
-            .conn
-            .execute(
-                "INSERT INTO native_settings(key,value) VALUES('note:123',?1)",
-                [serde_json::to_string(&response).unwrap()],
-            )
-            .unwrap();
-        assert_eq!(store.list_notes().unwrap().len(), 1);
         store.save_note(&response).unwrap();
         response.body = "Edited response".into();
         store.save_note(&response).unwrap();
@@ -786,9 +738,35 @@ mod tests {
     }
 
     #[test]
+    fn a_note_from_a_remote_session_is_saved_without_a_source_session() {
+        let store = store();
+        let project = store
+            .remember_remote_project(
+                "env",
+                &serde_json::json!({"id":"project","cwd":"/host/repo"}),
+            )
+            .unwrap();
+        let remote = store.create("codex", &project.key).unwrap();
+        assert!(remote.id < 0);
+        store
+            .save_note(&crate::response::Note {
+                id: 7,
+                title: "Remote answer".into(),
+                body: "Body".into(),
+                tags: Vec::new(),
+                source_session: remote.id,
+                source_cwd: "/host/repo".into(),
+            })
+            .unwrap();
+        let saved = store.list_notes().unwrap().pop().unwrap();
+        assert_eq!(saved.title, "Remote answer");
+        assert_eq!(saved.source_session_id, None);
+    }
+
+    #[test]
     fn shared_response_bridge_preserves_original_identity_slug_and_subtype() {
         let directory = tempfile::tempdir().unwrap();
-        let store = Store::open_monocode(&directory.path().join("monocode.db")).unwrap();
+        let store = Store::open(&directory.path().join("monocode.db")).unwrap();
         store.conn.execute("INSERT INTO notes(id,slug,title,body,created_at,updated_at,artifact_kind) VALUES('source-id','stable','Saved','Body',1,2,'document')", []).unwrap();
         let mut compatible = store.notes().unwrap().pop().unwrap();
         compatible.body = "Changed".into();

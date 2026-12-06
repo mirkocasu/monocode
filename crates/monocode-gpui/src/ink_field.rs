@@ -1,8 +1,8 @@
 //! The empty session's canvas. The pointer stirs ink through a small smoke
 //! field that drifts, curls and fades; holding charges a vortex that pulls
 //! the ink into a spiral, and letting go bursts it outward as a shockwave.
-//! Painted on the charts' 3px Bayer grid so it reads as the same halftone.
-use crate::{session_mark::SPINNER_ROWS, visuals::dither};
+//! Painted on the charts' 3px grid so it reads as the same halftone.
+use crate::{ui::WORKING_INK, visuals::halftone};
 use gpui::{
     Bounds, Context, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
     Point, Render, Window, canvas, div, point, prelude::*, px, rgb, size,
@@ -102,13 +102,21 @@ impl Sim {
         let cols = (self.width / FIELD).ceil() as usize + 1;
         let rows = (self.height / FIELD).ceil() as usize + 1;
         if (cols, rows) != (self.cols, self.rows) {
+            // The ink stays where it is while a pane slides, so the cells both
+            // sizes share keep their smoke.
+            let (kept_cols, kept_rows) = (cols.min(self.cols), rows.min(self.rows));
+            for field in [&mut self.ink, &mut self.vx, &mut self.vy] {
+                let mut resized = vec![0.; cols * rows];
+                for row in 0..kept_rows {
+                    resized[row * cols..row * cols + kept_cols]
+                        .copy_from_slice(&field[row * self.cols..row * self.cols + kept_cols]);
+                }
+                *field = resized;
+            }
+            self.scratch.clear();
+            self.scratch.resize(cols * rows, 0.);
             self.cols = cols;
             self.rows = rows;
-            for field in [&mut self.ink, &mut self.vx, &mut self.vy, &mut self.scratch] {
-                field.clear();
-                field.resize(cols * rows, 0.);
-            }
-            self.peak = 0.;
         }
         // A soft ring on arrival hints that the space is alive.
         if !self.greeted && self.width > 0. {
@@ -355,10 +363,10 @@ impl Sim {
         // The working spinner's slate, peach and pink: wisps cool, cores warm.
         let tint = |hex: u32, alpha: f32| -> Hsla {
             let mut color: Hsla = rgb(hex).into();
-            color.a = alpha * if dither::light() { 1.3 } else { 1. };
+            color.a = alpha * if halftone::light() { 1.3 } else { 1. };
             color
         };
-        let [slate, peach, pink] = SPINNER_ROWS;
+        let [slate, peach, pink] = WORKING_INK;
         let ink = [tint(slate, 0.14), tint(peach, 0.18), tint(pink, 0.24)];
         let lit_ink = [tint(slate, 0.18), tint(peach, 0.24), tint(pink, 0.3)];
         let level = |tone: f32| (tone * 3.).clamp(0., 2.) as usize;
@@ -378,7 +386,7 @@ impl Sim {
         });
         if let Some((x, y, radius, amp)) = orb {
             let r = px(radius * 1.4);
-            dither::glow(
+            halftone::glow(
                 window,
                 Bounds::new(
                     self.origin + point(px(x) - r, px(y) - r),
@@ -391,8 +399,8 @@ impl Sim {
 
         let (cols, rows) = (self.cols, self.rows);
         let field = &self.ink;
-        dither::Grid::new(self.origin, self.width, self.height).paint(window, |col, row| {
-            let (x, y) = dither::Grid::center(col, row);
+        halftone::Grid::new(self.origin, self.width, self.height).paint(window, |col, row| {
+            let (x, y) = halftone::Grid::center(col, row);
             let tone = sample(field, cols, rows, x / FIELD - 0.5, y / FIELD - 0.5);
             let mut lit = 0f32;
             for &(rx, ry, radius, band, amp) in &rings {
@@ -408,9 +416,9 @@ impl Sim {
                 }
             }
             // Coverage stays sparse, so the halftone never fills in solid.
-            if lit > tone && dither::inked(col, row, lit * 0.5) {
+            if lit > tone && halftone::inked(col, row, lit * 0.5) {
                 Some(lit_ink[level(lit)])
-            } else if dither::inked(col, row, tone * 0.55) {
+            } else if halftone::inked(col, row, tone * 0.55) {
                 Some(ink[level(tone)])
             } else {
                 None
@@ -567,6 +575,28 @@ mod tests {
             sim.step();
         }
         assert!(sim.quiet());
+    }
+
+    #[test]
+    fn a_resize_keeps_the_ink_in_the_cells_both_sizes_share() {
+        let mut sim = sim();
+        sim.moved(point(px(100.), px(100.)));
+        sim.moved(point(px(300.), px(120.)));
+        sim.last = Some(Instant::now() - std::time::Duration::from_millis(33));
+        sim.step();
+        let (cols, rows) = (sim.cols, sim.rows);
+        let at = |sim: &Sim, col: usize, row: usize, cols: usize| sim.ink[row * cols + col];
+        let before = at(&sim, 25, 18, cols);
+        assert!(before > 0.);
+        let peak = sim.peak;
+        sim.resize(Bounds::new(point(px(0.), px(0.)), size(px(560.), px(400.))));
+        assert!(sim.cols < cols && sim.rows == rows);
+        assert_eq!(at(&sim, 25, 18, sim.cols), before);
+        assert_eq!(sim.peak, peak);
+        sim.resize(Bounds::new(point(px(0.), px(0.)), size(px(800.), px(500.))));
+        assert_eq!(at(&sim, 25, 18, sim.cols), before);
+        assert_eq!(sim.ink.len(), sim.cols * sim.rows);
+        assert_eq!(at(&sim, sim.cols - 1, sim.rows - 1, sim.cols), 0.);
     }
 
     #[test]

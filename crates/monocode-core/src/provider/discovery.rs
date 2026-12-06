@@ -1,16 +1,17 @@
-//! Some unrelated programs also install `pi`, `omp`, `fx` or `grok`. As in the
-//! legacy binary resolver, verify their CLI contract before marking them installed.
+//! Some unrelated programs also install `pi`, `omp`, `fx` or `grok`: verify
+//! their CLI contract before marking them installed.
 use super::*;
 use std::sync::OnceLock;
-type IdentityCache = HashMap<(Kind, PathBuf), Option<std::time::SystemTime>>;
+/// What `--help` said about a binary, until the binary changes.
+type IdentityCache = HashMap<(Kind, PathBuf), (Option<std::time::SystemTime>, bool)>;
 pub(super) fn matches(kind: Kind, path: &Path) -> bool {
     if kind == Kind::Cursor {
         if path.components().any(|p| p.as_os_str() == ".grok") {
             return false;
         }
         if path.file_stem().is_some_and(|name| name == "agent") {
-            // Inspect only one symlink hop, as in the Tauri resolver. Never
-            // mistake Grok's unrelated `agent` shim for Cursor.
+            // Inspect only one symlink hop. Never mistake Grok's unrelated
+            // `agent` shim for Cursor.
             return std::fs::read_link(path).ok().is_some_and(|target| {
                 target
                     .to_string_lossy()
@@ -26,35 +27,25 @@ pub(super) fn matches(kind: Kind, path: &Path) -> bool {
     let cache = CACHE.get_or_init(Default::default);
     let key = (kind, path.to_path_buf());
     let modified = path.metadata().ok().and_then(|m| m.modified().ok());
-    if cache.lock().unwrap().get(&key) == Some(&modified) {
-        return true;
+    if let Some(&(at, valid)) = cache.lock().unwrap().get(&key) {
+        if at == modified {
+            return valid;
+        }
     }
-    let mut command = Command::new(path);
-    command
+    use crate::util::run::{Keep, Run};
+    let text = Run::gui(path)
         .arg("--help")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    crate::scm::shell::apply_gui_env(&mut command);
-    process::isolate(&mut command);
-    let Ok(mut child) = command.spawn() else {
-        return false;
-    };
-    let _registration = process::register(child.id());
-    let stdout = child.stdout.take().unwrap();
-    let (tx, rx) = mpsc::sync_channel(1);
-    let reader = thread::spawn(move || {
-        let mut text = String::new();
-        let _ = stdout.take(64 * 1024).read_to_string(&mut text);
-        let _ = tx.send(text);
-    });
-    let text = rx.recv_timeout(Duration::from_secs(3)).unwrap_or_default();
-    process::terminate(&mut child);
-    drop(rx);
-    let _ = reader.join();
+        .stdout(Keep::Head(64 * 1024))
+        .stderr(Keep::Nothing)
+        .deadline(Duration::from_secs(3))
+        .supervised()
+        .run_blocking()
+        .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+        .unwrap_or_default();
     let valid = help_matches(kind, &text.to_lowercase());
-    if valid {
-        cache.lock().unwrap().insert(key, modified);
+    // A probe that said nothing may only have timed out, so it is tried again.
+    if valid || !text.trim().is_empty() {
+        cache.lock().unwrap().insert(key, (modified, valid));
     }
     valid
 }
@@ -71,6 +62,27 @@ fn help_matches(kind: Kind, text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    #[test]
+    fn an_unrelated_binary_is_asked_for_its_help_once() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("fx");
+        std::fs::write(
+            &binary,
+            format!(
+                "#!/bin/sh\necho probed >> {}/probes\necho 'fx: command-line json processing tool'\n",
+                dir.path().display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        for _ in 0..3 {
+            assert!(!matches(Kind::Fx, &binary));
+        }
+        let probes = std::fs::read_to_string(dir.path().join("probes")).unwrap();
+        assert_eq!(probes.lines().count(), 1);
+    }
     #[test]
     fn rejects_unrelated_binaries_with_the_same_name() {
         assert!(!help_matches(

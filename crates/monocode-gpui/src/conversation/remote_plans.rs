@@ -1,5 +1,11 @@
 //! Host-owned plan previews and their read-only Markdown reader.
-use super::*;
+use super::{Conversation, Launch};
+use crate::{
+    theme::{content, pane_fill},
+    transcript::TranscriptView,
+    ui::{icon, icon_button},
+};
+use gpui::{AnyElement, Context, Entity, div, prelude::*, px};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -143,21 +149,22 @@ impl Conversation {
             cx.notify();
             return;
         }
-        if !self.loaded
-            || !self.remote_state.online
-            || self.remote_state.client.is_none()
-            || self.remote_state.pending
-            || self.busy
-            || self.stopping
+        if !self.turn.loaded()
+            || !self.remote_state.online()
+            || self.remote_state.client().is_none()
+            || self.remote_state.pending()
+            || self.turn.busy()
+            || self.turn.stopping()
         {
-            self.status =
-                "Reconnect and wait for the remote turn to finish before building this plan."
-                    .into();
+            self.turn.set_status(
+                "Reconnect and wait for the remote turn to finish before building this plan.",
+            );
             cx.notify();
             return;
         }
-        if !self.remote_state.capabilities.contains("sessions.plan") {
-            self.status = "Update MonoCode Host in Connections settings to build plans.".into();
+        if !self.remote_state.supports("sessions.plan") {
+            self.turn
+                .set_status("Update MonoCode Host in Connections settings to build plans.");
             cx.notify();
             return;
         }
@@ -170,21 +177,20 @@ impl Conversation {
         else {
             return;
         };
-        self.settings.remote_action = Some(plan.command());
         self.remote_plans.reader = None;
         // Launch the host command directly: the composer draft and its local
         // attachments belong to the user's next message, not this approval.
-        self.launch_prompt(plan.prompt(), cx);
+        self.launch_prompt(plan.prompt(), Launch::remote(plan.command()), cx);
     }
     pub(super) fn remote_plan_reader(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let reader = self.remote_plans.reader.as_ref()?;
         let id = reader.id.clone();
         let build = self.remote_plans.plans.get(&id).is_some_and(|plan| {
             plan.can_build(
-                self.busy
-                    || self.stopping
-                    || !self.remote_state.online
-                    || self.remote_state.pending,
+                self.turn.busy()
+                    || self.turn.stopping()
+                    || !self.remote_state.online()
+                    || self.remote_state.pending(),
             )
         });
         let title = self
@@ -216,7 +222,7 @@ impl Conversation {
                         .child(icon("file-text", 16.))
                         .child(div().flex_1().truncate().text_size(px(13.)).child(title))
                         .child(
-                            crate::settings::widgets::secondary_button(
+                            crate::ui::secondary_button(
                                 "remote-reader-build",
                                 "Build approved plan",
                                 false,
@@ -248,7 +254,8 @@ impl Conversation {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::Plan;
+    use serde_json::json;
     #[test]
     fn approved_plan_actions_keep_host_identity_and_exact_text() {
         let mut plan = Plan {

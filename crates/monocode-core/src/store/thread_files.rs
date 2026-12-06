@@ -45,14 +45,46 @@ fn session_id(folder: &str) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
+pub fn threads_root_for(database_path: &Path) -> Option<PathBuf> {
+    if database_path == Path::new(":memory:") || database_path.parent().is_none() {
+        return None;
+    }
+    let path = std::fs::canonicalize(database_path).unwrap_or_else(|_| database_path.to_path_buf());
+    let mut root = path.into_os_string();
+    root.push(".threads");
+    Some(root.into())
+}
+
+pub fn thread_folder_session_id(folder: &str) -> Option<String> {
+    session_id(folder)
+}
+
 impl Store {
     fn threads_root(&self) -> Option<PathBuf> {
-        // The old shared `threads` directory has no database ownership; leave it intact.
-        self.data_dir()?;
-        let path = std::fs::canonicalize(&self.path).unwrap_or_else(|_| self.path.clone());
-        let mut root = path.into_os_string();
-        root.push(".threads");
-        Some(root.into())
+        self.shared
+            .threads_root
+            .get_or_init(|| {
+                // The old shared `threads` directory has no database ownership; leave it intact.
+                self.data_dir()?;
+                threads_root_for(&self.path)
+            })
+            .clone()
+    }
+    /// Returns the subset of `ids` that do not exist in `sessions`.
+    pub fn missing_session_ids(
+        &self,
+        ids: &[String],
+    ) -> Result<std::collections::HashSet<String>, String> {
+        if self.writer().is_err() || ids.is_empty() {
+            return Ok(std::collections::HashSet::new());
+        }
+        let mut missing = std::collections::HashSet::new();
+        for id in ids {
+            if !id.starts_with(REMOTE_PREFIX) && !self.session_row_exists(id)? {
+                missing.insert(id.clone());
+            }
+        }
+        Ok(missing)
     }
     /// The conversation's own folder, or `None` for in-memory stores.
     pub fn thread_dir(&self, id: i64) -> Result<Option<PathBuf>, String> {
@@ -111,7 +143,7 @@ impl Store {
     /// crash between deleting the conversation and its folder, or a deletion by
     /// another app sharing this database. Returns how many were removed.
     pub fn sweep_thread_dirs(&self) -> Result<usize, String> {
-        if self.shared.is_some() && self.shared_writable().is_err() {
+        if self.writer().is_err() {
             return Ok(0);
         }
         let Some(root) = self.threads_root() else {
@@ -141,20 +173,12 @@ impl Store {
         Ok(removed)
     }
     fn session_row_exists(&self, id: &str) -> Result<bool, String> {
-        let (query, key): (&str, &dyn rusqlite::ToSql) = if self.shared.is_some() {
-            ("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1)", &id)
-        } else {
-            match id.parse::<i64>() {
-                Ok(_) => (
-                    "SELECT EXISTS(SELECT 1 FROM native_sessions WHERE id=?1)",
-                    &id,
-                ),
-                // Not a native id; keep the folder rather than guess.
-                Err(_) => return Ok(true),
-            }
-        };
         self.conn
-            .query_row(query, [key], |row| row.get(0))
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1)",
+                [id],
+                |row| row.get(0),
+            )
             .map_err(|e| e.to_string())
     }
 }
@@ -196,7 +220,7 @@ mod tests {
     #[test]
     fn deleting_a_session_removes_its_folder_and_sweep_clears_orphans() {
         let temp = tempfile::tempdir().unwrap();
-        let mut store = Store::open_monocode(&temp.path().join("sessions.db")).unwrap();
+        let store = Store::open(&temp.path().join("sessions.db")).unwrap();
         let kept = store.create("claude", "/tmp").unwrap().id;
         let deleted = store.create("claude", "/tmp").unwrap().id;
         let kept_dir = store.thread_attachments_dir(kept).unwrap().unwrap();
@@ -205,7 +229,7 @@ mod tests {
         std::fs::create_dir_all(deleted_dir.join(ATTACHMENTS)).unwrap();
         std::fs::write(deleted_dir.join(ATTACHMENTS).join("pasted.png"), b"png").unwrap();
 
-        store.delete(deleted).unwrap();
+        store.delete(deleted).unwrap().forget();
         assert!(!deleted_dir.exists());
         assert!(kept_dir.exists());
 
@@ -223,7 +247,7 @@ mod tests {
     #[test]
     fn adopting_moves_only_staged_files() {
         let temp = tempfile::tempdir().unwrap();
-        let store = Store::open_monocode(&temp.path().join("data/sessions.db")).unwrap();
+        let store = Store::open(&temp.path().join("data/sessions.db")).unwrap();
         let id = store.create("claude", "/tmp").unwrap().id;
         let staging = temp.path().join("staging");
         std::fs::create_dir_all(&staging).unwrap();
@@ -248,8 +272,8 @@ mod tests {
     #[test]
     fn sweep_preserves_other_database_files() {
         let temp = tempfile::tempdir().unwrap();
-        let live = Store::open_monocode(&temp.path().join("live.db")).unwrap();
-        let backup = Store::open_monocode(&temp.path().join("backup.db")).unwrap();
+        let live = Store::open(&temp.path().join("live.db")).unwrap();
+        let backup = Store::open(&temp.path().join("backup.db")).unwrap();
         let id = live.create("claude", "/tmp").unwrap().id;
         let image = live
             .thread_attachments_dir(id)
@@ -272,13 +296,13 @@ mod tests {
     #[test]
     fn deleting_conversation_preserves_legacy_files_shared_with_backup() {
         let temp = tempfile::tempdir().unwrap();
-        let live = Store::open_monocode(&temp.path().join("live.db")).unwrap();
+        let live = Store::open(&temp.path().join("live.db")).unwrap();
         let id = live.create("claude", "/tmp").unwrap().id;
         let persisted = live.persisted_session_id(id).unwrap();
         drop(live);
         std::fs::copy(temp.path().join("live.db"), temp.path().join("backup.db")).unwrap();
-        let mut live = Store::open_monocode(&temp.path().join("live.db")).unwrap();
-        let backup = Store::open_monocode(&temp.path().join("backup.db")).unwrap();
+        let live = Store::open(&temp.path().join("live.db")).unwrap();
+        let backup = Store::open(&temp.path().join("backup.db")).unwrap();
         assert!(backup.session_row_exists(&persisted).unwrap());
         let id = live.resolve_session_id(&persisted).unwrap();
         let image = temp
@@ -289,7 +313,7 @@ mod tests {
         std::fs::create_dir_all(image.parent().unwrap()).unwrap();
         std::fs::write(&image, b"legacy").unwrap();
 
-        live.delete(id).unwrap();
+        live.delete(id).unwrap().forget();
         live.sweep_thread_dirs().unwrap();
         backup.sweep_thread_dirs().unwrap();
         assert_eq!(std::fs::read(image).unwrap(), b"legacy");
@@ -298,7 +322,7 @@ mod tests {
     #[test]
     fn adopting_parent_escape_preserves_original() {
         let temp = tempfile::tempdir().unwrap();
-        let mut store = Store::open_monocode(&temp.path().join("sessions.db")).unwrap();
+        let store = Store::open(&temp.path().join("sessions.db")).unwrap();
         let id = store.create("claude", "/tmp").unwrap().id;
         let staging = temp.path().join("staging");
         std::fs::create_dir_all(&staging).unwrap();
@@ -308,7 +332,7 @@ mod tests {
         store
             .adopt_attachments(id, &staging, vec![path.clone()], &[path])
             .unwrap();
-        store.delete(id).unwrap();
+        store.delete(id).unwrap().forget();
         assert!(original.exists(), "parent escape moved the original");
     }
 
@@ -316,7 +340,7 @@ mod tests {
     #[test]
     fn adopting_symlink_escape_preserves_original() {
         let temp = tempfile::tempdir().unwrap();
-        let mut store = Store::open_monocode(&temp.path().join("sessions.db")).unwrap();
+        let store = Store::open(&temp.path().join("sessions.db")).unwrap();
         let id = store.create("claude", "/tmp").unwrap().id;
         let staging = temp.path().join("staging");
         std::fs::create_dir_all(&staging).unwrap();
@@ -327,7 +351,7 @@ mod tests {
         store
             .adopt_attachments(id, &staging, vec![path.clone()], &[path])
             .unwrap();
-        store.delete(id).unwrap();
+        store.delete(id).unwrap().forget();
         assert!(original.exists(), "symlink escape moved the original");
     }
 }

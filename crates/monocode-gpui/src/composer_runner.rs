@@ -1,5 +1,8 @@
-//! ComposerRunner's original physics, using the shared project pixel art.
-use crate::{popover::AnchorSlot, transcript::TranscriptView};
+//! The runner above the composer: arcade physics stepped on a fixed tick, drawn
+//! with the shared project pixel art.
+use crate::js_service::{ArcadeEngine, RunnerStep};
+use crate::transcript::TranscriptView;
+use crate::ui::AnchorSlot;
 use gpui::{Context, Entity, Render, Window, canvas, div, point, prelude::*, px, size};
 use serde::Deserialize;
 use std::time::Instant;
@@ -28,8 +31,8 @@ struct Star {
     opacity: f32,
 }
 pub(crate) struct Runner {
-    context: rquickjs::Context,
-    _runtime: rquickjs::Runtime,
+    /// Only while a turn runs and the runner is still leaving after it.
+    engine: Option<ArcadeEngine>,
     anchor: AnchorSlot,
     started: Instant,
     busy: bool,
@@ -42,16 +45,9 @@ pub(crate) struct Runner {
 }
 impl Runner {
     pub fn new(transcript: Entity<TranscriptView>, cx: &mut Context<Self>) -> Self {
-        let runtime = rquickjs::Runtime::new().expect("runner runtime");
-        runtime.set_memory_limit(8 * 1024 * 1024);
-        let context = rquickjs::Context::full(&runtime).expect("runner context");
-        context
-            .with(|cx| cx.eval::<(), _>(include_str!("../assets/settings-arcade.js")))
-            .expect("runner physics");
         let _ = cx;
         Self {
-            context,
-            _runtime: runtime,
+            engine: None,
             anchor: Default::default(),
             started: Instant::now(),
             busy: false,
@@ -101,22 +97,23 @@ impl Render for Runner {
         // renders repaint the same frame rather than nudging the runner
         // forward at uneven intervals.
         let tick = (self.started.elapsed().as_secs_f64() * 1000. / TICK_MS) as u64;
-        let result = (self.stepped != Some(tick)).then(|| {
-            self.context.with(|cx| {
-                let o: rquickjs::Object = cx.globals().get("NativeArcade")?;
-                let f: rquickjs::Function = o.get("runnerFrame")?;
-                f.call::<_, String>((
-                    tick as f64 * TICK_MS,
+        if (self.busy || self.frame.active) && self.engine.is_none() {
+            self.engine = ArcadeEngine::new().ok();
+        }
+        let result = self
+            .engine
+            .as_ref()
+            .filter(|_| self.stepped != Some(tick))
+            .map(|engine| {
+                engine.runner(RunnerStep {
+                    at_ms: tick as f64 * TICK_MS,
                     width,
-                    self.busy,
-                    obstacle
-                        .map(|o| o.to_string())
-                        .unwrap_or_else(|| "null".into()),
+                    busy: self.busy,
+                    obstacle,
                     reduced,
-                    self.name,
-                ))
-            })
-        });
+                    mascot: self.name,
+                })
+            });
         if let Some(result) = result {
             self.stepped = Some(tick);
             if let Ok(json) = result
@@ -124,6 +121,9 @@ impl Render for Runner {
             {
                 self.frame = frame;
             }
+        }
+        if !self.busy && !self.frame.active {
+            self.engine = None;
         }
         // It covers ground quickly, so it needs the full 30fps to read as
         // running rather than hopping.
@@ -215,28 +215,52 @@ impl Render for Runner {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use gpui::TestAppContext;
+
+    fn step(engine: &ArcadeEngine, at_ms: f64, busy: bool) -> super::Frame {
+        let json = engine
+            .runner(RunnerStep {
+                at_ms,
+                width: 600.,
+                busy,
+                obstacle: None,
+                reduced: false,
+                mascot: "invader",
+            })
+            .unwrap();
+        serde_json::from_str(&json).unwrap()
+    }
+
     #[test]
     fn original_runner_physics_deserialize_and_exit() {
-        let runtime = rquickjs::Runtime::new().unwrap();
-        let context = rquickjs::Context::full(&runtime).unwrap();
-        context.with(|cx| {
-            cx.eval::<(), _>(include_str!("../assets/settings-arcade.js"))
-                .unwrap();
-            let o: rquickjs::Object = cx.globals().get("NativeArcade").unwrap();
-            let f: rquickjs::Function = o.get("runnerFrame").unwrap();
-            let json: String = f
-                .call((1000f64, 600f32, true, "null", false, "invader"))
-                .unwrap();
-            let frame: super::Frame = serde_json::from_str(&json).unwrap();
-            assert!(frame.active);
-            assert_eq!(frame.rows.len(), 8);
-            let _: String = f
-                .call((1100f64, 600f32, false, "null", false, "invader"))
-                .unwrap();
-            let json: String = f
-                .call((1800f64, 600f32, false, "null", false, "invader"))
-                .unwrap();
-            assert!(!serde_json::from_str::<super::Frame>(&json).unwrap().active);
-        });
+        let engine = ArcadeEngine::new().unwrap();
+        let frame = step(&engine, 1000., true);
+        assert!(frame.active);
+        assert_eq!(frame.rows.len(), 8);
+        step(&engine, 1100., false);
+        assert!(!step(&engine, 1800., false).active);
+    }
+
+    #[gpui::test]
+    fn the_script_runs_for_a_turn_and_is_dropped_once_the_runner_has_left(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let transcript = cx.new(|_| TranscriptView::new());
+        let (runner, cx) = cx.add_window_view(|_, cx| Runner::new(transcript, cx));
+        cx.run_until_parked();
+        assert!(
+            runner.read_with(cx, |r, _| r.engine.is_none()),
+            "an idle conversation holds no interpreter"
+        );
+        runner.update(cx, |r, cx| r.configure(true, "invader", 0x459cf7, cx));
+        cx.run_until_parked();
+        assert!(runner.read_with(cx, |r, _| r.engine.is_some() && r.frame.active));
+        runner.update(cx, |r, cx| r.configure(false, "invader", 0x459cf7, cx));
+        cx.run_until_parked();
+        // The physics tick is wall-clock time.
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        runner.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert!(runner.read_with(cx, |r, _| !r.frame.active && r.engine.is_none()));
     }
 }

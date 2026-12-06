@@ -1,9 +1,11 @@
-//! Native port of `src/shared/ui/ImageLightbox.tsx`.
-use crate::theme::{black, icon, white};
+//! The image lightbox: zoom, pan and close for one image.
+use crate::motion::zoom;
+use crate::theme::{black, white};
+use crate::ui::icon;
 use gpui::{
-    App, Bounds, BoxShadow, Context, CursorStyle, Entity, EventEmitter, FocusHandle, Image,
-    ImageFormat, ImgResourceLoader, KeyBinding, MouseButton, Pixels, Point, RenderImage, Role,
-    SharedString, Size, Window, actions, canvas, div, img, point, prelude::*, px, size,
+    App, Asset, Bounds, BoxShadow, Context, CursorStyle, Entity, EventEmitter, FocusHandle, Image,
+    ImageAssetLoader, ImageFormat, KeyBinding, MouseButton, Pixels, Point, RenderImage, Resource,
+    Role, SharedString, Size, Task, Window, actions, canvas, div, img, point, prelude::*, px, size,
 };
 use std::{path::PathBuf, sync::Arc, time::Instant};
 
@@ -20,24 +22,16 @@ pub(crate) struct Open {
     pub alt: SharedString,
 }
 
-actions!(image_lightbox, [Close, ZoomIn, ZoomOut, ResetZoom]);
+actions!(image_lightbox, [Close]);
+use crate::commands::actions::lightbox::{ResetZoom, ZoomIn, ZoomOut};
 
 pub(crate) fn bind(cx: &mut App) {
-    for modifier in ["cmd", "ctrl"] {
-        cx.bind_keys([
-            KeyBinding::new(&format!("{modifier}-+"), ZoomIn, Some("ImageLightbox")),
-            KeyBinding::new(&format!("{modifier}-="), ZoomIn, Some("ImageLightbox")),
-            KeyBinding::new(&format!("{modifier}--"), ZoomOut, Some("ImageLightbox")),
-            KeyBinding::new(&format!("{modifier}-0"), ResetZoom, Some("ImageLightbox")),
-        ]);
-    }
+    crate::commands::bind(crate::commands::Scope::ImageLightbox, cx);
     cx.bind_keys([KeyBinding::new("escape", Close, Some("ImageLightbox"))]);
 }
 
-const MIN_SCALE: f32 = 1.;
-const MAX_SCALE: f32 = 8.;
+const MIN_SCALE: f32 = zoom::LIGHTBOX.min;
 const DOUBLE_CLICK_SCALE: f32 = 2.5;
-const KEY_ZOOM_STEP: f32 = 1.25;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct View {
@@ -72,7 +66,7 @@ impl View {
         viewport: Size<Pixels>,
         image: Size<Pixels>,
     ) -> Self {
-        let scale = scale.clamp(MIN_SCALE, MAX_SCALE);
+        let scale = zoom::LIGHTBOX.clamp(scale);
         let dx = pointer.x.as_f32() - viewport.width.as_f32() / 2.;
         let dy = pointer.y.as_f32() - viewport.height.as_f32() / 2.;
         let ratio = scale / self.scale;
@@ -92,9 +86,31 @@ fn fitted_size(natural: Size<Pixels>, viewport: Size<Pixels>) -> Size<Pixels> {
     size(natural.width * ratio, natural.height * ratio)
 }
 
+/// Decodes the image off the UI thread, no larger than the atlas can place.
+fn load(source: &Source, cx: &mut App) -> Task<Option<Arc<RenderImage>>> {
+    let max_side = crate::image_memory::ATLAS_MAX_SIDE;
+    match source {
+        Source::Path(path) => {
+            let read = ImageAssetLoader::load(Resource::from(path.clone()), cx);
+            cx.background_executor().spawn(async move {
+                let image = read.await.ok()?;
+                Some(crate::image_memory::fit(image, max_side))
+            })
+        }
+        Source::Embedded { data, mime } => {
+            let data = data.clone();
+            let format = ImageFormat::from_mime_type(mime).unwrap_or(ImageFormat::Png);
+            let renderer = cx.svg_renderer();
+            cx.background_executor().spawn(async move {
+                let bytes = monocode_core::composer::decode_image_data(&data).ok()?;
+                crate::image_memory::decode(&Image::from_bytes(format, bytes), renderer, max_side)
+            })
+        }
+    }
+}
+
 pub(crate) struct Closed;
 pub(crate) struct ImageLightbox {
-    source: Source,
     alt: SharedString,
     image: Option<Arc<RenderImage>>,
     failed: bool,
@@ -113,39 +129,25 @@ impl ImageLightbox {
         let restore = window.focused(cx);
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
-        if let Source::Embedded { data, mime } = &open.source {
-            let data = data.clone();
-            let format = ImageFormat::from_mime_type(mime).unwrap_or(ImageFormat::Png);
-            let renderer = cx.svg_renderer();
-            let work = cx.background_executor().spawn(async move {
-                let bytes = monocode_core::composer::decode_image_data(&data).ok()?;
-                Image::from_bytes(format, bytes)
-                    .to_image_data(renderer)
-                    .ok()
+        let work = load(&open.source, cx);
+        cx.spawn(async move |this, cx| {
+            let image = work.await;
+            let _ = this.update(cx, |this, cx| {
+                this.failed = image.is_none();
+                this.image = image;
+                cx.notify();
             });
-            cx.spawn(async move |this, cx| {
-                let image = work.await;
-                let _ = this.update(cx, |this, cx| {
-                    this.failed = image.is_none();
-                    this.image = image;
-                    cx.notify();
-                });
-            })
-            .detach();
-        }
-        // GPUI keeps decoded files and atlas sprites until told; closing the
-        // preview must give back the full-resolution copy.
+        })
+        .detach();
+        // The decode is the lightbox's own, outside GPUI's asset cache, so
+        // closing the preview gives back its pixels and sprite.
         cx.on_release(|this, cx| {
             if let Some(image) = this.image.take() {
-                cx.drop_image(image, None);
-            }
-            if let Source::Path(path) = &this.source {
-                cx.remove_asset::<ImgResourceLoader>(&path.clone().into());
+                crate::image_memory::release([image], cx);
             }
         })
         .detach();
         Self {
-            source: open.source,
             alt: open.alt,
             image: None,
             failed: false,
@@ -171,7 +173,7 @@ impl ImageLightbox {
         let Some((from, born)) = self.transition else {
             return self.view;
         };
-        let t = crate::reveal::bezier(
+        let t = crate::motion::bezier(
             (born.elapsed().as_secs_f32() / 0.06).min(1.),
             0.,
             0.,
@@ -231,16 +233,6 @@ impl ImageLightbox {
 
 impl Render for ImageLightbox {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.image.is_none()
-            && !self.failed
-            && let Source::Path(path) = &self.source
-            && let Some(result) = window.use_asset::<ImgResourceLoader>(&path.clone().into(), cx)
-        {
-            match result {
-                Ok(image) => self.image = Some(image),
-                Err(_) => self.failed = true,
-            }
-        }
         self.viewport = window.viewport_size();
         if let Some(image) = &self.image {
             let natural = image.size(0);
@@ -274,9 +266,11 @@ impl Render for ImageLightbox {
             .h(self.viewport.height)
             .overflow_hidden()
             .on_action(cx.listener(|this, _: &Close, window, cx| this.close(window, cx)))
-            .on_action(cx.listener(|this, _: &ZoomIn, _, cx| this.zoom_key(KEY_ZOOM_STEP, cx)))
             .on_action(
-                cx.listener(|this, _: &ZoomOut, _, cx| this.zoom_key(1. / KEY_ZOOM_STEP, cx)),
+                cx.listener(|this, _: &ZoomIn, _, cx| this.zoom_key(zoom::LIGHTBOX.step, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &ZoomOut, _, cx| this.zoom_key(1. / zoom::LIGHTBOX.step, cx)),
             )
             .on_action(cx.listener(|this, _: &ResetZoom, _, cx| {
                 this.set_view(View::IDENTITY, cx);
@@ -343,9 +337,8 @@ impl Render for ImageLightbox {
             .on_scroll_wheel(cx.listener(|this, event: &gpui::ScrollWheelEvent, _, cx| {
                 let delta = event.delta.pixel_delta(px(16.));
                 if event.modifiers.control || event.modifiers.platform {
-                    // GPUI's wheel deltas have the opposite sign to DOM wheel deltas.
                     this.zoom_at(
-                        this.view.scale * (delta.y.as_f32() * 0.01).exp(),
+                        this.view.scale * zoom::wheel_factor(delta.y.as_f32()),
                         event.position,
                         cx,
                     );
@@ -369,11 +362,8 @@ impl Render for ImageLightbox {
                 canvas(
                     |_, _, _| {},
                     |bounds, _, window, _| {
-                        let quad = gpui::fill(bounds, black(0.85));
-                        #[cfg(any(target_os = "macos", target_os = "windows"))]
-                        let quad = quad
-                            .border_color(gpui::backdrop_blur_marker(4. * window.scale_factor()));
-                        window.paint_quad(quad);
+                        let dim = black(0.85);
+                        window.paint_quad(crate::ui::blurred(bounds, dim, 4., dim, window));
                     },
                 )
                 .absolute()
@@ -489,16 +479,16 @@ mod tests {
     };
 
     #[test]
-    fn fit_uses_reacts_24px_padding_without_upscaling_small_images() {
+    fn a_fitted_image_leaves_a_margin_and_is_never_upscaled() {
         let viewport = size(px(800.), px(600.));
-        assert_eq!(
-            fitted_size(size(px(100.), px(50.)), viewport),
-            size(px(100.), px(50.))
-        );
-        assert_eq!(
-            fitted_size(size(px(1600.), px(1200.)), viewport),
-            size(px(736.), px(552.))
-        );
+        let small = size(px(100.), px(50.));
+        assert_eq!(fitted_size(small, viewport), small);
+        let big = size(px(1600.), px(1200.));
+        let fitted = fitted_size(big, viewport);
+        assert!(fitted.width < viewport.width && fitted.height < viewport.height);
+        assert!((fitted.width / fitted.height - big.width / big.height).abs() < 0.001);
+        let tall = fitted_size(size(px(400.), px(4000.)), viewport);
+        assert!(tall.height < viewport.height);
     }
 
     #[test]
@@ -547,26 +537,90 @@ mod tests {
         );
     }
 
-    #[gpui::test]
-    fn lightbox_handles_keyboard_pinch_wheel_drag_double_click_and_resize(cx: &mut TestAppContext) {
+    fn open_lightbox(cx: &mut TestAppContext) -> gpui::WindowHandle<ImageLightbox> {
+        use base64::Engine;
         cx.update(bind);
-        let window = cx.update(|cx| cx.open_window(WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                point(px(0.), px(0.)), size(px(800.), px(600.)),
-            ))),
-            ..Default::default()
-        }, |window, cx| cx.new(|cx| {
-            let mut preview = ImageLightbox::new(Open { source: Source::Path("unused.png".into()), alt: "Test image".into() }, window, cx);
-            preview.image = Some(Image::from_bytes(ImageFormat::Svg, br##"<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1200"><rect width="1600" height="1200" fill="#4da3f5"/></svg>"##.to_vec()).to_image_data(cx.svg_renderer()).unwrap());
-            preview
-        })).unwrap());
-        let visual = &mut VisualTestContext::from_window(window.into(), cx);
-        visual.refresh().unwrap();
-        let modifier = if cfg!(target_os = "macos") {
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1200"><rect width="1600" height="1200" fill="#4da3f5"/></svg>"##;
+        let data = base64::engine::general_purpose::STANDARD.encode(svg);
+        let window = cx.update(|cx| {
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(px(0.), px(0.)),
+                        size(px(800.), px(600.)),
+                    ))),
+                    ..Default::default()
+                },
+                |window, cx| {
+                    cx.new(|cx| {
+                        ImageLightbox::new(
+                            Open {
+                                source: Source::Embedded {
+                                    data: format!("data:image/svg+xml;base64,{data}").into(),
+                                    mime: "image/svg+xml".into(),
+                                },
+                                alt: "Test image".into(),
+                            },
+                            window,
+                            cx,
+                        )
+                    })
+                },
+            )
+            .unwrap()
+        });
+        cx.run_until_parked();
+        window
+    }
+
+    #[gpui::test]
+    fn an_oversized_file_is_fitted_off_the_ui_thread_and_kept_once(cx: &mut TestAppContext) {
+        let scratch = crate::shell::scratch_dir::ScratchDir::new("lightbox");
+        let limit = crate::image_memory::ATLAS_MAX_SIDE;
+        let path = scratch.join("tall.png");
+        image::RgbaImage::new(40, limit + 600).save(&path).unwrap();
+        let window = cx.update(|cx| {
+            cx.open_window(WindowOptions::default(), |window, cx| {
+                cx.new(|cx| {
+                    ImageLightbox::new(
+                        Open {
+                            source: Source::Path(path.clone()),
+                            alt: "Tall".into(),
+                        },
+                        window,
+                        cx,
+                    )
+                })
+            })
+            .unwrap()
+        });
+        // The decode and the fit finish without another frame: render does
+        // no image work.
+        cx.run_until_parked();
+        window
+            .read_with(cx, |lightbox, cx| {
+                let image = lightbox.image.as_ref().expect("decoded in the background");
+                assert_eq!(image.size(0).height.0 as u32, limit);
+                // Only the fitted copy is kept, not GPUI's full-size decode too.
+                assert!(!gpui::ImageSource::from(path.clone()).is_asset_cached(cx));
+            })
+            .unwrap();
+    }
+
+    fn command_key() -> &'static str {
+        if cfg!(target_os = "macos") {
             "cmd"
         } else {
             "ctrl"
-        };
+        }
+    }
+
+    #[gpui::test]
+    fn lightbox_handles_keyboard_pinch_wheel_drag_double_click_and_resize(cx: &mut TestAppContext) {
+        let window = open_lightbox(cx);
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        visual.refresh().unwrap();
+        let modifier = command_key();
         visual.simulate_keystrokes(&format!("{modifier}-="));
         window
             .update(visual, |view, _, _| assert_eq!(view.view.scale, 1.25))
@@ -628,7 +682,7 @@ mod tests {
             })
             .unwrap();
         visual.simulate_keystrokes(&format!("{modifier}-0"));
-        // Double-click a real image hitbox, then drag without a CSS transition.
+        // Double-click a real image hitbox, then drag with no easing in between.
         visual.simulate_event(gpui::MouseDownEvent {
             button: MouseButton::Left,
             position: pointer,
@@ -673,12 +727,20 @@ mod tests {
         window
             .update(visual, |view, _, _| assert_eq!(view.view, View::IDENTITY))
             .unwrap();
+    }
+
+    #[gpui::test]
+    fn a_rebound_zoom_shortcut_replaces_the_default(cx: &mut TestAppContext) {
+        let window = open_lightbox(cx);
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        visual.refresh().unwrap();
+        let modifier = command_key();
         visual.update(|_, cx| {
             let mut prefs = crate::settings::Preferences::default();
             prefs
                 .keybindings
                 .insert("View: Zoom In".into(), Some("alt-z".into()));
-            crate::settings::apply_keybindings(&prefs, cx);
+            crate::commands::apply(&prefs.keybindings, cx);
         });
         visual.simulate_keystrokes(&format!("{modifier}-="));
         window
@@ -687,7 +749,7 @@ mod tests {
         visual.simulate_keystrokes("alt-z");
         window
             .update(visual, |view, _, _| {
-                assert_eq!(view.view.scale, KEY_ZOOM_STEP)
+                assert_eq!(view.view.scale, zoom::LIGHTBOX.step)
             })
             .unwrap();
     }

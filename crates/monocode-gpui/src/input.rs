@@ -9,22 +9,24 @@ use gpui::{
     actions, div, fill, point, prelude::*, px, relative, rgb, size,
 };
 use std::{borrow::Cow, ops::Range};
-use unicode_segmentation::UnicodeSegmentation;
+use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 
+#[path = "file_editor/code.rs"]
 mod code;
 mod command;
 mod context_menu;
 mod mention;
 mod spelling;
+use crate::file_editor::analysis::Edit;
 pub(crate) use command::{Command, CommandRemoved};
 use mention::{DisplayLayout, MentionIcon};
 
 const MAX_BYTES: usize = 64 * 1024;
-const LINE_HEIGHT: f32 = 22.;
+pub(crate) const LINE_HEIGHT: f32 = 22.;
 // The composer field starts two lines tall and grows to 140px before
 // scrolling. The enclosing composer supplies its own vertical padding.
 const MIN_HEIGHT: f32 = LINE_HEIGHT * 2.;
-const MAX_HEIGHT: f32 = 140.;
+pub(crate) const MAX_HEIGHT: f32 = 140.;
 const FONT_SIZE: f32 = 14.;
 actions!(
     composer,
@@ -221,7 +223,8 @@ pub struct Input {
     secondary_submit: bool,
     /// Emit [`AlternateSubmitted`] on Cmd/Ctrl+Enter instead of ignoring it.
     alternate_submit: bool,
-    pub content: SharedString,
+    content: SharedString,
+    revision: u64,
     selection: Range<usize>,
     reversed: bool,
     marked: Option<Range<usize>>,
@@ -275,6 +278,7 @@ impl Input {
             secondary_submit: false,
             alternate_submit: false,
             content: "".into(),
+            revision: 0,
             selection: 0..0,
             reversed: false,
             marked: None,
@@ -293,13 +297,52 @@ impl Input {
             autoscroll: None,
         }
     }
-    pub fn search(cx: &mut Context<Self>) -> Self {
-        let mut input = Self::new(cx);
-        input.height = 20.;
-        input.single_line = true;
-        input.placeholder = "Search".into();
-        input.label = "Search sessions".into();
-        input
+    pub(crate) fn single_line(mut self, height: f32) -> Self {
+        self.single_line = true;
+        self.height = height;
+        self
+    }
+    pub(crate) fn label(mut self, label: impl Into<SharedString>) -> Self {
+        self.label = label.into();
+        self
+    }
+    pub(crate) fn placeholder(mut self, placeholder: impl Into<SharedString>) -> Self {
+        self.placeholder = placeholder.into();
+        self
+    }
+    /// The placeholder's ink alpha; its colour follows the theme.
+    pub(crate) fn placeholder_alpha(mut self, alpha: f32) -> Self {
+        self.placeholder_alpha = Some(alpha);
+        self
+    }
+    pub(crate) fn font_size(mut self, size: f32) -> Self {
+        self.font_size = size;
+        self
+    }
+    pub(crate) fn line_height(mut self, height: f32) -> Self {
+        self.line_height = height;
+        self
+    }
+    /// Starts `min` tall and grows with the text up to `max`, then scrolls.
+    pub(crate) fn rows(mut self, min: f32, max: f32) -> Self {
+        self.height = min;
+        self.min_height = min;
+        self.max_height = max;
+        self
+    }
+    /// Enter adds a newline and Cmd/Ctrl+Enter submits.
+    pub(crate) fn submit_on_cmd_enter(mut self) -> Self {
+        self.secondary_submit = true;
+        self
+    }
+    /// Keeps the caret visible by scrolling the surrounding page.
+    pub(crate) fn reveal_in_parent(mut self) -> Self {
+        self.reveal_in_parent = true;
+        self
+    }
+    pub(crate) fn max_chars(mut self, chars: usize) -> Self {
+        self.max_chars = Some(chars);
+        self
     }
     /// A one-line field inside a popover, such as a picker's search box.
     /// Only `placeholder_color`'s alpha is kept; its ink follows the theme.
@@ -309,142 +352,49 @@ impl Input {
         placeholder_color: Hsla,
         cx: &mut Context<Self>,
     ) -> Self {
-        let mut input = Self::search(cx);
-        input.label = label.into();
-        input.placeholder = placeholder.into();
-        input.placeholder_alpha = Some(placeholder_color.a);
-        // Picker search fields are `text-[13px]`.
-        input.font_size = 13.;
-        input
+        Self::new(cx)
+            .single_line(20.)
+            .label(label)
+            .placeholder(placeholder)
+            .placeholder_alpha(placeholder_color.a)
+            .font_size(13.)
     }
-    /// The large single-line field heading a command panel.
-    pub fn command_field(
-        label: impl Into<SharedString>,
-        placeholder: impl Into<SharedString>,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let mut input = Self::search(cx);
-        input.label = label.into();
-        input.placeholder = placeholder.into();
-        input.placeholder_alpha = Some(0.38);
-        input.font_size = 17.;
-        input.line_height = 24.;
-        input.height = 24.;
-        input
+    /// The compact multi-line field of forms and panels: one 20 px row
+    /// growing to eight, submitted with Cmd/Ctrl+Enter.
+    pub(crate) fn textarea(cx: &mut Context<Self>) -> Self {
+        Self::new(cx)
+            .font_size(13.)
+            .line_height(20.)
+            .rows(20., 152.)
+            .placeholder_alpha(0.35)
+            .submit_on_cmd_enter()
     }
-    /// GitChangesPanel's commit message: a one-row `text-[13px] leading-5`
-    /// textarea growing to `max-h-40` less its `py-1`.
-    pub fn commit_message(cx: &mut Context<Self>) -> Self {
-        let mut input = Self::new(cx);
-        input.label = "Commit message".into();
-        input.font_size = 13.;
-        input.line_height = 20.;
-        input.height = 20.;
-        input.min_height = 20.;
-        input.max_height = 152.;
-        input.placeholder_alpha = Some(0.35);
-        input.secondary_submit = true;
-        input
+    pub(crate) fn text(&self) -> &SharedString {
+        &self.content
     }
-    pub(crate) fn multiline_field(label: &str, placeholder: &str, cx: &mut Context<Self>) -> Self {
-        let mut input = Self::commit_message(cx);
-        input.label = label.to_owned().into();
-        input.font_size = 12.;
-        input.placeholder = placeholder.to_owned().into();
-        input.height = 124.;
-        input.min_height = 124.;
-        input.max_height = 124.;
-        input
-    }
-    /// An action's shell command: three rows growing to six.
-    pub(crate) fn action_command(cx: &mut Context<Self>) -> Self {
-        let mut input = Self::commit_message(cx);
-        input.label = "Command".into();
-        input.placeholder = "bun test".into();
-        input.height = 60.;
-        input.min_height = 60.;
-        input.max_height = 120.;
-        input
-    }
-    /// InboxComments' two-row textarea grows within the discussion page.
-    pub(crate) fn inbox_comment(cx: &mut Context<Self>) -> Self {
-        let mut input = Self::commit_message(cx);
-        input.label = "Comment".into();
-        input.placeholder = if cfg!(target_os = "macos") {
-            "Leave a comment (⌘↩)"
+    /// The keys that submit this input, as the live keymap spells them.
+    pub(crate) fn submit_hint(&self, cx: &App) -> Option<String> {
+        let action: &dyn gpui::Action = if self.secondary_submit {
+            &SubmitSecondary
         } else {
-            "Leave a comment (Ctrl+Enter)"
-        }
-        .into();
-        input.height = 40.;
-        input.min_height = 40.;
-        input.max_height = 144.;
-        input
+            &Submit
+        };
+        crate::commands::action_hint(action, cx)
     }
-    /// AutomationEditor uses a proportional, naturally growing prompt field.
-    pub(crate) fn automation_instructions(cx: &mut Context<Self>) -> Self {
-        let mut input = Self::commit_message(cx);
-        input.label = "Instructions".into();
-        input.placeholder = "Tell the agent what to do when this automation runs…".into();
-        input.font_size = 14.;
-        input.line_height = 22.;
-        input.height = 88.;
-        input.min_height = 88.;
-        input.max_height = f32::MAX;
-        input.reveal_in_parent = true;
-        input
+    /// Counts every change to the text, including ones that emit no
+    /// [`Changed`], so observers can skip notifies that left it alone.
+    pub(crate) fn text_revision(&self) -> u64 {
+        self.revision
     }
-    pub(crate) fn automation_name(cx: &mut Context<Self>) -> Self {
-        let mut input = Self::search(cx);
-        input.label = "Automation name".into();
-        input.placeholder = "Untitled".into();
-        input.font_size = 20.;
-        input.line_height = 25.;
-        input.height = 25.;
-        input
+    pub(crate) fn set_label(&mut self, label: impl Into<SharedString>) {
+        self.label = label.into();
     }
-    /// The session composer: one line tall until the text grows.
-    pub fn session_composer(cx: &mut Context<Self>) -> Self {
-        let mut input = Self::new(cx);
-        input.min_height = LINE_HEIGHT;
-        input.height = LINE_HEIGHT;
-        input
-    }
-    /// The Mono chat's composer, as tall as the session composer.
-    pub(crate) fn mono_composer(&mut self, name: &str, cx: &mut Context<Self>) {
-        if self.min_height != LINE_HEIGHT {
-            self.height = LINE_HEIGHT;
-        }
-        self.label = format!("Message {name}").into();
-        self.placeholder = self.label.clone();
-        self.font_size = 13.;
-        self.line_height = LINE_HEIGHT;
-        self.min_height = LINE_HEIGHT;
-        self.max_height = 144.;
-        self.height = self.height.clamp(self.min_height, self.max_height);
+    /// Changes the height range of a live field, keeping its height inside it.
+    pub(crate) fn set_rows(&mut self, min: f32, max: f32, cx: &mut Context<Self>) {
+        self.min_height = min;
+        self.max_height = max;
+        self.height = self.height.clamp(min, max);
         cx.notify();
-    }
-    /// NewHabitPage's three-row AutoTextarea, capped like React's AutoTextarea.
-    pub(crate) fn habit_instructions(cx: &mut Context<Self>) -> Self {
-        let mut input = Self::commit_message(cx);
-        input.label = "What it does".into();
-        input.placeholder =
-            "What it should do on each run, and when it's worth telling you about.".into();
-        input.font_size = 12.;
-        input.line_height = 20.;
-        input.height = 60.;
-        input.min_height = 60.;
-        input.max_height = 320.;
-        input.max_chars = Some(4000);
-        input
-    }
-    pub(crate) fn markdown_editor(label: &str, cx: &mut Context<Self>) -> Self {
-        let mut input = Self::commit_message(cx);
-        input.label = label.to_string().into();
-        input.min_height = 120.;
-        input.max_height = 2000.;
-        input.height = 120.;
-        input
     }
     pub(crate) fn set_placeholder(
         &mut self,
@@ -460,6 +410,18 @@ impl Input {
     pub(crate) fn set_alternate_submit(&mut self, value: bool) {
         self.alternate_submit = value;
     }
+    #[cfg(test)]
+    pub(crate) fn placeholder_text(&self) -> &SharedString {
+        &self.placeholder
+    }
+    #[cfg(test)]
+    pub(crate) fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+    #[cfg(test)]
+    pub(crate) fn text_size(&self) -> f32 {
+        self.font_size
+    }
     pub(crate) fn set_read_only(&mut self, value: bool) {
         self.read_only = value;
     }
@@ -472,33 +434,8 @@ impl Input {
     pub(crate) fn set_centered(&mut self, centered: bool) {
         self.centered = centered;
     }
-    pub(crate) fn set_min_height(&mut self, height: f32) {
-        self.min_height = height;
-        self.height = self.height.max(height);
-    }
-    pub(crate) fn set_max_height(&mut self, height: f32) {
-        self.max_height = height;
-    }
     pub(crate) fn set_line_height(&mut self, height: f32) {
         self.line_height = height;
-    }
-    pub(crate) fn memory_fact(label: &str, cx: &mut Context<Self>) -> Self {
-        let mut input = Self::commit_message(cx);
-        input.label = label.to_string().into();
-        input.font_size = 12.;
-        input.line_height = 18.;
-        input.min_height = 18.;
-        input.max_height = 320.;
-        input.height = 18.;
-        input.secondary_submit = false;
-        input
-    }
-    /// MessageQueue.tsx keeps its one-row textarea height while Shift+Enter
-    /// inserts newlines; the field scrolls to the caret within that row.
-    pub(crate) fn queued_message(cx: &mut Context<Self>) -> Self {
-        let mut input = Self::memory_fact("Edit queued message", cx);
-        input.max_height = input.min_height;
-        input
     }
     pub(crate) fn select_range(&mut self, range: Range<usize>, cx: &mut Context<Self>) {
         self.manual_scroll = false;
@@ -515,18 +452,15 @@ impl Input {
             return None;
         }
         let text = self.content.to_string();
-        self.content = "".into();
-        self.lines.clear();
+        self.replace_all("".into());
         self.selection = 0..0;
-        self.reversed = false;
         self.scroll_x = px(0.);
         self.scroll_y = px(0.);
         cx.notify();
         Some(text)
     }
     /// An empty composer hands its document and line keys (Cmd+arrows) on to
-    /// the workspace's session and project navigation, as React's
-    /// `emptyComposer` condition does. Returns whether it did.
+    /// the workspace's session and project navigation. Returns whether it did.
     fn yields_navigation(&self, cx: &mut Context<Self>) -> bool {
         let yields = self.code.is_none()
             && !self.single_line
@@ -538,19 +472,23 @@ impl Input {
         yields
     }
     pub(crate) fn set_text(&mut self, text: String, cx: &mut Context<Self>) {
-        self.manual_scroll = false;
-        self.reveal_pending = self.reveal_in_parent;
-        self.clear_folds();
-        self.content = text.into();
-        self.lines.clear();
-        self.code_changed();
-        self.selection = self.content.len()..self.content.len();
-        self.reversed = false;
-        self.marked = None;
-        self.scroll_x = px(0.);
-        self.scroll_y = px(0.);
+        self.load_text(text);
         cx.emit(Changed);
         cx.notify();
+    }
+    /// Sets the text without emitting [`Changed`], for a value that comes
+    /// from the model the field edits rather than from the user.
+    pub(crate) fn set_text_silently(&mut self, text: String, cx: &mut Context<Self>) {
+        self.load_text(text);
+        cx.notify();
+    }
+    fn load_text(&mut self, text: String) {
+        self.manual_scroll = false;
+        self.reveal_pending = self.reveal_in_parent;
+        self.replace_all(text.into());
+        self.selection = self.content.len()..self.content.len();
+        self.scroll_x = px(0.);
+        self.scroll_y = px(0.);
     }
     pub fn is_composing(&self) -> bool {
         self.marked.is_some()
@@ -567,13 +505,13 @@ impl Input {
             bounds.origin + self.position(self.cursor()) - point(self.scroll_x, self.scroll_y);
         bounds
             .contains(&origin)
-            .then(|| Bounds::new(origin, size(px(1.), self.line_height())))
+            .then(|| Bounds::new(origin, size(px(1.), self.row_height())))
     }
     pub(crate) fn cursor_anchor(&self) -> Option<Bounds<Pixels>> {
         let bounds = self.bounds?;
         let origin =
             bounds.origin + self.position(self.cursor()) - point(self.scroll_x, self.scroll_y);
-        Some(Bounds::new(origin, size(px(1.), self.line_height())))
+        Some(Bounds::new(origin, size(px(1.), self.row_height())))
     }
     pub(crate) fn completion_token(&self) -> Option<monocode_core::composer::Token> {
         if self.is_composing() || !self.selection.is_empty() {
@@ -693,35 +631,12 @@ impl Input {
         cx.notify();
     }
     fn prev(&self, at: usize) -> usize {
-        if let Some(at) = self.folded_boundary(at, true) {
-            return at;
-        }
-        if self.code.is_some() {
-            return self.content[..at]
-                .grapheme_indices(true)
-                .next_back()
-                .map_or(0, |(at, _)| at);
-        }
-        self.content
-            .grapheme_indices(true)
-            .rev()
-            .find_map(|(ix, _)| (ix < at).then_some(ix))
-            .unwrap_or(0)
+        self.folded_boundary(at, true)
+            .unwrap_or_else(|| grapheme_step(&self.content, at, false))
     }
     fn next(&self, at: usize) -> usize {
-        if let Some(at) = self.folded_boundary(at, false) {
-            return at;
-        }
-        if self.code.is_some() {
-            return self.content[at..]
-                .grapheme_indices(true)
-                .nth(1)
-                .map_or(self.content.len(), |(next, _)| at + next);
-        }
-        self.content
-            .grapheme_indices(true)
-            .find_map(|(ix, _)| (ix > at).then_some(ix))
-            .unwrap_or(self.content.len())
+        self.folded_boundary(at, false)
+            .unwrap_or_else(|| grapheme_step(&self.content, at, true))
     }
     fn from16(&self, offset: usize) -> usize {
         from16(&self.content, offset)
@@ -738,7 +653,7 @@ impl Input {
     fn range8(&self, r: Range<usize>) -> Range<usize> {
         self.clip_range(self.from16(r.start)..self.from16(r.end))
     }
-    fn line_height(&self) -> Pixels {
+    fn row_height(&self) -> Pixels {
         px(if self.single_line {
             self.height
         } else {
@@ -760,10 +675,10 @@ impl Input {
             .unwrap_or(self.content.len())
     }
     fn line_edge(&self, end: bool) -> usize {
-        if self.code.is_some() {
+        if let Some(code) = &self.code {
             if self.word_wrap() {
-                let p = self.code_position(self.cursor());
-                return self.code_index(point(if end { px(f32::MAX) } else { px(0.) }, p.y));
+                let p = self.code_position(code, self.cursor());
+                return self.code_index(code, point(if end { px(f32::MAX) } else { px(0.) }, p.y));
             }
             let at = self.cursor();
             return if end {
@@ -781,11 +696,11 @@ impl Input {
         self.index(point(if end { px(f32::MAX) } else { px(0.) }, p.y))
     }
     fn vertical(&self, down: bool) -> usize {
-        if self.code.is_some() {
-            return self.code_vertical(down);
+        if let Some(code) = &self.code {
+            return self.code_vertical(code, down);
         }
         let p = self.position(self.cursor());
-        let y = p.y + self.line_height() * if down { 1. } else { -1. };
+        let y = p.y + self.row_height() * if down { 1. } else { -1. };
         if y < px(0.) {
             0
         } else {
@@ -800,8 +715,8 @@ impl Input {
         }
     }
     fn position(&self, at: usize) -> Point<Pixels> {
-        if self.code.is_some() {
-            return self.code_position(at);
+        if let Some(code) = &self.code {
+            return self.code_position(code, at);
         }
         let at = self.display_layout().to_display(at);
         let mut base = 0;
@@ -809,12 +724,12 @@ impl Input {
         for line in &self.lines {
             if at <= base + line.len() {
                 return line
-                    .position_for_index(at - base, self.line_height())
+                    .position_for_index(at - base, self.row_height())
                     .unwrap_or_default()
                     + point(px(0.), y);
             }
             base += line.len() + 1;
-            y += line.size(self.line_height()).height;
+            y += line.size(self.row_height()).height;
         }
         point(px(0.), y)
     }
@@ -823,17 +738,17 @@ impl Input {
         if self.content.is_empty() {
             return 0;
         }
-        if self.code.is_some() {
-            return self.clip_offset(self.code_index(p));
+        if let Some(code) = &self.code {
+            return self.clip_offset(self.code_index(code, p));
         }
         let mut base = 0;
         let mut y = p.y;
         for line in &self.lines {
-            let h = line.size(self.line_height()).height;
+            let h = line.size(self.row_height()).height;
             if y < h {
                 let at = base
                     + line
-                        .closest_index_for_position(point(p.x, y.max(px(0.))), self.line_height())
+                        .closest_index_for_position(point(p.x, y.max(px(0.))), self.row_height())
                         .unwrap_or_else(|ix| ix);
                 let at = self.display_layout().to_source(at);
                 return self.clip_offset(at);
@@ -1069,7 +984,7 @@ impl Input {
             return;
         }
         #[cfg(target_os = "macos")]
-        crate::traffic_lights::focus_content(w);
+        crate::appkit::focus_content(w);
         if self.code_fold_down(e, cx) || self.code_scrollbar_down(e, w, cx) {
             return;
         }
@@ -1128,7 +1043,7 @@ impl Input {
             self.autoscroll = Some(cx.spawn(async move |this, cx| {
                 loop {
                     cx.background_executor()
-                        .timer(std::time::Duration::from_millis(16))
+                        .timer(crate::motion::FRAME_60)
                         .await;
                     if !this
                         .update(cx, |input, cx| input.autoscroll_step(cx))
@@ -1165,7 +1080,7 @@ impl Input {
         let total = self
             .lines
             .iter()
-            .map(|line| line.size(self.line_height()).height)
+            .map(|line| line.size(self.row_height()).height)
             .fold(px(0.), |a, b| a + b);
         (total - self.bounds.map_or(px(0.), |b| b.size.height)).max(px(0.))
     }
@@ -1198,6 +1113,19 @@ fn paint_drag_listener(input: &Entity<Input>, w: &mut Window, cx: &App) {
         }
     });
 }
+/// The grapheme boundary before or after `at`, as segmenting the whole text
+/// finds it, but looking only at the clusters around `at`.
+fn grapheme_step(text: &str, at: usize, forward: bool) -> usize {
+    let mut cursor = GraphemeCursor::new(at, text.len(), true);
+    let step = if forward {
+        cursor.next_boundary(text, 0)
+    } else {
+        cursor.prev_boundary(text, 0)
+    };
+    step.ok()
+        .flatten()
+        .unwrap_or(if forward { text.len() } else { 0 })
+}
 fn from16(text: &str, offset: usize) -> usize {
     let mut units = 0;
     for (byte, ch) in text.char_indices() {
@@ -1222,9 +1150,7 @@ impl EntityInputHandler for Input {
             && !self.single_line
             && self.inline_commands
             && self.code.is_none()
-            && cx
-                .try_global::<crate::settings::Preferences>()
-                .is_some_and(|p| p.autocorrect);
+            && crate::settings::Preferences::autocorrect_in(cx);
         gpui::TextInputConfiguration {
             autocorrect: enabled,
             suggestions: enabled,
@@ -1287,9 +1213,7 @@ impl EntityInputHandler for Input {
             && r.start == r.end
             && text.len() == 1
             && text.chars().all(char::is_whitespace)
-            && cx
-                .try_global::<crate::settings::Preferences>()
-                .is_some_and(|p| p.autocorrect)
+            && crate::settings::Preferences::autocorrect_in(cx)
         {
             let start = self.content[..r.start]
                 .rfind(|c: char| !c.is_alphabetic())
@@ -1309,49 +1233,7 @@ impl EntityInputHandler for Input {
                 corrected = Some(format!("{value}{text}"));
             }
         }
-        let text = corrected.as_deref().unwrap_or(text);
-        let previous_command = self
-            .inline_commands
-            .then(|| Command::leading(&self.content))
-            .flatten();
-        let normalized = self.normalized(text);
-        if self.code.is_some() && !self.accept_code_edit(&r, &normalized, cx) {
-            return;
-        }
-        let mut normalized = normalized.into_owned();
-        if let Some(limit) = self.max_chars {
-            let remaining = limit.saturating_sub(
-                self.content[..r.start].encode_utf16().count()
-                    + self.content[r.end..].encode_utf16().count(),
-            );
-            normalized = limit_utf16(&normalized, remaining);
-        }
-        self.record_undo();
-        let text = bounded(
-            &normalized,
-            (if self.code.is_some() {
-                monocode_core::files::document::MAX_TEXT_BYTES
-            } else {
-                MAX_BYTES
-            })
-            .saturating_sub(self.content.len() - (r.end - r.start)),
-        );
-        self.map_code_folds(&r, text.len());
-        self.content = format!(
-            "{}{}{}",
-            &self.content[..r.start],
-            text,
-            &self.content[r.end..]
-        )
-        .into();
-        let end = r.start + text.len();
-        self.code_changed();
-        self.selection = end..end;
-        self.reversed = false;
-        self.marked = None;
-        self.command_removed(previous_command, cx);
-        cx.emit(Changed);
-        cx.notify();
+        self.edit(r, corrected.as_deref().unwrap_or(text), Caret::End, cx);
     }
     fn replace_and_mark_text_in_range(
         &mut self,
@@ -1367,46 +1249,7 @@ impl EntityInputHandler for Input {
         self.manual_scroll = false;
         self.reveal_pending = self.reveal_in_parent;
         let r = self.replacement_range(r);
-        let normalized = self.normalized(text);
-        if self.code.is_some() && !self.accept_code_edit(&r, &normalized, cx) {
-            return;
-        }
-        let mut normalized = normalized.into_owned();
-        if let Some(limit) = self.max_chars {
-            let remaining = limit.saturating_sub(
-                self.content[..r.start].encode_utf16().count()
-                    + self.content[r.end..].encode_utf16().count(),
-            );
-            normalized = limit_utf16(&normalized, remaining);
-        }
-        self.record_undo();
-        let text = bounded(
-            &normalized,
-            (if self.code.is_some() {
-                monocode_core::files::document::MAX_TEXT_BYTES
-            } else {
-                MAX_BYTES
-            })
-            .saturating_sub(self.content.len() - (r.end - r.start)),
-        );
-        self.map_code_folds(&r, text.len());
-        self.content = format!(
-            "{}{}{}",
-            &self.content[..r.start],
-            text,
-            &self.content[r.end..]
-        )
-        .into();
-        let text = text.to_owned();
-        self.code_changed();
-        self.marked = (!text.is_empty()).then_some(r.start..r.start + text.len());
-        let selection = selection
-            .map(|s| r.start + from16(&text, s.start)..r.start + from16(&text, s.end))
-            .unwrap_or(r.start + text.len()..r.start + text.len());
-        self.selection = self.clip_range(selection);
-        self.reversed = false;
-        cx.emit(Changed);
-        cx.notify();
+        self.edit(r, text, Caret::Marked(selection), cx);
     }
     fn bounds_for_range(
         &mut self,
@@ -1418,7 +1261,7 @@ impl EntityInputHandler for Input {
         let r = self.range8(r);
         let origin =
             self.bounds?.origin + self.position(r.start) - point(self.scroll_x, self.scroll_y);
-        Some(Bounds::new(origin, size(px(2.), self.line_height())))
+        Some(Bounds::new(origin, size(px(2.), self.row_height())))
     }
     fn character_index_for_point(
         &mut self,
@@ -1427,6 +1270,116 @@ impl EntityInputHandler for Input {
         _: &mut Context<Self>,
     ) -> Option<usize> {
         Some(self.to16(self.mouse_index(p)))
+    }
+}
+/// Where an edit leaves the selection.
+pub(super) enum Caret {
+    /// After the inserted text.
+    End,
+    /// This many bytes into the inserted text.
+    At(usize),
+    /// The inserted text is IME composition, with the IME's selection in
+    /// UTF-16 units of that text.
+    Marked(Option<Range<usize>>),
+}
+impl Input {
+    /// The one path every edit takes: limits, undo, the splice, folds and
+    /// analysis kept in step, the selection, and the events.
+    pub(super) fn edit(
+        &mut self,
+        range: Range<usize>,
+        text: &str,
+        caret: Caret,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let range = self.clip_range(range);
+        let previous_command = self
+            .inline_commands
+            .then(|| Command::leading(&self.content))
+            .flatten();
+        let normalized = self.normalized(text);
+        if self.code.is_some() && !self.accept_code_edit(&range, &normalized, cx) {
+            return false;
+        }
+        let mut normalized = normalized.into_owned();
+        if let Some(limit) = self.max_chars {
+            let remaining = limit.saturating_sub(
+                self.content[..range.start].encode_utf16().count()
+                    + self.content[range.end..].encode_utf16().count(),
+            );
+            normalized = limit_utf16(&normalized, remaining);
+        }
+        self.record_undo();
+        let limit = if self.code.is_some() {
+            monocode_core::files::document::MAX_TEXT_BYTES
+        } else {
+            MAX_BYTES
+        };
+        let text = bounded(
+            &normalized,
+            limit.saturating_sub(self.content.len() - range.len()),
+        );
+        self.map_code_folds(&range, text.len());
+        // A rewrite of the whole buffer (format, replace) usually changes a
+        // few rows; the rest keep their colours and measured heights.
+        let changed = self
+            .code
+            .is_some()
+            .then(|| Edit::between(&self.content[range.clone()], text))
+            .flatten()
+            .map(|edit| Edit {
+                start: range.start + edit.start,
+                old_end: range.start + edit.old_end,
+                new_end: range.start + edit.new_end,
+            });
+        let mut content = String::with_capacity(self.content.len() - range.len() + text.len());
+        content.push_str(&self.content[..range.start]);
+        content.push_str(text);
+        content.push_str(&self.content[range.end..]);
+        self.content = content.into();
+        self.revision += 1;
+        let end = range.start + text.len();
+        self.code_changed(changed);
+        match caret {
+            Caret::End => {
+                self.selection = end..end;
+                self.marked = None;
+            }
+            Caret::At(at) => {
+                let at = range.start + at.min(text.len());
+                self.selection = at..at;
+                self.marked = None;
+            }
+            Caret::Marked(selection) => {
+                self.marked = (!text.is_empty()).then_some(range.start..end);
+                let selection = selection
+                    .map(|s| range.start + from16(text, s.start)..range.start + from16(text, s.end))
+                    .unwrap_or(end..end);
+                self.selection = self.clip_range(selection);
+            }
+        }
+        self.reversed = false;
+        if self.marked.is_none() {
+            self.command_removed(previous_command, cx);
+        }
+        cx.emit(Changed);
+        cx.notify();
+        true
+    }
+    /// Replaces the whole text, as loading a document or a draft does.
+    fn replace_all(&mut self, text: SharedString) {
+        self.clear_folds();
+        let previous = std::mem::replace(&mut self.content, text);
+        self.revision += 1;
+        self.lines.clear();
+        let edit = self
+            .code
+            .is_some()
+            .then(|| Edit::between(&previous, &self.content))
+            .flatten();
+        self.code_changed(edit);
+        self.reversed = false;
+        self.marked = None;
     }
 }
 fn limit_utf16(text: &str, units: usize) -> String {
@@ -1479,7 +1432,7 @@ impl Element for InputElement {
         let mut style = Style::default();
         style.size.width = relative(1.).into();
         let i = self.input.read(cx);
-        if i.single_line || i.content.is_empty() {
+        if i.single_line || i.text().is_empty() {
             style.size.height = px(i.height).into();
             return (w.request_layout(style, [], cx), ());
         }
@@ -1529,7 +1482,7 @@ impl Element for InputElement {
     ) -> PaintState {
         let i = self.input.read(cx);
         let style = w.text_style();
-        let placeholder = i.content.is_empty();
+        let placeholder = i.text().is_empty();
         let (text, layout) = i.display_text();
         let command = layout.command;
         let run = TextRun {
@@ -1555,9 +1508,9 @@ impl Element for InputElement {
             i.composer_tokens
                 .iter()
                 .filter(|range| {
-                    range.end <= i.content.len()
-                        && i.content.is_char_boundary(range.start)
-                        && i.content.is_char_boundary(range.end)
+                    range.end <= i.text().len()
+                        && i.text().is_char_boundary(range.start)
+                        && i.text().is_char_boundary(range.end)
                 })
                 .map(|range| {
                     let mention = layout.mentions.iter().any(|(at, _)| *at == range.start);
@@ -1633,7 +1586,7 @@ impl Element for InputElement {
         let cursor = to_display(i.cursor());
         let mut base = 0;
         let mut y = px(0.);
-        let line_height = i.line_height();
+        let line_height = i.row_height();
         let mut caret = point(px(0.), px(0.));
         for line in &lines {
             if cursor <= base + line.len() {
@@ -1703,7 +1656,7 @@ impl Element for InputElement {
         let to_display = |at| state.layout.to_display(at);
         let selection = to_display(i.selection.start)..to_display(i.selection.end);
         let cursor = to_display(i.cursor());
-        let line_height = i.line_height();
+        let line_height = i.row_height();
         let center_offset = if i.centered && i.single_line {
             (bounds.size.width
                 - state
@@ -1982,6 +1935,29 @@ mod tests {
         assert_eq!(from16("a🙂漢", 3), 5);
         assert_eq!(bounded("🙂a", 3), "");
     }
+    #[::core::prelude::v1::test]
+    fn grapheme_steps_match_whole_text_segmentation_from_any_char() {
+        let text = "a🇮🇹🇫🇷e\u{301}👨\u{200d}👩\u{200d}👧\r\nx";
+        let boundaries: Vec<usize> = text
+            .grapheme_indices(true)
+            .map(|(at, _)| at)
+            .chain([text.len()])
+            .collect();
+        for at in text.char_indices().map(|(at, _)| at).chain([text.len()]) {
+            let next = boundaries.iter().copied().find(|b| *b > at);
+            let prev = boundaries.iter().rev().copied().find(|b| *b < at);
+            assert_eq!(
+                grapheme_step(text, at, true),
+                next.unwrap_or(text.len()),
+                "after {at}"
+            );
+            assert_eq!(
+                grapheme_step(text, at, false),
+                prev.unwrap_or(0),
+                "before {at}"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2002,10 +1978,16 @@ mod native_input_tests {
                     ..Default::default()
                 },
                 |_, cx| {
-                    cx.new(if single_line {
-                        Input::search
-                    } else {
-                        Input::new
+                    cx.new(|cx| {
+                        let input = Input::new(cx);
+                        if single_line {
+                            input
+                                .single_line(20.)
+                                .label("Search sessions")
+                                .placeholder("Search")
+                        } else {
+                            input
+                        }
                     })
                 },
             )
@@ -2060,7 +2042,7 @@ mod native_input_tests {
                     cx.read_from_clipboard().unwrap().text().as_deref(),
                     Some("hello")
                 );
-                assert_eq!(input.content.as_ref(), "hello world");
+                assert_eq!(input.text().as_ref(), "hello world");
                 cx.write_to_clipboard(ClipboardItem::new_string("replacement".into()));
                 input.open_context_menu(
                     &MouseDownEvent {
@@ -2078,7 +2060,7 @@ mod native_input_tests {
         cx.run_until_parked();
         window
             .update(cx, |input, w, _| {
-                assert_eq!(input.content.as_ref(), "replacement world");
+                assert_eq!(input.text().as_ref(), "replacement world");
                 assert!(input.focus.is_focused(w));
             })
             .unwrap();
@@ -2112,7 +2094,7 @@ mod native_input_tests {
             .update(cx, |input, w, _| {
                 assert!(input.context_menu.is_none());
                 assert!(input.focus.is_focused(w));
-                assert_eq!(input.content.as_ref(), "hello world");
+                assert_eq!(input.text().as_ref(), "hello world");
             })
             .unwrap();
     }
@@ -2176,16 +2158,79 @@ mod native_input_tests {
         replace(window, &format!("{}🙂🙂", "a".repeat(45)), cx);
         window
             .update(cx, |input, _, _| {
-                assert_eq!(input.content.encode_utf16().count(), 47);
+                assert_eq!(input.text().encode_utf16().count(), 47);
                 input.set_read_only(true);
             })
             .unwrap();
         replace(window, "must not replace while signing in", cx);
         window
             .update(cx, |input, _, _| {
-                assert_eq!(input.content.encode_utf16().count(), 47)
+                assert_eq!(input.text().encode_utf16().count(), 47)
             })
             .unwrap();
+    }
+    #[gpui::test]
+    fn loading_text_silently_changes_the_revision_without_a_changed_event(cx: &mut TestAppContext) {
+        let window = field(cx, false);
+        let input = window.root(cx).unwrap();
+        let changes = std::rc::Rc::new(std::cell::Cell::new(0));
+        let _subscription = cx.update(|cx| {
+            let changes = changes.clone();
+            cx.subscribe(&input, move |_, _: &Changed, _| {
+                changes.set(changes.get() + 1)
+            })
+        });
+        window
+            .update(cx, |i, _, cx| i.set_text("draft".into(), cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(changes.get(), 1);
+        let revision = input.read_with(cx, |i, _| i.text_revision());
+        window
+            .update(cx, |i, _, cx| {
+                i.set_placeholder("Ask anything", cx);
+                i.select_range(0..2, cx);
+            })
+            .unwrap();
+        assert_eq!(input.read_with(cx, |i, _| i.text_revision()), revision);
+        window
+            .update(cx, |i, _, cx| i.set_text_silently("saved note".into(), cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(changes.get(), 1);
+        input.read_with(cx, |i, _| {
+            assert_eq!(i.text().as_ref(), "saved note");
+            assert_eq!(i.selection, 10..10);
+            assert!(i.text_revision() > revision);
+        });
+    }
+    #[gpui::test]
+    fn composition_and_typing_share_the_length_limit_and_events(cx: &mut TestAppContext) {
+        let window = field(cx, true);
+        let input = window.root(cx).unwrap();
+        let changes = std::rc::Rc::new(std::cell::Cell::new(0));
+        let _subscription = cx.update(|cx| {
+            let changes = changes.clone();
+            cx.subscribe(&input, move |_, _: &Changed, _| {
+                changes.set(changes.get() + 1)
+            })
+        });
+        window
+            .update(cx, |i, w, cx| {
+                i.set_max_chars(4);
+                i.replace_text_in_range(None, "ab", w, cx);
+                i.replace_and_mark_text_in_range(None, "日本語", Some(3..3), w, cx);
+                assert_eq!(i.text().as_ref(), "ab日本");
+                assert_eq!(i.marked, Some(2..8));
+                assert_eq!(i.selection, 8..8);
+                i.replace_text_in_range(None, "日本語", w, cx);
+                assert_eq!(i.text().as_ref(), "ab日本");
+                assert_eq!(i.selection, 8..8);
+                assert!(!i.is_composing());
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(changes.get(), 3);
     }
     fn replace(window: WindowHandle<Input>, text: &str, cx: &mut TestAppContext) {
         window
@@ -2197,7 +2242,7 @@ mod native_input_tests {
         cx.refresh().unwrap();
     }
     fn selected(input: &Entity<Input>, cx: &TestAppContext) -> String {
-        input.read_with(cx, |i, _| i.content[i.selection.clone()].to_string())
+        input.read_with(cx, |i, _| i.text()[i.selection.clone()].to_string())
     }
 
     #[gpui::test]
@@ -2261,7 +2306,7 @@ mod native_input_tests {
             .unwrap();
         cx.refresh().unwrap();
         input.read_with(cx, |i, _| {
-            assert!(i.content.is_empty());
+            assert!(i.text().is_empty());
             assert!(i.position(0).x > px(14.));
             assert_eq!(i.index(i.position(0)), 0);
             assert!(!i.has_message_text());
@@ -2279,7 +2324,7 @@ mod native_input_tests {
         window
             .update(cx, |i, w, cx| {
                 i.replace_text_in_range(None, "日本語", w, cx);
-                assert_eq!(i.content.as_ref(), "日本語");
+                assert_eq!(i.text().as_ref(), "日本語");
                 assert_eq!(i.take(cx).as_deref(), Some("日本語"));
             })
             .unwrap();
@@ -2341,14 +2386,14 @@ mod native_input_tests {
             assert!(!input.read_with(cx, |i, _| i.reversed));
             cx.simulate_keystrokes(window.into(), &format!("{end} {word_modifier}-backspace"));
             assert_eq!(
-                input.read_with(cx, |i, _| i.content.to_string()),
+                input.read_with(cx, |i, _| i.text().to_string()),
                 "alpha café "
             );
             replace(window, "café e\u{301}🙂", cx);
             cx.simulate_keystrokes(window.into(), "shift-left shift-left");
             assert_eq!(selected(&input, cx), "e\u{301}🙂");
             cx.simulate_input(window.into(), "X");
-            assert_eq!(input.read_with(cx, |i, _| i.content.to_string()), "café X");
+            assert_eq!(input.read_with(cx, |i, _| i.text().to_string()), "café X");
         }
     }
 
@@ -2395,7 +2440,7 @@ mod native_input_tests {
         let last_visual_line = selected(&input, cx);
         assert!(
             last_visual_line.ends_with("selection.")
-                && last_visual_line.len() < input.read_with(cx, |i, _| i.content.len())
+                && last_visual_line.len() < input.read_with(cx, |i, _| i.text().len())
         );
     }
 
@@ -2427,7 +2472,7 @@ mod native_input_tests {
             assert!(caret >= px(0.) && caret < bounds.size.width);
             let click = bounds.origin + point(px(30.), px(10.));
             let at = i.mouse_index(click);
-            assert!(at > 0 && i.content.is_char_boundary(at));
+            assert!(at > 0 && i.text().is_char_boundary(at));
         });
         cx.simulate_keystrokes(
             window.into(),
@@ -2441,7 +2486,7 @@ mod native_input_tests {
         assert_eq!(input.read_with(cx, |i, _| i.scroll_x), px(0.));
         replace(window, "first\nsecond\r\nthird", cx);
         assert_eq!(
-            input.read_with(cx, |i, _| i.content.to_string()),
+            input.read_with(cx, |i, _| i.text().to_string()),
             "first second third"
         );
         replace(window, "", cx);
@@ -2464,7 +2509,7 @@ mod native_input_tests {
             .update(cx, |input, window, cx| {
                 input.set_secret(true);
                 input.select_all(&SelectAll, window, cx);
-                assert_eq!(input.content.as_ref(), secret);
+                assert_eq!(input.text().as_ref(), secret);
                 let (display, _) = input.display_text();
                 assert!(!display.is_empty());
                 assert!(display.chars().all(|ch| ch == '*'));
@@ -2502,23 +2547,23 @@ mod native_input_tests {
                 input.replace_text_in_range(None, "a🙂", w, cx);
                 input.replace_and_mark_text_in_range(None, "に", Some(1..1), w, cx);
                 assert!(input.is_composing());
-                assert_eq!(input.content.as_ref(), "a🙂に");
+                assert_eq!(input.text().as_ref(), "a🙂に");
                 assert!(
                     input.take(cx).is_none(),
                     "Enter during composition must not submit"
                 );
                 input.replace_and_mark_text_in_range(None, "日本", Some(2..2), w, cx);
-                assert_eq!(input.content.as_ref(), "a🙂日本");
+                assert_eq!(input.text().as_ref(), "a🙂日本");
                 assert_eq!(input.selected_text_range(false, w, cx).unwrap().range, 5..5);
                 input.replace_text_in_range(None, "日本語", w, cx);
                 assert!(!input.is_composing());
-                assert_eq!(input.content.as_ref(), "a🙂日本語");
+                assert_eq!(input.text().as_ref(), "a🙂日本語");
                 input.select_all(&SelectAll, w, cx);
                 input.replace_text_in_range(None, "e\u{301}🙂", w, cx);
                 input.backspace(&Backspace, w, cx);
-                assert_eq!(input.content.as_ref(), "e\u{301}");
+                assert_eq!(input.text().as_ref(), "e\u{301}");
                 input.backspace(&Backspace, w, cx);
-                assert!(input.content.is_empty());
+                assert!(input.text().is_empty());
                 input.replace_text_in_range(None, "line one\nline two", w, cx);
                 assert_eq!(input.take(cx).as_deref(), Some("line one\nline two"));
             })

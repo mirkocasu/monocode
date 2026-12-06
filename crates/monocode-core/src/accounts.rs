@@ -1,4 +1,7 @@
 //! Provider-owned sign-ins. Metadata never contains credentials.
+pub(crate) mod claude_json;
+#[cfg(target_os = "macos")]
+pub(crate) mod claude_keychain;
 mod desktop;
 mod identity;
 pub(crate) use desktop::DesktopOverrides;
@@ -32,23 +35,12 @@ pub fn set_claude_entrypoint(on: bool) {
 pub fn claude_entrypoint() -> bool {
     CLAUDE_ENTRYPOINT.load(std::sync::atomic::Ordering::Relaxed)
 }
-pub const PROVIDERS: [Kind; 3] = [Kind::Claude, Kind::Codex, Kind::Devin];
+/// The providers whose accounts are managed, in display order.
+pub fn providers() -> impl Iterator<Item = Kind> {
+    Kind::ALL.into_iter().filter(|kind| kind.facts().accounts)
+}
 fn default_id() -> String {
     DEFAULT.into()
-}
-pub(crate) fn request_id() -> String {
-    let mut bytes: [u8; 16] = rand::random();
-    bytes[6] = (bytes[6] & 0x0f) | 0x40;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    let hex = format!("{:032x}", u128::from_be_bytes(bytes));
-    format!(
-        "{}-{}-{}-{}-{}",
-        &hex[..8],
-        &hex[8..12],
-        &hex[12..16],
-        &hex[16..20],
-        &hex[20..]
-    )
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
@@ -69,12 +61,21 @@ impl Default for Profile {
 }
 impl Profile {
     pub fn new(id: &str, root: &Path) -> Self {
-        if id == DEFAULT {
-            return Self::default();
-        }
-        Self {
+        Self::at(id, Some(root))
+    }
+    pub fn at(id: &str, root: Option<&Path>) -> Self {
+        let mut profile = Self {
             id: id.into(),
-            root: Some(root.into()),
+            root: None,
+        };
+        profile.attach_root(root);
+        profile
+    }
+    pub fn attach_root(&mut self, root: Option<&Path>) {
+        if self.id == DEFAULT {
+            self.root = None;
+        } else if self.root.is_none() {
+            self.root = root.map(Path::to_path_buf);
         }
     }
     pub fn directory(&self, kind: Kind) -> Result<Option<PathBuf>, String> {
@@ -95,29 +96,85 @@ impl Profile {
                 .join(&self.id),
         ))
     }
+    pub(crate) fn claude_config_dir(&self) -> Result<Option<PathBuf>, String> {
+        self.claude_config_dir_with(|var| std::env::var_os(var))
+    }
+    fn claude_config_dir_with(
+        &self,
+        env: impl Fn(&str) -> Option<std::ffi::OsString>,
+    ) -> Result<Option<PathBuf>, String> {
+        Ok(self
+            .directory(Kind::Claude)?
+            .or_else(|| env_dir_with("CLAUDE_CONFIG_DIR", env)))
+    }
+    pub(crate) fn claude_json(&self) -> Result<PathBuf, String> {
+        self.claude_json_with(|var| std::env::var_os(var), crate::util::env::home)
+    }
+    fn claude_json_with(
+        &self,
+        env: impl Fn(&str) -> Option<std::ffi::OsString>,
+        home: impl FnOnce() -> Option<PathBuf>,
+    ) -> Result<PathBuf, String> {
+        let dir = self
+            .claude_config_dir_with(env)?
+            .or_else(home)
+            .ok_or("Could not find the Claude Code home directory")?;
+        Ok(dir.join(".claude.json"))
+    }
     pub fn home(&self, kind: Kind) -> Result<PathBuf, String> {
+        self.home_with(kind, |var| std::env::var_os(var), crate::util::env::home)
+    }
+    fn home_with(
+        &self,
+        kind: Kind,
+        env: impl Fn(&str) -> Option<std::ffi::OsString>,
+        home: impl FnOnce() -> Option<PathBuf>,
+    ) -> Result<PathBuf, String> {
         if let Some(dir) = self.directory(kind)? {
             return Ok(dir);
         }
         let (var, dir) = match kind {
             Kind::Codex => ("CODEX_HOME", ".codex"),
             Kind::Claude => ("CLAUDE_CONFIG_DIR", ".claude"),
-            _ => {
-                return Err("Native transcript transfer is not supported for this provider".into())
-            }
+            _ => return Err(format!("{} has no account home folder", kind.label())),
         };
-        std::env::var_os(var)
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
+        env_dir_with(var, env)
             .or_else(|| home().map(|p| p.join(dir)))
             .ok_or_else(|| format!("Could not find the {} home directory", kind.label()))
     }
     pub fn apply(&self, kind: Kind, command: &mut Command) -> Result<(), String> {
-        if kind == Kind::Claude && claude_entrypoint() {
+        self.apply_labelled(kind, command, claude_entrypoint())
+    }
+    fn apply_labelled(
+        &self,
+        kind: Kind,
+        command: &mut Command,
+        label_entrypoint: bool,
+    ) -> Result<(), String> {
+        if kind == Kind::Claude && label_entrypoint {
             command.env("CLAUDE_CODE_ENTRYPOINT", "monocode");
         }
         let Some(dir) = self.directory(kind)? else {
             return Ok(());
+        };
+        // The account's folder replaces the CLI's own, and credentials in the
+        // environment would sign it in as someone else.
+        let (homes, credentials): (&[&str], &[&str]) = match kind {
+            Kind::Claude => (
+                &["CLAUDE_CONFIG_DIR", "CLAUDE_SECURESTORAGE_CONFIG_DIR"],
+                &[
+                    "ANTHROPIC_API_KEY",
+                    "ANTHROPIC_AUTH_TOKEN",
+                    "CLAUDE_CODE_OAUTH_TOKEN",
+                ],
+            ),
+            Kind::Codex => (
+                &["CODEX_HOME"],
+                &["OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN"],
+            ),
+            _ => {
+                return Err("Provider account profiles are not supported for this provider".into())
+            }
         };
         std::fs::create_dir_all(&dir)
             .map_err(|e| format!("Could not create the account directory: {e}"))?;
@@ -127,23 +184,11 @@ impl Profile {
             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
                 .map_err(|e| e.to_string())?;
         }
-        match kind {
-            Kind::Claude => {
-                command
-                    .env("CLAUDE_CONFIG_DIR", &dir)
-                    .env("CLAUDE_SECURESTORAGE_CONFIG_DIR", &dir)
-                    .env_remove("ANTHROPIC_API_KEY")
-                    .env_remove("ANTHROPIC_AUTH_TOKEN")
-                    .env_remove("CLAUDE_CODE_OAUTH_TOKEN");
-            }
-            Kind::Codex => {
-                command
-                    .env("CODEX_HOME", &dir)
-                    .env_remove("OPENAI_API_KEY")
-                    .env_remove("CODEX_API_KEY")
-                    .env_remove("CODEX_ACCESS_TOKEN");
-            }
-            _ => unreachable!(),
+        for var in homes {
+            command.env(var, &dir);
+        }
+        for var in credentials {
+            command.env_remove(var);
         }
         Ok(())
     }
@@ -159,7 +204,7 @@ impl Profile {
             .ok_or("The default provider account cannot be removed")?;
         #[cfg(target_os = "macos")]
         if kind == Kind::Claude {
-            crate::usage::claude::delete_keychain(&dir)?;
+            claude_keychain::delete(&dir)?;
         }
         match std::fs::symlink_metadata(&dir) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -172,16 +217,15 @@ impl Profile {
     }
 }
 
-pub fn home() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
+fn env_dir_with(var: &str, env: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    env(var).filter(|v| !v.is_empty()).map(PathBuf::from)
 }
+
 pub fn supports_profiles(kind: Kind) -> bool {
-    matches!(kind, Kind::Codex | Kind::Claude)
+    kind.facts().profiles
 }
 pub fn supports_accounts(kind: Kind) -> bool {
-    PROVIDERS.contains(&kind)
+    kind.facts().accounts
 }
 pub fn validate_id(id: &str) -> Result<(), String> {
     if id.is_empty()
@@ -262,7 +306,7 @@ impl Book {
         }
         let label = clean_label(label);
         let account = Account {
-            id: format!("account-{}", request_id()),
+            id: format!("account-{}", uuid::Uuid::new_v4()),
             provider: kind.id().into(),
             label: if label.is_empty() {
                 format!("Account {}", self.list(kind).len() + 1)
@@ -294,7 +338,40 @@ impl Book {
         Ok(())
     }
     pub fn exists(&self, kind: Kind, id: &str) -> bool {
-        self.list(kind).iter().any(|a| a.id == id)
+        if !supports_accounts(kind) {
+            return false;
+        }
+        if id == DEFAULT {
+            return true;
+        }
+        supports_profiles(kind)
+            && validate_id(id).is_ok()
+            && self.accounts.iter().any(|a| {
+                a.provider == kind.id() && a.id == id && a.label.split_whitespace().next().is_some()
+            })
+    }
+    pub fn account_label(&self, kind: Kind, id: &str) -> Option<String> {
+        if !supports_accounts(kind) {
+            return None;
+        }
+        if id == DEFAULT {
+            return Some(
+                self.accounts
+                    .iter()
+                    .find(|a| a.provider == kind.id() && a.is_default())
+                    .map(|a| clean_label(&a.label))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "Default account".into()),
+            );
+        }
+        if !supports_profiles(kind) || validate_id(id).is_err() {
+            return None;
+        }
+        self.accounts
+            .iter()
+            .find(|a| a.provider == kind.id() && a.id == id)
+            .map(|a| clean_label(&a.label))
+            .filter(|s| !s.is_empty())
     }
     pub fn remove(&mut self, kind: Kind, id: &str) -> Result<(), String> {
         if id == DEFAULT || !self.exists(kind, id) {
@@ -328,13 +405,8 @@ impl Book {
         Ok(())
     }
 }
+/// The key the desktop app stores a project's selection under: an empty project selects for `~`.
 fn project_key(project: &str) -> String {
-    let key = project.trim().replace('\\', "/");
-    let key = key.trim_end_matches('/');
-    let key = if key.is_empty() { "~" } else { key };
-    if cfg!(windows) {
-        key.to_lowercase()
-    } else {
-        key.into()
-    }
+    let project = project.trim();
+    crate::util::paths::path_key(if project.is_empty() { "~" } else { project })
 }

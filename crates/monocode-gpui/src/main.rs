@@ -5,12 +5,18 @@
 
 mod accounts;
 mod activity;
+mod app_calls;
 mod app_log;
 mod app_menu;
+mod appearances;
+#[cfg(target_os = "macos")]
+mod appkit;
 mod arcade;
 mod assets;
 mod automations;
 mod changes;
+mod commands;
+mod composer_attachments;
 mod composer_completion;
 mod composer_motion;
 mod composer_runner;
@@ -19,42 +25,44 @@ mod conversation;
 #[cfg(debug_assertions)]
 mod dev_reload;
 mod diff_view;
-mod editor_analysis;
 mod editor_scrollbar;
-mod editor_syntax;
 mod explorer;
 mod file_editor;
 mod file_icons;
+#[cfg(any(feature = "dev", test))]
 mod fixtures;
 mod fonts;
+mod frame;
 mod frame_log;
 mod fs_watch;
-mod git_cache;
+mod git_actions;
 mod git_graph;
 mod git_picker;
 mod git_status;
-mod gpu_trim;
-#[cfg(target_os = "macos")]
+mod gpu_memory;
 mod hang_watchdog;
 mod history;
 mod image_lightbox;
 mod image_memory;
 mod inbox;
+mod inbox_service;
 mod ink_field;
 mod input;
+mod js_service;
+mod link_menu;
 mod markdown;
 mod markdown_model;
 #[cfg(target_os = "macos")]
 mod memory_log;
-#[cfg(all(test, target_os = "macos"))]
-mod metal_tests;
+mod memory_policy;
 mod mobile;
 mod modal;
 mod monos;
+mod motion;
 mod notes;
 mod notifications;
+mod outside;
 mod pane_layout;
-mod pane_motion;
 mod particle_text;
 mod phase_tile;
 mod pickers;
@@ -64,48 +72,44 @@ mod project_search;
 mod project_settings;
 mod project_tabs;
 mod project_theme;
+mod provider_art;
 mod pulse;
 mod questions;
 mod quick_composer;
 mod quick_open;
-mod reflow_motion;
 mod resource_pressure;
 mod response_actions;
 mod reveal;
 mod review;
 mod right_panel;
 mod runtime;
+mod schedule;
 mod search;
 mod send_morph;
+mod services;
 mod session_mark;
 mod session_review;
+mod session_work;
 mod settings;
 mod shell;
 mod sound;
+mod store;
 mod syntax;
 mod tab_label;
-mod tab_motion;
 mod tab_tile;
 mod terminal;
 mod theme;
-#[cfg(target_os = "macos")]
-mod traffic_lights;
 mod transcript;
+mod ui;
 mod usage_footer;
 mod visuals;
-#[cfg(test)]
-mod wheel_glide_tests;
 mod window_state;
 mod workspace;
 mod worktree_switcher;
 
 use gpui::{App, KeyBinding, TitlebarOptions, WindowOptions, actions, point, prelude::*, px, size};
-use monocode_core::{store::Store, transcript::Transcript};
-use std::{
-    path::PathBuf,
-    sync::{Arc, Mutex},
-    time::Instant,
-};
+use monocode_core::store::Store;
+use std::path::PathBuf;
 /// libmalloc keeps freed large spans dirty, so startup decodes and image churn
 /// stayed in the footprint. mimalloc 2 returns them; 3 retains churn too.
 #[cfg(target_os = "macos")]
@@ -127,8 +131,12 @@ fn quit(cx: &mut App) {
     .detach();
 }
 
-/// Quit, then relaunch the same app once this process has exited.
+/// Quit, then relaunch the same app once this process has exited. Like `quit`,
+/// it waits for a running update installation.
 fn restart(cx: &mut App) {
+    if notifications::updater::defer_restart(cx) {
+        return;
+    }
     let shutdown = cx
         .background_executor()
         .spawn(async { monocode_core::process::shutdown_all() });
@@ -139,12 +147,14 @@ fn restart(cx: &mut App) {
     .detach();
 }
 
-fn data_dir() -> PathBuf {
+/// Where development builds keep their database.
+fn dev_data_dir() -> PathBuf {
     if let Some(path) = std::env::var_os("MONOCODE_NATIVE_DATA_DIR") {
         return path.into();
     }
     #[cfg(target_os = "macos")]
-    let base = PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
+    let base = monocode_core::util::env::home()
+        .unwrap_or_default()
         .join("Library/Application Support");
     #[cfg(windows)]
     let base = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default());
@@ -152,7 +162,9 @@ fn data_dir() -> PathBuf {
     let base = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
-            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/share")
+            monocode_core::util::env::home()
+                .unwrap_or_default()
+                .join(".local/share")
         });
     base.join("Monocode Development")
 }
@@ -186,7 +198,11 @@ fn main() {
         .first()
         .is_some_and(|arg| arg == "--version" || arg == "-V")
     {
-        println!("Monocode Native {}", notifications::updater::version());
+        println!(
+            "{} {}",
+            app_menu::APP_NAME,
+            notifications::updater::version()
+        );
         return;
     }
     if cli_args.first().is_some_and(|a| a == "visual-mcp") {
@@ -234,9 +250,8 @@ fn main() {
         return;
     }
     let mut args = std::env::args().skip(1);
-    let mut fixture = false;
-    let mut chat_fixture = false;
-    let mut visual_fixture = false;
+    #[cfg(feature = "dev")]
+    let mut seeds = fixtures::Seeds::default();
     // Development stays separate; release builds use the installed app's data.
     let mut use_monocode = bundle_uses_monocode_data().unwrap_or(!cfg!(debug_assertions));
     let mut monocode_db = monocode_core::store::monocode_database();
@@ -245,9 +260,12 @@ fn main() {
     let mut cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--fixture" => fixture = true,
-            "--chat-fixture" => chat_fixture = true,
-            "--visual-fixture" => visual_fixture = true,
+            #[cfg(feature = "dev")]
+            "--fixture" => seeds.stress = true,
+            #[cfg(feature = "dev")]
+            "--chat-fixture" => seeds.chat = true,
+            #[cfg(feature = "dev")]
+            "--visual-fixture" => seeds.visual = true,
             "--dev-data" => use_monocode = false,
             "--monocode-data" => use_monocode = true,
             "--monocode-db" => {
@@ -260,8 +278,13 @@ fn main() {
                 cwd = PathBuf::from(args.next().expect("--cwd needs a path"));
             }
             "--help" | "-h" => {
+                const FIXTURE_HELP: &str = if cfg!(feature = "dev") {
+                    "\n--fixture, --chat-fixture and --visual-fixture add local samples to isolated development data only."
+                } else {
+                    ""
+                };
                 println!(
-                    "monocode-gpui [--cwd PATH] [--dev-data | --monocode-data | --monocode-db PATH]\nDevelopment builds use a separate database; release builds use the installed MonoCode database.\n--dev-data opens an isolated development database using Monocode's existing schema.\n--monocode-data opens the existing desktop monocode.db directly.\n--monocode-db PATH opens a specific desktop database.\n--fixture, --chat-fixture and --visual-fixture add local samples to isolated development data only.\nvisual docs prints the native visual SDK reference.\nvisual check/show --input FILE validates or publishes native session visuals.\nvisual-mcp runs the session visual tool server over standard input/output.\n--check-data validates and lists the selected store read-only, then exits."
+                    "monocode-gpui [--cwd PATH] [--dev-data | --monocode-data | --monocode-db PATH]\nDevelopment builds use a separate database; release builds use the installed MonoCode database.\n--dev-data opens an isolated development database using Monocode's existing schema.\n--monocode-data opens the existing desktop monocode.db directly.\n--monocode-db PATH opens a specific desktop database.{FIXTURE_HELP}\nvisual docs prints the native visual SDK reference.\nvisual check/show --input FILE validates or publishes native session visuals.\nvisual-mcp runs the session visual tool server over standard input/output.\n--check-data validates and lists the selected store read-only, then exits."
                 );
                 return;
             }
@@ -271,7 +294,8 @@ fn main() {
             }
         }
     }
-    if use_monocode && (fixture || chat_fixture || visual_fixture) {
+    #[cfg(feature = "dev")]
+    if use_monocode && seeds.any() {
         eprintln!(
             "Fixtures require --dev-data; they cannot be written into your Monocode database."
         );
@@ -285,7 +309,7 @@ fn main() {
     let database = if use_monocode {
         monocode_db
     } else {
-        data_dir().join("monocode.db")
+        dev_data_dir().join("monocode.db")
     };
     if !use_monocode
         && database
@@ -303,10 +327,10 @@ fn main() {
         );
         std::process::exit(2);
     }
-    let mut db = if check_data {
-        Store::read_monocode(&database)
+    let db = if check_data {
+        Store::open_read_only(&database)
     } else {
-        Store::open_monocode(&database)
+        Store::open(&database)
     }
     .unwrap_or_else(|error| {
         eprintln!("Cannot open {}: {error}", database.display());
@@ -326,16 +350,11 @@ fn main() {
         }
         return;
     }
-    monocode_core::checkpoint::init(
-        database
-            .parent()
-            .unwrap_or(std::path::Path::new("."))
-            .join("checkpoints"),
-    );
     let saved = db.ui_state().unwrap_or_else(|e| {
         eprintln!("Cannot read workspace settings: {e}");
         None
     });
+    let saved_sessions = db.sessions().ok();
     let existing_project = if use_monocode {
         saved
             .as_deref()
@@ -347,9 +366,9 @@ fn main() {
                     .map(str::to_owned)
             })
             .or_else(|| {
-                db.sessions()
-                    .ok()
-                    .and_then(|sessions| sessions.into_iter().find(|s| !s.archived).map(|s| s.cwd))
+                saved_sessions.as_ref().and_then(|sessions| {
+                    sessions.iter().find(|s| !s.archived).map(|s| s.cwd.clone())
+                })
             })
     } else {
         None
@@ -361,42 +380,22 @@ fn main() {
     } else if explicit_cwd || std::path::Path::new(&cwd).parent().is_some() {
         cwd
     } else {
-        db.sessions()
-            .ok()
-            .and_then(|sessions| sessions.into_iter().map(|s| s.cwd).find(|c| c != &cwd))
-            .unwrap_or_else(|| std::env::var("HOME").unwrap_or(cwd))
+        saved_sessions
+            .as_ref()
+            .and_then(|sessions| sessions.iter().map(|s| s.cwd.clone()).find(|c| c != &cwd))
+            .unwrap_or_else(|| {
+                monocode_core::util::env::home().map_or(cwd, |home| home.display().to_string())
+            })
     };
-    if fixture {
-        let s = db.create("codex", &cwd).expect("create fixture");
-        db.title(s.id, "Scroll lab · 10,000 messages").unwrap();
-        let mut t = Transcript::default();
-        let started = Instant::now();
-        for i in 0..10_000 {
-            t.begin(if i % 2 == 0 { "user" } else { "assistant" });
-            t.append(&format!("Message {i:05} · Native transcript stress fixture.\nUnicode stays intact: 🙂 漢字 café. Scroll up while another session streams.\nThis message is local fixture data; sending resumes a new real provider conversation."));
-        }
-        db.write_rows(s.id, 0, &t.rows).unwrap();
-        eprintln!("Seeded {} rows in {:?}", t.rows.len(), started.elapsed());
-    }
-    if chat_fixture {
-        let s = db.create("codex", &cwd).expect("create chat fixture");
-        db.title(s.id, "Native chat · Markdown and tools").unwrap();
-        db.write_rows(s.id, 0, &fixtures::chat().rows).unwrap();
-    }
-    if visual_fixture {
-        let s = db.create("codex", &cwd).expect("create visual fixture");
-        db.title(s.id, "Native visuals · Controls, charts and 3D")
-            .unwrap();
-        db.write_rows(s.id, 0, &fixtures::visuals().rows).unwrap();
-        let s = db
-            .create("claude", &cwd)
-            .expect("create visual story fixture");
-        db.title(s.id, "Native visuals · Charts inside an answer")
-            .unwrap();
-        db.write_rows(s.id, 0, &fixtures::visual_story().rows)
-            .unwrap();
-    }
-    let mut sessions = db.sessions().expect("read native sessions");
+    #[cfg(feature = "dev")]
+    let seeded = seeds.seed(&db, &cwd);
+    #[cfg(not(feature = "dev"))]
+    let seeded = false;
+    // The fixtures add sessions, so only an unseeded store reuses the first read.
+    let mut sessions = match saved_sessions.filter(|_| !seeded) {
+        Some(sessions) => sessions,
+        None => db.sessions().expect("read native sessions"),
+    };
     if sessions.is_empty() {
         sessions.push(db.create("codex", &cwd).expect("create initial session"));
     }
@@ -407,12 +406,12 @@ fn main() {
         .map(|s| (s.id, s.cwd.clone()))
         .collect::<Vec<_>>();
     let workspace = workspace::Workspace::restore(saved.as_deref(), &metadata, &cwd);
-    let mut projects = workspace.projects;
-    if !projects.contains(&workspace.project) {
-        projects.push(workspace.project);
-    }
-    let sidebar_metadata = db.session_sidebar_metadata(&projects);
-    let db = Arc::new(Mutex::new(db));
+    let db = store::Database::new(db);
+    let sidebar_metadata = services::sidebar_metadata(&db, &workspace);
+    services::start_core(
+        database.parent().unwrap_or(std::path::Path::new(".")),
+        &workspace.preferences,
+    );
     app_log::init();
     let platform = gpui_platform::current_platform(false);
     let title_raster = particle_text::GlyphRaster(platform.text_system());
@@ -421,13 +420,12 @@ fn main() {
         .run(move |cx: &mut App| {
             #[cfg(debug_assertions)]
             dev_reload::install(cx);
-            cx.set_global(title_raster);
-            image_memory::init(cx);
+            let services =
+                services::install(&db, &workspace.preferences, Some(title_raster), true, cx);
             #[cfg(target_os = "macos")]
             memory_log::start(cx);
             frame_log::start(cx);
-            gpu_trim::start(cx);
-            #[cfg(target_os = "macos")]
+            gpu_memory::start(cx);
             hang_watchdog::start(database.with_file_name("gpui-hangs"), cx);
             input::bind(cx);
             image_lightbox::bind(cx);
@@ -437,6 +435,9 @@ fn main() {
             cx.set_prompt_builder(modal::prompt_builder);
             explorer::bind(cx);
             history::bind(cx);
+            automations::bind(cx);
+            inbox::bind(cx);
+            notes::bind(cx);
             diff_view::bind(cx);
             fonts::init(cx);
             terminal::bind(cx);
@@ -456,13 +457,14 @@ fn main() {
             })
             .detach();
             let bounds = workspace.window.bounds(cx);
+            let decorations = workspace
+                .preferences
+                .wayland_decorations(cx.compositor_name());
             cx.open_window(
                 WindowOptions {
                     window_bounds: Some(bounds),
                     window_min_size: Some(size(px(820.), px(520.))),
-                    window_decorations: workspace
-                        .preferences
-                        .wayland_decorations(cx.compositor_name()),
+                    window_decorations: decorations,
                     // Linux desktops match this to the .desktop file's
                     // StartupWMClass to show the app icon.
                     app_id: Some("dev.usemono.gpui".into()),
@@ -471,7 +473,7 @@ fn main() {
                     // its controls as native titlebar double-click/drag gestures.
                     app_owns_titlebar_drag: cfg!(target_os = "macos"),
                     titlebar: Some(TitlebarOptions {
-                        title: Some("Monocode Native".into()),
+                        title: Some(app_menu::APP_NAME.into()),
                         // Windows also drops its caption: the app's drag areas
                         // hit-test as the caption and the frame still resizes.
                         appears_transparent: cfg!(any(target_os = "macos", target_os = "windows")),
@@ -492,39 +494,56 @@ fn main() {
                     });
                     // Off the launch path: it lists every conversation folder.
                     let cleanup = db.clone();
+                    let data_dir = services::data_dir(cx);
+                    let shell = cx.new(|cx| {
+                        shell::Shell::new_with_metadata(
+                            db,
+                            sessions,
+                            workspace,
+                            sidebar_metadata,
+                            services,
+                            window,
+                            cx,
+                        )
+                    });
+                    let images = shell.read(cx).referenced_images(cx);
                     window.on_next_frame(move |_, cx| {
                         cx.background_executor()
                             .spawn(async move {
-                                let result = cleanup
-                                    .lock()
-                                    .map_err(|error| error.to_string())
-                                    .and_then(|store| store.sweep_thread_dirs());
+                                // First: `images` is the launch state, and the
+                                // sweeps below can take seconds, time enough to
+                                // import a new logo.
+                                if let Some(images) = images {
+                                    for folder in [
+                                        project_settings::PROJECT_IMAGES,
+                                        project_settings::GLOBAL_BACKGROUNDS,
+                                    ] {
+                                        monocode_core::project_appearance::sweep_images(
+                                            &data_dir.join(folder),
+                                            &images,
+                                        );
+                                    }
+                                }
+                                let result = cleanup.sweep_thread_dirs();
                                 if let Err(error) = result {
                                     eprintln!(
                                         "Cannot clean up deleted conversations' files: {error}"
                                     );
                                 }
+                                if let Some(checkpoints) = monocode_core::checkpoint::store() {
+                                    checkpoints.sweep(|| cleanup.read(|s| s.recording_names()));
+                                }
                             })
                             .detach();
-                    });
-                    let shell = cx.new(|cx| {
-                        shell::Shell::new_with_metadata(
-                            db,
-                            sessions,
-                            cwd,
-                            saved,
-                            sidebar_metadata,
-                            cx,
-                        )
                     });
                     shell.update(cx, |shell, cx| shell.focus_active(window, cx));
                     #[cfg(target_os = "macos")]
                     {
-                        traffic_lights::pin(window, theme::TITLE_BAR_HEIGHT);
+                        appkit::pin(window, theme::TITLE_BAR_HEIGHT);
                         // AppKit rebuilds the buttons on some titlebar changes.
                         shell.update(cx, |_, cx| {
                             cx.observe_window_activation(window, |_, window, _| {
-                                traffic_lights::pin(window, theme::TITLE_BAR_HEIGHT)
+                                appkit::pin(window, theme::TITLE_BAR_HEIGHT)
                             })
                             .detach();
                         });
@@ -541,34 +560,7 @@ fn main() {
 #[cfg(test)]
 mod native_tests {
     use super::*;
-    use crate::{input, transcript::TranscriptView};
-    use gpui::{Bounds, Context, Entity, Render, StyleRefinement, Window, WindowBounds, div};
-    use gpui::{EntityInputHandler, ListOffset, TestAppContext, point};
-    use monocode_core::transcript::Row;
-    struct Surface {
-        transcript: Entity<TranscriptView>,
-        input: Entity<input::Input>,
-    }
-    impl Render for Surface {
-        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            div()
-                .flex()
-                .flex_col()
-                .size_full()
-                .child(
-                    div().flex_1().min_h_0().child(
-                        self.transcript
-                            .clone()
-                            .cached(StyleRefinement::default().size_full()),
-                    ),
-                )
-                .child(
-                    self.input
-                        .clone()
-                        .cached(StyleRefinement::default().w_full().h(px(76.))),
-                )
-        }
-    }
+
     #[test]
     fn bundle_plist_selects_the_data_mode() {
         let plist = |mode: &str| {
@@ -578,84 +570,5 @@ mod native_tests {
         assert_eq!(plist_data_mode(&plist("dev-data")), Some(false));
         assert_eq!(plist_data_mode(&plist("other")), None);
         assert_eq!(plist_data_mode("<dict></dict>"), None);
-    }
-    #[gpui::test]
-    fn long_history_virtualizes_and_typing_does_not_rebuild_it(cx: &mut TestAppContext) {
-        let window = cx.update(|cx| {
-            cx.open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                        point(px(0.), px(0.)),
-                        size(px(900.), px(700.)),
-                    ))),
-                    ..Default::default()
-                },
-                |_, cx| {
-                    cx.new(|cx| {
-                        let transcript = cx.new(|_| TranscriptView::new());
-                        let mut history = Transcript::default();
-                        for _ in 0..10_000 {
-                            history.begin("assistant");
-                            history.append("A bounded block of text.\nA second line.");
-                        }
-                        transcript.update(cx, |v, cx| v.patch(0, history.rows, cx));
-                        Surface {
-                            transcript,
-                            input: cx.new(input::Input::new),
-                        }
-                    })
-                },
-            )
-            .unwrap()
-        });
-        cx.refresh().unwrap();
-        cx.run_until_parked();
-        let root = window.root(cx).unwrap();
-        let transcript = root.read_with(cx, |v, _| v.transcript.clone());
-        let (passes, rendered) = transcript.read_with(cx, |t, _| (t.render_passes, t.rendered));
-        assert!(
-            rendered > 0 && rendered < 100,
-            "expected viewport-sized work, rendered {rendered} rows"
-        );
-        window
-            .update(cx, |v, w, cx| {
-                v.input.update(cx, |i, cx| {
-                    i.replace_text_in_range(None, "Typing 🙂 stays local", w, cx)
-                })
-            })
-            .unwrap();
-        cx.run_until_parked();
-        assert_eq!(
-            transcript.read_with(cx, |t, _| t.render_passes),
-            passes,
-            "typing must not rerender the transcript entity"
-        );
-        window
-            .update(cx, |v, _, cx| {
-                v.transcript.update(cx, |t, cx| {
-                    t.list.pause_following_tail();
-                    t.list.scroll_to(ListOffset {
-                        item_ix: 5000,
-                        offset_in_item: px(7.),
-                    });
-                    let anchor = t.list.logical_scroll_top();
-                    t.patch(
-                        9999,
-                        vec![Row {
-                            role: "assistant".into(),
-                            text: "Changed streaming tail".into(),
-                            first: true,
-                            sent_at: None,
-                        }],
-                        cx,
-                    );
-                    assert_eq!(t.list.logical_scroll_top().item_ix, anchor.item_ix);
-                    assert_eq!(
-                        t.list.logical_scroll_top().offset_in_item,
-                        anchor.offset_in_item
-                    );
-                });
-            })
-            .unwrap();
     }
 }

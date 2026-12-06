@@ -1,6 +1,9 @@
-// ResourcePressureNotice.tsx: a footer chip while the machine is under
-// pressure, opening the running work MonoCode owns so it can be stopped.
-use crate::{popover::AnchorSlot, right_panel::spinner, theme::*};
+// A footer chip while the machine is under pressure, opening the running work
+// MonoCode owns so it can be stopped.
+use crate::schedule::{self, Next, Rule};
+use crate::theme::*;
+use crate::ui::AnchorSlot;
+use crate::ui::{icon, icon_button, provider_icon};
 use gpui::{
     AnyElement, Context, EventEmitter, FocusHandle, FontWeight, Role, ScrollHandle, SharedString,
     Task, Window, div, prelude::*, px, rgb,
@@ -11,11 +14,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-const TICK: Duration = Duration::from_millis(500);
 const POLL: Duration = Duration::from_secs(3);
-const AMBER: u32 = 0xfbbf24;
-const EMERALD: u32 = 0x10b981;
-const RED: u32 = 0xf87171;
+/// How long a stop request may wait for its work to leave the listing.
+const STOP_GRACE: Duration = Duration::from_secs(15);
 
 /// What the dialog shows for a session that owns running work.
 pub(crate) struct SessionInfo {
@@ -26,6 +27,23 @@ pub(crate) struct SessionInfo {
 /// Native turns run one provider process each; stopping it is stopping the turn.
 pub(crate) struct StopSession(pub(crate) i64);
 
+enum StopTarget {
+    Session(i64),
+    Tool(String),
+}
+struct Stopping {
+    target: StopTarget,
+    since: Instant,
+}
+impl Stopping {
+    fn is_listed(&self, rows: &[OwnedProcess]) -> bool {
+        rows.iter().any(|row| match &self.target {
+            StopTarget::Session(id) => row.session == *id,
+            StopTarget::Tool(identity) => row.identity == *identity,
+        })
+    }
+}
+
 pub(crate) struct ResourceMonitor {
     pressure: Pressure,
     open: bool,
@@ -34,66 +52,33 @@ pub(crate) struct ResourceMonitor {
     loading: bool,
     error: Option<String>,
     stop_error: Option<String>,
-    stopping: Option<String>,
+    stopping: Option<Stopping>,
     expanded: HashSet<i64>,
     trigger: FocusHandle,
     dialog: FocusHandle,
     previous_focus: Option<FocusHandle>,
     bounds: AnchorSlot,
     scroll: ScrollHandle,
-    _sampler: Option<Task<()>>,
     refresh: Option<Task<()>>,
 }
 impl EventEmitter<StopSession> for ResourceMonitor {}
 impl ResourceMonitor {
     pub(crate) fn new(cx: &mut Context<Self>) -> Self {
-        // Tests drive `observe` directly rather than the machine's load.
-        let sampler = (!cfg!(test)).then(|| {
-            cx.spawn(async move |this, cx| {
-                let mut last_tick = Instant::now();
-                let mut last_poll = last_tick;
-                let mut stalls = Duration::ZERO;
-                loop {
-                    cx.background_executor().timer(TICK).await;
-                    let now = Instant::now();
-                    let late = now
-                        .saturating_duration_since(last_tick)
-                        .saturating_sub(TICK);
-                    last_tick = now;
-                    // A hidden app's timers are throttled; that is not a stall.
-                    if cx.update(|cx| cx.active_window().is_none()) {
-                        stalls = Duration::ZERO;
-                        last_poll = now;
-                        if this.update(cx, |this, _| this.pressure.pause()).is_err() {
-                            break;
-                        }
-                        continue;
-                    }
-                    if late > Duration::from_millis(100) {
-                        stalls += late;
-                    }
-                    let elapsed = now.duration_since(last_poll);
-                    if elapsed < POLL {
-                        continue;
-                    }
-                    let stall_share = (stalls.as_secs_f64() / elapsed.as_secs_f64()).min(1.);
-                    stalls = Duration::ZERO;
-                    last_poll = now;
-                    let usage = cx
-                        .background_executor()
-                        .spawn(async { resources::usage() })
-                        .await;
-                    last_tick = Instant::now();
-                    let sample = Sample { usage, stall_share };
-                    if this
-                        .update(cx, |this, cx| this.observe(sample, now, cx))
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-            })
-        });
+        if crate::outside::live(cx) {
+            let mut last_poll: Option<Instant> = None;
+            schedule::every(cx, POLL, Rule::Active, move |this: &mut Self, _, cx| {
+                let lateness = crate::hang_watchdog::take_lateness(cx);
+                let now = Instant::now();
+                // A hidden app's timers are throttled; that is not a stall.
+                // The job sleeps while the app is not active, so a gap in its
+                // polls means it just came back: start counting afresh.
+                let since = last_poll
+                    .replace(now)
+                    .filter(|since| now.duration_since(*since) < POLL * 2);
+                this.poll(since, now, lateness, cx);
+                Next::Every
+            });
+        }
         Self {
             pressure: Pressure::default(),
             open: false,
@@ -109,9 +94,27 @@ impl ResourceMonitor {
             previous_focus: None,
             bounds: AnchorSlot::default(),
             scroll: ScrollHandle::new(),
-            _sampler: sampler,
             refresh: None,
         }
+    }
+    /// Samples the machine, a few microseconds of system calls, and the
+    /// main thread's lateness since the previous poll.
+    fn poll(
+        &mut self,
+        since: Option<Instant>,
+        now: Instant,
+        lateness: Duration,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(since) = since else {
+            self.pressure.pause();
+            return;
+        };
+        let stall_share = (lateness.as_secs_f64()
+            / now.duration_since(since).as_secs_f64().max(f64::EPSILON))
+        .min(1.);
+        let usage = resources::usage();
+        self.observe(Sample { usage, stall_share }, now, cx);
     }
     fn observe(&mut self, sample: Sample, now: Instant, cx: &mut Context<Self>) {
         let before = (self.pressure.active, self.pressure.reasons.clone());
@@ -193,12 +196,12 @@ impl ResourceMonitor {
             loop {
                 let rows = cx
                     .background_executor()
-                    .spawn(async { resources::processes() })
+                    .spawn(async { resources::processes_blocking() })
                     .await;
                 if this
                     .update(cx, |this, cx| {
                         this.loading = false;
-                        this.stopping = None;
+                        this.settle(&rows, Instant::now());
                         match rows {
                             Ok(rows) => {
                                 this.processes = stable_order(&this.processes, rows);
@@ -216,20 +219,38 @@ impl ResourceMonitor {
             }
         }));
     }
+    /// A stop request ends once its work is gone from a listing, the listing
+    /// fails, or the work has had [`STOP_GRACE`] to leave.
+    fn settle(&mut self, listing: &Result<Vec<OwnedProcess>, String>, now: Instant) {
+        let Some(stopping) = &self.stopping else {
+            return;
+        };
+        let pending = listing.as_ref().is_ok_and(|rows| stopping.is_listed(rows))
+            && now.saturating_duration_since(stopping.since) < STOP_GRACE;
+        if !pending {
+            self.stopping = None;
+        }
+    }
     fn stop_session(&mut self, id: i64, cx: &mut Context<Self>) {
         self.stop_error = None;
-        self.stopping = Some(format!("session:{id}"));
+        self.stopping = Some(Stopping {
+            target: StopTarget::Session(id),
+            since: Instant::now(),
+        });
         cx.emit(StopSession(id));
         self.refresh(cx);
         cx.notify();
     }
     fn stop_tool(&mut self, pid: u32, identity: String, cx: &mut Context<Self>) {
         self.stop_error = None;
-        self.stopping = Some(identity.clone());
+        self.stopping = Some(Stopping {
+            target: StopTarget::Tool(identity.clone()),
+            since: Instant::now(),
+        });
         // A user's stop request must not wait behind the next listing.
         let work = cx
             .background_executor()
-            .spawn(async move { resources::stop_tool(pid, &identity) });
+            .spawn(async move { resources::stop_tool_blocking(pid, &identity) });
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
@@ -269,7 +290,7 @@ impl ResourceMonitor {
                 .role(Role::Alert)
                 .mt_3()
                 .text_size(px(12.))
-                .text_color(rgb(RED))
+                .text_color(rgb(crate::ui::DANGER))
                 .child(text)
         };
         div()
@@ -290,7 +311,6 @@ impl ResourceMonitor {
                     cx.stop_propagation();
                 }
             }))
-            // Modal.tsx's header.
             .child(
                 div()
                     .flex_shrink_0()
@@ -332,9 +352,9 @@ impl ResourceMonitor {
                             .py(px(10.))
                             .child(
                                 div().mt(px(2.)).child(if active {
-                                    icon("circle-alert", 16.).text_color(rgb(AMBER))
+                                    icon("circle-alert", 16.).text_color(rgb(crate::ui::WARNING))
                                 } else {
-                                    icon("check", 16.).text_color(rgb(EMERALD))
+                                    icon("check", 16.).text_color(rgb(crate::ui::SUCCESS))
                                 }),
                             )
                             .child(
@@ -383,7 +403,7 @@ impl ResourceMonitor {
                                 .gap_2()
                                 .text_size(px(12.))
                                 .text_color(content(0.5))
-                                .child(spinner("resource-loading", "loader", 14.))
+                                .child(crate::ui::live::loader("loader", 14.))
                                 .child("Checking running work…"),
                         )
                     })
@@ -465,7 +485,10 @@ impl ResourceMonitor {
             .unwrap_or_else(|| "Background work".into());
         let memory: u64 = rows.iter().map(|r| r.memory_bytes).sum();
         let expanded = self.expanded.contains(&id);
-        let stopping_session = self.stopping.as_deref() == Some(&format!("session:{id}"));
+        let stopping_session = self
+            .stopping
+            .as_ref()
+            .is_some_and(|s| matches!(s.target, StopTarget::Session(stopping) if stopping == id));
         div()
             .id(("resource-session", id as u64))
             .role(Role::ListItem)
@@ -519,18 +542,17 @@ impl ResourceMonitor {
                                         d.opacity(0.4)
                                     } else {
                                         d.cursor_pointer()
-                                            .hover(|s| s.bg(red(0.1)).text_color(rgb(RED)))
+                                            .hover(|s| {
+                                                s.bg(crate::ui::danger(0.1))
+                                                    .text_color(rgb(crate::ui::DANGER))
+                                            })
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.stop_session(id, cx)
                                             }))
                                     }
                                 })
                                 .when(stopping_session, |d| {
-                                    d.child(spinner(
-                                        ("stop-session-spin", id as u64),
-                                        "loader",
-                                        12.,
-                                    ))
+                                    d.child(crate::ui::live::loader("loader", 12.))
                                 })
                                 .child(if stopping_session {
                                     "Stopping…"
@@ -570,7 +592,7 @@ impl ResourceMonitor {
                         } else {
                             "processes"
                         },
-                        format_memory(memory)
+                        crate::ui::format_memory(memory)
                     ))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if !this.expanded.remove(&id) {
@@ -609,7 +631,9 @@ impl ResourceMonitor {
         let (pid, agent, session) = (process.pid, process.agent, process.session);
         let identity = process.identity.clone();
         let disabled = busy || (agent && !has_session);
-        let stopping = self.stopping.as_deref() == Some(identity.as_str());
+        let stopping = self.stopping.as_ref().is_some_and(
+            |s| matches!(&s.target, StopTarget::Tool(stopping) if *stopping == identity),
+        );
         div()
             .flex()
             .min_w_0()
@@ -635,7 +659,7 @@ impl ResourceMonitor {
                             .child(format!(
                                 "{:.0}% CPU · {} · PID {pid}",
                                 process.cpu_percent,
-                                format_memory(process.memory_bytes)
+                                crate::ui::format_memory(process.memory_bytes)
                             )),
                     ),
             )
@@ -662,7 +686,10 @@ impl ResourceMonitor {
                             d.opacity(0.4)
                         } else {
                             d.cursor_pointer()
-                                .hover(|s| s.bg(red(0.1)).text_color(rgb(RED)))
+                                .hover(|s| {
+                                    s.bg(crate::ui::danger(0.1))
+                                        .text_color(rgb(crate::ui::DANGER))
+                                })
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if agent {
                                         this.stop_session(session, cx);
@@ -717,7 +744,7 @@ impl Render for ResourceMonitor {
                         }
                     })
                     .hover(|s| s.bg(content(0.08)).text_color(content(1.)))
-                    .child(icon("circle-alert", 14.).text_color(rgb(AMBER)))
+                    .child(icon("circle-alert", 14.).text_color(rgb(crate::ui::WARNING)))
                     .child("High usage")
                     .on_click(cx.listener(|this, _, window, cx| this.open(window, cx)))
                     .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
@@ -729,12 +756,6 @@ impl Render for ResourceMonitor {
             )
         })
     }
-}
-
-fn red(alpha: f32) -> gpui::Hsla {
-    let mut color: gpui::Hsla = rgb(RED).into();
-    color.a = alpha;
-    color
 }
 
 /// Keep controls under the pointer while CPU usage changes between polls:
@@ -768,17 +789,6 @@ fn stable_order(previous: &[OwnedProcess], rows: Vec<OwnedProcess>) -> Vec<Owned
     ordered
 }
 
-fn format_memory(bytes: u64) -> String {
-    let mb = bytes as f64 / 1024. / 1024.;
-    if mb >= 1024. {
-        format!("{:.1} GB", mb / 1024.)
-    } else if mb < 1. {
-        "<1 MB".into()
-    } else {
-        format!("{} MB", mb.round())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -810,11 +820,61 @@ mod tests {
         assert_eq!(pids, [1, 3, 2, 4]);
     }
 
-    #[test]
-    fn memory_reads_like_the_react_dialog() {
-        assert_eq!(format_memory(512 * 1024), "<1 MB");
-        assert_eq!(format_memory(300 * 1024 * 1024), "300 MB");
-        assert_eq!(format_memory(3 * 1024 * 1024 * 1024 / 2), "1.5 GB");
+    #[gpui::test]
+    fn stopping_lasts_until_the_work_leaves_the_listing(cx: &mut gpui::TestAppContext) {
+        let monitor = cx.new(ResourceMonitor::new);
+        let start = Instant::now();
+        monitor.update(cx, |monitor, _| {
+            let listed = Ok(vec![row(1, 7, 0.), row(2, 8, 0.)]);
+            let stop = |target| {
+                Some(Stopping {
+                    target,
+                    since: start,
+                })
+            };
+
+            monitor.stopping = stop(StopTarget::Session(7));
+            monitor.settle(&listed, start + Duration::from_secs(1));
+            assert!(monitor.stopping.is_some(), "the agent is still running");
+            monitor.settle(&Ok(vec![row(2, 8, 0.)]), start + Duration::from_secs(2));
+            assert!(monitor.stopping.is_none());
+
+            monitor.stopping = stop(StopTarget::Tool("2".into()));
+            monitor.settle(&listed, start + Duration::from_secs(1));
+            assert!(monitor.stopping.is_some());
+            monitor.settle(&Err("ps failed".into()), start + Duration::from_secs(2));
+            assert!(
+                monitor.stopping.is_none(),
+                "a failed listing frees the button"
+            );
+
+            monitor.stopping = stop(StopTarget::Tool("2".into()));
+            monitor.settle(&listed, start + STOP_GRACE);
+            assert!(
+                monitor.stopping.is_none(),
+                "work that will not leave times out"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn a_poll_observes_its_sample_without_a_task_hop(cx: &mut gpui::TestAppContext) {
+        let monitor = cx.new(ResourceMonitor::new);
+        cx.run_until_parked();
+        let start = Instant::now();
+        monitor.update(cx, |monitor, cx| {
+            monitor.poll(None, start, Duration::ZERO, cx);
+            // The main thread stalled through every poll after the first.
+            for s in 1..=3 {
+                let since = start + POLL * (s - 1);
+                monitor.poll(Some(since), start + POLL * s, POLL, cx);
+            }
+            assert!(monitor.chip_shown(), "each sample counted as it was taken");
+        });
+        assert!(
+            !cx.executor().tick(),
+            "nothing is left to wake the main thread for"
+        );
     }
 
     #[gpui::test]

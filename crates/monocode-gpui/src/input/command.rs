@@ -1,5 +1,5 @@
-//! modeCommands.tsx's inline icon, tinted command name and first-line spacing.
-//! The editor keeps the original `/command` bytes for clipboard, IME and edits.
+//! A slash command's inline icon, tinted name and first-line spacing. The
+//! editor keeps the original `/command` bytes for clipboard, IME and edits.
 use super::*;
 
 // A 1.5-em blank replaces the slash when shaping. Its byte mapping is shared by
@@ -15,14 +15,10 @@ pub(crate) enum Command {
     Orchestrator,
 }
 impl Command {
+    /// In the floating composer's command picker order.
+    pub(crate) const ALL: [Self; 4] = [Self::Plan, Self::Operator, Self::Orchestrator, Self::Draft];
     pub(crate) fn from_name(name: &str) -> Option<Self> {
-        match name {
-            "draft" => Some(Self::Draft),
-            "plan" => Some(Self::Plan),
-            "operator" => Some(Self::Operator),
-            "orchestrator" => Some(Self::Orchestrator),
-            _ => None,
-        }
+        Self::ALL.into_iter().find(|command| command.name() == name)
     }
     pub(crate) fn name(self) -> &'static str {
         match self {
@@ -30,6 +26,15 @@ impl Command {
             Self::Plan => "plan",
             Self::Operator => "operator",
             Self::Orchestrator => "orchestrator",
+        }
+    }
+    /// What the floating composer's command picker says it does.
+    pub(crate) fn summary(self) -> &'static str {
+        match self {
+            Self::Plan => "Create a reviewable implementation plan before changing files.",
+            Self::Operator => "Give this thread access to MonoCode sessions, folders, and notes.",
+            Self::Orchestrator => "Plan and coordinate agent work.",
+            Self::Draft => "Save this message without starting the agent.",
         }
     }
     pub(crate) fn icon(self) -> &'static str {
@@ -104,17 +109,6 @@ impl CommandLayout {
 }
 
 impl Input {
-    /// The compact composer in BtwSheet; Enter sends and Shift+Enter adds a line.
-    pub(crate) fn side_question(cx: &mut Context<Self>) -> Self {
-        let mut input = Self::new(cx);
-        input.label = "By-the-way question".into();
-        input.placeholder = "Ask a side question…".into();
-        // `rows={1}`: the side composer has no workspace bar under it.
-        input.min_height = 22.;
-        input.height = 22.;
-        input
-    }
-
     pub(crate) fn enable_inline_commands(&mut self, cx: &mut Context<Self>) {
         self.inline_commands = true;
         cx.notify();

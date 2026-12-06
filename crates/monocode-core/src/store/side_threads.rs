@@ -1,9 +1,10 @@
-//! Read-only adaptation of original Block.btwThreads. Opening the side surface
+//! Read-only view of a block's side threads. Opening the side surface
 //! never rewrites source blocks, provider bindings, or the desktop schema.
 use super::{shared, Store};
 use crate::{
     provider::Kind,
     transcript::{Row, Transcript},
+    util::text::truncate,
 };
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -27,17 +28,6 @@ pub struct DesktopSideThread {
 
 fn normalized(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\r', "\n").trim().into()
-}
-fn clipped(text: &str, limit: usize) -> String {
-    if text.chars().count() <= limit {
-        return text.into();
-    }
-    let mut text: String = text.chars().take(limit.saturating_sub(1)).collect();
-    text.truncate(text.trim_end().len());
-    if limit > 0 {
-        text.push('…');
-    }
-    text
 }
 fn block_text(block: &Value) -> String {
     let role = block["role"].as_str().unwrap_or("");
@@ -151,8 +141,8 @@ fn snapshot(blocks: &[Value], end: usize) -> Option<String> {
             )
     }) {
         let text = block_text(block);
-        let bounded = clipped(&text, 8_000);
-        let text = clipped(&bounded, remaining);
+        let bounded = truncate(&text, 8_000);
+        let text = truncate(&bounded, remaining);
         if text.is_empty() {
             break;
         }
@@ -190,19 +180,12 @@ fn provider(blocks: &[Value], owner: usize, thread: &Value, fallback: &str) -> O
         })
         .unwrap_or(fallback);
     let kind = Kind::parse(kind)?;
-    (!matches!(kind, Kind::Fx | Kind::Hermes | Kind::Antigravity)).then(|| kind.id().into())
+    kind.facts().side_threads.then(|| kind.id().into())
 }
 impl Store {
     pub fn desktop_side_threads(&self, id: i64) -> Result<Vec<DesktopSideThread>, String> {
-        if self.shared.is_none() {
-            return Ok(Vec::new());
-        }
-        let blocks = self.shared_blocks(id)?;
-        let session = self
-            .sessions()?
-            .into_iter()
-            .find(|session| session.id == id)
-            .ok_or("Session not found")?;
+        let blocks = self.session_blocks(id)?;
+        let session = self.session(id)?.ok_or("Session not found")?;
         let mut imported = Vec::new();
         let mut seen = HashSet::new();
         let mut source_turn = 0;
@@ -262,7 +245,7 @@ impl Store {
                         }
                     }
                     let mut text = Transcript::default();
-                    text.begin(role);
+                    text.begin(role.into());
                     text.append(message["text"].as_str().unwrap_or(""));
                     text.rows[0].sent_at = message["createdAt"].as_u64();
                     rows.extend(text.rows);

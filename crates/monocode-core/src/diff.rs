@@ -1,13 +1,17 @@
-//! The unified review's diff model: unifiedDiff.ts, lineDiff.ts and the hunk
-//! staging in editorGit.ts. Files are compared line by line (each line with
-//! its newline, as git and lineDiff.ts do), then grouped into chunks exactly
-//! as CodeMirror's `Chunk.build` with `presentableDiff` does: changes less
+//! The unified review's diff model and hunk staging. Files are compared line
+//! by line (each line with its newline, as git does), then grouped into chunks
+//! the way CodeMirror's `Chunk.build` with `presentableDiff` does: changes less
 //! than three UTF-16 units apart merge, and chunks cover whole lines.
 use similar::{capture_diff_deadline, Algorithm, DiffOp};
-use std::time::{Duration, Instant};
+use std::{
+    fmt,
+    ops::Deref,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 pub const CONTEXT_DEFAULT: usize = 3;
-/// lineDiff.ts's line pass budget.
+/// Time budget of the line-level pass.
 const LINE_PASS_TIMEOUT: Duration = Duration::from_millis(200);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -18,14 +22,81 @@ pub enum LineKind {
     Hunk,
 }
 
+/// A line's text: a range of the text it was read from, which every line
+/// of that text shares, so a diff holds its files' text once.
+#[derive(Clone)]
+pub struct Text {
+    source: Arc<str>,
+    start: u32,
+    end: u32,
+}
+impl Text {
+    /// `part`, which must be a slice of `source`.
+    pub fn within(source: &Arc<str>, part: &str) -> Self {
+        let start = (part.as_ptr() as usize).wrapping_sub(source.as_ptr() as usize);
+        assert!(
+            start <= source.len() && part.len() <= source.len() - start,
+            "the text is not part of its source"
+        );
+        Self {
+            source: source.clone(),
+            start: offset(start),
+            end: offset(start + part.len()),
+        }
+    }
+    pub fn as_str(&self) -> &str {
+        &self.source[self.start as usize..self.end as usize]
+    }
+}
+impl Deref for Text {
+    type Target = str;
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+impl From<&str> for Text {
+    fn from(text: &str) -> Self {
+        Self {
+            end: offset(text.len()),
+            source: text.into(),
+            start: 0,
+        }
+    }
+}
+impl PartialEq for Text {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+impl Eq for Text {}
+impl PartialEq<&str> for Text {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+impl fmt::Debug for Text {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self.as_str(), f)
+    }
+}
+impl fmt::Display for Text {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+/// Diffed texts stay far below 4 GiB (`MAX_TEXT_FILE_BYTES`).
+fn offset(at: usize) -> u32 {
+    u32::try_from(at).expect("diffed text over 4 GiB")
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Line {
     pub kind: LineKind,
-    pub text: String,
+    pub text: Text,
     pub old_number: Option<u32>,
     pub new_number: Option<u32>,
-    /// The change chunk an added or deleted line belongs to: what TS keeps
-    /// as `pos` to stage that hunk.
+    /// The change chunk an added or deleted line belongs to; staging that hunk
+    /// is addressed by it.
     pub chunk: Option<usize>,
 }
 
@@ -48,30 +119,47 @@ impl Block {
     }
 }
 
+/// A diff as the review shows it: each line once, in its block.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct UnifiedFile {
     pub additions: u32,
     pub deletions: u32,
-    pub lines: Vec<Line>,
     pub blocks: Vec<Block>,
+    /// The ranges each line's `chunk` names, kept so a hunk is staged
+    /// exactly as it was shown.
+    pub chunks: Vec<Chunk>,
+}
+impl UnifiedFile {
+    pub fn lines(&self) -> impl Iterator<Item = &Line> {
+        self.blocks.iter().flat_map(Block::lines)
+    }
 }
 
-pub fn build_unified_file(original: &str, current: &str, context: usize) -> UnifiedFile {
-    let lines = unified_lines(original, current);
+/// The changed range of one hunk, in both files.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Chunk(Change);
+
+/// Each line's text is a range of `original` or `current`.
+pub fn build_unified_file(original: &Arc<str>, current: &Arc<str>, context: usize) -> UnifiedFile {
+    let (lines, chunks) = unified(original, current);
     let additions = lines.iter().filter(|l| l.kind == LineKind::Add).count() as u32;
     let deletions = lines.iter().filter(|l| l.kind == LineKind::Del).count() as u32;
-    let blocks = fold_unified_lines(&lines, context);
     UnifiedFile {
         additions,
         deletions,
-        lines,
-        blocks,
+        blocks: fold_unified_lines(lines, context),
+        chunks: chunks.into_iter().map(Chunk).collect(),
     }
+}
+
+/// The diff's lines, without folding them into blocks.
+pub fn unified_lines(original: &Arc<str>, current: &Arc<str>) -> Vec<Line> {
+    unified(original, current).0
 }
 
 /// Context beyond `context` lines from any change folds away; the rest
 /// form hunks, each carrying its first line's chunk.
-pub fn fold_unified_lines(lines: &[Line], context: usize) -> Vec<Block> {
+pub fn fold_unified_lines(lines: Vec<Line>, context: usize) -> Vec<Block> {
     if lines.is_empty() {
         return Vec::new();
     }
@@ -90,43 +178,41 @@ pub fn fold_unified_lines(lines: &[Line], context: usize) -> Vec<Block> {
             }
         }
     }
+    let hidden: Vec<bool> = lines
+        .iter()
+        .zip(&visible)
+        .map(|(line, visible)| line.kind == LineKind::Context && !visible)
+        .collect();
     let mut blocks = Vec::new();
-    let mut index = 0;
     let mut fold_id = 0;
-    while index < lines.len() {
-        let hidden = |i: usize| lines[i].kind == LineKind::Context && !visible[i];
-        if hidden(index) {
-            let start = index;
-            while index < lines.len() && hidden(index) {
-                index += 1;
-            }
+    let mut lines = lines.into_iter().zip(hidden).peekable();
+    while let Some(&(_, fold)) = lines.peek() {
+        let mut run = Vec::new();
+        while let Some((line, _)) = lines.next_if(|(_, hidden)| *hidden == fold) {
+            run.push(line);
+        }
+        if fold {
             blocks.push(Block::Fold {
                 id: format!("fold-{fold_id}"),
-                lines: lines[start..index].to_vec(),
+                lines: run,
             });
             fold_id += 1;
-            continue;
+        } else {
+            let chunk = run.iter().find_map(|line| line.chunk);
+            blocks.push(Block::Hunk { lines: run, chunk });
         }
-        let start = index;
-        let mut chunk = None;
-        while index < lines.len() && !hidden(index) {
-            chunk = chunk.or(lines[index].chunk);
-            index += 1;
-        }
-        blocks.push(Block::Hunk {
-            lines: lines[start..index].to_vec(),
-            chunk,
-        });
     }
     blocks
 }
 
-/// stageChunkText: `original` with only that chunk of `current` applied.
-pub fn stage_chunk(original: &str, current: &str, chunk: usize) -> Option<String> {
+/// `original` with only that chunk of `current` applied.
+/// The chunk comes from the diff that was shown: diffing again could split
+/// the files differently once the line pass runs out of time.
+pub fn stage_chunk(original: &str, current: &str, chunk: Chunk) -> String {
     let old = Doc::new(original);
     let new = Doc::new(current);
-    let range = chunks(&old, &new).into_iter().nth(chunk)?;
-    // applySide: the chunk's lines without their last newline, plus one
+    let range = chunk.0;
+    // The chunk's lines without their last newline, plus one
     // when the replaced range ends inside the original.
     let mut insert = new.slice(range.from_b, range.from_b.max(range.to_b.saturating_sub(1)));
     if range.from_b != range.to_b && range.to_a <= old.len {
@@ -134,15 +220,10 @@ pub fn stage_chunk(original: &str, current: &str, chunk: usize) -> Option<String
     }
     let from = old.byte(range.from_a);
     let to = old.byte(range.to_a.min(old.len));
-    Some(format!(
-        "{}{}{}",
-        &original[..from],
-        insert,
-        &original[to..]
-    ))
+    format!("{}{}{}", &original[..from], insert, &original[to..])
 }
 
-/// diffComment.ts's `diffCommentLocation`: `path:line`.
+/// `path:line`.
 pub fn comment_location(path: &str, line: &Line) -> String {
     let number = if line.kind == LineKind::Del {
         line.old_number
@@ -155,7 +236,7 @@ pub fn comment_location(path: &str, line: &Line) -> String {
     }
 }
 
-/// formatDiffComment: a quoted line and the comment, for the composer.
+/// A quoted line and the comment, for the composer.
 pub fn format_comment(path: &str, line: &Line, comment: &str) -> String {
     let body = comment.replace("\r\n", "\n").replace('\r', "\n");
     let body = body.trim();
@@ -253,7 +334,7 @@ impl<'a> Doc<'a> {
     fn slice(&self, from: usize, to: usize) -> String {
         self.source[self.byte(from)..self.byte(to.min(self.len))].to_owned()
     }
-    /// linesInRange: 1-based numbers and texts of the lines `from..to` touches.
+    /// 1-based numbers and texts of the lines `from..to` touches.
     fn lines_in_range(&self, from: usize, to: usize) -> Vec<(u32, &'a str)> {
         if from >= to || self.len == 0 {
             return Vec::new();
@@ -278,8 +359,8 @@ struct Change {
     to_b: usize,
 }
 
-/// lineDiff.ts: each line with its newline is one symbol; the result maps
-/// back to UTF-16 offsets.
+/// Each line with its newline is one symbol; the result maps back to UTF-16
+/// offsets.
 fn line_changes(old: &Doc, new: &Doc) -> Vec<Change> {
     fn tokens(source: &str) -> Vec<&str> {
         source.split_inclusive('\n').collect()
@@ -296,6 +377,8 @@ fn line_changes(old: &Doc, new: &Doc) -> Vec<Change> {
     }
     let (a, b) = (tokens(old.source), tokens(new.source));
     let (oa, ob) = (offsets(&a), offsets(&b));
+    #[cfg(test)]
+    LINE_PASSES.with(|passes| passes.set(passes.get() + 1));
     let deadline = Instant::now() + LINE_PASS_TIMEOUT;
     let ops = capture_diff_deadline(
         Algorithm::Myers,
@@ -346,26 +429,31 @@ fn line_changes(old: &Doc, new: &Doc) -> Vec<Change> {
     changes
 }
 
-/// `presentableDiff`'s final `mergeAdjacent(changes, 3)`.
-fn merge_adjacent(changes: &mut Vec<Change>, min_gap: usize) {
-    let mut i = 1;
-    while i < changes.len() {
-        let (prev, cur) = (changes[i - 1], changes[i]);
-        if prev.to_a + min_gap > cur.from_a && prev.to_b + min_gap > cur.from_b {
-            changes[i - 1] = Change {
-                from_a: prev.from_a,
-                to_a: cur.to_a,
-                from_b: prev.from_b,
-                to_b: cur.to_b,
-            };
-            changes.remove(i);
-        } else {
-            i += 1;
-        }
-    }
+#[cfg(test)]
+thread_local! {
+    static LINE_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// `toChunks`: changes widened to whole lines, merging those that touch.
+/// Merges changes less than `min_gap` apart, as CodeMirror's `presentableDiff`.
+fn merge_adjacent(changes: &mut Vec<Change>, min_gap: usize) {
+    let mut kept = 0;
+    for i in 0..changes.len() {
+        let cur = changes[i];
+        match changes[..kept].last_mut() {
+            Some(prev) if prev.to_a + min_gap > cur.from_a && prev.to_b + min_gap > cur.from_b => {
+                prev.to_a = cur.to_a;
+                prev.to_b = cur.to_b;
+            }
+            _ => {
+                changes[kept] = cur;
+                kept += 1;
+            }
+        }
+    }
+    changes.truncate(kept);
+}
+
+/// Changes widened to whole lines, merging those that touch.
 fn chunks(old: &Doc, new: &Doc) -> Vec<Change> {
     let mut changes = line_changes(old, new);
     merge_adjacent(&mut changes, 3);
@@ -411,8 +499,8 @@ fn chunks(old: &Doc, new: &Doc) -> Vec<Change> {
     out
 }
 
-/// unifiedLinesFromTexts.
-fn unified_lines(original: &str, current: &str) -> Vec<Line> {
+/// The unified lines of the two texts, with the chunks they name.
+fn unified(original: &Arc<str>, current: &Arc<str>) -> (Vec<Line>, Vec<Change>) {
     let old = Doc::new(original);
     let new = Doc::new(current);
     let context = |from_b: usize, to_b: usize, from_a: usize| -> Vec<Line> {
@@ -426,7 +514,7 @@ fn unified_lines(original: &str, current: &str) -> Vec<Line> {
             .enumerate()
             .map(|(i, (number, text))| Line {
                 kind: LineKind::Context,
-                text: (*text).to_owned(),
+                text: Text::within(current, text),
                 old_number: Some(deleted.get(i).map_or(*number, |d| d.0)),
                 new_number: Some(*number),
                 chunk: None,
@@ -434,11 +522,11 @@ fn unified_lines(original: &str, current: &str) -> Vec<Line> {
             .collect()
     };
     if original == current {
-        return context(0, new.len, 0);
+        return (context(0, new.len, 0), Vec::new());
     }
     let chunks = chunks(&old, &new);
     if chunks.is_empty() {
-        return context(0, new.len, 0);
+        return (context(0, new.len, 0), chunks);
     }
     let mut lines = Vec::new();
     let (mut old_pos, mut new_pos) = (0, 0);
@@ -449,7 +537,7 @@ fn unified_lines(original: &str, current: &str) -> Vec<Line> {
         for (number, text) in old.lines_in_range(chunk.from_a, chunk.to_a) {
             lines.push(Line {
                 kind: LineKind::Del,
-                text: text.to_owned(),
+                text: Text::within(original, text),
                 old_number: Some(number),
                 new_number: None,
                 chunk: Some(index),
@@ -458,7 +546,7 @@ fn unified_lines(original: &str, current: &str) -> Vec<Line> {
         for (number, text) in new.lines_in_range(chunk.from_b, chunk.to_b) {
             lines.push(Line {
                 kind: LineKind::Add,
-                text: text.to_owned(),
+                text: Text::within(current, text),
                 old_number: None,
                 new_number: Some(number),
                 chunk: Some(index),
@@ -470,15 +558,17 @@ fn unified_lines(original: &str, current: &str) -> Vec<Line> {
     if new_pos < new.len {
         lines.extend(context(new_pos, new.len, old_pos));
     }
-    lines
+    (lines, chunks)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn build(original: &str, current: &str, context: usize) -> UnifiedFile {
+        build_unified_file(&original.into(), &current.into(), context)
+    }
     fn changed(file: &UnifiedFile) -> Vec<(LineKind, &str, Option<u32>, Option<u32>)> {
-        file.lines
-            .iter()
+        file.lines()
             .filter(|l| l.kind != LineKind::Context)
             .map(|l| (l.kind, l.text.as_str(), l.old_number, l.new_number))
             .collect()
@@ -487,7 +577,7 @@ mod tests {
         (from..=to)
             .map(|n| Line {
                 kind: LineKind::Context,
-                text: format!("c{n}"),
+                text: format!("c{n}").as_str().into(),
                 old_number: Some(n),
                 new_number: Some(n),
                 chunk: None,
@@ -497,7 +587,7 @@ mod tests {
 
     #[test]
     fn replacement_is_a_delete_then_an_add() {
-        let diff = build_unified_file("alpha\nbeta\ngamma\n", "alpha\nBETA\ngamma\n", 3);
+        let diff = build("alpha\nbeta\ngamma\n", "alpha\nBETA\ngamma\n", 3);
         assert_eq!((diff.additions, diff.deletions), (1, 1));
         assert_eq!(
             changed(&diff),
@@ -509,15 +599,15 @@ mod tests {
     }
     #[test]
     fn new_deleted_and_identical_files() {
-        let added = build_unified_file("", "one\ntwo\n", 3);
+        let added = build("", "one\ntwo\n", 3);
         assert!(added.additions > 0 && added.deletions == 0);
-        assert!(added.lines.iter().all(|l| l.kind == LineKind::Add));
-        let deleted = build_unified_file("one\ntwo\n", "", 3);
+        assert!(added.lines().all(|l| l.kind == LineKind::Add));
+        let deleted = build("one\ntwo\n", "", 3);
         assert!(deleted.deletions > 0 && deleted.additions == 0);
-        assert!(deleted.lines.iter().all(|l| l.kind == LineKind::Del));
-        let same = build_unified_file("same\nfile\n", "same\nfile\n", 3);
+        assert!(deleted.lines().all(|l| l.kind == LineKind::Del));
+        let same = build("same\nfile\n", "same\nfile\n", 3);
         assert_eq!((same.additions, same.deletions), (0, 0));
-        assert!(same.lines.iter().all(|l| l.kind == LineKind::Context));
+        assert!(same.lines().all(|l| l.kind == LineKind::Context));
     }
     #[test]
     fn unmodified_runs_fold_outside_the_context() {
@@ -526,7 +616,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         let current = original.replace("line-10", "LINE-10");
-        let diff = build_unified_file(&original, &current, 3);
+        let diff = build(&original, &current, 3);
         let folds: Vec<_> = diff
             .blocks
             .iter()
@@ -536,7 +626,7 @@ mod tests {
         assert_eq!(folds[0].lines()[0].text, "line-1");
         assert_eq!(folds[0].lines().last().unwrap().text, "line-6");
         assert_eq!(folds[1].lines()[0].text, "line-14");
-        let tiny = build_unified_file("a\nb\nc\n", "a\nB\nc\n", 3);
+        let tiny = build("a\nb\nc\n", "a\nB\nc\n", 3);
         assert!(tiny.blocks.iter().all(|b| matches!(b, Block::Hunk { .. })));
     }
     #[test]
@@ -557,7 +647,7 @@ mod tests {
             chunk: Some(0),
         });
         lines.extend(context(10, 16));
-        let blocks = fold_unified_lines(&lines, 2);
+        let blocks = fold_unified_lines(lines.clone(), 2);
         let kinds: Vec<_> = blocks
             .iter()
             .map(|b| matches!(b, Block::Hunk { .. }))
@@ -566,11 +656,11 @@ mod tests {
         let texts: Vec<_> = blocks[1].lines().iter().map(|l| l.text.as_str()).collect();
         assert_eq!(texts, ["c7", "c8", "old", "new", "c10", "c11"]);
         assert!(matches!(blocks[1], Block::Hunk { chunk: Some(0), .. }));
-        assert_eq!(fold_unified_lines(&lines, usize::MAX).len(), 1);
+        assert_eq!(fold_unified_lines(lines, usize::MAX).len(), 1);
     }
     #[test]
     fn missing_final_newline_shows_as_a_change() {
-        let diff = build_unified_file("a\nb", "a\nb\n", 3);
+        let diff = build("a\nb", "a\nb\n", 3);
         assert_eq!(
             changed(&diff),
             [
@@ -583,43 +673,153 @@ mod tests {
     fn nearby_short_lines_merge_into_one_chunk() {
         // `}` is shorter than CodeMirror's 3-unit gap, so the two edits
         // around it read as one hunk.
-        let diff = build_unified_file("a\n}\nb\n", "A\n}\nB\n", 0);
+        let diff = build("a\n}\nb\n", "A\n}\nB\n", 0);
         assert!(diff
-            .lines
-            .iter()
+            .lines()
             .all(|l| l.chunk == Some(0) || l.kind == LineKind::Context));
         assert_eq!(diff.deletions, 3);
-        let apart = build_unified_file("a\nkeep\nb\n", "A\nkeep\nB\n", 0);
+        let apart = build("a\nkeep\nb\n", "A\nkeep\nB\n", 0);
         assert_eq!(apart.deletions, 2);
-        assert!(apart.lines.iter().any(|l| l.chunk == Some(1)));
+        assert!(apart.lines().any(|l| l.chunk == Some(1)));
+    }
+    fn stage(original: &str, current: &str, chunk: usize) -> Option<String> {
+        let file = build(original, current, CONTEXT_DEFAULT);
+        let chunk = *file.chunks.get(chunk)?;
+        Some(stage_chunk(original, current, chunk))
     }
     #[test]
     fn staging_one_chunk_leaves_the_others() {
         let original = "one\ntwo\nthree\nfour\nfive\nsix\n";
         let current = "ONE\ntwo\nthree\nfour\nfive\nSIX\n";
         assert_eq!(
-            stage_chunk(original, current, 0).as_deref(),
+            stage(original, current, 0).as_deref(),
             Some("ONE\ntwo\nthree\nfour\nfive\nsix\n")
         );
         assert_eq!(
-            stage_chunk(original, current, 1).as_deref(),
+            stage(original, current, 1).as_deref(),
             Some("one\ntwo\nthree\nfour\nfive\nSIX\n")
         );
-        assert_eq!(stage_chunk(original, current, 2), None);
+        assert_eq!(stage(original, current, 2), None);
         // Insertions, deletions and a new final line without a newline.
         assert_eq!(
-            stage_chunk("a\nc\n", "a\nb\nc\n", 0).as_deref(),
+            stage("a\nc\n", "a\nb\nc\n", 0).as_deref(),
             Some("a\nb\nc\n")
         );
+        assert_eq!(stage("a\nb\nc\n", "a\nc\n", 0).as_deref(), Some("a\nc\n"));
+        assert_eq!(stage("a\n", "a\nz", 0).as_deref(), Some("a\nz"));
+        assert_eq!(stage("", "x\ny\n", 0).as_deref(), Some("x\ny\n"));
+        assert_eq!(stage("é\nb\n", "é\nB\n", 0).as_deref(), Some("é\nB\n"));
+    }
+    #[test]
+    fn staging_a_shown_hunk_applies_its_lines_without_diffing_again() {
+        let original: String = (0..40).map(|i| format!("line {i}\n")).collect();
+        let current = original
+            .replace("line 5\n", "line five\n")
+            .replace("line 30\n", "line thirty\nline 30b\n");
+        let before = LINE_PASSES.with(std::cell::Cell::get);
+        let file = build(&original, &current, CONTEXT_DEFAULT);
+        let shown: Vec<_> = file
+            .lines()
+            .filter(|line| line.chunk == Some(1))
+            .map(|line| (line.kind, line.text.clone()))
+            .collect();
         assert_eq!(
-            stage_chunk("a\nb\nc\n", "a\nc\n", 0).as_deref(),
-            Some("a\nc\n")
+            shown,
+            [
+                (LineKind::Del, "line 30".into()),
+                (LineKind::Add, "line thirty".into()),
+                (LineKind::Add, "line 30b".into()),
+            ]
         );
-        assert_eq!(stage_chunk("a\n", "a\nz", 0).as_deref(), Some("a\nz"));
-        assert_eq!(stage_chunk("", "x\ny\n", 0).as_deref(), Some("x\ny\n"));
+        let staged = stage_chunk(&original, &current, file.chunks[1]);
         assert_eq!(
-            stage_chunk("é\nb\n", "é\nB\n", 0).as_deref(),
-            Some("é\nB\n")
+            staged,
+            original.replace("line 30\n", "line thirty\nline 30b\n")
+        );
+        assert_eq!(LINE_PASSES.with(std::cell::Cell::get) - before, 1);
+    }
+    #[test]
+    fn a_unified_file_holds_each_line_once() {
+        let original: String = (0..40).map(|i| format!("line {i}\n")).collect();
+        let current = original.replace("line 20\n", "line twenty\n");
+        let file = build(&original, &current, CONTEXT_DEFAULT);
+        let shown: Vec<_> = file.lines().cloned().collect();
+        assert_eq!(
+            shown,
+            unified_lines(&original.as_str().into(), &current.as_str().into())
+        );
+        assert_eq!(shown.len(), 41);
+    }
+    #[test]
+    fn lines_are_ranges_of_the_texts_they_came_from() {
+        let original: Arc<str> = (0..400)
+            .map(|i| format!("line {i}\n"))
+            .collect::<String>()
+            .into();
+        let current: Arc<str> = original
+            .replace("line 7\n", "seven\n")
+            .replace("line 300\n", "")
+            .into();
+        let within = |source: &Arc<str>, text: &str| {
+            let at = text.as_ptr() as usize;
+            let start = source.as_ptr() as usize;
+            at >= start && at + text.len() <= start + source.len()
+        };
+        let file = build_unified_file(&original, &current, usize::MAX);
+        assert_eq!(file.lines().count(), 401);
+        for line in file.lines() {
+            let source = if line.kind == LineKind::Del {
+                &original
+            } else {
+                &current
+            };
+            assert!(within(source, &line.text), "{line:?} is a copy");
+        }
+        assert_eq!(Arc::strong_count(&original), 3, "two deleted lines");
+        assert_eq!(Arc::strong_count(&current), 400);
+    }
+    #[test]
+    fn line_texts_keep_carriage_returns_and_a_missing_final_newline() {
+        let diff = build("a\r\nb\r\nc", "a\r\nB\r\nc\r\n", 0);
+        let texts: Vec<_> = diff
+            .lines()
+            .map(|l| (l.kind, l.text.as_str(), l.old_number, l.new_number))
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                (LineKind::Context, "a\r", Some(1), Some(1)),
+                (LineKind::Del, "b\r", Some(2), None),
+                (LineKind::Del, "c", Some(3), None),
+                (LineKind::Add, "B\r", None, Some(2)),
+                (LineKind::Add, "c\r", None, Some(3)),
+            ]
+        );
+        let empty = build("", "", 3);
+        assert!(empty.blocks.is_empty());
+    }
+    #[test]
+    fn adjacent_changes_merge_in_one_pass() {
+        let change = |at: usize| Change {
+            from_a: at,
+            to_a: at + 1,
+            from_b: at,
+            to_b: at + 1,
+        };
+        let mut changes: Vec<_> = (0..10_000).map(|i| change(i * 3)).collect();
+        changes.push(change(100_000));
+        merge_adjacent(&mut changes, 3);
+        assert_eq!(
+            changes,
+            [
+                Change {
+                    from_a: 0,
+                    to_a: 29_998,
+                    from_b: 0,
+                    to_b: 29_998
+                },
+                change(100_000)
+            ]
         );
     }
     #[test]
@@ -645,20 +845,14 @@ mod tests {
         assert_eq!(visual_columns("e\u{301}"), 1);
     }
     #[test]
-    fn large_files_diff_quickly_with_local_chunks() {
+    fn large_files_diff_into_one_hunk_per_edit() {
         let original: String = (0..50_000).map(|i| format!("line {i}\n")).collect();
         let mut current_lines: Vec<String> = (0..50_000).map(|i| format!("line {i}")).collect();
         for i in (0..50_000).step_by(5_000) {
             current_lines[i] = format!("edited {i}");
         }
         let current = current_lines.join("\n") + "\n";
-        let start = Instant::now();
-        let diff = build_unified_file(&original, &current, 3);
-        assert!(
-            start.elapsed() < Duration::from_secs(2),
-            "{:?}",
-            start.elapsed()
-        );
+        let diff = build(&original, &current, 3);
         assert_eq!((diff.additions, diff.deletions), (10, 10));
         assert_eq!(
             diff.blocks

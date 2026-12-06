@@ -1,5 +1,8 @@
 use super::*;
+use crate::ui::{icon, icon_button, provider_icon};
 use chrono::{Local, TimeZone};
+use monocode_core::agent::{AccessMode, control};
+use monocode_core::automations::RunStatus;
 
 pub(super) fn toggle(id: impl Into<gpui::ElementId>, on: bool) -> gpui::Stateful<gpui::Div> {
     div()
@@ -21,6 +24,12 @@ pub(super) fn toggle(id: impl Into<gpui::ElementId>, on: bool) -> gpui::Stateful
         .when(!on, |d| d.bg(content(0.2)))
         .child(div().size(px(12.)).rounded_full().bg(rgb(0xffffff)))
 }
+/// The mode a draft runs in; a stored value the editor cannot offer reads as Auto.
+fn access_mode(id: &str) -> AccessMode {
+    AccessMode::parse(id)
+        .filter(|mode| *mode != AccessMode::ReadOnly)
+        .unwrap_or(AccessMode::Auto)
+}
 fn options(values: &[(&str, &str)]) -> Vec<(String, String)> {
     values
         .iter()
@@ -28,30 +37,7 @@ fn options(values: &[(&str, &str)]) -> Vec<(String, String)> {
         .collect()
 }
 pub(super) fn events(kind: &str) -> Vec<(String, String)> {
-    options(match kind {
-        "time" => &[
-            ("hourly", "Hourly"),
-            ("daily", "Daily"),
-            ("weekdays", "Weekdays"),
-            ("weekly", "Weekly"),
-        ],
-        "github" => &[
-            ("draft_opened", "Draft opened"),
-            ("pull_request_opened", "Pull request opened"),
-            ("issue_opened", "Issue opened"),
-        ],
-        "gitlab" => &[
-            ("merge_request_opened", "Merge request opened"),
-            ("issue_opened", "Issue opened"),
-        ],
-        "linear" => &[("issue_created", "Issue created")],
-        "jira" => &[("issue_created", "Issue appeared")],
-        "azuredevops" => &[
-            ("pull_request_appeared", "Pull request appeared"),
-            ("work_item_appeared", "Work item appeared"),
-        ],
-        _ => &[],
-    })
+    automations::trigger_choices(kind)
 }
 fn section(label: &'static str) -> gpui::Div {
     div()
@@ -127,15 +113,7 @@ impl Automations {
                     .as_ref()
                     .map(|e| e.draft.runtime_mode.as_str())
                     .unwrap_or("auto");
-                d.child(icon(
-                    match mode {
-                        "supervised" => "lock",
-                        "auto-accept-edits" => "pencil",
-                        "full-access" => "shield",
-                        _ => "sparkles",
-                    },
-                    14.,
-                ))
+                d.child(icon(access_mode(mode).icon(), 14.))
             })
             .child(label)
             .child(icon("chevron-down", 12.).text_color(content(0.45)))
@@ -174,25 +152,26 @@ impl Automations {
             }
             Choice::Conversation => editor.draft.reuse_session = value == "reuse",
             Choice::Folder => editor.draft.session_folder_id = value,
-            Choice::Grace => editor.draft.missed_run_grace_minutes = value.parse().unwrap_or(720),
+            Choice::Grace => {
+                editor.draft.missed_run_grace_minutes = value
+                    .parse()
+                    .unwrap_or(automations::DEFAULT_MISSED_RUN_GRACE_MINUTES)
+            }
             Choice::ModelSetting(key) => {
                 set_control_value(&mut editor.draft, key, value);
             }
             Choice::AddTrigger => {
-                if let Some((kind, event)) = value.split_once(':') {
-                    let triggers = editor.draft.triggers.get_or_insert_with(Vec::new);
-                    if triggers.len() < 20 {
-                        triggers.push(AutomationTrigger::new(kind, event));
-                    }
+                if let Some((kind, event)) = value.split_once(':')
+                    && editor.draft.triggers.len() < automations::MAX_TRIGGERS
+                {
+                    editor
+                        .draft
+                        .triggers
+                        .push(AutomationTrigger::new(kind, event));
                 }
             }
-            Choice::TriggerEvent(id) | Choice::Schedule(id) => {
-                if let Some(trigger) = editor
-                    .draft
-                    .triggers
-                    .as_mut()
-                    .and_then(|ts| ts.iter_mut().find(|t| t.id == id))
-                {
+            Choice::TriggerEvent(id) => {
+                if let Some(trigger) = editor.draft.triggers.iter_mut().find(|t| t.id == id) {
                     trigger.event = value.clone();
                     if trigger.kind == "time" {
                         trigger.schedule_kind = value;
@@ -200,42 +179,22 @@ impl Automations {
                 }
             }
             Choice::Minute(id) => {
-                if let Some(trigger) = editor
-                    .draft
-                    .triggers
-                    .as_mut()
-                    .and_then(|ts| ts.iter_mut().find(|t| t.id == id))
-                {
+                if let Some(trigger) = editor.draft.triggers.iter_mut().find(|t| t.id == id) {
                     trigger.minute = value.parse().unwrap_or(0);
                 }
             }
             Choice::Time(id) => {
-                if let Some(trigger) = editor
-                    .draft
-                    .triggers
-                    .as_mut()
-                    .and_then(|ts| ts.iter_mut().find(|t| t.id == id))
-                {
-                    trigger.time = value.clone();
-                }
-                if let Some(fields) = editor.fields.iter().find(|f| f.id == id) {
-                    fields
-                        .time
-                        .update(cx, |input, cx| input.set_text(value, cx));
+                if let Some(trigger) = editor.draft.triggers.iter_mut().find(|t| t.id == id) {
+                    trigger.time = value;
                 }
             }
             Choice::Weekday(id) => {
-                if let Some(trigger) = editor
-                    .draft
-                    .triggers
-                    .as_mut()
-                    .and_then(|ts| ts.iter_mut().find(|t| t.id == id))
-                {
+                if let Some(trigger) = editor.draft.triggers.iter_mut().find(|t| t.id == id) {
                     trigger.day_of_week = value.parse().unwrap_or(1);
                 }
             }
         }
-        editor.dirty = true;
+        editor.edit();
         self.choice = None;
         self.rebuild_trigger_fields(cx);
         cx.notify();
@@ -244,9 +203,8 @@ impl Automations {
         let Some(editor) = &self.editor else {
             return div().into_any_element();
         };
-        if cx
-            .try_global::<crate::settings::Preferences>()
-            .is_some_and(|p| p.model_controls == "beside")
+        if crate::settings::Preferences::model_controls_in(cx)
+            == crate::settings::ModelControls::Beside
             || self.model_controls.is_empty()
         {
             return div().into_any_element();
@@ -327,7 +285,7 @@ impl Automations {
                     .child(prefix)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.choice = Some(ChoiceMenu {
-                            field: Choice::Schedule(schedule_id.clone()),
+                            field: Choice::TriggerEvent(schedule_id.clone()),
                             options: events("time"),
                             anchor: captured.clone(),
                         });
@@ -354,10 +312,6 @@ impl Automations {
                     )
                     .child("at");
             }
-            let mut preview_trigger = trigger.clone();
-            if let Some(fields) = fields {
-                preview_trigger.time = fields.time.read(cx).content.to_string();
-            }
             if trigger.schedule_kind == "hourly" {
                 sentence = sentence.child(
                     self.select_control(
@@ -371,7 +325,7 @@ impl Automations {
                     ),
                 );
             } else {
-                let time = preview_trigger.time.clone();
+                let time = trigger.time.clone();
                 let mut times = (0..24)
                     .flat_map(|hour| {
                         [0, 30].map(move |minute| {
@@ -398,32 +352,17 @@ impl Automations {
                         .ml(px(4.))
                         .text_color(content(0.35))
                         .child(next_run_preview(
-                            preview_trigger.next_at(monocode_core::time::now_ms() as i64),
+                            trigger.next_at(monocode_core::time::now_ms() as i64),
                         )),
                 );
         } else {
-            sentence = sentence
-                .child(self.select_control(
-                    ("trigger-event", index),
-                    automations::event_label(&trigger.kind, &trigger.event),
-                    Choice::TriggerEvent(id.clone()),
-                    events(&trigger.kind),
-                    cx,
-                ))
-                .child("by");
-            if let Some(fields) = fields {
-                sentence = sentence.child(
-                    div()
-                        .w(px(80.))
-                        .h(px(28.))
-                        .rounded(px(6.))
-                        .bg(content(0.1))
-                        .px(px(8.))
-                        .flex()
-                        .items_center()
-                        .child(fields.actor.clone()),
-                );
-            }
+            sentence = sentence.child(self.select_control(
+                ("trigger-event", index),
+                automations::event_label(&trigger.kind, &trigger.event),
+                Choice::TriggerEvent(id.clone()),
+                events(&trigger.kind),
+                cx,
+            ));
         }
         let row = div()
             .group("automation-trigger")
@@ -452,12 +391,8 @@ impl Automations {
                     .child(icon("close", 14.))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(editor) = &mut this.editor {
-                            editor
-                                .draft
-                                .triggers
-                                .get_or_insert_with(Vec::new)
-                                .retain(|t| t.id != id);
-                            editor.dirty = true;
+                            editor.draft.triggers.retain(|t| t.id != id);
+                            editor.edit();
                         }
                         this.rebuild_trigger_fields(cx);
                         cx.notify();
@@ -485,8 +420,8 @@ impl Automations {
     pub(super) fn render_editor(&self, cx: &mut Context<Self>) -> AnyElement {
         let editor = self.editor.as_ref().expect("editor");
         let draft = &editor.draft;
-        let valid = !editor.name.read(cx).content.trim().is_empty()
-            && !editor.prompt.read(cx).content.trim().is_empty()
+        let valid = !editor.name.read(cx).text().trim().is_empty()
+            && !editor.prompt.read(cx).text().trim().is_empty()
             && !draft.cwd.trim().is_empty();
         let mut actions = div().flex_shrink_0().flex().items_center().gap(px(8.));
         if !editor.saved || editor.dirty {
@@ -594,7 +529,7 @@ impl Automations {
                                 cx.listener(|this, _, _, cx| {
                                     if let Some(e) = &mut this.editor {
                                         e.draft.enabled = !e.draft.enabled;
-                                        e.dirty = true;
+                                        e.edit();
                                     }
                                     cx.notify();
                                 }),
@@ -619,12 +554,12 @@ impl Automations {
                                     .text_color(content(0.9))
                                     .hover(|s| s.bg(content(0.05)))
                                     .child(self.project_anchor.probe())
-                                    .child(self.project_mark(&draft.cwd, 14.))
+                                    .child(self.project_mark(&draft.cwd, 14., cx))
                                     .child(div().min_w_0().truncate().child(
                                         if draft.cwd.is_empty() {
                                             "Choose project".into()
                                         } else {
-                                            self.project_label(&draft.cwd)
+                                            self.project_label(&draft.cwd, cx)
                                         },
                                     ))
                                     .child(icon("chevron-down", 12.).text_color(content(0.45)))
@@ -700,7 +635,7 @@ impl Automations {
     fn render_settings(&self, cx: &mut Context<Self>) -> AnyElement {
         let editor = self.editor.as_ref().expect("editor");
         let draft = &editor.draft;
-        let triggers = draft.triggers.clone().unwrap_or_default();
+        let triggers = &draft.triggers;
         let triggers_section = div().child(section("Triggers")).child(
             div()
                 .mt(px(12.))
@@ -735,7 +670,9 @@ impl Automations {
                         .child(self.trigger_anchor.probe())
                         .child(icon("plus", 14.))
                         .child("Add Trigger")
-                        .when(triggers.len() >= 20, |d| d.opacity(0.4))
+                        .when(triggers.len() >= automations::MAX_TRIGGERS, |d| {
+                            d.opacity(0.4)
+                        })
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.open_trigger_menu(window, cx);
                         })),
@@ -743,25 +680,14 @@ impl Automations {
         );
         let kind = Kind::from_id(&draft.harness);
         let model = monocode_core::store::native_model(&draft.model, &draft.harness);
-        let access = match draft.runtime_mode.as_str() {
-            "supervised" => "Supervised",
-            "auto-accept-edits" => "Auto-accept edits",
-            "full-access" => "Full access",
-            _ => "Auto",
-        };
-        let beside = cx
-            .try_global::<crate::settings::Preferences>()
-            .is_some_and(|p| p.model_controls == "beside");
+        let access = access_mode(&draft.runtime_mode).label();
+        let beside = crate::settings::Preferences::model_controls_in(cx)
+            == crate::settings::ModelControls::Beside;
         let effort_label = (!beside)
             .then(|| {
                 self.model_controls
                     .iter()
-                    .find(|control| {
-                        matches!(
-                            control.id.as_str(),
-                            "effort" | "reasoning_effort" | "reasoningEffort" | "reasoning"
-                        )
-                    })
+                    .find(|control| control::is_effort(&control.id))
                     .map(|control| control_label(control, draft))
             })
             .flatten();
@@ -811,18 +737,13 @@ impl Automations {
                 .text_size(px(11.)),
             );
         }
-        if draft.harness != "fx" {
+        if kind.facts().access_modes {
             controls = controls.child(
                 self.select_control(
                     "automation-access",
                     access.into(),
                     Choice::Access,
-                    options(&[
-                        ("supervised", "Supervised"),
-                        ("auto-accept-edits", "Auto-accept edits"),
-                        ("auto", "Auto"),
-                        ("full-access", "Full access"),
-                    ]),
+                    options(&AccessMode::CHOOSABLE.map(|mode| (mode.id(), mode.label()))),
                     cx,
                 )
                 .h(px(26.))
@@ -1064,7 +985,12 @@ impl Automations {
                     .child(div().w(px(108.)).child("Status"))
                     .child(div().w(px(56.)).text_right().child("Duration")),
             );
-            for (index, run) in self.runs.iter().take(100).enumerate() {
+            for (index, run) in self
+                .runs
+                .iter()
+                .take(automations::MAX_RUNS_PER_AUTOMATION)
+                .enumerate()
+            {
                 let session = run.session_id.clone();
                 let trigger = if run.trigger == "manual" {
                     "Test run".into()
@@ -1076,35 +1002,33 @@ impl Automations {
                 } else {
                     self.editor
                         .as_ref()
-                        .and_then(|e| e.draft.triggers.as_ref())
-                        .and_then(|ts| ts.iter().find(|t| t.kind == "time"))
+                        .and_then(|e| e.draft.triggers.iter().find(|t| t.is_time()))
                         .map(|t| format!("Scheduled · {}", t.label()))
                         .unwrap_or_else(|| "Scheduled".into())
                 };
-                let (label, color, fill): (&str, gpui::Hsla, gpui::Hsla) = match run.status.as_str()
-                {
-                    "succeeded" => (
+                let (label, color, fill): (&str, gpui::Hsla, gpui::Hsla) = match run.status {
+                    RunStatus::Succeeded => (
                         "Succeeded",
-                        rgb(0x34d399).into(),
-                        rgb(0x10b981).alpha(0.12).into(),
+                        rgb(crate::ui::SUCCESS).into(),
+                        crate::ui::success(0.12),
                     ),
-                    "failed" => (
+                    RunStatus::Failed => (
                         "Failed",
                         rgb(0xfb7185).into(),
                         rgb(0xf43f5e).alpha(0.12).into(),
                     ),
-                    "skipped" => (
+                    RunStatus::Skipped => (
                         "Skipped",
-                        rgb(0xfbbf24).into(),
-                        rgb(0xf59e0b).alpha(0.12).into(),
+                        rgb(crate::ui::WARNING).into(),
+                        crate::ui::warning(0.12),
                     ),
-                    "cancelled" => ("Cancelled", content(0.5), content(0.08)),
-                    "running" => (
+                    RunStatus::Cancelled => ("Cancelled", content(0.5), content(0.08)),
+                    RunStatus::Running => (
                         "Running",
                         rgb(0x60a5fa).into(),
                         rgb(0x3b82f6).alpha(0.12).into(),
                     ),
-                    _ => (
+                    RunStatus::Pending => (
                         "Pending",
                         rgb(0x60a5fa).into(),
                         rgb(0x3b82f6).alpha(0.12).into(),
@@ -1147,22 +1071,12 @@ impl Automations {
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(color)
                                     .bg(fill)
-                                    .when(run.status == "running", |d| {
-                                        d.child(crate::pulse::looping(
-                                            SharedString::from(format!(
-                                                "automation-run-spinner-{index}"
-                                            )),
-                                            std::time::Duration::from_secs(1),
+                                    .when(run.status == RunStatus::Running, |d| {
+                                        d.child(crate::ui::live::turning(
+                                            "loader",
+                                            10.,
                                             crate::pulse::Rate::Smooth,
-                                            move |delta| {
-                                                icon("loader", 10.)
-                                                    .text_color(color)
-                                                    .with_transformation(
-                                                        gpui::Transformation::rotate(
-                                                            gpui::percentage(delta),
-                                                        ),
-                                                    )
-                                            },
+                                            color,
                                         ))
                                     })
                                     .child(label),
@@ -1212,10 +1126,7 @@ impl Automations {
             .into_any_element()
     }
 }
-fn control_label(
-    control: &monocode_core::catalog::ModelControl,
-    draft: &AutomationUpsert,
-) -> String {
+fn control_label(control: &monocode_core::catalog::ModelControl, draft: &Automation) -> String {
     let value = control_value(control, draft);
     let label = control
         .choices
@@ -1223,26 +1134,18 @@ fn control_label(
         .find(|(v, _)| v == value)
         .map(|(_, l)| l)
         .unwrap_or(value);
-    match label.as_str() {
-        "low" => "Low".into(),
-        "medium" => "Medium".into(),
-        "high" => "High".into(),
-        "xhigh" => "Extra high".into(),
-        "minimal" => "Minimal".into(),
-        "none" => "None".into(),
-        _ => label.clone(),
-    }
+    control::effort_label(label)
 }
 fn control_value<'a>(
     control: &'a monocode_core::catalog::ModelControl,
-    draft: &'a AutomationUpsert,
+    draft: &'a Automation,
 ) -> &'a String {
-    let aliases: &[&str] = match control.id.as_str() {
-        "reasoningEffort" | "reasoning_effort" | "effort" | "reasoning" => {
-            &["reasoningEffort", "reasoning_effort", "effort", "reasoning"]
-        }
-        "serviceTier" | "service_tier" => &["serviceTier", "service_tier"],
-        _ => &[],
+    let aliases: &[&str] = if control::is_effort(&control.id) {
+        &control::EFFORT_KEYS
+    } else if control::is_service_tier(&control.id) {
+        &control::SERVICE_TIER_KEYS
+    } else {
+        &[]
     };
     aliases
         .iter()
@@ -1250,14 +1153,20 @@ fn control_value<'a>(
         .or_else(|| draft.model_settings.get(&control.id))
         .unwrap_or(&control.current)
 }
-fn set_control_value(draft: &mut AutomationUpsert, key: String, value: String) {
-    let (canonical, aliases): (&str, &[&str]) = match key.as_str() {
-        "reasoningEffort" | "reasoning_effort" | "effort" | "reasoning" => (
-            "reasoningEffort",
-            &["reasoningEffort", "reasoning_effort", "effort", "reasoning"],
-        ),
-        "serviceTier" | "service_tier" => ("serviceTier", &["serviceTier", "service_tier"]),
-        _ => (key.as_str(), &[]),
+fn set_control_value(draft: &mut Automation, key: String, value: String) {
+    let (canonical, aliases): (&str, &[&str]) = if control::is_effort(&key) {
+        (
+            if key == "variant" {
+                "variant"
+            } else {
+                "reasoningEffort"
+            },
+            &control::EFFORT_KEYS,
+        )
+    } else if control::is_service_tier(&key) {
+        (control::SERVICE_TIER, &control::SERVICE_TIER_KEYS)
+    } else {
+        (key.as_str(), &[])
     };
     for alias in aliases {
         draft.model_settings.remove(*alias);
@@ -1312,10 +1221,10 @@ fn at(timestamp: i64) -> String {
         .unwrap_or_else(|| "—".into())
 }
 fn duration(run: &AutomationRun) -> String {
-    let live = matches!(run.status.as_str(), "pending" | "running");
+    let live = !run.status.is_finished();
     let start = run
         .started_at
-        .or_else(|| (run.status != "pending").then_some(run.created_at));
+        .or_else(|| (run.status != RunStatus::Pending).then_some(run.created_at));
     let end = run
         .completed_at
         .or_else(|| (live && start.is_some()).then(|| monocode_core::time::now_ms() as i64));
@@ -1334,5 +1243,81 @@ fn duration(run: &AutomationRun) -> String {
         format!("{}h", minutes / 60)
     } else {
         format!("{}h {}m", minutes / 60, minutes % 60)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use monocode_core::{agent::Effort, catalog::ModelControl};
+
+    fn draft() -> Automation {
+        Automation::new("/work/app".into(), "codex".into(), String::new())
+    }
+    fn control(id: &str, choices: &[&str]) -> ModelControl {
+        ModelControl {
+            id: id.into(),
+            name: id.into(),
+            current: choices[0].into(),
+            choices: choices.iter().map(|c| ((*c).into(), (*c).into())).collect(),
+        }
+    }
+
+    #[test]
+    fn an_effort_reads_the_same_here_as_in_the_composer() {
+        for effort in Effort::ALL {
+            let mut draft = draft();
+            set_control_value(&mut draft, "reasoningEffort".into(), effort.id().into());
+            let shown = control_label(&control("reasoningEffort", &[effort.id()]), &draft);
+            assert_eq!(shown, crate::pickers::effort_name(effort.id()));
+        }
+        let mut draft = draft();
+        set_control_value(&mut draft, "effort".into(), "xhigh".into());
+        assert_eq!(
+            control_label(&control("effort", &["xhigh"]), &draft),
+            "Extra High"
+        );
+    }
+
+    #[test]
+    fn a_variant_effort_is_kept_under_its_own_key_and_replaces_stale_ones() {
+        let mut draft = draft();
+        draft
+            .model_settings
+            .insert("reasoning_effort".into(), "low".into());
+        set_control_value(&mut draft, "variant".into(), "max".into());
+        assert_eq!(
+            draft.model_settings,
+            [("variant".to_owned(), "max".to_owned())].into()
+        );
+        let variant = control("variant", &["low", "max"]);
+        assert_eq!(control_value(&variant, &draft), "max");
+        set_control_value(&mut draft, "effort".into(), "high".into());
+        assert_eq!(
+            draft.model_settings,
+            [("reasoningEffort".to_owned(), "high".to_owned())].into()
+        );
+        assert_eq!(control_value(&variant, &draft), "high");
+    }
+
+    #[test]
+    fn service_tier_spellings_collapse_to_one_key() {
+        let mut draft = draft();
+        draft
+            .model_settings
+            .insert("service_tier".into(), "default".into());
+        set_control_value(&mut draft, "serviceTier".into(), "priority".into());
+        assert_eq!(
+            draft.model_settings,
+            [("serviceTier".to_owned(), "priority".to_owned())].into()
+        );
+    }
+
+    #[test]
+    fn an_access_mode_the_editor_cannot_offer_reads_as_auto() {
+        assert_eq!(access_mode("full-access"), AccessMode::FullAccess);
+        for stored in ["read-only", "", "from-a-newer-build"] {
+            assert_eq!(access_mode(stored), AccessMode::Auto, "{stored:?}");
+        }
     }
 }

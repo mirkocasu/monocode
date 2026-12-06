@@ -1,4 +1,4 @@
-//! ParticleText.tsx: reveal the new title while the previous glyphs drift away.
+//! Reveals the new title while the previous glyphs drift away.
 use gpui::{
     AnyElement, App, Bounds, ContentMask, Element, ElementId, Font, Global, GlobalElementId, Hsla,
     InspectorElementId, LayoutId, Pixels, PlatformTextSystem, RenderGlyphParams, ShapedLine, Size,
@@ -139,7 +139,7 @@ fn fit_text(text: &str, style: &LabelStyle, window: &Window) -> ShapedLine {
 }
 
 /// Rasterization happens once per changed title, never on animation frames.
-/// Composite glyph alpha before sampling the same 1.5 CSS-pixel grid as canvas.
+/// Composite glyph alpha before sampling a 1.5-pixel grid.
 fn sample_text(
     line: &ShapedLine,
     size: Size<Pixels>,
@@ -244,7 +244,7 @@ impl State {
         }
         if changed {
             let previous = std::mem::replace(&mut self.shown, text.to_owned());
-            // A second change restarts from the last target, as shownRef does.
+            // A second change restarts from the last target.
             self.transition = None;
             if !cx.reduce_motion() && bounds.size.width > px(0.) && bounds.size.height > px(0.) {
                 let previous = fit_text(&previous, &style, window);
@@ -293,7 +293,7 @@ impl State {
             }
             if alive {
                 frame.previous = Some((transition.previous.clone(), transition.size, edge));
-                window.request_animation_frame();
+                crate::motion::paint_next_frame(window);
             } else {
                 self.transition = None;
             }
@@ -349,7 +349,14 @@ impl Element for ParticleText {
                 style: style.clone(),
                 transition: None,
             });
-            let frame = state.prepare(&self.text, style, bounds, Instant::now(), window, cx);
+            let frame = state.prepare(
+                &self.text,
+                style,
+                bounds,
+                crate::motion::now(cx),
+                window,
+                cx,
+            );
             (frame, state)
         })
     }
@@ -403,79 +410,77 @@ fn paint_text(
     cx: &mut App,
 ) {
     window.with_content_mask(Some(ContentMask { bounds }), |window| {
-        #[cfg(target_os = "macos")]
-        {
-            let marker = |begin, window: &mut Window| {
-                if let Some((start, end)) = mask {
-                    let scale = window.scale_factor();
-                    window.paint_layer(bounds, |window| {
-                        window.paint_quad(fill(bounds, gpui::black()).border_color(
-                            gpui_apple::metal_renderer::text_reveal_marker(
-                                begin,
-                                start * scale,
-                                end * scale,
-                            ),
-                        ));
-                    });
-                }
-            };
-            marker(true, window);
-            window.paint_layer(bounds, |window| {
-                let _ = line.paint(
-                    bounds.origin,
-                    bounds.size.height,
-                    TextAlign::Left,
-                    None,
-                    window,
-                    cx,
-                );
-            });
-            marker(false, window);
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            // Device-pixel strips retain the soft edge on other renderers,
-            // including inside a glyph (never recolor/re-shape font runs).
-            if let Some((start, end)) = mask {
-                let scale = window.scale_factor();
-                let count = (f32::from(bounds.size.width) * scale).ceil() as usize;
-                for x in 0..count {
-                    let left = x as f32 / scale;
-                    let alpha = ((end - left - 0.5 / scale) / (end - start)).clamp(0., 1.);
-                    if alpha <= 0. {
-                        continue;
-                    }
-                    let strip = Bounds::new(
-                        bounds.origin + point(px(left), px(0.)),
-                        gpui::size(px(1. / scale), bounds.size.height),
-                    );
-                    window.with_content_mask(Some(ContentMask { bounds: strip }), |window| {
-                        gpui::Style {
-                            opacity: Some(alpha),
-                            ..Default::default()
-                        }
-                        .paint(strip, window, cx, |window, cx| {
-                            let _ = line.paint(
-                                bounds.origin,
-                                bounds.size.height,
-                                TextAlign::Left,
-                                None,
-                                window,
-                                cx,
-                            );
-                        });
-                    });
-                }
-            } else {
-                let _ = line.paint(
-                    bounds.origin,
-                    bounds.size.height,
-                    TextAlign::Left,
-                    None,
-                    window,
-                    cx,
-                );
-            }
-        }
+        paint_masked(line, bounds, mask, window, cx)
     });
+}
+
+fn paint_line(line: &ShapedLine, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
+    let _ = line.paint(
+        bounds.origin,
+        bounds.size.height,
+        TextAlign::Left,
+        None,
+        window,
+        cx,
+    );
+}
+
+#[cfg(target_os = "macos")]
+fn paint_masked(
+    line: &ShapedLine,
+    bounds: Bounds<Pixels>,
+    mask: Option<(f32, f32)>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let group = |window: &mut Window| paint_line(line, bounds, window, cx);
+    match mask {
+        Some((start, end)) => {
+            let scale = window.scale_factor();
+            gpui_apple::metal_renderer::Marker::TextReveal {
+                start: start * scale,
+                end: end * scale,
+            }
+            .bracket(bounds, window, group)
+        }
+        None => window.paint_layer(bounds, group),
+    }
+}
+
+/// Device-pixel strips retain the soft edge on other renderers, including
+/// inside a glyph (never recolor/re-shape font runs).
+#[cfg(not(target_os = "macos"))]
+fn paint_masked(
+    line: &ShapedLine,
+    bounds: Bounds<Pixels>,
+    mask: Option<(f32, f32)>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let Some((start, end)) = mask else {
+        paint_line(line, bounds, window, cx);
+        return;
+    };
+    let scale = window.scale_factor();
+    let count = (f32::from(bounds.size.width) * scale).ceil() as usize;
+    for x in 0..count {
+        let left = x as f32 / scale;
+        let alpha = ((end - left - 0.5 / scale) / (end - start)).clamp(0., 1.);
+        if alpha <= 0. {
+            continue;
+        }
+        let strip = Bounds::new(
+            bounds.origin + point(px(left), px(0.)),
+            gpui::size(px(1. / scale), bounds.size.height),
+        );
+        window.with_content_mask(Some(ContentMask { bounds: strip }), |window| {
+            gpui::Style {
+                opacity: Some(alpha),
+                ..Default::default()
+            }
+            .paint(strip, window, cx, |window, cx| {
+                paint_line(line, bounds, window, cx)
+            });
+        });
+    }
 }

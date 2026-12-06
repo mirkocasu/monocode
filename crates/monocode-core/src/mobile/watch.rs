@@ -1,7 +1,7 @@
 //! Watch frames for a phone following a conversation: every turn's ID in
 //! order, plus only the turns that changed since the phone's last frame.
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
+use std::{borrow::Borrow, collections::HashMap, sync::Arc};
 
 /// What the phone last received for a watch, to send only what changed since.
 #[derive(Clone, Debug, Default)]
@@ -9,10 +9,10 @@ pub struct Baseline {
     busy: bool,
     older: bool,
     usage_limit: Value,
-    /// The pending question as last sent, as JSON; "null" for none.
-    question: String,
+    /// The pending question as last sent; Null for none.
+    question: Value,
     order: Vec<String>,
-    turns: HashMap<String, String>,
+    turns: HashMap<String, Arc<Value>>,
 }
 
 /// Paths use JSON array indexes; append offsets count UTF-16 code units.
@@ -71,26 +71,73 @@ pub fn update(
     incremental: bool,
     usage_limit: &Value,
 ) -> Option<(Value, Baseline)> {
-    let asked = question.to_string();
+    update_with(
+        baseline,
+        busy,
+        older,
+        question,
+        turns,
+        incremental,
+        usage_limit,
+        |prev, turn| prev.as_ref() == turn,
+        |turn| Arc::new(turn.clone()),
+    )
+}
+
+/// As [`update`], reusing caller-cached `Arc<Value>` entries for unchanged
+/// turns so steady turns cost an `Arc::ptr_eq` check and no cloning.
+pub fn update_arcs(
+    baseline: Option<&Baseline>,
+    busy: bool,
+    older: bool,
+    question: &Value,
+    turns: &[Arc<Value>],
+    incremental: bool,
+    usage_limit: &Value,
+) -> Option<(Value, Baseline)> {
+    update_with(
+        baseline,
+        busy,
+        older,
+        question,
+        turns,
+        incremental,
+        usage_limit,
+        |prev, turn| Arc::ptr_eq(prev, turn) || prev.as_ref() == turn.as_ref(),
+        Arc::clone,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn update_with<T: Borrow<Value>>(
+    baseline: Option<&Baseline>,
+    busy: bool,
+    older: bool,
+    question: &Value,
+    turns: &[T],
+    incremental: bool,
+    usage_limit: &Value,
+    same_turn: impl Fn(&Arc<Value>, &T) -> bool,
+    into_arc: impl Fn(&T) -> Arc<Value>,
+) -> Option<(Value, Baseline)> {
     let order: Vec<String> = turns
         .iter()
-        .map(|turn| turn["id"].as_str().unwrap_or_default().to_string())
+        .map(|turn| turn.borrow()["id"].as_str().unwrap_or_default().to_string())
         .collect();
-    let serialized: HashMap<String, String> = order
+    let changed: Vec<(&String, &T)> = order
         .iter()
         .zip(turns)
-        .map(|(id, turn)| (id.clone(), turn.to_string()))
-        .collect();
-    let changed: Vec<(&String, &Value)> = order
-        .iter()
-        .zip(turns)
-        .filter(|(id, _)| baseline.and_then(|b| b.turns.get(*id)) != serialized.get(*id))
+        .filter(|(id, turn)| {
+            !baseline
+                .and_then(|b| b.turns.get(*id))
+                .is_some_and(|prev| same_turn(prev, turn))
+        })
         .collect();
     if let Some(baseline) = baseline {
         if baseline.busy == busy
             && baseline.older == older
             && baseline.usage_limit == *usage_limit
-            && baseline.question == asked
+            && baseline.question == *question
             && changed.is_empty()
             && baseline.order == order
         {
@@ -99,31 +146,45 @@ pub fn update(
     }
     let mut patches = Vec::new();
     let mut replaced = Vec::new();
-    for (id, turn) in changed {
+    for &(id, turn) in &changed {
+        let turn = turn.borrow();
         let previous = incremental
             .then(|| baseline.and_then(|b| b.turns.get(id)))
-            .flatten()
-            .and_then(|text| serde_json::from_str::<Value>(text).ok());
+            .flatten();
         let Some(previous) = previous else {
             replaced.push(turn.clone());
             continue;
         };
         let mut edits = Vec::new();
-        edits_between(&previous, turn, &mut Vec::new(), &mut edits);
+        edits_between(previous.as_ref(), turn, &mut Vec::new(), &mut edits);
         let patch = json!({"id": id, "edits": edits});
         // Small replacements are cheaper as a snapshot; long text sends its suffix.
-        if patch.to_string().len() >= serialized[id].len() {
+        let patch_len = serde_json::to_vec(&patch).map_or(usize::MAX, |v| v.len());
+        let full_len = serde_json::to_vec(turn).map_or(usize::MAX, |v| v.len());
+        if patch_len >= full_len {
             replaced.push(turn.clone());
         } else {
             patches.push(patch);
         }
     }
+    let next_turns: HashMap<String, Arc<Value>> = order
+        .iter()
+        .zip(turns)
+        .map(|(id, turn)| {
+            let shared = baseline
+                .and_then(|b| b.turns.get(id))
+                .filter(|prev| same_turn(prev, turn))
+                .map(Arc::clone)
+                .unwrap_or_else(|| into_arc(turn));
+            (id.clone(), shared)
+        })
+        .collect();
     let mut frame = Map::new();
     frame.insert("usageLimit".into(), usage_limit.clone());
     frame.insert("busy".into(), json!(busy));
     frame.insert("older".into(), json!(older));
     frame.insert("order".into(), json!(order));
-    if baseline.is_none_or(|b| b.question != asked) {
+    if baseline.is_none_or(|b| b.question != *question) {
         frame.insert("question".into(), question.clone());
     }
     frame.insert("turns".into(), Value::Array(replaced));
@@ -136,9 +197,9 @@ pub fn update(
             busy,
             older,
             usage_limit: usage_limit.clone(),
-            question: asked,
+            question: question.clone(),
             order,
-            turns: serialized,
+            turns: next_turns,
         },
     ))
 }
@@ -352,5 +413,47 @@ mod tests {
         )
         .unwrap();
         assert!(cleared["usageLimit"].is_null());
+    }
+
+    #[test]
+    fn shared_turn_arcs_skip_unchanged_turns_without_rebuilding_baseline() {
+        let settled = Arc::new(turn("1", "settled"));
+        let live = Arc::new(turn("2", "streaming"));
+        let (_, baseline) = update_arcs(
+            None,
+            true,
+            false,
+            &Value::Null,
+            &[Arc::clone(&settled), Arc::clone(&live)],
+            true,
+            &Value::Null,
+        )
+        .unwrap();
+        assert!(Arc::ptr_eq(&baseline.turns["1"], &settled));
+        let grown = Arc::new(turn("2", "streaming more"));
+        let (frame, next) = update_arcs(
+            Some(&baseline),
+            true,
+            false,
+            &Value::Null,
+            &[Arc::clone(&settled), Arc::clone(&grown)],
+            true,
+            &Value::Null,
+        )
+        .unwrap();
+        assert!(Arc::ptr_eq(&next.turns["1"], &settled));
+        assert!(Arc::ptr_eq(&next.turns["2"], &grown));
+        assert_eq!(frame["turns"].as_array().unwrap().len(), 1);
+        assert_eq!(frame["turns"][0]["id"], "2");
+        assert!(update_arcs(
+            Some(&next),
+            true,
+            false,
+            &Value::Null,
+            &[Arc::clone(&settled), Arc::clone(&grown)],
+            true,
+            &Value::Null,
+        )
+        .is_none());
     }
 }

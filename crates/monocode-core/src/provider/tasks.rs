@@ -3,6 +3,25 @@
 use super::*;
 use crate::tool::tasks::{AgentRun, AgentStep, Panel, TaskList};
 
+/// Whether `value` serializes to at most `limit` bytes, without building the
+/// text and giving up as soon as it is longer.
+fn serializes_within(value: &Value, limit: usize) -> bool {
+    struct Budget(usize);
+    impl Write for Budget {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 = self
+                .0
+                .checked_sub(bytes.len())
+                .ok_or(std::io::ErrorKind::OutOfMemory)?;
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    serde_json::to_writer(Budget(limit), value).is_ok()
+}
+
 #[derive(Default)]
 pub(super) struct Activities {
     main_thread: Option<String>,
@@ -12,26 +31,13 @@ pub(super) struct Activities {
     pub(super) background_calls: std::collections::HashSet<String>,
     pub(super) claude_background: HashMap<String, String>,
     pub(super) claude_pending: std::collections::HashSet<String>,
-    /// Every running Claude task in start order, as claude.ts's backgroundTasks.
+    /// Every running Claude task in start order.
     pub(super) claude_tasks: Vec<BackgroundTask>,
     /// What the UI was last told the yielded turn is waiting on.
     pub(super) published: Vec<BackgroundTask>,
 }
 fn text(value: &Value) -> Option<&str> {
     value.as_str().filter(|s| !s.trim().is_empty())
-}
-fn state(status: &str) -> Option<ToolState> {
-    match status.to_lowercase().as_str() {
-        "completed" | "complete" | "done" | "finished" | "closed" | "stopped" => {
-            Some(ToolState::Completed)
-        }
-        "failed" | "error" | "errored" | "notfound" | "not_found" => Some(ToolState::Failed),
-        "interrupted" | "cancelled" | "canceled" | "killed" | "aborted" => {
-            Some(ToolState::Cancelled)
-        }
-        "running" | "inprogress" | "in_progress" | "pending" => Some(ToolState::Running),
-        _ => None,
-    }
 }
 impl Protocol {
     pub(super) fn activity(&mut self, value: &Value, events: &mut Vec<Event>) -> bool {
@@ -93,7 +99,7 @@ impl Protocol {
                         | "turn/aborted"
                         | "thread/started"
                 ) && self.activities.pending.len() < 64
-                    && value.to_string().len() <= 16 * 1024
+                    && serializes_within(value, 16 * 1024)
                 {
                     self.activities.pending.push(value.clone());
                 }
@@ -114,7 +120,7 @@ impl Protocol {
             let Some(list) = TaskList::from_value(p) else {
                 return true;
             };
-            let Some(turn) = text(&p["turnId"]).or(self.active_turn.as_deref()) else {
+            let Some(turn) = text(&p["turnId"]).or(self.codex.active_turn.as_deref()) else {
                 return true;
             };
             let id = format!("plan:{turn}");
@@ -213,14 +219,13 @@ impl Protocol {
                     text(&item["error"]["message"]).or_else(|| text(&item["message"]))
                 {
                     tool.output = message.into();
-                    tool.bound_output();
                 }
             }
             events.push(Event::Tool(tool.clone()));
         }
         if let Some(states) = states {
             for (thread, reported) in states {
-                if let Some(status) = reported["status"].as_str().and_then(state) {
+                if let Some(status) = reported["status"].as_str().and_then(ToolState::from_status) {
                     self.settle_child(thread, status, text(&reported["message"]), events);
                 }
             }
@@ -306,7 +311,7 @@ impl Protocol {
                 text(&params["threadId"]).or_else(|| text(&params["thread_id"])),
                 params["turn"]["status"]
                     .as_str()
-                    .and_then(state)
+                    .and_then(ToolState::from_status)
                     .or_else(|| (method == "turn/aborted").then_some(ToolState::Cancelled)),
             ) {
                 self.settle_child(
@@ -368,7 +373,6 @@ impl Protocol {
         }
         if let Some(message) = message {
             tool.output = message.into();
-            tool.bound_output();
         }
         events.push(Event::Tool(tool.clone()));
     }
@@ -453,7 +457,7 @@ impl Protocol {
                             ToolState::Completed
                         });
                         step.detail = text_content(&block["content"]);
-                        crate::tool::tasks::bound(&mut step.detail, 16 * 1024);
+                        step.bound();
                         events.push(Event::Tool(tool.clone()));
                     }
                 }
@@ -495,10 +499,10 @@ impl Protocol {
                 if subtype == "task_notification" {
                     let background = self.activities.claude_background.remove(id).is_some();
                     self.activities.claude_pending.remove(id);
-                    if background && self.claude_result_seen {
-                        // Claude may wake itself after a background result. The
-                        // desktop adapter leaves a 15s window for that follow-up.
-                        self.claude_resume_at = Some(Instant::now() + Duration::from_secs(15));
+                    if background && self.claude.result_seen {
+                        // Claude may wake itself after a background result; wait
+                        // out the self-wake window for that follow-up.
+                        self.claude.resume_at = Some(Instant::now() + deadlines::CLAUDE_SELF_WAKE);
                     }
                 }
             }
@@ -526,13 +530,14 @@ impl Protocol {
                     } else if patch["is_backgrounded"] == false || subtype == "task_notification" {
                         self.activities.background_calls.remove(&tool.id);
                     }
-                    if let Some(status) = patch["status"].as_str().and_then(state) {
+                    if let Some(status) = patch["status"].as_str().and_then(ToolState::from_status)
+                    {
                         tool.state = status;
                     } else if subtype == "task_started" {
                         tool.state = ToolState::Running;
                     }
                     if let Some(run) = tool.agent_mut() {
-                        // Match React: keep the run's name once its trail starts.
+                        // Keep the run's name once its trail starts.
                         if run.steps.is_empty() {
                             if let Some(description) = text(&patch["description"]) {
                                 run.brief = description.into();
@@ -556,11 +561,9 @@ impl Protocol {
                     if subtype == "task_notification" {
                         if let Some(summary) = text(&value["summary"]) {
                             tool.output = summary.into();
-                            tool.bound_output();
                         }
                     } else if let Some(error) = text(&patch["error"]) {
                         tool.output = error.into();
-                        tool.bound_output();
                     }
                     events.push(Event::Tool(tool.clone()));
                 }
@@ -569,9 +572,8 @@ impl Protocol {
         }
         false
     }
-    /// Mirrors claude.ts's backgroundTasks: a task runs from task_started
-    /// until a terminal update, its notification, or a background_tasks_changed
-    /// list that no longer has it.
+    /// A task runs from task_started until a terminal update, its
+    /// notification, or a background_tasks_changed list that no longer has it.
     fn track_claude_task(&mut self, id: &str, subtype: &str, value: &Value, patch: &Value) {
         let tasks = &mut self.activities.claude_tasks;
         match subtype {
@@ -646,7 +648,7 @@ impl Protocol {
     /// Once Claude has yielded, tell the UI which tasks the turn still waits
     /// on, and clear the list when Claude picks the thread back up.
     pub(super) fn sync_background(&mut self, events: &mut Vec<Event>) {
-        let waiting = if self.claude_result_seen && !self.done {
+        let waiting = if self.claude.result_seen && !self.done {
             self.activities.claude_tasks.clone()
         } else {
             Vec::new()
@@ -699,8 +701,20 @@ fn text_content(value: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_frame_is_measured_against_its_limit_without_being_serialized_whole() {
+        let frame = json!({"text":"x".repeat(100)});
+        let size = frame.to_string().len();
+        assert!(serializes_within(&frame, size));
+        assert!(!serializes_within(&frame, size - 1));
+        assert!(!serializes_within(
+            &json!({"text":"x".repeat(1 << 20)}),
+            1024
+        ));
+    }
     fn protocol(kind: Kind) -> Protocol {
         Protocol::new(Request {
+            owner: None,
             kind,
             binary: "unused".into(),
             cwd: "/tmp".into(),
@@ -708,6 +722,7 @@ mod tests {
             provider_id: None,
             model: None,
             settings: Default::default(),
+            turn: Default::default(),
         })
     }
     fn tool(events: &[Event]) -> &ToolCall {
@@ -727,7 +742,7 @@ mod tests {
         p.frame(json!({"method":"item/completed","params":{"threadId":"main","item":{"id":"spawn-id","type":"collabAgentToolCall","tool":"spawnAgent","status":"completed","receiverThreadIds":["child"],"prompt":"Audit correctness","model":"child-model"}}}), &mut Vec::new()).unwrap();
     }
     #[test]
-    fn codex_path_titles_match_tauri_for_both_item_formats() {
+    fn codex_path_titles_name_the_agent_for_both_item_formats() {
         for kind in ["collabAgentToolCall", "subAgentActivity"] {
             for (key, path, expected) in [
                 ("agentPath", "/root/explore-auth", "Explore Auth subagent"),
@@ -782,12 +797,6 @@ mod tests {
                 };
                 assert_eq!(run.display_name(), expected);
                 assert_eq!(run.steps.len(), 1);
-                // Desktop persistence carries the same label back to native.
-                let restored = crate::tool::tasks::from_desktop(&json!({
-                    "role":"tool", "agentRun":crate::tool::tasks::desktop_agent(&run)
-                }))
-                .unwrap();
-                assert_eq!(restored, Panel::Agent(run));
             }
         }
     }
@@ -816,7 +825,7 @@ mod tests {
         let mut p = protocol(Kind::Codex);
         spawn(&mut p);
         assert_eq!(p.tools["spawn-id"].state, ToolState::Running);
-        p.active_turn = Some("parent-turn".into());
+        p.codex.active_turn = Some("parent-turn".into());
         let child = p.frame(json!({"method":"item/completed","params":{"threadId":"child","item":{"id":"child-answer","type":"agentMessage","text":"Only the child said this"}}}), &mut Vec::new()).unwrap();
         assert_eq!(child.len(), 1);
         assert_eq!(tool(&child).id, "spawn-id");
@@ -830,7 +839,7 @@ mod tests {
         assert_eq!(run.steps[0].text, "Only the child said this");
         let completed = p.frame(json!({"method":"turn/completed","params":{"threadId":"child","turn":{"id":"child-turn","status":"completed"}}}), &mut Vec::new()).unwrap();
         assert_eq!(tool(&completed).state, ToolState::Completed);
-        assert_eq!(p.active_turn.as_deref(), Some("parent-turn"));
+        assert_eq!(p.codex.active_turn.as_deref(), Some("parent-turn"));
         assert!(!p.done);
         let settled = p.frame(json!({"method":"item/completed","params":{"threadId":"main","item":{"id":"wait-id","type":"collabAgentToolCall","tool":"wait","agentsStates":{"child":{"status":"failed","message":"Provider failure"}}}}}), &mut Vec::new()).unwrap();
         assert_eq!(tool(&settled).id, "spawn-id");
@@ -841,7 +850,11 @@ mod tests {
     #[test]
     fn codex_early_child_snapshots_replay_and_do_not_finish_main_turn() {
         let mut p = protocol(Kind::Codex);
-        p.activities.main_thread = Some("main".into());
+        p.frame(
+            json!({"id":2,"result":{"thread":{"id":"main"}}}),
+            &mut Vec::new(),
+        )
+        .unwrap();
         let events = p.frame(json!({"method":"item/completed","params":{"threadId":"child","item":{"id":"early","type":"agentMessage","text":"Early snapshot"}}}), &mut Vec::new()).unwrap();
         assert!(events.is_empty());
         spawn(&mut p);

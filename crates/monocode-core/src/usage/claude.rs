@@ -1,34 +1,36 @@
-use super::{now_ms, parse_claude, FetchError, Snapshot};
+use super::{parse_claude, FetchError, Snapshot};
 use serde_json::Value;
 use std::{io::Read, path::PathBuf, time::Duration};
 
+/// Anthropic's subscription usage endpoint for an OAuth sign-in, which Pi's
+/// Claude sign-ins use too.
+pub(super) const USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
+pub(super) const USAGE_BETA: &str = "oauth-2025-04-20";
+
 pub(super) fn fetch_for(profile: &crate::accounts::Profile) -> Result<Snapshot, FetchError> {
-    let config = profile
-        .directory(crate::provider::Kind::Claude)
-        .map_err(FetchError::failed)?
-        .or_else(config_dir);
+    let config = profile.claude_config_dir().map_err(FetchError::failed)?;
     let credentials = credentials(config).ok_or_else(|| {
-        FetchError::unavailable("Sign in with claude auth login, then refresh usage.")
+        FetchError::not_signed_in("Sign in with claude auth login, then refresh usage.")
     })?;
     let oauth = credentials.get("claudeAiOauth").unwrap_or(&credentials);
     let token = oauth["accessToken"]
         .as_str()
         .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| FetchError::unavailable("Claude is not signed in."))?;
+        .ok_or_else(|| FetchError::not_signed_in("Claude is not signed in."))?;
     let expiry = oauth["expiresAt"]
         .as_i64()
         .or_else(|| oauth["expiresAt"].as_str()?.parse::<i64>().ok());
     // The CLI owns its rotating refresh token. Never refresh or write it here.
     let expired = || expired_error(oauth);
-    if expiry.is_some_and(|at| at <= now_ms()) {
+    if expiry.is_some_and(|at| at <= crate::time::now_ms() as i64) {
         return Err(expired());
     }
     let response = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(10))
         .build()
-        .get("https://api.anthropic.com/api/oauth/usage")
+        .get(USAGE_URL)
         .set("Authorization", &format!("Bearer {token}"))
-        .set("anthropic-beta", "oauth-2025-04-20")
+        .set("anthropic-beta", USAGE_BETA)
         .set("User-Agent", "claude-code/2.1.0")
         .call()
         .map_err(|error| match error {
@@ -62,15 +64,10 @@ fn expired_error(oauth: &Value) -> FetchError {
     {
         FetchError::failed("Claude usage updates after your next Claude message.")
     } else {
-        FetchError::unavailable("Claude sign-in expired. Run claude auth login, then refresh.")
+        FetchError::not_signed_in("Claude sign-in expired. Run claude auth login, then refresh.")
     }
 }
 
-fn config_dir() -> Option<PathBuf> {
-    std::env::var_os("CLAUDE_CONFIG_DIR")
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-}
 fn credentials(config: Option<PathBuf>) -> Option<Value> {
     // On macOS the CLI keeps its login in Keychain only. An item that is there
     // but blank (the CLI clears it when a refresh fails) means signed out; an
@@ -78,15 +75,11 @@ fn credentials(config: Option<PathBuf>) -> Option<Value> {
     // promise a renewal with a long-dead refresh token and hide Sign in.
     #[cfg(target_os = "macos")]
     {
-        if let Some(raw) = keychain(config.as_deref()) {
+        if let Some(raw) = crate::accounts::claude_keychain::read(config.as_deref()) {
             return credential_blob(&raw);
         }
     }
-    let dir = config.or_else(|| {
-        std::env::var_os("HOME")
-            .or_else(|| std::env::var_os("USERPROFILE"))
-            .map(|home| PathBuf::from(home).join(".claude"))
-    })?;
+    let dir = config.or_else(|| crate::util::env::home().map(|home| home.join(".claude")))?;
     let raw = std::fs::read_to_string(dir.join(".credentials.json")).ok()?;
     credential_blob(&raw)
 }
@@ -96,103 +89,6 @@ fn credential_blob(raw: &str) -> Option<Value> {
         .as_str()
         .filter(|s| !s.trim().is_empty())?;
     Some(value)
-}
-
-#[cfg(target_os = "macos")]
-pub(crate) fn delete_keychain(config: &std::path::Path) -> Result<(), String> {
-    use crate::process;
-    use std::{
-        process::{Command, Stdio},
-        time::Instant,
-    };
-    let service = keychain_service(Some(config));
-    let mut command = Command::new("/usr/bin/security");
-    command
-        .args(["delete-generic-password", "-s", &service])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    process::isolate(&mut command);
-    let mut child = command.spawn().map_err(|e| e.to_string())?;
-    let _registration = process::register(child.id());
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let result = loop {
-        match child.try_wait() {
-            Ok(Some(status)) if status.success() || status.code() == Some(44) => break Ok(()),
-            Ok(Some(_)) => {
-                break Err("Could not remove the account's Claude Keychain credentials".into());
-            }
-            Err(e) => break Err(e.to_string()),
-            Ok(None) if Instant::now() >= deadline => {
-                break Err("Removing Claude credentials timed out".into());
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-        }
-    };
-    process::terminate(&mut child);
-    result
-}
-
-#[cfg(target_os = "macos")]
-fn keychain_service(config: Option<&std::path::Path>) -> String {
-    use sha2::{Digest, Sha256};
-    use unicode_normalization::UnicodeNormalization;
-    config
-        .map(|dir| {
-            let selector: String = dir.to_string_lossy().nfc().collect();
-            let digest = format!("{:x}", Sha256::digest(selector.as_bytes()));
-            format!("Claude Code-credentials-{}", &digest[..8])
-        })
-        .unwrap_or_else(|| "Claude Code-credentials".into())
-}
-
-#[cfg(target_os = "macos")]
-/// The raw Keychain secret, or None when there is no item (or it cannot be read).
-fn keychain(config: Option<&std::path::Path>) -> Option<String> {
-    use crate::process;
-    use std::{
-        process::{Command, Stdio},
-        sync::mpsc,
-        thread,
-        time::Instant,
-    };
-
-    let service = keychain_service(config);
-    let mut command = Command::new("/usr/bin/security");
-    command
-        .args(["find-generic-password", "-s", &service, "-w"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    process::isolate(&mut command);
-    let mut child = command.spawn().ok()?;
-    let _registration = process::register(child.id());
-    let output = child.stdout.take()?;
-    // Drain concurrently: waiting before reading can fill the pipe and hang.
-    let (tx, rx) = mpsc::sync_channel(1);
-    let reader = thread::spawn(move || {
-        let mut body = String::new();
-        let result = output.take(1024 * 1024).read_to_string(&mut body);
-        let _ = tx.send(result.ok().map(|_| body));
-    });
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let result = loop {
-        match child.try_wait() {
-            Ok(Some(status)) if status.success() => {
-                break rx
-                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                    .ok()
-                    .flatten();
-            }
-            Ok(Some(_)) | Err(_) => break None,
-            Ok(None) if Instant::now() >= deadline => break None,
-            Ok(None) => thread::sleep(Duration::from_millis(20)),
-        }
-    };
-    process::terminate(&mut child);
-    drop(rx);
-    let _ = reader.join();
-    result
 }
 
 #[cfg(test)]

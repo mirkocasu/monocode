@@ -1320,6 +1320,36 @@ impl App {
         self.refresh_windows();
     }
 
+    /// Drop the sprites no frame drew in the last `idle_frames` frames from
+    /// every window's atlas, and redraw so no cached scene points at one. A
+    /// window mid-update is skipped. Returns how many sprites went.
+    pub fn evict_idle_sprites(&mut self, idle_frames: u64) -> usize {
+        let evicted: usize = self
+            .windows
+            .values_mut()
+            .flatten()
+            .map(|window| window.sprite_atlas.evict_idle(idle_frames))
+            .sum();
+        if evicted > 0 {
+            self.refresh_windows();
+        }
+        evicted
+    }
+
+    /// Frames drawn and texture bytes held, summed over every window's atlas.
+    pub fn sprite_atlas_usage(&self) -> crate::AtlasUsage {
+        self.windows
+            .values()
+            .flatten()
+            .fold(crate::AtlasUsage::default(), |total, window| {
+                let usage = window.sprite_atlas.usage();
+                crate::AtlasUsage {
+                    frames: total.frames + usage.frames,
+                    bytes: total.bytes + usage.bytes,
+                }
+            })
+    }
+
     #[inline(always)]
     pub(crate) fn update<R>(&mut self, update: impl FnOnce(&mut Self) -> R) -> R {
         self.start_update();
@@ -3078,6 +3108,24 @@ impl App {
     /// such as an animation step. See [`Window::view_layout_dirty`].
     pub fn notify_paint(&mut self, entity_id: EntityId) {
         self.notify_windows(entity_id, false);
+    }
+
+    /// Runs the live paint of `entity_id`'s view again on the next frame,
+    /// without rendering it or any view around it, and without notifying its
+    /// observers. See [`Window::paint_live`].
+    pub fn notify_live(&mut self, entity_id: EntityId) {
+        let Some(window_invalidators) = self.window_invalidators_by_entity.get(&entity_id) else {
+            return;
+        };
+        for (window_id, invalidator) in window_invalidators {
+            if self
+                .tracked_entities
+                .get(window_id)
+                .is_some_and(|set| set.contains(&entity_id))
+            {
+                invalidator.invalidate_view_live(entity_id);
+            }
+        }
     }
 
     fn notify_windows(&mut self, entity_id: EntityId, layout: bool) {

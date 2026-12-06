@@ -11,20 +11,19 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS contributions(
   CREATE INDEX IF NOT EXISTS contributions_by_session ON contributions(session_id, at);";
 
 impl Store {
-    fn contributions_db(&self) -> Result<Option<&Connection>, String> {
-        let Some(conn) = self.native_db() else {
-            return Ok(None);
-        };
-        conn.execute_batch(SCHEMA).map_err(|e| e.to_string())?;
-        Ok(Some(conn))
+    fn contributions_db(&self) -> Result<&Connection, String> {
+        let conn = self.native_db();
+        self.ensure_once("contributions", || {
+            conn.execute_batch(SCHEMA).map_err(|e| e.to_string())
+        })?;
+        Ok(conn)
     }
 
     /// Records a contribution unless its commit or pull request already is.
     /// An amended commit takes over the session's latest commit instead.
     pub fn record_contribution(&self, item: &Contribution, amend: bool) -> Result<(), String> {
-        let Some(conn) = self.contributions_db()? else {
-            return Ok(());
-        };
+        self.writer()?;
+        let conn = self.contributions_db()?;
         if amend {
             let replaced = conn
                 .execute(
@@ -68,21 +67,6 @@ impl Store {
                 .join(" OR ")
         };
         let mut values: Vec<&dyn rusqlite::ToSql> = Vec::new();
-        if self.shared.is_none() {
-            values.push(&session);
-            values.extend(needles.iter().map(|n| n as &dyn rusqlite::ToSql));
-            return self
-                .conn
-                .query_row(
-                    &format!(
-                        "SELECT EXISTS(SELECT 1 FROM native_rows WHERE session_id=?1 AND role='tool' AND ({}))",
-                        any("body")
-                    ),
-                    values.as_slice(),
-                    |r| r.get(0),
-                )
-                .map_err(|e| e.to_string());
-        }
         let original = self.persisted_session_id(session)?;
         values.push(&original);
         values.extend(needles.iter().map(|n| n as &dyn rusqlite::ToSql));
@@ -101,15 +85,7 @@ impl Store {
             return Ok(true);
         }
         // Long Mono conversations keep older history block by block.
-        let paged: bool = self
-            .conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='mono_blocks')",
-                [],
-                |r| r.get(0),
-            )
-            .map_err(|e| e.to_string())?;
-        if !paged {
+        if !self.has_table("mono_blocks")? {
             return Ok(false);
         }
         self.conn
@@ -126,12 +102,10 @@ impl Store {
 
     /// The contributions these sessions made since `since` (Unix ms), oldest first.
     pub fn contributions(&self, sessions: &[i64], since: u64) -> Result<Vec<Contribution>, String> {
-        let Some(conn) = self.contributions_db()? else {
-            return Ok(Vec::new());
-        };
         if sessions.is_empty() {
             return Ok(Vec::new());
         }
+        let conn = self.contributions_db()?;
         let ids = sessions
             .iter()
             .map(i64::to_string)
@@ -177,6 +151,7 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transcript::Role;
 
     fn item(session: i64, kind: Kind, reference: &str, at: u64) -> Contribution {
         Contribution {
@@ -192,9 +167,9 @@ mod tests {
     #[test]
     fn sessions_are_searched_for_commands_without_loading_them() {
         let dir = tempfile::tempdir().unwrap();
-        let shared = Store::open_monocode(&dir.path().join("monocode.db")).unwrap();
-        let legacy = Store::open(std::path::Path::new(":memory:")).unwrap();
-        for mut store in [shared, legacy] {
+        let on_disk = Store::open(&dir.path().join("monocode.db")).unwrap();
+        let in_memory = Store::open(std::path::Path::new(":memory:")).unwrap();
+        for store in [on_disk, in_memory] {
             let id = store.create("codex", "/tmp").unwrap().id;
             let mut tool = crate::tool::ToolCall::new("t", "Bash");
             tool.input = serde_json::json!({"command": "git commit -m x"}).to_string();
@@ -205,16 +180,18 @@ mod tests {
                     0,
                     &[
                         crate::transcript::Row {
-                            role: "user".into(),
+                            role: Role::User,
                             text: "Commit it".into(),
                             first: true,
                             sent_at: None,
+                            action: None,
                         },
                         crate::transcript::Row {
-                            role: "tool".into(),
+                            role: Role::Tool,
                             text: serde_json::to_string(&tool).unwrap(),
                             first: true,
                             sent_at: None,
+                            action: None,
                         },
                     ],
                 )
@@ -229,7 +206,7 @@ mod tests {
     #[test]
     fn contributions_record_once_and_amends_replace_the_latest_commit() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open_monocode(&dir.path().join("monocode.db")).unwrap();
+        let store = Store::open(&dir.path().join("monocode.db")).unwrap();
         store
             .record_contribution(&item(1, Kind::Commit, "aaa", 10), false)
             .unwrap();

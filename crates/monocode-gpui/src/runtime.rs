@@ -1,11 +1,17 @@
-use monocode_core::agent::{Approval, Control, Settings};
+use crate::store::{Database, locked};
+use monocode_core::agent::{Control, Landing, Settings, TurnRequest};
+#[cfg(test)]
+use monocode_core::store::Store;
+use monocode_core::transcript::{
+    Role as RowRole, edited_paths, message_text, set_tool_call, tool_call, turn_key,
+};
 use monocode_core::{
     provider::{self, Event, Kind, Request},
-    store::{Session, Store},
+    store::Session,
     transcript::{Row, Transcript},
 };
 use std::sync::{
-    Arc, Mutex,
+    Arc,
     atomic::{AtomicBool, Ordering},
 };
 use std::time::Duration;
@@ -15,94 +21,78 @@ mod follow_up_tests;
 mod handoff;
 #[cfg(all(test, unix))]
 mod handoff_tests;
+#[cfg(all(test, unix))]
+mod mock_provider;
 mod persistence;
 pub(crate) mod remote;
+mod update;
 mod visual_discovery;
 #[cfg(all(test, unix))]
 mod visual_tests;
 use persistence::PendingSave;
-pub(crate) type Database = Arc<Mutex<Store>>;
+pub(crate) use update::{End, Update, coalesce};
+
+/// Runs a turn's worker, which blocks for the whole turn, on a thread of its
+/// own: a fixed-size background pool would otherwise starve behind long turns.
+/// Without the live services the test executor runs it deterministically.
+pub(crate) fn spawn_worker(cx: &gpui::App, work: impl FnOnce() + Send + 'static) {
+    if crate::outside::live(cx) {
+        std::thread::Builder::new()
+            .name("monocode-turn".into())
+            .spawn(work)
+            .expect("the turn worker thread starts");
+    } else {
+        cx.background_executor()
+            .spawn(async move { work() })
+            .detach();
+    }
+}
 struct TurnInput {
     summary: Session,
     prompt: String,
     settings: Settings,
+    launch: TurnRequest,
 }
-pub(crate) struct Update {
-    pub(crate) worktree_cwd: Option<String>,
-    pub(crate) commands: Option<Vec<provider::NativeCommand>>,
-    pub(crate) provider_turn_id: Option<String>,
-    pub(crate) turn_ready: bool,
-    pub(crate) follow_up_delivered: Vec<String>,
-    pub(crate) follow_up_errors: Vec<(String, String)>,
-    pub(crate) delivered: Option<String>,
-    pub(crate) start: usize,
-    pub(crate) rows: Vec<Row>,
-    pub(crate) provider_id: Option<String>,
-    pub(crate) model: Option<String>,
-    pub(crate) config_model: Option<String>,
-    pub(crate) config_settings: Option<std::collections::HashMap<String, String>>,
-    /// A title the host changed since the last update; never written back.
-    pub(crate) title: Option<String>,
-    pub(crate) context: Option<monocode_core::context::Usage>,
-    pub(crate) metrics: Option<monocode_core::agent::TurnMetrics>,
-    pub(crate) usage_limit: Option<monocode_core::usage::Limit>,
-    /// The tasks a yielded turn still waits on, when that changed.
-    pub(crate) background: Option<Vec<provider::BackgroundTask>>,
-    pub(crate) approvals: Vec<Approval>,
-    pub(crate) approvals_resolved: Vec<String>,
-    pub(crate) questions: Vec<monocode_core::agent::Question>,
-    pub(crate) questions_resolved: Vec<String>,
-    pub(crate) handoff: Option<Option<monocode_core::agent::Handoff>>,
-    pub(crate) status: String,
-    pub(crate) finished: bool,
-}
+/// What `publish` fails with when the conversation's window is gone.
+pub(crate) const WINDOW_CLOSED: &str = "Window closed";
 fn publish(
     tx: &async_channel::Sender<Update>,
     cancel: &AtomicBool,
-    mut update: Update,
+    update: Update,
 ) -> Result<(), String> {
-    loop {
-        if cancel.load(Ordering::Relaxed) {
-            return Err("Stopped".into());
-        }
-        match tx.try_send(update) {
-            Ok(()) => return Ok(()),
-            Err(async_channel::TrySendError::Closed(_)) => return Err("Window closed".into()),
-            Err(async_channel::TrySendError::Full(value)) => update = value,
-        }
-        std::thread::sleep(Duration::from_millis(4));
+    if cancel.load(Ordering::Relaxed) {
+        return Err(provider::STOPPED.into());
     }
-}
-pub(crate) fn locked(store: &Database) -> Result<std::sync::MutexGuard<'_, Store>, String> {
-    store
-        .lock()
-        .map_err(|_| "Native session store unavailable".into())
+    tx.send_blocking(update).map_err(|_| WINDOW_CLOSED.into())
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Mirrors the turn worker inputs: the turn, its channels and its stores"
+)]
 pub(crate) fn run_turn(
     summary: Session,
     prompt: String,
     settings: Settings,
+    launch: TurnRequest,
     controls: std::sync::mpsc::Receiver<Control>,
     store: Database,
     cancel: Arc<AtomicBool>,
     tx: async_channel::Sender<Update>,
+    resolve_binary: impl Fn(Kind) -> Option<std::path::PathBuf>,
 ) {
-    if summary.cwd.starts_with("remote://") {
-        remote::run(summary, prompt, settings, controls, store, cancel, tx);
-        return;
-    }
     run_turn_using(
         TurnInput {
             summary,
             prompt,
             settings,
+            launch,
         },
         controls,
         store,
         cancel,
         tx,
-        provider::resolve,
+        resolve_binary,
     );
 }
 
@@ -112,12 +102,13 @@ fn run_turn_using(
     store: Database,
     cancel: Arc<AtomicBool>,
     tx: async_channel::Sender<Update>,
-    resolve_binary: impl FnOnce(Kind) -> Option<std::path::PathBuf>,
+    resolve_binary: impl Fn(Kind) -> Option<std::path::PathBuf>,
 ) {
     let TurnInput {
         summary,
         prompt,
         mut settings,
+        mut launch,
     } = input;
     if settings.account.root.is_none() && settings.account.id != monocode_core::accounts::DEFAULT {
         settings.account.root = locked(&store)
@@ -128,10 +119,7 @@ fn run_turn_using(
     let user_request = prompt.clone();
     let mut transcript = Transcript::default();
     let mut history_loaded = false;
-    let shared = locked(&store)
-        .map(|s| s.uses_monocode_schema())
-        .unwrap_or(false);
-    let mut pending = PendingSave::new(shared, std::time::Instant::now());
+    let mut pending = PendingSave::new(std::time::Instant::now());
     pending.own_context(&summary.provider, &source_account);
     let mut initial_delivery = None;
     let mut accepted_messages = Vec::new();
@@ -166,7 +154,7 @@ fn run_turn_using(
                 "This provider account was removed. Choose another account to continue.".into(),
             );
         }
-        transcript = locked(&store)?.load(summary.id)?;
+        transcript = store.remote().load(summary.id)?;
         history_loaded = true;
         turn_start = transcript.rows.len();
         settings.operator_enabled |= settings.operator;
@@ -176,39 +164,24 @@ fn run_turn_using(
         persisted.plan = false;
         persisted.operator = false;
         persisted.orchestrator = false;
-        let start = transcript.begin(if settings.internal_message {
-            "mono-system"
-        } else {
-            "user"
-        });
-        if let Some(at) = settings
-            .turn_model
-            .as_ref()
-            .and_then(|turn| turn.started_at)
-        {
-            transcript.rows[start].sent_at = Some(at);
-        }
-        if settings.mono.is_some()
-            && let Some(at) = settings.mono_sent_at
-        {
-            transcript.rows[start].sent_at = Some(at);
-        }
+        let start = launch.begin_prompt(&mut transcript, &prompt);
         let started_at = transcript.rows[start].sent_at;
-        transcript.append(&prompt);
-        transcript.attach_files(&settings.attachments);
+        transcript.attach_files(&launch.attachments);
         // Show the working receipt while connecting, before the first token.
-        transcript.begin("assistant");
+        transcript.begin(RowRole::Assistant);
         // Keep the already painted prompt in the failure replay even if saving
         // the turn's configuration fails before its first transcript write.
         locked(&store)?.configure_agent(summary.id, &summary.provider, &persisted)?;
-        locked(&store)?.write_rows_with_message(
-            summary.id,
-            start,
-            &transcript.rows[start..],
-            settings.mono_message_id.as_deref(),
-        )?;
+        {
+            let rows = &transcript.rows[start..];
+            let store = locked(&store)?;
+            match launch.mono_message_id.as_deref() {
+                Some(message) => store.deliver_follow_up(summary.id, start, rows, message)?,
+                None => store.write_rows(summary.id, start, rows)?,
+            }
+        }
         let mut info =
-            settings
+            launch
                 .turn_model
                 .clone()
                 .unwrap_or_else(|| monocode_core::agent::TurnInfo {
@@ -218,51 +191,27 @@ fn run_turn_using(
                 });
         info.started_at = info.started_at.or(started_at);
         // The receipt's key follows all continuation rows of the prompt.
-        let turn = transcript
-            .rows
-            .iter()
-            .rposition(Row::is_prompt)
-            .map_or(0, |at| at + 1);
+        let turn = turn_key(&transcript.rows);
         persistence::save_turn_receipt(&store, summary.id, turn, info.clone())?;
         turn_receipt = Some((turn, info));
-        initial_delivery = settings.mono_message_id.clone();
+        initial_delivery = launch.mono_message_id.clone();
         let creating_worktree = settings.new_worktree && settings.worktree_cwd.is_none();
         publish(
             &tx,
             &cancel,
             Update {
-                worktree_cwd: None,
-                commands: None,
-                provider_turn_id: None,
-                turn_ready: false,
-                follow_up_delivered: Vec::new(),
-                follow_up_errors: Vec::new(),
-                delivered: settings.mono_message_id.clone(),
-                start,
-                rows: transcript.rows[start..].to_vec(),
-                provider_id: None,
-                model: None,
-                config_model: None,
-                config_settings: None,
-                title: None,
-                context: None,
-                metrics: None,
-                usage_limit: None,
-                background: None,
-                approvals: Vec::new(),
-                approvals_resolved: Vec::new(),
-                questions: Vec::new(),
-                questions_resolved: Vec::new(),
-                handoff: None,
-                status: if creating_worktree {
-                    "Creating worktree…"
-                } else if settings.pending_provider_switch.is_some() {
-                    "Preparing handoff…"
-                } else {
-                    "Connecting…"
-                }
-                .into(),
-                finished: false,
+                delivered: launch.mono_message_id.clone(),
+                ..Update::rows(
+                    start,
+                    &transcript.rows[start..],
+                    if creating_worktree {
+                        "Creating worktree…"
+                    } else if settings.pending_provider_switch.is_some() {
+                        "Preparing handoff…"
+                    } else {
+                        "Connecting…"
+                    },
+                )
             },
         )?;
         if creating_worktree {
@@ -287,30 +236,7 @@ fn run_turn_using(
                 &cancel,
                 Update {
                     worktree_cwd: Some(cwd),
-                    commands: None,
-                    provider_turn_id: None,
-                    turn_ready: false,
-                    follow_up_delivered: Vec::new(),
-                    follow_up_errors: Vec::new(),
-                    delivered: None,
-                    start: transcript.rows.len(),
-                    rows: Vec::new(),
-                    provider_id: None,
-                    model: None,
-                    config_model: None,
-                    config_settings: None,
-                    title: None,
-                    context: None,
-                    metrics: None,
-                    usage_limit: None,
-                    background: None,
-                    approvals: Vec::new(),
-                    approvals_resolved: Vec::new(),
-                    questions: Vec::new(),
-                    questions_resolved: Vec::new(),
-                    handoff: None,
-                    status: "Connecting…".into(),
-                    finished: false,
+                    ..Update::rows(transcript.rows.len(), &[], "Connecting…")
                 },
             )?;
         }
@@ -326,40 +252,16 @@ fn run_turn_using(
                 source.model_label.as_str()
             };
             transfer.input = serde_json::json!({ "from": from }).to_string();
-            let transfer_row = transcript.begin("tool");
-            transcript.rows[transfer_row].text =
-                serde_json::to_string(&transfer).map_err(|e| e.to_string())?;
+            let transfer_row = transcript.begin_tool(&transfer);
             pending.changed(transfer_row);
             publish(
                 &tx,
                 &cancel,
-                Update {
-                    worktree_cwd: None,
-                    commands: None,
-                    provider_turn_id: None,
-                    turn_ready: false,
-                    follow_up_delivered: Vec::new(),
-                    follow_up_errors: Vec::new(),
-                    delivered: None,
-                    start: transfer_row,
-                    rows: transcript.rows[transfer_row..].to_vec(),
-                    provider_id: None,
-                    model: None,
-                    config_model: None,
-                    config_settings: None,
-                    title: None,
-                    context: None,
-                    metrics: None,
-                    usage_limit: None,
-                    background: None,
-                    approvals: Vec::new(),
-                    approvals_resolved: Vec::new(),
-                    questions: Vec::new(),
-                    questions_resolved: Vec::new(),
-                    handoff: None,
-                    status: "Preparing handoff…".into(),
-                    finished: false,
-                },
+                Update::rows(
+                    transfer_row,
+                    &transcript.rows[transfer_row..],
+                    "Preparing handoff…",
+                ),
             )?;
             let root = locked(&store)?.data_dir().map(std::path::Path::to_path_buf);
             let prepared = handoff::prepare(
@@ -370,14 +272,14 @@ fn run_turn_using(
                 &transcript.rows[..turn_start],
                 root,
                 cancel.clone(),
+                &resolve_binary,
             );
             transfer.state = if cancel.load(Ordering::Relaxed) {
                 monocode_core::tool::ToolState::Cancelled
             } else {
                 monocode_core::tool::ToolState::Completed
             };
-            transcript.rows[transfer_row].text =
-                serde_json::to_string(&transfer).map_err(|e| e.to_string())?;
+            set_tool_call(&mut transcript.rows, transfer_row, &transfer);
             pending.changed(transfer_row);
             settings.handoff = Some(prepared.clone());
             prepared_handoff = Some(prepared.clone());
@@ -394,31 +296,12 @@ fn run_turn_using(
                 &tx,
                 &cancel,
                 Update {
-                    worktree_cwd: None,
-                    commands: None,
-                    provider_turn_id: None,
-                    turn_ready: false,
-                    follow_up_delivered: Vec::new(),
-                    follow_up_errors: Vec::new(),
-                    delivered: None,
-                    start: transfer_row,
-                    rows: transcript.rows[transfer_row..].to_vec(),
-                    provider_id: None,
-                    model: None,
-                    config_model: None,
-                    config_settings: None,
-                    title: None,
-                    context: None,
-                    metrics: None,
-                    usage_limit: None,
-                    background: None,
-                    approvals: Vec::new(),
-                    approvals_resolved: Vec::new(),
-                    questions: Vec::new(),
-                    questions_resolved: Vec::new(),
                     handoff: Some(Some(prepared)),
-                    status: "Connecting…".into(),
-                    finished: false,
+                    ..Update::rows(
+                        transfer_row,
+                        &transcript.rows[transfer_row..],
+                        "Connecting…",
+                    )
                 },
             )?;
         }
@@ -433,24 +316,23 @@ fn run_turn_using(
         })?;
         // These providers parse slash arguments themselves. App context before
         // the command would turn it into an ordinary message instead.
-        let prompt = settings.prepared_prompt.take().unwrap_or(prompt);
-        let raw_native_command = matches!(kind, Kind::Omp | Kind::Devin)
-            && provider::native_prompt(kind, &prompt)
-                .trim_start()
-                .starts_with('/');
+        let prompt = launch.prepared_prompt.take().unwrap_or(prompt);
+        let raw_native_command = provider::is_raw_command(kind, &prompt);
         let prompt = if raw_native_command {
             prompt
-        } else if let Some(mono) = &settings.mono {
+        } else if let Some(mono) = &launch.mono {
             let files = monocode_core::mono::load_files(&mono.root, &mono.mono)?;
             let rotated = provider_id.is_some() && context.ratio().is_some_and(|r| r >= 0.8);
             if rotated {
                 provider_id = None;
                 locked(&store)?.reset_provider_id(summary.id)?;
             }
-            let receipt = locked(&store)?.setting(&format!("mono-context:{}", summary.id))?;
-            let rules = monocode_core::mono::files::content_hash(
-                &monocode_core::mono::instructions(&mono.mono, &mono.executable),
-            );
+            let receipt =
+                locked(&store)?.setting(&monocode_core::store::keys::mono_context(summary.id))?;
+            let rules = monocode_core::util::ids::content_hash(&monocode_core::mono::instructions(
+                &mono.mono,
+                &mono.executable,
+            ));
             let held_rules = receipt
                 .as_deref()
                 .and_then(|r| serde_json::from_str::<serde_json::Value>(r).ok())
@@ -466,7 +348,7 @@ fn run_turn_using(
                     &rules,
                 ),
             );
-            let fingerprint = monocode_core::mono::files::content_hash(&added);
+            let fingerprint = monocode_core::util::ids::content_hash(&added);
             mono_fingerprint = Some((fingerprint.clone(), rules.clone()));
             let expected =
                 serde_json::json!({"provider":provider_id,"hash":fingerprint,"rules":rules})
@@ -492,17 +374,7 @@ fn run_turn_using(
         } else if let Some(handoff) = &settings.handoff {
             monocode_core::response::wrap_handoff_prompt(&handoff.from, &handoff.brief, &prompt)
         } else if provider_id.is_none() && turn_start > 0 {
-            let mut history = String::new();
-            for row in transcript.rows[..turn_start]
-                .iter()
-                .rev()
-                .filter(|r| matches!(r.role.as_str(), "user" | "assistant"))
-            {
-                if history.len() + row.text.len() > 32_000 {
-                    break;
-                }
-                history = format!("{}: {}\n\n{history}", row.role, row.text);
-            }
+            let history = conversation_history(&transcript.rows[..turn_start]);
             format!(
                 "Continue this conversation, using the prior messages as context.\n\n{history}\nCurrent user message:\n{prompt}"
             )
@@ -510,35 +382,38 @@ fn run_turn_using(
             prompt
         };
         let cwd = settings.worktree_cwd.as_deref().unwrap_or(&summary.cwd);
-        if settings.mono.is_none()
+        if launch.mono.is_none()
             && cwd != "~"
             && let Some(store) = monocode_core::checkpoint::store()
         {
             let id = monocode_core::checkpoint::new_turn_id();
             let session = summary.id.to_string();
             // Capture errors are persisted and shown in the review.
-            let _ = store.exclusive(|store| {
-                // An interrupted turn continues with this session's edit evidence.
-                store.capture(&session, cwd, &edited_paths(&transcript.rows[..turn_start]))?;
-                store.begin_turn(&session, cwd, &id)
-            });
+            // An interrupted turn continues with this session's edit evidence.
+            let _ = store
+                .capture(&session, cwd, &edited_paths(&transcript.rows[..turn_start]))
+                .and_then(|()| store.begin_turn(&session, cwd, &id));
             checkpoint = Some((cwd.to_owned(), id));
         }
-        let mut prompt = provider::prepare_prompt(kind, &prompt, cwd, &settings.attachments)?;
+        let mut prompt = provider::prepare_prompt(
+            kind,
+            &prompt,
+            cwd,
+            &launch.attachments,
+            &launch.disabled_skill_paths,
+        )?;
         if !raw_native_command && prompt.contains("@note:") {
             let notes = locked(&store)?.notes()?;
             for note in notes {
                 let token = format!("@note:{}", note.id);
-                if prompt
-                    .lines()
-                    .filter(|line| !line.trim_start().starts_with('>'))
-                    .flat_map(str::split_whitespace)
+                if monocode_core::composer::live_text(&prompt)
+                    .split_whitespace()
                     .any(|word| word.trim_end_matches([',', '.', ';']) == token)
                 {
                     prompt = format!(
                         "Referenced note: {}\n<note>\n{}\n</note>\n\n{prompt}",
                         note.title,
-                        monocode_core::response::limit(&note.body, 64_000)
+                        monocode_core::util::text::limit(&note.body, 64_000)
                     );
                 }
             }
@@ -552,21 +427,23 @@ fn run_turn_using(
         if !raw_native_command && settings.operator_enabled {
             let cli = std::env::current_exe().map_err(|e| e.to_string())?;
             prompt = format!(
-                "You have MonoCode app access for this project. Use the CLI: {} app ACTION --json JSON. Supported actions: models.list {{}}, sessions.list {{}}, sessions.read {{sessionId}}, sessions.start {{prompt,harness?,model?,title?,draft?,reveal?}}, sessions.send/draft {{sessionId,prompt}}, sessions.stop {{sessionId}}, folders.list {{}}, folders.move {{sessionId,folderId?,newFolderName?}}, notes.list {{}}, notes.read {{id}}, notes.write {{id?,title,body}}, worktrees.list {{}}. Scope is this thread's project. App credentials are in the environment; never print them. Respect the user’s request and selected access policy.\n\n{prompt}",
-                shlex_quote(&cli.to_string_lossy())
+                "{}\n\n{prompt}",
+                monocode_core::app_access::operator_instructions(&shlex_quote(
+                    &cli.to_string_lossy()
+                ))
             );
         }
         // Every foreground session receives an independent visual capability.
-        // This happens after configuration was persisted, and Settings' env is
+        // This happens after configuration was persisted, and the turn's env is
         // transport-only, so credentials never enter saved conversation settings.
-        let visual_bridge = if !settings.text_only && !raw_native_command {
+        let visual_bridge = if !launch.text_only && !raw_native_command {
             Some(monocode_core::visual_bridge::Server::start(summary.id)?)
         } else {
             None
         };
         if let Some(visual_bridge) = &visual_bridge {
             let executable = std::env::current_exe().map_err(|e| e.to_string())?;
-            settings
+            launch
                 .environment
                 .extend(visual_bridge.environment(&executable));
             visual_introduction = visual_discovery::Discovery::prepare(
@@ -582,6 +459,7 @@ fn run_turn_using(
             }
         }
         let request = Request {
+            owner: Some(summary.id),
             kind,
             binary,
             cwd: settings
@@ -593,15 +471,18 @@ fn run_turn_using(
             provider_id: provider_id.clone(),
             model: settings.model.clone(),
             settings,
+            turn: launch,
         };
         let mut tool_rows = std::collections::HashMap::new();
-        // The running-work list attributes the provider and its tools to this session.
-        let result = monocode_core::process::owned_by(summary.id, || {
-            provider::run_with_controls(request, cancel.clone(), Some(controls), |events| {
+        let result = provider::run_with_controls(
+            request,
+            cancel.clone(),
+            Some(controls),
+            |events| {
                 // Cancellation freezes the transcript, even while the native
                 // provider drains its interrupt acknowledgement.
                 if cancel.load(Ordering::Relaxed) {
-                    return Err("Stopped".into());
+                    return Err(provider::STOPPED.into());
                 }
                 let publications = visual_bridge
                     .as_ref()
@@ -653,20 +534,17 @@ fn run_turn_using(
                             }
                         }
                         Event::FollowUp(message) => {
-                            let at = transcript.begin("user");
-                            transcript.rows[at].sent_at =
-                                message.sent_at.or(transcript.rows[at].sent_at);
+                            let at = transcript.begin_prompt(
+                                RowRole::User,
+                                message.sent_at,
+                                &message.text,
+                            );
                             start = start.min(at);
-                            transcript.append(&message.text);
                             transcript.attach_files(&message.attachments);
                             // Paint the working receipt with the accepted steer,
                             // even when the provider has no new output yet.
-                            transcript.begin("assistant");
-                            let turn = transcript
-                                .rows
-                                .iter()
-                                .rposition(Row::is_prompt)
-                                .map_or(0, |at| at + 1);
+                            transcript.begin(RowRole::Assistant);
+                            let turn = turn_key(&transcript.rows);
                             pending.accept(
                                 &store,
                                 summary.id,
@@ -696,16 +574,20 @@ fn run_turn_using(
                             if transcript
                                 .rows
                                 .last()
-                                .is_none_or(|r| r.role != "assistant" || !r.text.is_empty())
+                                .is_none_or(|r| r.role != RowRole::Assistant || !r.text.is_empty())
                             {
-                                let at = transcript.begin("assistant");
+                                let at = transcript.begin(RowRole::Assistant);
                                 start = start.min(at);
                                 pending.changed(at);
                             }
                         }
                         Event::Text(text) => {
-                            if transcript.rows.last().is_none_or(|r| r.role != "assistant") {
-                                start = start.min(transcript.begin("assistant"));
+                            if transcript
+                                .rows
+                                .last()
+                                .is_none_or(|r| r.role != RowRole::Assistant)
+                            {
+                                start = start.min(transcript.begin(RowRole::Assistant));
                             }
                             let at = transcript.append(&text);
                             start = start.min(at);
@@ -715,8 +597,12 @@ fn run_turn_using(
                             if text.is_empty() {
                                 continue;
                             }
-                            if transcript.rows.last().is_none_or(|r| r.role != "reasoning") {
-                                start = start.min(transcript.begin("reasoning"));
+                            if transcript
+                                .rows
+                                .last()
+                                .is_none_or(|r| r.role != RowRole::Reasoning)
+                            {
+                                start = start.min(transcript.begin(RowRole::Reasoning));
                             }
                             let at = transcript.append(&text);
                             start = start.min(at);
@@ -733,9 +619,8 @@ fn run_turn_using(
                             }
                             let ix = *tool_rows
                                 .entry(tool.id.clone())
-                                .or_insert_with(|| transcript.begin("tool"));
-                            transcript.rows[ix].text =
-                                serde_json::to_string(&tool).map_err(|e| e.to_string())?;
+                                .or_insert_with(|| transcript.begin(RowRole::Tool));
+                            set_tool_call(&mut transcript.rows, ix, &tool);
                             start = start.min(ix);
                             pending.changed(ix);
                             contributions::record(&store, summary.id, &summary.cwd, &tool);
@@ -745,19 +630,18 @@ fn run_turn_using(
                                 let store = locked(&store)?;
                                 let mut settings =
                                     store.agent_settings(summary.id)?.unwrap_or_default();
-                                if let Some(pending) = settings.pending_provider_switch.as_mut()
-                                    && pending.from == summary.provider
-                                    && pending.account.id == source_account
+                                let current = store
+                                    .session(summary.id)?
+                                    .map(|session| session.provider)
+                                    .unwrap_or_default();
+                                match settings.landing(&current, &summary.provider, &source_account)
                                 {
-                                    pending.provider_id = Some(id.clone());
-                                    store.save_agent_settings(summary.id, &settings)?;
-                                } else if settings.account.id == source_account
-                                    && store.sessions()?.iter().any(|session| {
-                                        session.id == summary.id
-                                            && session.provider == summary.provider
-                                    })
-                                {
-                                    store.provider_id(summary.id, &id)?;
+                                    Landing::Outgoing(pending) => {
+                                        pending.provider_id = Some(id.clone());
+                                        store.save_agent_settings(summary.id, &settings)?;
+                                    }
+                                    Landing::Selected => store.provider_id(summary.id, &id)?,
+                                    Landing::Elsewhere => {}
                                 }
                                 provider_id = Some(id.clone());
                                 changed_id = Some(id);
@@ -771,23 +655,24 @@ fn run_turn_using(
                             let store = locked(&store)?;
                             let mut settings =
                                 store.agent_settings(summary.id)?.unwrap_or_default();
-                            if let Some(pending) = settings.pending_provider_switch.as_mut()
-                                && pending.from == summary.provider
-                                && pending.account.id == source_account
-                            {
-                                if let Some(id) = &changed_model {
-                                    pending.model = Some(id.clone());
+                            let current = store
+                                .session(summary.id)?
+                                .map(|session| session.provider)
+                                .unwrap_or_default();
+                            match settings.landing(&current, &summary.provider, &source_account) {
+                                Landing::Outgoing(pending) => {
+                                    if let Some(id) = &changed_model {
+                                        pending.model = Some(id.clone());
+                                    }
+                                    pending.model_settings.extend(model_settings.clone());
                                 }
-                                pending.model_settings.extend(model_settings.clone());
-                            } else if settings.account.id == source_account
-                                && store.sessions()?.iter().any(|session| {
-                                    session.id == summary.id && session.provider == summary.provider
-                                })
-                            {
-                                if let Some(id) = &changed_model {
-                                    settings.model = Some(id.clone());
+                                Landing::Selected => {
+                                    if let Some(id) = &changed_model {
+                                        settings.model = Some(id.clone());
+                                    }
+                                    settings.model_settings.extend(model_settings.clone());
                                 }
-                                settings.model_settings.extend(model_settings.clone());
+                                Landing::Elsewhere => {}
                             }
                             store.save_agent_settings(summary.id, &settings)?;
                             if changed_model.is_some() {
@@ -808,9 +693,7 @@ fn run_turn_using(
                                 custom_type,
                                 severity,
                             };
-                            let at = transcript.begin("interjection");
-                            transcript
-                                .append(&serde_json::to_string(&note).map_err(|e| e.to_string())?);
+                            let at = transcript.begin_interjection(&note);
                             start = start.min(at);
                             pending.changed(at);
                             boundary = true;
@@ -854,10 +737,7 @@ fn run_turn_using(
                     }
                 }
                 for publication in &publications {
-                    let document =
-                        serde_json::to_string(&publication.document).map_err(|e| e.to_string())?;
-                    let at = transcript.begin("visual");
-                    transcript.append(&document);
+                    let at = transcript.begin_visual(&publication.document);
                     start = start.min(at);
                     pending.changed(at);
                     boundary = true;
@@ -871,31 +751,24 @@ fn run_turn_using(
                         &tx,
                         &cancel,
                         Update {
-                            worktree_cwd: None,
                             commands,
                             provider_turn_id,
                             turn_ready,
                             follow_up_delivered,
                             follow_up_errors,
-                            delivered: None,
-                            start,
-                            rows: transcript.rows[start..].to_vec(),
                             provider_id: changed_id,
                             model,
                             config_model,
                             config_settings,
-                            title: None,
                             context: context_changed.then_some(context),
                             metrics,
-                            usage_limit: None,
                             background,
                             approvals,
                             approvals_resolved,
                             questions,
                             questions_resolved,
                             handoff,
-                            status,
-                            finished: false,
+                            ..Update::rows(start, &transcript.rows[start..], status)
                         },
                     )
                 })();
@@ -908,13 +781,13 @@ fn run_turn_using(
                     let _ = publication.reply.send(result);
                 }
                 publication_result
-            })
-        });
+            },
+        );
         if result.is_ok()
             && let Some((fingerprint, rules)) = &mono_fingerprint
         {
             locked(&store)?.save_setting(
-                &format!("mono-context:{}", summary.id),
+                &monocode_core::store::keys::mono_context(summary.id),
                 &serde_json::json!({"provider":provider_id,"hash":fingerprint,"rules":rules})
                     .to_string(),
             )?;
@@ -927,8 +800,10 @@ fn run_turn_using(
         }
         result
     })();
-    let cancelled =
-        cancel.load(Ordering::Relaxed) || result.as_ref().is_err_and(|error| error == "Stopped");
+    let cancelled = cancel.load(Ordering::Relaxed)
+        || result
+            .as_ref()
+            .is_err_and(|error| provider::is_stopped(error));
     let handoff = prepared_handoff.map(|mut ready| {
         if handoff_accepted {
             None
@@ -962,11 +837,8 @@ fn run_turn_using(
     } else {
         transcript.rows.len()
     };
-    for (ix, row) in transcript.rows.iter_mut().enumerate().skip(turn_start) {
-        if row.role != "tool" {
-            continue;
-        }
-        if let Ok(mut tool) = serde_json::from_str::<monocode_core::tool::ToolCall>(&row.text)
+    for ix in turn_start..transcript.rows.len() {
+        if let Some(mut tool) = tool_call(&transcript.rows, ix)
             && tool.state == monocode_core::tool::ToolState::Running
         {
             tool.state = if cancelled {
@@ -978,12 +850,17 @@ fn run_turn_using(
                 tool.output = if cancelled {
                     "Cancelled".into()
                 } else {
-                    result.as_ref().err().cloned().unwrap_or_else(|| {
-                        "No completion result was received before the turn ended.".into()
-                    })
+                    result
+                        .as_ref()
+                        .err()
+                        .cloned()
+                        .unwrap_or_else(|| {
+                            "No completion result was received before the turn ended.".into()
+                        })
+                        .into()
                 };
             }
-            row.text = serde_json::to_string(&tool).unwrap();
+            set_tool_call(&mut transcript.rows, ix, &tool);
             final_start = final_start.min(ix);
         }
     }
@@ -992,29 +869,25 @@ fn run_turn_using(
     {
         // The provider has exited, so this snapshot is the turn's settled result.
         let session = summary.id.to_string();
-        let _ = store.exclusive(|store| {
-            store.capture(&session, cwd, &edited_paths(&transcript.rows[turn_start..]))?;
-            store.finish_turn(&session, cwd, id)
-        });
+        let _ = store
+            .capture(&session, cwd, &edited_paths(&transcript.rows[turn_start..]))
+            .and_then(|()| store.finish_turn(&session, cwd, id));
     }
-    let (start, rows, mut status) = if !history_loaded {
+    let (start, rows, mut status, mut end) = if !history_loaded {
         // A rejected preflight has no row baseline. Writing an error at row 0
         // would replace a real conversation's first saved message.
-        (
-            0,
-            Vec::new(),
-            if cancelled {
-                "Ready".into()
-            } else {
-                result
-                    .err()
-                    .unwrap_or_else(|| "Conversation was not loaded".into())
-            },
-        )
+        if cancelled {
+            (0, Vec::new(), "Ready".into(), End::Ready)
+        } else {
+            let error = result
+                .err()
+                .unwrap_or_else(|| "Conversation was not loaded".into());
+            (0, Vec::new(), error, End::Failed)
+        }
     } else if let Err(error) = result
         && !cancelled
     {
-        let start = final_start.min(transcript.begin("error"));
+        let start = final_start.min(transcript.begin(RowRole::Error));
         transcript.append(&error);
         pending.changed(start);
         let error = match pending.flush(
@@ -1027,22 +900,28 @@ fn run_turn_using(
             Ok(()) => error,
             Err(storage) => format!("{error} · Saving failed: {storage}"),
         };
-        (start, transcript.rows[start..].to_vec(), error)
+        (start, transcript.rows[start..].to_vec(), error, End::Failed)
     } else {
         if final_start < transcript.rows.len() {
             pending.changed(final_start);
         }
-        let status = pending
-            .flush(
-                &store,
-                summary.id,
-                &transcript,
-                &context,
-                std::time::Instant::now(),
-            )
-            .map(|_| "Ready".into())
-            .unwrap_or_else(|error| format!("Saving failed: {error}"));
-        (final_start, transcript.rows[final_start..].to_vec(), status)
+        let saved = pending.flush(
+            &store,
+            summary.id,
+            &transcript,
+            &context,
+            std::time::Instant::now(),
+        );
+        let (status, end) = match saved {
+            Ok(()) => ("Ready".into(), End::Ready),
+            Err(error) => (format!("Saving failed: {error}"), End::Failed),
+        };
+        (
+            final_start,
+            transcript.rows[final_start..].to_vec(),
+            status,
+            end,
+        )
     };
     // Settle provenance in storage before notifying the view, including when
     // its window has closed or the provider was cancelled.
@@ -1053,10 +932,12 @@ fn run_turn_using(
         info.completed_at = info.started_at.map(|_| completed);
         if let Err(error) = persistence::save_turn_receipt(&store, summary.id, turn, info) {
             status = format!("{status} · Saving turn metadata failed: {error}");
+            end = End::Failed;
         }
     }
     if let Err(error) = handoff_save {
         status = format!("{status} · Saving handoff failed: {error}");
+        end = End::Failed;
     }
     // Final status must still arrive after cancellation. Dropping a window closes
     // the receiver, so the worker never keeps a closed viewport alive.
@@ -1064,74 +945,35 @@ fn run_turn_using(
         // A stop can make the UI skip intermediate updates. Keep the created
         // checkout in the final receipt so the next Send cannot create it twice.
         worktree_cwd: created_worktree,
-        commands: None,
-        provider_turn_id: None,
-        turn_ready: false,
         follow_up_delivered: accepted_messages,
-        follow_up_errors: Vec::new(),
         delivered: initial_delivery,
-        start,
-        rows,
         provider_id,
-        model: None,
-        config_model: None,
-        config_settings: None,
-        title: None,
-        context: None,
-        metrics: None,
         usage_limit: if cancelled { None } else { usage_limit },
-        background: None,
-        approvals: Vec::new(),
-        approvals_resolved: Vec::new(),
-        questions: Vec::new(),
-        questions_resolved: Vec::new(),
         handoff,
-        status,
-        finished: true,
+        end: Some(end),
+        ..Update::rows(start, &rows, status)
     });
 }
 
-/// checkpointEdits.ts's sessionEditPaths: files named by successful edit tools.
-pub(crate) fn edited_paths(rows: &[Row]) -> Vec<String> {
-    let mut paths = Vec::new();
-    for row in rows.iter().filter(|r| r.role == "tool") {
-        let Ok(tool) = serde_json::from_str::<monocode_core::tool::ToolCall>(&row.text) else {
-            continue;
-        };
-        if tool.state != monocode_core::tool::ToolState::Completed {
+/// What a provider that lost its own thread is told of the earlier messages:
+/// the newest that fit whole, oldest first, each under its role.
+fn conversation_history(rows: &[Row]) -> String {
+    const LIMIT: usize = 32_000;
+    let mut messages = Vec::new();
+    let mut size = 0;
+    for at in (0..rows.len()).rev() {
+        if !rows[at].first || !matches!(rows[at].role, RowRole::User | RowRole::Assistant) {
             continue;
         }
-        let shown = tool.presentation();
-        if matches!(
-            shown.action.as_str(),
-            "Edit" | "Write" | "MultiEdit" | "NotebookEdit"
-        ) {
-            let input = serde_json::from_str::<serde_json::Value>(&tool.input).unwrap_or_default();
-            let many = input["paths"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|path| path.as_str());
-            let desktop = tool.display.as_ref().unwrap_or(&input["__desktop"]);
-            let desktop_paths = desktop["paths"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|path| path.as_str());
-            for path in shown
-                .file_path
-                .as_deref()
-                .into_iter()
-                .chain(many)
-                .chain(desktop_paths)
-            {
-                if !path.is_empty() && !paths.iter().any(|p| p == path) {
-                    paths.push(path.to_owned());
-                }
-            }
+        let message = format!("{}: {}\n\n", rows[at].role, message_text(rows, at));
+        if size + message.len() > LIMIT {
+            break;
         }
+        size += message.len();
+        messages.push(message);
     }
-    paths
+    messages.reverse();
+    messages.concat()
 }
 
 fn shlex_quote(text: &str) -> String {
@@ -1145,57 +987,96 @@ fn shlex_quote(text: &str) -> String {
 }
 
 #[cfg(test)]
-mod edited_paths_tests {
+mod history_tests {
     use super::*;
-    use monocode_core::tool::{ToolCall, ToolState};
-    use serde_json::json;
+    use monocode_core::transcript::Transcript;
+
+    fn message(transcript: &mut Transcript, role: RowRole, text: &str) {
+        transcript.begin(role);
+        transcript.append(text);
+    }
 
     #[test]
-    fn successful_edits_keep_real_paths_across_the_whole_session() {
-        let row = |name: &str, state, input: serde_json::Value| {
-            let mut tool = ToolCall::new("tool", name);
-            tool.state = state;
-            tool.input = input.to_string();
-            Row {
-                role: "tool".into(),
-                text: serde_json::to_string(&tool).unwrap(),
-                first: true,
-                sent_at: None,
-            }
-        };
-        let rows = vec![
-            row(
-                "Edit",
-                ToolState::Completed,
-                json!({"file_path":"/repo/a.rs", "cwd":"/repo"}),
-            ),
-            row(
-                "Read",
-                ToolState::Completed,
-                json!({"file_path":"/repo/read.rs"}),
-            ),
-            row(
-                "Write",
-                ToolState::Failed,
-                json!({"file_path":"/repo/failed.rs"}),
-            ),
-            row(
-                "Edit",
-                ToolState::Running,
-                json!({"file_path":"/repo/running.rs"}),
-            ),
-            Row {
-                role: "user".into(),
-                text: "A plain question".into(),
-                first: true,
-                sent_at: None,
-            },
-            row(
-                "fileChange",
-                ToolState::Completed,
-                json!({"path":"/repo/a.rs", "paths":["/repo/a.rs", "relative.rs"]}),
-            ),
-        ];
-        assert_eq!(edited_paths(&rows), ["/repo/a.rs", "relative.rs"]);
+    fn a_long_answer_is_one_message_in_the_history() {
+        let mut transcript = Transcript::default();
+        message(&mut transcript, RowRole::User, "Explain it");
+        let answer: String = (0..40)
+            .map(|line| format!("line {line} {}\n", "x".repeat(150)))
+            .collect();
+        assert!(answer.len() > 5_000);
+        message(&mut transcript, RowRole::Assistant, &answer);
+        assert!(transcript.rows.len() > 4, "the answer spans several rows");
+        message(
+            &mut transcript,
+            RowRole::Reasoning,
+            "not part of the history",
+        );
+
+        let history = conversation_history(&transcript.rows);
+        assert_eq!(
+            history,
+            format!("user: Explain it\n\nassistant: {answer}\n\n")
+        );
+    }
+
+    #[test]
+    fn the_cap_drops_whole_old_messages_rather_than_cutting_one() {
+        let mut transcript = Transcript::default();
+        message(&mut transcript, RowRole::User, &"old ".repeat(5_000));
+        message(&mut transcript, RowRole::Assistant, &"mid ".repeat(5_000));
+        message(&mut transcript, RowRole::User, "newest");
+        let history = conversation_history(&transcript.rows);
+        assert!(history.starts_with("assistant: mid mid"));
+        assert!(history.ends_with("user: newest\n\n"));
+        assert!(!history.contains("old old"));
+        assert!(history.len() <= 32_000);
+    }
+}
+
+#[cfg(test)]
+mod publish_tests {
+    use super::*;
+
+    fn titled(title: &str) -> Update {
+        Update {
+            title: Some(title.into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_full_channel_holds_the_update_until_the_window_reads() {
+        let (tx, rx) = async_channel::bounded(1);
+        let cancel = AtomicBool::new(false);
+        publish(&tx, &cancel, titled("first")).unwrap();
+        std::thread::scope(|scope| {
+            let blocked = scope.spawn(|| publish(&tx, &cancel, titled("second")));
+            assert_eq!(rx.recv_blocking().unwrap().title.as_deref(), Some("first"));
+            assert!(blocked.join().unwrap().is_ok());
+        });
+        assert_eq!(rx.try_recv().unwrap().title.as_deref(), Some("second"));
+    }
+
+    #[test]
+    fn a_window_that_closes_while_the_channel_is_full_fails_the_publish() {
+        let (tx, rx) = async_channel::bounded(1);
+        let cancel = AtomicBool::new(false);
+        publish(&tx, &cancel, titled("first")).unwrap();
+        std::thread::scope(|scope| {
+            let blocked = scope.spawn(|| publish(&tx, &cancel, titled("second")));
+            drop(rx);
+            assert_eq!(blocked.join().unwrap(), Err(WINDOW_CLOSED.to_string()));
+        });
+    }
+
+    #[test]
+    fn a_cancelled_turn_publishes_nothing() {
+        let (tx, rx) = async_channel::bounded(1);
+        let cancel = AtomicBool::new(true);
+        assert_eq!(
+            publish(&tx, &cancel, titled("late")),
+            Err(provider::STOPPED.to_string())
+        );
+        assert!(rx.try_recv().is_err());
     }
 }

@@ -1,4 +1,4 @@
-//! One file per Settings page, each a port of its SettingsView.tsx function.
+//! One file per Settings page.
 mod appearance;
 mod archive;
 mod chat;
@@ -13,16 +13,48 @@ mod providers;
 mod skills;
 mod worktrees;
 
-pub(super) use appearance::parse_hex;
+pub(super) use appearance::AppearanceState;
 pub(crate) use appearance::{ACCENTS, swatch};
 pub(super) use connections::ConnectionsState;
-pub(crate) use keybindings::command_shortcut;
+pub(super) use keybindings::KeybindingsState;
+#[cfg(test)]
+pub(super) use mcp::{HEALTH_TTL, McpHealth};
+pub(super) use mcp::{McpState, mcp_profiles};
 pub(super) use mobile::MobileState;
+pub(super) use providers::ProvidersState;
+pub(super) use skills::SkillsState;
 
 use super::{Section, SettingsView};
 use gpui::{AnyElement, Context, Window};
 
 impl SettingsView {
+    /// Starts what the page on show keeps live while it shows.
+    pub(super) fn enter_page(&mut self, cx: &mut Context<Self>) {
+        self.discover_page(cx);
+        match self.section {
+            Section::Connections => {
+                self.watch_mobile(cx);
+                self.watch_connections(cx);
+            }
+            Section::Providers => self.watch_providers(cx),
+            Section::Mcp => self.mcp_health(cx),
+            // The background may have moved since the page last showed.
+            Section::Appearance => drop(self.appearance.chat_background_file.take()),
+            _ => {}
+        }
+    }
+    /// Stops it again as another page takes over.
+    pub(super) fn leave_page(&mut self, cx: &mut Context<Self>) {
+        if self.section == Section::Connections {
+            self.leave_mobile(cx);
+            self.pause_connections(cx);
+        }
+        if self.section == Section::Providers {
+            self.providers.poll = None;
+            self.providers.accounts = None;
+            self.providers.usage.clear();
+        }
+    }
     pub(super) fn page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         match self.section {
             Section::General => self.general_page(cx),

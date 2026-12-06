@@ -1,9 +1,7 @@
 //! Attachment manifests travel beside prompt text. The desktop representation
 //! stays on the original user message and needs no database schema change.
-use super::{Row, Transcript};
+use super::{Role, Row, Transcript};
 use std::path::{Path, PathBuf};
-
-pub const ROLE: &str = "user-attachments";
 
 pub fn from_paths(paths: &[PathBuf]) -> serde_json::Value {
     serde_json::Value::Array(
@@ -23,7 +21,7 @@ pub fn from_paths(paths: &[PathBuf]) -> serde_json::Value {
 }
 
 pub fn paths(row: &Row) -> Result<Vec<PathBuf>, String> {
-    if row.role != ROLE {
+    if row.role != Role::Attachments {
         return Ok(Vec::new());
     }
     let files: Vec<serde_json::Value> =
@@ -65,21 +63,65 @@ pub fn legacy_tail(text: &str) -> (&str, Vec<PathBuf>) {
 }
 
 impl Transcript {
+    /// The manifest of the prompt above, with each file's size. Reads the
+    /// filesystem, so it runs with provider preparation, off the UI thread.
     pub fn attach_files(&mut self, paths: &[PathBuf]) {
         if !paths.is_empty() {
             let mut files = from_paths(paths);
-            // Runs with provider preparation, off the UI thread.
             for (file, path) in files.as_array_mut().unwrap().iter_mut().zip(paths) {
                 if let Ok(metadata) = path.metadata() {
                     file["size"] = serde_json::json!(metadata.len());
                 }
             }
-            self.rows.push(Row {
-                role: ROLE.into(),
-                text: files.to_string(),
-                first: true,
-                sent_at: None,
-            });
+            self.push_manifest(files);
         }
+    }
+    /// The same manifest for a prompt painted before it is sent, without
+    /// touching the filesystem.
+    pub fn list_files(&mut self, paths: &[PathBuf]) {
+        if !paths.is_empty() {
+            self.push_manifest(from_paths(paths));
+        }
+    }
+    fn push_manifest(&mut self, files: serde_json::Value) {
+        self.rows.push(Row {
+            role: Role::Attachments,
+            text: files.to_string(),
+            first: true,
+            sent_at: None,
+            action: None,
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_prompt_painted_early_lists_the_files_the_saved_one_measures() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("notes.txt");
+        std::fs::write(&file, "four").unwrap();
+        let missing = dir.path().join("gone.png");
+        let paths = [file, missing];
+
+        let mut early = Transcript::default();
+        early.begin_prompt(Role::User, Some(3), "look");
+        early.list_files(&paths);
+        let mut saved = Transcript::default();
+        saved.begin_prompt(Role::User, Some(3), "look");
+        saved.attach_files(&paths);
+
+        assert_eq!(early.rows.len(), 2);
+        assert_eq!(early.rows[0], saved.rows[0]);
+        let early: Vec<serde_json::Value> = serde_json::from_str(&early.rows[1].text).unwrap();
+        let mut saved: Vec<serde_json::Value> = serde_json::from_str(&saved.rows[1].text).unwrap();
+        assert_eq!(saved[0]["size"], 4);
+        assert!(saved[1].get("size").is_none());
+        for file in &mut saved {
+            file.as_object_mut().unwrap().remove("size");
+        }
+        assert_eq!(early, saved);
     }
 }

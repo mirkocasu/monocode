@@ -1,34 +1,31 @@
-//! Port of src/features/mobile/ui/MobileSettings.tsx and PairPhoneDialog.tsx:
-//! the phones paired with this desktop, and the one-use code a new one scans.
+//! The phones paired with this desktop, and the one-use code a new one scans.
+use crate::ui::{Feedback, icon};
+use crate::ui::{icon_action_sized as icon_action, secondary_button};
 use crate::{
     input::{self, Input},
-    settings::{
-        Section, SettingsEvent, SettingsView,
-        widgets::{icon_action, note, red, secondary_button},
-    },
+    settings::{Section, SettingsEvent, SettingsView, widgets::note},
     theme::*,
 };
 use gpui::{
     Animation, AnimationExt, AnyElement, ClipboardItem, Context, Div, Entity, FontWeight,
-    HighlightStyle, MouseButton, Role, SharedString, Stateful, StyledText, Subscription, Task,
-    Window, canvas, div, prelude::*, px, relative, rgb,
+    HighlightStyle, MouseButton, Role, SharedString, Stateful, StyledText, Subscription, Window,
+    canvas, div, prelude::*, px, relative, rgb,
 };
 use monocode_core::mobile::Status;
 use std::{
     collections::HashSet,
     sync::Arc,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
-/// Tailwind's amber-500 and emerald-500.
-const AMBER: u32 = 0xf59e0b;
-const EMERALD: u32 = 0x10b981;
 /// The public TestFlight invite for the iPhone beta.
 const TESTFLIGHT_URL: &str = "https://testflight.apple.com/join/xdwX38bB";
 /// How long Pair phone waits for the desktop to listen and make a code.
 const PAIRING_WAIT: Duration = Duration::from_secs(15);
-/// PairPhoneDialog.tsx's LINEUP: mascots fanning out from the middle,
-/// nearest first, each side in turn, in TAB_GROUP_COLORS after the wash.
+/// Seconds between status reads while no code is involved.
+const STATUS_EVERY: u32 = 5;
+/// The mascots fanning out from the middle of the pairing dialog, nearest
+/// first, each side in turn, in the folder colors after the wash.
 const LINEUP: [(&str, u32); 9] = [
     ("robot", 0x459bf7),
     ("cat", 0xea603e),
@@ -40,7 +37,7 @@ const LINEUP: [(&str, u32); 9] = [
     ("mushroom", 0xef8539),
     ("rocket", 0x459bf7),
 ];
-/// Modal.tsx's medium, fitViewport panel and PairPhoneDialog.tsx's QR tile.
+/// The pairing dialog and its QR tile.
 const DIALOG_WIDTH: f32 = 560.;
 const DIALOG_RADIUS: f32 = 16.;
 const QR_SIDE: f32 = 384.;
@@ -56,13 +53,12 @@ pub(in crate::settings) struct MobileState {
     notice: Option<String>,
     /// The device whose removal is waiting for confirmation.
     removing: Option<String>,
-    copied: bool,
-    copied_reset: Option<Task<()>>,
+    copied: Feedback<()>,
     /// "Connect away from home" is open.
     away: bool,
     remote: Option<Entity<Input>>,
     qr: Option<(String, Arc<Qr>)>,
-    poll: Option<Task<()>>,
+    poll: Option<crate::schedule::JobId>,
     _remote_events: Vec<Subscription>,
 }
 
@@ -87,7 +83,7 @@ pub(super) fn qr(text: &str) -> Option<Qr> {
     })
 }
 
-/// PairPhoneDialog.tsx's status line.
+/// The pairing dialog's status line.
 pub(super) fn countdown(left: u64) -> String {
     if left == 0 {
         "Code expired".into()
@@ -106,50 +102,45 @@ pub(super) fn short_fingerprint(fingerprint: &str) -> String {
     }
 }
 
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
-}
-
 impl SettingsView {
     /// Status and the router change on their own, and the code counts down:
-    /// read them every second while the page is open.
+    /// the page checks them while it is in view, every second while a code is
+    /// showing or being made and every few seconds otherwise.
     pub(in crate::settings) fn watch_mobile(&mut self, cx: &mut Context<Self>) {
-        if self.section != Section::Connections {
-            self.mobile.poll = None;
-            return;
-        }
         cx.emit(SettingsEvent::MobileRefresh);
-        self.mobile.poll = Some(cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(Duration::from_secs(1)).await;
-                let alive = this.update(cx, |this, cx| {
-                    if this
-                        .mobile
-                        .pairing
-                        .is_some_and(|since| since.elapsed() > PAIRING_WAIT)
-                    {
-                        this.mobile.pairing = None;
-                        this.mobile.known = None;
-                        cx.notify();
-                    }
-                    if this.ctx.mobile_invite.is_some() {
-                        cx.notify();
-                    }
-                    cx.emit(SettingsEvent::MobileRefresh);
-                });
-                if alive.is_err() {
-                    break;
+        let mut idle = 0;
+        self.mobile.poll = Some(crate::schedule::every(
+            cx,
+            Duration::from_secs(1),
+            crate::schedule::Rule::Visible,
+            move |this: &mut Self, _, cx| {
+                if this
+                    .mobile
+                    .pairing
+                    .is_some_and(|since| since.elapsed() > PAIRING_WAIT)
+                {
+                    this.mobile.pairing = None;
+                    this.mobile.known = None;
+                    cx.notify();
                 }
-            }
-        }));
+                let showing = this.ctx.mobile_invite.is_some();
+                if showing {
+                    cx.notify();
+                }
+                idle += 1;
+                if showing || this.mobile.pairing.is_some() || idle >= STATUS_EVERY {
+                    idle = 0;
+                    cx.emit(SettingsEvent::MobileRefresh);
+                }
+                crate::schedule::Next::Every
+            },
+        ));
     }
 
-    /// Leaving the page closes its code, as unmounting MobileSettings did.
+    /// Leaving the page closes its code.
     pub(in crate::settings) fn leave_mobile(&mut self, cx: &mut Context<Self>) {
-        if self.section != Section::Connections {
-            return;
+        if let Some(poll) = self.mobile.poll.take() {
+            crate::schedule::cancel(poll, cx);
         }
         if self.ctx.mobile_invite.is_some() {
             cx.emit(SettingsEvent::MobileCancelInvite);
@@ -258,7 +249,7 @@ impl SettingsView {
         let (Some(status), Some(field)) = (&self.ctx.mobile, &self.mobile.remote) else {
             return;
         };
-        let remote = field.read(cx).content.trim().to_owned();
+        let remote = field.read(cx).text().trim().to_owned();
         if remote == status.remote_address {
             return;
         }
@@ -294,17 +285,12 @@ impl SettingsView {
 
     fn copy_invite(&mut self, url: String, cx: &mut Context<Self>) {
         cx.write_to_clipboard(ClipboardItem::new_string(url));
-        self.mobile.copied = true;
-        self.mobile.copied_reset = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(1500))
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                this.mobile.copied = false;
-                cx.notify();
-            });
-        }));
-        cx.notify();
+        self.mobile.copied.flash(
+            (),
+            Duration::from_millis(1500),
+            |this| &mut this.mobile.copied,
+            cx,
+        );
     }
 
     fn invite_qr(&mut self, url: &str) -> Option<Arc<Qr>> {
@@ -347,11 +333,11 @@ impl SettingsView {
                 div()
                     .mt_5()
                     .rounded_lg()
-                    .bg(red(0.05))
+                    .bg(crate::ui::danger(0.05))
                     .p_3()
                     .text_size(px(12.))
                     .line_height(px(19.5))
-                    .text_color(red(1.))
+                    .text_color(crate::ui::danger(1.))
                     .child(error.clone())
                     .into_any_element(),
             );
@@ -361,7 +347,7 @@ impl SettingsView {
                 div()
                     .mt_5()
                     .text_size(px(13.))
-                    .text_color(rgb(EMERALD))
+                    .text_color(rgb(crate::ui::SUCCESS))
                     .child(notice.clone())
                     .into_any_element(),
             );
@@ -379,7 +365,7 @@ impl SettingsView {
                 .text_color(content(0.45))
                 .child(text)
         };
-        // Below Your machines, set off as MobileSettings.tsx was.
+        // Below Your machines, set off by a rule.
         div()
             .relative()
             .mt_10()
@@ -477,23 +463,24 @@ impl SettingsView {
                     .into_any_element(),
             );
         }
-        controls.push(self.toggle(
-            "mobile-enabled",
-            "Accept connections",
-            status.enabled,
-            false,
-            cx,
-            move |this, on, cx| this.configure_mobile(on, open_router, remote.clone(), cx),
-        ));
+        controls.push(
+            self.toggle(
+                "mobile-enabled",
+                "Accept connections",
+                status.enabled,
+                false,
+                cx,
+                move |this, on, cx| this.configure_mobile(on, open_router, remote.clone(), cx),
+            )
+            .into_any_element(),
+        );
         div()
             .mt_5()
             .overflow_hidden()
             .rounded_xl()
             .border_1()
             .border_color(if stuck {
-                let mut amber: gpui::Hsla = rgb(AMBER).into();
-                amber.a = 0.3;
-                amber
+                crate::ui::warning(0.3)
             } else {
                 content(0.1)
             })
@@ -661,7 +648,7 @@ impl SettingsView {
             .into_any_element()
     }
 
-    /// MobileSettings.tsx's "Connect away from home" details.
+    /// The "Connect away from home" details.
     fn mobile_away(&mut self, status: &Status, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let open = self.mobile.away;
         let mut page = vec![
@@ -691,7 +678,7 @@ impl SettingsView {
             return page;
         }
         let field = self.remote_field(status, cx);
-        let unsaved = field.read(cx).content.trim() != status.remote_address;
+        let unsaved = field.read(cx).text().trim() != status.remote_address;
         let (enabled, remote) = (status.enabled, status.remote_address.clone());
         let paragraph = |text: SharedString| {
             div()
@@ -805,7 +792,7 @@ impl SettingsView {
         page
     }
 
-    /// PairPhoneDialog.tsx, presented by Shell alongside the other window
+    /// The pairing dialog, presented by Shell alongside the other window
     /// overlays so its scrim and centering cover the entire viewport.
     pub(crate) fn mobile_overlay_open(&self) -> bool {
         self.section == Section::Connections && self.ctx.mobile_invite.is_some()
@@ -820,14 +807,16 @@ impl SettingsView {
             return None;
         }
         let invite = self.ctx.mobile_invite.clone()?;
-        let left = invite.expires.saturating_sub(now());
+        let left = invite
+            .expires
+            .saturating_sub(monocode_core::time::now_ms() / 1000);
         let expired = left == 0;
         let busy = self.mobile.pairing.is_some();
         let qr = self.invite_qr(&invite.url);
         let viewport = window.viewport_size();
         let width = DIALOG_WIDTH.min((viewport.width.as_f32() - 24.).max(0.));
         let max_height = (viewport.height.as_f32() - 32.).max(0.);
-        // Keep the QR square on narrow windows, without growing past size-96.
+        // Keep the QR square on narrow windows, without growing past 384px.
         let qr_side = QR_SIDE.min((width - 50.).max(0.));
         let lead = "Open MonoCode on your phone, tap ";
         let action = "Connect to desktop";
@@ -909,17 +898,17 @@ impl SettingsView {
             .child(
                 pairing_icon_action(
                     "mobile-copy-link",
-                    if self.mobile.copied {
+                    if self.mobile.copied.is_shown(&()) {
                         "Copied pairing link"
                     } else {
                         "Copy pairing link"
                     },
-                    if self.mobile.copied {
+                    if self.mobile.copied.is_shown(&()) {
                         "check"
                     } else {
                         "response-copy"
                     },
-                    self.mobile.copied,
+                    self.mobile.copied.is_shown(&()),
                     expired,
                 )
                 .when(!expired, |d| {
@@ -1022,9 +1011,7 @@ impl SettingsView {
                         .shadow_2xl()
                         .border_1()
                         .border_color(content(0.07))
-                        .child(pairing_backdrop(
-                            self.ctx.classic || self.ctx.new_layout_boxy,
-                        ))
+                        .child(pairing_backdrop(self.ctx.layout.squared()))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(
                             div()
@@ -1042,7 +1029,7 @@ impl SettingsView {
     }
 }
 
-/// PairPhoneDialog's compact controls: an emerald copied check stays green
+/// The pairing dialog's compact controls: an emerald copied check stays green
 /// while hovered; the remaining icons brighten with the button.
 fn pairing_icon_action(
     id: &'static str,
@@ -1070,7 +1057,7 @@ fn pairing_icon_action(
         .child(if copied {
             // The tick grows in as the copy lands, like the Inbox's Copy link.
             icon(path, 14.)
-                .text_color(rgb(EMERALD))
+                .text_color(rgb(crate::ui::SUCCESS))
                 .with_animation(
                     "mobile-copied-tick",
                     Animation::new(Duration::from_millis(260))
@@ -1088,7 +1075,7 @@ fn pairing_icon_action(
         })
 }
 
-/// Modal.tsx's stationary GlassBackdrop, below the scrolling content.
+/// The dialog's stationary glass backdrop, below the scrolling content.
 fn pairing_backdrop(classic: bool) -> impl IntoElement {
     canvas(
         |_, _, _| {},
@@ -1101,17 +1088,9 @@ fn pairing_backdrop(classic: bool) -> impl IntoElement {
             } else {
                 content(0.02)
             };
-            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-            let fill = {
-                let mut fill = shell_fill();
-                fill.a = 1.;
-                fill
-            };
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
-            let quad = gpui::fill(bounds, fill)
-                .border_color(gpui::backdrop_blur_marker(24. * window.scale_factor()));
-            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-            let quad = gpui::fill(bounds, fill);
+            let mut opaque = shell_fill();
+            opaque.a = 1.;
+            let quad = crate::ui::blurred(bounds, fill, crate::ui::BLUR, opaque, window);
             window.paint_quad(quad.corner_radii(px(DIALOG_RADIUS)));
         },
     )
@@ -1119,15 +1098,15 @@ fn pairing_backdrop(classic: bool) -> impl IntoElement {
     .size_full()
 }
 
-/// A module edge in physical pixels. Snapping each edge independently fills
-/// the image area, like React's pixelated QR image, without shaving an entire
-/// logical pixel from every module on Retina displays.
+/// A module edge in physical pixels. Snapping each edge independently fills the
+/// image area without shaving an entire logical pixel from every module on
+/// Retina displays.
 fn qr_edge(index: usize, modules: usize, side: f32, scale: f32) -> f32 {
     (index as f32 * side * scale / modules as f32).round() / scale
 }
 
-/// React's expired image has opacity-15 and blur-[2px]. The QR ink is already
-/// dimmed; blur that image rectangle before painting the New code button.
+/// The expired QR image is blurred. The QR ink is already dimmed; blur that
+/// image rectangle before painting the New code button.
 fn expired_qr_blur() -> impl IntoElement {
     canvas(
         |_, _, _| {},
@@ -1157,8 +1136,8 @@ fn expired_qr_blur() -> impl IntoElement {
     .bottom(px(QR_PADDING))
 }
 
-/// Dark modules on white with the same two-module quiet zone as React's
-/// QRCode.toDataURL. All edges land on device pixels so cameras see crisp ink.
+/// Dark modules on white with a two-module quiet zone. All edges land on device
+/// pixels so cameras see crisp ink.
 fn qr_canvas(qr: Arc<Qr>) -> impl IntoElement {
     canvas(
         |_, _, _| {},
@@ -1235,8 +1214,8 @@ fn mascot_lineup() -> AnyElement {
         .into_any_element()
 }
 
-/// PairPhoneDialog's elliptical closest-side radial gradient, fading from
-/// twelve-percent content ink at its center to transparent at its edge.
+/// An elliptical closest-side radial gradient, fading from twelve-percent
+/// content ink at its center to transparent at its edge.
 fn mascot_glow() -> impl IntoElement {
     canvas(
         |_, _, _| {},
@@ -1314,23 +1293,23 @@ mod tests {
                         let settings = cx.new(|cx| {
                             let mut view = SettingsView::new(
                                 Section::Connections,
-                                Preferences {
+                                Preferences::from(monocode_core::prefs_schema::Preferences {
                                     notifications: false,
                                     ..Default::default()
-                                },
+                                }),
                                 SettingsContext {
                                     mobile: Some(Status::default()),
                                     mobile_invite: Some(monocode_core::mobile::Invite {
                                         url: format!("monocode://pair?i={}", "A".repeat(600)),
-                                        expires: now() + 900,
+                                        expires: monocode_core::time::now_ms() / 1000 + 900,
                                     }),
                                     ..Default::default()
                                 },
                                 cx,
                             );
-                            view.discovery_task = None;
-                            view.discovery_loading = false;
-                            view.mobile.poll = None;
+                            if let Some(poll) = view.mobile.poll.take() {
+                                crate::schedule::cancel(poll, cx);
+                            }
                             view
                         });
                         let changes = cx.observe(&settings, |_, _, cx| cx.notify());

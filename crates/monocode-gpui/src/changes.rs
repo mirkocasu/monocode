@@ -1,24 +1,29 @@
-//! GitChangesPanel.tsx in the inset layout: the Changes header with branch
+//! The Changes panel of the inset layout: the Changes header with branch
 //! actions, the commit box, sync and pull-request actions, and the staged
 //! and unstaged files as a list or a tree. Every Git call runs off-thread,
 //! one mutation at a time per checkout.
+use crate::fs_watch::Touched;
+use crate::git_actions::{
+    HarnessChoice, confirm, create_pr_blocking, discard_question, fail, generate_commit_message,
+    pick_text_harness,
+};
+use crate::ui::AnchorSlot;
+use crate::ui::icon;
 use crate::{
     file_icons::file_type_icon,
-    git_status::{GitChanged, ProjectGit},
+    git_status::{FileStatus, ProjectGit, checkout},
     input::{self, Input},
-    popover::{
-        Align, Anchor, AnchorSlot, Menu, MenuAction, MenuEvent, MenuItem, MenuStyle, menu_popover,
-    },
-    right_panel::*,
+    popover::{Align, Anchor, Menu, MenuAction, MenuEvent, MenuItem, MenuStyle, menu_popover},
     theme::*,
+    ui::*,
 };
 use gpui::{
-    AnyElement, App, Context, Entity, EventEmitter, FontWeight, Hsla, PromptLevel, Role,
-    SharedString, Subscription, Task, Window, div, prelude::*, px, rgb, uniform_list,
+    AnyElement, App, Context, Entity, EventEmitter, FontWeight, Hsla, Role, SharedString,
+    Subscription, Task, Window, div, prelude::*, px, uniform_list,
 };
+use monocode_core::util::paths::basename;
 use monocode_core::{
-    agent::{AccessMode, Settings},
-    provider::{self, Event, Kind, Request},
+    provider::Kind,
     scm::{self, ChangedFile, DiffIndex, Pr},
 };
 use serde::{Deserialize, Serialize};
@@ -29,14 +34,11 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
-const MOD: &str = if cfg!(target_os = "macos") {
-    "⌘"
-} else {
-    "Ctrl+"
-};
+/// Window activation reads the pull request again once its status is this old.
+const PR_TTL: Duration = Duration::from_secs(30);
 const ROW: f32 = 28.;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,6 +77,29 @@ enum FileAction {
     Unstage,
     Discard,
 }
+/// A push or a pull request moved remote refs only.
+const REFS: Touched = Touched {
+    entries: false,
+    content: false,
+    index: false,
+    refs: true,
+};
+impl FileAction {
+    /// What the action did to the checkout, so views reread only what they show.
+    fn touched(self) -> Touched {
+        match self {
+            Self::Stage | Self::Unstage => Touched {
+                index: true,
+                ..Default::default()
+            },
+            Self::Discard => Touched {
+                entries: true,
+                content: true,
+                ..Default::default()
+            },
+        }
+    }
+}
 
 /// One 28px line of the scrolling list.
 #[derive(Clone)]
@@ -90,7 +115,7 @@ enum Line {
         path: String,
         name: String,
         depth: usize,
-        status: Option<String>,
+        status: Option<FileStatus>,
         open: bool,
     },
 }
@@ -101,10 +126,10 @@ struct ChangeDir {
     path: String,
     dirs: Vec<ChangeDir>,
     files: Vec<usize>,
-    status: Option<String>,
+    status: Option<FileStatus>,
 }
-/// buildChangeTree / sortChangeDir: folders first, names compared as
-/// `localeCompare` roughly does, and a status shared by every descendant.
+/// Folders first, names compared the way a file manager sorts them, and a
+/// status shared by every descendant.
 fn build_tree(files: &[ChangedFile], members: &[usize]) -> ChangeDir {
     let mut root = ChangeDir::default();
     for &ix in members {
@@ -137,29 +162,26 @@ fn build_tree(files: &[ChangedFile], members: &[usize]) -> ChangeDir {
 fn locale_key(s: &str) -> (String, String) {
     (s.to_lowercase(), s.to_owned())
 }
-fn sort_dir(dir: &mut ChangeDir, files: &[ChangedFile]) -> Option<String> {
+fn sort_dir(dir: &mut ChangeDir, files: &[ChangedFile]) -> Option<FileStatus> {
     dir.dirs.sort_by_key(|d| locale_key(&d.name));
     dir.files
-        .sort_by_key(|&ix| locale_key(basename(&files[ix].relative)));
-    let mut status: Option<String> = None;
+        .sort_by_key(|&ix| locale_key(&basename(&files[ix].relative)));
+    let mut status: Option<FileStatus> = None;
     let mut mixed = false;
-    let mut merge = |next: Option<String>| match (next, &status) {
+    let mut merge = |next: Option<FileStatus>| match (next, &status) {
         (None, _) => mixed = true,
         (Some(n), None) => status = Some(n),
-        (Some(n), Some(s)) if &n != s => mixed = true,
+        (Some(n), Some(s)) if n != *s => mixed = true,
         _ => {}
     };
     for child in &mut dir.dirs {
         merge(sort_dir(child, files));
     }
     for &ix in &dir.files {
-        merge(Some(files[ix].status.clone()));
+        merge(Some(FileStatus::parse(&files[ix].status)));
     }
     dir.status = if mixed { None } else { status };
-    dir.status.clone()
-}
-fn basename(path: &str) -> &str {
-    path.rsplit('/').next().unwrap_or(path)
+    dir.status
 }
 fn dirname(relative: &str) -> &str {
     match relative.rfind('/') {
@@ -167,22 +189,20 @@ fn dirname(relative: &str) -> &str {
         _ => "",
     }
 }
-fn status_letter(status: &str) -> &'static str {
-    match status {
-        "untracked" => "U",
-        "added" => "A",
-        "deleted" => "D",
-        _ => "M",
+/// What the list says in place of files: loading, why the first read failed,
+/// or that nothing changed.
+fn placeholder(index: Option<&DiffIndex>, error: Option<&str>) -> Option<String> {
+    match index {
+        None => Some(error.map_or("Loading changes…".to_owned(), |error| {
+            format!("Could not read changes: {error}")
+        })),
+        Some(i) if i.files.is_empty() => Some(if i.ahead > 0 || i.behind > 0 {
+            sync_status_label(i)
+        } else {
+            "No uncommitted changes".into()
+        }),
+        _ => None,
     }
-}
-pub(crate) fn status_color(status: &str) -> Hsla {
-    rgb(match status {
-        "untracked" => SKY_400,
-        "added" => DIFF_ADD,
-        "deleted" => DIFF_DEL,
-        _ => AMBER_400,
-    })
-    .into()
 }
 fn sync_status_label(index: &DiffIndex) -> String {
     let plural = |n: i64| if n == 1 { "" } else { "s" };
@@ -224,6 +244,8 @@ pub(crate) struct Changes {
     pr: Option<Pr>,
     pr_branch: Option<String>,
     pr_request: u64,
+    /// The checkout and branch of the last pull request read, and its start.
+    pr_read: Option<(String, Option<String>, Instant)>,
     generate_cancel: Option<Arc<AtomicBool>>,
     staged_open: bool,
     changes_open: bool,
@@ -234,6 +256,8 @@ pub(crate) struct Changes {
     /// rather than a group-hover `display`, so layout and paint always agree.
     hovered: Option<usize>,
     lines: Vec<Line>,
+    /// `lines` predate the current snapshot: the panel was hidden when it came.
+    stale: bool,
     menu: Option<OpenMenu>,
     branch_anchor: AnchorSlot,
     commit_anchor: AnchorSlot,
@@ -242,12 +266,21 @@ pub(crate) struct Changes {
 impl EventEmitter<ChangesEvent> for Changes {}
 
 impl Changes {
-    pub(crate) fn new(git: Entity<ProjectGit>, _: &mut Window, cx: &mut Context<Self>) -> Self {
-        let message = cx.new(Input::commit_message);
+    pub(crate) fn new(
+        git: Entity<ProjectGit>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let message = cx.new(|cx| Input::textarea(cx).label("Commit message"));
+        // Every new snapshot notifies; GitChanged alone carries nothing new.
         let subscriptions = vec![
             cx.observe(&git, |this, _, cx| this.index_changed(cx)),
-            cx.subscribe(&git, |this, _, _: &GitChanged, cx| this.index_changed(cx)),
             cx.subscribe(&message, |_, _, _: &input::Changed, cx| cx.notify()),
+            cx.subscribe_in(
+                &message,
+                window,
+                |this, _, _: &input::Submitted, window, cx| this.commit(false, false, window, cx),
+            ),
         ];
         let mut this = Self {
             git,
@@ -262,6 +295,7 @@ impl Changes {
             pr: None,
             pr_branch: None,
             pr_request: 0,
+            pr_read: None,
             generate_cancel: None,
             staged_open: true,
             changes_open: true,
@@ -270,11 +304,13 @@ impl Changes {
             selected: None,
             hovered: None,
             lines: Vec::new(),
+            stale: false,
             menu: None,
             branch_anchor: AnchorSlot::default(),
             commit_anchor: AnchorSlot::default(),
             _subscriptions: subscriptions,
         };
+        this.set_amend(None, cx);
         this.rebuild(cx);
         this
     }
@@ -291,17 +327,47 @@ impl Changes {
             let request = self.pr_request;
             self.index_changed(cx);
             if self.pr_request == request {
-                self.load_pr(cx);
+                self.refresh_pr(cx);
             }
         }
     }
+    /// Whether closing the view would lose something: a commit message being
+    /// written or amended, or a git action still running.
+    pub(crate) fn holds_work(&self, cx: &App) -> bool {
+        self.busy.is_some()
+            || self.amend.is_some()
+            || !self.message.read(cx).text().trim().is_empty()
+    }
+    #[cfg(test)]
+    pub(crate) fn write_message(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.message
+            .update(cx, |m, cx| m.set_text(text.to_owned(), cx));
+    }
     pub(crate) fn resume(&mut self, cx: &mut Context<Self>) {
         if self.enabled {
-            self.load_pr(cx);
+            self.refresh_pr(cx);
         }
     }
-    fn index(&self, cx: &App) -> Option<DiffIndex> {
+    fn index(&self, cx: &App) -> Option<Arc<DiffIndex>> {
         self.git.read(cx).index.clone()
+    }
+    fn set_amend(
+        &mut self,
+        amend: Option<(Option<String>, Option<String>)>,
+        cx: &mut Context<Self>,
+    ) {
+        let (label, verb) = if amend.is_some() {
+            ("Amend message", "amend")
+        } else {
+            ("Message", "commit")
+        };
+        let placeholder = match self.message.read(cx).submit_hint(cx) {
+            Some(keys) => format!("{label} ({keys} to {verb})"),
+            None => label.into(),
+        };
+        self.amend = amend;
+        self.message
+            .update(cx, |m, cx| m.set_placeholder(placeholder, cx));
     }
     fn index_changed(&mut self, cx: &mut Context<Self>) {
         let git = self.git.read(cx);
@@ -310,7 +376,7 @@ impl Changes {
             // Checkouts don't share drafts or in-flight generation.
             self.cwd = project;
             self.cancel_generate();
-            self.amend = None;
+            self.set_amend(None, cx);
             self.pr = None;
             self.pr_branch = None;
             self.selected = None;
@@ -322,16 +388,38 @@ impl Changes {
             && (index.as_ref().map(|i| &i.branch) != Some(branch)
                 || index.as_ref().map(|i| &i.head) != Some(head))
         {
-            self.amend = None;
+            self.set_amend(None, cx);
             self.message
                 .update(cx, |m, cx| m.set_text(String::new(), cx));
         }
+        if !self.enabled {
+            // set_enabled catches up when the panel is shown, and render when
+            // the panel is drawn first, as while the right panel slides in.
+            self.stale = true;
+            cx.notify();
+            return;
+        }
         let branch = index.as_ref().and_then(|i| i.branch.clone());
-        if self.enabled && branch != self.pr_branch {
+        if branch != self.pr_branch {
             self.pr_branch = branch;
             self.load_pr(cx);
         }
         self.rebuild(cx);
+    }
+    /// The pull request for the current branch, unless it was read lately.
+    fn refresh_pr(&mut self, cx: &mut Context<Self>) {
+        let branch = self
+            .git
+            .read(cx)
+            .index
+            .as_ref()
+            .and_then(|i| i.branch.clone());
+        let fresh = self.pr_read.as_ref().is_some_and(|(cwd, read, at)| {
+            *cwd == self.cwd && *read == branch && at.elapsed() < PR_TTL
+        });
+        if !fresh {
+            self.load_pr(cx);
+        }
     }
     fn load_pr(&mut self, cx: &mut Context<Self>) {
         self.pr_request += 1;
@@ -342,10 +430,12 @@ impl Changes {
             .index
             .as_ref()
             .and_then(|i| i.branch.clone());
-        if self.cwd.is_empty() || self.cwd == "~" || branch.is_none() {
+        if checkout(&self.cwd).is_none() || branch.is_none() {
             self.pr = None;
+            self.pr_read = None;
             return;
         }
+        self.pr_read = Some((self.cwd.clone(), branch, Instant::now()));
         let path = PathBuf::from(&self.cwd);
         let work = cx
             .background_executor()
@@ -369,8 +459,13 @@ impl Changes {
         )
     }
     fn rebuild(&mut self, cx: &mut Context<Self>) {
+        self.build_lines(cx);
+        cx.notify();
+    }
+    fn build_lines(&mut self, cx: &App) {
+        self.stale = false;
         let index = self.git.read(cx).index.clone();
-        let (staged, unstaged) = Self::staged_unstaged(index.as_ref());
+        let (staged, unstaged) = Self::staged_unstaged(index.as_deref());
         let files = index.as_ref().map_or(&[][..], |i| &i.files[..]);
         let mut lines = Vec::new();
         for (kind, members, open) in [
@@ -396,9 +491,10 @@ impl Changes {
                 }
             }
         }
+        // The pointer may rest on the same row after a rebuild, and GPUI
+        // reports hover only when it changes.
+        self.hovered = self.hovered.filter(|&ix| ix < lines.len());
         self.lines = lines;
-        self.hovered = None;
-        cx.notify();
     }
     fn push_dir(&self, dir: &ChangeDir, kind: Kind2, depth: usize, lines: &mut Vec<Line>) {
         for child in &dir.dirs {
@@ -410,7 +506,7 @@ impl Changes {
                 path: child.path.clone(),
                 name: child.name.clone(),
                 depth,
-                status: child.status.clone(),
+                status: child.status,
                 open,
             });
             if open {
@@ -435,38 +531,16 @@ impl Changes {
         }));
         cx.notify();
     }
-    fn mutated(&mut self, cx: &mut Context<Self>) {
-        self.git.update(cx, |git, cx| git.changed(cx));
+    fn mutated(&mut self, touched: Touched, cx: &mut Context<Self>) {
+        self.git.update(cx, |git, cx| git.changed(touched, cx));
     }
-    /// `window.alert`.
-    fn fail(error: String, window: &mut Window, cx: &mut App) {
-        drop(window.prompt(PromptLevel::Critical, &error, None, &["OK"], cx));
-    }
-    /// confirmNative: Tauri's `ask` with the OK label it was given.
-    fn confirm(
-        message: String,
-        ok: &'static str,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> gpui::Task<bool> {
-        let answer = window.prompt(
-            PromptLevel::Warning,
-            &message,
-            None,
-            &[
-                gpui::PromptButton::ok(ok),
-                gpui::PromptButton::cancel("Cancel"),
-            ],
-            cx,
-        );
-        cx.background_executor()
-            .spawn(async move { matches!(answer.await, Ok(0)) })
-    }
-    /// Runs `work` against the checkout with `busy` held, then rereads.
+    /// Runs `work` against the checkout with `busy` held, then rereads what
+    /// it `touched`.
     fn run_git(
         &mut self,
         busy: String,
-        work: impl FnOnce(PathBuf) -> Result<(), String> + Send + 'static,
+        touched: Touched,
+        work: impl Fn(PathBuf) -> Result<(), String> + Send + 'static,
         then: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -477,15 +551,17 @@ impl Changes {
         self.busy = Some(busy);
         cx.notify();
         let path = PathBuf::from(&self.cwd);
-        let task = cx.background_executor().spawn(async move { work(path) });
+        let task = cx
+            .background_executor()
+            .spawn(async move { crate::git_status::mutate(&path, || work(path.clone())) });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.busy = None;
-                this.mutated(cx);
+                this.mutated(touched, cx);
                 match result {
                     Ok(()) => then(this, window, cx),
-                    Err(error) => Self::fail(error, window, cx),
+                    Err(error) => fail(error, window, cx),
                 }
                 cx.notify();
             });
@@ -507,6 +583,7 @@ impl Changes {
         let start = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
             this.run_git(
                 relative.clone(),
+                action.touched(),
                 move |path| match action {
                     FileAction::Stage => scm::stage_file(&path, &relative),
                     FileAction::Unstage => scm::unstage_file(&path, &relative),
@@ -521,18 +598,8 @@ impl Changes {
             start(self, window, cx);
             return;
         }
-        let name = basename(&file.relative).to_owned();
-        let untracked = file.status == "untracked";
-        let ask = Self::confirm(
-            if untracked {
-                format!("Delete untracked file {name}?")
-            } else {
-                format!("Discard changes in {name}? This cannot be undone.")
-            },
-            if untracked { "Delete" } else { "Discard" },
-            window,
-            cx,
-        );
+        let (question, ok) = discard_question(&file);
+        let ask = confirm(question, ok, true, window, cx);
         cx.spawn_in(window, async move |this, cx| {
             if ask.await {
                 let _ = this.update_in(cx, start);
@@ -552,6 +619,7 @@ impl Changes {
         let start = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
             this.run_git(
                 key.into(),
+                action.touched(),
                 move |path| match action {
                     FileAction::Stage => scm::stage_all(&path),
                     FileAction::Unstage => scm::unstage_all(&path),
@@ -567,29 +635,20 @@ impl Changes {
             return;
         }
         let index = self.index(cx);
-        let (_, unstaged) = Self::staged_unstaged(index.as_ref());
+        let (_, unstaged) = Self::staged_unstaged(index.as_deref());
         let Some(index) = index.filter(|_| !unstaged.is_empty()) else {
             return;
         };
-        let only = &index.files[unstaged[0]];
         let n = unstaged.len();
-        let untracked_only = n == 1 && only.status == "untracked";
-        let message = if untracked_only {
-            format!("Delete untracked file {}?", basename(&only.relative))
-        } else if n == 1 {
-            format!(
-                "Discard changes in {}? This cannot be undone.",
-                basename(&only.relative)
-            )
+        let (message, ok) = if n == 1 {
+            discard_question(&index.files[unstaged[0]])
         } else {
-            format!("Discard all unstaged changes in {n} files? This cannot be undone.")
+            (
+                format!("Discard all unstaged changes in {n} files? This cannot be undone."),
+                "Discard",
+            )
         };
-        let ask = Self::confirm(
-            message,
-            if untracked_only { "Delete" } else { "Discard" },
-            window,
-            cx,
-        );
+        let ask = confirm(message, ok, true, window, cx);
         cx.spawn_in(window, async move |this, cx| {
             if ask.await {
                 let _ = this.update_in(cx, start);
@@ -607,6 +666,7 @@ impl Changes {
         let key = format!("{}:{relative}", if stage { "stage" } else { "unstage" });
         self.run_git(
             key,
+            FileAction::Stage.touched(),
             move |path| {
                 if stage {
                     scm::stage_file(&path, &relative)
@@ -628,6 +688,7 @@ impl Changes {
         self.status = None;
         self.run_git(
             "pull".into(),
+            Touched::EVERYTHING,
             |path| scm::pull(&path),
             |this, _, cx| this.set_status("Pull complete", cx),
             window,
@@ -642,36 +703,34 @@ impl Changes {
             }
         }
     }
-    /// pickTextHarness: the background model picked in Settings, else the
-    /// conversation's provider when installed, else Claude Code, then Codex.
-    fn text_harness(&self, cx: &App) -> Option<TextHarness> {
+    /// What pick_text_harness chooses from: the conversation's provider and
+    /// the background model picked in Settings. Resolving them stats files, so
+    /// it runs with the work it is for.
+    fn text_harness(&self, cx: &App) -> HarnessChoice {
         let chosen = cx
             .try_global::<crate::settings::Preferences>()
             .and_then(|p| p.background_text_model());
-        pick_text_harness(self.text_provider, chosen)
+        (self.text_provider, chosen)
     }
     fn generate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let has_files = self.index(cx).is_some_and(|i| !i.files.is_empty());
         if !has_files || self.busy.is_some() || self.generate_cancel.is_some() {
             return;
         }
-        let Some(harness) = self.text_harness(cx) else {
-            Self::fail(
-                "No provider CLI is installed to write a commit message.".into(),
-                window,
-                cx,
-            );
-            return;
-        };
+        let (preferred, chosen) = self.text_harness(cx);
+        let outside = crate::outside::get(cx);
         let cancel = Arc::new(AtomicBool::new(false));
         self.generate_cancel = Some(cancel.clone());
         self.busy = Some("generate".into());
         cx.notify();
         let cwd = PathBuf::from(&self.cwd);
         let flag = cancel.clone();
-        let work = cx
-            .background_executor()
-            .spawn(async move { generate_commit_message(harness, cwd, flag) });
+        let work = cx.background_executor().spawn(async move {
+            let Some(harness) = pick_text_harness(outside.as_deref(), preferred, chosen) else {
+                return Err("No provider CLI is installed to write a commit message.".to_owned());
+            };
+            generate_commit_message(harness, cwd, flag)
+        });
         cx.spawn_in(window, async move |this, cx| {
             let result = work.await;
             let _ = this.update_in(cx, |this, window, cx| {
@@ -682,7 +741,7 @@ impl Changes {
                 this.busy = None;
                 match result {
                     Ok(message) => this.message.update(cx, |m, cx| m.set_text(message, cx)),
-                    Err(error) => Self::fail(error, window, cx),
+                    Err(error) => fail(error, window, cx),
                 }
                 cx.notify();
             });
@@ -702,27 +761,30 @@ impl Changes {
             let result = work.await;
             let _ = this.update_in(cx, |this, window, cx| match result {
                 Ok(head) => {
-                    if this.message.read(cx).content.trim().is_empty() {
+                    if this.message.read(cx).text().trim().is_empty() {
                         this.message.update(cx, |m, cx| m.set_text(head, cx));
                     }
                     let index = this.index(cx);
-                    this.amend = Some((
-                        index.as_ref().and_then(|i| i.branch.clone()),
-                        index.and_then(|i| i.head),
-                    ));
+                    this.set_amend(
+                        Some((
+                            index.as_ref().and_then(|i| i.branch.clone()),
+                            index.and_then(|i| i.head.clone()),
+                        )),
+                        cx,
+                    );
                     cx.notify();
                 }
-                Err(error) => Self::fail(error, window, cx),
+                Err(error) => fail(error, window, cx),
             });
         })
         .detach();
     }
 
     fn can_commit(&self, cx: &App) -> bool {
-        let index = self.git.read(cx).index.as_ref();
+        let index = self.git.read(cx).index.as_deref();
         let staged = index.is_some_and(|i| i.files.iter().any(|f| f.staged));
         (staged || self.amend.is_some())
-            && !self.message.read(cx).content.trim().is_empty()
+            && !self.message.read(cx).text().trim().is_empty()
             && self.busy.is_none()
     }
     fn on_default(index: Option<&DiffIndex>) -> bool {
@@ -735,7 +797,7 @@ impl Changes {
         let index = self.index(cx);
         let mut questions = Vec::new();
         if (push || create_pr)
-            && Self::on_default(index.as_ref())
+            && Self::on_default(index.as_deref())
             && let Some(branch) = index.as_ref().and_then(|i| i.branch.clone())
         {
             questions.push((
@@ -757,7 +819,7 @@ impl Changes {
         cx.spawn_in(window, async move |this, cx| {
             for (question, ok) in questions {
                 let Ok(ask) =
-                    this.update_in(cx, |_, window, cx| Self::confirm(question, ok, window, cx))
+                    this.update_in(cx, |_, window, cx| confirm(question, ok, false, window, cx))
                 else {
                     return;
                 };
@@ -778,20 +840,21 @@ impl Changes {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let message = self.message.read(cx).content.to_string();
+        let message = self.message.read(cx).text().to_string();
         let amend = self.amend.is_some();
         let pr = create_pr.then(|| self.text_harness(cx));
         self.run_git(
             if create_pr { "pr" } else { "commit" }.into(),
+            Touched {
+                index: true,
+                refs: true,
+                ..Default::default()
+            },
             move |path| {
-                scm::commit(&path, &message, amend)?;
-                if push || create_pr {
-                    scm::push(&path)?;
-                }
-                Ok(())
+                crate::git_actions::commit_and_push(&path, &message, amend, push || create_pr)
             },
             move |this, window, cx| {
-                this.amend = None;
+                this.set_amend(None, cx);
                 this.message
                     .update(cx, |m, cx| m.set_text(String::new(), cx));
                 if let Some(harness) = pr {
@@ -802,28 +865,33 @@ impl Changes {
             cx,
         );
     }
-    /// generatePrContent, `gh pr create`, then the browser.
+    /// Writes the pull request's text, runs `gh pr create`, then opens the
+    /// browser.
     fn open_created_pr(
         &mut self,
-        harness: Option<TextHarness>,
+        (preferred, chosen): HarnessChoice,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.busy = Some("pr".into());
         cx.notify();
         let cwd = PathBuf::from(&self.cwd);
-        let work = cx
-            .background_executor()
-            .spawn(async move { create_pr_blocking(harness, &cwd) });
+        let outside = crate::outside::get(cx);
+        let work = cx.background_executor().spawn(async move {
+            create_pr_blocking(
+                pick_text_harness(outside.as_deref(), preferred, chosen),
+                &cwd,
+            )
+        });
         cx.spawn_in(window, async move |this, cx| {
             let result = work.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.busy = None;
-                this.mutated(cx);
+                this.mutated(REFS, cx);
                 this.load_pr(cx);
                 match result {
                     Ok(url) => cx.open_url(url.trim()),
-                    Err(error) => Self::fail(error, window, cx),
+                    Err(error) => fail(error, window, cx),
                 }
                 cx.notify();
             });
@@ -833,6 +901,7 @@ impl Changes {
     fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.run_git(
             "sync".into(),
+            Touched::EVERYTHING,
             |path| scm::sync(&path),
             |this, _, cx| this.load_pr(cx),
             window,
@@ -842,7 +911,7 @@ impl Changes {
     fn create_pr(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let index = self.index(cx);
         let ahead = index.as_ref().is_some_and(|i| i.ahead > 0);
-        let question = Self::on_default(index.as_ref()).then(|| {
+        let question = Self::on_default(index.as_deref()).then(|| {
             format!(
                 "Create a pull request from default branch \"{}\"?",
                 index
@@ -855,7 +924,7 @@ impl Changes {
         cx.spawn_in(window, async move |this, cx| {
             if let Some(question) = question {
                 let Ok(ask) = this.update_in(cx, |_, window, cx| {
-                    Self::confirm(question, "OK", window, cx)
+                    confirm(question, "OK", false, window, cx)
                 }) else {
                     return;
                 };
@@ -867,6 +936,7 @@ impl Changes {
                 if ahead {
                     this.run_git(
                         "pr".into(),
+                        REFS,
                         |path| scm::push(&path),
                         move |this, window, cx| this.open_created_pr(harness, window, cx),
                         window,
@@ -951,7 +1021,7 @@ impl Changes {
         cx.notify();
     }
     fn push_options(&self, cx: &App) -> (bool, bool) {
-        let index = self.git.read(cx).index.as_ref();
+        let index = self.git.read(cx).index.as_deref();
         let has_remote = index.is_some_and(|i| i.remote.is_some());
         let diverged = index.is_some_and(|i| i.ahead > 0 && i.behind > 0);
         let head_pushed = index.is_some_and(|i| i.head_pushed);
@@ -1040,7 +1110,7 @@ impl Changes {
                         .when(menu_open, |d| d.bg(content(0.1)))
                         .when(!busy && !menu_open, |d| d.hover(|s| s.bg(content(0.05))))
                         .child(if self.busy.as_deref() == Some("pull") {
-                            spinner("pull-spin", "loader", 14.)
+                            crate::ui::live::loader("loader", 14.).into_any_element()
                         } else {
                             icon("more-horizontal", 16.)
                                 .text_color(content(if menu_open { 1. } else { 0.5 }))
@@ -1069,13 +1139,6 @@ impl Changes {
             .menu
             .as_ref()
             .is_some_and(|m| m.kind == MenuKind::Commit);
-        let placeholder = if amend {
-            format!("Amend message ({MOD}↩ to amend)")
-        } else {
-            format!("Message ({MOD}↩ to commit)")
-        };
-        self.message
-            .update(cx, |m, cx| m.set_placeholder(placeholder, cx));
         // `bg-content` buttons with `text-background-base`, 40% when unavailable.
         let solid: Hsla = content(1.);
         let face = if can_commit { solid } else { content(0.4) };
@@ -1134,7 +1197,7 @@ impl Changes {
                                         div()
                                             .absolute()
                                             .group_hover("generate", |s| s.opacity(0.))
-                                            .child(spinner("generate-spin", "loader", 14.)),
+                                            .child(crate::ui::live::loader("loader", 14.)),
                                     )
                                     .child(
                                         icon("x", 14.)
@@ -1299,7 +1362,7 @@ impl Changes {
                 d.child(
                     button("publish-branch", sync_title.clone(), !busy)
                         .child(if syncing {
-                            spinner("sync-spin", "loader", 14.)
+                            crate::ui::live::loader("loader", 14.).into_any_element()
                         } else {
                             glyph("cloud-upload")
                         })
@@ -1313,7 +1376,7 @@ impl Changes {
                 d.child(
                     button("sync-changes", sync_title.clone(), !busy)
                         .child(if syncing {
-                            spinner("sync-spin", "refresh-cw", 14.)
+                            crate::ui::live::loader("refresh-cw", 14.).into_any_element()
                         } else {
                             glyph("refresh-cw")
                         })
@@ -1352,7 +1415,7 @@ impl Changes {
                 d.child(
                     button("create-pr", title, enabled)
                         .child(if self.busy.as_deref() == Some("pr") {
-                            spinner("pr-spin", "loader", 14.)
+                            crate::ui::live::loader("loader", 14.).into_any_element()
                         } else {
                             glyph("git-pull-request")
                         })
@@ -1639,7 +1702,7 @@ impl Changes {
                                 div()
                                     .size(px(6.))
                                     .rounded_full()
-                                    .bg(status.as_deref().map_or(content(0.4), status_color)),
+                                    .bg(status.map_or(content(0.4), FileStatus::color)),
                             ),
                     )
                     .into_any_element()
@@ -1652,7 +1715,7 @@ impl Changes {
                     .selected
                     .as_ref()
                     .is_some_and(|(rel, k)| rel == &file.relative && *k == kind);
-                let name = basename(&file.relative).to_owned();
+                let name = basename(&file.relative);
                 let dir = if depth.is_some() {
                     ""
                 } else {
@@ -1660,11 +1723,12 @@ impl Changes {
                 };
                 let relative = file.relative.clone();
                 let open_path = file.path.clone();
-                let can_open = file.status != "deleted";
+                let can_open = FileStatus::parse(&file.status) != FileStatus::Deleted;
                 let row_file = file.clone();
                 let stage_file = file.clone();
                 div()
                     .id(("change-row", ix))
+                    .debug_selector(|| format!("change-row-{ix}"))
                     .on_hover(cx.listener(move |this, hovering: &bool, _, cx| {
                         this.hover_line(ix, *hovering, cx)
                     }))
@@ -1735,6 +1799,7 @@ impl Changes {
                     )
                     .child(
                         div()
+                            .debug_selector(|| format!("change-row-actions-{ix}"))
                             .flex_shrink_0()
                             .items_center()
                             .map(|d| {
@@ -1795,8 +1860,8 @@ impl Changes {
                             .font_family(crate::fonts::mono())
                             .text_size(px(11.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(status_color(&file.status))
-                            .child(status_letter(&file.status)),
+                            .text_color(FileStatus::parse(&file.status).color())
+                            .child(FileStatus::parse(&file.status).letter()),
                     )
                     .into_any_element()
             }
@@ -1804,128 +1869,9 @@ impl Changes {
     }
 }
 
-/// A provider CLI and model for one-off text, `None` for its default model.
-pub(crate) type TextHarness = (Kind, PathBuf, Option<String>);
-
-/// pickTextHarness: `chosen` (the background model picked in Settings) when
-/// installed, else `preferred`, then Claude Code, then Codex on their default
-/// models.
-pub(crate) fn pick_text_harness(
-    preferred: Kind,
-    chosen: Option<(Kind, Option<String>)>,
-) -> Option<TextHarness> {
-    chosen
-        .and_then(|(kind, model)| provider::resolve(kind).map(|binary| (kind, binary, model)))
-        .or_else(|| {
-            [preferred, Kind::Claude, Kind::Codex]
-                .into_iter()
-                .find_map(|kind| provider::resolve(kind).map(|binary| (kind, binary, None)))
-        })
-}
-
-/// generateCommitMessage: a message for the staged changes, written by a
-/// read-only turn of `kind`. Blocking.
-pub(crate) fn generate_commit_message(
-    harness: TextHarness,
-    cwd: PathBuf,
-    cancel: Arc<AtomicBool>,
-) -> Result<String, String> {
-    let kind = harness.0;
-    let context = scm::staged_context(&cwd)?;
-    let prompt =
-        scm::commit_message_prompt(context.branch.as_deref(), &context.summary, &context.patch);
-    let output = text_prompt(harness, cwd, prompt, cancel)?;
-    scm::parse_commit_message(&output).ok_or_else(|| {
-        let snippet: String = output
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .chars()
-            .take(240)
-            .collect();
-        if snippet.is_empty() {
-            format!(
-                "Could not generate a commit message. {} returned no text.",
-                kind.label()
-            )
-        } else {
-            format!("Could not generate a commit message. Model replied: {snippet}")
-        }
-    })
-}
-
-/// generatePrContent, falling back to the commits, then `gh pr create`; the
-/// new pull request's URL. Blocking.
-pub(crate) fn create_pr_blocking(
-    harness: Option<TextHarness>,
-    cwd: &std::path::Path,
-) -> Result<String, String> {
-    let range = scm::range_context(cwd)?;
-    let parsed = harness.and_then(|harness| {
-        let output = text_prompt(
-            harness,
-            cwd.to_path_buf(),
-            scm::pr_content_prompt(&range),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .ok()?;
-        scm::parse_pr_content(&output)
-    });
-    let first = range.commit_summary.lines().next().unwrap_or("").trim();
-    let title = parsed
-        .as_ref()
-        .map(|(t, _)| t.clone())
-        .filter(|t| !t.is_empty())
-        .or_else(|| (!first.is_empty()).then(|| first.to_owned()))
-        .unwrap_or_else(|| format!("Update {}", range.head));
-    let body = parsed
-        .map(|(_, b)| b)
-        .filter(|b| !b.is_empty())
-        .unwrap_or_else(|| range.commit_summary.trim().to_owned());
-    scm::pr_create(cwd, &title, &body, &range.base, &range.head)
-}
-
-/// A read-only one-shot turn, as the React text harness runs: the final
-/// assistant message's text.
-fn text_prompt(
-    (kind, binary, model): TextHarness,
-    cwd: PathBuf,
-    prompt: String,
-    cancel: Arc<AtomicBool>,
-) -> Result<String, String> {
-    let request = Request {
-        kind,
-        binary,
-        cwd,
-        prompt,
-        provider_id: None,
-        model,
-        settings: Settings {
-            access: AccessMode::ReadOnly,
-            ..Default::default()
-        },
-    };
-    let mut text = String::new();
-    provider::run(request, cancel.clone(), |events| {
-        if cancel.load(Ordering::SeqCst) {
-            return Err("Cancelled".into());
-        }
-        for event in events {
-            match event {
-                Event::BeginAssistant => text.clear(),
-                Event::Text(chunk) => text.push_str(&chunk),
-                _ => {}
-            }
-        }
-        Ok(())
-    })?;
-    Ok(text)
-}
-
 impl Render for Changes {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let available = !self.cwd.is_empty() && self.cwd != "~";
-        if !available {
+        if checkout(&self.cwd).is_none() {
             return div()
                 .px_3()
                 .py_2()
@@ -1934,16 +1880,13 @@ impl Render for Changes {
                 .child("No project folder")
                 .into_any_element();
         }
+        if self.stale {
+            self.build_lines(cx);
+        }
         let index = self.git.read(cx).index.clone();
-        let empty = match &index {
-            None => Some("Loading changes…".to_owned()),
-            Some(i) if i.files.is_empty() => Some(if i.ahead > 0 || i.behind > 0 {
-                sync_status_label(i)
-            } else {
-                "No uncommitted changes".into()
-            }),
-            _ => None,
-        };
+        let git = self.git.read(cx);
+        let failed = index.is_none() && git.error().is_some();
+        let empty = placeholder(index.as_deref(), git.error());
         let count = self.lines.len();
         let entity = cx.entity();
         let menu = self.menu.as_ref().map(|open| {
@@ -1972,7 +1915,20 @@ impl Render for Changes {
                             .py_2()
                             .text_size(px(12.))
                             .text_color(content(0.45))
-                            .child(text),
+                            .child(text)
+                            .when(failed, |d| {
+                                d.child(
+                                    div()
+                                        .id("retry-changes")
+                                        .mt_1()
+                                        .cursor_pointer()
+                                        .text_color(content(0.8))
+                                        .child("Retry")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.git.update(cx, |git, cx| git.reload(cx))
+                                        })),
+                                )
+                            }),
                     ),
                 ),
                 None => d.child(
@@ -1994,19 +1950,294 @@ impl Render for Changes {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[gpui::test]
-    fn enabling_an_enabled_changes_panel_does_not_reload(cx: &mut gpui::TestAppContext) {
+    use gpui::Focusable;
+    use std::sync::atomic::AtomicU64;
+
+    struct Repo(PathBuf);
+    impl Repo {
+        fn new() -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let root = std::env::temp_dir().join(format!(
+                "monocode-changes-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::SeqCst)
+            ));
+            std::fs::create_dir_all(&root).unwrap();
+            let repo = Self(root);
+            repo.git(&["init", "--quiet"]);
+            // Commits made by the view read the repository's own config.
+            for (key, value) in [
+                ("user.name", "Test"),
+                ("user.email", "test@example.com"),
+                ("commit.gpgsign", "false"),
+                ("core.hooksPath", "/dev/null"),
+            ] {
+                repo.git(&["config", key, value]);
+            }
+            repo
+        }
+        fn git(&self, args: &[&str]) -> String {
+            let result = std::process::Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .current_dir(&self.0)
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            String::from_utf8_lossy(&result.stdout).trim().to_owned()
+        }
+        fn cwd(&self) -> String {
+            self.0.to_string_lossy().into_owned()
+        }
+    }
+    impl Drop for Repo {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn open(
+        project: String,
+        cx: &mut gpui::TestAppContext,
+    ) -> (gpui::WindowHandle<Changes>, Entity<ProjectGit>) {
+        let mut git = None;
         let window = cx.update(|cx| {
+            crate::input::bind(cx);
             cx.open_window(Default::default(), |window, cx| {
-                let git = cx.new(|cx| ProjectGit::new("~".into(), cx));
-                cx.new(|cx| Changes::new(git, window, cx))
+                let project_git = cx.new(|cx| ProjectGit::new(project, cx));
+                git = Some(project_git.clone());
+                cx.new(|cx| Changes::new(project_git, window, cx))
             })
             .unwrap()
         });
+        (window, git.unwrap())
+    }
+
+    fn snapshot(branch: &str, files: &[&str]) -> DiffIndex {
+        DiffIndex {
+            branch: Some(branch.into()),
+            files: files.iter().map(|name| f(name, "modified")).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[gpui::test]
+    fn command_enter_in_the_message_commits_the_staged_files(cx: &mut gpui::TestAppContext) {
+        let repo = Repo::new();
+        std::fs::write(repo.0.join("notes.txt"), "first\n").unwrap();
+        repo.git(&["add", "notes.txt"]);
+        let (window, _) = open(repo.cwd(), cx);
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+        window
+            .update(visual, |changes, window, cx| {
+                changes
+                    .message
+                    .update(cx, |m, cx| m.set_text("Add notes".into(), cx));
+                window.focus(&changes.message.focus_handle(cx), cx);
+            })
+            .unwrap();
+        visual.run_until_parked();
+        visual.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-enter"
+        } else {
+            "ctrl-enter"
+        });
+        visual.run_until_parked();
+        assert_eq!(repo.git(&["log", "-1", "--format=%s"]), "Add notes");
+        window
+            .update(visual, |changes, _, cx| {
+                assert!(changes.message.read(cx).text().is_empty());
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn staging_a_file_does_not_tell_the_views_that_refs_moved(cx: &mut gpui::TestAppContext) {
+        let repo = Repo::new();
+        std::fs::write(repo.0.join("notes.txt"), "first\n").unwrap();
+        let (window, git) = open(repo.cwd(), cx);
+        cx.run_until_parked();
+        let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let _heard = cx.update({
+            let events = events.clone();
+            |cx| {
+                cx.subscribe(&git, move |_, event: &crate::git_status::GitChanged, _| {
+                    events.borrow_mut().push(*event)
+                })
+            }
+        });
+        let file = git
+            .read_with(cx, |git, _| git.index.clone())
+            .and_then(|index| index.files.first().cloned())
+            .expect("the new file is listed");
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        window
+            .update(visual, |changes, window, cx| {
+                changes.run_file(file, FileAction::Stage, window, cx)
+            })
+            .unwrap();
+        visual.run_until_parked();
+        assert!(
+            repo.git(&["diff", "--cached", "--name-only"])
+                .contains("notes.txt")
+        );
+        let events = events.borrow();
+        assert!(
+            events.iter().any(|event| event.status),
+            "the stage is announced: {events:?}"
+        );
+        assert!(
+            events.iter().all(|event| !event.refs),
+            "a stage moves no branch, so History and the pickers keep what they read: {events:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn row_actions_stay_under_a_resting_pointer_after_a_rebuild(cx: &mut gpui::TestAppContext) {
+        let (window, git) = open("/nonexistent/monocode-changes-hover".into(), cx);
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+        set_index(&git, snapshot("main", &["a.rs", "b.rs"]), visual);
+        window
+            .update(visual, |changes, _, cx| changes.set_enabled(true, cx))
+            .unwrap();
+        visual.run_until_parked();
+        let shown = |visual: &mut gpui::VisualTestContext| {
+            visual
+                .debug_bounds("change-row-actions-2")
+                .is_some_and(|actions| actions.size.width > px(0.))
+        };
+        assert!(!shown(visual));
+        let row = visual.debug_bounds("change-row-2").unwrap();
+        visual.simulate_mouse_move(row.center(), None, Default::default());
+        visual.run_until_parked();
+        assert!(shown(visual));
+        set_index(&git, snapshot("main", &["a.rs", "b.rs", "c.rs"]), visual);
+        visual.run_until_parked();
+        assert!(
+            shown(visual),
+            "the row under the pointer keeps its stage and discard buttons"
+        );
+    }
+
+    fn set_index(git: &Entity<ProjectGit>, index: DiffIndex, cx: &mut gpui::TestAppContext) {
+        git.update(cx, |git, cx| {
+            git.index = Some(Arc::new(index));
+            cx.notify();
+        });
+    }
+
+    /// A pane that holds a Changes panel and draws it only when `drawn`.
+    struct Holder {
+        changes: Entity<Changes>,
+        drawn: bool,
+    }
+    impl Render for Holder {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .when(self.drawn, |d| d.child(self.changes.clone()))
+        }
+    }
+    fn open_held(
+        project: String,
+        drawn: bool,
+        cx: &mut gpui::TestAppContext,
+    ) -> (
+        gpui::WindowHandle<Holder>,
+        Entity<Changes>,
+        Entity<ProjectGit>,
+    ) {
+        let mut held = None;
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |window, cx| {
+                let git = cx.new(|cx| ProjectGit::new(project, cx));
+                let changes = cx.new(|cx| Changes::new(git.clone(), window, cx));
+                held = Some((changes.clone(), git));
+                cx.new(|_| Holder { changes, drawn })
+            })
+            .unwrap()
+        });
+        let (changes, git) = held.unwrap();
+        (window, changes, git)
+    }
+
+    #[gpui::test]
+    fn a_hidden_panel_rebuilds_its_rows_only_when_shown(cx: &mut gpui::TestAppContext) {
+        let (_window, changes, git) =
+            open_held("/nonexistent/monocode-changes-hidden".into(), false, cx);
+        cx.run_until_parked();
+        set_index(&git, snapshot("main", &["a.rs", "b.rs"]), cx);
+        cx.run_until_parked();
+        changes.update(cx, |changes, cx| {
+            assert!(changes.lines.is_empty(), "hidden: no rows were built");
+            changes.set_enabled(true, cx);
+            assert_eq!(changes.lines.len(), 3);
+        });
+    }
+
+    #[gpui::test]
+    fn a_panel_drawn_before_it_is_shown_lists_the_current_files(cx: &mut gpui::TestAppContext) {
+        let (window, _changes, git) =
+            open_held("/nonexistent/monocode-changes-sliding".into(), true, cx);
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+        set_index(&git, snapshot("main", &["a.rs", "b.rs"]), visual);
+        visual.run_until_parked();
+        assert!(
+            visual.debug_bounds("change-row-2").is_some(),
+            "a panel still sliding in shows the files it will list once shown"
+        );
+    }
+
+    #[gpui::test]
+    fn window_activation_reuses_a_recent_pull_request_status(cx: &mut gpui::TestAppContext) {
+        let (window, git) = open("/nonexistent/monocode-changes-pr".into(), cx);
+        cx.run_until_parked();
+        set_index(&git, snapshot("feature", &[]), cx);
+        let read = window
+            .update(cx, |changes, _, cx| {
+                changes.set_enabled(true, cx);
+                let read = changes.pr_request;
+                changes.resume(cx);
+                changes.set_enabled(false, cx);
+                changes.set_enabled(true, cx);
+                assert_eq!(
+                    changes.pr_request, read,
+                    "a fresh status is not fetched again"
+                );
+                read
+            })
+            .unwrap();
+        set_index(&git, snapshot("other", &[]), cx);
+        window
+            .update(cx, |changes, _, cx| {
+                assert_eq!(changes.pr_request, read + 1, "a new branch reads its own");
+                changes.pr_read.as_mut().unwrap().2 -= PR_TTL;
+                changes.resume(cx);
+                assert_eq!(changes.pr_request, read + 2, "a stale status is read again");
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn enabling_an_enabled_changes_panel_does_not_reload(cx: &mut gpui::TestAppContext) {
+        let (window, git) = open("/nonexistent/monocode-changes-enabled".into(), cx);
+        cx.run_until_parked();
+        set_index(&git, snapshot("feature", &[]), cx);
         window
             .update(cx, |changes, _, cx| {
                 changes.set_enabled(true, cx);
                 let request = changes.pr_request;
+                assert!(request > 0, "showing the panel read its status");
                 changes.set_enabled(true, cx);
                 assert_eq!(request, changes.pr_request);
                 changes.set_enabled(false, cx);
@@ -2015,6 +2246,54 @@ mod tests {
             })
             .unwrap();
     }
+    #[gpui::test]
+    fn the_commit_placeholder_follows_amend_and_the_submit_binding(cx: &mut gpui::TestAppContext) {
+        let (mod_key, shifted, bound) = if cfg!(target_os = "macos") {
+            ("⌘", "⌘⇧", "cmd")
+        } else {
+            ("Ctrl+", "Ctrl+Shift+", "ctrl")
+        };
+        let window = cx.update(|cx| {
+            crate::input::bind(cx);
+            cx.open_window(Default::default(), |window, cx| {
+                let git = cx.new(|cx| ProjectGit::new("~".into(), cx));
+                cx.new(|cx| Changes::new(git, window, cx))
+            })
+            .unwrap()
+        });
+        window
+            .update(cx, |changes, _, cx| {
+                let placeholder = |changes: &Changes, cx: &gpui::App| {
+                    changes.message.read(cx).placeholder_text().to_string()
+                };
+                assert_eq!(
+                    placeholder(changes, cx),
+                    format!("Message ({mod_key}↩ to commit)")
+                );
+                changes.set_amend(Some((None, None)), cx);
+                assert_eq!(
+                    placeholder(changes, cx),
+                    format!("Amend message ({mod_key}↩ to amend)")
+                );
+                changes.set_amend(None, cx);
+                assert_eq!(
+                    placeholder(changes, cx),
+                    format!("Message ({mod_key}↩ to commit)")
+                );
+                cx.bind_keys([gpui::KeyBinding::new(
+                    &format!("{bound}-shift-enter"),
+                    crate::input::SubmitSecondary,
+                    Some("Composer"),
+                )]);
+                changes.set_amend(None, cx);
+                assert_eq!(
+                    placeholder(changes, cx),
+                    format!("Message ({shifted}↩ to commit)")
+                );
+            })
+            .unwrap();
+    }
+
     fn f(relative: &str, status: &str) -> ChangedFile {
         ChangedFile {
             path: format!("/r/{relative}"),
@@ -2025,6 +2304,23 @@ mod tests {
             staged: false,
             unstaged: true,
         }
+    }
+    #[test]
+    fn a_failed_first_read_says_why_instead_of_loading_forever() {
+        assert_eq!(placeholder(None, None).as_deref(), Some("Loading changes…"));
+        assert_eq!(
+            placeholder(None, Some("host unreachable")).as_deref(),
+            Some("Could not read changes: host unreachable")
+        );
+        let listed = DiffIndex {
+            files: vec![f("a.rs", "modified")],
+            ..Default::default()
+        };
+        assert_eq!(placeholder(Some(&listed), Some("stale error")), None);
+        assert_eq!(
+            placeholder(Some(&DiffIndex::default()), None).as_deref(),
+            Some("No uncommitted changes")
+        );
     }
     #[test]
     fn tree_nests_sorts_and_rolls_status_up() {
@@ -2040,8 +2336,8 @@ mod tests {
         assert_eq!(src.name, "src");
         assert_eq!(src.files, [1, 0]);
         assert_eq!(src.status, None);
-        assert_eq!(src.dirs[0].status.as_deref(), Some("untracked"));
-        assert_eq!(status_letter("untracked"), "U");
+        assert_eq!(src.dirs[0].status, Some(FileStatus::Untracked));
+        assert_eq!(FileStatus::Untracked.letter(), "U");
         assert_eq!(dirname("a/b/c.rs"), "a/b");
         assert_eq!(dirname("c.rs"), "");
     }

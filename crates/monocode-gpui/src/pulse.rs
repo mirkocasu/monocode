@@ -4,21 +4,25 @@
 //! A view that paints a loop leases the clock for itself. Each tick notifies
 //! every leased view together, so all loops land in one frame instead of one
 //! frame per spinner, and at 30Hz or less instead of the display's 120Hz. A
-//! lease ends when its view was notified but did not paint a loop again, so
-//! a closed, scrolled-away or hidden spinner stops costing anything, and the
-//! clock parks once no lease is left. While no window is visible the clock
-//! slows every loop down further; a visible window behind another app's keeps
-//! the full pace, since its loops are still on screen.
-use gpui::{
-    AnyElement, App, Element, ElementId, EntityId, Global, GlobalElementId, InspectorElementId,
-    IntoElement, LayoutId, Pixels, Window,
-};
+//! loop drawn by live paint only runs that paint again; any other loop
+//! renders its view again. A lease ends when its view was notified but did
+//! not draw a loop again, so a closed, scrolled-away or hidden spinner stops
+//! costing anything, and the clock parks once no lease is left. While no
+//! window is visible the clock slows every loop down further; a visible
+//! window behind another app's keeps the full pace, since its loops are still
+//! on screen.
+//!
+//! The clock is a job of the [scheduler](crate::schedule) on a grid of
+//! [`TICK`]s. It sleeps until the first tick any lease or waiter is due, not
+//! every tick, and a new item that falls due sooner wakes it.
+use crate::schedule::{self, JobId, Next, Rule, Tick};
+use gpui::{App, EntityId, Global, Window};
 use std::{
     collections::HashMap,
     time::{Duration, Instant},
 };
 
-const TICK: Duration = Duration::from_millis(33);
+const TICK: Duration = crate::motion::FRAME_30;
 /// A hidden app's loops tick this many times slower.
 const BACKGROUND_STRIDE: u64 = 8;
 
@@ -43,82 +47,149 @@ impl Rate {
 
 type FrameCallback = Box<dyn FnOnce(&mut App)>;
 struct Lease {
+    /// How often it ticks until it next falls due.
     rate: Rate,
-    /// Painted a loop since the clock last notified it.
-    painted: bool,
-    on_tick: Option<FrameCallback>,
+    /// The fastest rate a loop asked for since it last fell due. None when
+    /// no loop was drawn, which ends the lease.
+    requested: Option<Rate>,
+    /// A loop asked while rendering, so the view renders again; otherwise
+    /// only its live paint runs again.
+    renders: bool,
 }
 
 #[derive(Default)]
 struct Clock {
     epoch: Option<Instant>,
     leases: HashMap<EntityId, Lease>,
+    /// Work waiting for a tick of its rate, see [`request_frame`].
+    frames: Vec<(Rate, FrameCallback)>,
     /// Waiters for the next tick, see [`beat`].
     beats: Vec<async_channel::Sender<()>>,
-    tick: u64,
+    job: Option<JobId>,
+    /// Where the tick grid started, set when the clock starts running.
+    origin: Option<Instant>,
+    /// The last grid tick handled.
+    last: u64,
+    /// The grid tick the job is set to wake at.
+    planned: u64,
+    #[cfg(test)]
+    wakeups: usize,
+    /// No window is visible: every rate is [`BACKGROUND_STRIDE`] times slower.
+    background: bool,
     running: bool,
 }
 impl Global for Clock {}
 
-/// Keeps the view being drawn repainting at `rate`. Call it while rendering
+/// Keeps the view being rendered repainting at `rate`. Call it while rendering
 /// or painting a loop, every time the loop is drawn. Returns false, and
 /// leases nothing, under reduced motion: draw the loop's resting frame.
 pub(crate) fn request(rate: Rate, window: &Window, cx: &mut App) -> bool {
-    request_inner(rate, window, cx, None)
+    !cx.reduce_motion() && lease(rate, true, window, cx)
 }
 
-/// Stream presentation uses the same coalesced 30Hz wakeup as decorative
-/// loops, advancing its state before notifying rather than spawning a timer.
+/// [`request`] for motion the user drives, such as a game being played, which
+/// keeps its pace under reduced motion.
+pub(crate) fn request_unreduced(rate: Rate, window: &Window, cx: &mut App) {
+    lease(rate, true, window, cx);
+}
+
+/// [`request`] for a loop drawn by live paint (see [`crate::ui::live`]): its
+/// ticks run that paint again without rendering any view. Call it from the
+/// live paint, every time it runs.
+pub(crate) fn request_live(rate: Rate, window: &Window, cx: &mut App) -> bool {
+    !cx.reduce_motion() && lease(rate, false, window, cx)
+}
+
+/// Runs `on_tick` on the next tick of `rate`, on the coalesced 30Hz wakeup
+/// decorative loops share. Stream presentation advances its state there
+/// rather than spawning a timer. It leases no view: the loops of the view
+/// that asked keep their own pace. Returns false under reduced motion.
 pub(crate) fn request_frame(
     rate: Rate,
-    window: &Window,
     cx: &mut App,
     on_tick: impl FnOnce(&mut App) + 'static,
-) -> bool {
-    request_inner(rate, window, cx, Some(Box::new(on_tick)))
-}
-
-fn request_inner(
-    rate: Rate,
-    window: &Window,
-    cx: &mut App,
-    mut on_tick: Option<FrameCallback>,
 ) -> bool {
     if cx.reduce_motion() {
         return false;
     }
+    cx.default_global::<Clock>()
+        .frames
+        .push((rate, Box::new(on_tick)));
+    arm(Some(rate), cx);
+    true
+}
+
+fn lease(rate: Rate, renders: bool, window: &Window, cx: &mut App) -> bool {
     let view = window.current_view();
     let clock = cx.default_global::<Clock>();
-    clock
-        .leases
-        .entry(view)
-        .and_modify(|lease| {
-            lease.painted = true;
-            if on_tick.is_some() {
-                lease.on_tick = on_tick.take();
-            }
-            if lease.rate.stride() > rate.stride() {
-                lease.rate = rate;
-            }
-        })
-        .or_insert_with(|| Lease {
-            rate,
-            painted: true,
-            on_tick,
-        });
+    let lease = clock.leases.entry(view).or_insert(Lease {
+        rate,
+        requested: None,
+        renders: false,
+    });
+    lease.renders |= renders;
+    lease.requested = Some(match lease.requested {
+        Some(old) if old.stride() <= rate.stride() => old,
+        _ => rate,
+    });
+    if lease.rate.stride() > rate.stride() {
+        lease.rate = rate;
+    }
+    arm(Some(rate), cx);
+    true
+}
+
+/// Starts the clock if it is parked, and wakes it if what was just added
+/// falls due before it next would. `rate` is None for a beat waiter.
+fn arm(rate: Option<Rate>, cx: &mut App) {
+    let now = cx.background_executor().now();
+    let clock = cx.default_global::<Clock>();
     if !clock.running {
         clock.running = true;
-        cx.spawn(async move |cx| {
-            loop {
-                cx.background_executor().timer(TICK).await;
-                if !cx.update(tick) {
-                    break;
-                }
-            }
-        })
-        .detach();
+        clock.origin = Some(now);
+        clock.last = 0;
+        clock.planned = u64::MAX;
     }
-    true
+    let due = clock.next_due(rate, now);
+    if due >= clock.planned {
+        return;
+    }
+    clock.planned = due;
+    let job = match clock.job {
+        Some(job) => job,
+        None => {
+            let job = schedule::every_app(cx, TICK, Rule::Always, pulse);
+            cx.global_mut::<Clock>().job = Some(job);
+            job
+        }
+    };
+    schedule::wake(job, cx);
+}
+
+impl Clock {
+    fn grid_tick(&self, now: Instant) -> u64 {
+        let origin = self.origin.unwrap_or(now);
+        (now.saturating_duration_since(origin).as_nanos() / TICK.as_nanos()) as u64
+    }
+    fn modulus(&self, rate: Rate) -> u64 {
+        rate.stride()
+            * if self.background {
+                BACKGROUND_STRIDE
+            } else {
+                1
+            }
+    }
+    /// The first grid tick after now at which something of `rate` is due.
+    fn next_due(&self, rate: Option<Rate>, now: Instant) -> u64 {
+        let tick = self.grid_tick(now).max(self.last);
+        match rate {
+            None => tick + 1,
+            Some(rate) => {
+                let m = self.modulus(rate);
+                (tick / m + 1) * m
+            }
+        }
+    }
 }
 
 /// Time on the shared clock, so loops of one period stay in step.
@@ -142,159 +213,108 @@ pub(crate) fn running(cx: &App) -> bool {
     cx.try_global::<Clock>().is_some_and(|clock| clock.running)
 }
 
-/// Waits for the clock's next tick, or returns at once while no loop runs.
-/// Work that would otherwise draw a frame of its own, such as a streamed
-/// reply's updates, lands in the loops' frame instead.
+/// Waits for the clock's next tick, starting the clock when no loop runs, so
+/// work that would otherwise draw a frame of its own, such as a streamed
+/// reply's updates, lands in one 30Hz frame whatever is on screen.
 pub(crate) async fn beat(cx: &mut gpui::AsyncApp) {
-    // Tests park the executor without advancing the clock, so a tick would
-    // never come; they apply updates as soon as they arrive.
-    if cfg!(test) {
+    if !cx.update(|cx| crate::outside::live(cx)) {
         return;
     }
-    let beat = cx.update(|cx| {
-        let clock = cx.default_global::<Clock>();
-        clock.running.then(|| {
-            let (tx, rx) = async_channel::bounded(1);
-            clock.beats.push(tx);
-            rx
-        })
-    });
-    if let Some(beat) = beat {
-        beat.recv().await.ok();
-    }
+    next_beat(cx).await;
 }
 
-fn tick(cx: &mut App) -> bool {
-    let background = !app_visible(cx);
+async fn next_beat(cx: &mut gpui::AsyncApp) {
+    let beat = cx.update(|cx| {
+        let (tx, rx) = async_channel::bounded(1);
+        cx.default_global::<Clock>().beats.push(tx);
+        arm(None, cx);
+        rx
+    });
+    beat.recv().await.ok();
+}
+
+fn pulse(cx: &mut App, schedule: Tick) -> Next {
+    let now = cx.background_executor().now();
     let clock = cx.global_mut::<Clock>();
+    clock.background = !schedule.visibility.is_visible();
+    if !clock.running {
+        return Next::Idle;
+    }
+    let tick = clock.grid_tick(now);
+    let last = clock.last;
+    let background = clock.background;
+    if tick <= last {
+        return plan(clock, now);
+    }
     // Before the loops notify, so whatever the waiters change draws with them.
     for beat in clock.beats.drain(..) {
         beat.try_send(()).ok();
     }
-    clock.tick = clock.tick.wrapping_add(1);
-    let tick = clock.tick;
+    clock.last = tick;
+    #[cfg(test)]
+    {
+        clock.wakeups += 1;
+    }
+    let due_at = |rate: Rate| {
+        let m = rate.stride() * if background { BACKGROUND_STRIDE } else { 1 };
+        tick / m > last / m
+    };
     let mut due = Vec::new();
     clock.leases.retain(|view, lease| {
-        let stride = lease.rate.stride() * if background { BACKGROUND_STRIDE } else { 1 };
-        if !tick.is_multiple_of(stride) {
+        if !due_at(lease.rate) {
             return true;
         }
-        if !lease.painted {
+        let Some(rate) = lease.requested.take() else {
             return false;
-        }
-        lease.painted = false;
-        due.push((*view, lease.on_tick.take()));
+        };
+        lease.rate = rate;
+        due.push((*view, std::mem::take(&mut lease.renders)));
         true
     });
-    if clock.leases.is_empty() {
-        clock.running = false;
-        return false;
+    let (frames, waiting) = std::mem::take(&mut clock.frames)
+        .into_iter()
+        .partition::<Vec<_>, _>(|(rate, _)| due_at(*rate));
+    clock.frames = waiting;
+    let next = plan(clock, now);
+    for (_, callback) in frames {
+        callback(cx);
     }
-    for (view, callback) in due {
-        if let Some(callback) = callback {
-            callback(cx);
-        } else {
+    for (view, renders) in due {
+        if renders {
             // A loop's frames keep its size; views can keep their measurements.
             cx.notify_paint(view);
+        } else {
+            cx.notify_live(view);
         }
     }
-    true
+    next
 }
 
-/// Whether one of the app's windows has focus.
-pub(crate) fn app_active(cx: &mut App) -> bool {
-    cx.windows().into_iter().any(|window| {
-        window
-            .update(cx, |_, window, _| window.is_window_active())
-            .unwrap_or(false)
-    })
-}
-
-/// Whether any window is on screen: an inactive window can still be in view.
-fn app_visible(cx: &mut App) -> bool {
-    cx.windows().into_iter().any(|window| {
-        window
-            .update(cx, |_, window, _| window.is_visible())
-            .unwrap_or(false)
-    })
-}
-
-/// A repeating animation on the shared clock: `build` gets the fraction of
-/// `period` elapsed and returns the frame. Reduced motion draws phase zero.
-pub(crate) fn looping<E: IntoElement>(
-    id: impl Into<ElementId>,
-    period: Duration,
-    rate: Rate,
-    build: impl FnOnce(f32) -> E + 'static,
-) -> Looping {
-    Looping {
-        id: id.into(),
-        period,
-        rate,
-        build: Some(Box::new(move |phase| build(phase).into_any_element())),
+/// Parks the clock when nothing is left, else sleeps until the first tick
+/// anything is due.
+fn plan(clock: &mut Clock, now: Instant) -> Next {
+    if clock.leases.is_empty() && clock.frames.is_empty() && clock.beats.is_empty() {
+        clock.running = false;
+        clock.planned = u64::MAX;
+        return Next::Idle;
     }
-}
-
-pub(crate) struct Looping {
-    id: ElementId,
-    period: Duration,
-    rate: Rate,
-    build: Option<Box<dyn FnOnce(f32) -> AnyElement>>,
-}
-impl IntoElement for Looping {
-    type Element = Self;
-    fn into_element(self) -> Self {
-        self
-    }
-}
-impl Element for Looping {
-    type RequestLayoutState = AnyElement;
-    type PrepaintState = ();
-    fn id(&self) -> Option<ElementId> {
-        Some(self.id.clone())
-    }
-    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
-        None
-    }
-    fn request_layout(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> (LayoutId, AnyElement) {
-        let phase = if request(self.rate, window, cx) {
-            phase(self.period, cx)
-        } else {
-            0.
-        };
-        let build = self.build.take().expect("a loop lays out once");
-        let mut element = build(phase);
-        (element.request_layout(window, cx), element)
-    }
-    fn prepaint(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        _: gpui::Bounds<Pixels>,
-        element: &mut AnyElement,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        element.prepaint(window, cx);
-    }
-    fn paint(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        _: gpui::Bounds<Pixels>,
-        element: &mut AnyElement,
-        _: &mut (),
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        element.paint(window, cx);
-    }
+    let tick = clock.last;
+    let next = clock
+        .leases
+        .values()
+        .map(|lease| lease.rate)
+        .chain(clock.frames.iter().map(|(rate, _)| *rate))
+        .map(|rate| {
+            let m = clock.modulus(rate);
+            (tick / m + 1) * m
+        })
+        .chain((!clock.beats.is_empty()).then_some(tick + 1))
+        .min()
+        .unwrap_or(tick + 1);
+    clock.planned = next;
+    let origin = clock.origin.unwrap_or(now);
+    let at = origin + TICK * next as u32;
+    Next::After(at.saturating_duration_since(now))
 }
 
 #[cfg(test)]
@@ -302,6 +322,18 @@ mod tests {
     use super::*;
     use gpui::{Context, Render, TestAppContext, div, prelude::*};
     use std::{cell::Cell, rc::Rc};
+
+    /// A loop that renders its view again on every frame, as a hand-drawn
+    /// canvas would.
+    fn render_loop(rate: Rate) -> impl IntoElement {
+        gpui::canvas(
+            move |_, window, cx| {
+                request(rate, window, cx);
+            },
+            |_, _, _, _| {},
+        )
+        .size_1()
+    }
 
     struct Spinner {
         spinning: bool,
@@ -311,14 +343,9 @@ mod tests {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             self.renders.set(self.renders.get() + 1);
             let spinning = self.spinning;
-            div().size_4().when(spinning, |d| {
-                d.child(looping(
-                    "spin",
-                    Duration::from_secs(1),
-                    Rate::Smooth,
-                    |_| div(),
-                ))
-            })
+            div()
+                .size_4()
+                .when(spinning, |d| d.child(render_loop(Rate::Smooth)))
         }
     }
 
@@ -384,6 +411,64 @@ mod tests {
     }
 
     #[gpui::test]
+    fn the_clock_sleeps_until_the_slowest_loop_is_due(cx: &mut TestAppContext) {
+        struct Slow(Rc<Cell<usize>>);
+        impl Render for Slow {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.0.set(self.0.get() + 1);
+                div().size_4().child(render_loop(Rate::Low))
+            }
+        }
+        cx.update(|cx| cx.set_reduce_motion(false));
+        let renders = Rc::new(Cell::new(0));
+        let (_view, cx) = cx.add_window_view(|_, _| Slow(renders.clone()));
+        cx.run_until_parked();
+        let wakeups = cx.update(|_, cx| cx.global::<Clock>().wakeups);
+        let first = renders.get();
+        cx.executor().advance_clock(TICK * 16);
+        cx.run_until_parked();
+        assert_eq!(
+            renders.get() - first,
+            4,
+            "a slow loop still draws at its rate"
+        );
+        assert_eq!(
+            cx.update(|_, cx| cx.global::<Clock>().wakeups) - wakeups,
+            4,
+            "and the main thread wakes only for those frames"
+        );
+    }
+
+    #[gpui::test]
+    fn a_beat_wakes_a_clock_that_is_sleeping_through_a_slow_loop(cx: &mut TestAppContext) {
+        struct Slow;
+        impl Render for Slow {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_4().child(render_loop(Rate::Low))
+            }
+        }
+        cx.update(|cx| cx.set_reduce_motion(false));
+        let (_view, cx) = cx.add_window_view(|_, _| Slow);
+        cx.run_until_parked();
+        let beat = Rc::new(Cell::new(false));
+        cx.spawn({
+            let beat = beat.clone();
+            async move |mut cx| {
+                next_beat(&mut cx).await;
+                beat.set(true);
+            }
+        })
+        .detach();
+        cx.run_until_parked();
+        cx.executor().advance_clock(TICK);
+        cx.run_until_parked();
+        assert!(
+            beat.get(),
+            "the beat does not wait for the slow loop's turn"
+        );
+    }
+
+    #[gpui::test]
     fn reduced_motion_leases_nothing(cx: &mut TestAppContext) {
         cx.update(|cx| cx.set_reduce_motion(true));
         let renders = Rc::new(Cell::new(0));
@@ -399,6 +484,101 @@ mod tests {
         assert_eq!(renders.get(), first);
     }
 
+    struct Mixed {
+        smooth: bool,
+        stream: bool,
+        renders: Rc<Cell<usize>>,
+    }
+    impl Render for Mixed {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            self.renders.set(self.renders.get() + 1);
+            let (smooth, stream) = (self.smooth, self.stream);
+            let view = cx.entity().downgrade();
+            div()
+                .size_4()
+                .child(render_loop(Rate::Half))
+                .child(gpui::canvas(
+                    move |_, window, cx| {
+                        if smooth {
+                            request(Rate::Smooth, window, cx);
+                        }
+                        if stream {
+                            // A stream step that finds nothing to show and
+                            // doesn't notify.
+                            request_frame(Rate::Smooth, cx, move |cx| {
+                                let _ =
+                                    view.update(cx, |mixed: &mut Mixed, _| mixed.stream = false);
+                            });
+                        }
+                    },
+                    |_, _, _, _| {},
+                ))
+        }
+    }
+
+    #[gpui::test]
+    fn a_lease_slows_back_down_once_its_fast_loop_stops(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_reduce_motion(false));
+        let renders = Rc::new(Cell::new(0));
+        let (view, cx) = cx.add_window_view(|_, _| Mixed {
+            smooth: true,
+            stream: false,
+            renders: renders.clone(),
+        });
+        cx.run_until_parked();
+        view.update(cx, |view, _| view.smooth = false);
+        // One tick still at the fast rate, which renders without it.
+        cx.executor().advance_clock(TICK * 2);
+        cx.run_until_parked();
+        let start = renders.get();
+        cx.executor().advance_clock(TICK * 8);
+        cx.run_until_parked();
+        assert_eq!(renders.get() - start, 4, "half rate: every other tick");
+    }
+
+    #[gpui::test]
+    fn a_stream_step_that_does_not_notify_keeps_the_views_loops_going(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_reduce_motion(false));
+        let renders = Rc::new(Cell::new(0));
+        let (_view, cx) = cx.add_window_view(|_, _| Mixed {
+            smooth: false,
+            stream: true,
+            renders: renders.clone(),
+        });
+        cx.run_until_parked();
+        let start = renders.get();
+        cx.executor().advance_clock(TICK * 8);
+        cx.run_until_parked();
+        assert_eq!(
+            renders.get() - start,
+            4,
+            "the half-rate loop keeps its pace"
+        );
+    }
+
+    #[gpui::test]
+    fn a_beat_comes_on_the_next_tick_without_any_loop(cx: &mut TestAppContext) {
+        let beat = Rc::new(Cell::new(false));
+        cx.spawn({
+            let beat = beat.clone();
+            async move |mut cx| {
+                next_beat(&mut cx).await;
+                beat.set(true);
+            }
+        })
+        .detach();
+        cx.run_until_parked();
+        assert!(!beat.get(), "a beat waits for the clock");
+        assert!(cx.update(|cx| running(cx)));
+        cx.executor().advance_clock(TICK);
+        cx.run_until_parked();
+        assert!(beat.get());
+        assert!(
+            !cx.update(|cx| running(cx)),
+            "the clock parks after the beat"
+        );
+    }
+
     #[gpui::test]
     fn stream_callbacks_share_the_clock_and_release_their_lease(cx: &mut TestAppContext) {
         struct Stream {
@@ -410,9 +590,9 @@ mod tests {
                 let active = self.active;
                 let view = cx.entity().downgrade();
                 div().size_4().child(gpui::canvas(
-                    move |_, window, cx| {
+                    move |_, _, cx| {
                         if active {
-                            request_frame(Rate::Smooth, window, cx, move |cx| {
+                            request_frame(Rate::Smooth, cx, move |cx| {
                                 let _ = view.update(cx, |stream, cx| {
                                     if stream.active {
                                         stream.ticks.set(stream.ticks.get() + 1);

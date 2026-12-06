@@ -1,15 +1,11 @@
-//! Branch and worktree RPCs shared with the original remote project pickers.
+//! Branch and worktree RPCs of a remote host.
 use super::{Branch, Snapshot, Worktree};
-use crate::remote::{default_connections, parse_remote_path, remote_path, Connections};
+use crate::remote::{default_connections, Connections};
+use crate::util::paths::{parse_remote_path, remote_path};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{path::Path, sync::Arc};
 
-#[derive(Deserialize)]
-struct Project {
-    id: String,
-    cwd: String,
-}
 #[derive(Deserialize)]
 struct Trees {
     worktrees: Vec<Worktree>,
@@ -37,7 +33,11 @@ impl Context {
     fn request(&self, method: &str, mut params: Value) -> Result<Value, String> {
         params["projectId"] = json!(self.project);
         params["cwd"] = json!(self.cwd);
-        self.connections.request(&self.machine, method, params)
+        let reply = self.connections.request(&self.machine, method, params);
+        if reply.is_err() {
+            self.connections.forget_project(&self.machine, &self.cwd);
+        }
+        reply
     }
     fn trees(&self) -> Result<Vec<Worktree>, String> {
         let listed: Trees = decode(self.request("git.worktrees", json!({}))?)?;
@@ -55,48 +55,32 @@ fn decode<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, String> {
     serde_json::from_value(value).map_err(|error| format!("Invalid remote Git response: {error}"))
 }
 fn context(cwd: &Path) -> Result<Context, String> {
+    context_with(default_connections()?, cwd)
+}
+fn context_with(connections: Arc<Connections>, cwd: &Path) -> Result<Context, String> {
     let remote = parse_remote_path(&cwd.to_string_lossy()).ok_or("Invalid remote working copy")?;
-    let connections = default_connections()?;
     let machine = connections
         .machine_for_environment(&remote.environment_id)?
         .id;
-    let projects: Vec<Project> =
-        decode(connections.request(&machine, "projects.list", json!({}))?)?;
-    let mut project = projects
-        .iter()
-        .find(|project| key(&project.cwd) == key(&remote.host_path))
-        .map(|project| project.id.clone());
-    // Worktrees commonly live beside, rather than under, their main checkout.
-    if project.is_none() {
-        for candidate in &projects {
-            let listed =
-                connections.request(&machine, "git.worktrees", json!({"projectId":candidate.id}));
-            if let Ok(listed) = listed.and_then(decode::<Trees>) {
-                if listed
-                    .worktrees
-                    .iter()
-                    .any(|tree| !tree.missing && key(&tree.path) == key(&remote.host_path))
-                {
-                    project = Some(candidate.id.clone());
-                    break;
-                }
-            }
-        }
-    }
+    let project = connections
+        .project_id(&machine, &remote.host_path)?
+        .ok_or("Choose an available worktree of this project")?;
     Ok(Context {
         connections,
         machine,
-        project: project.ok_or("Choose an available worktree of this project")?,
+        project,
         environment: remote.environment_id,
         cwd: remote.host_path,
     })
 }
 fn key(path: &str) -> String {
-    crate::files::path_key(path)
+    crate::util::paths::path_key(path)
 }
 
 pub(super) fn snapshot(cwd: &Path) -> Result<Snapshot, String> {
-    let context = context(cwd)?;
+    snapshot_in(context(cwd)?, cwd)
+}
+fn snapshot_in(context: Context, cwd: &Path) -> Result<Snapshot, String> {
     let branches: Branches = decode(context.request("git.branches", json!({}))?)?;
     let trees = context.trees()?;
     Ok(Snapshot {
@@ -144,4 +128,40 @@ pub(super) fn create_worktree(
     )?)?;
     tree.path = remote_path(&context.environment, &tree.path);
     Ok(tree)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::remote::test_host::host_fixture;
+
+    #[test]
+    fn branch_snapshots_find_their_project_once() {
+        let branches = json!({"result":{"current":"main","branches":["main"],"remotes":[]}});
+        let trees = json!({"result":{"worktrees":[{"path":"/home/code","branch":"main","head":"abc","main":true,"missing":false}]}});
+        let (url, requests, server) = host_fixture(vec![
+            json!({"result":{"protocolVersion":1,"environmentId":"env","name":"Server"}}),
+            json!({"result":[{"id":"p1","cwd":"/home/code"}]}),
+            branches.clone(),
+            trees.clone(),
+            branches,
+            trees,
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let connections = Arc::new(Connections::new(dir.path()));
+        connections.connect("".into(), url, "a".repeat(43)).unwrap();
+        let cwd = Path::new("remote://env/home/code");
+        for _ in 0..2 {
+            let context = context_with(connections.clone(), cwd).unwrap();
+            let snapshot = snapshot_in(context, cwd).unwrap();
+            assert_eq!(snapshot.current.as_deref(), Some("main"));
+            assert_eq!(snapshot.worktrees[0].path, "remote://env/home/code");
+        }
+        server.join().unwrap();
+        let listed = requests
+            .iter()
+            .filter(|request| request.payload["method"] == "projects.list")
+            .count();
+        assert_eq!(listed, 1);
+    }
 }

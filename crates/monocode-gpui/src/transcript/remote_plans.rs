@@ -1,6 +1,7 @@
-//! The original PlanPreview actions, backed by host-owned plan identities.
+//! The plan preview actions, backed by host-owned plan identities.
 use super::*;
 use crate::conversation::remote_plans::Plan;
+use crate::ui::icon;
 use gpui::AnyElement;
 
 impl TranscriptView {
@@ -62,7 +63,7 @@ impl TranscriptView {
                             .justify_end()
                             .gap_2()
                             .child(
-                                crate::settings::widgets::secondary_button(
+                                crate::ui::secondary_button(
                                     SharedString::from(format!("open-plan-{}", plan.id)),
                                     "Open plan",
                                     false,
@@ -80,7 +81,7 @@ impl TranscriptView {
                                 )),
                             )
                             .child(
-                                crate::settings::widgets::secondary_button(
+                                crate::ui::secondary_button(
                                     SharedString::from(format!("build-plan-{}", plan.id)),
                                     "Build approved plan",
                                     false,
@@ -114,15 +115,15 @@ mod tests {
             let view=cx.new(|cx| {
                 let mut view=TranscriptView::new();
                 view.patch(0,vec![
-                    Row{role:"user".into(),text:"Make a plan".into(),first:true,sent_at:None},
-                    Row{role:"remote-plan".into(),text:serde_json::json!({"id":"host-plan","text":"# Plan\n\n- Step","status":"ready","streaming":false}).to_string(),first:true,sent_at:None},
-                    Row{role:"assistant".into(),text:"Ready for review".into(),first:true,sent_at:None}
+                    Row{role:"user".into(),text:"Make a plan".into(),first:true,sent_at:None, action: None},
+                    Row{role:"remote-plan".into(),text:serde_json::json!({"id":"host-plan","text":"# Plan\n\n- Step","status":"ready","streaming":false}).to_string(),first:true,sent_at:None, action: None},
+                    Row{role:"assistant".into(),text:"Ready for review".into(),first:true,sent_at:None, action: None}
                 ],cx);
                 view
             });
             let cards:Vec<_>=view.read(cx).rows.iter().filter(|row|matches!(row.body,Body::RemotePlan(_))).collect();
             assert_eq!(cards.len(),1);
-            assert_eq!(cards[0].key.0,1);
+            assert_eq!(cards[0].key.at,1);
             assert_eq!(view.read(cx).source_rows()[2].text,"Ready for review");
         });
     }

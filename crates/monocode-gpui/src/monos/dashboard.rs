@@ -1,16 +1,25 @@
 //! The Overview tab: who the Mono is and what it is doing, its code
 //! contributions as a dithered calendar, today's numbers, what runs next and
 //! what it made today.
-use super::*;
-use crate::right_panel::{DIFF_ADD, DIFF_DEL, format_integer, tabular};
-use crate::runtime::{Database, locked};
-use crate::visuals::dither::{
-    Align, CELL, Grid, Label, Motion, glow, hoverable, inked, pointer, readout,
+use super::{MonoStatus, Monos, avatar, panels::Route};
+use crate::shell::monos::MonoSession;
+use crate::store::{Database, locked};
+use crate::theme::*;
+use crate::ui::icon;
+use crate::ui::{format_integer, tabular};
+use crate::visuals::{
+    dither::{Align, Label, Motion, hoverable, pointer, readout},
+    halftone::{CELL, Grid, glow, inked},
 };
 use chrono::{DateTime, Datelike, Duration as Days, Local, NaiveDate};
-use gpui::{Bounds, Div, FontWeight, Hsla, canvas, point, size};
+use gpui::{
+    AnyElement, App, Bounds, Context, Div, FontWeight, Hsla, Pixels, Role, SharedString, Window,
+    div, point, prelude::*, px, rgb, size,
+};
 use monocode_core::contributions::{self, Contribution, Kind};
-use monocode_core::time::{now_ms, relative};
+use monocode_core::mono::{Mono, habits::Habit};
+use monocode_core::time::{local_day, now_ms, relative};
+use monocode_core::transcript::{Role as RowRole, message_text, tool_call};
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant;
@@ -52,8 +61,6 @@ const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 const FRESH: std::time::Duration = std::time::Duration::from_secs(30);
 /// How often opened pull requests are checked on GitHub for merging.
 const LANDED_EVERY: std::time::Duration = std::time::Duration::from_secs(15 * 60);
-/// The marker a session's saved history has been scanned under.
-const SCANNED: &str = "contributions-scanned:";
 
 /// A Mono's contributions as the Overview shows them.
 pub(super) struct Loaded {
@@ -61,7 +68,7 @@ pub(super) struct Loaded {
     days: Arc<Vec<Day>>,
     /// Pull requests merged today, by the Mono or after it opened them.
     merged_today: usize,
-    landed_checked: Instant,
+    pub(super) landed_checked: Option<Instant>,
 }
 
 /// Every day from the graph's first Sunday through `today`, with what was
@@ -108,41 +115,51 @@ pub(super) fn merged_on(items: &[Contribution], day: NaiveDate) -> usize {
         .len()
 }
 
-/// What a saved tool call must mention to possibly be a contribution.
-const MENTIONS: [&str; 4] = ["git commit", "git -C", "gh pr", "pull_request"];
-
 /// Finds the contributions in a session's saved history, once. Later ones
 /// are recorded as its turns run. Sessions that never ran a matching command
 /// are ruled out by SQLite and never loaded.
 fn scan(store: &Database, session: i64) {
-    let key = format!("{SCANNED}{session}");
-    let (rows, cwd, at) = {
-        let Ok(store) = locked(store) else { return };
-        if store.setting(&key).ok().flatten().is_some() {
-            return;
+    let key = monocode_core::store::keys::contributions_scanned(session);
+    let Ok(initial) = store.read(|store| {
+        if store.setting(&key)?.is_some() {
+            return Ok(None);
         }
-        if !store.session_mentions(session, &MENTIONS).unwrap_or(true) {
-            let _ = store.save_setting(&key, "1");
-            return;
-        }
-        let Some(summary) = store.mono_session(session).ok().flatten() else {
-            let _ = store.save_setting(&key, "1");
-            return;
-        };
-        let mut rows = store.load(session).map(|t| t.rows).unwrap_or_default();
-        if let Ok(Some(before)) = store.history_before(session)
-            && let Ok(page) = store.load_before(session, before, true)
+        if !store
+            .session_mentions(session, &contributions::MENTIONS)
+            .unwrap_or(true)
         {
-            rows.splice(0..0, page.rows);
+            return Ok(Some(None));
         }
-        (rows, summary.cwd, summary.updated_at)
+        let Some(summary) = store.mono_session(session)? else {
+            return Ok(Some(None));
+        };
+        let rows = store.load(session)?.rows;
+        let before = store.history_before(session)?;
+        Ok(Some(Some((rows, before, summary.cwd, summary.updated_at))))
+    }) else {
+        return;
     };
+    let Some(state) = initial else {
+        return;
+    };
+    let Some((mut rows, mut before, cwd, at)) = state else {
+        if let Ok(store) = locked(store) {
+            let _ = store.save_setting(&key, "1");
+        }
+        return;
+    };
+    while let Some(cursor) = before {
+        let Ok(page) = store.read(|store| store.load_before(session, cursor, false)) else {
+            break;
+        };
+        rows.splice(0..0, page.rows);
+        before = page.before;
+    }
     // Git runs without the store lock.
-    let resolved: Vec<_> = rows
-        .iter()
-        .filter(|row| row.role == "tool")
-        .filter(|row| MENTIONS.iter().any(|w| row.text.contains(w)))
-        .filter_map(|row| serde_json::from_str::<monocode_core::tool::ToolCall>(&row.text).ok())
+    let resolved: Vec<_> = (0..rows.len())
+        .filter(|&at| rows[at].role == RowRole::Tool && rows[at].first)
+        .filter(|&at| contributions::may_contribute(&message_text(&rows, at)))
+        .filter_map(|at| tool_call(&rows, at))
         .flat_map(|tool| contributions::found(&tool))
         .map(|found| {
             let item = contributions::resolve(&found, session, std::path::Path::new(&cwd), at);
@@ -174,7 +191,7 @@ fn check_landed(store: &Database, sessions: &[i64]) {
         .filter(|c| c.kind == Kind::Opened && !settled.contains(c.reference.as_str()))
         .take(10)
     {
-        if let Ok(Some(at)) = contributions::merged_at(&opened.reference) {
+        if let Ok(Some(at)) = contributions::merged_at_blocking(&opened.reference) {
             let landed = Contribution {
                 kind: Kind::Landed,
                 at,
@@ -222,10 +239,6 @@ pub(super) fn streak(days: &[Day]) -> usize {
     tail.take_while(|d| d.count() > 0).count()
 }
 
-pub(super) fn local_day(ms: u64) -> Option<NaiveDate> {
-    DateTime::from_timestamp_millis(ms as i64).map(|t| t.with_timezone(&Local).date_naive())
-}
-
 /// Dithered tone per level: a quarter of the cells up to every cell.
 const TONES: [f32; 5] = [0., 0.25, 0.5, 0.75, 1.];
 /// Each day is a square of 4×4 dither cells, a cell apart.
@@ -241,174 +254,277 @@ fn graph(days: Arc<Vec<Day>>, tint: Hsla, motion: Motion) -> AnyElement {
     let levels = levels(&days);
     let start = days.first().map(|d| d.date);
     let height = MONTHS + (7 * PITCH) as f32 * CELL + LEGEND;
-    let map = canvas(
-        |_, _, _| {},
-        move |bounds, _, window, cx| {
-            let Some(start) = start else { return };
-            let track = content(0.07);
-            let pitch = PITCH as f32 * CELL;
-            let square = SQUARE as f32 * CELL;
-            let grid = Grid::new(
-                bounds.origin + point(px(GUTTER), px(MONTHS)),
-                bounds.size.width.as_f32() - GUTTER,
-                7. * pitch,
+    let map = move |bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App| {
+        let Some(start) = start else { return };
+        let track = content(0.07);
+        let pitch = PITCH as f32 * CELL;
+        let square = SQUARE as f32 * CELL;
+        let grid = Grid::new(
+            bounds.origin + point(px(GUTTER), px(MONTHS)),
+            bounds.size.width.as_f32() - GUTTER,
+            7. * pitch,
+        );
+        let weeks = (days.len() as i32 + 6) / 7;
+        // A narrow panel keeps the latest weeks, as calendars do.
+        let fits = ((grid.cols + PITCH - SQUARE) / PITCH).clamp(1, weeks);
+        let skip = weeks - fits;
+        let day = |c: i32, r: i32| {
+            let ix = ((c + skip) * 7 + r) as usize;
+            (r < 7).then_some(ix).filter(|ix| *ix < days.len())
+        };
+        // Weeks thicken in left to right.
+        let grown: Vec<f32> = (0..fits)
+            .map(|c| motion.at(c as f32 * 12., 420., window, cx))
+            .collect();
+        let hovered = pointer(bounds, window).and_then(|(x, y)| {
+            let (x, y) = (x - GUTTER, y - MONTHS);
+            if x < 0. || y < 0. {
+                return None;
+            }
+            let (c, r) = ((x / pitch) as i32, (y / pitch) as i32);
+            (c < fits).then_some(()).and(day(c, r)).map(|ix| (c, r, ix))
+        });
+        let today = days.len() - 1;
+        if levels[today] > 0 {
+            let c = (today / 7) as i32 - skip;
+            let r = (today % 7) as f32;
+            glow(
+                window,
+                Bounds::new(
+                    grid.origin + point(px(c as f32 * pitch), px(r * pitch)),
+                    size(px(square), px(square)),
+                ),
+                tint,
+                0.35,
             );
-            let weeks = (days.len() as i32 + 6) / 7;
-            // A narrow panel keeps the latest weeks, as calendars do.
-            let fits = ((grid.cols + PITCH - SQUARE) / PITCH).clamp(1, weeks);
-            let skip = weeks - fits;
-            let day = |c: i32, r: i32| {
-                let ix = ((c + skip) * 7 + r) as usize;
-                (r < 7).then_some(ix).filter(|ix| *ix < days.len())
-            };
-            // Weeks thicken in left to right.
-            let grown: Vec<f32> = (0..fits)
-                .map(|c| motion.at(c as f32 * 12., 420., window, cx))
-                .collect();
-            let hovered = pointer(bounds, window).and_then(|(x, y)| {
-                let (x, y) = (x - GUTTER, y - MONTHS);
-                if x < 0. || y < 0. {
-                    return None;
-                }
-                let (c, r) = ((x / pitch) as i32, (y / pitch) as i32);
-                (c < fits).then_some(()).and(day(c, r)).map(|ix| (c, r, ix))
-            });
-            let today = days.len() - 1;
-            if levels[today] > 0 {
-                let c = (today / 7) as i32 - skip;
-                let r = (today % 7) as f32;
-                glow(
-                    window,
-                    Bounds::new(
-                        grid.origin + point(px(c as f32 * pitch), px(r * pitch)),
-                        size(px(square), px(square)),
-                    ),
-                    tint,
-                    0.35,
-                );
+        }
+        grid.paint(window, |col, row| {
+            let (x, y) = (col % PITCH, row % PITCH);
+            let (c, r) = (col / PITCH, row / PITCH);
+            if x >= SQUARE || y >= SQUARE || c >= fits {
+                return None;
             }
-            grid.paint(window, |col, row| {
-                let (x, y) = (col % PITCH, row % PITCH);
-                let (c, r) = (col / PITCH, row / PITCH);
-                if x >= SQUARE || y >= SQUARE || c >= fits {
-                    return None;
-                }
-                let ix = day(c, r)?;
-                let level = levels[ix];
-                if level == 0 {
-                    return Some(track);
-                }
-                let mut tone = TONES[level as usize] * grown[c as usize];
-                if hovered.is_some_and(|(hc, hr, _)| (hc, hr) == (c, r)) {
-                    tone = (tone + 0.3).min(1.);
-                }
-                let tone = (tone * 16.).round() / 16.;
-                Some(if inked(x, y, tone) { tint } else { track })
-            });
-            let axis = Label::mono(10., content(0.45));
-            for (r, name) in [(1, "Mon"), (3, "Wed"), (5, "Fri")] {
-                axis.paint(
-                    name,
-                    grid.origin + point(px(-GUTTER), px(r as f32 * pitch + square / 2.)),
-                    Align::Left,
-                    window,
-                    cx,
-                );
+            let ix = day(c, r)?;
+            let level = levels[ix];
+            if level == 0 {
+                return Some(track);
             }
-            // A month is named over the first week that starts in it.
-            let mut last_at = f32::MIN;
-            for c in 0..fits {
-                let week = start + Days::weeks((c + skip) as i64);
-                let label_month = c == 0 || week.day() <= 7;
-                let x = c as f32 * pitch;
-                if !label_month || x - last_at < 30. {
-                    continue;
-                }
-                last_at = x;
-                axis.paint(
-                    &week.format("%b").to_string(),
-                    grid.origin + point(px(x), px(-MONTHS / 2.)),
-                    Align::Left,
-                    window,
-                    cx,
-                );
+            let mut tone = TONES[level as usize] * grown[c as usize];
+            if hovered.is_some_and(|(hc, hr, _)| (hc, hr) == (c, r)) {
+                tone = (tone + 0.3).min(1.);
             }
-            // Less ▫▪▪▪▪ More, flush right under the latest weeks.
-            let legend_y = grid.origin.y.as_f32() + 7. * pitch + LEGEND / 2. + 2.;
-            let more = Label::mono(10., content(0.4));
-            let edge = (grid.origin.x.as_f32() + fits as f32 * pitch - CELL).round();
-            more.paint(
-                "More",
-                point(px(edge), px(legend_y)),
-                Align::Right,
+            let tone = (tone * 16.).round() / 16.;
+            Some(if inked(x, y, tone) { tint } else { track })
+        });
+        let axis = Label::mono(10., content(0.45));
+        for (r, name) in [(1, "Mon"), (3, "Wed"), (5, "Fri")] {
+            axis.paint(
+                name,
+                grid.origin + point(px(-GUTTER), px(r as f32 * pitch + square / 2.)),
+                Align::Left,
                 window,
                 cx,
             );
-            let right = edge - more.measure("More", window) - 6.;
-            let swatches = (right - 5. * pitch + CELL).round();
-            more.paint(
-                "Less",
-                point(px(swatches - 6.), px(legend_y)),
-                Align::Right,
+        }
+        // A month is named over the first week that starts in it.
+        let mut last_at = f32::MIN;
+        for c in 0..fits {
+            let week = start + Days::weeks((c + skip) as i64);
+            let label_month = c == 0 || week.day() <= 7;
+            let x = c as f32 * pitch;
+            if !label_month || x - last_at < 30. {
+                continue;
+            }
+            last_at = x;
+            axis.paint(
+                &week.format("%b").to_string(),
+                grid.origin + point(px(x), px(-MONTHS / 2.)),
+                Align::Left,
                 window,
                 cx,
             );
-            let key = Grid::new(
-                point(px(swatches), px(legend_y - square / 2.)),
-                5. * pitch,
-                square,
-            );
-            key.paint(window, |col, row| {
-                let (x, level) = (col % PITCH, (col / PITCH) as usize);
-                if x >= SQUARE || level > 4 {
-                    return None;
-                }
-                Some(if inked(x, row, TONES[level]) {
-                    tint
-                } else {
-                    track
-                })
-            });
-            if let Some((c, r, ix)) = hovered {
-                let d = &days[ix];
-                let mut rows = vec![];
-                if d.count() == 0 {
-                    rows.push((track, "Contributions".into(), "None".into()));
-                } else {
-                    for (name, n) in [
-                        ("Commits", d.commits),
-                        ("Reviews", d.reviews),
-                        ("PRs opened", d.opened),
-                        ("PRs merged", d.merged),
-                    ] {
-                        if n > 0 {
-                            rows.push((tint, name.into(), n.to_string()));
-                        }
+        }
+        // Less ▫▪▪▪▪ More, flush right under the latest weeks.
+        let legend_y = grid.origin.y.as_f32() + 7. * pitch + LEGEND / 2. + 2.;
+        let more = Label::mono(10., content(0.4));
+        let edge = (grid.origin.x.as_f32() + fits as f32 * pitch - CELL).round();
+        more.paint(
+            "More",
+            point(px(edge), px(legend_y)),
+            Align::Right,
+            window,
+            cx,
+        );
+        let right = edge - more.measure("More", window) - 6.;
+        let swatches = (right - 5. * pitch + CELL).round();
+        more.paint(
+            "Less",
+            point(px(swatches - 6.), px(legend_y)),
+            Align::Right,
+            window,
+            cx,
+        );
+        let key = Grid::new(
+            point(px(swatches), px(legend_y - square / 2.)),
+            5. * pitch,
+            square,
+        );
+        key.paint(window, |col, row| {
+            let (x, level) = (col % PITCH, (col / PITCH) as usize);
+            if x >= SQUARE || level > 4 {
+                return None;
+            }
+            Some(if inked(x, row, TONES[level]) {
+                tint
+            } else {
+                track
+            })
+        });
+        if let Some((c, r, ix)) = hovered {
+            let d = &days[ix];
+            let mut rows = vec![];
+            if d.count() == 0 {
+                rows.push((track, "Contributions".into(), "None".into()));
+            } else {
+                for (name, n) in [
+                    ("Commits", d.commits),
+                    ("Reviews", d.reviews),
+                    ("PRs opened", d.opened),
+                    ("PRs merged", d.merged),
+                ] {
+                    if n > 0 {
+                        rows.push((tint, name.into(), n.to_string()));
                     }
-                    rows.push((
-                        content(0.3),
-                        "Lines".into(),
-                        format!("+{} −{}", d.additions, d.deletions),
-                    ));
                 }
-                readout(
-                    &d.date.format("%a, %b %-d").to_string(),
-                    &rows,
-                    grid.origin + point(px(c as f32 * pitch + square), px(r as f32 * pitch)),
-                    bounds,
-                    window,
-                    cx,
-                );
+                rows.push((
+                    content(0.3),
+                    "Lines".into(),
+                    format!("+{} −{}", d.additions, d.deletions),
+                ));
             }
-        },
-    )
-    .size_full();
-    hoverable("mono-contributions-graph".into())
+            readout(
+                &d.date.format("%a, %b %-d").to_string(),
+                &rows,
+                grid.origin + point(px(c as f32 * pitch + square), px(r as f32 * pitch)),
+                bounds,
+                window,
+                cx,
+            );
+        }
+    };
+    hoverable("mono-contributions-graph".into(), map)
         .debug_selector(|| "mono-contributions-graph".into())
         .w_full()
         .h(px(height))
-        .child(map)
         .into_any_element()
+}
+
+/// What the Overview tab and the phone's profile both tell of a Mono.
+pub(super) struct Profile<'a> {
+    /// Working too while sessions it started are.
+    pub(super) state: MonoStatus,
+    /// The live line under its name, and whether it tells of work under way.
+    pub(super) ticker: String,
+    pub(super) live: bool,
+    pub(super) sessions_today: usize,
+    pub(super) habits_ran: usize,
+    /// Habits still to run today.
+    pub(super) habits_due: usize,
+    /// Running habits first, then by when they run next.
+    pub(super) upcoming: Vec<(Option<u64>, &'a Habit)>,
+}
+impl Monos {
+    pub(super) fn profile<'a>(
+        &self,
+        mono: &Mono,
+        sessions: &[MonoSession],
+        habits: &'a [Habit],
+        now: u64,
+        today: NaiveDate,
+        cx: &App,
+    ) -> Profile<'a> {
+        let busy: Vec<_> = sessions.iter().filter(|v| v.busy).collect();
+        let state = match MonoStatus::of(self.roster.chats.get(&mono.id), cx) {
+            MonoStatus::Idle if !busy.is_empty() => MonoStatus::Working,
+            state => state,
+        };
+        let (live, ticker) = match (state, busy.first()) {
+            (MonoStatus::NeedsYou, _) => (true, "Waiting for your input".to_string()),
+            (_, Some(v)) if busy.len() > 1 => (
+                true,
+                format!("Working on {} +{} more", v.title, busy.len() - 1),
+            ),
+            (_, Some(v)) => (true, format!("Working on {}", v.title)),
+            (MonoStatus::Working, None) => (true, "Thinking…".to_string()),
+            _ => match sessions
+                .iter()
+                .map(|v| v.updated_at)
+                .max()
+                .filter(|t| *t > 0)
+            {
+                Some(at) => (
+                    false,
+                    format!("Idle · last active {} ago", relative(at, now)),
+                ),
+                None => (false, "Idle".to_string()),
+            },
+        };
+        let mut upcoming: Vec<_> = habits
+            .iter()
+            .filter(|h| h.enabled || self.habit_running_since(h).is_some())
+            .map(|h| (self.habit_running_since(h), h))
+            .collect();
+        upcoming.sort_by_key(|(running, h)| (running.is_none(), h.next_run_at));
+        Profile {
+            state,
+            ticker,
+            live,
+            sessions_today: sessions
+                .iter()
+                .filter(|v| local_day(v.updated_at) == Some(today))
+                .count(),
+            habits_ran: habits
+                .iter()
+                .map(|h| {
+                    h.runs
+                        .iter()
+                        .filter(|r| local_day(r.at) == Some(today))
+                        .count()
+                })
+                .sum(),
+            habits_due: habits
+                .iter()
+                .filter(|h| {
+                    h.enabled && h.next_run_at > now && local_day(h.next_run_at) == Some(today)
+                })
+                .count(),
+            upcoming,
+        }
+    }
+}
+/// How long a habit has run, or when it runs next: today's runs give their
+/// time, later ones their weekday.
+pub(super) fn habit_when(
+    running: Option<u64>,
+    habit: &Habit,
+    now: u64,
+    today: NaiveDate,
+) -> String {
+    if let Some(since) = running {
+        return format!("Running · {}", relative(since, now));
+    }
+    let day = DateTime::from_timestamp_millis(habit.next_run_at as i64)
+        .map(|t| {
+            let today = local_day(habit.next_run_at) == Some(today);
+            t.with_timezone(&Local)
+                .format(if today { "%H:%M" } else { "%a" })
+                .to_string()
+        })
+        .unwrap_or_default();
+    match relative(now, habit.next_run_at.max(now)) {
+        soon if soon == "now" => format!("{day} · soon"),
+        later => format!("{day} · in {later}"),
+    }
 }
 
 /// How far list rows reach past the section's edge: their hover fill gets
@@ -423,14 +539,7 @@ fn section(title: &'static str) -> Div {
         .flex()
         .flex_col()
         .gap_2()
-        .child(
-            div()
-                .px_1()
-                .text_size(px(11.))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(content(0.4))
-                .child(title),
-        )
+        .child(super::panels::section_title(title).px_1())
 }
 
 fn tile(value: AnyElement, label: &'static str) -> Div {
@@ -475,10 +584,20 @@ impl Monos {
         today: NaiveDate,
         cx: &mut Context<Self>,
     ) -> (Arc<Vec<Day>>, usize) {
-        let loaded = self.contributions.get(&mono.id);
+        let loaded = self.surfaces.overview.contributions.get(&mono.id);
         let stale = loaded.is_none_or(|l| l.at.elapsed() > FRESH);
-        if stale && self.contributions_loading.insert(mono.id.clone()) {
-            let landed = loaded.is_none_or(|l| l.landed_checked.elapsed() > LANDED_EVERY);
+        if stale
+            && self
+                .surfaces
+                .overview
+                .contributions_loading
+                .insert(mono.id.clone())
+        {
+            let landed = crate::outside::live(cx)
+                && loaded.is_none_or(|l| {
+                    l.landed_checked
+                        .is_none_or(|at| at.elapsed() > LANDED_EVERY)
+                });
             let mut sessions: Vec<i64> = mono.session_id.into_iter().collect();
             sessions.extend(mono.launches.iter().map(|l| l.session_id));
             sessions.extend(mono.habit_sessions.iter().copied());
@@ -507,12 +626,17 @@ impl Monos {
             cx.spawn(async move |this, cx| {
                 let (days, merged_today, landed) = work.await;
                 let _ = this.update(cx, |this, cx| {
-                    this.contributions_loading.remove(&id);
-                    let landed_checked = match this.contributions.get(&id) {
-                        Some(old) if !landed => old.landed_checked,
-                        _ => Instant::now(),
+                    this.surfaces.overview.contributions_loading.remove(&id);
+                    let landed_checked = if landed {
+                        Some(Instant::now())
+                    } else {
+                        this.surfaces
+                            .overview
+                            .contributions
+                            .get(&id)
+                            .and_then(|old| old.landed_checked)
                     };
-                    this.contributions.insert(
+                    this.surfaces.overview.contributions.insert(
                         id,
                         Loaded {
                             at: Instant::now(),
@@ -526,7 +650,7 @@ impl Monos {
             })
             .detach();
         }
-        match self.contributions.get(&mono.id) {
+        match self.surfaces.overview.contributions.get(&mono.id) {
             Some(l) => (l.days.clone(), l.merged_today),
             None => (Arc::new(days_from(&[], today)), 0),
         }
@@ -538,54 +662,32 @@ impl Monos {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let shown = match &self.dashboard_shown {
+        let shown = match &self.surfaces.overview.dashboard_shown {
             Some((id, at)) if *id == mono.id => *at,
             _ => {
                 let at = Instant::now();
-                self.dashboard_shown = Some((mono.id.clone(), at));
+                self.surfaces.overview.dashboard_shown = Some((mono.id.clone(), at));
                 at
             }
         };
         let now = now_ms();
         let today = Local::now().date_naive();
         let tint: Hsla = rgb(mono.color).into();
-        let views = self
+        let mine = self
             .owner
             .upgrade()
-            .map(|owner| owner.read(cx).mono_session_views(cx))
+            .map(|owner| owner.read(cx).mono_launch_views(mono, cx))
             .unwrap_or_default();
-        let mine: Vec<_> = views
-            .iter()
-            .filter(|v| mono.launches.iter().any(|l| l.session_id == v.id))
-            .collect();
-        let state = self
-            .chats
-            .get(&mono.id)
-            .map(|chat| chat.read(cx).mono_status())
-            .unwrap_or("idle");
-        let busy: Vec<_> = mine.iter().filter(|v| v.busy).collect();
-        let state = match state {
-            "idle" if !busy.is_empty() => "working",
-            s => s,
-        };
-
-        // Identity, with a live line about what it is doing right now.
-        let (live, ticker) = match (state, busy.first()) {
-            ("needs-you", _) => (true, "Waiting for your input".to_string()),
-            (_, Some(v)) if busy.len() > 1 => (
-                true,
-                format!("Working on {} +{} more", v.title, busy.len() - 1),
-            ),
-            (_, Some(v)) => (true, format!("Working on {}", v.title)),
-            ("working", None) => (true, "Thinking…".to_string()),
-            _ => match mine.iter().map(|v| v.updated_at).max().filter(|t| *t > 0) {
-                Some(at) => (
-                    false,
-                    format!("Idle · last active {} ago", relative(at, now)),
-                ),
-                None => (false, "Idle".to_string()),
-            },
-        };
+        let (days, merged_today) = self.contributions_for(mono, today, cx);
+        let Profile {
+            state,
+            ticker,
+            live,
+            sessions_today,
+            habits_ran: ran_today,
+            habits_due: still_today,
+            upcoming,
+        } = self.profile(mono, &mine, &self.scheduler.habits, now, today, cx);
         let header = div()
             .flex_shrink_0()
             .w_full()
@@ -606,9 +708,9 @@ impl Monos {
                     .child(avatar::avatar(
                         &mono.mascot,
                         mono.color,
-                        state,
+                        state.id(),
                         44.,
-                        state == "idle",
+                        state == MonoStatus::Idle,
                     )),
             )
             .child(
@@ -635,14 +737,14 @@ impl Monos {
                             .items_center()
                             .gap_1p5()
                             .text_size(px(12.))
-                            .text_color(if state == "needs-you" {
+                            .text_color(if state == MonoStatus::NeedsYou {
                                 accent_color()
                             } else {
                                 content(0.55)
                             })
                             .when(live, |d| {
                                 d.child(div().size(px(6.)).flex_shrink_0().rounded_full().bg(
-                                    if state == "needs-you" {
+                                    if state == MonoStatus::NeedsYou {
                                         accent_color()
                                     } else {
                                         tint
@@ -654,7 +756,6 @@ impl Monos {
             );
 
         // Contributions: placeholder history until they are recorded.
-        let (days, merged_today) = self.contributions_for(mono, today, cx);
         let total: u32 = days.iter().map(Day::count).sum();
         let streak = streak(&days);
         let today_stats = *days.last().expect("the graph always includes today");
@@ -690,28 +791,9 @@ impl Monos {
                         )
                     }),
             )
-            .child(graph(days, accent_color(), Motion(shown)));
+            .child(graph(days, accent_color(), Motion::since(shown)));
 
         // Today's numbers: code from contributions, work from the Mono.
-        let sessions_today = mine
-            .iter()
-            .filter(|v| local_day(v.updated_at) == Some(today))
-            .count();
-        let ran_today: usize = self
-            .habits
-            .iter()
-            .map(|h| {
-                h.runs
-                    .iter()
-                    .filter(|r| local_day(r.at) == Some(today))
-                    .count()
-            })
-            .sum();
-        let still_today = self
-            .habits
-            .iter()
-            .filter(|h| h.enabled && h.next_run_at > now && local_day(h.next_run_at) == Some(today))
-            .count();
         let lines = div()
             .flex()
             .items_end()
@@ -722,12 +804,12 @@ impl Monos {
             .font_features(tabular())
             .child(
                 div()
-                    .text_color(rgb(DIFF_ADD))
+                    .text_color(crate::theme::diff_foreground(true))
                     .child(format!("+{}", format_integer(today_stats.additions as i64))),
             )
             .child(
                 div()
-                    .text_color(rgb(DIFF_DEL))
+                    .text_color(crate::theme::diff_foreground(false))
                     .child(format!("−{}", format_integer(today_stats.deletions as i64))),
             );
         let today_tiles = section("Today")
@@ -757,13 +839,6 @@ impl Monos {
             );
 
         // Up next: the soonest scheduled habits, running ones first.
-        let mut upcoming: Vec<_> = self
-            .habits
-            .iter()
-            .filter(|h| h.enabled || self.habit_running_since(h).is_some())
-            .map(|h| (self.habit_running_since(h), h))
-            .collect();
-        upcoming.sort_by_key(|(running, h)| (running.is_none(), h.next_run_at));
         let up_next = section("Up next").children(upcoming.is_empty().then(|| {
             div()
                 .px_1()
@@ -778,24 +853,7 @@ impl Monos {
         }));
         let up_next = up_next.children(upcoming.into_iter().take(3).map(|(running, h)| {
             let id = h.id.clone();
-            let at = local_day(h.next_run_at);
-            // Today's runs give their time, later ones their weekday.
-            let when = match running {
-                Some(since) => format!("Running · {}", relative(since, now)),
-                None => {
-                    let day = DateTime::from_timestamp_millis(h.next_run_at as i64)
-                        .map(|t| {
-                            let t = t.with_timezone(&Local);
-                            t.format(if at == Some(today) { "%H:%M" } else { "%a" })
-                                .to_string()
-                        })
-                        .unwrap_or_default();
-                    match relative(now, h.next_run_at.max(now)) {
-                        soon if soon == "now" => format!("{day} · soon"),
-                        later => format!("{day} · in {later}"),
-                    }
-                }
-            };
+            let when = habit_when(running, h, now, today);
             div()
                 .id(SharedString::from(format!("mono-dashboard-habit-{id}")))
                 .role(Role::Button)
@@ -863,7 +921,7 @@ impl Monos {
                         .child(when),
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.route = Some(Route::Habit(id.clone()));
+                    this.surfaces.overview.route = Some(Route::Habit(id.clone()));
                     cx.notify();
                 }))
         }));
@@ -939,7 +997,8 @@ impl Monos {
                         .child(relative(doc.created_at, now)),
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.route = Some(Route::Document(id.clone()));
+                    this.open_document(&id, cx);
+                    this.surfaces.overview.route = Some(Route::Document(id.clone()));
                     cx.notify();
                 }))
         }));
@@ -1033,6 +1092,65 @@ mod tests {
         assert_eq!(days.iter().map(Day::count).sum::<u32>(), 5);
         assert_eq!(merged_on(&items, today), 2);
         assert_eq!(merged_on(&items, yesterday), 0);
+    }
+
+    #[test]
+    fn the_backfill_finds_what_live_recording_finds() {
+        use monocode_core::{
+            store::Store,
+            tool::{ToolCall, ToolState},
+            transcript::Row,
+        };
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let session = store.create("codex", "/nonexistent-checkout").unwrap().id;
+        let tool = |id: &str, name: &str, input: serde_json::Value, output: &str| {
+            let mut call = ToolCall::new(id, name);
+            call.input = input.to_string();
+            call.output = output.into();
+            call.state = ToolState::Completed;
+            Row {
+                role: RowRole::Tool,
+                text: serde_json::to_string(&call).unwrap(),
+                first: true,
+                sent_at: None,
+                action: None,
+            }
+        };
+        store
+            .write_rows(
+                session,
+                0,
+                &[
+                    tool(
+                        "c1",
+                        "Bash",
+                        serde_json::json!({"command":"git -c core.hooksPath=x commit -m x"}),
+                        "[main 3f2a91c] x",
+                    ),
+                    tool(
+                        "c2",
+                        "mcp__github__add_review_to_pr",
+                        serde_json::json!({"repo_full_name":"acme/app","pr_number":42}),
+                        "",
+                    ),
+                ],
+            )
+            .unwrap();
+        let store = Database::new(store);
+        scan(&store, session);
+        let items = locked(&store)
+            .unwrap()
+            .contributions(&[session], 0)
+            .unwrap();
+        let mut found: Vec<_> = items
+            .iter()
+            .map(|c| (c.kind, c.reference.as_str()))
+            .collect();
+        found.sort_by_key(|(_, reference)| *reference);
+        assert_eq!(
+            found,
+            [(Kind::Commit, "3f2a91c"), (Kind::Review, "acme/app#42@c2")]
+        );
     }
 
     #[test]

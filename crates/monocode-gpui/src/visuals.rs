@@ -1,32 +1,35 @@
 //! Session visuals are a bounded native component tree, with no browser surface.
 use crate::theme::{accent_color, content};
 use gpui::{
-    AnyElement, Bounds, Context, Div, EventEmitter, FontWeight, Hsla, IntoElement, MouseButton,
-    PathBuilder, Pixels, Point, Render, Role, SharedString, Stateful, Window, canvas, div, fill,
-    point, prelude::*, px, relative, size,
+    AnyElement, App, Bounds, Context, Div, Entity, EventEmitter, FontWeight, Hsla, IntoElement,
+    MouseButton, MouseMoveEvent, PathBuilder, Pixels, Point, Render, Role, SharedString, Stateful,
+    Window, canvas, div, fill, point, prelude::*, px, relative, size,
 };
-use monocode_core::visual::{
-    Camera, Node, SceneObject, Shape, TextSize, ThemeColor, VisualDocument, VisualRuntime,
-};
+use monocode_core::visual::{Node, Shape, TextSize, ThemeColor, VisualDocument, VisualRuntime};
 use serde_json::{Value, json};
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
     rc::Rc,
+    sync::Arc,
 };
 
 mod charts;
 pub(crate) mod dither;
+pub(crate) mod halftone;
+pub(crate) mod pool;
 mod scene;
 #[cfg(test)]
 mod tests;
 
-/// The transcript must remeasure this row when its content changes.
+/// Emitted when a visual's content or its width-dependent layout changed.
+/// A host that sizes the visual's row itself must remeasure it, and every
+/// host must repaint; `pool::VisualPool` takes the handler for that.
 pub(crate) struct VisualChanged;
 pub(crate) struct VisualView {
     document: VisualDocument,
     runtime: Option<VisualRuntime>,
-    tree: Option<Node>,
+    tree: Option<Arc<Node>>,
     error: Option<String>,
     width: Rc<Cell<f32>>,
     tracks: HashMap<String, Rc<Cell<Option<Bounds<Pixels>>>>>,
@@ -37,9 +40,7 @@ pub(crate) struct VisualView {
     active: HashSet<String>,
     revision: u64,
     scene_cache: HashMap<String, Rc<RefCell<Option<SceneCache>>>>,
-    /// Placed in an answer's prose: no title bar, its caption underneath.
-    inline: Option<String>,
-    /// When the visual first appeared, for its charts' entrances.
+    /// Starts when the charts first paint, for their entrances.
     motion: dither::Motion,
 }
 impl EventEmitter<VisualChanged> for VisualView {}
@@ -49,6 +50,8 @@ struct SliderDrag {
     min: f64,
     max: f64,
     step: f64,
+    /// The value the script last got, so a drag over one step runs it once.
+    sent: f64,
 }
 struct InputSlot {
     input: gpui::Entity<crate::input::Input>,
@@ -162,7 +165,16 @@ fn activated(event: &gpui::KeyDownEvent) -> bool {
 }
 
 impl VisualView {
-    pub(crate) fn new(document: VisualDocument, _cx: &mut Context<Self>) -> Self {
+    #[cfg(test)]
+    pub(crate) fn new(document: VisualDocument, cx: &mut Context<Self>) -> Self {
+        Self::entering(document, dither::Motion::default(), cx)
+    }
+    /// A visual whose entrance runs on `motion`, which outlives the view.
+    pub(crate) fn entering(
+        document: VisualDocument,
+        motion: dither::Motion,
+        _cx: &mut Context<Self>,
+    ) -> Self {
         let mut this = Self {
             document,
             runtime: None,
@@ -177,18 +189,14 @@ impl VisualView {
             active: HashSet::new(),
             revision: 0,
             scene_cache: HashMap::new(),
-            inline: None,
-            motion: dither::Motion(std::time::Instant::now()),
+            motion,
         };
         this.initialize();
         this
     }
-    /// Draws the visual inside an answer, captioned, or back in its own row.
-    pub(crate) fn set_inline(&mut self, caption: Option<String>, cx: &mut Context<Self>) {
-        if self.inline != caption {
-            self.inline = caption;
-            self.changed(cx);
-        }
+    #[cfg(test)]
+    pub(crate) fn entrance(&self) -> &dither::Motion {
+        &self.motion
     }
     fn initialize(&mut self) {
         self.revision = self.revision.wrapping_add(1);
@@ -256,6 +264,29 @@ impl VisualView {
         }
         self.changed(cx);
     }
+    fn pointer_moved(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if !event.dragging() {
+            self.release_pointer();
+            return;
+        }
+        if self.slider_drag.is_some() {
+            self.slide(event.position.x, cx);
+            cx.stop_propagation();
+        }
+        if let Some((key, last)) = &mut self.scene_drag {
+            let delta = event.position - *last;
+            *last = event.position;
+            let orbit = self.orbits.entry(key.clone()).or_default();
+            orbit.yaw += delta.x.as_f32() * 0.01;
+            orbit.pitch = (orbit.pitch + delta.y.as_f32() * 0.01).clamp(-1.45, 1.45);
+            cx.notify();
+            cx.stop_propagation();
+        }
+    }
+    fn release_pointer(&mut self) {
+        self.slider_drag = None;
+        self.scene_drag = None;
+    }
     fn slide(&mut self, x: Pixels, cx: &mut Context<Self>) {
         let Some(drag) = &self.slider_drag else {
             return;
@@ -268,7 +299,13 @@ impl VisualView {
         let raw = drag.min + (drag.max - drag.min) * fraction;
         let value = (drag.min + ((raw - drag.min) / drag.step).round() * drag.step)
             .clamp(drag.min, drag.max);
+        if drag.sent == value {
+            return;
+        }
         let handler = drag.handler.clone();
+        if let Some(drag) = self.slider_drag.as_mut() {
+            drag.sent = value;
+        }
         self.dispatch(&handler, json!(value), cx);
     }
     fn node(&mut self, node: &Node, key: String, cx: &mut Context<Self>) -> AnyElement {
@@ -379,7 +416,7 @@ impl VisualView {
                             .text_size(px(30.))
                             .line_height(px(38.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .font_features(crate::right_panel::tabular())
+                            .font_features(crate::ui::tabular())
                             .text_color(color(token))
                             .child(value.clone()),
                     )
@@ -402,11 +439,11 @@ impl VisualView {
                         )
                     })
                     .when(trend.len() > 1, |d| {
-                        d.child(
-                            div()
-                                .pt_2()
-                                .child(charts::trend(trend.clone(), tint, self.motion)),
-                        )
+                        d.child(div().pt_2().child(charts::trend(
+                            trend.clone(),
+                            tint,
+                            self.motion.clone(),
+                        )))
                     })
                     .into_any_element()
             }
@@ -563,7 +600,7 @@ impl VisualView {
                             .gap_3()
                             .text_size(px(12.))
                             .child(label.clone())
-                            .child(format_number(*value)),
+                            .child(crate::ui::compact(*value, 0.01)),
                     )
                     .child(
                         div()
@@ -617,6 +654,7 @@ impl VisualView {
                                         min,
                                         max,
                                         step,
+                                        sent: current,
                                     });
                                     this.slide(event.position.x, cx);
                                     cx.stop_propagation();
@@ -700,7 +738,7 @@ impl VisualView {
                     let changed_key = key.clone();
                     let subscription =
                         cx.subscribe(&input, move |this, input, _: &crate::input::Changed, cx| {
-                            let value = input.read(cx).content.to_string();
+                            let value = input.read(cx).text().to_string();
                             let Some(slot) = this.inputs.get_mut(&changed_key) else {
                                 return;
                             };
@@ -724,7 +762,7 @@ impl VisualView {
                 let slot = self.inputs.get_mut(&key).unwrap();
                 slot.handler = handler.clone();
                 slot.source_value = value.clone();
-                if slot.input.read(cx).content.as_ref() != value {
+                if slot.input.read(cx).text().as_ref() != value {
                     slot.input
                         .update(cx, |input, cx| input.set_text(value.clone(), cx));
                 }
@@ -800,7 +838,7 @@ impl VisualView {
                 series.clone(),
                 labels.clone(),
                 *height,
-                self.motion,
+                self.motion.clone(),
                 format!("visual-chart-{key}").into(),
             ),
             Node::Gauge {
@@ -817,7 +855,7 @@ impl VisualView {
                 *max,
                 unit.clone(),
                 *token,
-                self.motion,
+                self.motion.clone(),
             ),
             Node::Donut {
                 slices,
@@ -827,7 +865,7 @@ impl VisualView {
                 slices.clone(),
                 label.clone(),
                 value.clone(),
-                self.motion,
+                self.motion.clone(),
                 format!("visual-donut-{key}").into(),
             ),
             Node::Heatmap {
@@ -840,7 +878,7 @@ impl VisualView {
                 rows.clone(),
                 columns.clone(),
                 *token,
-                self.motion,
+                self.motion.clone(),
                 format!("visual-heatmap-{key}").into(),
             ),
             Node::Progress {
@@ -855,29 +893,21 @@ impl VisualView {
                 *max,
                 detail.clone(),
                 *token,
-                self.motion,
+                self.motion.clone(),
             ),
             Node::Canvas {
                 width,
                 height,
                 shapes,
             } => drawing(*width, *height, shapes.clone()),
-            Node::Scene {
-                width: _,
-                height,
-                objects,
-                camera,
-            } => self.scene(key, *height, objects.clone(), camera.clone(), cx),
+            Node::Scene { height, .. } => self.scene(key, *height, cx),
         }
     }
-    fn scene(
-        &mut self,
-        key: String,
-        height: f32,
-        objects: Vec<SceneObject>,
-        camera: Camera,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    /// The scene reads its objects from the shared tree, and only when its
+    /// projection is stale, so an orbit drag copies none of its geometry.
+    fn scene(&mut self, key: String, height: f32, cx: &mut Context<Self>) -> AnyElement {
+        let tree = self.tree.clone();
+        let at = key.clone();
         let orbit = *self.orbits.entry(key.clone()).or_default();
         let wheel_key = key.clone();
         let reset_key = key.clone();
@@ -921,13 +951,19 @@ impl VisualView {
                                         || c.dimensions != dimensions
                                         || c.orbit != orbit
                                 }) {
+                                    let Some(Node::Scene {
+                                        objects, camera, ..
+                                    }) = tree.as_deref().and_then(|tree| node_at(tree, &at))
+                                    else {
+                                        return;
+                                    };
                                     *cached = Some(SceneCache {
                                         revision,
                                         dimensions,
                                         orbit,
                                         projection: Rc::new(scene::project(
-                                            &objects,
-                                            &camera,
+                                            objects,
+                                            camera,
                                             orbit,
                                             dimensions[0],
                                             dimensions[1],
@@ -945,26 +981,16 @@ impl VisualView {
                                                     let face = &projection.faces[*index];
                                                     let mut fill = color(&face.color);
                                                     fill.l *= face.light;
-                                                    paint_path(
-                                                        &face.points,
-                                                        bounds.origin,
-                                                        1.,
-                                                        0.,
-                                                        true,
+                                                    window.paint_path(
+                                                        scene::placed(&face.path, bounds.origin),
                                                         fill,
-                                                        window,
                                                     );
                                                 }
                                                 scene::Surface::Stroke(index) => {
                                                     let stroke = &projection.strokes[*index];
-                                                    paint_path(
-                                                        &stroke.points,
-                                                        bounds.origin,
-                                                        1.,
-                                                        stroke.width,
-                                                        false,
+                                                    window.paint_path(
+                                                        scene::placed(&stroke.path, bounds.origin),
                                                         color(&stroke.color),
-                                                        window,
                                                     );
                                                 }
                                             }
@@ -1050,7 +1076,6 @@ impl VisualView {
 
 impl Render for VisualView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let title = self.document.title.clone();
         let tree = self.tree.clone();
         let width = self.width.clone();
         let entity = cx.entity().downgrade();
@@ -1064,14 +1089,6 @@ impl Render for VisualView {
         self.tracks.retain(|key, _| self.active.contains(key));
         self.orbits.retain(|key, _| self.active.contains(key));
         self.scene_cache.retain(|key, _| self.active.contains(key));
-        let inline = self.inline.clone();
-        // A visual in its own row is titled; placed in prose, it is captioned.
-        let header = inline.is_none().then(|| {
-            div()
-                .min_w_0()
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(title)
-        });
         div()
             .id("native-session-visual")
             .debug_selector(|| "native-session-visual".into())
@@ -1086,11 +1103,11 @@ impl Render for VisualView {
             .text_color(content(1.))
             .child(
                 canvas(
-                    move |bounds, _, cx| {
+                    move |bounds, window, _| {
                         let old = (width.get() / 180.).floor();
                         width.set(bounds.size.width.as_f32());
                         if old != (width.get() / 180.).floor() {
-                            let _ = entity.update(cx, |this, cx| this.changed(cx));
+                            crate::frame::after_paint(&entity, window, |this, cx| this.changed(cx));
                         }
                     },
                     |_, _, _, _| {},
@@ -1099,7 +1116,6 @@ impl Render for VisualView {
                 .w_full()
                 .h(px(1.)),
             )
-            .children(header)
             .children(self.error.iter().map(|error| {
                 div()
                     .px_3()
@@ -1120,47 +1136,65 @@ impl Render for VisualView {
                     .flex_shrink_0()
                     .child(body),
             )
-            .children(inline.as_ref().filter(|c| !c.is_empty()).map(|caption| {
-                div()
-                    .text_size(px(12.))
-                    .text_color(content(0.5))
-                    .child(caption.clone())
-            }))
-            .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, _, cx| {
-                if !event.dragging() {
-                    this.slider_drag = None;
-                    this.scene_drag = None;
-                    return;
-                }
-                if this.slider_drag.is_some() {
-                    this.slide(event.position.x, cx);
-                    cx.stop_propagation();
-                }
-                if let Some((key, last)) = &mut this.scene_drag {
-                    let delta = event.position - *last;
-                    *last = event.position;
-                    let orbit = this.orbits.entry(key.clone()).or_default();
-                    orbit.yaw += delta.x.as_f32() * 0.01;
-                    orbit.pitch = (orbit.pitch + delta.y.as_f32() * 0.01).clamp(-1.45, 1.45);
-                    cx.notify();
-                    cx.stop_propagation();
-                }
-            }))
+            .on_mouse_move(cx.listener(|this, event, _, cx| this.pointer_moved(event, cx)))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, _, _| {
-                    this.slider_drag = None;
-                    this.scene_drag = None;
-                }),
+                cx.listener(|this, _, _, _| this.release_pointer()),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(|this, _, _, _| {
-                    this.slider_drag = None;
-                    this.scene_drag = None;
-                }),
+                cx.listener(|this, _, _, _| this.release_pointer()),
             )
     }
+}
+
+/// A visual in its own row, titled above.
+pub(crate) fn titled(view: Entity<VisualView>, cx: &App) -> AnyElement {
+    let title = view.read(cx).document.title.clone();
+    framed(&view)
+        .child(
+            div()
+                .min_w_0()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(title),
+        )
+        .child(view)
+        .into_any_element()
+}
+
+/// A visual placed in an answer's prose, captioned underneath. One view can
+/// be placed several times, so the caption belongs to the placement.
+pub(crate) fn captioned(view: Entity<VisualView>, caption: &str) -> AnyElement {
+    framed(&view)
+        .child(view)
+        .when(!caption.is_empty(), |d| {
+            d.child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(content(0.5))
+                    .child(caption.to_owned()),
+            )
+        })
+        .into_any_element()
+}
+
+/// The column a host draws a visual in with its title or caption. A drag
+/// that leaves the visual for either keeps following the pointer, as it
+/// does over the visual itself.
+fn framed(view: &Entity<VisualView>) -> Div {
+    let view = view.downgrade();
+    div()
+        .w_full()
+        .min_w_0()
+        .flex_shrink_0()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .text_size(px(13.))
+        .text_color(content(1.))
+        .on_mouse_move(move |event, _, cx| {
+            let _ = view.update(cx, |this, cx| this.pointer_moved(event, cx));
+        })
 }
 
 fn node_at<'a>(mut node: &'a Node, key: &str) -> Option<&'a Node> {
@@ -1169,32 +1203,11 @@ fn node_at<'a>(mut node: &'a Node, key: &str) -> Option<&'a Node> {
         return None;
     }
     for part in parts {
-        let index = part.parse::<usize>().ok()?;
-        node = match node {
-            Node::Column { children, .. }
-            | Node::Row { children, .. }
-            | Node::Grid { children, .. }
-            | Node::Card { children, .. } => children.get(index)?,
-            _ => return None,
-        };
+        node = node.children().get(part.parse::<usize>().ok()?)?;
     }
     Some(node)
 }
 
-fn format_number(value: f64) -> String {
-    if value.abs() >= 1_000_000. {
-        format!("{:.1}m", value / 1_000_000.)
-    } else if value.abs() >= 10_000. {
-        format!("{:.1}k", value / 1_000.)
-    } else if value.fract().abs() < 0.00001 {
-        format!("{value:.0}")
-    } else {
-        format!("{value:.2}")
-            .trim_end_matches('0')
-            .trim_end_matches('.')
-            .to_owned()
-    }
-}
 fn paint_path(
     points: &[[f32; 2]],
     origin: Point<Pixels>,

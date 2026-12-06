@@ -16,7 +16,7 @@ impl Book {
     pub(crate) fn from_desktop(accounts: &Value, selections: &Value) -> Option<Self> {
         let stored = accounts.as_object()?;
         let mut book = Self::default();
-        for kind in PROVIDERS {
+        for kind in providers() {
             for value in stored
                 .get(kind.id())
                 .and_then(Value::as_array)
@@ -45,7 +45,7 @@ impl Book {
         }
         if let Some(selections) = selections.as_object() {
             for (project, selected) in selections {
-                for kind in PROVIDERS {
+                for kind in providers() {
                     if let Some(id) = selected[kind.id()]
                         .as_str()
                         .filter(|id| book.exists(kind, id))
@@ -61,7 +61,7 @@ impl Book {
 
     pub(crate) fn desktop_overrides(&self, source: &Self) -> DesktopOverrides {
         let mut changes = DesktopOverrides::default();
-        for kind in PROVIDERS {
+        for kind in providers() {
             let desired = self.list(kind);
             let previous = source.list(kind);
             for account in &desired {
@@ -155,6 +155,20 @@ mod tests {
         assert_eq!(book.selected(Kind::Claude, "/project"), DEFAULT);
         assert_eq!(book.list(Kind::Claude)[1].label, "Claude Work");
         assert_eq!(book.list(Kind::Devin).len(), 1);
+    }
+
+    #[test]
+    fn desktop_selections_match_however_the_project_path_is_spelled() {
+        let book = Book::from_desktop(
+            &json!({"codex":[{"id":"account-work","label":"Work"}]}),
+            &json!({"C:/Work/App":{"codex":"account-work"},"~":{"codex":"account-work"}}),
+        )
+        .unwrap();
+        assert_eq!(
+            book.selected(Kind::Codex, "c:\\work\\app\\"),
+            "account-work"
+        );
+        assert_eq!(book.selected(Kind::Codex, " "), "account-work");
     }
 
     #[test]

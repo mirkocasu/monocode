@@ -1,25 +1,27 @@
 //! The slash/@ layer lives beside Input, so typing never rebuilds the transcript
 //! or shell. Its popover keeps native text/IME focus in the composer.
+use crate::ui::AnchorSlot;
+use crate::ui::icon;
 use crate::{
-    conversation::git_actions::GitAction,
     input,
-    popover::{Anchor, AnchorSlot, Side, popover},
+    popover::{Anchor, Side, popover},
+    search::SearchGate,
+    session_work::GitAction,
     theme::*,
 };
 use gpui::{
     App, Context, Entity, EventEmitter, Focusable, KeyBinding, MouseButton, Role, SharedString,
     Subscription, Window, actions, div, prelude::*, px,
 };
+use monocode_core::util::paths::is_remote_path;
 use monocode_core::{
     composer::{self, Token, Trigger},
-    files::ProjectFile,
+    files::ProjectIndex,
+    search,
     skills::DiscoveredSkill,
 };
 use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, atomic::Ordering},
     time::{Duration, Instant},
 };
 
@@ -30,29 +32,236 @@ pub(crate) fn bind(cx: &mut App) {
         KeyBinding::new("escape", Dismiss, Some("Completion")),
     ]);
 }
-pub(crate) struct ModePicked(pub &'static str);
+pub(crate) struct ModePicked(pub Builtin);
 #[derive(Clone)]
 struct Choice {
     label: String,
     detail: String,
     insertion: String,
-    builtin: Option<&'static str>,
-    mode: Option<&'static str>,
+    builtin: Option<Builtin>,
+    mode: Option<Builtin>,
     file: bool,
     server: Option<monocode_core::mcp::McpConnection>,
 }
+/// How a built-in command's row icon looks.
+#[derive(Clone, Copy)]
+enum Glyph {
+    /// A composer mode draws its own icon and tint.
+    Mode(input::Command),
+    /// An icon tinted per theme: dark, then light.
+    Tinted(&'static str, u32, u32),
+    Git(GitAction, u32, u32),
+    Accent(&'static str),
+    Plain,
+}
+
+/// The composer's own slash commands.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(crate) enum Builtin {
+    Draft,
+    Orchestrator,
+    Operator,
+    Plan,
+    Btw,
+    Compact,
+    AddToFolder,
+    Mcp,
+    Stage,
+    Commit,
+    Visualize,
+}
+
+impl Builtin {
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Draft => "draft",
+            Self::Orchestrator => "orchestrator",
+            Self::Operator => "operator",
+            Self::Plan => "plan",
+            Self::Btw => "btw",
+            Self::Compact => "compact",
+            Self::AddToFolder => "add-to-folder",
+            Self::Mcp => "mcp",
+            Self::Stage => "stage",
+            Self::Commit => "commit",
+            Self::Visualize => "visualize",
+        }
+    }
+
+    /// What follows the command when `text` starts with it.
+    pub(crate) fn consume(self, text: &str) -> Option<&str> {
+        monocode_core::composer::consume_command(text, self.name())
+    }
+
+    /// Whether `text` is the command alone.
+    pub(crate) fn is_typed(self, text: &str) -> bool {
+        text.eq_ignore_ascii_case(&format!("/{}", self.name()))
+    }
+
+    /// The composer mode picking this command turns on.
+    pub(crate) fn mode(self) -> Option<input::Command> {
+        match self {
+            Self::Draft => Some(input::Command::Draft),
+            Self::Orchestrator => Some(input::Command::Orchestrator),
+            Self::Operator => Some(input::Command::Operator),
+            Self::Plan => Some(input::Command::Plan),
+            _ => None,
+        }
+    }
+}
+
+/// How one built-in appears in the slash menu.
+struct Entry {
+    id: Builtin,
+    label: &'static str,
+    detail: &'static str,
+    /// Picking it emits [`ModePicked`] rather than only inserting `/name`.
+    mode: bool,
+    /// Typed out, it is highlighted as a command.
+    known: bool,
+    /// A skill of the same name stays out of the menu.
+    reserved: bool,
+    /// A project command of the same name replaces it.
+    yields: bool,
+    glyph: Glyph,
+}
+
+const fn entry(id: Builtin, label: &'static str, detail: &'static str) -> Entry {
+    Entry {
+        id,
+        label,
+        detail,
+        mode: false,
+        known: true,
+        reserved: true,
+        yields: false,
+        glyph: Glyph::Plain,
+    }
+}
+
+/// In the bare slash menu's order.
+const BUILTINS: &[Entry] = &[
+    Entry {
+        mode: true,
+        known: false,
+        glyph: Glyph::Mode(input::Command::Draft),
+        ..entry(
+            Builtin::Draft,
+            "Draft",
+            "Save this message without starting the agent",
+        )
+    },
+    Entry {
+        mode: true,
+        glyph: Glyph::Mode(input::Command::Orchestrator),
+        ..entry(
+            Builtin::Orchestrator,
+            "Orchestrator",
+            "Plan and coordinate agent work",
+        )
+    },
+    Entry {
+        mode: true,
+        glyph: Glyph::Mode(input::Command::Operator),
+        ..entry(
+            Builtin::Operator,
+            "Operator",
+            "Give this thread access to MonoCode",
+        )
+    },
+    Entry {
+        mode: true,
+        glyph: Glyph::Mode(input::Command::Plan),
+        ..entry(Builtin::Plan, "Plan mode", "Review a plan before building")
+    },
+    Entry {
+        glyph: Glyph::Tinted("command-btw", 0x99f6e4, 0x0f766e),
+        ..entry(
+            Builtin::Btw,
+            "Side question",
+            "Ask a read-only side question about the current turn",
+        )
+    },
+    Entry {
+        glyph: Glyph::Tinted("command-compact", 0xc4b5fd, 0x6d28d9),
+        ..entry(
+            Builtin::Compact,
+            "Compact context",
+            "Summarize older conversation context to free space",
+        )
+    },
+    Entry {
+        mode: true,
+        known: false,
+        ..entry(
+            Builtin::AddToFolder,
+            "Add to folder",
+            "Place this session in an existing or new sidebar folder",
+        )
+    },
+    Entry {
+        mode: true,
+        ..entry(
+            Builtin::Mcp,
+            "MCP server",
+            "Find an MCP server for this message",
+        )
+    },
+    Entry {
+        reserved: false,
+        yields: true,
+        glyph: Glyph::Git(GitAction::Stage, 0xbbf7d0, 0x15803d),
+        ..entry(Builtin::Stage, "Stage", "Stage only this session's changes")
+    },
+    Entry {
+        reserved: false,
+        yields: true,
+        glyph: Glyph::Git(GitAction::Commit, 0xfed7aa, 0xc2410c),
+        ..entry(
+            Builtin::Commit,
+            "Commit",
+            "Stage and commit this session's changes",
+        )
+    },
+    Entry {
+        reserved: false,
+        glyph: Glyph::Accent("command-visualize"),
+        ..entry(
+            Builtin::Visualize,
+            "Visualize",
+            "Create an inline visual of this topic or a specific request",
+        )
+    },
+];
+
+/// The built-ins typed out in full, as composer tokens.
+fn known_builtins() -> impl Iterator<Item = String> {
+    BUILTINS
+        .iter()
+        .filter(|builtin| builtin.known)
+        .map(|builtin| format!("/{}", builtin.id.name()))
+}
+
+/// Skill names the menu leaves out: built-ins and the app's own name.
+fn reserved_name(name: &str) -> bool {
+    matches!(name, "mono" | "monocode")
+        || BUILTINS
+            .iter()
+            .any(|builtin| builtin.reserved && builtin.id.name() == name)
+}
+
 impl Choice {
     fn icon(&self) -> (&'static str, gpui::Hsla) {
-        if let Some(command) = self.builtin.and_then(input::Command::from_name) {
-            return (command.icon(), command.color());
-        }
-        let (path, dark, light) = match self.builtin {
-            Some("btw") => ("command-btw", 0x99f6e4, 0x0f766e),
-            Some("compact") => ("command-compact", 0xc4b5fd, 0x6d28d9),
-            Some("stage") => (GitAction::Stage.icon(), 0xbbf7d0, 0x15803d),
-            Some("commit") => (GitAction::Commit.icon(), 0xfed7aa, 0xc2410c),
-            Some("visualize") => return ("command-visualize", accent_color()),
-            _ => {
+        let glyph = BUILTINS
+            .iter()
+            .find(|builtin| Some(builtin.id) == self.builtin)
+            .map_or(Glyph::Plain, |builtin| builtin.glyph);
+        let (path, dark, light) = match glyph {
+            Glyph::Mode(command) => return (command.icon(), command.color()),
+            Glyph::Tinted(path, dark, light) => (path, dark, light),
+            Glyph::Git(action, dark, light) => (action.icon(), dark, light),
+            Glyph::Accent(path) => return (path, accent_color()),
+            Glyph::Plain => {
                 return (
                     if self.insertion.starts_with("@note/") {
                         "note"
@@ -73,7 +282,7 @@ impl Choice {
 }
 pub(crate) struct Completion {
     input: Entity<input::Input>,
-    store: Option<crate::runtime::Database>,
+    store: Option<crate::store::Database>,
     notes: Vec<monocode_core::notes::Note>,
     cwd: String,
     token: Option<Token>,
@@ -88,10 +297,8 @@ pub(crate) struct Completion {
     mcp_open: bool,
     disabled_paths: Vec<String>,
     known: std::collections::HashSet<String>,
-    files: Vec<ProjectFile>,
-    /// `@name` → `@relative/path` for file names unique in the project; the
-    /// picker writes the short label and sending expands it back.
-    short_mentions: std::collections::HashMap<String, String>,
+    index: Option<Arc<ProjectIndex>>,
+    highlighted_revision: Option<u64>,
     choices: Vec<Choice>,
     active: usize,
     scroll: gpui::ScrollHandle,
@@ -99,7 +306,10 @@ pub(crate) struct Completion {
     loaded: Option<Instant>,
     error: Option<String>,
     generation: usize,
-    cancel: Arc<AtomicBool>,
+    load_gate: SearchGate,
+    rank_gate: SearchGate,
+    #[cfg(test)]
+    highlight_runs: usize,
     anchor: AnchorSlot,
     composer_anchor: AnchorSlot,
     container_anchor: AnchorSlot,
@@ -107,37 +317,27 @@ pub(crate) struct Completion {
     _observe: Subscription,
 }
 impl EventEmitter<ModePicked> for Completion {}
-/// Composer.tsx's `buildMentionIndex`: a name is a label only when it is
-/// unique and needs no quoting.
-fn short_mentions(files: &[ProjectFile]) -> std::collections::HashMap<String, String> {
-    let mut counts = std::collections::HashMap::<&str, usize>::new();
-    for file in files {
-        *counts.entry(file.name.as_str()).or_default() += 1;
-    }
-    files
-        .iter()
-        .filter(|file| {
-            file.name != file.relative
-                && counts[file.name.as_str()] == 1
-                && !file.name.chars().any(char::is_whitespace)
-        })
-        .map(|file| {
-            (
-                composer::mention_text(&file.name),
-                composer::mention_text(&file.relative),
-            )
-        })
-        .collect()
-}
-impl Drop for Completion {
-    fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Relaxed);
-    }
-}
+/// Rows the slash menu builds; typing narrows the rest into view.
+const MAX_COMMAND_CHOICES: usize = 60;
 impl Completion {
     pub(crate) fn new(input: Entity<input::Input>, cwd: String, cx: &mut Context<Self>) -> Self {
         input.update(cx, |input, cx| input.enable_inline_commands(cx));
-        let observe = cx.observe(&input, |this, _, cx| this.sync(cx));
+        // The caret moves the token as much as typing does; focus,
+        // placeholder and layout notifies change neither.
+        let mut seen = None;
+        let observe = cx.observe(&input, move |this, input, cx| {
+            let input = input.read(cx);
+            let caret = (
+                input.text_revision(),
+                input.selection_range(),
+                input.is_composing(),
+            );
+            if seen.as_ref() != Some(&caret) {
+                seen = Some(caret);
+                this.sync(cx);
+            }
+        });
+        let index = monocode_core::files::cached_project_index(&cwd);
         Self {
             input,
             store: None,
@@ -154,22 +354,9 @@ impl Completion {
             selected_mcp: Vec::new(),
             mcp_open: false,
             disabled_paths: Vec::new(),
-            known: [
-                "/plan",
-                "/operator",
-                "/orchestrator",
-                "/compact",
-                "/mcp",
-                "/btw",
-                "/stage",
-                "/commit",
-                "/visualize",
-            ]
-            .map(str::to_owned)
-            .into_iter()
-            .collect(),
-            files: Vec::new(),
-            short_mentions: Default::default(),
+            known: known_builtins().collect(),
+            index,
+            highlighted_revision: None,
             choices: Vec::new(),
             active: 0,
             scroll: gpui::ScrollHandle::new(),
@@ -177,7 +364,10 @@ impl Completion {
             loaded: None,
             error: None,
             generation: 0,
-            cancel: Arc::new(AtomicBool::new(false)),
+            load_gate: SearchGate::default(),
+            rank_gate: SearchGate::default(),
+            #[cfg(test)]
+            highlight_runs: 0,
             anchor: AnchorSlot::default(),
             composer_anchor: AnchorSlot::default(),
             container_anchor: AnchorSlot::default(),
@@ -185,7 +375,7 @@ impl Completion {
             _observe: observe,
         }
     }
-    pub(crate) fn with_store(mut self, store: crate::runtime::Database) -> Self {
+    pub(crate) fn with_store(mut self, store: crate::store::Database) -> Self {
         self.store = Some(store);
         self
     }
@@ -206,11 +396,16 @@ impl Completion {
             .inset(px(-1.))
             .child(self.composer_anchor.layout_probe())
     }
+    #[cfg(test)]
+    pub(crate) fn cwd(&self) -> &str {
+        &self.cwd
+    }
     pub(crate) fn set_cwd(&mut self, cwd: &str, cx: &mut Context<Self>) {
         if self.cwd == cwd {
             return;
         }
-        self.cancel.store(true, Ordering::Relaxed);
+        self.load_gate.reset();
+        self.rank_gate.reset();
         self.generation += 1;
         self.cwd = cwd.into();
         self.skills.clear();
@@ -220,23 +415,10 @@ impl Completion {
         self.mcp.clear();
         self.selected_mcp.clear();
         self.mcp_open = false;
-        self.files.clear();
-        self.short_mentions.clear();
+        self.index = monocode_core::files::cached_project_index(cwd);
+        self.highlighted_revision = None;
         self.notes.clear();
-        self.known = [
-            "/plan",
-            "/operator",
-            "/orchestrator",
-            "/compact",
-            "/mcp",
-            "/btw",
-            "/stage",
-            "/commit",
-            "/visualize",
-        ]
-        .map(str::to_owned)
-        .into_iter()
-        .collect();
+        self.known = known_builtins().collect();
         self.loaded = None;
         self.loading = false;
         self.token = None;
@@ -261,7 +443,7 @@ impl Completion {
                 self.load_native(cx);
             }
             self.highlight(cx);
-            self.rank();
+            self.rank(cx);
             cx.notify();
         }
     }
@@ -284,7 +466,7 @@ impl Completion {
                 .map(|command| format!("/{}", command.invocation)),
         );
         self.highlight(cx);
-        self.rank();
+        self.rank(cx);
         cx.notify();
     }
     /// A skill or provider command already named `/{name}`, which wins over
@@ -297,37 +479,36 @@ impl Completion {
             .any(|command| command.trim_start_matches('/').eq_ignore_ascii_case(name))
     }
     pub(crate) fn open_mcp(&mut self, cx: &mut Context<Self>) {
-        let content = &self.input.read(cx).content;
+        let content = &self.input.read(cx).text();
         self.token = composer::token_at(content, content.trim_end().len());
         self.dismissed = None;
         self.mcp_open = true;
         if !self.loading {
             self.load(cx);
         }
-        self.rank();
+        self.rank(cx);
         cx.notify();
     }
     pub(crate) fn prepare_prompt(&self, text: &str) -> String {
-        if self.cwd.starts_with("remote://") {
+        if is_remote_path(&self.cwd) {
             return text.to_owned();
         }
         let text = self.expand_mentions(text);
         let text = monocode_core::provider::native_prompt(self.provider, &text);
-        let text = self
-            .store
-            .as_ref()
-            .and_then(|store| crate::runtime::locked(store).ok())
-            .and_then(|store| store.apply_notes_to_turn(&text).ok())
-            .unwrap_or(text);
+        let text = if monocode_core::notes::slugs_in_text(&text).is_empty() {
+            text
+        } else {
+            self.store
+                .as_ref()
+                .and_then(|store| store.apply_notes_to_turn_cached(&text))
+                .unwrap_or(text)
+        };
+        let live = composer::live_text(&text);
         let servers = self
             .selected_mcp
             .iter()
             .filter(|(token, _)| {
-                text.match_indices(token.as_str()).any(|(start, _)| {
-                    let line_start = text[..start].rfind('\n').map_or(0, |index| index + 1);
-                    if text[line_start..start].trim_start().starts_with('>') {
-                        return false;
-                    }
+                live.match_indices(token.as_str()).any(|(start, _)| {
                     let end = start + token.len();
                     let before = text[..start]
                         .chars()
@@ -351,34 +532,26 @@ impl Completion {
         if servers.is_empty() {
             text
         } else {
-            format!(
-                "MCP context: Use the configured server{} {} when relevant to this request.\n\n{text}",
-                if servers.len() == 1 { "" } else { "s" },
-                servers.join(", ")
-            )
-        }
-    }
-    /// The bare file name when no other project file shares it.
-    fn mention_label(&self, file: &ProjectFile) -> String {
-        let full = composer::mention_text(&file.relative);
-        let short = composer::mention_text(&file.name);
-        if self.short_mentions.get(&short) == Some(&full) {
-            short
-        } else {
-            full
+            composer::with_mcp_context(&servers, &text)
         }
     }
     /// Short `@name` labels back to the project-relative paths the prompt
     /// resolves.
     pub(crate) fn expand_mentions(&self, text: &str) -> String {
-        if self.short_mentions.is_empty() {
+        let Some(index) = &self.index else {
+            return text.to_owned();
+        };
+        let shorts = index.short_mentions();
+        if shorts.is_empty() {
             return text.to_owned();
         }
-        let labels = self.short_mentions.keys().cloned().collect();
         let mut text = text.to_owned();
-        for range in composer::highlight_ranges(&text, &labels).into_iter().rev() {
-            let full = self.short_mentions[&text[range.clone()]].clone();
-            text.replace_range(range, &full);
+        for range in composer::highlight_ranges_with(&text, |token| shorts.contains_key(token))
+            .into_iter()
+            .rev()
+        {
+            let full = &shorts[&text[range.clone()]];
+            text.replace_range(range, full);
         }
         text
     }
@@ -388,7 +561,7 @@ impl Completion {
         cx.notify();
     }
     fn sync(&mut self, cx: &mut Context<Self>) {
-        if self.cwd.starts_with("remote://") {
+        if is_remote_path(&self.cwd) {
             self.choices.clear();
             self.token = None;
             self.input.update(cx, |input, cx| {
@@ -396,16 +569,19 @@ impl Completion {
             });
             return;
         }
-        let disabled = cx
+        let prefs_disabled = cx
             .try_global::<crate::settings::Preferences>()
-            .map(|p| p.disabled_skill_paths.clone())
-            .unwrap_or_default();
-        if self.disabled_paths != disabled {
-            self.disabled_paths = disabled;
+            .map(|p| p.disabled_skill_paths.as_slice())
+            .unwrap_or(&[]);
+        if self.disabled_paths.as_slice() != prefs_disabled {
+            self.disabled_paths = prefs_disabled.to_vec();
             self.loaded = None;
             self.token = None;
         }
-        self.highlight(cx);
+        let text_rev = self.input.read(cx).text_revision();
+        if self.highlighted_revision != Some(text_rev) {
+            self.highlight(cx);
+        }
         let token = self.input.read(cx).completion_token();
         if token.is_some() && token == self.dismissed {
             return;
@@ -413,7 +589,10 @@ impl Completion {
         // An empty caret token closes the picker and clears an earlier Escape
         // dismissal, so deleting and retyping the same command can reopen it.
         self.dismissed = None;
-        let close_mcp = self.mcp_open && token.as_ref().is_none_or(|token| token.query != "mcp");
+        let close_mcp = self.mcp_open
+            && token
+                .as_ref()
+                .is_none_or(|token| token.query != Builtin::Mcp.name());
         if close_mcp {
             self.mcp_open = false;
         }
@@ -425,15 +604,30 @@ impl Completion {
         }
         self.token = token;
         self.active = 0;
-        if self.token.is_some()
-            && !self.loading
-            && self
-                .loaded
-                .is_none_or(|at| at.elapsed() > Duration::from_secs(30))
-        {
-            self.load(cx);
+        if self.token.is_some() {
+            if let Some(cached) = monocode_core::files::cached_project_index(&self.cwd)
+                && self
+                    .index
+                    .as_ref()
+                    .is_none_or(|cur| !Arc::ptr_eq(cur, &cached))
+            {
+                self.index = Some(cached);
+                self.highlight(cx);
+            }
+            let index_stale = self
+                .index
+                .as_ref()
+                .is_some_and(|idx| !monocode_core::files::is_index_current(&self.cwd, idx));
+            if !self.loading
+                && (self
+                    .loaded
+                    .is_none_or(|at| at.elapsed() > Duration::from_secs(30))
+                    || index_stale)
+            {
+                self.load(cx);
+            }
         }
-        self.rank();
+        self.rank(cx);
         cx.notify();
     }
     fn load_native(&mut self, cx: &mut Context<Self>) {
@@ -450,26 +644,16 @@ impl Completion {
         let provider = self.provider;
         let cwd = self.cwd.clone();
         let generation = self.generation;
-        let cancel = self.cancel.clone();
+        let cancel = self.load_gate.token();
+        let outside = crate::outside::get(cx);
         let work = cx.background_executor().spawn(async move {
             if cancel.load(Ordering::Relaxed) {
-                return Err("Stopped".into());
+                return Err(monocode_core::provider::STOPPED.into());
             }
-            let Some(binary) = monocode_core::provider::resolve(provider) else {
+            let Some(outside) = outside else {
                 return Ok(Vec::new());
             };
-            monocode_core::provider::discover_commands(
-                monocode_core::provider::Request {
-                    kind: provider,
-                    binary,
-                    cwd: cwd.into(),
-                    prompt: String::new(),
-                    provider_id: None,
-                    model: None,
-                    settings: Default::default(),
-                },
-                cancel,
-            )
+            outside.commands(provider, std::path::Path::new(&cwd), cancel)
         });
         cx.spawn(async move |this, cx| {
             let result = work.await;
@@ -495,30 +679,30 @@ impl Completion {
     fn load(&mut self, cx: &mut Context<Self>) {
         self.loading = true;
         self.error = None;
-        self.cancel = Arc::new(AtomicBool::new(false));
+        let cancel = self.load_gate.reset();
         self.load_native(cx);
-        let cancel = self.cancel.clone();
         let cwd = self.cwd.clone();
         let generation = self.generation;
         let disabled = self.disabled_paths.clone();
         let store = self.store.clone();
+        let accounts = crate::accounts::mcp_accounts(cx, &cwd);
+        let outside = crate::outside::get(cx);
         let work = cx.background_executor().spawn(async move {
             let notes = store
-                .and_then(|s| {
-                    crate::runtime::locked(&s)
-                        .ok()
-                        .and_then(|s| s.list_notes().ok())
-                })
+                .and_then(|s| s.read(|s| s.list_notes()).ok())
                 .unwrap_or_default();
-            let skills =
-                monocode_core::skills::list_skills(cwd.clone(), Some(disabled)).unwrap_or_default();
-            let files =
-                monocode_core::files::list_project_files_sync_cancellable(&cwd, Some(&cancel));
-            let mcp = monocode_core::mcp::mcp_discover(cwd).unwrap_or_default();
-            (skills, files, notes, mcp)
+            let skills = outside
+                .as_ref()
+                .map(|outside| outside.skills(&cwd, Some(disabled)))
+                .unwrap_or_default();
+            let index = monocode_core::files::project_index(&cwd, Some(&cancel));
+            let mcp = outside
+                .and_then(|outside| outside.mcp_discover(&cwd, &accounts).ok())
+                .unwrap_or_default();
+            (skills, index, notes, mcp)
         });
         cx.spawn(async move |this, cx| {
-            let (skills, files, notes, mcp) = work.await;
+            let (skills, index, notes, mcp) = work.await;
             let _ = this.update(cx, |this, cx| {
                 if generation != this.generation {
                     return;
@@ -528,63 +712,57 @@ impl Completion {
                 this.skills = skills;
                 this.mcp = mcp;
                 this.notes = notes;
-                match files {
-                    Ok(files) => this.files = files,
+                match index {
+                    Ok(index) => this.index = Some(index),
                     Err(error) => this.error = Some(error),
                 }
-                this.short_mentions = short_mentions(&this.files);
-                this.known = [
-                    "/plan",
-                    "/operator",
-                    "/orchestrator",
-                    "/compact",
-                    "/mcp",
-                    "/btw",
-                    "/stage",
-                    "/commit",
-                    "/visualize",
-                ]
-                .map(str::to_owned)
-                .into_iter()
-                .chain(
-                    this.native_commands
-                        .iter()
-                        .map(|c| format!("/{}", c.invocation)),
-                )
-                .chain(this.selected_mcp.iter().map(|(token, _)| token.clone()))
-                .chain(this.skills.iter().map(|s| format!("/{}", s.name)))
-                .chain(
-                    this.files
-                        .iter()
-                        .map(|f| composer::mention_text(&f.relative)),
-                )
-                .chain(this.short_mentions.keys().cloned())
-                .chain(this.notes.iter().map(|n| format!("@note/{}", n.slug)))
-                .collect();
+                this.known = known_builtins()
+                    .chain(
+                        this.native_commands
+                            .iter()
+                            .map(|c| format!("/{}", c.invocation)),
+                    )
+                    .chain(this.selected_mcp.iter().map(|(token, _)| token.clone()))
+                    .chain(this.skills.iter().map(|s| format!("/{}", s.name)))
+                    .chain(this.notes.iter().map(|n| format!("@note/{}", n.slug)))
+                    .collect();
                 this.highlight(cx);
-                this.rank();
+                this.rank(cx);
                 cx.notify();
             });
         })
         .detach();
     }
-    fn highlight(&self, cx: &mut Context<Self>) {
-        let ranges = composer::highlight_ranges(&self.input.read(cx).content, &self.known);
+    fn highlight(&mut self, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        {
+            self.highlight_runs += 1;
+        }
+        let rev = self.input.read(cx).text_revision();
+        self.highlighted_revision = Some(rev);
+        let ranges = composer::highlight_ranges_with(self.input.read(cx).text(), |token| {
+            self.known.contains(token)
+                || self
+                    .index
+                    .as_ref()
+                    .is_some_and(|index| index.has_mention(token))
+        });
         self.input
             .update(cx, |input, cx| input.highlight_composer_tokens(ranges, cx));
     }
-    fn rank(&mut self) {
-        self.choices.clear();
-        let Some(token) = &self.token else {
+    fn rank(&mut self, cx: &mut Context<Self>) {
+        self.rank_gate.reset();
+        let Some(token) = self.token.clone() else {
+            self.choices.clear();
             return;
         };
         if self.mcp_open {
             let mut servers = self.mcp.clone();
             servers.sort_by_key(|server| {
                 (
-                    server.provider != self.provider.id() || !server.enabled,
+                    server.provider.id() != self.provider.id() || !server.enabled,
                     server.name.to_lowercase(),
-                    server.provider.clone(),
+                    server.provider,
                 )
             });
             self.choices = servers
@@ -595,7 +773,7 @@ impl Completion {
                         "{} · {} · {}",
                         server.provider,
                         server.scope,
-                        if server.provider != self.provider.id() {
+                        if server.provider.id() != self.provider.id() {
                             "Different provider"
                         } else if !server.enabled {
                             "Disabled in provider configuration"
@@ -611,33 +789,23 @@ impl Completion {
                 })
                 .collect();
         } else if token.trigger == Trigger::Mention {
-            self.choices = composer::rank_files(&self.files, &token.query, 60)
-                .into_iter()
-                .map(|file| Choice {
-                    label: file.name.clone(),
-                    detail: file.relative.clone(),
-                    insertion: self.mention_label(file),
-                    builtin: None,
-                    mode: None,
-                    file: true,
-                    server: None,
-                })
-                .collect();
-            let query = token
+            let note_query = token
                 .query
                 .strip_prefix("note/")
                 .unwrap_or(&token.query)
                 .trim_end_matches('/');
+            let note_fq = search::FuzzyQuery::new(note_query);
+            let tag_fq = search::FuzzyQuery::new(note_query.trim_start_matches('#'));
             let mut notes: Vec<_> = self
                 .notes
                 .iter()
                 .filter_map(|note| {
-                    let title = composer::score(query, &note.title).map(|score| score + 400);
-                    let slug = composer::score(query, &note.slug);
+                    let title = note_fq.score(&note.title).map(|score| score + 400);
+                    let slug = note_fq.score(&note.slug);
                     let tag = note
                         .tags
                         .iter()
-                        .filter_map(|tag| composer::score(query.trim_start_matches('#'), tag))
+                        .filter_map(|tag| tag_fq.score(tag))
                         .max()
                         .map(|score| score + 200);
                     title.or(slug).or(tag).map(|score| (score, note))
@@ -646,11 +814,10 @@ impl Completion {
             notes.sort_by(|(a_score, a), (b_score, b)| {
                 b_score.cmp(a_score).then(b.updated_at.cmp(&a.updated_at))
             });
-            if token.query.starts_with("note/") {
-                self.choices.clear();
-            }
-            self.choices
-                .extend(notes.into_iter().take(8).map(|(_, note)| Choice {
+            let note_choices: Vec<Choice> = notes
+                .into_iter()
+                .take(8)
+                .map(|(_, note)| Choice {
                     label: note.title.clone(),
                     detail: format!("note/{}", note.slug),
                     insertion: format!("@note/{}", note.slug),
@@ -658,71 +825,71 @@ impl Completion {
                     mode: None,
                     file: false,
                     server: None,
-                }));
-        } else {
-            let mut choices = Vec::new();
-            for (order, (id, label, detail)) in [
-                (
-                    "draft",
-                    "Draft",
-                    "Save this message without starting the agent",
-                ),
-                (
-                    "orchestrator",
-                    "Orchestrator",
-                    "Plan and coordinate agent work",
-                ),
-                (
-                    "operator",
-                    "Operator",
-                    "Give this thread access to MonoCode",
-                ),
-                ("plan", "Plan mode", "Review a plan before building"),
-                (
-                    "btw",
-                    "Side question",
-                    "Ask a read-only side question about the current turn",
-                ),
-                (
-                    "compact",
-                    "Compact context",
-                    "Summarize older conversation context to free space",
-                ),
-                (
-                    "add-to-folder",
-                    "Add to folder",
-                    "Place this session in an existing or new sidebar folder",
-                ),
-                ("mcp", "MCP server", "Find an MCP server for this message"),
-                ("stage", "Stage", "Stage only this session's changes"),
-                (
-                    "commit",
-                    "Commit",
-                    "Stage and commit this session's changes",
-                ),
-                (
-                    "visualize",
-                    "Visualize",
-                    "Create an inline visual of this topic or a specific request",
-                ),
-            ]
-            .into_iter()
-            .enumerate()
+                })
+                .collect();
+            if token.query.starts_with("note/") {
+                self.choices = note_choices;
+            } else if let Some(index) = self.index.clone()
+                && !index.is_empty()
             {
-                if matches!(id, "stage" | "commit") && self.has_user_command(id) {
-                    continue;
-                }
-                if id == "btw"
-                    && matches!(
-                        self.provider,
-                        monocode_core::provider::Kind::Fx
-                            | monocode_core::provider::Kind::Hermes
-                            | monocode_core::provider::Kind::Antigravity
-                    )
+                if self
+                    .choices
+                    .iter()
+                    .any(|c| !c.file && !c.insertion.starts_with("@note/"))
                 {
+                    self.choices.clear();
+                }
+                let flag = self.rank_gate.reset();
+                let check = flag.clone();
+                let expected = token.clone();
+                let work = cx.background_executor().spawn(async move {
+                    search::rank_files(&index, &expected.query, 60, Some(&flag))
+                        .into_iter()
+                        .map(|file| Choice {
+                            label: file.name().to_owned(),
+                            detail: file.relative().to_owned(),
+                            insertion: index.mention_label(file),
+                            builtin: None,
+                            mode: None,
+                            file: true,
+                            server: None,
+                        })
+                        .collect::<Vec<_>>()
+                });
+                cx.spawn(async move |this, cx| {
+                    let mut file_choices = work.await;
+                    if check.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let _ = this.update(cx, |this, cx| {
+                        if this.token.as_ref() != Some(&token) || this.mcp_open {
+                            return;
+                        }
+                        file_choices.extend(note_choices);
+                        this.choices = file_choices;
+                        this.active = this.active.min(this.choices.len().saturating_sub(1));
+                        this.scroll.scroll_to_item(this.active);
+                        cx.notify();
+                    });
+                })
+                .detach();
+                return;
+            } else {
+                self.choices = note_choices;
+            }
+        } else {
+            let fq = search::FuzzyQuery::new(&token.query);
+            let mut choices = Vec::new();
+            for (order, builtin) in BUILTINS.iter().enumerate() {
+                let id = builtin.id;
+                let name = id.name();
+                if builtin.yields && self.has_user_command(name) {
                     continue;
                 }
-                if let Some(score) = composer::score(&token.query, &format!("{id} {label}")) {
+                if id == Builtin::Btw && !crate::conversation::btw_supported(self.provider) {
+                    continue;
+                }
+                if let Some(score) = fq.score(&format!("{name} {}", builtin.label)) {
                     // Only the bare slash menu uses the fixed command order.
                     let priority = if token.query.is_empty() {
                         100 - order as i64
@@ -732,15 +899,11 @@ impl Completion {
                     choices.push((
                         score + priority,
                         Choice {
-                            label: label.into(),
-                            detail: detail.into(),
-                            insertion: format!("/{id}"),
+                            label: builtin.label.into(),
+                            detail: builtin.detail.into(),
+                            insertion: format!("/{name}"),
                             builtin: Some(id),
-                            mode: (!matches!(
-                                id,
-                                "compact" | "btw" | "stage" | "commit" | "visualize"
-                            ))
-                            .then_some(id),
+                            mode: builtin.mode.then_some(id),
                             file: false,
                             server: None,
                         },
@@ -748,15 +911,12 @@ impl Completion {
                 }
             }
             for command in &self.native_commands {
-                if let Some(score) = composer::score(
-                    &token.query,
-                    &format!(
-                        "{} {} {}",
-                        command.invocation,
-                        command.description,
-                        command.aliases.join(" ")
-                    ),
-                ) {
+                if let Some(score) = fq.score(&format!(
+                    "{} {} {}",
+                    command.invocation,
+                    command.description,
+                    command.aliases.join(" ")
+                )) {
                     choices.push((
                         score,
                         Choice {
@@ -788,25 +948,10 @@ impl Completion {
                 }
             }
             for skill in &self.skills {
-                if matches!(
-                    skill.name.as_str(),
-                    "plan"
-                        | "compact"
-                        | "mcp"
-                        | "operator"
-                        | "orchestrator"
-                        | "add-to-folder"
-                        | "draft"
-                        | "btw"
-                        | "mono"
-                        | "monocode"
-                ) {
+                if reserved_name(&skill.name) {
                     continue;
                 }
-                if let Some(score) = composer::score(
-                    &token.query,
-                    &format!("{} {}", skill.name, skill.description),
-                ) {
+                if let Some(score) = fq.score(&format!("{} {}", skill.name, skill.description)) {
                     choices.push((
                         score,
                         Choice {
@@ -826,12 +971,11 @@ impl Completion {
                 }
             }
             choices.sort_by(|(a, x), (b, y)| b.cmp(a).then_with(|| x.label.cmp(&y.label)));
-            let limit = if self.native_commands.is_empty() {
-                60
-            } else {
-                usize::MAX
-            };
-            self.choices = choices.into_iter().take(limit).map(|(_, c)| c).collect();
+            self.choices = choices
+                .into_iter()
+                .take(MAX_COMMAND_CHOICES)
+                .map(|(_, c)| c)
+                .collect();
         }
         self.active = self.active.min(self.choices.len().saturating_sub(1));
         self.scroll.scroll_to_item(self.active);
@@ -856,20 +1000,20 @@ impl Completion {
         let live = self.input.read(cx);
         let current_token = live.completion_token().or_else(|| {
             self.mcp_open
-                .then(|| composer::token_at(&live.content, live.content.trim_end().len()))
+                .then(|| composer::token_at(live.text(), live.text().trim_end().len()))
                 .flatten()
         });
         if current_token.as_ref() != Some(&token) {
             self.mcp_open = false;
             return;
         }
-        if choice.mode == Some("mcp") {
+        if choice.mode == Some(Builtin::Mcp) {
             self.token = Some(token);
             self.mcp_open = true;
             if !self.loading {
                 self.load(cx);
             }
-            self.rank();
+            self.rank(cx);
             cx.notify();
             return;
         }
@@ -893,13 +1037,13 @@ impl Completion {
             format!("{token} ")
         } else {
             match choice.mode {
-                Some(mode) => format!("/{mode} "),
+                Some(mode) => format!("/{} ", mode.name()),
                 None => format!("{} ", choice.insertion),
             }
         };
         self.mcp_open = false;
         let mut range = token.range;
-        if self.input.read(cx).content[range.end..].starts_with(' ') {
+        if self.input.read(cx).text()[range.end..].starts_with(' ') {
             range.end += 1;
         }
         self.input.update(cx, |input, cx| {
@@ -1146,6 +1290,47 @@ impl Render for Completion {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_composer_mode_is_a_builtin_with_its_own_icon() {
+        for mode in input::Command::ALL {
+            let builtin = BUILTINS
+                .iter()
+                .find(|builtin| builtin.id.name() == mode.name())
+                .unwrap();
+            assert!(builtin.mode && builtin.reserved);
+            assert_eq!(builtin.id.mode(), Some(mode));
+            assert!(matches!(builtin.glyph, Glyph::Mode(m) if m == mode));
+        }
+        for builtin in BUILTINS {
+            assert_eq!(
+                builtin.id.mode().is_some(),
+                input::Command::from_name(builtin.id.name()).is_some()
+            );
+        }
+        let names: std::collections::HashSet<_> = BUILTINS.iter().map(|b| b.id).collect();
+        assert_eq!(names.len(), BUILTINS.len());
+    }
+    #[test]
+    fn a_builtin_reads_its_own_command_from_typed_text() {
+        assert_eq!(Builtin::Btw.consume("  /BTW  why"), Some("why"));
+        assert_eq!(Builtin::Btw.consume("/btwx why"), None);
+        assert_eq!(Builtin::Visualize.consume("/visualize"), Some(""));
+        assert_eq!(
+            Builtin::AddToFolder.consume("/add-to-folder  Work"),
+            Some("Work")
+        );
+        assert_eq!(Builtin::Draft.consume("/drafts"), None);
+        assert!(Builtin::Compact.is_typed("/Compact"));
+        assert!(!Builtin::Compact.is_typed("/compact now"));
+        assert!(Builtin::Mcp.is_typed("/mcp"));
+        for builtin in BUILTINS {
+            assert_eq!(
+                builtin.id.consume(&format!("/{} x", builtin.id.name())),
+                Some("x")
+            );
+        }
+    }
     use gpui::{TestAppContext, WindowHandle};
     fn window(cx: &mut TestAppContext) -> WindowHandle<Completion> {
         let window = cx.update(|cx| {
@@ -1167,6 +1352,69 @@ mod tests {
             .unwrap();
         cx.run_until_parked();
         window
+    }
+    fn command(name: &str) -> monocode_core::provider::NativeCommand {
+        monocode_core::provider::NativeCommand {
+            name: name.into(),
+            description: String::new(),
+            invocation: name.into(),
+            source: monocode_core::provider::Kind::Pi,
+            origin: None,
+            aliases: Vec::new(),
+            input_hint: None,
+            subcommands: Vec::new(),
+        }
+    }
+    #[gpui::test]
+    fn skills_mcp_and_commands_are_discovered_through_the_seam(cx: &mut TestAppContext) {
+        let fake = Arc::new(crate::outside::fake::Fake {
+            skills: vec![DiscoveredSkill {
+                name: "review".into(),
+                description: String::new(),
+                path: "/fake/review/SKILL.md".into(),
+                scope: "user".into(),
+                source: "claude".into(),
+            }],
+            commands: vec![command("fake-command")],
+            ..Default::default()
+        });
+        cx.update(|cx| crate::outside::install(fake.clone(), cx));
+        let window = window(cx);
+        window
+            .update(cx, |view, _, cx| {
+                view.provider = monocode_core::provider::Kind::Pi;
+                view.load(cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, _| {
+                assert_eq!(view.skills.len(), 1);
+                assert_eq!(view.skills[0].name, "review");
+                assert_eq!(view.native_commands, vec![command("fake-command")]);
+            })
+            .unwrap();
+        assert_eq!(fake.asked("skills"), 1);
+        assert_eq!(fake.asked("mcp_discover"), 1);
+        assert_eq!(fake.asked("commands"), 1);
+    }
+    #[gpui::test]
+    fn without_a_seam_discovery_finds_nothing(cx: &mut TestAppContext) {
+        let window = window(cx);
+        window
+            .update(cx, |view, _, cx| {
+                view.provider = monocode_core::provider::Kind::Pi;
+                view.load(cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, _| {
+                assert!(view.skills.is_empty());
+                assert!(view.mcp.is_empty());
+                assert!(view.native_commands.is_empty());
+            })
+            .unwrap();
     }
     #[gpui::test]
     fn bare_slash_prioritizes_local_modes_and_typing_filters_skills(cx: &mut TestAppContext) {
@@ -1235,6 +1483,152 @@ mod tests {
             .unwrap();
     }
     #[gpui::test]
+    fn the_slash_menu_builds_a_bounded_list_however_many_commands_exist(cx: &mut TestAppContext) {
+        let window = window(cx);
+        window
+            .update(cx, |view, _, cx| {
+                view.provider = monocode_core::provider::Kind::Claude;
+                let commands = (0..200)
+                    .map(|n| monocode_core::provider::NativeCommand {
+                        name: format!("cmd{n:03}"),
+                        description: String::new(),
+                        invocation: format!("cmd{n:03}"),
+                        source: monocode_core::provider::Kind::Claude,
+                        origin: None,
+                        aliases: Vec::new(),
+                        input_hint: None,
+                        subcommands: Vec::new(),
+                    })
+                    .collect();
+                view.set_native_commands(commands, cx);
+                view.input
+                    .update(cx, |input, cx| input.set_text("/".into(), cx));
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, cx| {
+                assert_eq!(view.choices.len(), MAX_COMMAND_CHOICES);
+                view.input
+                    .update(cx, |input, cx| input.set_text("/cmd199".into(), cx));
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, _| {
+                assert_eq!(view.choices[0].insertion, "/cmd199");
+            })
+            .unwrap();
+    }
+    #[gpui::test]
+    fn a_send_without_note_mentions_does_not_wait_for_the_store(cx: &mut TestAppContext) {
+        let window = window(cx);
+        let store = crate::store::Database::new(
+            monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap(),
+        );
+        window
+            .update(cx, |view, _, _| view.store = Some(store.clone()))
+            .unwrap();
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn({
+            let store = store.clone();
+            move || {
+                let _guard = store.lock().unwrap();
+                held_tx.send(()).unwrap();
+                done_rx.recv_timeout(Duration::from_secs(5)).is_ok()
+            }
+        });
+        held_rx.recv().unwrap();
+        let prepared = window
+            .update(cx, |view, _, _| view.prepare_prompt("Ordinary request"))
+            .unwrap();
+        done_tx.send(()).unwrap();
+        assert!(
+            holder.join().unwrap(),
+            "prepare_prompt waited for the store lock"
+        );
+        assert_eq!(prepared, "Ordinary request");
+    }
+    #[gpui::test]
+    fn note_mention_prompt_uses_read_cache_without_locking_store(cx: &mut TestAppContext) {
+        let window = window(cx);
+        let store = crate::store::Database::new(
+            monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap(),
+        );
+        let note = crate::store::locked(&store)
+            .unwrap()
+            .create_note(Some("/work".into()))
+            .unwrap();
+        let mut upsert = note.upsert(true);
+        upsert.title = "Runbook".into();
+        upsert.body = "Follow these steps".into();
+        crate::store::locked(&store)
+            .unwrap()
+            .upsert_note(&upsert)
+            .unwrap();
+        window
+            .update(cx, |view, _, _| view.store = Some(store.clone()))
+            .unwrap();
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn({
+            let store = store.clone();
+            move || {
+                let _guard = store.lock().unwrap();
+                held_tx.send(()).unwrap();
+                done_rx.recv().unwrap();
+            }
+        });
+        held_rx.recv().unwrap();
+        let prepared = crate::store::forbid_store_locks(|| {
+            window
+                .update(cx, |view, _, _| view.prepare_prompt("Check @note/runbook"))
+                .unwrap()
+        });
+        done_tx.send(()).unwrap();
+        holder.join().unwrap();
+        assert!(prepared.contains("Follow these steps"));
+    }
+    #[gpui::test]
+    fn notifies_that_keep_the_text_and_caret_do_not_rescan_the_draft(cx: &mut TestAppContext) {
+        let window = window(cx);
+        window
+            .update(cx, |view, _, cx| {
+                view.input
+                    .update(cx, |input, cx| input.set_text("hello".into(), cx));
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let disabled = vec!["/skills/alpha/SKILL.md".to_owned()];
+        cx.update(|cx| {
+            cx.set_global(crate::settings::Preferences::from(
+                monocode_core::prefs_schema::Preferences {
+                    disabled_skill_paths: disabled.clone(),
+                    ..Default::default()
+                },
+            ))
+        });
+        window
+            .update(cx, |view, _, cx| {
+                view.input
+                    .update(cx, |input, cx| input.set_placeholder("Ask anything", cx));
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, cx| {
+                assert!(view.disabled_paths.is_empty());
+                view.input
+                    .update(cx, |input, cx| input.set_text("/".into(), cx));
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, _| assert_eq!(view.disabled_paths, disabled))
+            .unwrap();
+    }
+    #[gpui::test]
     fn a_users_skill_wins_over_the_git_command_of_its_name(cx: &mut TestAppContext) {
         let window = window(cx);
         window
@@ -1288,7 +1682,7 @@ mod tests {
         cx.run_until_parked();
         window
             .update(cx, |v, w, cx| {
-                assert_eq!(v.input.read(cx).content, "/plan ");
+                assert_eq!(v.input.read(cx).text(), "/plan ");
                 assert!(v.token.is_none());
                 assert!(v.input.focus_handle(cx).is_focused(w));
             })
@@ -1315,7 +1709,7 @@ mod tests {
         cx.run_until_parked();
         window
             .update(cx, |view, _, cx| {
-                assert_eq!(view.input.read(cx).content, "/visualize ");
+                assert_eq!(view.input.read(cx).text(), "/visualize ");
             })
             .unwrap();
     }
@@ -1333,7 +1727,7 @@ mod tests {
         cx.run_until_parked();
         window
             .update(cx, |view, _, cx| {
-                assert_eq!(view.input.read(cx).content, "/compact ")
+                assert_eq!(view.input.read(cx).text(), "/compact ")
             })
             .unwrap();
     }
@@ -1348,16 +1742,16 @@ mod tests {
                     .update(cx, |input, cx| input.set_text("/mcp".into(), cx));
                 view.loading = true;
                 view.mcp = vec![monocode_core::mcp::McpConnection {
-                    provider: "codex".into(),
+                    provider: monocode_core::mcp::Provider::Codex,
                     name: "docs".into(),
-                    scope: "project".into(),
+                    scope: monocode_core::mcp::Scope::Project,
                     config_path: "/repo/config.toml".into(),
                     transport: "stdio".into(),
                     enabled: true,
                 }];
                 view.open_mcp(cx);
                 view.pick(0, window, cx);
-                assert_eq!(view.input.read(cx).content, "@mcp/docs ");
+                assert_eq!(view.input.read(cx).text(), "@mcp/docs ");
                 assert!(
                     view.prepare_prompt("Use @mcp/docs.")
                         .starts_with("MCP context: Use the configured server ")
@@ -1393,7 +1787,7 @@ mod tests {
             .update(cx, |v, _, cx| {
                 assert!(v.input.read(cx).is_composing());
                 assert!(v.token.is_none());
-                assert_eq!(v.input.read(cx).content, "/pla");
+                assert_eq!(v.input.read(cx).text(), "/pla");
             })
             .unwrap();
     }
@@ -1402,11 +1796,14 @@ mod tests {
         let window = window(cx);
         window
             .update(cx, |v, _, cx| {
-                v.files = vec![ProjectFile {
-                    name: "my file.rs".into(),
-                    relative: "src/my file.rs".into(),
-                    path: "/repo/src/my file.rs".into(),
-                }];
+                v.index = Some(Arc::new(ProjectIndex::from_project_files(
+                    "/repo",
+                    vec![monocode_core::files::ProjectFile {
+                        name: "my file.rs".into(),
+                        relative: "src/my file.rs".into(),
+                        path: "/repo/src/my file.rs".into(),
+                    }],
+                )));
                 v.input.update(cx, |i, cx| {
                     i.set_text("Use @my trailing".into(), cx);
                     i.select_range(7..7, cx);
@@ -1418,7 +1815,7 @@ mod tests {
         cx.run_until_parked();
         window
             .update(cx, |v, _, cx| {
-                assert_eq!(v.input.read(cx).content, "Use @\"src/my file.rs\" trailing");
+                assert_eq!(v.input.read(cx).text(), "Use @\"src/my file.rs\" trailing");
                 v.input.update(cx, |i, cx| i.set_text("@my".into(), cx));
             })
             .unwrap();
@@ -1427,7 +1824,7 @@ mod tests {
         cx.run_until_parked();
         window
             .update(cx, |v, _, cx| {
-                assert_eq!(v.input.read(cx).content, "@my");
+                assert_eq!(v.input.read(cx).text(), "@my");
                 assert!(v.token.is_none());
             })
             .unwrap();
@@ -1435,19 +1832,21 @@ mod tests {
     #[gpui::test]
     fn unique_file_names_insert_short_and_expand_on_send(cx: &mut TestAppContext) {
         let window = window(cx);
-        let file = |relative: &str| ProjectFile {
+        let file = |relative: &str| monocode_core::files::ProjectFile {
             name: relative.rsplit('/').next().unwrap().into(),
             relative: relative.into(),
             path: format!("/repo/{relative}"),
         };
         window
             .update(cx, |v, _, cx| {
-                v.files = vec![
-                    file("app/apps/README.md"),
-                    file("src/mod.rs"),
-                    file("lib/mod.rs"),
-                ];
-                v.short_mentions = short_mentions(&v.files);
+                v.index = Some(Arc::new(ProjectIndex::from_project_files(
+                    "/repo",
+                    vec![
+                        file("app/apps/README.md"),
+                        file("src/mod.rs"),
+                        file("lib/mod.rs"),
+                    ],
+                )));
                 v.input.update(cx, |i, cx| {
                     i.set_text("@READ".into(), cx);
                     i.select_range(5..5, cx);
@@ -1459,13 +1858,76 @@ mod tests {
         cx.run_until_parked();
         window
             .update(cx, |v, _, cx| {
-                assert_eq!(v.input.read(cx).content.trim_end(), "@README.md");
-                assert_eq!(v.mention_label(&v.files[1]), "@src/mod.rs");
+                assert_eq!(v.input.read(cx).text().trim_end(), "@README.md");
+                let index = v.index.as_ref().unwrap();
+                assert_eq!(index.mention_label(&index.files()[1]), "@src/mod.rs");
                 assert_eq!(
                     v.expand_mentions("see @README.md and @src/mod.rs\n> @README.md"),
                     "see @app/apps/README.md and @src/mod.rs\n> @README.md"
                 );
             })
             .unwrap();
+    }
+    #[gpui::test]
+    fn conversations_share_one_project_index_and_caret_moves_skip_highlighting(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = std::env::temp_dir().join(format!(
+            "monocode-completion-shared-{}",
+            monocode_core::util::ids::new_id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("shared_file.rs"), "fn main() {}").unwrap();
+        let cwd = dir.to_string_lossy().into_owned();
+        let (first_win, second_win) = cx.update(|cx| {
+            input::bind(cx);
+            bind(cx);
+            crate::popover::bind(cx);
+            let first = cx
+                .open_window(Default::default(), |_, cx| {
+                    cx.new(|cx| Completion::new(cx.new(input::Input::new), cwd.clone(), cx))
+                })
+                .unwrap();
+            let second = cx
+                .open_window(Default::default(), |_, cx| {
+                    cx.new(|cx| Completion::new(cx.new(input::Input::new), cwd.clone(), cx))
+                })
+                .unwrap();
+            (first, second)
+        });
+        first_win
+            .update(cx, |v, _, cx| {
+                v.input.update(cx, |i, cx| i.set_text("@shared".into(), cx));
+            })
+            .unwrap();
+        cx.run_until_parked();
+        second_win
+            .update(cx, |v, _, cx| {
+                v.input
+                    .update(cx, |i, cx| i.set_text("hello @sha".into(), cx));
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let first_idx = first_win
+            .update(cx, |v, _, _| {
+                assert!(!v.known.iter().any(|k| k.contains("shared_file.rs")));
+                v.index.clone().unwrap()
+            })
+            .unwrap();
+        let runs_before = second_win
+            .update(cx, |v, _, cx| {
+                assert!(Arc::ptr_eq(&first_idx, v.index.as_ref().unwrap()));
+                let runs = v.highlight_runs;
+                v.input.update(cx, |i, cx| i.select_range(2..2, cx));
+                runs
+            })
+            .unwrap();
+        cx.run_until_parked();
+        second_win
+            .update(cx, |v, _, _| {
+                assert_eq!(v.highlight_runs, runs_before);
+            })
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

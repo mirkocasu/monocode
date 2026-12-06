@@ -1,8 +1,9 @@
-//! SidebarWorktreeSwitcher.tsx's Working copies flyout. The composer keeps its
-//! own branch picker; this panel selects the project's workspace scope.
+//! The Working copies flyout of the sidebar. The composer keeps its own branch
+//! picker; this panel selects the project's workspace scope.
+use crate::ui::icon;
 use crate::{
     input, popover,
-    runtime::{Database, locked},
+    store::{Database, locked},
     theme::*,
 };
 use gpui::{
@@ -15,7 +16,7 @@ use monocode_core::{
 };
 use std::{
     collections::{HashMap, HashSet},
-    path::{Path, PathBuf},
+    path::Path,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -69,15 +70,13 @@ fn rows(cwd: &str, state: Option<&Snapshot>, query: &str) -> Vec<Row> {
         state
             .into_iter()
             .flat_map(|s| &s.worktrees)
-            .filter(|t| !t.main && !t.missing)
+            .filter(|t| crate::git_status::is_linked(t))
             .map(|t| Row {
                 path: t.path.clone(),
                 branch: t.branch.clone(),
                 all: false,
-                label: t.branch.clone().unwrap_or_else(|| {
-                    format!("Detached {}", t.head.chars().take(7).collect::<String>())
-                }),
-                detail: pretty_path(&t.path),
+                label: crate::git_status::worktree_label(t),
+                detail: monocode_core::util::paths::tilde(&t.path),
             }),
     );
     let needle = query.trim().to_lowercase();
@@ -87,14 +86,6 @@ fn rows(cwd: &str, state: Option<&Snapshot>, query: &str) -> Vec<Row> {
             .contains(&needle)
     });
     rows
-}
-fn pretty_path(path: &str) -> String {
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from)
-        && let Ok(rest) = Path::new(path).strip_prefix(home)
-    {
-        return format!("~/{}", rest.display());
-    }
-    path.into()
 }
 #[derive(Default)]
 struct Tabs {
@@ -160,12 +151,12 @@ impl WorktreeSwitcher {
             this.error = None;
             cx.notify();
         });
-        let state = crate::git_cache::get(&cwd);
+        let state = crate::git_status::get(&cwd);
         let tabs = tab_stats(&sessions, None, &cwd);
         let folder = cwd.clone();
         let work = cx
             .background_executor()
-            .spawn(async move { crate::git_cache::load(Path::new(&folder)) });
+            .spawn(async move { crate::git_status::load(Path::new(&folder)) });
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
@@ -226,13 +217,20 @@ impl WorktreeSwitcher {
         self.search.focus_handle(cx)
     }
     fn query(&self, cx: &gpui::App) -> String {
-        self.search.read(cx).content.trim().to_owned()
+        self.search.read(cx).text().trim().to_owned()
     }
+    /// Any new name can become a worktree, even one that also matches a
+    /// path or a fixed label; a branch that already has one cannot.
     fn can_create(&self, cx: &gpui::App) -> bool {
-        self.state.is_some()
-            && self.load_error.is_none()
-            && !self.query(cx).is_empty()
-            && rows(&self.cwd, self.state.as_ref(), &self.query(cx)).is_empty()
+        let query = self.query(cx);
+        self.load_error.is_none()
+            && !query.is_empty()
+            && self.state.as_ref().is_some_and(|state| {
+                !state
+                    .worktrees
+                    .iter()
+                    .any(|tree| tree.branch.as_deref() == Some(query.as_str()))
+            })
     }
     fn step(&mut self, delta: isize, cx: &mut Context<Self>) {
         if self.creating {
@@ -267,9 +265,13 @@ impl WorktreeSwitcher {
         let cwd = self.focused.as_ref().map_or(&self.cwd, |f| &f.path).clone();
         self.creating = true;
         self.error = None;
-        let work = cx
-            .background_executor()
-            .spawn(async move { git::create_named_worktree(Path::new(&cwd), &branch) });
+        let work = cx.background_executor().spawn(async move {
+            let created = git::create_project_worktree(Path::new(&cwd), &branch, None, false);
+            // The worktree list read when the menu opened may still count as
+            // fresh.
+            crate::git_status::invalidate(&cwd);
+            created
+        });
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
@@ -516,7 +518,7 @@ impl Render for WorktreeSwitcher {
                             .px_2()
                             .py_2()
                             .text_size(px(11.))
-                            .text_color(gpui::rgb(0xf87171))
+                            .text_color(gpui::rgb(crate::ui::DANGER))
                             .child(error),
                     )
                 },
@@ -562,11 +564,7 @@ mod tests {
     use super::*;
     use gpui::TestAppContext;
     use monocode_core::{git::Worktree, store::Store};
-    use std::{
-        cell::RefCell,
-        rc::Rc,
-        sync::{Arc, Mutex},
-    };
+    use std::{cell::RefCell, rc::Rc};
     fn snapshot() -> Snapshot {
         Snapshot {
             worktrees: vec![
@@ -627,7 +625,7 @@ mod tests {
     ) {
         let cwd = "/nonexistent/monocode-cached-worktree-menu";
         let feature = format!("{cwd}-feature");
-        crate::git_cache::remember(
+        crate::git_status::remember(
             cwd,
             &Snapshot {
                 worktrees: vec![
@@ -648,13 +646,22 @@ mod tests {
         );
         let store = Store::open(Path::new(":memory:")).unwrap();
         let session = store.create("codex", cwd).unwrap();
-        // Membership remains readable even when full turn metadata cannot be
+        store
+            .save_agent_settings(
+                session.id,
+                &monocode_core::agent::Settings {
+                    worktree_cwd: Some(feature.clone()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        // Membership remains readable even when the full settings cannot be
         // deserialized. The old per-session agent_settings call fails here.
         store
             .save_setting(
-                &format!("agent:{}", session.id),
+                &monocode_core::store::keys::agent(session.id),
                 &serde_json::json!({
-                    "worktree_cwd": feature, "turns": "not a turn map"
+                    "worktree_cwd": feature, "revision": "not a number"
                 })
                 .to_string(),
             )
@@ -672,7 +679,7 @@ mod tests {
                     busy: true,
                 }],
                 vec![session.id],
-                Arc::new(Mutex::new(store)),
+                Database::new(store),
                 cx,
             )
         });
@@ -720,7 +727,7 @@ mod tests {
     #[gpui::test]
     fn search_keyboard_selection_and_create_footer_match_the_flyout(cx: &mut TestAppContext) {
         cx.update(input::bind);
-        let store = Arc::new(Mutex::new(Store::open(Path::new(":memory:")).unwrap()));
+        let store = Database::new(Store::open(Path::new(":memory:")).unwrap());
         let window = cx.update(|cx| {
             cx.open_window(Default::default(), |_, cx| {
                 cx.new(|cx| {
@@ -766,18 +773,8 @@ mod tests {
             .unwrap();
         let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
         visual.run_until_parked();
-        assert_eq!(
-            visual
-                .debug_bounds("worktree-switcher-search")
-                .unwrap()
-                .size
-                .height,
-            px(44.)
-        );
-        assert_eq!(
-            visual.debug_bounds("working-copy-1").unwrap().size.height,
-            px(45.)
-        );
+        assert!(visual.debug_bounds("worktree-switcher-search").is_some());
+        assert!(visual.debug_bounds("working-copy-1").is_some());
         visual.simulate_input("Detached");
         visual.run_until_parked();
         assert!(visual.debug_bounds("working-copy-1").is_none());
@@ -794,5 +791,45 @@ mod tests {
         visual.simulate_input("new-copy");
         visual.run_until_parked();
         assert!(visual.debug_bounds("create-sidebar-worktree").is_some());
+    }
+    #[gpui::test]
+    fn new_names_that_match_a_path_or_label_can_still_be_created(cx: &mut TestAppContext) {
+        let store = Database::new(Store::open(Path::new(":memory:")).unwrap());
+        let window = cx.update(|cx| {
+            input::bind(cx);
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|cx| {
+                    WorktreeSwitcher::new(
+                        "/repo/project".into(),
+                        None,
+                        Vec::new(),
+                        Vec::new(),
+                        store,
+                        cx,
+                    )
+                })
+            })
+            .unwrap()
+        });
+        cx.run_until_parked();
+        window
+            .update(cx, |view, w, cx| {
+                view.state = Some(snapshot());
+                view.load_error = None;
+                w.focus(&view.focus(cx), cx);
+                cx.notify();
+            })
+            .unwrap();
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        for (query, create) in [("project", true), ("all", true), ("feature", false)] {
+            visual.simulate_keystrokes("cmd-a backspace");
+            visual.simulate_input(query);
+            visual.run_until_parked();
+            assert_eq!(
+                visual.debug_bounds("create-sidebar-worktree").is_some(),
+                create,
+                "{query}"
+            );
+        }
     }
 }

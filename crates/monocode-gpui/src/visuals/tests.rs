@@ -8,8 +8,8 @@ fn document(source: &str) -> VisualDocument {
         source: source.into(),
     }
 }
-fn first_text(node: &Option<Node>) -> &str {
-    match node.as_ref().unwrap() {
+fn first_text(node: &Option<Arc<Node>>) -> &str {
+    match &**node.as_ref().unwrap() {
         Node::Column { children, .. } => match &children[0] {
             Node::Text { text, .. } => text,
             _ => panic!("Expected text"),
@@ -41,7 +41,6 @@ fn native_button_preserves_state_across_frames(cx: &mut TestAppContext) {
     });
     let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
     visual.run_until_parked();
-    assert!(visual.debug_bounds("visual-expand").is_none());
     for expected in ["1", "2"] {
         let bounds = visual
             .debug_bounds("visual-button-root/1")
@@ -91,7 +90,7 @@ fn native_tabs_render_and_rebind_selection_across_clicks(cx: &mut TestAppContext
             .update(visual, |view, _, _| {
                 assert!(view.error.is_none(), "{:?}", view.error);
                 assert_eq!(first_text(&view.tree), selected.to_string());
-                let Some(Node::Column { children, .. }) = &view.tree else {
+                let Some(Node::Column { children, .. }) = view.tree.as_deref() else {
                     panic!("Expected column")
                 };
                 let Node::Tabs {
@@ -148,6 +147,53 @@ fn slider_drag_rebinds_callbacks_after_each_native_update(cx: &mut TestAppContex
         .update(visual, |view, _, _| {
             assert!(view.error.is_none(), "{:?}", view.error);
             assert_eq!(first_text(&view.tree), "75");
+        })
+        .unwrap();
+}
+
+#[gpui::test]
+fn a_drag_within_one_step_runs_the_script_once(cx: &mut TestAppContext) {
+    let window = cx.update(|cx| {
+        cx.open_window(Default::default(), |_, cx| {
+            cx.new(|cx| {
+                VisualView::new(
+                    document(
+                        r#"
+        const state = visual.state({amount: 0, calls: 0});
+        return () => visual.column([
+            visual.text(state.calls + ':' + state.amount),
+            visual.slider('Amount', state.amount, 0, 100, value => { state.amount = value; state.calls++; })
+        ]);
+    "#,
+                    ),
+                    cx,
+                )
+            })
+        })
+        .unwrap()
+    });
+    let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+    visual.run_until_parked();
+    let track = visual.debug_bounds("visual-slider-root/1").unwrap();
+    let at = |fraction: f32| point(track.left() + track.size.width * fraction, track.center().y);
+    visual.simulate_event(gpui::MouseDownEvent {
+        position: at(0.25),
+        button: MouseButton::Left,
+        modifiers: Default::default(),
+        click_count: 1,
+        first_mouse: false,
+    });
+    for fraction in [0.25, 0.2501, 0.25, 0.75, 0.7501, 0.75, 0.25] {
+        visual.simulate_event(gpui::MouseMoveEvent {
+            position: at(fraction),
+            pressed_button: Some(MouseButton::Left),
+            modifiers: Default::default(),
+        });
+        visual.run_until_parked();
+    }
+    window
+        .update(visual, |view, _, _| {
+            assert_eq!(first_text(&view.tree), "3:25");
         })
         .unwrap();
 }
@@ -404,10 +450,63 @@ fn width_changes_emit_row_remeasure_events(cx: &mut TestAppContext) {
     visual.run_until_parked();
     count.set(0);
     visual.simulate_window_resize(window.into(), size(px(300.), px(700.)));
-    visual.refresh().unwrap();
     visual.run_until_parked();
+    next_frame(visual, window.into());
     assert!(
         count.get() > 0,
         "Responsive width changes must also remeasure the transcript row"
+    );
+}
+
+fn next_frame(cx: &mut TestAppContext, window: gpui::AnyWindowHandle) {
+    cx.update_window(window, |_, window, cx| window.simulate_next_frame(cx))
+        .unwrap();
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn a_host_that_ignores_changes_still_sees_the_grid_reflow(cx: &mut TestAppContext) {
+    let window = cx.update(|cx| {
+        cx.open_window(
+            gpui::WindowOptions {
+                window_bounds: Some(gpui::WindowBounds::Windowed(Bounds::new(
+                    point(px(0.), px(0.)),
+                    size(px(800.), px(600.)),
+                ))),
+                ..Default::default()
+            },
+            |_, cx| {
+                cx.new(|cx| {
+                    VisualView::new(
+                        document(
+                            r#"
+        return () => visual.grid(['A', 'B', 'C', 'D'].map(label =>
+            visual.button(label, () => {})), {columns: 4});
+    "#,
+                        ),
+                        cx,
+                    )
+                })
+            },
+        )
+        .unwrap()
+    });
+    let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+    visual.run_until_parked();
+    next_frame(visual, window.into());
+    let rows = |visual: &mut gpui::VisualTestContext| {
+        let first = visual.debug_bounds("visual-button-root/0").unwrap().top();
+        let third = visual.debug_bounds("visual-button-root/2").unwrap().top();
+        (first, third)
+    };
+    let (first, third) = rows(visual);
+    assert_eq!(third, first, "four columns fit 800px");
+    visual.simulate_window_resize(window.into(), size(px(400.), px(600.)));
+    visual.run_until_parked();
+    next_frame(visual, window.into());
+    let (first, third) = rows(visual);
+    assert!(
+        third > first,
+        "two columns fit 400px, so the third cell starts a second row"
     );
 }

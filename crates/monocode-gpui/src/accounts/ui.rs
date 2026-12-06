@@ -1,8 +1,9 @@
 use super::masked::masked_text;
 use super::*;
+use crate::ui::{icon, icon_button, provider_icon};
 use crate::{
-    settings::widgets::{primary_button, secondary_button},
     theme::*,
+    ui::{primary_button, secondary_button},
 };
 use gpui::{AnyElement, App, Div, FontWeight, MouseButton, Role, SharedString, div, px};
 fn account_button(
@@ -29,17 +30,11 @@ impl Accounts {
         let Some(editor) = &self.editor else {
             return div().into_any_element();
         };
-        if editor.surface == Surface::Footer {
-            let back = cx.listener(|this, _: &(), window, cx| {
-                if this.working {
-                    this.cancel_auth(cx);
-                }
-                if let Some(focus) = this.editor.take().and_then(|e| e.previous_focus) {
-                    window.focus(&focus, cx);
-                }
-                this.error = None;
-                cx.notify();
-            });
+        let data = self.data.read(cx);
+        let working = data.working();
+        let error = data.error().map(str::to_owned);
+        if editor.in_footer {
+            let back = cx.listener(|this, _: &(), window, cx| this.cancel_edit(window, cx));
             return div()
                 .child(back_header(
                     "cancel-account-edit",
@@ -79,14 +74,14 @@ impl Accounts {
                         .border_1()
                         .border_color(content(0.1))
                         .text_size(px(11.))
-                        .when(self.working, |d| d.opacity(0.55))
+                        .when(working, |d| d.opacity(0.55))
                         .child(editor.input.clone()),
                 )
                 .child(
                     primary_button(
                         "save-account-edit",
                         "Sign in and add account",
-                        self.working || editor.input.read(cx).content.trim().is_empty(),
+                        working || editor.input.read(cx).text().trim().is_empty(),
                     )
                     .mt_3()
                     .h_8()
@@ -95,31 +90,27 @@ impl Accounts {
                     .justify_center()
                     .gap(px(6.))
                     .text_size(px(11.))
-                    .when(self.working, |d| {
-                        d.child(crate::pulse::looping(
-                            "footer-account-spinner",
-                            std::time::Duration::from_secs(1),
-                            crate::pulse::Rate::Smooth,
-                            move |delta| {
-                                icon("refresh-cw", 14.).with_transformation(
-                                    gpui::Transformation::rotate(gpui::percentage(delta)),
-                                )
-                            },
+                    .when(working, |d| {
+                        d.child(crate::ui::live::turning(
+                            "refresh-cw",
+                            14.,
+                            crate::pulse::Rate::Half,
+                            crate::theme::content(0.5),
                         ))
                     })
-                    .child(if self.working {
+                    .child(if working {
                         "Waiting for browser…"
                     } else {
                         "Sign in and add account"
                     })
                     .on_click(cx.listener(|this, _, _, cx| this.submit_editor(cx))),
                 )
-                .children(self.error.as_ref().map(|error| {
+                .children(error.as_ref().map(|error| {
                     div()
                         .mt_2()
                         .text_size(px(10.))
                         .line_height(px(16.))
-                        .text_color(gpui::rgb(0xf87171))
+                        .text_color(gpui::rgb(crate::ui::DANGER))
                         .child(error.clone())
                 }))
                 .into_any_element();
@@ -151,7 +142,7 @@ impl Accounts {
                             .min_w_0()
                             .flex_1()
                             .px(px(10.))
-                            .when(self.working, |d| d.opacity(0.5))
+                            .when(working, |d| d.opacity(0.5))
                             .child(editor.input.clone()),
                     )
                     .child(
@@ -165,17 +156,7 @@ impl Accounts {
                             .text_color(content(0.45))
                             .child("Cancel")
                             .on_click(cx.listener(|this, _, window, cx| {
-                                if this.working {
-                                    this.cancel_auth(cx);
-                                }
-                                if let Some(focus) =
-                                    this.editor.take().and_then(|e| e.previous_focus)
-                                {
-                                    window.focus(&focus, cx);
-                                }
-                                this.error = None;
-                                this.signin = None;
-                                cx.notify();
+                                this.cancel_edit(window, cx);
                             })),
                     )
                     .child(
@@ -186,7 +167,7 @@ impl Accounts {
                             } else {
                                 "Save account"
                             },
-                            self.working || editor.input.read(cx).content.trim().is_empty(),
+                            working || editor.input.read(cx).text().trim().is_empty(),
                         )
                         .ml_1()
                         .h_6()
@@ -194,20 +175,16 @@ impl Accounts {
                         .rounded(px(4.5))
                         .gap(px(6.))
                         .text_size(px(11.))
-                        .when(self.working, |d| {
-                            d.child(crate::pulse::looping(
-                                "account-editor-spinner",
-                                std::time::Duration::from_secs(1),
-                                crate::pulse::Rate::Smooth,
-                                move |delta| {
-                                    icon("refresh-cw", 12.).with_transformation(
-                                        gpui::Transformation::rotate(gpui::percentage(delta)),
-                                    )
-                                },
+                        .when(working, |d| {
+                            d.child(crate::ui::live::turning(
+                                "refresh-cw",
+                                12.,
+                                crate::pulse::Rate::Half,
+                                crate::theme::content(0.5),
                             ))
                         })
                         .child(if adding {
-                            if self.working {
+                            if working {
                                 "Waiting for browser…"
                             } else {
                                 "Sign in and add"
@@ -221,14 +198,21 @@ impl Accounts {
             .into_any_element()
     }
 
-    pub(crate) fn settings_rows(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    pub(crate) fn settings_rows(
+        &mut self,
+        mask_emails: bool,
+        show_remaining: bool,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
         let mut rows = Vec::new();
-        for kind in accounts::PROVIDERS {
-            let accounts = self.book.list(kind);
+        let working = self.data.read(cx).working();
+        for kind in accounts::providers() {
+            let accounts: Vec<_> = self.data.read(cx).accounts(kind).to_vec();
             let count = accounts.len();
-            let adding = self.editor.as_ref().is_some_and(|e| {
-                e.kind == kind && e.id.is_none() && e.surface == Surface::Settings
-            });
+            let adding = self
+                .editor
+                .as_ref()
+                .is_some_and(|e| e.kind == kind && e.id.is_none() && !e.in_footer);
             let header = div()
                 .px_4()
                 .py(px(14.))
@@ -280,13 +264,13 @@ impl Accounts {
                             SharedString::from(format!("add-account-{}", kind.id())),
                             "Add account",
                             false,
-                            self.working,
+                            working,
                         )
                         .child(icon("plus", 14.))
                         .child("Add account")
                         .on_click(cx.listener(
                             move |this, _, window, cx| {
-                                this.start_edit(kind, None, Surface::Settings, window, cx)
+                                this.start_edit(kind, None, false, window, cx)
                             },
                         )),
                     )
@@ -298,9 +282,7 @@ impl Accounts {
                 .pl_10();
             for account in accounts {
                 if self.editor.as_ref().is_some_and(|e| {
-                    e.kind == kind
-                        && e.id.as_ref() == Some(&account.id)
-                        && e.surface == Surface::Settings
+                    e.kind == kind && e.id.as_ref() == Some(&account.id) && !e.in_footer
                 }) {
                     body = body.child(self.editor_row(cx));
                     continue;
@@ -308,8 +290,14 @@ impl Accounts {
                 let id = account.id.clone();
                 let rename_id = id.clone();
                 let key = (kind, id.clone());
-                let identity = self.identities.get(&key);
-                let status = self.status(kind, &id);
+                let (identity, status) = {
+                    let data = self.data.read(cx);
+                    (
+                        data.identity_for(kind, &id).cloned(),
+                        data.status(kind, &id),
+                    )
+                };
+                let identity = identity.as_ref();
                 let subtitle = identity
                     .and_then(|i| i.email.clone().or(i.name.clone()))
                     .unwrap_or_else(|| {
@@ -319,7 +307,7 @@ impl Accounts {
                             "Isolated profile".into()
                         }
                     });
-                let masked = self.mask_emails
+                let masked = mask_emails
                     && identity.and_then(|i| i.email.as_ref()).is_some()
                     && !self.revealed.contains(&key);
                 let org = identity
@@ -349,13 +337,7 @@ impl Accounts {
                     )
                     .size_7()
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.start_edit(
-                            kind,
-                            Some(rename_id.clone()),
-                            Surface::Settings,
-                            window,
-                            cx,
-                        )
+                        this.start_edit(kind, Some(rename_id.clone()), false, window, cx)
                     })),
                 );
                 if !account.is_default() {
@@ -421,7 +403,7 @@ impl Accounts {
                                                 kind.id()
                                             )))
                                             .when(
-                                                self.mask_emails
+                                                mask_emails
                                                     && identity
                                                         .and_then(|i| i.email.as_ref())
                                                         .is_some(),
@@ -438,7 +420,7 @@ impl Accounts {
                                             .truncate()
                                             .child(masked_text(subtitle, masked))
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                if this.mask_emails && !this.revealed.remove(&key) {
+                                                if mask_emails && !this.revealed.remove(&key) {
                                                     this.revealed.insert(key.clone());
                                                 }
                                                 cx.notify();
@@ -446,7 +428,7 @@ impl Accounts {
                                     ),
                             ),
                     )
-                    .child(self.meters(kind, &id))
+                    .child(self.meters(kind, &id, show_remaining, cx))
                     .child(controls);
                 body = body.child(row);
             }
@@ -462,7 +444,7 @@ impl Accounts {
                     .into_any_element(),
             );
         }
-        if let Some(error) = &self.error {
+        if let Some(error) = self.data.read(cx).error() {
             rows.push(
                 div()
                     .id("account-settings-error")
@@ -470,33 +452,29 @@ impl Accounts {
                     .px_4()
                     .py_2()
                     .text_size(px(11.))
-                    .text_color(gpui::rgb(0xf87171))
-                    .child(error.clone())
+                    .text_color(gpui::rgb(crate::ui::DANGER))
+                    .child(error.to_owned())
                     .into_any_element(),
             );
         }
         rows
     }
-    fn meters(&self, kind: Kind, id: &str) -> AnyElement {
-        let key = Key::new(kind, self.profile(id), None);
-        let Some(snapshot) = self.usage.get(&key).and_then(|s| s.snapshot.as_ref()) else {
+    fn meters(&self, kind: Kind, id: &str, show_remaining: bool, cx: &App) -> AnyElement {
+        let Some(snapshot) = self
+            .data
+            .read(cx)
+            .usage_state(kind, id, None)
+            .and_then(|s| s.snapshot.as_ref())
+        else {
             return div().into_any_element();
         };
+        let now = monocode_core::time::now_ms() as i64;
         div()
             .flex()
             .items_center()
             .gap_3()
             .children(snapshot.windows.iter().map(|w| {
-                let used = if w.resets_at.is_some_and(|at| at <= usage::now_ms()) {
-                    0.
-                } else {
-                    w.used_percent
-                };
-                let percent = if self.show_remaining {
-                    100. - used
-                } else {
-                    used
-                };
+                let presentation = WindowPresentation::new(w, now, show_remaining);
                 div()
                     .w(px(64.))
                     .child(
@@ -506,7 +484,7 @@ impl Accounts {
                             .text_size(px(9.))
                             .text_color(content(0.4))
                             .child(w.label())
-                            .child(format!("{percent:.0}%")),
+                            .child(format!("{:.0}%", presentation.shown)),
                     )
                     .child(
                         div()
@@ -517,28 +495,23 @@ impl Accounts {
                             .child(
                                 div()
                                     .h_full()
-                                    .w(px(64. * percent as f32 / 100.))
+                                    .w(px(64. * presentation.fraction()))
                                     .rounded_full()
-                                    .bg(if used >= 100. {
-                                        gpui::rgb(0xf87171).into()
-                                    } else if used >= 80. {
-                                        gpui::rgb(0xfbbf24).into()
-                                    } else {
-                                        content(0.55)
-                                    }),
+                                    .bg(bar_color(presentation.used)),
                             ),
                     )
             }))
             .into_any_element()
     }
-    /// ProviderAccountSubtitle: "Pro · email", the email blurred until clicked.
+    /// "Pro · email", the email blurred until clicked.
     pub(crate) fn subtitle(&self, kind: Kind, id: &str, cx: &mut Context<Self>) -> Option<Div> {
-        let identity = self.identities.get(&(kind, id.to_owned()))?;
+        let identity = self.data.read(cx).identity_for(kind, id)?;
         if identity.plan.is_none() && identity.email.is_none() {
             return None;
         }
+        let (mask_emails, _) = display_preferences(cx);
         let key = (kind, id.to_owned());
-        let masked = self.mask_emails && !self.revealed.contains(&key);
+        let masked = mask_emails && !self.revealed.contains(&key);
         Some(
             div()
                 .flex()
@@ -567,7 +540,7 @@ impl Accounts {
                         .truncate()
                         .child(masked_text(email, masked))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            if this.mask_emails && !this.revealed.remove(&key) {
+                            if mask_emails && !this.revealed.remove(&key) {
                                 this.revealed.insert(key.clone());
                             }
                             cx.stop_propagation();
@@ -578,21 +551,26 @@ impl Accounts {
     }
     pub(crate) fn picker(
         &self,
-        kind: Kind,
-        selected: &str,
-        project: &str,
-        session: Option<i64>,
+        target: PickerTarget<'_>,
         on_back: impl Fn(&mut Window, &mut App) + 'static,
+        on_dismiss: impl Fn(&mut Window, &mut App) + 'static,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let PickerTarget {
+            kind,
+            selected,
+            project,
+            session,
+        } = target;
         let adding = self
             .editor
             .as_ref()
-            .is_some_and(|e| e.kind == kind && e.surface == Surface::Footer);
+            .is_some_and(|e| e.kind == kind && e.in_footer);
         if adding {
             return self.editor_row(cx);
         }
-        let now = usage::now_ms();
+        let (_, show_remaining) = display_preferences(cx);
+        let now = monocode_core::time::now_ms() as i64;
         let mut rows = div()
             .id("provider-account-choices")
             .role(Role::Group)
@@ -601,27 +579,33 @@ impl Accounts {
             .flex()
             .flex_col()
             .gap_1();
-        for (index, account) in self.book.list(kind).into_iter().enumerate() {
-            let status = self.status(kind, &account.id);
+        let accounts: Vec<_> = self.data.read(cx).accounts(kind).to_vec();
+        let (working, error) = {
+            let data = self.data.read(cx);
+            (data.working(), data.error().map(str::to_owned))
+        };
+        for (index, account) in accounts.into_iter().enumerate() {
+            let (status, org, windows) = {
+                let data = self.data.read(cx);
+                (
+                    data.status(kind, &account.id),
+                    data.identity_for(kind, &account.id)
+                        .and_then(organization_tag),
+                    data.usage_state(kind, &account.id, None)
+                        .and_then(|s| s.snapshot.as_ref())
+                        .map(|s| s.windows.clone())
+                        .unwrap_or_default(),
+                )
+            };
             let active = account.id == selected;
             let id = account.id.clone();
             let project = project.to_owned();
-            let org = self
-                .identities
-                .get(&(kind, id.clone()))
-                .and_then(organization_tag);
-            let windows = self
-                .usage
-                .get(&Key::new(kind, self.profile(&id), None))
-                .and_then(|s| s.snapshot.as_ref())
-                .map(|s| s.windows.clone())
-                .unwrap_or_default();
             let highlighted = self
                 .picker
                 .as_ref()
                 .is_some_and(|p| p.kind == kind && p.index == index);
             let fill = if active {
-                accent(if highlighted { 0.14 } else { 0.1 })
+                crate::ui::accent(if highlighted { 0.14 } else { 0.1 })
             } else {
                 content(if highlighted { 0.075 } else { 0.035 })
             };
@@ -634,10 +618,22 @@ impl Accounts {
                     .py_2()
                     .rounded_lg()
                     .border_1()
-                    .border_color(if active { accent(0.2) } else { content(0.06) })
+                    .border_color(if active {
+                        crate::ui::accent(0.2)
+                    } else {
+                        content(0.06)
+                    })
                     .bg(fill)
-                    .hover(move |s| s.bg(if active { accent(0.14) } else { content(0.075) }))
-                    .cursor_pointer()
+                    .when(working, |d| d.opacity(0.5))
+                    .when(!working, |d| {
+                        d.cursor_pointer().hover(move |s| {
+                            s.bg(if active {
+                                crate::ui::accent(0.14)
+                            } else {
+                                content(0.075)
+                            })
+                        })
+                    })
                     .flex()
                     .items_center()
                     .gap_3()
@@ -694,16 +690,18 @@ impl Accounts {
                                             div().flex().flex_1().min_w_0().gap(px(10.)).children(
                                                 windows
                                                     .iter()
-                                                    .map(|w| meter(w, now, self.show_remaining)),
+                                                    .map(|w| meter(w, now, show_remaining)),
                                             ),
                                         )
                                     }),
                             ),
                     )
-                    .children(active.then(|| icon("check", 14.).text_color(accent(1.))))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.choose(kind, id.clone(), project.clone(), session, cx)
-                    })),
+                    .children(active.then(|| icon("check", 14.).text_color(crate::ui::accent(1.))))
+                    .when(!working, |d| {
+                        d.on_click(cx.listener(move |this, _, _, cx| {
+                            this.choose(kind, id.clone(), project.clone(), session, cx)
+                        }))
+                    }),
             );
         }
         let list_row = |id: &'static str, label: &'static str, ink: f32| {
@@ -725,7 +723,16 @@ impl Accounts {
         };
         div()
             .track_focus(&self.picker_focus)
-            .on_key_down(cx.listener(Self::picker_key))
+            .on_key_down(
+                cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
+                    if matches!(event.keystroke.key.as_str(), "escape" | "tab") {
+                        on_dismiss(window, cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    this.picker_key(event, cx);
+                }),
+            )
             .child(back_header(
                 "back-to-usage",
                 "Back to usage",
@@ -742,16 +749,27 @@ impl Accounts {
                     .child("Choosing an account moves the current conversation to it."),
             )
             .child(rows)
+            .children(error.map(|error| {
+                div()
+                    .id("account-picker-error")
+                    .role(Role::Alert)
+                    .mt_2()
+                    .px_1()
+                    .text_size(px(10.))
+                    .line_height(px(16.))
+                    .text_color(gpui::rgb(crate::ui::DANGER))
+                    .child(error)
+            }))
             .when(accounts::supports_profiles(kind), |d| {
                 d.child(
                     list_row("footer-add-account", "Add account", 0.55)
                         .mt_2()
-                        .when(self.working, |d| d.opacity(0.4))
+                        .when(working, |d| d.opacity(0.4))
                         .child(icon("plus", 14.))
                         .child("Add account")
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            if !this.working {
-                                this.start_edit(kind, None, Surface::Footer, window, cx)
+                            if !this.data.read(cx).working() {
+                                this.start_edit(kind, None, true, window, cx)
                             }
                         })),
                 )
@@ -760,13 +778,20 @@ impl Accounts {
                 list_row("manage-provider-accounts", "Manage accounts", 0.45)
                     .mt(px(2.))
                     .child("Manage accounts…")
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(AccountEvent::Manage))),
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(AccountUiEvent::Manage))),
             )
             .into_any_element()
     }
 }
 
-/// Back arrow and title, as at the top of React's account popovers.
+pub(crate) struct PickerTarget<'a> {
+    pub kind: Kind,
+    pub selected: &'a str,
+    pub project: &'a str,
+    pub session: Option<i64>,
+}
+
+/// Back arrow and title at the top of an account popover.
 fn back_header(
     id: &'static str,
     label: &'static str,
@@ -801,7 +826,7 @@ fn back_header(
         )
 }
 
-/// identityOrganizationTag: "Jane's Organization" is a personal workspace.
+/// "Jane's Organization" is a personal workspace.
 fn organization_tag(identity: &accounts::Identity) -> Option<String> {
     let name = identity.organization.as_deref()?.trim();
     if name.is_empty() {
@@ -813,34 +838,30 @@ fn organization_tag(identity: &accounts::Identity) -> Option<String> {
     }
 }
 
-/// React's barClass, shared with the footer chip and usage cards.
+/// The colour of a usage bar: danger from 90%, warning from 80%. Shared by
+/// the footer chip and the account cards.
 pub(crate) fn bar_color(used: f64) -> gpui::Hsla {
     if used >= 90. {
-        gpui::rgb(0xf87171).into()
+        gpui::rgb(crate::ui::DANGER).into()
     } else if used >= 80. {
-        gpui::rgb(0xfbbf24).into()
+        gpui::rgb(crate::ui::WARNING).into()
     } else {
         content(0.45)
     }
 }
 
-fn accent(alpha: f32) -> gpui::Hsla {
-    let mut color = accent_color();
-    color.a = alpha;
-    color
-}
-
-/// AccountStatusLabel: "● Ready" or "● Exhausted back in 31m".
+/// The account status: "● Ready" or "● Exhausted back in 31m".
 pub(crate) fn status_label(status: &Status) -> Div {
-    let tinted = |hex: u32, alpha: f32| {
-        let mut color: gpui::Hsla = gpui::rgb(hex).into();
-        color.a = alpha;
-        color
-    };
     let (dot, ink) = match status.tone {
-        Tone::Ready => (tinted(0x34d399, 1.), content(0.6)),
-        Tone::Low => (tinted(0xfbbf24, 1.), tinted(0xfbbf24, 0.9)),
-        Tone::Exhausted => (tinted(0xf87171, 1.), tinted(0xf87171, 0.9)),
+        Tone::Ready => (crate::ui::tinted(crate::ui::SUCCESS, 1.), content(0.6)),
+        Tone::Low => (
+            crate::ui::tinted(crate::ui::WARNING, 1.),
+            crate::ui::tinted(crate::ui::WARNING, 0.9),
+        ),
+        Tone::Exhausted => (
+            crate::ui::tinted(crate::ui::DANGER, 1.),
+            crate::ui::tinted(crate::ui::DANGER, 0.9),
+        ),
         Tone::Checking | Tone::Unknown => (content(0.25), content(0.35)),
     };
     div()
@@ -870,16 +891,13 @@ pub(crate) fn status_label(status: &Status) -> Div {
         }))
 }
 
-/// UsageMeter with React's short "5h · 3h 10m" title for account rows.
+/// A usage meter with the short "5h · 3h 10m" title used in account rows.
 fn meter(w: &usage::Window, now: i64, show_remaining: bool) -> Div {
-    let used = w.used_percent.clamp(0., 100.);
-    let remaining = 100. - used;
-    let shown = if show_remaining { remaining } else { used };
-    let full = used >= 100. && w.resets_at.is_none_or(|at| at > now);
+    let presentation = WindowPresentation::new(w, now, show_remaining);
     let reset = match w.resets_at {
         None => w.label(),
         Some(at) if at <= now => "reset due".into(),
-        Some(at) => usage::duration(at - now),
+        Some(at) => monocode_core::time::duration(at - now),
     };
     div()
         .flex_1()
@@ -903,19 +921,19 @@ fn meter(w: &usage::Window, now: i64, show_remaining: bool) -> Div {
                     div()
                         .flex_shrink_0()
                         .map(|d| {
-                            if full {
+                            if presentation.full {
                                 d.font_weight(FontWeight::MEDIUM)
-                                    .text_color(gpui::rgb(0xf87171))
+                                    .text_color(gpui::rgb(crate::ui::DANGER))
                             } else {
                                 d.text_color(content(0.6))
                             }
                         })
                         .child(if show_remaining {
-                            format!("{remaining:.0}% left")
-                        } else if full {
+                            format!("{:.0}% left", presentation.remaining)
+                        } else if presentation.full {
                             "Full".into()
                         } else {
-                            format!("{used:.0}%")
+                            format!("{:.0}%", presentation.used)
                         }),
                 ),
         )
@@ -929,35 +947,28 @@ fn meter(w: &usage::Window, now: i64, show_remaining: bool) -> Div {
                 .child(
                     div()
                         .h_full()
-                        .w(gpui::relative(shown as f32 / 100.))
+                        .w(gpui::relative(presentation.fraction()))
                         .rounded_full()
-                        .bg(bar_color(used)),
+                        .bg(bar_color(presentation.used)),
                 ),
         )
 }
 
 impl Render for Accounts {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(signin) = &self.signin else {
-            return div().into_any_element();
-        };
-        if !self.has_modal_auth() {
+        if !self.has_modal_auth(cx) {
             return div().into_any_element();
         }
+        let data = self.data.read(cx);
+        let Some(signin) = &data.signin else {
+            return div().into_any_element();
+        };
+        let working = data.working;
         let kind = signin.kind;
         let complete = signin.complete;
         let failed = signin.error.is_some();
-        let action = signin.action;
         let title = if complete {
-            format!(
-                "Signed {} {}",
-                if action == AuthAction::SignIn {
-                    "in to"
-                } else {
-                    "out of"
-                },
-                kind.label()
-            )
+            format!("Signed in to {}", kind.label())
         } else if failed {
             "Authentication required".into()
         } else {
@@ -966,12 +977,13 @@ impl Render for Accounts {
         let error = signin.error.clone();
         let retry_id = signin.profile.id.clone();
         let adding = signin.adding.clone();
+        let is_adding = adding.is_some();
         if !self.dialog_presented {
             self.dialog_presented = true;
             self.previous_focus = self
                 .editor
                 .as_ref()
-                .filter(|e| signin.adding.is_some() && e.surface == Surface::Settings)
+                .filter(|e| is_adding && !e.in_footer)
                 .and_then(|e| e.previous_focus.clone())
                 .or_else(|| window.focused(cx));
             window.focus(&self.dialog_focus, cx);
@@ -1053,7 +1065,7 @@ impl Render for Accounts {
                                 "Waiting for browser"
                             },
                             true,
-                            (!complete && !failed) || self.working,
+                            (!complete && !failed) || working,
                         )
                         .mt_4()
                         .child(if complete {
@@ -1068,7 +1080,7 @@ impl Render for Accounts {
                                 if complete {
                                     this.close_auth(window, cx);
                                 } else if failed {
-                                    this.begin_auth(kind, &retry_id, action, adding.clone(), cx);
+                                    this.begin_auth(kind, &retry_id, adding.clone(), cx);
                                 }
                             },
                         )),
@@ -1079,7 +1091,7 @@ impl Render for Accounts {
                             .role(Role::Alert)
                             .mt_2()
                             .text_size(px(10.))
-                            .text_color(gpui::rgb(0xf87171))
+                            .text_color(gpui::rgb(crate::ui::DANGER))
                             .child(error)
                     })),
             )
@@ -1088,6 +1100,19 @@ impl Render for Accounts {
 }
 
 impl Accounts {
+    pub(super) fn cancel_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(focus) = self.editor.take().and_then(|e| e.previous_focus) {
+            window.focus(&focus, cx);
+        }
+        self.data.update(cx, |data, cx| {
+            if data.signin.as_ref().is_some_and(|s| s.adding.is_some()) {
+                data.cancel_auth(cx);
+            }
+            data.clear_error(cx);
+        });
+        cx.notify();
+    }
+
     fn close_auth(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_auth(cx);
         if let Some(focus) = self.previous_focus.take() {
@@ -1099,20 +1124,10 @@ impl Accounts {
     /// that its browser tab was closed and would otherwise wait 10 minutes,
     /// leaving every Sign in button disabled until then.
     pub(crate) fn cancel_auth(&mut self, cx: &mut Context<Self>) {
-        if let Some(signin) = self.signin.take() {
-            signin.cancel.store(true, Ordering::Relaxed);
-            if !signin.complete {
-                self.working = false;
-                if signin.adding.is_some() {
-                    cx.background_executor()
-                        .spawn(async move {
-                            accounts::stop_processes(signin.kind, &signin.profile);
-                            let _ = signin.profile.remove_credentials(signin.kind);
-                        })
-                        .detach();
-                }
-            }
-        }
+        self.modal_auth = false;
+        self.dialog_presented = false;
+        self.footer_auth = None;
+        self.data.update(cx, |data, cx| data.cancel_auth(cx));
         if let Some(editor) = &self.editor {
             editor
                 .input

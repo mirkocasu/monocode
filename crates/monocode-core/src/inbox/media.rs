@@ -1,13 +1,15 @@
-//! Inbox attachment fetching, preserving the original host and redirect policy.
+//! Inbox attachment fetching. Only allowed media hosts are fetched, redirects
+//! included, and the credential goes only to the host first asked.
 use std::io::Read;
-use std::time::Duration;
+use std::path::Path;
+use std::sync::{Mutex, OnceLock};
 
 const MAX_PREVIEW_BYTES: u64 = 25 * 1024 * 1024;
 
-const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_REDIRECTS: usize = 5;
 const MAX_URL_BYTES: usize = 8192;
 const USER_AGENT: &str = "MonoCode";
+static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct MediaUrl {
@@ -16,17 +18,23 @@ struct MediaUrl {
     url: String,
 }
 
-pub fn fetch(url: &str) -> Result<Vec<u8>, String> {
+/// The credential a host's attachments need: the GitHub CLI's token for
+/// github.com, and the Linear API key for Linear uploads, which are private.
+fn authorization(data_dir: &Path, host: &str) -> Option<String> {
+    if github_auth_host(host) {
+        return cached(&GH_TOKEN, github_auth_token).map(|token| format!("Bearer {token}"));
+    }
+    if is_linear_uploads(host) {
+        return super::linear::authorization(data_dir);
+    }
+    None
+}
+
+fn fetch(data_dir: &Path, url: &str) -> Result<Vec<u8>, String> {
     let mut current = parse_allowed_media_url(url)?;
-    let token = if github_auth_host(&current.host) {
-        github_auth_token()
-    } else {
-        None
-    };
-    let agent = ureq::AgentBuilder::new()
-        .timeout(HTTP_TIMEOUT)
-        .redirects(0)
-        .build();
+    let origin = current.host.clone();
+    let token = authorization(data_dir, &origin);
+    let agent = super::adapter::shared_agent(&AGENT, false);
 
     for _ in 0..MAX_REDIRECTS {
         if !is_allowed_media_target(&current) {
@@ -36,10 +44,9 @@ pub fn fetch(url: &str) -> Result<Vec<u8>, String> {
             .get(&current.url)
             .set("Accept", "image/*,video/*,*/*;q=0.1")
             .set("User-Agent", USER_AGENT);
-        if let Some(token) = token.as_ref() {
-            if github_auth_host(&current.host) {
-                request = request.set("Authorization", &format!("Bearer {token}"));
-            }
+        // Redirects lead to signed storage URLs, which must not get the key.
+        if let Some(token) = token.as_ref().filter(|_| current.host == origin) {
+            request = request.set("Authorization", token);
         }
         // ureq with redirects(0) returns 3xx as Ok, not Err(Status).
         let response = match request.call() {
@@ -250,32 +257,83 @@ fn path_has_dotdot(path: &str) -> bool {
     })
 }
 
+/// The GitHub CLI's token, read once per process: each attachment would
+/// otherwise start `gh`.
+static GH_TOKEN: Mutex<Option<String>> = Mutex::new(None);
+
 fn github_auth_token() -> Option<String> {
-    let home = crate::accounts::home()?;
+    let home = crate::util::env::home()?;
     super::run_gh(&home, &["auth", "token"], false).ok()
 }
 
-/// Decode bounded image bytes before handing them to the native image cache.
-pub fn png(url: &str) -> Result<Vec<u8>, String> {
-    let bytes = fetch(url)?;
-    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
-        .with_guessed_format()
-        .map_err(|_| "Unsupported image".to_string())?;
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(16_384);
-    limits.max_image_height = Some(16_384);
-    limits.max_alloc = Some(128 * 1024 * 1024);
-    reader.limits(limits);
-    let image = reader
-        .decode()
+/// The cached value, or a fresh one that is kept once it is found. A missing
+/// one is asked for again next time: the user may sign in meanwhile.
+fn cached(cache: &Mutex<Option<String>>, read: impl FnOnce() -> Option<String>) -> Option<String> {
+    let mut cache = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if cache.is_none() {
+        *cache = read();
+    }
+    cache.clone()
+}
+
+/// An attachment image, decoded within bounds and scaled to what a document
+/// shows. `data_dir` holds the inbox credentials.
+pub fn thumbnail(data_dir: &Path, url: &str) -> Result<image::RgbaImage, String> {
+    let bytes = fetch(data_dir, url)?;
+    let image = crate::util::image::decode(&bytes, 16_384, 128 * 1024 * 1024)
         .map_err(|_| "Unsupported image".to_string())?;
     // Keep document images clear at 2x display scale without retaining huge bitmaps.
-    crate::project_appearance::png_bytes(image.thumbnail(2304, 1792).into_rgba8())
+    Ok(image.thumbnail(2304, 1792).into_rgba8())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_found_token_is_read_once_and_a_missing_one_is_asked_again() {
+        let cache = Mutex::new(None);
+        let mut reads = 0;
+        assert_eq!(
+            cached(&cache, || {
+                reads += 1;
+                None
+            }),
+            None
+        );
+        assert_eq!(
+            cached(&cache, || {
+                reads += 1;
+                Some("t".into())
+            }),
+            Some("t".into())
+        );
+        assert_eq!(
+            cached(&cache, || {
+                reads += 1;
+                Some("other".into())
+            }),
+            Some("t".into())
+        );
+        assert_eq!(reads, 2);
+    }
+
+    #[test]
+    fn linear_uploads_carry_the_linear_key_and_other_hosts_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(authorization(dir.path(), "uploads.linear.app"), None);
+        std::fs::write(dir.path().join("linear-token"), "lin_api_key\n").unwrap();
+        assert_eq!(
+            authorization(dir.path(), "uploads.linear.app").as_deref(),
+            Some("lin_api_key")
+        );
+        assert_eq!(
+            authorization(dir.path(), "user-images.githubusercontent.com"),
+            None
+        );
+    }
 
     #[test]
     fn github_and_linear_attachments_are_allowed() {

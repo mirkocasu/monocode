@@ -1,6 +1,9 @@
-//! Read the same model choices and remembered controls used by newSession.
-use super::DesktopPreferences;
-use crate::agent::Settings;
+//! Reads the model choices and remembered controls the desktop app uses for a new session.
+use super::{keys, DesktopPreferences};
+use crate::{
+    agent::{control, Settings},
+    provider::Kind,
+};
 use serde_json::Value;
 use std::collections::HashMap;
 
@@ -11,11 +14,18 @@ impl DesktopPreferences {
         if !self.is_available() {
             return None;
         }
-        let projects = self.json("monocode.projectProviderSettings.v1");
-        let key = crate::files::path_key(cwd);
+        let kind = Kind::from_id(provider);
+        // The remembered controls carry effort under the provider's own
+        // catalog key; a provider without a known one may use any of them.
+        let effort_keys = match kind.facts().catalog_effort_keys {
+            [] => &control::EFFORT_KEYS[..],
+            keys => keys,
+        };
+        let projects = self.json(keys::PROJECT_PROVIDER_SETTINGS_V1);
+        let key = crate::util::paths::path_key(cwd);
         let project = projects.as_ref().and_then(|values| values.get(&key));
-        let defaults = self.json("monocode.defaultModels");
-        let last = self.json("monocode.lastModel");
+        let defaults = self.json(keys::DEFAULT_MODELS);
+        let last = self.json(keys::LAST_MODEL);
         let model = project
             .and_then(|project| project["models"][provider].as_str())
             .or_else(|| {
@@ -33,33 +43,24 @@ impl DesktopPreferences {
                     .filter(|last| last["harness"] == provider)
                     .and_then(|last| last["model"].as_str())
             })
-            .and_then(|model| crate::store::native_model(model, provider));
+            .and_then(|model| crate::catalog::native_model(model, provider));
         let controls: HashMap<String, String> = self
-            .json("monocode.lastModelSettings")
-            .as_ref()
+            .json(keys::LAST_MODEL_SETTINGS)
             .and_then(Value::as_object)
             .into_iter()
             .flatten()
             .filter_map(|(key, value)| value.as_str().map(|value| (key.clone(), value.to_owned())))
-            // lastModelSettings remembers every provider's controls together.
-            // newSession merges only controls defined by the chosen provider.
-            .filter(|(key, value)| match provider {
-                "codex" => matches!(key.as_str(), "reasoningEffort" | "serviceTier"),
-                "claude" => {
-                    matches!(key.as_str(), "effort" | "fast" | "context")
-                        || (key == "thinking" && matches!(value.as_str(), "true" | "false"))
+            // The desktop app remembers every provider's controls together and
+            // applies only those the chosen provider defines.
+            .filter(|(key, value)| match kind {
+                Kind::Codex => effort_keys.contains(&key.as_str()) || key == control::SERVICE_TIER,
+                Kind::Claude => {
+                    effort_keys.contains(&key.as_str())
+                        || matches!(key.as_str(), control::FAST | "context")
+                        || (key == control::THINKING && matches!(value.as_str(), "true" | "false"))
                 }
-                _ if matches!(
-                    key.as_str(),
-                    "effort"
-                        | "reasoning"
-                        | "reasoningEffort"
-                        | "reasoning_effort"
-                        | "thinking"
-                        | "variant"
-                ) =>
-                {
-                    effort_keys(provider).contains(&key.as_str())
+                _ if control::is_effort(key) || key == control::THINKING => {
+                    effort_keys.contains(&key.as_str())
                 }
                 _ => true,
             })
@@ -67,36 +68,15 @@ impl DesktopPreferences {
         if model.is_none() && controls.is_empty() {
             return None;
         }
-        Some(Settings {
+        let mut settings = Settings {
             model,
-            effort: effort_keys(provider)
-                .iter()
-                .find_map(|key| controls.get(*key).cloned()),
-            fast: controls.get("fast").is_some_and(|value| value == "true"),
-            service_tier: controls.get("serviceTier").cloned(),
-            thinking: controls
-                .get("thinking")
-                .and_then(|value| value.parse().ok()),
-            model_settings: controls,
             ..Default::default()
-        })
-    }
-}
-
-fn effort_keys(provider: &str) -> &'static [&'static str] {
-    match provider {
-        "codex" => &["reasoningEffort"],
-        "claude" | "grok" | "fx" | "devin" | "antigravity" => &["effort"],
-        "cursor" => &["reasoning", "reasoning_effort"],
-        "pi" | "omp" => &["thinking"],
-        "opencode" => &["variant"],
-        _ => &[
-            "effort",
-            "reasoning",
-            "reasoningEffort",
-            "reasoning_effort",
-            "variant",
-        ],
+        };
+        settings.set_controls(kind, controls);
+        settings.effort = effort_keys
+            .iter()
+            .find_map(|key| settings.model_settings.get(*key).cloned());
+        Some(settings)
     }
 }
 
@@ -106,13 +86,7 @@ mod tests {
     use serde_json::json;
 
     fn preferences(entries: &[(&str, Value)]) -> DesktopPreferences {
-        DesktopPreferences {
-            available: true,
-            values: entries
-                .iter()
-                .map(|(key, value)| (key.to_string(), value.to_string()))
-                .collect(),
-        }
+        DesktopPreferences::from_values(entries)
     }
 
     #[test]

@@ -1,74 +1,117 @@
-//! TabGroupMenu's project appearance controls and ProjectBackgroundDialog.
+//! A project's appearance controls and its background dialog.
+use crate::ui::AnchorSlot;
+use crate::ui::{icon, icon_button};
 use crate::{
     input::{self, Input},
-    popover::{Align, Anchor, AnchorSlot, popover},
+    popover::{Align, Anchor, popover},
     project_background::ProjectBackground,
+    settings::{SliderKind, slider},
     theme::*,
 };
 use gpui::{
     AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, MouseButton,
-    MouseDownEvent, MouseMoveEvent, ObjectFit, PathPromptOptions, Role, SharedString, Subscription,
-    Window, canvas, div, prelude::*, px, rgb,
+    MouseDownEvent, ObjectFit, PathPromptOptions, Role, SharedString, Subscription, Window, canvas,
+    div, prelude::*, px, rgb,
 };
 use monocode_core::project_appearance::{
     Background, COLORS, Effect, MASCOTS, ProjectAppearance, Scope, import_image,
 };
+use monocode_core::util::paths::is_remote_path;
 use std::path::PathBuf;
+
+/// Folders of the data directory that hold `import_image`'s copies: project
+/// logos and backgrounds, and the Settings chat background.
+pub(crate) const PROJECT_IMAGES: &str = "project-images";
+pub(crate) const GLOBAL_BACKGROUNDS: &str = "backgrounds";
 
 pub(crate) enum Event {
     Changed(ProjectAppearance),
     Close,
 }
 
-// The original 8x8 project sprites from projectMascots.ts.
-const SPRITES: [[&str; 8]; 10] = [
-    [
-        "..#..#..", ".######.", "##.##.##", "########", ".######.", ".#.##.#.", "#.#..#.#",
-        "........",
-    ],
-    [
-        "..####..", ".######.", "##.##.##", "########", "########", "########", "########",
-        "#.##.##.",
-    ],
-    [
-        "...#....", ".######.", ".#.##.#.", ".######.", ".#....#.", ".######.", "..#..#..",
-        "........",
-    ],
-    [
-        ".#....#.", ".##..##.", "########", "#.####.#", "########", "###..###", ".######.",
-        "..#..#..",
-    ],
-    [
-        ".######.", "########", "##.##.##", "########", ".##..##.", ".######.", ".#.##.#.",
-        "........",
-    ],
-    [
-        "#......#", ".#....#.", ".######.", "##.##.##", "########", "#.####.#", "#......#",
-        "........",
-    ],
-    [
-        "..####..", ".######.", "########", "##.##.##", "########", "...##...", "...##...",
-        "..####..",
-    ],
-    [
-        "...##...", "..####..", "..#..#..", "..####..", ".######.", ".######.", "##....##",
-        "..####..",
-    ],
-    [
-        "...#####", "...##.##", "...#####", ".#######", "########", "#####...", ".##.##..",
-        "..#..#..",
-    ],
-    [
-        "........", "##....##", "#.####.#", "########", "########", ".######.", "##....##",
-        "........",
-    ],
+// The 8x8 project sprites, by MASCOTS name.
+const SPRITES: [(&str, [&str; 8]); 10] = [
+    (
+        "invader",
+        [
+            "..#..#..", ".######.", "##.##.##", "########", ".######.", ".#.##.#.", "#.#..#.#",
+            "........",
+        ],
+    ),
+    (
+        "ghost",
+        [
+            "..####..", ".######.", "##.##.##", "########", "########", "########", "########",
+            "#.##.##.",
+        ],
+    ),
+    (
+        "robot",
+        [
+            "...#....", ".######.", ".#.##.#.", ".######.", ".#....#.", ".######.", "..#..#..",
+            "........",
+        ],
+    ),
+    (
+        "cat",
+        [
+            ".#....#.", ".##..##.", "########", "#.####.#", "########", "###..###", ".######.",
+            "..#..#..",
+        ],
+    ),
+    (
+        "skull",
+        [
+            ".######.", "########", "##.##.##", "########", ".##..##.", ".######.", ".#.##.#.",
+            "........",
+        ],
+    ),
+    (
+        "crab",
+        [
+            "#......#", ".#....#.", ".######.", "##.##.##", "########", "#.####.#", "#......#",
+            "........",
+        ],
+    ),
+    (
+        "mushroom",
+        [
+            "..####..", ".######.", "########", "##.##.##", "########", "...##...", "...##...",
+            "..####..",
+        ],
+    ),
+    (
+        "rocket",
+        [
+            "...##...", "..####..", "..#..#..", "..####..", ".######.", ".######.", "##....##",
+            "..####..",
+        ],
+    ),
+    (
+        "dino",
+        [
+            "...#####", "...##.##", "...#####", ".#######", "########", "#####...", ".##.##..",
+            "..#..#..",
+        ],
+    ),
+    (
+        "frog",
+        [
+            "........", "##....##", "#.####.#", "########", "########", ".######.", "##....##",
+            "........",
+        ],
+    ),
 ];
-fn mascot(index: usize, side: f32, color: gpui::Hsla) -> AnyElement {
+fn mascot(name: &str, side: f32, color: gpui::Hsla) -> AnyElement {
+    let sprite = SPRITES
+        .iter()
+        .find(|(id, _)| *id == name)
+        .map_or(&SPRITES[0].1, |(_, sprite)| sprite);
     canvas(
         |_, _, _| {},
         move |bounds, _, window, _| {
             let unit = bounds.size.width / 8.;
-            for (y, row) in SPRITES[index].iter().enumerate() {
+            for (y, row) in sprite.iter().enumerate() {
                 for (x, pixel) in row.bytes().enumerate() {
                     if pixel == b'#' {
                         window.paint_quad(gpui::fill(
@@ -88,7 +131,7 @@ fn mascot(index: usize, side: f32, color: gpui::Hsla) -> AnyElement {
     .into_any_element()
 }
 pub(crate) fn project_icon(appearance: &ProjectAppearance, project: &str, side: f32) -> AnyElement {
-    if project.starts_with("remote://") && appearance.logo.is_none() {
+    if is_remote_path(project) && appearance.logo.is_none() {
         return icon("internet", side)
             .text_color(content(0.7))
             .into_any_element();
@@ -100,15 +143,15 @@ pub(crate) fn project_icon(appearance: &ProjectAppearance, project: &str, side: 
             .flex_shrink_0()
             .into_any_element(),
         None => mascot(
-            appearance.mascot(project),
+            MASCOTS[appearance.mascot(project)],
             side,
             rgb(appearance.color(project)).into(),
         ),
     }
 }
-/// Sidebar.tsx's CurrentProjectIcon: a 10px mascot inside a 20px tile.
+/// A 10px mascot inside a 20px tile.
 pub(crate) fn header_project_icon(appearance: &ProjectAppearance, project: &str) -> AnyElement {
-    if project.starts_with("remote://") && appearance.logo.is_none() {
+    if is_remote_path(project) && appearance.logo.is_none() {
         return div()
             .size(px(20.))
             .flex()
@@ -146,24 +189,10 @@ pub(crate) fn button(
 ) -> gpui::Stateful<gpui::Div> {
     let label = label.into();
     let selector = label.clone();
-    div()
-        .id(id)
+    crate::ui::secondary_button(id, label.clone(), false, false)
         .debug_selector(move || format!("project-settings-{selector}"))
-        .role(Role::Button)
-        .aria_label(label.clone())
         .h(px(32.))
-        .px(px(10.))
-        .flex()
-        .items_center()
         .justify_center()
-        .gap_1p5()
-        .rounded_md()
-        .border_1()
-        .border_color(content(0.1))
-        .text_size(px(12.))
-        .line_height(px(18.))
-        .text_color(content(0.7))
-        .hover(|s| s.bg(content(0.08)).text_color(content(1.)))
         .child(label)
 }
 
@@ -188,7 +217,7 @@ impl AppearanceControls {
         let name = cx.new(|cx| {
             let mut field = Input::field("Project name", "Project name", content(0.35), cx);
             field.set_text(appearance.label(&project), cx);
-            field.select_range(0..field.content.len(), cx);
+            field.select_range(0..field.text().len(), cx);
             field
         });
         let custom_color = cx.new(|cx| {
@@ -198,23 +227,14 @@ impl AppearanceControls {
         });
         let events = vec![
             cx.subscribe(&name, |this, _, _: &input::Changed, cx| {
-                this.appearance.name = this.name.read(cx).content.to_string();
+                this.appearance.name = this.name.read(cx).text().to_string();
                 this.save(cx);
             }),
             cx.subscribe(&name, |_, _, _: &input::Submitted, cx| {
                 cx.emit(Event::Close)
             }),
             cx.subscribe(&custom_color, |this, _, _: &input::Changed, cx| {
-                let text = this
-                    .custom_color
-                    .read(cx)
-                    .content
-                    .trim()
-                    .trim_start_matches('#')
-                    .to_owned();
-                if text.len() == 6
-                    && let Ok(color) = u32::from_str_radix(&text, 16)
-                {
+                if let Some(color) = crate::theme::parse_hex(this.custom_color.read(cx).text()) {
                     this.appearance.color = Some(color);
                     this.save(cx);
                 }
@@ -258,19 +278,14 @@ impl AppearanceControls {
             prompt: Some("Choose project logo".into()),
         });
         let project = self.project.clone();
+        let directory = crate::services::data_dir(cx).join(PROJECT_IMAGES);
         cx.spawn(async move |this, cx| {
             let result = match picker.await {
                 Ok(Ok(Some(paths))) if !paths.is_empty() => {
                     let source = paths[0].clone();
                     cx.background_executor()
                         .spawn(async move {
-                            import_image(
-                                &source,
-                                &crate::data_dir().join("project-images"),
-                                &project,
-                                true,
-                            )
-                            .map(Some)
+                            import_image(&source, &directory, &project, true).map(Some)
                         })
                         .await
                 }
@@ -425,7 +440,7 @@ impl Render for AppearanceControls {
                                         format!("#{:06x}", this.appearance.color(&this.project));
                                     this.custom_color.update(cx, |input, cx| {
                                         input.set_text(color, cx);
-                                        input.select_range(0..input.content.len(), cx);
+                                        input.select_range(0..input.text().len(), cx);
                                     });
                                     window.focus(&this.custom_color.focus_handle(cx), cx);
                                 }
@@ -476,7 +491,7 @@ impl Render for AppearanceControls {
                                         d.bg(content(0.1)).border_1().border_color(content(0.3))
                                     })
                                     .hover(|s| s.bg(content(0.08)))
-                                    .child(mascot(ix, 12., content(0.75)))
+                                    .child(mascot(name, 12., content(0.75)))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.appearance.mascot = Some(name.into());
                                         this.save(cx);
@@ -488,10 +503,18 @@ impl Render for AppearanceControls {
                 d.child(
                     div()
                         .text_size(px(11.))
-                        .text_color(rgb(0xff6467))
+                        .text_color(rgb(crate::ui::DANGER))
                         .child(error),
                 )
             })
+    }
+}
+
+fn slider_kind(empty: bool) -> SliderKind {
+    if empty {
+        SliderKind::BackgroundEmpty
+    } else {
+        SliderKind::BackgroundSession
     }
 }
 
@@ -501,7 +524,10 @@ pub(crate) struct BackgroundDialog {
     background: Background,
     preview: Entity<ProjectBackground>,
     focus: FocusHandle,
+    /// The empty chat and session sliders' focus and track places.
     sliders: [FocusHandle; 2],
+    tracks: [AnchorSlot; 2],
+    /// The held slider: true for the empty chat one.
     dragging: Option<bool>,
     busy: bool,
     error: Option<String>,
@@ -544,6 +570,7 @@ impl BackgroundDialog {
             effect_trigger_focus: cx.focus_handle(),
             focus: cx.focus_handle(),
             sliders: [cx.focus_handle(), cx.focus_handle()],
+            tracks: Default::default(),
             dragging: None,
             busy: false,
             error: None,
@@ -570,19 +597,14 @@ impl BackgroundDialog {
             prompt: Some("Choose background image".into()),
         });
         let project = self.project.clone();
+        let directory = crate::services::data_dir(cx).join(PROJECT_IMAGES);
         cx.spawn(async move |this, cx| {
             let result = match picker.await {
                 Ok(Ok(Some(paths))) if !paths.is_empty() => {
                     let source = paths[0].clone();
                     cx.background_executor()
                         .spawn(async move {
-                            import_image(
-                                &source,
-                                &crate::data_dir().join("project-images"),
-                                &project,
-                                false,
-                            )
-                            .map(Some)
+                            import_image(&source, &directory, &project, false).map(Some)
                         })
                         .await
                 }
@@ -603,15 +625,6 @@ impl BackgroundDialog {
             });
         })
         .detach();
-    }
-    fn set_opacity(&mut self, empty: bool, value: f32, cx: &mut Context<Self>) {
-        let value = (value * 100.).round() / 100.;
-        if empty {
-            self.background.empty_opacity = value;
-        } else {
-            self.background.session_opacity = value;
-        }
-        self.save(cx);
     }
     pub(crate) fn measured_height(&self) -> Option<f32> {
         self.bounds.get().map(|bounds| bounds.size.height.as_f32())
@@ -731,16 +744,39 @@ impl BackgroundDialog {
             .into_any_element(),
         )
     }
-    fn slider(&self, empty: bool, cx: &mut Context<Self>) -> AnyElement {
+    /// The visibility before a chat has messages, or after, in percent.
+    fn opacity(&self, empty: bool) -> u32 {
         let value = if empty {
             self.background.empty_opacity
         } else {
             self.background.session_opacity
         };
-        let fraction = (value - 0.05) / 0.60;
-        let bounds = AnchorSlot::default();
-        let movement = bounds.clone();
-        let probe = bounds.clone();
+        (value * 100.).round() as u32
+    }
+    fn set_opacity(&mut self, empty: bool, percent: u32, cx: &mut Context<Self>) {
+        let value = percent as f32 / 100.;
+        if empty {
+            self.background.empty_opacity = value;
+        } else {
+            self.background.session_opacity = value;
+        }
+        self.save(cx);
+    }
+    fn slide(&mut self, empty: bool, x: gpui::Pixels, cx: &mut Context<Self>) {
+        if let Some(track) = self.tracks[usize::from(!empty)].get() {
+            let value = slider_kind(empty).value_at(track, x);
+            self.set_opacity(empty, value, cx);
+        }
+    }
+    fn drag(&mut self, x: Option<gpui::Pixels>, cx: &mut Context<Self>) {
+        match (self.dragging, x) {
+            (Some(empty), Some(x)) => self.slide(empty, x, cx),
+            _ => self.dragging = None,
+        }
+    }
+    fn slider(&self, empty: bool, cx: &mut Context<Self>) -> AnyElement {
+        let kind = slider_kind(empty);
+        let value = self.opacity(empty);
         let focus = self.sliders[usize::from(!empty)].clone();
         let label = if empty {
             "Empty chat visibility"
@@ -778,7 +814,7 @@ impl BackgroundDialog {
                     .items_center()
                     .gap_3()
                     .child(
-                        div()
+                        slider::track(&self.tracks[usize::from(!empty)], kind.fraction(value))
                             .id(if empty {
                                 "empty-background-opacity"
                             } else {
@@ -793,74 +829,25 @@ impl BackgroundDialog {
                             })
                             .role(Role::Slider)
                             .aria_label(label)
-                            .aria_value(format!("{}%", (value * 100.).round()))
+                            .aria_value(kind.display(value))
                             .track_focus(&focus)
                             .tab_index(0)
-                            .relative()
                             .w(px(172.))
-                            .h(px(12.))
                             .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .child(probe.probe())
-                            .child(div().w_full().h(px(4.)).rounded_full().bg(content(0.15)))
-                            .child(
-                                div()
-                                    .absolute()
-                                    .top_0()
-                                    .left(px(fraction * 160.))
-                                    .size(px(12.))
-                                    .rounded_full()
-                                    .bg(content(1.)),
-                            )
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                                     window.focus(&this.sliders[usize::from(!empty)], cx);
                                     this.dragging = Some(empty);
-                                    if let Some(bounds) = bounds.get() {
-                                        this.set_opacity(
-                                            empty,
-                                            0.05 + ((event.position.x - bounds.left()).as_f32()
-                                                - 6.)
-                                                / (bounds.size.width.as_f32() - 12.)
-                                                * 0.60,
-                                            cx,
-                                        );
-                                    }
+                                    this.slide(empty, event.position.x, cx);
                                     cx.stop_propagation();
                                 }),
                             )
-                            .on_mouse_move(cx.listener(
-                                move |this, event: &MouseMoveEvent, _, cx| {
-                                    if this.dragging == Some(empty)
-                                        && event.pressed_button == Some(MouseButton::Left)
-                                        && let Some(bounds) = movement.get()
-                                    {
-                                        this.set_opacity(
-                                            empty,
-                                            0.05 + ((event.position.x - bounds.left()).as_f32()
-                                                - 6.)
-                                                / (bounds.size.width.as_f32() - 12.)
-                                                * 0.60,
-                                            cx,
-                                        );
-                                    }
-                                },
-                            ))
                             .on_key_down(cx.listener(
                                 move |this, event: &gpui::KeyDownEvent, _, cx| {
-                                    let old = if empty {
-                                        this.background.empty_opacity
-                                    } else {
-                                        this.background.session_opacity
-                                    };
-                                    let next = match event.keystroke.key.as_str() {
-                                        "left" | "down" => old - 0.01,
-                                        "right" | "up" => old + 0.01,
-                                        "home" => 0.05,
-                                        "end" => 0.65,
-                                        _ => return,
+                                    let old = this.opacity(empty);
+                                    let Some(next) = kind.step(old, &event.keystroke.key) else {
+                                        return;
                                     };
                                     this.set_opacity(empty, next, cx);
                                     cx.stop_propagation();
@@ -873,8 +860,8 @@ impl BackgroundDialog {
                             .text_right()
                             .text_size(px(12.))
                             .line_height(px(18.))
-                            .font_features(crate::right_panel::tabular())
-                            .child(format!("{}%", (value * 100.).round())),
+                            .font_features(crate::ui::tabular())
+                            .child(kind.display(value)),
                     ),
             )
             .into_any_element()
@@ -899,7 +886,6 @@ impl BackgroundDialog {
                     .child(
                         div()
                             .text_size(px(13.))
-                            // React's inline label sits in a 16px / 24px line box.
                             .line_height(px(24.))
                             .font_weight(gpui::FontWeight::MEDIUM)
                             .child("Background effect"),
@@ -1053,7 +1039,7 @@ impl Render for BackgroundDialog {
                     window.prevent_default();cx.stop_propagation();
                 }
             }))
-            .on_mouse_up(MouseButton::Left,cx.listener(|this,_,_,_|this.dragging=None))
+            .child(slider::drag_watch(cx.weak_entity(),Self::drag))
             .child(div().debug_selector(||"background-dialog-header".into()).flex_shrink_0().flex().items_start().gap_2().px_4().pt_3()
                 .child(div().min_w_0().flex_1().pt(px(2.)).flex().flex_col()
                     .child(div().debug_selector(||"background-dialog-title".into()).text_size(px(16.)).line_height(px(20.)).font_weight(gpui::FontWeight::SEMIBOLD).child("Background Image"))
@@ -1063,19 +1049,52 @@ impl Render for BackgroundDialog {
                 .min_h_0().overflow_y_scroll().flex().flex_col().gap_5().p_4()
                 .child(div().flex_shrink_0().flex().flex_col()
                     .child(div().debug_selector(||"background-dialog-preview".into()).h(px(162.)).flex_shrink_0().overflow_hidden().rounded(px(12.)).border_1().border_color(content(0.1))
-                        .bg(if self.background.effect==Effect::GradientBlur {rgb(0x171717).into()} else {content(0.05)})
+                        .bg(if self.background.effect==Effect::GradientBlur {background_base()} else {content(0.05)})
                         .child(div().relative().h(px(160.)).child(self.preview.clone()).when(!has_image,|d|d.flex().items_center().justify_center().child(div().text_size(px(12.)).text_color(content(0.4)).child("No background selected")))))
                     .child(button("choose-project-background",if self.busy{"Saving image…"}else if has_image{"Change image"}else{"Choose image"})
                         .mt_2().flex_shrink_0().on_click(cx.listener(|this,_,_,cx|this.choose(cx))))
                     .child(div().mt(px(6.)).text_size(px(11.)).line_height(px(17.875)).text_color(content(0.45))
                         .child(if has_image{"This image overrides the global background for this project."}else{"No background selected for this project."}))
-                    .when_some(error,|d,error|d.child(div().mt(px(6.)).text_size(px(12.)).line_height(px(18.)).text_color(rgb(0xff6467)).child(error))))
+                    .when_some(error,|d,error|d.child(div().mt(px(6.)).text_size(px(12.)).line_height(px(18.)).text_color(rgb(crate::ui::DANGER)).child(error))))
                 .when(has_image,|d|d.child(self.effect_row(cx)))
                 .child(self.scope_row(cx))
                 .child(self.slider(true,cx)).child(self.slider(false,cx))
-                .when(has_image,|d|d.child(button("remove-project-background","Remove background image").flex_shrink_0().text_color(rgb(0xff6467))
+                .when(has_image,|d|d.child(button("remove-project-background","Remove background image").flex_shrink_0().text_color(rgb(crate::ui::DANGER))
                     .on_click(cx.listener(|this,_,_,cx|{this.background=Background::default();this.effect_open=false;this.error=None;this.save(cx);}))))
             )
             .children(self.effect_popup(cx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{Modifiers, TestAppContext, point};
+
+    #[test]
+    fn every_mascot_has_its_own_sprite() {
+        for name in MASCOTS {
+            assert!(SPRITES.iter().any(|(id, _)| *id == name), "{name}");
+        }
+        assert_eq!(SPRITES.len(), MASCOTS.len());
+    }
+
+    #[gpui::test]
+    fn a_held_visibility_thumb_follows_the_pointer_off_its_track(cx: &mut TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            BackgroundDialog::new("/work/monocode".into(), ProjectAppearance::default(), cx)
+        });
+        cx.run_until_parked();
+        let session =
+            |cx: &mut gpui::VisualTestContext| view.read_with(cx, |d, _| d.opacity(false));
+        let track = cx.debug_bounds("session-background-opacity").unwrap();
+        cx.simulate_mouse_down(track.center(), MouseButton::Left, Modifiers::none());
+        assert_eq!(session(cx), 35);
+        let above = point(track.left() - px(60.), track.top() - px(40.));
+        cx.simulate_mouse_move(above, MouseButton::Left, Modifiers::none());
+        assert_eq!(session(cx), 5);
+        cx.simulate_mouse_up(above, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(track.center(), None, Modifiers::none());
+        assert_eq!(session(cx), 5, "a released thumb stays put");
     }
 }

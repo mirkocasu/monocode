@@ -7,7 +7,7 @@ use std::net::{TcpListener, TcpStream};
 use std::process::{Child, Command, Stdio};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc, Mutex, PoisonError,
+    Arc, Condvar, Mutex, MutexGuard, PoisonError,
 };
 use std::time::{Duration, Instant};
 
@@ -451,19 +451,43 @@ impl Tunnel {
         job: Option<&Arc<Job>>,
         askpass: Option<&Askpass>,
     ) -> Result<Self, String> {
-        Self::start_with_command(target, job, askpass, command(target, askpass.is_some()))
+        Self::start_with_command(target, job, askpass, || command(target, askpass.is_some()))
     }
 
+    /// The local port is found by binding and releasing it, so another
+    /// program can take it before ssh listens. ssh then exits, and the tunnel
+    /// is tried again on a new port.
     fn start_with_command(
         target: &SshTarget,
         job: Option<&Arc<Job>>,
         askpass: Option<&Askpass>,
-        mut command: Command,
+        make_command: impl Fn() -> Command,
     ) -> Result<Self, String> {
-        let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
-        let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+        let mut attempts = 0;
+        loop {
+            attempts += 1;
+            match Self::start_once(target, job, askpass, make_command()) {
+                Err((_, true)) if attempts < 3 => {}
+                result => return result.map_err(|(error, _)| error),
+            }
+        }
+    }
+
+    /// The tunnel, or why it failed and whether its local port was taken.
+    fn start_once(
+        target: &SshTarget,
+        job: Option<&Arc<Job>>,
+        askpass: Option<&Askpass>,
+        mut command: Command,
+    ) -> Result<Self, (String, bool)> {
+        let failed = |error: String| (error, false);
+        let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| failed(e.to_string()))?;
+        let port = listener
+            .local_addr()
+            .map_err(|e| failed(e.to_string()))?
+            .port();
         if let Some(askpass) = askpass {
-            askpass.configure(&mut command)?;
+            askpass.configure(&mut command).map_err(failed)?;
         }
         command.args([
             "-N",
@@ -476,10 +500,11 @@ impl Tunnel {
         drop(listener);
         let mut child = command
             .spawn()
-            .map_err(|e| format!("Could not start OpenSSH: {e}"))?;
+            .map_err(|e| failed(format!("Could not start OpenSSH: {e}")))?;
         let mut reader = child.stderr.take().unwrap();
         let stderr = Arc::new(Mutex::new(String::new()));
         let errors = stderr.clone();
+        let (read_all, stderr_done) = std::sync::mpsc::channel::<()>();
         std::thread::spawn(move || {
             let mut buffer = [0; 2048];
             while let Ok(count) = reader.read(&mut buffer) {
@@ -491,6 +516,7 @@ impl Tunnel {
                     errors.push_str(&String::from_utf8_lossy(&buffer[..count]));
                 }
             }
+            drop(read_all);
         });
         let mut tunnel = Self {
             child,
@@ -500,12 +526,20 @@ impl Tunnel {
         let deadline = Instant::now() + Duration::from_secs(if job.is_some() { 150 } else { 20 });
         loop {
             if job.is_some_and(|j| j.cancelled.load(Ordering::Relaxed)) {
-                return Err("Connection cancelled".into());
+                return Err(failed("Connection cancelled".into()));
             }
             if !tunnel.alive() {
-                return Err(format!(
-                    "SSH connection failed: {}. Open Settings → Connections and reconnect to check access.",
-                    tunnel.stderr.lock().unwrap().trim()
+                // ssh's last words can still be on their way.
+                let _ = stderr_done.recv_timeout(Duration::from_secs(1));
+                let errors = tunnel.stderr.lock().unwrap();
+                let port_taken =
+                    errors.contains("Address already in use") || errors.contains("cannot listen");
+                return Err((
+                    format!(
+                        "SSH connection failed: {}. Open Settings → Connections and reconnect to check access.",
+                        errors.trim()
+                    ),
+                    port_taken,
                 ));
             }
             if TcpStream::connect_timeout(
@@ -517,10 +551,10 @@ impl Tunnel {
                 return Ok(tunnel);
             }
             if Instant::now() >= deadline {
-                return Err(
+                return Err(failed(
                     "SSH timed out. Open Settings → Connections and reconnect to authenticate."
                         .into(),
-                );
+                ));
             }
             std::thread::sleep(Duration::from_millis(100));
         }
@@ -532,33 +566,60 @@ struct Slot {
     tunnel: Option<Tunnel>,
     failure: Option<(Instant, String)>,
     generation: u64,
+    /// A request is starting the tunnel; others wait for its result.
+    restarting: bool,
+}
+
+/// One machine's tunnel. Its lock is never held while ssh starts (up to 20
+/// seconds), so requests that can use or drop the tunnel never wait on it.
+#[derive(Default)]
+struct SlotCell {
+    slot: Mutex<Slot>,
+    settled: Condvar,
+}
+impl SlotCell {
+    fn lock(&self) -> MutexGuard<'_, Slot> {
+        self.slot.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Ends a restart however it returns, waking the requests waiting for it.
+struct Restart<'a>(&'a SlotCell);
+impl Drop for Restart<'_> {
+    fn drop(&mut self) {
+        self.0.lock().restarting = false;
+        self.0.settled.notify_all();
+    }
 }
 
 pub struct TunnelLease {
     pub endpoint: String,
-    slot: Arc<Mutex<Slot>>,
+    slot: Arc<SlotCell>,
     generation: u64,
 }
 
-/// Each machine has its own lock: restarting one machine's tunnel (up to
-/// 20 seconds) must not block requests to other machines.
+/// Each machine has its own slot: restarting one machine's tunnel must not
+/// block requests to other machines.
 #[derive(Default)]
 pub struct Tunnels {
-    slots: Mutex<HashMap<String, Arc<Mutex<Slot>>>>,
+    slots: Mutex<HashMap<String, Arc<SlotCell>>>,
 }
 impl Tunnels {
-    fn slots(&self) -> std::sync::MutexGuard<'_, HashMap<String, Arc<Mutex<Slot>>>> {
+    fn slots(&self) -> MutexGuard<'_, HashMap<String, Arc<SlotCell>>> {
         self.slots.lock().unwrap_or_else(PoisonError::into_inner)
     }
     pub fn insert(&self, id: String, tunnel: Tunnel) {
         // A fresh slot never waits for a reconnect in progress; that attempt's
         // tunnel is dropped with the replaced slot.
-        let slot = Slot {
-            tunnel: Some(tunnel),
-            failure: None,
-            generation: 1,
+        let slot = SlotCell {
+            slot: Mutex::new(Slot {
+                tunnel: Some(tunnel),
+                generation: 1,
+                ..Slot::default()
+            }),
+            settled: Condvar::new(),
         };
-        let old = self.slots().insert(id, Arc::new(Mutex::new(slot)));
+        let old = self.slots().insert(id, Arc::new(slot));
         drop(old);
     }
     pub fn remove(&self, id: &str) {
@@ -566,24 +627,46 @@ impl Tunnels {
         drop(old);
     }
     pub fn endpoint(&self, id: &str, target: &SshTarget) -> Result<TunnelLease, String> {
+        self.endpoint_with(id, || Tunnel::start(target, None, None))
+    }
+
+    fn endpoint_with(
+        &self,
+        id: &str,
+        start: impl FnOnce() -> Result<Tunnel, String>,
+    ) -> Result<TunnelLease, String> {
         let slot = self.slots().entry(id.into()).or_default().clone();
-        let mut current = slot.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(tunnel) = current.tunnel.as_mut() {
-            if tunnel.alive() {
-                return Ok(TunnelLease {
-                    endpoint: format!("http://127.0.0.1:{}", tunnel.port),
-                    slot: slot.clone(),
-                    generation: current.generation,
-                });
+        let mut current = slot.lock();
+        loop {
+            if let Some(tunnel) = current.tunnel.as_mut() {
+                if tunnel.alive() {
+                    return Ok(TunnelLease {
+                        endpoint: format!("http://127.0.0.1:{}", tunnel.port),
+                        slot: slot.clone(),
+                        generation: current.generation,
+                    });
+                }
             }
-        }
-        current.tunnel = None;
-        if let Some((when, error)) = &current.failure {
-            if when.elapsed() < Duration::from_secs(10) {
-                return Err(error.clone());
+            current.tunnel = None;
+            if let Some((when, error)) = &current.failure {
+                if when.elapsed() < Duration::from_secs(10) {
+                    return Err(error.clone());
+                }
             }
+            if !current.restarting {
+                break;
+            }
+            current = slot
+                .settled
+                .wait(current)
+                .unwrap_or_else(PoisonError::into_inner);
         }
-        match Tunnel::start(target, None, None) {
+        current.restarting = true;
+        drop(current);
+        let _restart = Restart(&slot);
+        let started = start();
+        let mut current = slot.lock();
+        match started {
             Ok(tunnel) => {
                 let endpoint = format!("http://127.0.0.1:{}", tunnel.port);
                 current.failure = None;
@@ -608,7 +691,7 @@ impl Tunnels {
         if !Arc::ptr_eq(&slot, &lease.slot) {
             return;
         }
-        let mut current = slot.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut current = slot.lock();
         if current.generation == lease.generation {
             current.tunnel = None;
             current.failure = None;
@@ -663,11 +746,14 @@ mod tests {
     fn stale_requests_cannot_invalidate_a_newer_tunnel() {
         let tunnels = Tunnels::default();
         let slot = |generation| {
-            Arc::new(Mutex::new(Slot {
-                tunnel: None,
-                failure: Some((Instant::now(), "keep".into())),
-                generation,
-            }))
+            Arc::new(SlotCell {
+                slot: Mutex::new(Slot {
+                    failure: Some((Instant::now(), "keep".into())),
+                    generation,
+                    ..Slot::default()
+                }),
+                settled: Condvar::new(),
+            })
         };
         let old = slot(1);
         tunnels.slots().insert("host".into(), old.clone());
@@ -679,14 +765,14 @@ mod tests {
         let newer = slot(2);
         tunnels.slots().insert("host".into(), newer.clone());
         tunnels.invalidate("host", &old_lease);
-        assert!(newer.lock().unwrap().failure.is_some());
+        assert!(newer.lock().failure.is_some());
         let stale_lease = TunnelLease {
             endpoint: String::new(),
             slot: newer.clone(),
             generation: 1,
         };
         tunnels.invalidate("host", &stale_lease);
-        assert!(newer.lock().unwrap().failure.is_some());
+        assert!(newer.lock().failure.is_some());
         tunnels.invalidate(
             "host",
             &TunnelLease {
@@ -694,8 +780,100 @@ mod tests {
                 ..stale_lease
             },
         );
-        assert!(newer.lock().unwrap().failure.is_none());
+        assert!(newer.lock().failure.is_none());
     }
+    #[test]
+    fn a_tunnel_restarts_without_holding_its_machine() {
+        let tunnels = Arc::new(Tunnels::default());
+        let (entered, started) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let first = std::thread::spawn({
+            let tunnels = tunnels.clone();
+            move || {
+                tunnels
+                    .endpoint_with("host", || {
+                        entered.send(()).unwrap();
+                        released.recv().unwrap();
+                        Err("refused".into())
+                    })
+                    .err()
+            }
+        });
+        started.recv().unwrap();
+        let slot = tunnels.slots()["host"].clone();
+        assert!(slot.slot.try_lock().is_ok());
+        tunnels.invalidate(
+            "host",
+            &TunnelLease {
+                endpoint: String::new(),
+                slot: slot.clone(),
+                generation: 0,
+            },
+        );
+        let second = std::thread::spawn({
+            let tunnels = tunnels.clone();
+            move || {
+                tunnels
+                    .endpoint_with("host", || panic!("a second restart started"))
+                    .err()
+            }
+        });
+        release.send(()).unwrap();
+        assert_eq!(first.join().unwrap().as_deref(), Some("refused"));
+        assert_eq!(second.join().unwrap().as_deref(), Some("refused"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_tunnel_whose_port_was_taken_tries_another() {
+        let dir = tempfile::tempdir().unwrap();
+        let attempts = dir.path().join("attempts");
+        let target = SshTarget {
+            target: "host".into(),
+            port: None,
+            remote_port: 3774,
+        };
+        let fake_ssh = |message: &'static str| {
+            let attempts = attempts.clone();
+            move || {
+                let mut command = Command::new("sh");
+                command
+                    .args([
+                        "-c",
+                        &format!("echo x >> \"$ATTEMPTS\"; echo '{message}' >&2; exit 255"),
+                    ])
+                    .env("ATTEMPTS", &attempts)
+                    .stderr(Stdio::piped());
+                command
+            }
+        };
+        let count = || {
+            let count = std::fs::read_to_string(&attempts).unwrap().lines().count();
+            std::fs::remove_file(&attempts).unwrap();
+            count
+        };
+        let error = Tunnel::start_with_command(
+            &target,
+            None,
+            None,
+            fake_ssh("bind [127.0.0.1]:4000: Address already in use"),
+        )
+        .err()
+        .unwrap();
+        assert!(error.contains("Address already in use"));
+        assert_eq!(count(), 3);
+        let error = Tunnel::start_with_command(
+            &target,
+            None,
+            None,
+            fake_ssh("Permission denied (publickey)."),
+        )
+        .err()
+        .unwrap();
+        assert!(error.contains("Permission denied"));
+        assert_eq!(count(), 1);
+    }
+
     // scripts/test-remote-ssh.py creates an isolated sshd, host and keypair.
     // This test uses the production tunnel lifecycle and shell transport.
     #[test]
@@ -747,7 +925,7 @@ mod tests {
         assert_eq!(output.trim(), "remote-script-ok");
         let environment = required("MONOCODE_TEST_ENVIRONMENT");
         for _ in 0..2 {
-            let tunnel = Tunnel::start_with_command(&target, None, None, make_command()).unwrap();
+            let tunnel = Tunnel::start_with_command(&target, None, None, make_command).unwrap();
             let response = ureq::post(&format!("http://127.0.0.1:{}/rpc", tunnel.port))
                 .set(
                     "Authorization",
@@ -899,10 +1077,17 @@ mod tests {
         assert!(job.answer("old", "yes".into()).is_err());
         let waiter = job.clone();
         let thread = std::thread::spawn(move || waiter.prompt("Trust this host?".into(), true));
-        while job.view().prompt.is_none() {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let prompt = loop {
+            if let Some(prompt) = job.view().prompt {
+                break prompt;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the prompt never appeared"
+            );
             std::thread::sleep(Duration::from_millis(5));
-        }
-        let prompt = job.view().prompt.unwrap();
+        };
         assert!(job.answer(&prompt.id, "arbitrary".into()).is_err());
         job.answer(&prompt.id, "yes".into()).unwrap();
         assert_eq!(thread.join().unwrap(), Some("yes".into()));

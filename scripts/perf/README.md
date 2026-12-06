@@ -18,7 +18,10 @@ scripts/perf/stream-profile.sh                                   # the installed
 scripts/perf/stream-profile.sh target/release/monocode-gpui 30   # a local build
 ```
 
-- `frame-run.sh [binary] [seconds]` does the same hands-off:
+- `frame-run.sh [binary] [seconds]` needs a binary built with the `dev`
+  feature (`cargo build --release --features dev` in `crates/monocode-gpui`):
+  the hooks that send the prompt and scroll the transcript are left out of
+  release builds without it. It does the same hands-off:
   `MONOCODE_PERF_PROMPT` makes the first chat switch to the replayed Claude
   and send a message by itself, and `MONOCODE_FRAME_LOG` writes one line per
   second. It prints the log and its averages. `PROFILE=1` also samples stacks
@@ -32,12 +35,16 @@ PROFILE=1 scripts/perf/frame-run.sh crates/monocode-gpui/target/release/monocode
 A frame log line reads:
 
 ```
-fps=39 layout=34 paint=5 refresh=0 draw=3.35/5.10ms busy=12.7% main=14.8% views=330/30
+fps=39 layout=34 paint=5 live=0 refresh=0 wake=52 draw=3.35/5.10ms busy=12.7% main=14.8% views=330/30
   by: session_mark::SessionMark=60 transcript::TranscriptView=39 ... | measure:markdown=7417 shape:lines=91
 ```
 
 `fps` splits into frames where content changed (`layout`), animation-only
-frames (`paint`) and whole-window redraws (`refresh`). `draw` is the average
+frames (`paint`), frames that only ran live paint and rendered no view
+(`live`) and whole-window redraws (`refresh`). `wake` counts the times work
+was queued for the main thread, drawing or not; a second with no frame is
+logged too once something besides the log's own timer woke the main thread,
+and the averages leave those seconds out. `draw` is the average
 and slowest `Window::draw`, `busy` the share of the second spent drawing,
 `main` the main thread's CPU. `views` is entity views rendered vs. cached ones
 reused. `by` names the views whose own `notify` asked for those frames. After

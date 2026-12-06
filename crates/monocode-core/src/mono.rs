@@ -1,5 +1,5 @@
 //! Persistent Mono identities and app-owned context, shared by native views,
-//! scheduled runs and the local app CLI. React's monos/model is the reference.
+//! scheduled runs and the local app CLI.
 pub mod api;
 pub mod bridge;
 pub mod cards;
@@ -8,6 +8,7 @@ pub mod files;
 pub mod habits;
 pub mod heartbeat;
 pub mod memory;
+pub mod recap;
 pub mod work;
 pub(crate) use desktop::codex_home;
 #[cfg(test)]
@@ -20,19 +21,17 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     path::{Path, PathBuf},
 };
 
+pub const MAX_NAME_LEN: usize = 40;
 pub const COLORS_MONO: [u32; 9] = [
     COLORS[1], COLORS[2], COLORS[3], COLORS[4], COLORS[5], COLORS[6], COLORS[7], COLORS[8],
     0x8b63e9,
 ];
 pub const DEFAULT_SOUL: &str =
     "# Soul\n\n## Standing instructions\n- (Add anything it should always keep in mind.)\n";
-pub fn new_id() -> String {
-    format!("{:032x}", rand::random::<u128>())
-}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Mono {
@@ -48,8 +47,13 @@ pub struct Mono {
     pub projects: Vec<String>,
     pub show_started_sessions_in_sidebar: bool,
     pub use_sidebar_folders: bool,
+    /// The sidebar folder this Mono made for each project, by path key. Found
+    /// by id: a folder the user named like the Mono is not its own.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub sidebar_folders: BTreeMap<String, String>,
     pub background: Option<Background>,
     pub launches: Vec<Launch>,
+    #[serde(serialize_with = "without_bodies")]
     pub documents: Vec<Document>,
     /// References last projected from desktop blocks, to reconcile deletions.
     #[serde(default)]
@@ -114,7 +118,7 @@ impl Subsessions {
 impl Default for Mono {
     fn default() -> Self {
         Self {
-            id: new_id(),
+            id: crate::util::ids::new_id(),
             session_id: None,
             unavailable_session: None,
             name: String::new(),
@@ -123,6 +127,7 @@ impl Default for Mono {
             projects: Vec::new(),
             show_started_sessions_in_sidebar: false,
             use_sidebar_folders: false,
+            sidebar_folders: BTreeMap::new(),
             background: None,
             launches: Vec::new(),
             documents: Vec::new(),
@@ -153,18 +158,46 @@ impl Mono {
         };
         format!("Mono{name}")
     }
+    /// Where this Mono's sessions in `project` are grouped. Folders from
+    /// before the ids were kept are adopted by name only once they hold a
+    /// session this Mono started.
+    pub fn sidebar_folder(
+        &self,
+        groups: &crate::session_groups::Groups,
+        project: &str,
+    ) -> Option<String> {
+        let own = self
+            .sidebar_folders
+            .get(&crate::util::paths::path_key(project))
+            .and_then(|id| groups.folder(id));
+        own.or_else(|| {
+            let name = self.label();
+            groups.folders.iter().find(|f| {
+                f.name == name
+                    && self
+                        .launches
+                        .iter()
+                        .any(|l| f.session_ids.contains(&l.session_id))
+            })
+        })
+        .map(|f| f.id.clone())
+    }
+    /// A document this Mono wrote itself: its body is a store row.
+    pub fn native_document(&self, id: &str) -> Option<&Document> {
+        self.documents.iter().find(|d| {
+            d.id == id && d.kind != "visual" && !self.desktop_document_ids.iter().any(|s| s == id)
+        })
+    }
     pub fn works_on(&self, project: &str) -> bool {
         self.projects
             .iter()
-            .any(|p| crate::files::path_key(p) == crate::files::path_key(project))
+            .any(|p| crate::util::paths::path_key(p) == crate::util::paths::path_key(project))
     }
     pub fn project(&self, requested: Option<&str>) -> Result<String, String> {
         if let Some(requested) = requested {
-            if let Some(path) = self
-                .projects
-                .iter()
-                .find(|path| crate::files::path_key(path) == crate::files::path_key(requested))
-            {
+            if let Some(path) = self.projects.iter().find(|path| {
+                crate::util::paths::path_key(path) == crate::util::paths::path_key(requested)
+            }) {
                 return Ok(path.clone());
             }
             let named: Vec<_> = self
@@ -187,8 +220,25 @@ impl Mono {
             _ => Err("This Mono has several projects; include project with its path".into()),
         }
     }
+    pub fn set_name(&mut self, name: &str) {
+        self.name = clean_name(name);
+    }
+    pub fn set_mascot(&mut self, mascot: &str) -> Result<(), String> {
+        if !MASCOTS.contains(&mascot) {
+            return Err("Unknown mascot".into());
+        }
+        self.mascot = mascot.into();
+        Ok(())
+    }
+    pub fn set_color(&mut self, color: u32) -> Result<(), String> {
+        if color > 0xffffff {
+            return Err("Unknown colour".into());
+        }
+        self.color = color;
+        Ok(())
+    }
     pub fn normalize(&mut self) {
-        self.name = self.name.trim().chars().take(40).collect();
+        self.name = clean_name(&self.name);
         if !MASCOTS.contains(&self.mascot.as_str()) {
             self.mascot = MASCOTS[0].into();
         }
@@ -197,36 +247,149 @@ impl Mono {
         }
         let mut seen = HashSet::new();
         self.projects
-            .retain(|p| !p.trim().is_empty() && seen.insert(crate::files::path_key(p)));
+            .retain(|p| !p.trim().is_empty() && seen.insert(crate::util::paths::path_key(p)));
     }
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+
+pub fn clean_name(name: &str) -> String {
+    name.trim().chars().take(MAX_NAME_LEN).collect()
+}
+/// The turn of a Mono's chat or habit run that started a launch: the session
+/// that ran it and the Mono's turn counter then. Launches of one origin are
+/// reported back together once all of them stop.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Origin {
+    pub session: i64,
+    pub turn: u64,
+}
+impl Origin {
+    /// Launches saved before an origin had parts hold both in one number: the
+    /// session in the high 32 bits, the turn in the low ones.
+    fn unpack(packed: u64) -> Self {
+        Self {
+            session: (packed >> 32) as i64,
+            turn: packed & 0xffff_ffff,
+        }
+    }
+    fn pack(self) -> u64 {
+        ((self.session as u64) << 32) | (self.turn & 0xffff_ffff)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(from = "LaunchWire", into = "LaunchWire")]
 pub struct Launch {
     pub session_id: i64,
     pub cwd: String,
     pub title: String,
     pub harness: String,
     pub model: Option<String>,
-    pub origin_turn: u64,
+    pub origin: Origin,
     pub notify_on_complete: bool,
-    #[serde(default)]
     pub completed: bool,
-    #[serde(default)]
     pub dismissed: bool,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// Builds from before origins had parts share the database and refuse a
+/// roster whose launches lack `originTurn`, so it is still written beside
+/// `origin`, which wins when both are read.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LaunchWire {
+    session_id: i64,
+    cwd: String,
+    title: String,
+    harness: String,
+    model: Option<String>,
+    #[serde(default)]
+    origin: Option<Origin>,
+    #[serde(default)]
+    origin_turn: Option<u64>,
+    notify_on_complete: bool,
+    #[serde(default)]
+    completed: bool,
+    #[serde(default)]
+    dismissed: bool,
+}
+impl From<LaunchWire> for Launch {
+    fn from(wire: LaunchWire) -> Self {
+        Self {
+            session_id: wire.session_id,
+            cwd: wire.cwd,
+            title: wire.title,
+            harness: wire.harness,
+            model: wire.model,
+            origin: wire
+                .origin
+                .or(wire.origin_turn.map(Origin::unpack))
+                .unwrap_or_default(),
+            notify_on_complete: wire.notify_on_complete,
+            completed: wire.completed,
+            dismissed: wire.dismissed,
+        }
+    }
+}
+impl From<Launch> for LaunchWire {
+    fn from(launch: Launch) -> Self {
+        Self {
+            session_id: launch.session_id,
+            cwd: launch.cwd,
+            title: launch.title,
+            harness: launch.harness,
+            model: launch.model,
+            origin: Some(launch.origin),
+            origin_turn: Some(launch.origin.pack()),
+            notify_on_complete: launch.notify_on_complete,
+            completed: launch.completed,
+            dismissed: launch.dismissed,
+        }
+    }
+}
+impl Launch {
+    /// Started by `session`'s turn and not yet reported back or dismissed.
+    pub fn awaits(&self, session: i64) -> bool {
+        self.origin.session == session && !self.completed && !self.dismissed
+    }
+}
+/// A note or visual a Mono wrote. The roster saves it without its body: a
+/// native document's body is its own store row, a desktop one stays in the
+/// notes table and a visual is rebuilt from the chat.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Document {
     pub id: String,
     pub kind: String,
     pub title: String,
     pub summary: String,
+    #[serde(default)]
     pub body: String,
     pub created_at: u64,
     pub updated_at: u64,
 }
 pub type Work = (Vec<Document>, Vec<Launch>);
+fn without_bodies<S: serde::Serializer>(documents: &[Document], out: S) -> Result<S::Ok, S::Error> {
+    use serde::ser::{SerializeSeq, SerializeStruct};
+    struct Meta<'a>(&'a Document);
+    impl Serialize for Meta<'_> {
+        fn serialize<S: serde::Serializer>(&self, out: S) -> Result<S::Ok, S::Error> {
+            let d = self.0;
+            let mut s = out.serialize_struct("Document", 7)?;
+            s.serialize_field("id", &d.id)?;
+            s.serialize_field("kind", &d.kind)?;
+            s.serialize_field("title", &d.title)?;
+            s.serialize_field("summary", &d.summary)?;
+            // Earlier builds sharing the database require the field.
+            s.serialize_field("body", "")?;
+            s.serialize_field("createdAt", &d.created_at)?;
+            s.serialize_field("updatedAt", &d.updated_at)?;
+            s.end()
+        }
+    }
+    let mut seq = out.serialize_seq(Some(documents.len()))?;
+    for document in documents {
+        seq.serialize_element(&Meta(document))?;
+    }
+    seq.end()
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Message {
@@ -260,11 +423,9 @@ impl Roster {
             })
             .transpose()?
             .unwrap_or_default();
-        if store.uses_monocode_schema() {
-            if let Some(preferences) = store.desktop_preferences() {
-                roster.reconcile_desktop(store, preferences)?;
-            }
-        }
+        // Before the desktop merge, which copies Monos without their bodies.
+        roster.move_bodies(store);
+        roster.reconcile_desktop(store, store.desktop_preferences())?;
         let mut ids = HashSet::new();
         roster.monos.retain(|m| {
             !m.id.is_empty()
@@ -276,11 +437,35 @@ impl Roster {
         }
         Ok(roster)
     }
-    pub fn save(&self, store: &Store) -> Result<(), String> {
-        store.save_setting(
-            "mono-roster",
-            &serde_json::to_string(self).map_err(|e| e.to_string())?,
-        )
+    /// Bodies an earlier build saved inside the roster get their own rows.
+    /// This build never writes one there, so a body found there is the latest
+    /// and replaces its row. A body whose row can't be written stays in memory.
+    fn move_bodies(&mut self, store: &Store) {
+        for mono in &mut self.monos {
+            for ix in 0..mono.documents.len() {
+                let document = &mono.documents[ix];
+                if document.body.is_empty() || mono.native_document(&document.id).is_none() {
+                    continue;
+                }
+                if store
+                    .save_mono_body(&mono.id, &document.id, &document.body)
+                    .is_ok()
+                {
+                    mono.documents[ix].body.clear();
+                }
+            }
+        }
+    }
+    /// Stores the roster; false when the stored one already is this roster, in
+    /// which case nothing is written.
+    pub fn save(&self, store: &Store) -> Result<bool, String> {
+        let next = serde_json::to_string(self).map_err(|e| e.to_string())?;
+        let mut changed = false;
+        store.update_setting("mono-roster", |stored| {
+            changed = stored.as_deref() != Some(next.as_str());
+            Ok(next)
+        })?;
+        Ok(changed)
     }
     pub fn create(&mut self, projects: Vec<String>) -> &Mono {
         let mut mono = Mono {
@@ -325,13 +510,6 @@ impl Roster {
     }
 }
 
-pub fn root(store: &Store) -> PathBuf {
-    store
-        .data_dir()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| std::env::temp_dir().join(format!("monocode-test-{}", new_id())))
-        .join("monos")
-}
 pub fn load_files(root: &Path, mono: &Mono) -> Result<files::AgentFiles, String> {
     let mut files = files::load(root, &mono.id, None)?;
     if files.soul.is_none() {
@@ -348,8 +526,8 @@ pub fn load_files(root: &Path, mono: &Mono) -> Result<files::AgentFiles, String>
                 files.soul = Some(soul.into());
                 files.soul_hash = hash;
             }
-            Err(error) if error == files::CONFLICT => files = files::load(root, &mono.id, None)?,
-            Err(error) => return Err(error),
+            Err(files::SaveError::Conflict) => files = files::load(root, &mono.id, None)?,
+            Err(error) => return Err(error.into()),
         }
     }
     Ok(files)
@@ -396,10 +574,7 @@ Save substantial written reports with artifacts.write, kind document, title, sum
 /// Whether this provider takes a Mono's rules as system instructions:
 /// Claude's appended system prompt and Codex's developer instructions.
 pub fn system_instructions_supported(kind: crate::provider::Kind) -> bool {
-    matches!(
-        kind,
-        crate::provider::Kind::Claude | crate::provider::Kind::Codex
-    )
+    kind.facts().system_instructions
 }
 
 /// Whether this turn can leave a Mono's rules to the system instructions.
@@ -441,36 +616,19 @@ pub fn context(
 
 /// A fresh provider session gets a bounded brief; the saved chat stays whole.
 pub fn rotation_brief(rows: &[Row]) -> String {
-    let mut exchanges: Vec<(String, String)> = Vec::new();
-    for row in rows {
-        if row.is_prompt() {
-            if row.first || exchanges.is_empty() {
-                exchanges.push((row.text.clone(), String::new()));
-            } else if let Some(last) = exchanges.last_mut() {
-                last.0.push_str(&row.text);
-            }
-        } else if row.role == "assistant" {
-            if let Some(last) = exchanges.last_mut() {
-                if row.first {
-                    last.1 = row.text.clone();
-                } else {
-                    last.1.push_str(&row.text);
-                }
-            }
-        }
-    }
+    let exchanges = recap::exchanges(rows, Row::is_prompt);
     let split = exchanges.len().saturating_sub(2);
     let clip = |text: &str, n: usize| text.chars().take(n).collect::<String>();
     let earlier = exchanges[..split]
         .iter()
         .rev()
         .take(10)
-        .map(|(u, a)| {
+        .map(|e| {
             clip(
                 &format!(
                     "User: {} → {}",
-                    u.split_whitespace().collect::<Vec<_>>().join(" "),
-                    a.split_whitespace().collect::<Vec<_>>().join(" ")
+                    recap::one_line(&e.prompt),
+                    recap::one_line(&e.reply)
                 ),
                 280,
             )
@@ -482,7 +640,13 @@ pub fn rotation_brief(rows: &[Row]) -> String {
         .join("\n");
     let recent = exchanges[split..]
         .iter()
-        .map(|(u, a)| format!("User: {}\nYou: {}", clip(u, 2000), clip(a, 3000)))
+        .map(|e| {
+            format!(
+                "User: {}\nYou: {}",
+                clip(&e.prompt, 2000),
+                clip(&e.reply, 3000)
+            )
+        })
         .collect::<Vec<_>>()
         .join("\n\n");
     format!(

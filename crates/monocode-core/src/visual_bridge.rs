@@ -1,26 +1,35 @@
 //! Ephemeral, session-scoped publication of native visuals. No user MCP settings
 //! are changed. Stable provider capabilities can publish only during a live turn.
-use crate::visual::{self, VisualDocument};
+use crate::{
+    loopback::{self, Capability},
+    visual::{self, VisualDocument},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
-    io::{BufRead, BufReader, Read, Write},
-    net::{SocketAddr, TcpListener, TcpStream},
+    io::{Read, Write},
+    net::TcpStream,
     sync::{
         atomic::{AtomicUsize, Ordering},
-        mpsc, Arc, Mutex, OnceLock,
+        mpsc, Arc, Mutex, OnceLock, Weak,
     },
     time::{Duration, Instant},
 };
 
 const MAX_WIRE_BYTES: usize = 1_048_576;
-const MAX_SOURCE_BYTES: usize = visual::MAX_SOURCE_BYTES;
 const ENV_ENDPOINT: &str = "MONOCODE_VISUAL_ENDPOINT";
 const ENV_TOKEN: &str = "MONOCODE_VISUAL_TOKEN";
 const ENV_SESSION: &str = "MONOCODE_VISUAL_SESSION";
 const ENV_EXECUTABLE: &str = "MONOCODE_VISUAL_EXECUTABLE";
+const ENV_KEYS: [&str; 4] = [ENV_ENDPOINT, ENV_TOKEN, ENV_SESSION, ENV_EXECUTABLE];
+const MCP_SERVER: &str = "monocode_visual";
+const CAPABILITY: Capability = Capability {
+    server: MCP_SERVER,
+    env_keys: &ENV_KEYS,
+    subcommand: "visual-mcp",
+};
 
 /// Loaded through visual_docs or the CLI only when authoring a visual. Keep the
 /// SDK out of ordinary prompts, server instructions and tool descriptions; only
@@ -128,6 +137,8 @@ pub fn requested_prompt(request: &str) -> String {
 /// Claude permission rule that pre-approves every visual tool. Publishing
 /// only affects this conversation, so read-only and plan turns may use it.
 pub const CLAUDE_ALLOWED_TOOLS: &str = "mcp__monocode_visual";
+/// The MCP server name providers see for the native visual tools.
+pub const SERVER_NAME: &str = MCP_SERVER;
 
 #[derive(Serialize, Deserialize)]
 struct Wire {
@@ -147,6 +158,8 @@ struct ActiveTurn {
     generation: u64,
     send: mpsc::SyncSender<Publication>,
     publications: usize,
+    /// Publications sent and not yet drained by the turn's `Server`.
+    queued: Arc<AtomicUsize>,
 }
 
 struct SessionCapability {
@@ -157,8 +170,38 @@ struct SessionCapability {
 }
 
 struct Hub {
-    endpoint: String,
+    listener: loopback::Listener,
     sessions: Mutex<HashMap<i64, SessionCapability>>,
+}
+
+impl Hub {
+    fn new() -> Result<Arc<Self>, String> {
+        let this = Arc::new(OnceLock::<Weak<Hub>>::new());
+        let served = this.clone();
+        let listener = loopback::Listener::start(move |stream| {
+            if let Some(hub) = served.get().and_then(Weak::upgrade) {
+                let _ = serve(stream, &hub);
+            }
+        })?;
+        let hub = Arc::new(Self {
+            listener,
+            sessions: Mutex::new(HashMap::new()),
+        });
+        let _ = this.set(Arc::downgrade(&hub));
+        let mut hubs = hubs().lock().map_err(|_| "Visual bridge unavailable")?;
+        hubs.retain(|_, hub| hub.strong_count() > 0);
+        hubs.insert(hub.endpoint().to_owned(), Arc::downgrade(&hub));
+        Ok(hub)
+    }
+    fn endpoint(&self) -> &str {
+        self.listener.endpoint()
+    }
+}
+
+/// The live hubs by endpoint, so a turn's environment finds the hub it belongs to.
+fn hubs() -> &'static Mutex<HashMap<String, Weak<Hub>>> {
+    static HUBS: OnceLock<Mutex<HashMap<String, Weak<Hub>>>> = OnceLock::new();
+    HUBS.get_or_init(Default::default)
 }
 
 /// One process-owned listener serves stable session capabilities. Only the
@@ -172,34 +215,7 @@ fn hub() -> Result<Arc<Hub>, String> {
     if let Some(hub) = &*slot {
         return Ok(hub.clone());
     }
-    let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
-    let endpoint = listener
-        .local_addr()
-        .map_err(|e| e.to_string())?
-        .to_string();
-    let hub = Arc::new(Hub {
-        endpoint,
-        sessions: Mutex::new(HashMap::new()),
-    });
-    let owner = hub.clone();
-    let connections = Arc::new(AtomicUsize::new(0));
-    std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let Ok(stream) = stream else {
-                break;
-            };
-            if connections.fetch_add(1, Ordering::Relaxed) >= 16 {
-                connections.fetch_sub(1, Ordering::Relaxed);
-                continue;
-            }
-            let owner = owner.clone();
-            let connections = connections.clone();
-            std::thread::spawn(move || {
-                let _ = serve(stream, &owner);
-                connections.fetch_sub(1, Ordering::Relaxed);
-            });
-        }
-    });
+    let hub = Hub::new()?;
     *slot = Some(hub.clone());
     Ok(hub)
 }
@@ -210,6 +226,7 @@ pub struct Server {
     session: i64,
     generation: u64,
     publications: mpsc::Receiver<Publication>,
+    queued: Arc<AtomicUsize>,
 }
 
 impl Drop for Server {
@@ -226,8 +243,12 @@ impl Drop for Server {
 
 impl Server {
     pub fn start(session: i64) -> Result<Self, String> {
-        let hub = hub()?;
+        Self::start_in(hub()?, session)
+    }
+
+    fn start_in(hub: Arc<Hub>, session: i64) -> Result<Self, String> {
         let (send, publications) = mpsc::sync_channel(16);
+        let queued = Arc::new(AtomicUsize::new(0));
         let (token, generation) = {
             let mut sessions = hub
                 .sessions
@@ -253,6 +274,7 @@ impl Server {
                 generation: capability.generation,
                 send,
                 publications: 0,
+                queued: queued.clone(),
             });
             (capability.token.clone(), capability.generation)
         };
@@ -262,12 +284,13 @@ impl Server {
             session,
             generation,
             publications,
+            queued,
         })
     }
 
     pub fn environment(&self, executable: &std::path::Path) -> HashMap<String, String> {
         HashMap::from([
-            (ENV_ENDPOINT.into(), self.hub.endpoint.clone()),
+            (ENV_ENDPOINT.into(), self.hub.endpoint().to_owned()),
             (ENV_TOKEN.into(), self.token.clone()),
             (ENV_SESSION.into(), self.session.to_string()),
             (
@@ -281,6 +304,7 @@ impl Server {
         self.publications
             .try_iter()
             .filter_map(|publication| {
+                self.queued.fetch_sub(1, Ordering::Relaxed);
                 if publication.generation == self.generation
                     && active_generation(&self.hub, self.session) == Some(self.generation)
                 {
@@ -296,24 +320,9 @@ impl Server {
     }
 }
 
+/// The document's own rules, then a run of the program. Only the server runs
+/// the program; the client leaves it to the server that publishes.
 fn valid_document(document: &VisualDocument) -> Result<(), String> {
-    if document.source.len() > MAX_SOURCE_BYTES {
-        return Err("Visual source exceeds 64 KiB".into());
-    }
-    if document.id.is_empty()
-        || document.id.len() > 96
-        || !document
-            .id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
-    {
-        return Err(
-            "Visual id must be 1–96 ASCII letters, numbers, underscores, or hyphens".into(),
-        );
-    }
-    if document.title.chars().count() > 160 {
-        return Err("Visual title exceeds 160 characters".into());
-    }
     document.validate()?;
     visual::check(&document.source)?;
     Ok(())
@@ -330,19 +339,7 @@ fn active_generation(hub: &Hub, session: i64) -> Option<u64> {
 }
 
 fn serve(mut stream: TcpStream, hub: &Hub) -> Result<(), String> {
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .map_err(|e| e.to_string())?;
-    stream
-        .set_write_timeout(Some(Duration::from_secs(5)))
-        .map_err(|e| e.to_string())?;
-    let mut line = String::new();
-    BufReader::new((&stream).take((MAX_WIRE_BYTES + 1) as u64))
-        .read_line(&mut line)
-        .map_err(|e| e.to_string())?;
-    if line.len() > MAX_WIRE_BYTES || !line.ends_with('\n') {
-        return Err("Invalid visual request".into());
-    }
+    let line = loopback::read_request(&stream, MAX_WIRE_BYTES)?;
     let wire: Wire = serde_json::from_str(&line).map_err(|_| "Invalid visual request")?;
     // Authenticate and capture the active generation before executing source.
     let generation = {
@@ -353,15 +350,7 @@ fn serve(mut stream: TcpStream, hub: &Hub) -> Result<(), String> {
         let capability = sessions
             .get(&wire.session)
             .ok_or("Invalid visual capability")?;
-        let secret = &capability.token;
-        let equal = wire.token.len() == secret.len()
-            && wire
-                .token
-                .bytes()
-                .zip(secret.bytes())
-                .fold(0u8, |diff, (a, b)| diff | a ^ b)
-                == 0;
-        if !equal {
+        if !loopback::tokens_match(&wire.token, &capability.token) {
             return Err("Invalid visual capability".into());
         }
         capability.active.as_ref().map(|active| active.generation)
@@ -429,14 +418,21 @@ fn serve(mut stream: TcpStream, hub: &Hub) -> Result<(), String> {
                     return Err("Visual receipt capacity reached".into());
                 }
             }
-            active
+            // Counted before it is sent, so a drain that takes it at once
+            // never brings the count below zero.
+            active.queued.fetch_add(1, Ordering::Relaxed);
+            if active
                 .send
                 .try_send(Publication {
                     document: wire.document,
                     reply,
                     generation,
                 })
-                .map_err(|_| "Visual publication queue unavailable")?;
+                .is_err()
+            {
+                active.queued.fetch_sub(1, Ordering::Relaxed);
+                return Err("Visual publication queue unavailable".into());
+            }
             active.publications += 1;
             capability
                 .receipts
@@ -481,9 +477,7 @@ fn serve(mut stream: TcpStream, hub: &Hub) -> Result<(), String> {
 
 /// Local validation never requires an active session capability.
 pub fn check(source: &str) -> Result<Value, String> {
-    if source.len() > MAX_SOURCE_BYTES {
-        return Err("Visual source exceeds 64 KiB".into());
-    }
+    visual::validate_source(source)?;
     let tree = visual::check(source)?;
     Ok(json!({"ok":true,"tree":tree}))
 }
@@ -523,18 +517,12 @@ fn publish_with_environment(
         title: input["title"].as_str().unwrap_or("Visual").to_owned(),
         source: source.to_owned(),
     };
-    valid_document(&document)?;
+    document.validate()?;
     let get = |key| {
         environment
             .get(key)
             .ok_or("Visual publication requires a running MonoCode session")
     };
-    let endpoint: SocketAddr = get(ENV_ENDPOINT)?
-        .parse()
-        .map_err(|_| "Invalid visual endpoint")?;
-    if !endpoint.ip().is_loopback() {
-        return Err("Visual endpoint must be loopback".into());
-    }
     let wire = Wire {
         session: get(ENV_SESSION)?
             .parse()
@@ -543,24 +531,14 @@ fn publish_with_environment(
         request_id,
         document,
     };
-    let mut stream =
-        TcpStream::connect_timeout(&endpoint, Duration::from_secs(3)).map_err(|e| e.to_string())?;
-    stream
-        .set_read_timeout(Some(Duration::from_secs(35)))
-        .map_err(|e| e.to_string())?;
-    stream
-        .set_write_timeout(Some(Duration::from_secs(5)))
-        .map_err(|e| e.to_string())?;
-    writeln!(
-        stream,
-        "{}",
-        serde_json::to_string(&wire).map_err(|e| e.to_string())?
-    )
-    .map_err(|e| e.to_string())?;
-    let mut response = String::new();
-    BufReader::new(stream.take(MAX_WIRE_BYTES as u64))
-        .read_line(&mut response)
-        .map_err(|e| e.to_string())?;
+    let request = serde_json::to_string(&wire).map_err(|e| e.to_string())?;
+    let response = loopback::exchange(
+        "visual",
+        get(ENV_ENDPOINT)?,
+        &request,
+        Duration::from_secs(35),
+        MAX_WIRE_BYTES,
+    )?;
     let response: Value =
         serde_json::from_str(&response).map_err(|_| "Visual session closed without a response")?;
     if response["ok"] != true {
@@ -594,7 +572,7 @@ fn embed(document: &VisualDocument) -> String {
 }
 
 fn current_environment() -> HashMap<String, String> {
-    [ENV_ENDPOINT, ENV_TOKEN, ENV_SESSION, ENV_EXECUTABLE]
+    ENV_KEYS
         .into_iter()
         .filter_map(|key| std::env::var(key).ok().map(|value| (key.to_owned(), value)))
         .collect()
@@ -695,50 +673,50 @@ fn documentation() -> Value {
     })
 }
 
+/// Whether a publication waits to be drained by the turn that `environment`
+/// belongs to, so a provider only wakes its consumer when there is something
+/// to collect.
+pub fn pending(environment: &HashMap<String, String>) -> bool {
+    let Some(session) = environment
+        .get(ENV_SESSION)
+        .and_then(|session| session.parse::<i64>().ok())
+    else {
+        return false;
+    };
+    let Some(hub) = environment
+        .get(ENV_ENDPOINT)
+        .and_then(|endpoint| hubs().lock().ok()?.get(endpoint)?.upgrade())
+    else {
+        return false;
+    };
+    let Ok(sessions) = hub.sessions.lock() else {
+        return false;
+    };
+    sessions
+        .get(&session)
+        .and_then(|capability| capability.active.as_ref())
+        .is_some_and(|active| active.queued.load(Ordering::Relaxed) > 0)
+}
+
 pub fn configured(environment: &HashMap<String, String>) -> bool {
-    [ENV_ENDPOINT, ENV_TOKEN, ENV_SESSION, ENV_EXECUTABLE]
-        .iter()
-        .all(|key| environment.contains_key(*key))
+    CAPABILITY.configured(environment)
 }
 
 /// Provider-specific adapters use this ephemeral stdio server definition.
 pub fn mcp_server(environment: &HashMap<String, String>) -> Option<Value> {
-    configured(environment).then(|| {
-        json!({
-            "type":"stdio", "command":environment[ENV_EXECUTABLE], "args":["visual-mcp"]
-        })
-    })
+    configured(environment).then(|| CAPABILITY.stdio_server(&environment[ENV_EXECUTABLE]))
 }
 
 pub fn acp_servers(environment: &HashMap<String, String>) -> Value {
-    let Some(mut server) = mcp_server(environment) else {
+    if !configured(environment) {
         return json!([]);
-    };
-    // ACP's stdio server shape omits the transport discriminator.
-    server.as_object_mut().unwrap().remove("type");
-    server["name"] = "monocode_visual".into();
-    server["env"] = [ENV_ENDPOINT, ENV_TOKEN, ENV_SESSION, ENV_EXECUTABLE]
-        .into_iter()
-        .map(|key| json!({"name":key,"value":environment[key]}))
-        .collect::<Vec<_>>()
-        .into();
-    json!([server])
+    }
+    json!([CAPABILITY.acp_server(&environment[ENV_EXECUTABLE], environment)])
 }
 
 pub fn configure_codex(command: &mut std::process::Command, environment: &HashMap<String, String>) {
-    if !configured(environment) {
-        return;
-    }
-    for (key, value) in [
-        ("command", json!(environment[ENV_EXECUTABLE])),
-        ("args", json!(["visual-mcp"])),
-        (
-            "env_vars",
-            json!([ENV_ENDPOINT, ENV_TOKEN, ENV_SESSION, ENV_EXECUTABLE]),
-        ),
-    ] {
-        // JSON's strings and arrays are valid TOML literals for these values.
-        command.args(["-c", &format!("mcp_servers.monocode_visual.{key}={value}")]);
+    if configured(environment) {
+        CAPABILITY.configure_codex(command, &environment[ENV_EXECUTABLE], &[]);
     }
 }
 
@@ -756,73 +734,40 @@ pub fn tool_definitions() -> Vec<Value> {
 }
 
 fn mcp_response(request: Value, environment: &HashMap<String, String>) -> Option<Value> {
-    let id = request.get("id")?.clone();
-    let result = match request["method"].as_str().unwrap_or("") {
-        "initialize" => Ok(
-            json!({"protocolVersion":request["params"]["protocolVersion"].as_str().unwrap_or("2024-11-05"),"capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"monocode_visual","version":env!("CARGO_PKG_VERSION")}}),
-        ),
-        "ping" => Ok(json!({})),
-        "tools/list" => Ok(json!({"tools":tool_definitions()})),
-        "tools/call" => {
-            let input = request["params"]["arguments"].clone();
-            let result = match request["params"]["name"].as_str().unwrap_or("") {
-                "visual_docs" => Ok(documentation()),
-                "visual_check" => input["source"]
-                    .as_str()
-                    .ok_or("source must be a JavaScript string".into())
-                    .and_then(check),
-                "visual_show" => publish_with_environment(input, environment),
-                _ => Err("Unknown native visual tool".into()),
-            };
-            Ok(match result {
-                Ok(value) => {
-                    json!({"content":[{"type":"text","text":value.to_string()}],"isError":false})
-                }
-                Err(error) => json!({"content":[{"type":"text","text":error}],"isError":true}),
-            })
+    loopback::mcp_response(&request, MCP_SERVER, tool_definitions, |params| {
+        let input = params["arguments"].clone();
+        let result = match params["name"].as_str().unwrap_or("") {
+            "visual_docs" => Ok(documentation()),
+            "visual_check" => input["source"]
+                .as_str()
+                .ok_or("source must be a JavaScript string".into())
+                .and_then(check),
+            "visual_show" => publish_with_environment(input, environment),
+            _ => Err("Unknown native visual tool".into()),
+        };
+        match result {
+            Ok(value) => loopback::tool_result(value.to_string(), false),
+            Err(error) => loopback::tool_result(error, true),
         }
-        _ => Err(json!({"code":-32601,"message":"Method not found"})),
-    };
-    Some(match result {
-        Ok(result) => json!({"jsonrpc":"2.0","id":id,"result":result}),
-        Err(error) => json!({"jsonrpc":"2.0","id":id,"error":error}),
     })
 }
 
 /// Runs before GUI initialization. stdout contains MCP JSON-RPC frames only.
 pub fn mcp_stdio() -> Result<(), String> {
     let environment = current_environment();
-    let mut input = std::io::stdin().lock();
-    let mut output = std::io::stdout().lock();
-    loop {
-        let mut line = String::new();
-        (&mut input)
-            .take((MAX_WIRE_BYTES + 1) as u64)
-            .read_line(&mut line)
-            .map_err(|e| e.to_string())?;
-        if line.is_empty() {
-            return Ok(());
-        }
-        if line.len() > MAX_WIRE_BYTES || !line.ends_with('\n') {
-            return Err("Oversized or incomplete MCP frame".into());
-        }
-        let response = match serde_json::from_str(&line) {
-            Ok(request) => mcp_response(request, &environment),
-            Err(_) => Some(
-                json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}),
-            ),
-        };
-        if let Some(response) = response {
-            writeln!(output, "{response}")
-                .and_then(|_| output.flush())
-                .map_err(|e| e.to_string())?;
-        }
-    }
+    loopback::mcp_stdio(MAX_WIRE_BYTES, |request| {
+        mcp_response(request, &environment)
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A session on a hub of its own, so tests share nothing.
+    fn session() -> Server {
+        Server::start_in(Hub::new().unwrap(), 1).unwrap()
+    }
 
     fn input() -> Value {
         json!({"source":"return () => visual.text('Hello');","title":"Hello","requestId":"test-request","id":"hello"})
@@ -857,7 +802,7 @@ mod tests {
                 crate::provider::Kind::Devin,
             ] {
                 assert_eq!(
-                    crate::provider::prepare_prompt(kind, &prompt, cwd, &[]).unwrap(),
+                    crate::provider::prepare_prompt(kind, &prompt, cwd, &[], &[]).unwrap(),
                     prompt,
                     "The local command must not expand a same-named skill or reach a provider as a raw slash command"
                 );
@@ -867,7 +812,7 @@ mod tests {
 
     #[test]
     fn scoped_publication_acknowledges_after_save_and_deduplicates() {
-        let server = Server::start(42).unwrap();
+        let server = session();
         let environment = server.environment(std::path::Path::new("/test/monocode-gpui"));
         let child_environment = environment.clone();
         let worker =
@@ -890,21 +835,44 @@ mod tests {
     }
 
     #[test]
+    fn a_publication_is_pending_from_its_arrival_until_the_turn_drains_it() {
+        let server = session();
+        let environment = server.environment(std::path::Path::new("/test/app"));
+        assert!(!pending(&environment), "nothing has been published");
+        assert!(!pending(&HashMap::new()), "no session, nothing to wait for");
+        let child = environment.clone();
+        let worker = std::thread::spawn(move || publish_with_environment(input(), &child));
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !pending(&environment) {
+            assert!(std::time::Instant::now() < deadline, "never became pending");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let drained = server.drain();
+        assert_eq!(drained.len(), 1);
+        assert!(!pending(&environment), "draining collects it");
+        drained[0].reply.send(Ok(json!({"id":"hello"}))).unwrap();
+        worker.join().unwrap().unwrap();
+    }
+
+    #[test]
     fn wrong_session_and_expired_capabilities_cannot_publish() {
-        let server = Server::start(7).unwrap();
+        // The hub outlives the turn, so its own checks are what refuse.
+        let hub = Hub::new().unwrap();
+        let server = Server::start_in(hub.clone(), 1).unwrap();
         let mut environment = server.environment(std::path::Path::new("/test/app"));
-        environment.insert(ENV_SESSION.into(), "8".into());
+        environment.insert(ENV_SESSION.into(), "2".into());
         assert!(publish_with_environment(input(), &environment).is_err());
         assert!(server.drain().is_empty());
-        environment.insert(ENV_SESSION.into(), "7".into());
+        environment.insert(ENV_SESSION.into(), "1".into());
         drop(server);
-        std::thread::sleep(Duration::from_millis(30));
-        assert!(publish_with_environment(input(), &environment).is_err());
+        let error = publish_with_environment(input(), &environment).unwrap_err();
+        assert!(error.contains("active session turn"), "{error}");
+        drop(hub);
     }
 
     #[test]
     fn publication_reports_persistence_failure() {
-        let server = Server::start(3).unwrap();
+        let server = session();
         let environment = server.environment(std::path::Path::new("/test/app"));
         let worker = std::thread::spawn(move || publish_with_environment(input(), &environment));
         let publication = server
@@ -920,10 +888,27 @@ mod tests {
     }
 
     #[test]
+    fn the_client_leaves_running_the_program_to_the_server() {
+        let mut runaway = input();
+        runaway["source"] = "while (true) {}".into();
+        let error = publish_with_environment(runaway.clone(), &HashMap::new()).unwrap_err();
+        assert!(error.contains("running MonoCode session"), "{error}");
+        let server = session();
+        let environment = server.environment(std::path::Path::new("/test/app"));
+        let error = publish_with_environment(runaway, &environment).unwrap_err();
+        assert!(error.contains("time budget"), "{error}");
+        assert!(server.drain().is_empty());
+        let mut untitled = input();
+        untitled["title"] = " ".into();
+        let error = publish_with_environment(untitled, &HashMap::new()).unwrap_err();
+        assert!(error.contains("title"), "{error}");
+    }
+
+    #[test]
     fn local_validation_and_mcp_notifications_need_no_capability() {
         assert!(check("return () => visual.text('Local');").is_ok());
         assert!(check("while (true) {}").is_err());
-        assert!(check(&" ".repeat(MAX_SOURCE_BYTES + 1)).is_err());
+        assert!(check(&" ".repeat(visual::MAX_SOURCE_BYTES + 1)).is_err());
         let environment = HashMap::new();
         assert!(
             mcp_response(json!({"method":"notifications/initialized"}), &environment).is_none()
@@ -975,7 +960,8 @@ mod tests {
 
     #[test]
     fn stable_session_configuration_rejects_old_in_flight_requests() {
-        let server = Server::start(83).unwrap();
+        let hub = Hub::new().unwrap();
+        let server = Server::start_in(hub.clone(), 1).unwrap();
         let environment = server.environment(std::path::Path::new("/test/app"));
         let child_environment = environment.clone();
         let worker =
@@ -985,7 +971,7 @@ mod tests {
             .recv_timeout(Duration::from_secs(3))
             .unwrap();
         drop(server);
-        let next = Server::start(83).unwrap();
+        let next = Server::start_in(hub, 1).unwrap();
         assert_eq!(
             environment,
             next.environment(std::path::Path::new("/test/app"))
@@ -997,7 +983,7 @@ mod tests {
 
     #[test]
     fn provider_configuration_forwards_capability_without_token_in_arguments() {
-        let server = Server::start(84).unwrap();
+        let server = session();
         let environment = server.environment(std::path::Path::new("/test/app"));
         let mut command = std::process::Command::new("provider");
         configure_codex(&mut command, &environment);

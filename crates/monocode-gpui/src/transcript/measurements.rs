@@ -1,5 +1,6 @@
 //! Retain unchanged text-row heights and share probes within each frame.
 use super::*;
+use monocode_core::transcript::Role as RowRole;
 
 #[derive(PartialEq)]
 struct LayoutStyle {
@@ -17,7 +18,7 @@ pub(super) struct Measurements {
     rows: HashMap<usize, Pixels>,
     /// Bubble widths by message start, with the content they were measured for.
     prompt_widths: HashMap<usize, (u64, Pixels)>,
-    retained: HashMap<(usize, usize), RetainedHeight>,
+    retained: HashMap<RowKey, RetainedHeight>,
     frame: u64,
     /// Advances on every frame that may have resized rows for reasons their
     /// own content doesn't show: anything but animation steps notified the
@@ -30,8 +31,13 @@ pub(super) struct Measurements {
 }
 struct RetainedHeight {
     height: Pixels,
-    row: UiRow,
+    /// The measured row's content.
+    stamp: u64,
     after_receipt: bool,
+    /// The rows around it, for a row whose spacing depends on them.
+    neighbors: Option<(u64, u64)>,
+    /// A Mermaid diagram, which is drawn again when diagrams finish rendering.
+    diagram: bool,
     frame: u64,
     /// The layout epoch it was measured in, for rows whose height also
     /// depends on transcript state; text rows depend on their content alone.
@@ -114,8 +120,8 @@ impl TranscriptView {
     /// continuation is on screen. Single-row prompts keep their natural layout.
     pub(super) fn split_prompt_width(&mut self, ix: usize, window: &Window) -> Option<Pixels> {
         let row = &self.rows[ix];
-        let message = &self.messages[row.message];
-        if !self.chat_layout || message.role != "user" || (row.first && row.last) {
+        let message = row.owner(&self.messages)?;
+        if !self.mode.is_chat_layout() || message.role != RowRole::User || (row.first && row.last) {
             return None;
         }
         let fingerprint = message.prompt_fingerprint;
@@ -157,12 +163,9 @@ impl TranscriptView {
         let generation = markdown::mermaid::generation(cx);
         if self.measurements.diagram_generation != generation {
             self.measurements.diagram_generation = generation;
-            self.measurements.retained.retain(|_, entry| {
-                !matches!(&entry.row.body, Body::Markdown(md) if matches!(md.part, markdown::Part::Mermaid { .. }))
-            });
+            self.measurements.retained.retain(|_, entry| !entry.diagram);
             for (ix, row) in self.rows.iter().enumerate() {
-                if matches!(&row.body, Body::Markdown(md) if matches!(md.part, markdown::Part::Mermaid { .. }))
-                {
+                if is_diagram(row) {
                     self.list.remeasure_items(ix..ix + 1);
                 }
             }
@@ -214,24 +217,34 @@ impl TranscriptView {
             return *height;
         }
         let key = self.rows[ix].key;
+        let stamp = self.rows[ix].stamp;
         let retention = retention(
             &self.rows[ix],
             &self.messages,
             &self.motions,
-            &self.windowed_phases,
+            &self.indexed.windowed_phases,
         );
         let stable = retention.is_some();
         let epoch = self.measurements.layout_epoch;
         let after_receipt = after_receipt(&self.rows, &self.messages, ix);
+        let neighbors = (retention == Some(Retention::Neighbors)).then(|| {
+            let stamp = |ix: Option<usize>| {
+                ix.and_then(|ix| self.rows.get(ix))
+                    .map_or(0, |row| row.stamp)
+            };
+            (stamp(ix.checked_sub(1)), stamp(Some(ix + 1)))
+        });
         if stable
             && let Some(retained) = self.measurements.retained.get_mut(&key)
-            && same_row(&retained.row, &self.rows[ix])
+            && retained.stamp == stamp
             && retained.after_receipt == after_receipt
+            && retained.neighbors == neighbors
             && retained.epoch.is_none_or(|at| at == epoch)
         {
             retained.frame = self.measurements.frame;
             let height = retained.height;
             self.measurements.rows.insert(ix, height);
+            #[cfg(feature = "dev")]
             if verify_heights() {
                 self.verify_height(ix, height, window, cx);
             }
@@ -249,7 +262,9 @@ impl TranscriptView {
             (Body::Reasoning, _) => "measure:reasoning",
             _ => "measure:other",
         };
+        self.measuring = true;
         let mut row = self.row(ix, window, cx);
+        self.measuring = false;
         let height = row
             .layout_as_root(
                 size(
@@ -277,10 +292,12 @@ impl TranscriptView {
                 key,
                 RetainedHeight {
                     height,
-                    row: self.rows[ix].clone(),
+                    stamp,
                     after_receipt,
+                    neighbors,
+                    diagram: is_diagram(&self.rows[ix]),
                     frame: self.measurements.frame,
-                    epoch: (retention == Some(Retention::Epoch)).then_some(epoch),
+                    epoch: (retention != Some(Retention::Content)).then_some(epoch),
                 },
             );
         }
@@ -295,20 +312,27 @@ enum Retention {
     Content,
     /// While its content is unchanged, within one layout epoch.
     Epoch,
+    /// Within one layout epoch, while its content and the rows next to it,
+    /// which set its spacing, are unchanged.
+    Neighbors,
+}
+
+fn is_diagram(row: &UiRow) -> bool {
+    matches!(&row.body, Body::Markdown(md) if matches!(md.part, markdown::Part::Mermaid { .. }))
 }
 
 /// How a row's measured height can be reused, if at all.
 fn retention(
     row: &UiRow,
     messages: &[Message],
-    motions: &HashMap<(usize, usize), Motion>,
+    motions: &HashMap<RowKey, DisclosureMotion>,
     windowed: &HashSet<usize>,
 ) -> Option<Retention> {
     // Attachments and moving rows resize without a source patch. Drafts and
     // queued messages have no message.
     if motions.contains_key(&row.key)
-        || messages
-            .get(row.message)
+        || row
+            .owner(messages)
             .is_none_or(|message| !message.attachments.is_empty())
     {
         return None;
@@ -326,12 +350,18 @@ fn retention(
         // patch, and every such change notifies the transcript.
         Body::Markdown(_) | Body::Tool { .. } | Body::Reasoning => Some(Retention::Epoch),
         Body::Phase { group, .. } if !windowed.contains(group) => Some(Retention::Epoch),
+        // A bubble, a work line and an action strip change height only with
+        // their text or state, and every such change notifies the transcript;
+        // entrances and hover fades move and dim them without resizing.
+        Body::Plain(_) | Body::WorkLine { .. } | Body::Actions { .. } => Some(Retention::Neighbors),
         _ => None,
     }
 }
 
-/// `same_layout`, extended to the rows `retention` keeps within an epoch.
-fn same_row(a: &UiRow, b: &UiRow) -> bool {
+/// Whether a rebuilt row would lay out as the row it replaces, as far as the
+/// row itself says: `same_layout`, extended to the other rows `retention`
+/// keeps and the rows that stand next to them.
+pub(super) fn same_content(a: &UiRow, b: &UiRow) -> bool {
     if same_layout(a, b) {
         return true;
     }
@@ -356,42 +386,63 @@ fn same_row(a: &UiRow, b: &UiRow) -> bool {
                     live: other_live,
                 },
             ) => {
-                call == other_call
+                (Arc::ptr_eq(call, other_call) || call.same_as(other_call))
                     && group == other_group
                     && tail == other_tail
                     && live == other_live
             }
-            (Body::Reasoning, Body::Reasoning) => true,
+            (Body::Reasoning, Body::Reasoning)
+            | (Body::MonoDivider, Body::MonoDivider)
+            | (Body::SavedDraft, Body::SavedDraft) => true,
             (
                 Body::Phase {
                     title,
                     group,
-                    icon,
+                    kind,
                     active,
                 },
                 Body::Phase {
                     title: other_title,
                     group: other_group,
-                    icon: other_icon,
+                    kind: other_kind,
                     active: other_active,
                 },
             ) => {
                 title == other_title
                     && group == other_group
-                    && icon == other_icon
+                    && kind == other_kind
                     && active == other_active
             }
+            (Body::Plain(text), Body::Plain(other)) => text == other,
+            (
+                Body::WorkLine { turn, expandable },
+                Body::WorkLine {
+                    turn: other_turn,
+                    expandable: other_expandable,
+                },
+            ) => turn == other_turn && expandable == other_expandable,
+            (
+                Body::Actions { turn, complete },
+                Body::Actions {
+                    turn: other_turn,
+                    complete: other_complete,
+                },
+            ) => turn == other_turn && complete == other_complete,
+            (Body::Pending(ix), Body::Pending(other)) => ix == other,
+            (Body::Launch(id), Body::Launch(other)) => id == other,
             _ => false,
         }
 }
 
 /// `MONOCODE_VERIFY_ROW_HEIGHTS=1` re-measures every reused row height and
 /// reports any that changed, to check that nothing resizes rows unnoticed.
+#[cfg(feature = "dev")]
 fn verify_heights() -> bool {
     static VERIFY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *VERIFY.get_or_init(|| std::env::var_os("MONOCODE_VERIFY_ROW_HEIGHTS").is_some())
 }
 
+#[cfg(feature = "dev")]
 impl TranscriptView {
     fn verify_height(
         &mut self,
@@ -421,8 +472,8 @@ impl TranscriptView {
 }
 
 pub(super) fn after_receipt(rows: &[UiRow], messages: &[Message], ix: usize) -> bool {
-    messages
-        .get(rows[ix].message)
+    rows[ix]
+        .owner(messages)
         .is_some_and(|message| message.under_line)
         || (ix > 0 && matches!(rows[ix - 1].body, Body::WorkLine { .. }))
 }
@@ -444,6 +495,7 @@ pub(super) fn same_layout(a: &UiRow, b: &UiRow) -> bool {
 mod tests {
     use super::*;
     use gpui::{Entity, Render, TestAppContext, WindowBounds, WindowOptions, point};
+    use monocode_core::tool::{ToolCall, ToolState};
     use std::{cell::RefCell, rc::Rc, time::Duration};
 
     type Probe = Box<dyn FnOnce(&mut TranscriptView, &mut Window, &mut Context<TranscriptView>)>;
@@ -483,6 +535,7 @@ mod tests {
             text: text.into(),
             first: true,
             sent_at: None,
+            action: None,
         }
     }
 
@@ -504,7 +557,7 @@ mod tests {
                     let transcript = cx.new(|cx| {
                         let mut view = TranscriptView::new();
                         if mono {
-                            view.mono_mode("cat", 0xe86b5f, "MonoCat");
+                            view.mono_mode("cat", 0xe86b5f, "MonoCat", cards::stub());
                         }
                         view.visible = false;
                         view.streaming = true;
@@ -661,26 +714,26 @@ mod tests {
         probe(window, cx, |view, window, cx| {
             view.visible = false;
             let mut transcript = monocode_core::transcript::Transcript::default();
-            transcript.begin("user");
+            transcript.begin(RowRole::User);
             transcript.append(&"An earlier prompt\n".repeat(13));
-            transcript.begin("assistant");
+            transcript.begin(RowRole::Assistant);
             transcript.append("An earlier answer");
-            let prompt = transcript.begin("user");
+            let prompt = transcript.begin(RowRole::User);
             transcript.append(&format!(
                 "A wide prompt line for measurement\n{}",
                 "x\n".repeat(512)
             ));
-            let assistant = transcript.begin("assistant");
+            let assistant = transcript.begin(RowRole::Assistant);
             transcript.append("Answer");
-            view.expanded_prompts.insert(0);
-            view.expanded_prompts.insert(prompt);
+            view.indexed.expanded_prompts.insert(0);
+            view.indexed.expanded_prompts.insert(prompt);
             view.patch(0, transcript.rows, cx);
             view.begin_measurements(window, cx);
             let prefix_width = view.split_prompt_width(0, window).unwrap();
             let tail = view
                 .rows
                 .iter()
-                .position(|row| view.messages[row.message].start == prompt && row.last)
+                .position(|row| view.messages[row.message.unwrap()].start == prompt && row.last)
                 .unwrap();
             let width = view.split_prompt_width(tail, window).unwrap();
             let fresh = view.measurements.fresh_prompt_widths;
@@ -724,7 +777,7 @@ mod tests {
     fn prompt_tail(view: &TranscriptView, prompt: usize) -> usize {
         view.rows
             .iter()
-            .position(|row| view.messages[row.message].start == prompt && row.last)
+            .position(|row| view.messages[row.message.unwrap()].start == prompt && row.last)
             .unwrap()
     }
 
@@ -734,17 +787,17 @@ mod tests {
     ) {
         let window = fixture(cx, true);
         probe(window, cx, |view, window, cx| {
-            assert!(view.mono && view.chat_layout);
+            assert!(view.mode.is_mono() && view.mode.is_chat_layout());
             view.visible = false;
             let mut transcript = monocode_core::transcript::Transcript::default();
-            let prompt = transcript.begin("user");
+            let prompt = transcript.begin(RowRole::User);
             transcript.append(&format!(
                 "A wide prompt line for measurement\n{}",
                 "x\n".repeat(64)
             ));
-            let assistant = transcript.begin("assistant");
+            let assistant = transcript.begin(RowRole::Assistant);
             transcript.append("Answer");
-            view.expanded_prompts.insert(prompt);
+            view.indexed.expanded_prompts.insert(prompt);
             view.patch(0, transcript.rows, cx);
             view.begin_measurements(window, cx);
             let width = view
@@ -770,17 +823,18 @@ mod tests {
             }
             // The manifest after a prompt changes its attachments, not its text.
             let manifest = Row {
-                role: monocode_core::transcript::attachments::ROLE.into(),
+                role: RowRole::Attachments,
                 text: monocode_core::transcript::attachments::from_paths(&[
                     std::path::PathBuf::from("/tmp/notes.txt"),
                 ])
                 .to_string(),
                 first: true,
                 sent_at: None,
+                action: None,
             };
             view.patch(assistant, vec![manifest, row("assistant", "Answer")], cx);
             assert!(
-                !view.messages[view.rows[prompt_tail(view, prompt)].message]
+                !view.messages[view.rows[prompt_tail(view, prompt)].message.unwrap()]
                     .attachments
                     .is_empty()
             );
@@ -794,15 +848,62 @@ mod tests {
     }
 
     #[gpui::test]
+    fn measuring_rows_nobody_sees_leaves_nothing_behind(cx: &mut TestAppContext) {
+        use monocode_core::tool::{ToolCall, ToolState};
+        let window = chat(cx);
+        probe(window, cx, |view, window, cx| {
+            let call = ToolCall {
+                id: "0".into(),
+                name: "Bash".into(),
+                input: r#"{"command":"rg needle src"}"#.into(),
+                output: Default::default(),
+                state: ToolState::Running,
+                panel: None,
+                display: None,
+            };
+            view.patch(
+                0,
+                vec![
+                    row("user", "Search"),
+                    row("tool", &serde_json::to_string(&call).unwrap()),
+                    row("assistant", "Found it:\n\n```rust\nfn needle() {}\n```\n"),
+                ],
+                cx,
+            );
+            view.begin_measurements(window, cx);
+            let asked = view.fence_highlights.asked();
+            let (rendered, phases, works) = (
+                view.rendered,
+                view.indexed.phase_tiles.len(),
+                view.indexed.work_tiles.len(),
+            );
+            for ix in 0..view.rows.len() {
+                view.measure_row_height(ix, window, cx);
+            }
+            assert!(view.measurements.fresh > 0, "the rows were measured");
+            assert_eq!(view.rendered, rendered, "nothing was presented");
+            assert_eq!(view.fence_highlights.asked(), asked, "no code was colored");
+            assert_eq!(
+                (
+                    view.indexed.phase_tiles.len(),
+                    view.indexed.work_tiles.len()
+                ),
+                (phases, works),
+                "no tile outlives the measuring"
+            );
+        });
+    }
+
+    #[gpui::test]
     fn prompt_widths_survive_viewport_resizes(cx: &mut TestAppContext) {
         let window = chat(cx);
         let (prompt, width, viewport, fresh) = probe(window, cx, |view, window, cx| {
             let mut transcript = monocode_core::transcript::Transcript::default();
-            let prompt = transcript.begin("user");
+            let prompt = transcript.begin(RowRole::User);
             transcript.append(&format!("A wide prompt line\n{}", "x\n".repeat(24)));
-            transcript.begin("assistant");
+            transcript.begin(RowRole::Assistant);
             transcript.append("Answer");
-            view.expanded_prompts.insert(prompt);
+            view.indexed.expanded_prompts.insert(prompt);
             view.patch(0, transcript.rows, cx);
             view.begin_measurements(window, cx);
             let width = view
@@ -913,7 +1014,7 @@ mod tests {
             let full = view.measure_row_height(ix, window, cx);
             let now = Instant::now();
             view.motions
-                .insert(view.rows[ix].key, Motion::new(true, false, now));
+                .insert(view.rows[ix].key, DisclosureMotion::new(true, false, now));
             view.frame_now = now + Duration::from_millis(30);
             view.begin_measurements(window, cx);
             let opening = view.measure_row_height(ix, window, cx);
@@ -952,7 +1053,7 @@ mod tests {
             assert!(long > short);
             view.motions.insert(
                 view.rows[indices[0]].key,
-                Motion::new(false, false, Instant::now() - Duration::from_secs(2)),
+                DisclosureMotion::new(false, false, Instant::now() - Duration::from_secs(2)),
             );
             view.animate_frame(cx);
             view.begin_measurements(window, cx);
@@ -993,9 +1094,178 @@ mod tests {
                 "the stable prefix must not be laid out again"
             );
             assert!(
-                view.reveals.is_empty(),
+                view.indexed.reveals.is_empty(),
                 "unanimated history must not retain reveal text or word timings"
             );
+        });
+    }
+    fn tool(id: &str, output: &str) -> Row {
+        let mut call = ToolCall::new(id, "Bash");
+        call.input = format!(r#"{{"command":"rg {id} src"}}"#);
+        call.output = output.into();
+        call.state = ToolState::Completed;
+        row("tool", &serde_json::to_string(&call).unwrap())
+    }
+
+    fn settled_turn(window: gpui::WindowHandle<Fixture>, cx: &mut TestAppContext) {
+        window
+            .update(cx, |fixture, _, cx| {
+                fixture.transcript.update(cx, |view, cx| {
+                    view.patch(
+                        1,
+                        vec![
+                            tool("first", "one"),
+                            tool("second", "two"),
+                            row("assistant", "The answer after the work."),
+                        ],
+                        cx,
+                    );
+                    view.streaming(false, cx);
+                    view.motions.clear();
+                })
+            })
+            .unwrap();
+        render(window, cx);
+        render(window, cx);
+    }
+
+    #[gpui::test]
+    fn paint_only_frames_measure_no_settled_row_again(cx: &mut TestAppContext) {
+        let window = chat(cx);
+        settled_turn(window, cx);
+        let transcript = window
+            .update(cx, |fixture, _, _| fixture.transcript.clone())
+            .unwrap();
+        let (passes, fresh) = transcript.update(cx, |view, _| {
+            assert!(view.list.is_following_tail());
+            for kind in ["prompt", "work line", "actions"] {
+                assert!(
+                    view.rows.iter().any(|row| match (&row.body, kind) {
+                        (Body::Plain(_), "prompt") => true,
+                        (Body::WorkLine { .. }, "work line") => true,
+                        (Body::Actions { complete, .. }, "actions") => *complete,
+                        _ => false,
+                    }),
+                    "the followed tail holds a {kind} row"
+                );
+            }
+            (view.render_passes, view.measurements.fresh)
+        });
+        // The shimmer, the working clock and word fades repaint without
+        // notifying; following measures the tail on each of those frames.
+        for _ in 0..3 {
+            window
+                .update(cx, |fixture, _, cx| {
+                    fixture.transcript.update(cx, |_, cx| cx.notify_paint())
+                })
+                .unwrap();
+            cx.run_until_parked();
+        }
+        transcript.update(cx, |view, _| {
+            assert_eq!(view.render_passes, passes + 3, "each repaint drew a frame");
+            assert_eq!(
+                view.measurements.fresh, fresh,
+                "no row of the settled tail was rendered to be measured"
+            );
+        });
+        // A state change may resize rows, so its frame measures them again.
+        window
+            .update(cx, |fixture, _, cx| {
+                fixture.transcript.update(cx, |_, cx| cx.notify())
+            })
+            .unwrap();
+        cx.run_until_parked();
+        transcript.update(cx, |view, _| assert!(view.measurements.fresh > fresh));
+    }
+
+    #[gpui::test]
+    fn hovering_a_reply_or_its_actions_measures_no_row_again(cx: &mut TestAppContext) {
+        let window = fixture(cx, true);
+        settled_turn(window, cx);
+        let transcript = window
+            .update(cx, |fixture, _, _| fixture.transcript.clone())
+            .unwrap();
+        let (passes, fresh) =
+            transcript.update(cx, |view, _| (view.render_passes, view.measurements.fresh));
+        let actions = transcript.update(cx, |view, _| {
+            view.rows
+                .iter()
+                .position(|row| matches!(row.body, Body::Actions { .. }))
+                .unwrap()
+        });
+        transcript.update(cx, |view, cx| {
+            let key = view.rows[actions].key;
+            view.mono_hover(false, actions, 1, key, true, cx);
+        });
+        cx.run_until_parked();
+        transcript.update(cx, |view, cx| view.action_hover(1, "copy", true, cx));
+        cx.run_until_parked();
+        transcript.update(cx, |view, _| {
+            assert_eq!(view.hovered_turn.map(|(turn, _)| turn), Some(1));
+            assert!(view.render_passes > passes, "the hover drew");
+            assert_eq!(view.measurements.fresh, fresh);
+        });
+    }
+
+    #[gpui::test]
+    fn a_row_spaced_by_its_neighbors_is_measured_again_when_one_changes(cx: &mut TestAppContext) {
+        let window = chat(cx);
+        settled_turn(window, cx);
+        probe(window, cx, |view, window, cx| {
+            let actions = view
+                .rows
+                .iter()
+                .position(|row| matches!(row.body, Body::Actions { .. }))
+                .unwrap();
+            let height = view.measure_row_height(actions, window, cx);
+            let before = view.measurements.fresh;
+            view.measurements.rows_changed();
+            assert_eq!(view.measure_row_height(actions, window, cx), height);
+            assert_eq!(view.measurements.fresh, before);
+
+            view.row_stamp += 1;
+            view.rows[actions - 1].stamp = view.row_stamp;
+            view.measurements.rows_changed();
+            view.measure_row_height(actions, window, cx);
+            assert_eq!(view.measurements.fresh, before + 1);
+        });
+    }
+
+    #[gpui::test]
+    fn an_unchanged_tool_row_keeps_its_stamp_and_height_through_a_rebuild(cx: &mut TestAppContext) {
+        let window = chat(cx);
+        settled_turn(window, cx);
+        probe(window, cx, |view, window, cx| {
+            view.indexed.phases.insert(1, true);
+            view.indexed.work_folds.insert(1, true);
+            view.rebuild_rows(0, cx);
+            view.motions.clear();
+            let tools = |view: &TranscriptView| -> Vec<(usize, u64)> {
+                view.rows
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, row)| matches!(row.body, Body::Tool { .. }))
+                    .map(|(ix, row)| (ix, row.stamp))
+                    .collect()
+            };
+            let shown = tools(view);
+            assert_eq!(shown.len(), 2);
+            for &(ix, _) in &shown {
+                view.measure_row_height(ix, window, cx);
+            }
+            let before = view.measurements.fresh;
+
+            // The second tool's output grows; the first is decoded again
+            // from the same source and is the same row.
+            view.patch(2, vec![tool("second", "two\nthree\nfour")], cx);
+            view.motions.clear();
+            let rebuilt = tools(view);
+            assert_eq!(rebuilt[0].1, shown[0].1);
+            assert_ne!(rebuilt[1].1, shown[1].1);
+            view.measure_row_height(rebuilt[0].0, window, cx);
+            assert_eq!(view.measurements.fresh, before);
+            view.measure_row_height(rebuilt[1].0, window, cx);
+            assert_eq!(view.measurements.fresh, before + 1);
         });
     }
 }

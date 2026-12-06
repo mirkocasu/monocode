@@ -1,5 +1,6 @@
-use super::*;
+use super::{app_views::SurfaceTab, *};
 use crate::search::{Event, SearchView, Sources};
+use gpui::Focusable;
 use monocode_core::search::Target;
 
 pub(super) struct Open {
@@ -37,7 +38,7 @@ impl Shell {
                 .child(crate::modal::scrim("app-search-scrim"))
                 .child(
                     popover("app-search-modal", anchor)
-                        .modal_surface(self.workspace.boxy_layout())
+                        .modal_surface(self.layout_mode().squared())
                         .width(width)
                         .gap(0.)
                         .priority(80)
@@ -62,103 +63,20 @@ impl Shell {
         width: f32,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
-        let active = self.app_search.is_some();
-        let close = active || width >= TAB_CLOSE_MIN_WIDTH;
-        div()
-            .id("search-title-tab")
-            .debug_selector(|| "search-title-tab".into())
-            .group("search-title-tab")
-            .role(Role::Tab)
-            .aria_label("Search")
-            .aria_selected(active)
-            .cursor_pointer()
-            .w(px(width))
-            .h(px(TITLE_BAR_HEIGHT))
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .relative()
-            .child(
-                title_tab_plate(active, false)
-                    .text_color(content(if active { 1. } else { 0.5 }))
-                    .w_full()
-                    .min_w_0()
-                    .when(close && width >= TAB_CLOSE_MIN_WIDTH, |d| d.pr_7())
-                    .when(width < NARROW_TAB, |d| {
-                        d.px(px(((width - TAB_TILE.w) / 2.).max(0.)))
-                    })
-                    .gap(px(TAB_TILE_GAP))
-                    .group_hover("search-title-tab", |s| {
-                        s.text_color(content(1.)).bg(title_tab_fill(active, true))
-                    })
-                    .child(mark_tile(
-                        &TAB_TILE,
-                        Face::Neutral,
-                        icon("search", 14.).text_color(crate::tab_tile::tile_ink()),
-                    ))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex_1()
-                            .truncate()
-                            .text_size(px(TITLE_TAB_TEXT_SIZE))
-                            .child("Search"),
-                    ),
-            )
-            .when(close, |d| {
-                d.child(
-                    div()
-                        .id("close-search-tab")
-                        .debug_selector(|| "close-search-tab".into())
-                        .role(Role::Button)
-                        .aria_label("Close Search")
-                        .absolute()
-                        .right_1()
-                        .top(px(10.))
-                        .size(px(20.))
-                        .rounded_sm()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .opacity(0.)
-                        .group_hover("search-title-tab", |s| s.opacity(1.))
-                        .hover(|s| s.bg(content(0.1)))
-                        .child(icon("close", 12.))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.close_search_tab(window, cx);
-                        })),
-                )
-            })
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, event, _, cx| this.start_tab_drag(TitleTab::Search, event, cx)),
-            )
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                    this.open_menu(
-                        MenuTarget::SearchTab,
-                        Anchor::Point(event.position),
-                        window,
-                        cx,
-                    )
-                }),
-            )
-            .on_mouse_up(
-                MouseButton::Middle,
-                cx.listener(|this, _, window, cx| {
-                    cx.stop_propagation();
-                    this.close_search_tab(window, cx);
-                }),
-            )
-            .on_click(cx.listener(|this, _, window, cx| {
-                if std::mem::take(&mut this.skip_tab_click) {
-                    return;
-                }
-                this.open_app_search(window, cx);
-            }))
+        self.surface_title_tab(
+            SurfaceTab {
+                tab: TitleTab::Search,
+                menu: MenuTarget::SearchTab,
+                label: "Search",
+                icon: "search",
+                id: "search-title-tab".into(),
+                group: "search-title-tab",
+                close_id: "close-search-tab".into(),
+                active: self.app_search.is_some(),
+            },
+            width,
+            cx,
+        )
     }
     pub(super) fn close_app_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(search) = self.app_search.take() {
@@ -172,7 +90,8 @@ impl Shell {
             if let Some(tab) = self.active_title_tab(cx) {
                 self.remember_title_tab(tab);
             }
-            self.persist(cx);
+            self.sync_right_panel(cx);
+            self.save(cx);
             self.invalidate_chrome(cx);
             cx.notify();
         }
@@ -202,8 +121,8 @@ impl Shell {
         let restore = window.focused(cx);
         let conversations = self
             .sessions
-            .values()
-            .cloned()
+            .live_views()
+            .map(|(_, v)| v.clone())
             .chain(
                 self.monos
                     .as_ref()
@@ -214,30 +133,33 @@ impl Shell {
         let mut summaries: HashMap<_, _> = self
             .order
             .iter()
-            .map(|&id| (id, self.session_metadata(id, cx).summary.clone()))
+            .filter_map(|&id| {
+                self.session_metadata(id, cx)
+                    .map(|m| (id, m.summary.clone()))
+            })
             .collect();
         summaries.extend(
             conversations
                 .iter()
-                .map(|s| (s.read(cx).summary.id, s.read(cx).summary.clone())),
+                .map(|s| (s.read(cx).summary().id, s.read(cx).summary().clone())),
         );
         let summaries = summaries.into_values().collect();
         let live = conversations
             .iter()
             // A paged Mono's saved search covers turns not loaded yet.
             .filter(|s| {
-                s.read(cx).history_loaded() && s.read(cx).transcript.read(cx).history_complete()
+                s.read(cx).history_loaded() && s.read(cx).transcript().read(cx).history_complete()
             })
             .map(|s| {
                 (
-                    s.read(cx).summary.id,
-                    Arc::new(s.read(cx).transcript.read(cx).history_rows().to_vec()),
+                    s.read(cx).summary().id,
+                    s.read(cx).transcript().read(cx).history_snapshot(),
                 )
             })
             .collect();
         let cwd = self.working_copy().to_owned();
         let store = self.store.clone();
-        let projects = self.workspace.projects.clone();
+        let projects = self.workspace.projects().to_vec();
         let recent = self
             .workspace
             .recent_files
@@ -253,11 +175,12 @@ impl Shell {
                     live,
                     projects,
                     recent,
-                    classic: self.workspace.boxy_layout(),
+                    classic: self.layout_mode().squared(),
                     panel,
                     logos: self
-                        .workspace
-                        .project_appearance
+                        .appearances
+                        .read(cx)
+                        .all()
                         .iter()
                         .filter_map(|(path, a)| a.logo.clone().map(|logo| (path.clone(), logo)))
                         .collect(),
@@ -320,7 +243,8 @@ impl Shell {
         self.remember_title_tab(TitleTab::Search);
         self.reveal_active_tab(cx);
         self.update_chat_visibility(cx);
-        self.persist(cx);
+        self.sync_right_panel(cx);
+        self.save(cx);
         self.invalidate_chrome(cx);
         cx.notify();
     }
@@ -350,9 +274,7 @@ impl Shell {
         let revision = self.navigation_revision;
         let work = cx.background_executor().spawn(async move {
             locked(&store)?
-                .sessions()?
-                .into_iter()
-                .find(|s| s.id == id)
+                .session(id)?
                 .ok_or_else(|| "Conversation no longer exists".to_owned())
         });
         cx.spawn(async move |this, cx| {
@@ -365,8 +287,10 @@ impl Shell {
                     Ok(summary) => {
                         this.add(summary, cx);
                         this.open(id, window, cx);
-                        if let Some((row, query)) = jump {
-                            this.sessions[&id].update(cx, |v, cx| v.reveal_search(row, query, cx));
+                        if let Some((row, query)) = jump
+                            && let Some(view) = this.sessions.view(id).cloned()
+                        {
+                            view.update(cx, |v, cx| v.reveal_search(row, query, cx));
                         }
                     }
                     Err(error) => {
@@ -379,40 +303,39 @@ impl Shell {
         .detach();
     }
     pub(super) fn sync_mono_search(&mut self, cx: &mut Context<Self>) {
-        let Some(search) = &self.app_search else {
+        if self.app_search.is_none() {
             return;
-        };
+        }
         let views = self
             .monos
             .as_ref()
             .map(|m| m.read(cx).search_conversations())
             .unwrap_or_default();
-        for view in views {
-            let transcript = view.read(cx).transcript.read(cx);
-            if !transcript.history_complete() {
-                continue;
-            }
-            let rows = Arc::new(transcript.history_rows().to_vec());
-            let summary = view.read(cx).summary.clone();
-            search
-                .view
-                .update(cx, |v, cx| v.update_session(summary, rows, cx));
+        for view in &views {
+            self.sync_search_view(view, cx);
         }
     }
     pub(super) fn sync_search_session(&mut self, id: i64, cx: &mut Context<Self>) {
+        if let Some(view) = self.sessions.view(id).cloned() {
+            self.sync_search_view(&view, cx);
+        }
+    }
+    /// Gives an open search the session's loaded history.
+    pub(super) fn sync_search_view(&mut self, view: &Entity<Conversation>, cx: &mut Context<Self>) {
         let Some(search) = &self.app_search else {
             return;
         };
-        let Some(session) = self.sessions.get(&id) else {
-            return;
-        };
-        let session = session.read(cx);
-        let transcript = session.transcript.read(cx);
+        #[cfg(test)]
+        {
+            self.probe.search_syncs += 1;
+        }
+        let session = view.read(cx);
+        let transcript = session.transcript().read(cx);
         if !transcript.history_complete() {
             return;
         }
-        let summary = session.summary.clone();
-        let rows = Arc::new(transcript.history_rows().to_vec());
+        let summary = session.summary().clone();
+        let rows = transcript.history_snapshot();
         search
             .view
             .update(cx, |v, cx| v.update_session(summary, rows, cx));
@@ -422,6 +345,7 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::input;
     use gpui::TestAppContext;
     #[gpui::test]
     fn app_search_restores_draft_and_opens_cross_project_result(cx: &mut TestAppContext) {
@@ -434,12 +358,13 @@ mod tests {
         window
             .update(cx, |shell, w, cx| {
                 shell.open(b, w, cx);
-                let input = shell.sessions[&b].read(cx).input.clone();
+                let input = shell.sessions[&b].read(cx).input().clone();
                 input.update(cx, |i, cx| i.set_text("preserve this draft".into(), cx));
                 w.focus(&input.focus_handle(cx), cx);
-                shell.sessions[&a]
-                    .update(cx, |v, _| v.summary.title = "Needle conversation".into());
-                shell.focus_search(w, cx);
+                shell.sessions[&a].update(cx, |v, _| {
+                    v.summary_mut().title = "Needle conversation".into()
+                });
+                shell.open_app_search(w, cx);
             })
             .unwrap();
         cx.run_until_parked();
@@ -455,10 +380,10 @@ mod tests {
         window
             .update(cx, |shell, w, cx| {
                 assert!(shell.app_search.is_none());
-                let input = &shell.sessions[&b].read(cx).input;
-                assert_eq!(input.read(cx).content, "preserve this draft");
+                let input = &shell.sessions[&b].read(cx).input();
+                assert_eq!(input.read(cx).text(), "preserve this draft");
                 assert!(input.focus_handle(cx).is_focused(w));
-                shell.focus_search(w, cx);
+                shell.open_app_search(w, cx);
             })
             .unwrap();
         cx.run_until_parked();
@@ -472,8 +397,41 @@ mod tests {
                 assert_eq!(shell.workspace.active, Some(a));
                 assert_eq!(shell.workspace.project, "/work/another-project");
                 assert_eq!(
-                    shell.sessions[&b].read(cx).input.read(cx).content,
+                    shell.sessions[&b].read(cx).input().read(cx).text(),
                     "preserve this draft"
+                );
+            })
+            .unwrap();
+    }
+    #[gpui::test]
+    fn search_shares_loaded_transcripts_instead_of_copying_them(cx: &mut TestAppContext) {
+        let (window, a, b) = crate::shell::tests::window(cx);
+        window
+            .update(cx, |shell, w, cx| {
+                shell.open(a, w, cx);
+                shell.open(b, w, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, w, cx| {
+                let transcript = shell.sessions[&a].read(cx).transcript().clone();
+                assert!(!transcript.read(cx).history_rows().is_empty());
+                // The transcript and the copy in hand.
+                assert_eq!(
+                    Arc::strong_count(&transcript.read(cx).history_snapshot()),
+                    2
+                );
+                shell.open_app_search(w, cx);
+                assert_eq!(
+                    Arc::strong_count(&transcript.read(cx).history_snapshot()),
+                    3,
+                    "search holds the transcript's rows, not a copy of them"
+                );
+                shell.sync_search_session(a, cx);
+                assert_eq!(
+                    Arc::strong_count(&transcript.read(cx).history_snapshot()),
+                    3
                 );
             })
             .unwrap();
@@ -520,7 +478,7 @@ mod tests {
         assert_eq!(search.size.width, px(SELECTED_TAB_MIN_WIDTH));
         window
             .update(visual, |shell, w, cx| {
-                assert_eq!(shell.tab_scroll.max_offset().x, px(0.));
+                assert_eq!(shell.tabs.scroll().max_offset().x, px(0.));
                 shell.cycle(-1, w, cx);
                 assert!(shell.app_search.is_none());
                 assert!(matches!(
@@ -535,7 +493,7 @@ mod tests {
                 assert_eq!(shell.visible_tabs(cx), vec![TitleTab::Search]);
                 assert!(shell.app_search.is_some());
                 shell.close_search_tab(w, cx);
-                assert!(!shell.workspace.title_order.contains(&TitleTab::Search));
+                assert!(!shell.workspace.title_order().contains(&TitleTab::Search));
                 assert!(shell.app_search.is_none() && shell.saved_search.is_none());
             })
             .unwrap();
@@ -570,7 +528,7 @@ mod tests {
             .update(visual, |shell, _, cx| {
                 assert!(!shell.search_page());
                 assert_eq!(shell.visible_tabs(cx), tabs);
-                assert!(!shell.workspace.title_order.contains(&TitleTab::Search));
+                assert!(!shell.workspace.title_order().contains(&TitleTab::Search));
                 assert_eq!(shell.active_title_tab(cx), Some(TitleTab::Session(active)));
             })
             .unwrap();
@@ -587,5 +545,60 @@ mod tests {
                 assert_eq!(shell.active_title_tab(cx), Some(TitleTab::Search));
             })
             .unwrap();
+    }
+
+    #[gpui::test]
+    fn a_mono_rename_leaves_the_open_search_alone_but_a_roster_change_resyncs_it(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, _, _) = crate::shell::tests::window(cx);
+        let manager = window
+            .update(cx, |shell, w, cx| {
+                let manager = shell.mono_manager();
+                manager.update(cx, |m, cx| m.create(Vec::new(), w, cx));
+                manager
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, w, cx| shell.open_app_search(w, cx))
+            .unwrap();
+        cx.run_until_parked();
+        let syncs = |cx: &mut TestAppContext| {
+            window
+                .read_with(cx, |shell, _| shell.probe.search_syncs)
+                .unwrap()
+        };
+        let before = syncs(cx);
+        manager.update(cx, |_, cx| cx.emit(crate::monos::Changed::Label));
+        cx.run_until_parked();
+        assert_eq!(syncs(cx), before);
+        manager.update(cx, |_, cx| cx.emit(crate::monos::Changed::Roster));
+        cx.run_until_parked();
+        assert!(syncs(cx) > before);
+    }
+
+    #[gpui::test]
+    fn a_mono_chat_change_gives_search_only_that_chat(cx: &mut TestAppContext) {
+        let (window, a, _) = crate::shell::tests::window(cx);
+        let before = window
+            .update(cx, |shell, w, cx| {
+                shell.open_app_search(w, cx);
+                shell.probe.search_syncs
+            })
+            .unwrap();
+        window
+            .update(cx, |shell, _, cx| {
+                let chat = shell.sessions[&a].clone();
+                shell
+                    .mono_manager()
+                    .update(cx, |_, cx| cx.emit(crate::monos::Changed::Chat(chat)));
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let after = window
+            .read_with(cx, |shell, _| shell.probe.search_syncs)
+            .unwrap();
+        assert_eq!(after, before + 1);
     }
 }

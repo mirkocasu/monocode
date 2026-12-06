@@ -5,8 +5,9 @@
 //! then Codex (or the first allowed provider). A step is skipped when its
 //! provider is hidden. Hidden providers are ignored for remote projects, as
 //! the model picker ignores them there.
-use super::*;
+use super::Shell;
 use crate::settings::Preferences;
+use monocode_core::provider::Kind;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct NewChatChoice {
@@ -34,9 +35,18 @@ fn default_model(prefs: &Preferences, cwd: &str, kind: Kind) -> Option<String> {
         .cloned()
 }
 
+/// Providers left out for `cwd`. Remote projects list them all.
+pub(super) fn hidden_providers(prefs: &Preferences, cwd: &str) -> Vec<String> {
+    if monocode_core::util::paths::parse_remote_path(cwd).is_some() {
+        return Vec::new();
+    }
+    prefs.hidden_for(cwd)
+}
+
 fn allowed(prefs: &Preferences, cwd: &str, kind: Kind) -> bool {
-    monocode_core::remote::parse_remote_path(cwd).is_some()
-        || !prefs.hidden_for(cwd).iter().any(|id| id == kind.id())
+    !hidden_providers(prefs, cwd)
+        .iter()
+        .any(|id| id == kind.id())
 }
 
 pub(crate) fn resolve(prefs: &Preferences, cwd: &str) -> NewChatChoice {

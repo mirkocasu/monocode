@@ -1,11 +1,8 @@
-//! Opening a project folder in an installed code editor, ported from
-//! src-tauri/src/external_editor.rs.
+//! Opening a project folder in an installed code editor.
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-#[cfg(target_os = "macos")]
-use crate::scm::shell::dirs_home;
-use crate::scm::shell::{apply_gui_env, expand_home, resolve_gui_binary};
+use crate::util::env::{apply_gui_env, expand_home, resolve_gui_binary};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExternalEditor {
@@ -135,7 +132,7 @@ fn definition(id: &str) -> Option<&'static EditorDefinition> {
 
 #[cfg(target_os = "macos")]
 fn installed_mac_app(editor: &EditorDefinition) -> Option<PathBuf> {
-    let user_applications = dirs_home().map(|home| PathBuf::from(home).join("Applications"));
+    let user_applications = crate::util::env::home().map(|home| home.join("Applications"));
     editor.mac_apps.iter().find_map(|name| {
         user_applications
             .as_ref()
@@ -178,9 +175,9 @@ fn resolve_editor(editor: &EditorDefinition) -> Option<EditorLauncher> {
         .map(EditorLauncher::Command)
 }
 
-/// Editors found on this machine. Blocking: the first call may read the
-/// login shell's PATH, so callers run it on a background executor.
-pub fn installed() -> Vec<ExternalEditor> {
+/// Editors found on this machine. The first call may wait for the login
+/// shell's PATH.
+pub fn installed_blocking() -> Vec<ExternalEditor> {
     EDITORS
         .iter()
         .filter(|editor| resolve_editor(editor).is_some())
@@ -191,8 +188,8 @@ pub fn installed() -> Vec<ExternalEditor> {
         .collect()
 }
 
-/// Opens the folder `cwd` in the editor `editor_id`. Blocking, like [`installed`].
-pub fn open(editor_id: &str, cwd: &str) -> Result<(), String> {
+/// Opens the folder `cwd` in the editor `editor_id`.
+pub fn open_blocking(editor_id: &str, cwd: &str) -> Result<(), String> {
     let editor = definition(editor_id).ok_or_else(|| "Unknown external editor.".to_string())?;
     let cwd = expand_home(Path::new(cwd));
     if !cwd.is_dir() {
@@ -255,7 +252,7 @@ mod tests {
 
     #[test]
     fn unknown_editor_is_rejected_before_launch() {
-        let error = open("not-an-editor", ".").unwrap_err();
+        let error = open_blocking("not-an-editor", ".").unwrap_err();
         assert_eq!(error, "Unknown external editor.");
     }
 }

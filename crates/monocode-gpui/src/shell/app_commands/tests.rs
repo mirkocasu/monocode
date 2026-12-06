@@ -1,4 +1,9 @@
 use super::*;
+use crate::{
+    shell::Shell,
+    store::{Database, locked},
+};
+use gpui::prelude::*;
 use gpui::{TestAppContext, WindowHandle};
 use monocode_core::store::Store;
 use std::sync::mpsc;
@@ -73,15 +78,15 @@ fn submitted_operator_access_survives_the_composer_reset(cx: &mut TestAppContext
         .update(cx, |shell, _, cx| {
             shell.sessions[&caller].update(cx, |view, cx| {
                 // Save the turn, then fail without starting a real provider.
-                view.summary.provider = "fixture".into();
+                view.summary_mut().provider = "fixture".into();
                 view.quick_submit(
                     "/operator Start a test session".into(),
                     Settings::default(),
                     cx,
                 );
-                assert!(view.busy);
-                assert!(!view.settings.operator);
-                assert!(view.settings.operator_enabled);
+                assert!(view.is_busy());
+                assert!(!view.settings().operator);
+                assert!(view.settings().operator_enabled);
             });
             let (reply, _) = mpsc::channel();
             shell
@@ -111,8 +116,8 @@ fn submitted_operator_access_survives_the_composer_reset(cx: &mut TestAppContext
             assert!(saved.operator_enabled);
             shell.sessions[&caller].update(cx, |view, cx| {
                 view.quick_submit("List my sessions".into(), saved, cx);
-                assert!(!view.settings.operator);
-                assert!(view.settings.operator_enabled);
+                assert!(!view.settings().operator);
+                assert!(view.settings().operator_enabled);
             });
         })
         .unwrap();
@@ -126,7 +131,7 @@ fn submitted_operator_access_survives_the_composer_reset(cx: &mut TestAppContext
     );
     window
         .update(cx, |shell, _, cx| {
-            assert!(!shell.sessions[&child].read(cx).settings.operator_enabled);
+            assert!(!shell.sessions[&child].read(cx).settings().operator_enabled);
         })
         .unwrap();
 }
@@ -136,7 +141,9 @@ fn unsent_operator_selection_does_not_grant_app_access(cx: &mut TestAppContext) 
     let (window, _, caller) = crate::shell::tests::window(cx);
     window
         .update(cx, |shell, _, cx| {
-            shell.sessions[&caller].update(cx, |view, cx| view.enable_mode("operator", cx));
+            shell.sessions[&caller].update(cx, |view, cx| {
+                view.enable_mode(crate::input::Command::Operator, cx)
+            });
         })
         .unwrap();
     assert_eq!(
@@ -152,14 +159,14 @@ fn operator_planning_turns_keep_read_only_app_access_after_submission(cx: &mut T
         window
             .update(cx, |shell, _, cx| {
                 shell.sessions[&caller].update(cx, |view, cx| {
-                    view.summary.provider = "fixture".into();
+                    view.summary_mut().provider = "fixture".into();
                     view.quick_submit(
                         format!("/{mode} Inspect my sessions"),
-                        view.settings.clone(),
+                        view.settings().clone(),
                         cx,
                     );
-                    assert!(view.busy);
-                    assert!(!view.settings.plan && !view.settings.orchestrator);
+                    assert!(view.is_busy());
+                    assert!(!view.settings().plan && !view.settings().orchestrator);
                 });
             })
             .unwrap();
@@ -185,7 +192,7 @@ fn operator_scopes_sessions_and_preserves_an_unsent_draft(cx: &mut TestAppContex
     window
         .update(cx, |shell, _, cx| {
             shell.sessions[&caller].update(cx, |v, cx| {
-                v.input
+                v.input()
                     .update(cx, |i, cx| i.set_text("keep my draft".into(), cx))
             })
         })
@@ -230,11 +237,11 @@ fn operator_scopes_sessions_and_preserves_an_unsent_draft(cx: &mut TestAppContex
     window
         .update(cx, |shell, _, cx| {
             assert_eq!(
-                shell.sessions[&caller].read(cx).input.read(cx).content,
+                shell.sessions[&caller].read(cx).input().read(cx).text(),
                 "keep my draft"
             );
             shell.sessions[&caller].update(cx, |v, _| {
-                v.settings.access = monocode_core::agent::AccessMode::ReadOnly
+                v.settings_mut().access = monocode_core::agent::AccessMode::ReadOnly
             });
         })
         .unwrap();
@@ -266,15 +273,15 @@ fn operator_children_are_visible_durable_and_do_not_navigate_by_default(cx: &mut
         .update(cx, |shell, _, cx| {
             assert_eq!(shell.workspace.active, Some(caller));
             assert!(shell.sidebar_session_ids(cx).contains(&child));
-            assert!(!shell.sidebar_hidden_sessions.contains(&child));
+            assert!(!shell.sessions.is_sidebar_hidden(child));
             assert!(!shell.monos.as_ref().unwrap().read(cx).hidden_session(child));
             let view = shell.sessions[&child].read(cx);
             assert_eq!(
-                view.settings.access,
+                view.settings().access,
                 monocode_core::agent::AccessMode::ReadOnly
             );
             assert!(view.has_saved_draft());
-            assert!(!view.busy);
+            assert!(!view.is_busy());
             let db = locked(&shell.store).unwrap();
             assert_eq!(
                 db.follow_ups(child).unwrap().draft.unwrap().text,
@@ -304,6 +311,41 @@ fn operator_children_are_visible_durable_and_do_not_navigate_by_default(cx: &mut
 }
 
 #[gpui::test]
+fn sessions_of_the_same_project_are_found_whatever_their_path_spelling(cx: &mut TestAppContext) {
+    let (window, _, caller) = setup(cx);
+    let right = launch(window, caller, "right", json!({"placement":"right"}), cx);
+    window
+        .update(cx, |shell, _, cx| {
+            shell.sessions[&right].update(cx, |view, _| view.summary_mut().cwd.push('/'));
+        })
+        .unwrap();
+    let listed = call(window, caller, "list", "sessions.list", json!({}), cx).unwrap();
+    assert!(
+        listed["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|session| session["sessionId"] == json!(right)),
+        "{listed}"
+    );
+    let down = launch(
+        window,
+        caller,
+        "down",
+        json!({"placement":"down","besideSessionId":right}),
+        cx,
+    );
+    window
+        .update(cx, |shell, _, _| {
+            let layout = shell
+                .workspace
+                .layout(shell.workspace.tab_of(caller).unwrap());
+            assert!(layout.contains(right) && layout.contains(down));
+        })
+        .unwrap();
+}
+
+#[gpui::test]
 fn operator_launches_can_build_nested_splits(cx: &mut TestAppContext) {
     let (window, _, caller) = setup(cx);
     let right = launch(window, caller, "right", json!({"placement":"right"}), cx);
@@ -321,6 +363,56 @@ fn operator_launches_can_build_nested_splits(cx: &mut TestAppContext) {
             assert!(layout.contains(right) && layout.contains(down));
             assert_eq!(layout.leaf_ids().len(), 3);
             assert_eq!(shell.workspace.active, Some(down));
+        })
+        .unwrap();
+}
+
+#[gpui::test]
+fn operator_folder_moves_validate_before_changing_groups_and_persist(cx: &mut TestAppContext) {
+    let (window, _, caller) = setup(cx);
+    let child = launch(window, caller, "folder-child", json!({}), cx);
+    let moved = |name: &'static str, input, cx: &mut TestAppContext| {
+        call(window, caller, name, "folders.move", input, cx)
+    };
+    assert_eq!(
+        moved("missing", json!({"sessionId":child,"folderId":"nope"}), cx),
+        Err("Folder not found".into())
+    );
+    assert!(
+        moved(
+            "both",
+            json!({"sessionId":child,"folderId":"a","newFolderName":"b"}),
+            cx
+        )
+        .is_err()
+    );
+    let created = moved(
+        "new",
+        json!({"sessionId":child,"newFolderName":"Review"}),
+        cx,
+    )
+    .unwrap();
+    assert_eq!(created["folderName"], "Review");
+    let folder = created["folderId"].as_str().unwrap().to_owned();
+    let again = moved("existing", json!({"sessionId":child,"folderId":folder}), cx).unwrap();
+    assert_eq!(again["folderName"], "Review");
+    window
+        .update(cx, |shell, _, _| {
+            let (cwd, groups) = shell
+                .groups
+                .iter()
+                .find(|(_, groups)| !groups.folders.is_empty())
+                .unwrap();
+            assert_eq!(groups.folders.len(), 1, "the refused moves created none");
+            assert_eq!(
+                groups.folder_of(child).map(|f| f.id.as_str()),
+                Some(folder.as_str())
+            );
+            let saved = locked(&shell.store).unwrap().groups(cwd).unwrap();
+            assert_eq!(
+                saved.folder_of(child).map(|f| f.id.as_str()),
+                Some(folder.as_str())
+            );
         })
         .unwrap();
 }
@@ -366,8 +458,8 @@ fn operator_archive_delete_and_folder_actions_settle_after_persistence(cx: &mut 
     );
     window
         .update(cx, |shell, _, _| {
-            assert!(shell.session_summaries[&archived].archived);
-            assert!(!shell.session_summaries.contains_key(&deleted));
+            assert!(shell.sessions.summary(archived).unwrap().archived);
+            assert!(!shell.sessions.contains(deleted));
             assert!(shell.workspace.tab_of(deleted).is_none());
             assert!(
                 shell
@@ -405,7 +497,7 @@ fn operator_retries_use_durable_receipts_and_reject_changed_input(cx: &mut TestA
     let (window, _, caller) = setup(cx);
     let child = launch(window, caller, "repeat", json!({}), cx);
     window
-        .update(cx, |shell, _, _| shell.app_results.clear())
+        .update(cx, |shell, _, _| shell.app_ledger.forget_cached())
         .unwrap();
     let retry = launch(window, caller, "repeat", json!({}), cx);
     assert_eq!(retry, child);
@@ -423,14 +515,7 @@ fn operator_retries_use_durable_receipts_and_reject_changed_input(cx: &mut TestA
     );
     window
         .update(cx, |shell, _, _| {
-            assert_eq!(
-                shell
-                    .started_by
-                    .values()
-                    .filter(|id| **id == caller)
-                    .count(),
-                1
-            )
+            assert!(shell.sessions.started_by(child) == Some(caller));
         })
         .unwrap();
 }
@@ -494,20 +579,41 @@ fn operator_notes_and_conversation_paging_use_the_project_api(cx: &mut TestAppCo
     );
 }
 
+fn git_command(dir: &std::path::Path, args: &[&str]) -> std::process::Command {
+    let mut command = std::process::Command::new("git");
+    command
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args(["-c", "commit.gpgsign=false"])
+        .args(args)
+        .current_dir(dir);
+    command
+}
+
+#[test]
+fn app_commands_git_tests_isolate_git_config() {
+    let command = git_command(std::path::Path::new("."), &["commit", "-qm", "Fixture"]);
+    let envs: std::collections::HashMap<_, _> = command
+        .get_envs()
+        .filter_map(|(k, v)| Some((k.to_str()?, v?.to_str()?)))
+        .collect();
+    assert_eq!(envs.get("GIT_CONFIG_GLOBAL"), Some(&"/dev/null"));
+    assert_eq!(envs.get("GIT_CONFIG_NOSYSTEM"), Some(&"1"));
+    let args: Vec<_> = command.get_args().filter_map(|arg| arg.to_str()).collect();
+    assert!(
+        args.windows(2)
+            .any(|pair| pair == ["-c", "commit.gpgsign=false"]),
+        "commit.gpgsign=false missing from {args:?}"
+    );
+}
+
 #[gpui::test]
 fn operator_creates_selects_and_validates_real_worktrees(cx: &mut TestAppContext) {
-    let root = std::env::temp_dir().join(format!(
-        "operator-worktrees-{}",
-        monocode_core::mono::new_id()
-    ));
+    let root = crate::shell::scratch_dir::ScratchDir::new("operator-worktrees");
     let project = root.join("project");
     std::fs::create_dir_all(&project).unwrap();
     let git = |args: &[&str]| {
-        let output = std::process::Command::new("git")
-            .args(args)
-            .current_dir(&project)
-            .output()
-            .unwrap();
+        let output = git_command(&project, args).output().unwrap();
         assert!(
             output.status.success(),
             "{}",
@@ -527,12 +633,12 @@ fn operator_creates_selects_and_validates_real_worktrees(cx: &mut TestAppContext
         "Fixture",
     ]);
     let project = project.to_string_lossy().into_owned();
-    let store = Arc::new(Mutex::new(Store::open(&root.join("native.db")).unwrap()));
+    let store = Database::new(Store::open(&root.join("native.db")).unwrap());
     let caller = locked(&store).unwrap().create("codex", &project).unwrap();
     let id = caller.id;
     let window = cx.update(|cx| {
-        cx.open_window(Default::default(), |_, cx| {
-            cx.new(|cx| Shell::new(store, vec![caller], project.clone(), None, cx))
+        cx.open_window(Default::default(), |window, cx| {
+            cx.new(|cx| Shell::new(store, vec![caller], project.clone(), None, window, cx))
         })
         .unwrap()
     });
@@ -577,7 +683,7 @@ fn operator_creates_selects_and_validates_real_worktrees(cx: &mut TestAppContext
             assert_eq!(
                 shell.sessions[&selected]
                     .read(cx)
-                    .settings
+                    .settings()
                     .worktree_cwd
                     .as_deref(),
                 Some(path)
@@ -595,7 +701,7 @@ fn operator_creates_selects_and_validates_real_worktrees(cx: &mut TestAppContext
         .update(cx, |shell, _, cx| {
             let path = shell.sessions[&fresh]
                 .read(cx)
-                .settings
+                .settings()
                 .worktree_cwd
                 .as_deref()
                 .unwrap();
@@ -627,7 +733,6 @@ fn operator_creates_selects_and_validates_real_worktrees(cx: &mut TestAppContext
             )
         })
         .unwrap();
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[gpui::test]
@@ -647,8 +752,8 @@ fn app_launch_submission_uses_the_saved_message_identity(cx: &mut TestAppContext
             view.update(cx, |v, cx| {
                 // Hold the provider boundary: verify queue acceptance without starting
                 // a real CLI or making an inference request.
-                v.busy = true;
-                v.install_app_launch(v.settings.clone(), true, cx);
+                v.set_busy_for_test(true);
+                v.install_app_launch(v.settings().clone(), true, cx);
             });
             expected
         })
@@ -661,7 +766,7 @@ fn app_launch_submission_uses_the_saved_message_identity(cx: &mut TestAppContext
             assert_eq!(state.messages.len(), 1);
             assert_eq!(state.messages[0].id, expected);
             assert_eq!(state.messages[0].text, "Review this project");
-            shell.sessions[&child].update(cx, |v, _| v.busy = false);
+            shell.sessions[&child].update(cx, |v, _| v.set_busy_for_test(false));
         })
         .unwrap();
 }

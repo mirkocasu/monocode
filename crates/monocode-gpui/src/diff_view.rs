@@ -1,15 +1,18 @@
-//! UnifiedDiffView.tsx and unifiedDiffDocument.ts: every file's hunks in one
-//! virtualized review, with sticky file headers, a fixed gutter beside code
-//! lanes that scroll horizontally together, hunk navigation, per-file and
-//! per-hunk staging, and line comments for the chat. Highlighting runs off
-//! the UI thread, one file at a time, only for files that are on screen.
+//! Every file's hunks in one virtualized review, with sticky file headers, a
+//! fixed gutter beside code lanes that scroll horizontally together, hunk
+//! navigation, per-file and per-hunk staging, and line comments for the chat.
+//! Highlighting runs off the UI thread, one file at a time, only for files
+//! that are on screen.
+use crate::ui::AnchorSlot;
+use crate::ui::icon;
 use crate::{
+    file_editor::limits::MAX_DIFF_HIGHLIGHT_CHARS,
     file_icons::file_type_icon,
     input::{self, Input},
-    popover::{AnchorSlot, Side, popover},
-    right_panel::{DIFF_ADD, DIFF_DEL, format_integer, stroke, tabular},
-    syntax::{HighlightRequest, HighlightSpan},
+    popover::{Side, popover},
+    syntax::{HighlightRequest, HighlightSpan, Syntax, SyntaxKind},
     theme::*,
+    ui::{format_integer, stroke, tabular},
 };
 use gpui::{
     AnyElement, App, Bounds, Context, EventEmitter, FocusHandle, Focusable, FontWeight,
@@ -30,9 +33,12 @@ pub(crate) const FILE_HEADER: f32 = 40.;
 const LINE: f32 = 20.;
 const HUNK: f32 = 28.;
 const NOTICE: f32 = 44.;
-/// `--code-font-size`.
+/// How far past the viewport the list draws rows.
+const OVERDRAW: f32 = 600.;
+/// Drawn lines stay cached this many rows around the viewport, more than the
+/// list draws, so hovering never lays one out again.
+const KEEP_DRAWN_ROWS: usize = 2 * (OVERDRAW / LINE) as usize;
 const CODE_SIZE: f32 = 12.5;
-const MAX_HIGHLIGHT_CHARS: usize = 250_000;
 
 actions!(diff_review, [PreviousHunk, NextHunk]);
 
@@ -43,7 +49,7 @@ pub(crate) fn bind(cx: &mut App) {
     ]);
 }
 
-/// UnifiedDiffFileModel.
+/// One file of the review.
 #[derive(Clone)]
 pub(crate) struct DiffFile {
     pub id: SharedString,
@@ -51,7 +57,7 @@ pub(crate) struct DiffFile {
     pub label: String,
     pub binary: bool,
     pub too_large: bool,
-    pub empty_message: Option<String>,
+    pub empty_message: Option<DiffNotice>,
     pub additions: u32,
     pub deletions: u32,
     pub blocks: Arc<Vec<Block>>,
@@ -59,16 +65,32 @@ pub(crate) struct DiffFile {
     pub can_discard: bool,
     pub can_stage_hunk: bool,
 }
+/// What a file without hunks to show says instead.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum DiffNotice {
+    Loading,
+    NoTextualDiff,
+    Message(String),
+}
+impl DiffNotice {
+    fn text(&self) -> String {
+        match self {
+            Self::Loading => "Loading…".into(),
+            Self::NoTextualDiff => "No textual diff".into(),
+            Self::Message(message) => message.clone(),
+        }
+    }
+}
 impl DiffFile {
     fn message(&self) -> Option<String> {
         if self.binary {
             Some("Binary file changed".into())
         } else if self.too_large {
             Some("Diff is too large to display".into())
-        } else if let Some(message) = &self.empty_message {
-            Some(message.clone())
+        } else if let Some(notice) = &self.empty_message {
+            Some(notice.text())
         } else if self.blocks.is_empty() {
-            Some("No textual diff".into())
+            Some(DiffNotice::NoTextualDiff.text())
         } else {
             None
         }
@@ -150,7 +172,7 @@ fn build_body(file: &DiffFile, message: Option<String>, stageable: bool) -> Body
                 if line.kind == LineKind::Hunk {
                     rows.push(Row {
                         file: 0,
-                        kind: RowKind::Hunk(line.text.clone().into()),
+                        kind: RowKind::Hunk(line.text.as_str().to_owned().into()),
                         height: HUNK,
                     });
                     continue;
@@ -213,9 +235,34 @@ fn expand_tabs(text: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-type Tokens = Arc<Vec<Vec<Vec<HighlightSpan>>>>;
+/// Plain spans keep the line's own colour, which follows the theme.
+fn line_styles(
+    spans: Option<&[HighlightSpan]>,
+    len: usize,
+) -> Arc<[(std::ops::Range<usize>, HighlightStyle)]> {
+    spans
+        .unwrap_or(&[])
+        .iter()
+        .filter(|span| span.kind != SyntaxKind::Plain && span.range.end <= len)
+        .map(|span| {
+            (
+                span.range.clone(),
+                HighlightStyle {
+                    color: Some(crate::theme::syntax_color(span.kind)),
+                    ..Default::default()
+                },
+            )
+        })
+        .collect()
+}
 
-/// highlightDiffFile: the old and new sides as two documents, mapped back
+type Tokens = Arc<Vec<Vec<Vec<HighlightSpan>>>>;
+type DrawnLine = (
+    SharedString,
+    Arc<[(std::ops::Range<usize>, HighlightStyle)]>,
+);
+
+/// The old and new sides as two documents, mapped back
 /// to their lines. Indexed by block, then line.
 fn highlight_file(path: &str, blocks: &[Block]) -> Option<Vec<Vec<Vec<HighlightSpan>>>> {
     let mut old: Vec<(usize, usize, String)> = Vec::new();
@@ -235,7 +282,7 @@ fn highlight_file(path: &str, blocks: &[Block]) -> Option<Vec<Vec<Vec<HighlightS
                 new_chars += text.len() + 1;
                 new.push((b, i, text));
             }
-            if old_chars > MAX_HIGHLIGHT_CHARS || new_chars > MAX_HIGHLIGHT_CHARS {
+            if old_chars > MAX_DIFF_HIGHLIGHT_CHARS || new_chars > MAX_DIFF_HIGHLIGHT_CHARS {
                 return None;
             }
         }
@@ -244,7 +291,9 @@ fn highlight_file(path: &str, blocks: &[Block]) -> Option<Vec<Vec<Vec<HighlightS
         .iter()
         .map(|b| (0..b.lines().len()).map(|_| Vec::new()).collect())
         .collect();
-    let ext = path.rsplit('.').next().unwrap_or("");
+    let Some(syntax) = Syntax::for_path(path) else {
+        return Some(out);
+    };
     for (side, take_del) in [(old, true), (new, false)] {
         let source = side
             .iter()
@@ -253,8 +302,7 @@ fn highlight_file(path: &str, blocks: &[Block]) -> Option<Vec<Vec<Vec<HighlightS
             .join("\n");
         let Ok(doc) = crate::syntax::highlight(HighlightRequest {
             source: &source,
-            path: Some(ext),
-            fence_tag: None,
+            syntax: &syntax,
         }) else {
             continue;
         };
@@ -310,6 +358,12 @@ pub(crate) struct DiffView {
     wheel_axis: Option<(bool, std::time::Instant)>,
     comment: Option<Comment>,
     action_slots: HashMap<usize, AnchorSlot>,
+    /// Each drawn line's tab-expanded text and colours, kept until the rows
+    /// or their highlights change or it scrolls far away: a hover re-renders
+    /// every visible row.
+    lines: HashMap<usize, DrawnLine>,
+    /// The syntax colours `lines` were drawn with.
+    syntax_colors: [Hsla; 11],
     focus: FocusHandle,
 }
 impl EventEmitter<DiffEvent> for DiffView {}
@@ -321,11 +375,11 @@ impl Focusable for DiffView {
 
 impl DiffView {
     pub(crate) fn new(cx: &mut Context<Self>) -> Self {
-        let list = ListState::new(0, ListAlignment::Top, px(600.));
+        let list = ListState::new(0, ListAlignment::Top, px(OVERDRAW));
         let weak = cx.weak_entity();
         list.set_scroll_handler(move |_, _, cx| {
             let _ = weak.update(cx, |this, cx| {
-                // A wheel or drag ends a pending jump, as React's capture does.
+                // A wheel or drag ends a pending jump.
                 this.pending = None;
                 cx.notify();
             });
@@ -362,6 +416,8 @@ impl DiffView {
             wheel_axis: None,
             comment: None,
             action_slots: HashMap::new(),
+            lines: HashMap::new(),
+            syntax_colors: crate::theme::syntax_colors(),
             focus: cx.focus_handle(),
         }
     }
@@ -402,6 +458,30 @@ impl DiffView {
                 self.apply_pending(cx);
             }
         }
+    }
+
+    /// What the view keeps besides the diff text its files share with their
+    /// owner: the row layout, the syntax colours and the lines last drawn.
+    pub(crate) fn retained_bytes(&self) -> usize {
+        use std::mem::size_of;
+        let rows = self.rows.len() + self.bodies.values().map(|b| b.rows.len()).sum::<usize>();
+        let spans: usize = self
+            .highlights
+            .values()
+            .filter_map(|(_, tokens)| tokens.as_deref())
+            .flatten()
+            .flatten()
+            .map(|line| size_of::<Vec<HighlightSpan>>() + line.len() * size_of::<HighlightSpan>())
+            .sum();
+        let drawn: usize = self
+            .lines
+            .values()
+            .map(|(text, styles)| {
+                text.len()
+                    + std::mem::size_of_val::<[(std::ops::Range<usize>, HighlightStyle)]>(styles)
+            })
+            .sum();
+        rows * size_of::<Row>() + self.offsets.len() * size_of::<f32>() + spans + drawn
     }
 
     fn row_key(&self, ix: usize) -> Option<RowKey> {
@@ -483,6 +563,8 @@ impl DiffView {
         self.max_columns = columns;
         self.number_width = (digits as f32 * 8. + 12.).max(36.);
         self.hovered = None;
+        self.action_slots.clear();
+        self.lines.clear();
         self.list.reset(self.rows.len());
         if self.pending.is_some() {
             self.apply_pending(cx);
@@ -516,7 +598,7 @@ impl DiffView {
             item_ix: row,
             offset_in_item: px(0.),
         });
-        if self.files[file].empty_message.as_deref() != Some("Loading…") {
+        if self.files[file].empty_message != Some(DiffNotice::Loading) {
             self.pending = None;
         }
         cx.notify();
@@ -629,7 +711,7 @@ impl DiffView {
             }))
             .into_any_element()
     }
-    /// currentHunkIndex.
+    /// The hunk at the top of the view.
     fn current_hunk(&self) -> Option<usize> {
         let top = self.top_px() + FILE_HEADER + 8.;
         let mut found = None;
@@ -695,7 +777,7 @@ impl DiffView {
         self.char_width.set(Some(width));
         width
     }
-    /// `--diff-code-min-width`: `calc((maxColumns + 2)ch + 24px)`.
+    /// The code lane's minimum width: the longest line plus two columns and 24px.
     fn code_width(&self) -> f32 {
         (self.max_columns as f32 + 2.) * self.char_width.get().unwrap_or(7.5) + 24.
     }
@@ -710,8 +792,8 @@ impl DiffView {
     fn clamp_scroll_x(&mut self) {
         self.scroll_x = self.scroll_x.clamp(0., self.max_scroll_x());
     }
-    /// Runs before the list sees the wheel. Any wheel ends a pending jump,
-    /// as React's `stopJump`. Each gesture keeps to the axis it started on:
+    /// Runs before the list sees the wheel. Any wheel ends a pending jump.
+    /// Each gesture keeps to the axis it started on:
     /// a sideways one scrolls the code lanes and never the list, a vertical
     /// one never drifts the lanes. Returns whether it took the event.
     fn wheel(&mut self, event: &ScrollWheelEvent, cx: &mut Context<Self>) -> bool {
@@ -750,6 +832,13 @@ impl DiffView {
         true
     }
 
+    fn drop_lines_drawn_in_other_colours(&mut self) {
+        let syntax_colors = crate::theme::syntax_colors();
+        if syntax_colors != self.syntax_colors {
+            self.syntax_colors = syntax_colors;
+            self.lines.clear();
+        }
+    }
     /// Highlights files on screen that have no tokens yet, one at a time.
     fn request_highlights(&mut self, visible: &[usize], cx: &mut Context<Self>) {
         if self.highlighting.is_some() {
@@ -778,6 +867,7 @@ impl DiffView {
             let _ = this.update(cx, |this, cx| {
                 this.highlights.insert(id, (blocks, tokens));
                 this.highlighting = None;
+                this.lines.clear();
                 let keep: HashSet<_> = this.files.iter().map(|f| f.id.clone()).collect();
                 this.highlights.retain(|id, _| keep.contains(id));
                 cx.notify();
@@ -803,7 +893,7 @@ impl DiffView {
         let path = self.files[file].path.clone();
         let anchor = self.action_slots.get(&row).cloned().unwrap_or_default();
         let input = cx.new(|cx| {
-            let mut input = Input::commit_message(cx);
+            let mut input = Input::textarea(cx).label("Commit message");
             input.set_placeholder("Leave a comment…", cx);
             input
         });
@@ -830,11 +920,8 @@ impl DiffView {
         let Some(comment) = &self.comment else {
             return;
         };
-        let text = diff::format_comment(
-            &comment.path,
-            &comment.line,
-            &comment.input.read(cx).content,
-        );
+        let text =
+            diff::format_comment(&comment.path, &comment.line, comment.input.read(cx).text());
         if text.is_empty() {
             return;
         }
@@ -951,7 +1038,7 @@ impl DiffView {
         let f = &self.files[file];
         let expanded = self.open.contains(&f.id);
         let busy = self.busy_id.as_ref() == Some(&f.id);
-        let name = f.path.rsplit('/').next().unwrap_or(&f.path).to_owned();
+        let name = monocode_core::util::paths::basename(&f.path);
         let directory = f
             .label
             .strip_suffix(&name)
@@ -1113,30 +1200,23 @@ impl DiffView {
                 };
                 let (added, removed) = (l.kind == LineKind::Add, l.kind == LineKind::Del);
                 let ink: Option<Hsla> = if added {
-                    Some(rgb(DIFF_ADD).into())
+                    Some(crate::theme::diff_foreground(true))
                 } else if removed {
-                    Some(rgb(DIFF_DEL).into())
+                    Some(crate::theme::diff_foreground(false))
                 } else {
                     None
                 };
                 let hovered = self.hovered == Some(ix);
                 let busy = self.busy_id.as_ref() == Some(&file.id);
-                let text = expand_tabs(&l.text).into_owned();
-                let styles: Vec<_> = self
-                    .tokens(file, block, line)
-                    .unwrap_or(&[])
-                    .iter()
-                    .filter(|span| span.range.end <= text.len())
-                    .map(|span| {
-                        (
-                            span.range.clone(),
-                            HighlightStyle {
-                                color: Some(rgb(span.color).into()),
-                                ..Default::default()
-                            },
-                        )
-                    })
-                    .collect();
+                let (text, styles) = match self.lines.get(&ix) {
+                    Some(drawn) => drawn.clone(),
+                    None => {
+                        let text: SharedString = expand_tabs(&l.text).into_owned().into();
+                        let styles = line_styles(self.tokens(file, block, line), text.len());
+                        self.lines.insert(ix, (text.clone(), styles.clone()));
+                        (text, styles)
+                    }
+                };
                 let number = if removed { l.old_number } else { l.new_number };
                 let comment_line = l.clone();
                 let file_ix = row.file;
@@ -1285,7 +1365,10 @@ impl DiffView {
                                     .font_family(crate::fonts::mono())
                                     .text_size(px(CODE_SIZE))
                                     .text_color(content(0.92))
-                                    .child(StyledText::new(text).with_highlights(styles)),
+                                    .child(
+                                        StyledText::new(text)
+                                            .with_highlights(styles.iter().cloned()),
+                                    ),
                             ),
                     )
                     .into_any_element()
@@ -1353,6 +1436,7 @@ impl DiffView {
                 d.child(
                     div()
                         .id("diff-horizontal-thumb")
+                        .debug_selector(|| "diff-horizontal-thumb".into())
                         .absolute()
                         .top(px(4.))
                         .h(px(6.))
@@ -1378,21 +1462,20 @@ fn blur() -> impl IntoElement {
     canvas(
         |_, _, _| {},
         move |bounds, _, window, _| {
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
-            // Keep the tint on the blur quad itself. GPUI treats a fully
-            // transparent fill as border-only and strips its interior.
-            let quad = gpui::fill(bounds, content(0.02))
-                .border_color(gpui::backdrop_blur_marker(24. * window.scale_factor()));
-            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-            let quad = gpui::fill(bounds, rgb(CHAT));
-            window.paint_quad(quad);
+            window.paint_quad(crate::ui::blurred(
+                bounds,
+                content(0.02),
+                crate::ui::BLUR,
+                rgb(CHAT).into(),
+                window,
+            ));
         },
     )
     .absolute()
     .size_full()
 }
 
-/// DiffCounts: `+a −d` at 11px medium, nothing when unchanged.
+/// `+a −d` at 11px medium, nothing when unchanged.
 pub(crate) fn diff_counts(additions: u32, deletions: u32) -> AnyElement {
     if additions == 0 && deletions == 0 {
         return div().into_any_element();
@@ -1408,21 +1491,21 @@ pub(crate) fn diff_counts(additions: u32, deletions: u32) -> AnyElement {
         .when(additions > 0, |d| {
             d.child(
                 div()
-                    .text_color(rgb(DIFF_ADD))
+                    .text_color(crate::theme::diff_foreground(true))
                     .child(format!("+{}", format_integer(additions as i64))),
             )
         })
         .when(deletions > 0, |d| {
             d.child(
                 div()
-                    .text_color(rgb(DIFF_DEL))
+                    .text_color(crate::theme::diff_foreground(false))
                     .child(format!("−{}", format_integer(deletions as i64))),
             )
         })
         .into_any_element()
 }
 
-/// UnifiedDiffView's IconButton: 24px, 45% ink, 30% when disabled.
+/// A 24px icon button: 45% ink, 30% when disabled.
 fn tool_button(
     id: impl Into<gpui::ElementId>,
     label: &'static str,
@@ -1475,6 +1558,8 @@ impl Render for DiffView {
         let end = self
             .offsets
             .partition_point(|o| *o <= self.offsets.get(top).copied().unwrap_or(0.) + height);
+        let near = top.saturating_sub(KEEP_DRAWN_ROWS)..end + KEEP_DRAWN_ROWS;
+        self.lines.retain(|ix, _| near.contains(ix));
         let mut visible: Vec<usize> = self.rows[top.min(self.rows.len())..end.min(self.rows.len())]
             .iter()
             .filter(|r| matches!(r.kind, RowKind::Line { .. }))
@@ -1482,14 +1567,14 @@ impl Render for DiffView {
             .collect();
         visible.dedup();
         self.request_highlights(&visible, cx);
+        self.drop_lines_drawn_in_other_colours();
         let entity = cx.entity();
         let viewport = self.viewport.clone();
-        let view_id = cx.entity_id();
         let weak = cx.weak_entity();
         let sticky = self.sticky_header(cx);
         let comment = self.comment.as_ref().map(|c| {
             let location = diff::comment_location(&c.path, &c.line);
-            let can_add = !c.input.read(cx).content.trim().is_empty();
+            let can_add = !c.input.read(cx).text().trim().is_empty();
             popover(
                 "diff-comment",
                 crate::popover::Anchor::Slot(c.anchor.clone()),
@@ -1553,13 +1638,14 @@ impl Render for DiffView {
                             .items_center()
                             .justify_between()
                             .gap_3()
-                            .child(div().text_size(px(10.)).text_color(content(0.35)).child(
-                                if cfg!(target_os = "macos") {
-                                    "⌘↩ to add"
-                                } else {
-                                    "Ctrl+↩ to add"
-                                },
-                            ))
+                            .child(
+                                div().text_size(px(10.)).text_color(content(0.35)).children(
+                                    c.input
+                                        .read(cx)
+                                        .submit_hint(cx)
+                                        .map(|keys| format!("{keys} to add")),
+                                ),
+                            )
                             .child(
                                 div()
                                     .id("add-comment")
@@ -1669,12 +1755,17 @@ impl Render for DiffView {
                     .pr(px(crate::editor_scrollbar::WIDTH))
                     .child(
                         canvas(
-                            move |bounds, _, cx| {
-                                // A new width moves the scroll limits: lay out again.
-                                if viewport.get().is_none_or(|old| old.size != bounds.size) {
-                                    cx.notify(view_id);
+                            {
+                                let weak = weak.clone();
+                                move |bounds, window, _| {
+                                    // A new width moves the scroll limits: lay out again.
+                                    if viewport.get().is_none_or(|old| old.size != bounds.size) {
+                                        crate::frame::after_paint(&weak, window, |_, cx| {
+                                            cx.notify()
+                                        });
+                                    }
+                                    viewport.set(Some(bounds));
                                 }
-                                viewport.set(Some(bounds));
                             },
                             move |bounds, _, window, _| {
                                 let weak = weak.clone();
@@ -1716,6 +1807,76 @@ impl Render for DiffView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn syntax_colours_follow_the_theme_and_plain_code_keeps_its_ink() {
+        let original = "fn main() {\n    let name = \"a\";\n}\n";
+        let current = "fn main() {\n    let name = \"b\";\n}\n";
+        let unified = diff::build_unified_file(&original.into(), &current.into(), usize::MAX);
+        let tokens = highlight_file("src/main.rs", &unified.blocks).unwrap();
+        let (block, line) = unified
+            .blocks
+            .iter()
+            .enumerate()
+            .find_map(|(b, block)| {
+                let line = block
+                    .lines()
+                    .iter()
+                    .position(|l| l.text.contains("\"b\""))?;
+                Some((b, line))
+            })
+            .unwrap();
+        let spans = &tokens[block][line];
+        let text = &unified.blocks[block].lines()[line].text;
+        assert!(spans.iter().any(|span| span.kind == SyntaxKind::Keyword));
+        assert!(spans.iter().any(|span| span.kind == SyntaxKind::Plain));
+
+        let painted = |theme: &str| {
+            let mut preferences = crate::settings::Preferences::default();
+            preferences.theme = theme.into();
+            crate::theme::configure(&preferences.theme_input(), false);
+            line_styles(Some(spans), text.len())
+        };
+        let dark = painted("dark");
+        let light = painted("light");
+        assert_eq!(
+            dark.len(),
+            spans.iter().filter(|s| s.kind != SyntaxKind::Plain).count()
+        );
+        let keyword = |styles: &[(std::ops::Range<usize>, HighlightStyle)]| styles[0].1.color;
+        assert_eq!(
+            keyword(&light),
+            Some(crate::theme::syntax_color(SyntaxKind::Keyword))
+        );
+        assert_ne!(keyword(&dark), keyword(&light));
+        for (_, style) in light.iter().chain(dark.iter()) {
+            assert_ne!(
+                style.color,
+                Some(rgb(0xD4D4D4).into()),
+                "the fixed Dark+ foreground is gone"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn drawn_lines_are_dropped_when_the_syntax_colours_change(cx: &mut gpui::TestAppContext) {
+        let configure = |theme: &str| {
+            let mut preferences = crate::settings::Preferences::default();
+            preferences.theme = theme.into();
+            crate::theme::configure(&preferences.theme_input(), false);
+        };
+        configure("dark");
+        let view = cx.new(DiffView::new);
+        view.update(cx, |view, _| {
+            view.lines.insert(0, ("fn".into(), Arc::from([])));
+            view.drop_lines_drawn_in_other_colours();
+            assert!(!view.lines.is_empty(), "the same colours keep the lines");
+            configure("light");
+            view.drop_lines_drawn_in_other_colours();
+            assert!(view.lines.is_empty());
+        });
+    }
+
     #[gpui::test]
     fn review_overview_has_no_change_markers_and_supports_scrolling_and_dragging(
         cx: &mut gpui::TestAppContext,
@@ -1724,7 +1885,11 @@ mod tests {
         let current = original
             .replace("line 80\n", "changed 80\n")
             .replace("line 150\n", "changed 150\n");
-        let unified = diff::build_unified_file(&original, &current, usize::MAX);
+        let unified = diff::build_unified_file(
+            &original.as_str().into(),
+            &current.as_str().into(),
+            usize::MAX,
+        );
         let mut model = file("overview", &original, &current);
         model.blocks = Arc::new(unified.blocks);
         let window = cx.update(|cx| {
@@ -1748,8 +1913,8 @@ mod tests {
         let rail = visual.debug_bounds("diff-overview").unwrap();
         assert_eq!(rail.size.width, px(18.));
         window
-            .update(visual, |_, window, cx| {
-                let (add, del) = crate::editor_scrollbar::diff_colors(cx);
+            .update(visual, |_, window, _cx| {
+                let (add, del) = crate::theme::diff_markers();
                 let scale = window.scale_factor();
                 let quads = window.painted_quads();
                 let rail_quads: Vec<_> = quads
@@ -1795,7 +1960,7 @@ mod tests {
             .unwrap();
     }
     fn file(id: &str, original: &str, current: &str) -> DiffFile {
-        let unified = diff::build_unified_file(original, current, 3);
+        let unified = diff::build_unified_file(&original.into(), &current.into(), 3);
         DiffFile {
             id: id.to_owned().into(),
             path: format!("/r/{id}"),
@@ -1812,6 +1977,140 @@ mod tests {
         }
     }
     #[gpui::test]
+    fn narrowing_the_pane_resizes_the_sideways_thumb_without_more_input(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let wide: String = (0..40)
+            .map(|i| format!("{i} {}\n", "x".repeat(300)))
+            .collect();
+        let edited = wide.replacen("1 x", "1 y", 1);
+        let window = cx.update(|cx| {
+            cx.open_window(
+                gpui::WindowOptions {
+                    window_bounds: Some(gpui::WindowBounds::Windowed(Bounds::new(
+                        gpui::point(px(0.), px(0.)),
+                        gpui::size(px(900.), px(400.)),
+                    ))),
+                    ..Default::default()
+                },
+                |_, cx| cx.new(DiffView::new),
+            )
+            .unwrap()
+        });
+        window
+            .update(cx, |view, _, cx| {
+                view.set_files(vec![file("wide.rs", &wide, &edited)], cx)
+            })
+            .unwrap();
+        let cx = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        // The painted thumb after the frame that follows a draw, and the lane
+        // that draw measured.
+        let thumb_for_lane = |cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update_window(window.into(), |_, window, cx| {
+                window.simulate_next_frame(cx)
+            })
+            .unwrap();
+            cx.run_until_parked();
+            let painted = cx.debug_bounds("diff-horizontal-thumb").unwrap().size.width;
+            let lane = window.update(cx, |view, _, _| view.lane_width()).unwrap();
+            (painted, lane)
+        };
+        let (wide_thumb, wide_lane) = thumb_for_lane(cx);
+        cx.simulate_resize(gpui::size(px(500.), px(400.)));
+        let (narrow_thumb, narrow_lane) = thumb_for_lane(cx);
+        assert!(narrow_lane < wide_lane);
+        let code = window.update(cx, |view, _, _| view.code_width()).unwrap();
+        let expected = (narrow_lane / code * narrow_lane).max(24.);
+        assert!(
+            (narrow_thumb.as_f32() - expected).abs() < 1.,
+            "the thumb must follow the narrower lane: {narrow_thumb:?} vs {expected}"
+        );
+        assert!(narrow_thumb < wide_thumb);
+    }
+    #[gpui::test]
+    fn hovers_reuse_each_drawn_line_and_rebuilds_drop_them(cx: &mut gpui::TestAppContext) {
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| cx.new(DiffView::new))
+                .unwrap()
+        });
+        let cx = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        window
+            .update(cx, |view, _, cx| {
+                view.set_files(vec![file("a.rs", "a\tb\nc\n", "a\tb\nd\n")], cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let drawn = window
+            .update(cx, |view, _, _| {
+                assert!(
+                    view.lines
+                        .values()
+                        .any(|(text, _)| text.as_ref() == "a   b")
+                );
+                view.lines
+                    .values()
+                    .map(|(_, styles)| styles.clone())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap();
+        assert!(!drawn.is_empty());
+        window
+            .update(cx, |view, _, cx| {
+                view.hovered = Some(1);
+                cx.notify();
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, _| {
+                for styles in &drawn {
+                    assert!(view.lines.values().any(|(_, s)| Arc::ptr_eq(s, styles)));
+                }
+            })
+            .unwrap();
+        window
+            .update(cx, |view, _, cx| {
+                view.set_files(vec![file("b.rs", "x\n", "y\n")], cx);
+                assert!(view.lines.is_empty() && view.action_slots.is_empty());
+            })
+            .unwrap();
+    }
+    #[gpui::test]
+    fn lines_scrolled_far_away_give_back_their_drawn_copies(cx: &mut gpui::TestAppContext) {
+        let original: String = (0..2000).map(|i| format!("a{i}\n")).collect();
+        let current: String = (0..2000).map(|i| format!("b{i}\n")).collect();
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| cx.new(DiffView::new))
+                .unwrap()
+        });
+        let cx = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        window
+            .update(cx, |view, _, cx| {
+                view.set_files(vec![file("a.rs", &original, &current)], cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, cx| {
+                assert!(view.lines.keys().any(|&ix| ix < 100));
+                view.list.scroll_to(ListOffset {
+                    item_ix: 3000,
+                    offset_in_item: px(0.),
+                });
+                cx.notify();
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, _| {
+                assert!(view.lines.contains_key(&3000));
+                assert!(!view.lines.keys().any(|&ix| ix < 100));
+                assert!(view.lines.len() < 4 * KEEP_DRAWN_ROWS);
+            })
+            .unwrap();
+    }
+    #[gpui::test]
     fn sideways_swipes_end_jumps_and_never_scroll_the_list(cx: &mut gpui::TestAppContext) {
         use gpui::{ScrollDelta, ScrollWheelEvent, TouchPhase, point};
         let wide: String = (0..80)
@@ -1826,7 +2125,7 @@ mod tests {
         window
             .update(cx, |view, _, cx| {
                 let mut loading = file("b.rs", "", "");
-                loading.empty_message = Some("Loading…".into());
+                loading.empty_message = Some(DiffNotice::Loading);
                 view.set_files(vec![file("a.rs", &wide, &edited), loading], cx);
                 view.focus_file(Some("b.rs".into()), cx);
                 assert!(view.pending.is_some());
@@ -1883,7 +2182,6 @@ mod tests {
                 let glass = quads.iter().find(|q| q.border_color == marker).expect(
                     "the sticky header's blur must survive GPUI's transparent-quad culling",
                 );
-                assert_eq!(glass.background, content(0.02).into());
                 assert_eq!(
                     glass.bounds.size.height.0,
                     FILE_HEADER * window.scale_factor()

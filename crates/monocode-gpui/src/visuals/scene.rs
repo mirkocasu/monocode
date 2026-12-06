@@ -1,4 +1,6 @@
-//! Small perspective scene renderer. Geometry stays in Rust and paints through GPUI paths.
+//! Small perspective scene renderer. Geometry stays in Rust and paints through
+//! GPUI paths.
+use gpui::{Path, PathBuilder, Pixels, Point, point, px};
 use monocode_core::visual::{Camera, Geometry, SceneObject, ThemeColor};
 
 type Vec3 = [f32; 3];
@@ -58,17 +60,48 @@ impl Default for Orbit {
     }
 }
 
+/// A projected surface keeps its tessellated path, relative to the scene's
+/// origin, so painting it again only moves it.
 pub(super) struct Face {
-    pub points: Vec<[f32; 2]>,
+    pub path: Path<Pixels>,
     pub depth: f32,
     pub color: ThemeColor,
     pub light: f32,
 }
 pub(super) struct Stroke {
-    pub points: Vec<[f32; 2]>,
+    pub path: Path<Pixels>,
     pub depth: f32,
-    pub width: f32,
     pub color: ThemeColor,
+}
+/// `path` moved by `by`.
+pub(super) fn placed(path: &Path<Pixels>, by: Point<Pixels>) -> Path<Pixels> {
+    let mut path = path.clone();
+    path.bounds.origin += by;
+    for vertex in &mut path.vertices {
+        vertex.xy_position += by;
+    }
+    path
+}
+/// A convex polygon as a fan of triangles.
+fn face_path(points: &[[f32; 2]]) -> Path<Pixels> {
+    let at = |p: &[f32; 2]| point(px(p[0]), px(p[1]));
+    let mut path = Path::new(at(&points[0]));
+    for p in &points[1..] {
+        path.line_to(at(p));
+    }
+    path
+}
+fn stroke_path(points: &[[f32; 2]], width: f32) -> Option<Path<Pixels>> {
+    let mut path = PathBuilder::stroke(px(width));
+    for (i, p) in points.iter().enumerate() {
+        let p = point(px(p[0]), px(p[1]));
+        if i == 0 {
+            path.move_to(p);
+        } else {
+            path.line_to(p);
+        }
+    }
+    path.build().ok()
 }
 pub(super) struct Projection {
     pub faces: Vec<Face>,
@@ -269,13 +302,16 @@ pub(super) fn project(
                         .collect::<Vec<_>>(),
                 );
                 if points.len() >= 2 {
-                    strokes.push(Stroke {
-                        depth: points.iter().map(|p| lens.depth(*p)).sum::<f32>()
-                            / points.len() as f32,
-                        points: points.iter().take(2).map(|p| lens.project(*p)).collect(),
-                        width: *width,
-                        color: object.color,
-                    });
+                    let ends: Vec<[f32; 2]> =
+                        points.iter().take(2).map(|p| lens.project(*p)).collect();
+                    if let Some(path) = stroke_path(&ends, *width) {
+                        strokes.push(Stroke {
+                            depth: points.iter().map(|p| lens.depth(*p)).sum::<f32>()
+                                / points.len() as f32,
+                            path,
+                            color: object.color,
+                        });
+                    }
                 }
             }
             continue;
@@ -301,15 +337,15 @@ pub(super) fn project(
                 continue;
             }
             let depth = points.iter().map(|p| lens.depth(*p)).sum::<f32>() / points.len() as f32;
+            let projected: Vec<[f32; 2]> = points.iter().map(|p| lens.project(*p)).collect();
             faces.push(Face {
-                points: points.iter().map(|p| lens.project(*p)).collect(),
+                path: face_path(&projected),
                 depth,
                 color: object.color,
                 light: 0.3 + 0.7 * dot(unit(normal), light).max(0.),
             });
         }
     }
-    faces.sort_by(|a, b| b.depth.total_cmp(&a.depth));
     let mut order = faces
         .iter()
         .enumerate()
@@ -367,17 +403,28 @@ mod tests {
         let pb = b.project([1., 0., 0.]);
         assert!((pb[0] - 300.).abs() < (pa[0] - 300.).abs());
     }
+    fn corners(face: &Face) -> Vec<(f32, f32)> {
+        face.path
+            .vertices
+            .iter()
+            .map(|v| (v.xy_position.x.as_f32(), v.xy_position.y.as_f32()))
+            .collect()
+    }
     #[test]
     fn visible_faces_are_depth_sorted_and_orbit_changes_projection() {
         let a = project(&[cube()], &camera(), Orbit::default(), 600., 400.);
         assert_eq!(a.faces.len(), 6);
-        assert!(a.faces.windows(2).all(|p| p[0].depth >= p[1].depth));
+        let depth = |surface: &Surface| match surface {
+            Surface::Face(i) => a.faces[*i].depth,
+            Surface::Stroke(i) => a.strokes[*i].depth,
+        };
+        assert_eq!(a.order.len(), 6);
+        assert!(a.order.windows(2).all(|p| depth(&p[0]) >= depth(&p[1])));
         assert!(
             a.faces
                 .iter()
-                .flat_map(|f| &f.points)
-                .flatten()
-                .all(|n| n.is_finite())
+                .flat_map(corners)
+                .all(|(x, y)| x.is_finite() && y.is_finite())
         );
         let b = project(
             &[cube()],
@@ -389,7 +436,33 @@ mod tests {
             600.,
             400.,
         );
-        assert_ne!(a.faces[0].points, b.faces[0].points);
+        assert_ne!(corners(&a.faces[0]), corners(&b.faces[0]));
+    }
+    #[test]
+    fn a_cached_face_moves_with_its_origin_without_retessellating() {
+        let a = project(&[cube()], &camera(), Orbit::default(), 600., 400.);
+        let face = &a.faces[0];
+        assert_eq!(
+            face.path.vertices.len(),
+            3,
+            "a triangle is one fan triangle"
+        );
+        let by = point(px(40.), px(-12.));
+        let moved = placed(&face.path, by);
+        let shifted: Vec<_> = corners(face)
+            .into_iter()
+            .map(|(x, y)| (x + 40., y - 12.))
+            .collect();
+        let got: Vec<_> = moved
+            .vertices
+            .iter()
+            .map(|v| (v.xy_position.x.as_f32(), v.xy_position.y.as_f32()))
+            .collect();
+        assert_eq!(got, shifted);
+        assert_eq!(
+            moved.bounds.origin.x.as_f32(),
+            face.path.bounds.origin.x.as_f32() + 40.
+        );
     }
     #[test]
     fn near_plane_clips_intersecting_triangles_without_infinities() {

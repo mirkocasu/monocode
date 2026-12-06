@@ -1,6 +1,14 @@
 //! Name a new checkout without delaying or joining the user's provider turn.
-use super::*;
+use super::{Conversation, SessionChanged, locked};
+use gpui::Context;
 use monocode_core::git::{self, naming};
+use std::{
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 impl Conversation {
     pub(super) fn generate_worktree_branch(&mut self, message: &str, cx: &mut Context<Self>) {
@@ -9,12 +17,9 @@ impl Conversation {
         }
         let text = self.background_text_model(cx);
         let message = message.to_owned();
+        let outside = crate::outside::get(cx);
         self.start_worktree_naming(cx, move |cwd, cancel| {
-            if cfg!(test) {
-                None
-            } else {
-                naming::generate(text, cwd, &message, cancel)
-            }
+            outside?.worktree_branch(text, cwd, &message, cancel)
         });
     }
 
@@ -23,7 +28,7 @@ impl Conversation {
         cx: &mut Context<Self>,
         generate: impl FnOnce(&Path, Arc<AtomicBool>) -> Option<String> + Send + 'static,
     ) {
-        if self.is_remote() || self.worktree_name_cancel.is_some() {
+        if self.is_remote() || self.turn.has_worktree_name_cancel() {
             return;
         }
         let Some(cwd) = self.settings.worktree_cwd.clone() else {
@@ -34,7 +39,7 @@ impl Conversation {
             return;
         };
         let cancel = Arc::new(AtomicBool::new(false));
-        self.worktree_name_cancel = Some(cancel.clone());
+        self.turn.set_worktree_name_cancel(cancel.clone());
         let flag = cancel.clone();
         let root = self.summary.cwd.clone();
         let store = self.store.clone();
@@ -59,16 +64,15 @@ impl Conversation {
         cx.spawn(async move |this, cx| {
             let named = work.await;
             let _ = this.update(cx, |this, cx| {
-                this.worktree_name_cancel = None;
+                this.turn.clear_worktree_name_cancel();
                 if cancel.load(Ordering::Relaxed) || this.execution_cwd() != cwd {
                     return;
                 }
                 if let Some(git) = named {
-                    crate::git_cache::remember(&cwd, &git);
-                    this.branch = git.current.clone();
-                    this.git = Some(git);
+                    crate::git_status::remember(&cwd, &git);
+                    this.git.set_snapshot(Some(git));
                     this.refresh_git(cx);
-                    cx.emit(SessionChanged);
+                    cx.emit(SessionChanged::Worktree);
                     cx.notify();
                 }
             });
@@ -79,20 +83,21 @@ impl Conversation {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use monocode_core::store::Store;
-    use std::sync::Mutex;
+    use super::Conversation;
+    use crate::store::{Database, locked};
+    use gpui::prelude::*;
+    use monocode_core::{
+        agent::Settings,
+        git::{self, naming},
+        store::Store,
+    };
+    use std::path::Path;
 
     #[gpui::test]
     fn new_worktrees_receive_names_and_deleted_sessions_reject_late_names(
         cx: &mut gpui::TestAppContext,
     ) {
-        let root = std::env::temp_dir().join(format!(
-            "monocode-worktree-naming-{}-{}",
-            std::process::id(),
-            monocode_core::mono::new_id(),
-        ));
-        std::fs::create_dir_all(&root).unwrap();
+        let root = crate::shell::scratch_dir::ScratchDir::new("worktree-naming");
         let project = root.join("project");
         std::fs::create_dir(&project).unwrap();
         let run = |args: &[&str]| {
@@ -120,7 +125,7 @@ mod tests {
             "-m",
             "Base",
         ]);
-        let store = Arc::new(Mutex::new(Store::open(Path::new(":memory:")).unwrap()));
+        let store = Database::new(Store::open(Path::new(":memory:")).unwrap());
 
         for deleted in [false, true] {
             let summary = locked(&store)
@@ -149,7 +154,8 @@ mod tests {
             view.update(cx, |view, cx| {
                 view.start_worktree_naming(cx, move |_, _| {
                     if deleted {
-                        locked(&worker_store).unwrap().delete(id).unwrap();
+                        let recordings = locked(&worker_store).unwrap().delete(id).unwrap();
+                        recordings.forget();
                     }
                     Some(name)
                 });
@@ -166,11 +172,12 @@ mod tests {
             );
             if !deleted {
                 assert_eq!(
-                    view.read_with(cx, |view, _| view.branch.clone()).as_deref(),
+                    view.read_with(cx, |view, _| view.git.branch_cloned())
+                        .as_deref(),
                     Some(expected)
                 );
                 assert_eq!(
-                    crate::git_cache::get(path.to_str().unwrap())
+                    crate::git_status::get(path.to_str().unwrap())
                         .unwrap()
                         .current
                         .as_deref(),
@@ -179,6 +186,5 @@ mod tests {
                 assert!(locked(&store).unwrap().load(id).unwrap().rows.is_empty());
             }
         }
-        std::fs::remove_dir_all(root).unwrap();
     }
 }

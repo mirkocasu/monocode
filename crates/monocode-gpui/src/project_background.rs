@@ -1,16 +1,18 @@
-//! Prepare the React worker's texture once. Cover cropping, corner clipping and
+//! Prepares the background's texture once. Cover cropping, corner clipping and
 //! view-relative masks happen while painting, including during live resize.
-use crate::popover::AnchorSlot;
+use crate::ui::AnchorSlot;
+#[cfg(any(target_os = "macos", test))]
+use gpui::Corners;
+use gpui::Pixels;
 use gpui::{
     App, Asset, Bounds, Context, ObjectFit, RenderImage, Role, Window, canvas, div, img,
     prelude::*, px,
 };
-#[cfg(any(target_os = "macos", test))]
-use gpui::{Corners, Pixels};
 #[cfg(target_os = "macos")]
 use monocode_core::project_appearance::background_texture;
 use monocode_core::project_appearance::{Background, Effect, read_image};
 use std::{
+    collections::HashMap,
     hash::{Hash, Hasher},
     path::Path,
     sync::Arc,
@@ -49,20 +51,63 @@ impl Asset for BackgroundTexture {
         request: TextureRequest,
         cx: &mut App,
     ) -> impl std::future::Future<Output = Self::Output> + Send + 'static {
-        // The widest and tallest display at Retina scale; scaled display modes
-        // draw windows at twice their logical size.
-        let screen = cx
-            .displays()
-            .iter()
-            .fold((0, 0), |(width, height), display| {
-                let size = display.bounds().size;
-                (
-                    width.max((size.width.as_f32() * 2.).ceil() as u32),
-                    height.max((size.height.as_f32() * 2.).ceil() as u32),
-                )
-            });
+        let screen = screen_pixels(
+            cx.displays()
+                .iter()
+                .map(|display| (display.bounds().size, display_scale(display.id()))),
+        );
         prepare_texture(request, screen)
     }
+}
+/// The widest and tallest display in device pixels, each at its own scale.
+fn screen_pixels(displays: impl IntoIterator<Item = (gpui::Size<Pixels>, f32)>) -> (u32, u32) {
+    displays
+        .into_iter()
+        .fold((0, 0), |(width, height), (size, scale)| {
+            (
+                width.max((size.width.as_f32() * scale).ceil() as u32),
+                height.max((size.height.as_f32() * scale).ceil() as u32),
+            )
+        })
+}
+/// Device pixels per point of a display. GPUI does not report it per
+/// display; Core Graphics does, through the display's current mode, whose
+/// pixel width is twice its point width in HiDPI and scaled modes.
+#[cfg(target_os = "macos")]
+fn display_scale(display: gpui::DisplayId) -> f32 {
+    use std::ffi::c_void;
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGDisplayCopyDisplayMode(display: u32) -> *mut c_void;
+        fn CGDisplayModeGetWidth(mode: *mut c_void) -> usize;
+        fn CGDisplayModeGetPixelWidth(mode: *mut c_void) -> usize;
+        fn CGDisplayModeRelease(mode: *mut c_void);
+    }
+    let Ok(id) = u32::try_from(u64::from(display)) else {
+        return 2.;
+    };
+    // SAFETY: the mode is checked for null and released once.
+    unsafe {
+        let mode = CGDisplayCopyDisplayMode(id);
+        if mode.is_null() {
+            return 2.;
+        }
+        let (points, pixels) = (
+            CGDisplayModeGetWidth(mode),
+            CGDisplayModeGetPixelWidth(mode),
+        );
+        CGDisplayModeRelease(mode);
+        if points == 0 || pixels == 0 {
+            return 2.;
+        }
+        pixels as f32 / points as f32
+    }
+}
+/// Elsewhere display bounds come without a scale; assume Retina-like 2x, which
+/// covers every scale up to it.
+#[cfg(not(target_os = "macos"))]
+fn display_scale(_: gpui::DisplayId) -> f32 {
+    2.
 }
 /// The smallest size that still covers `screen` at full resolution, when the
 /// artwork is larger. The view cover-crops it, so pixels past the screen are
@@ -91,18 +136,14 @@ async fn prepare_texture(
     #[cfg(target_os = "macos")]
     let mut pixels = background_texture(source, request.key.effect);
     #[cfg(not(target_os = "macos"))]
-    let mut pixels = {
-        let pixels = monocode_core::project_appearance::software_background_texture(
-            &source,
-            request.key.effect,
-            request.key.empty,
-            request.key.preview,
-        );
-        drop(source);
-        pixels
-    };
-    // Effects run at the artwork's resolution, as React's do; only the
-    // finished texture is resampled.
+    let mut pixels = monocode_core::project_appearance::software_background_texture(
+        source,
+        request.key.effect,
+        request.key.empty,
+        request.key.preview,
+    );
+    // Effects run at the artwork's resolution; only the finished texture is
+    // resampled.
     if let Some((width, height)) = covering_size(pixels.dimensions(), screen) {
         pixels = image::imageops::resize(
             &pixels,
@@ -116,6 +157,28 @@ async fn prepare_texture(
     }
     Ok(Arc::new(RenderImage::new(vec![image::Frame::new(pixels)])))
 }
+/// How many views draw each texture, so the last one to leave frees it.
+#[derive(Default)]
+struct Users(HashMap<Key, usize>);
+impl gpui::Global for Users {}
+impl Users {
+    fn join(&mut self, key: &Key) {
+        *self.0.entry(key.clone()).or_default() += 1;
+    }
+    /// Whether `key` has no views left.
+    fn leave(&mut self, key: &Key) -> bool {
+        let Some(count) = self.0.get_mut(key) else {
+            return true;
+        };
+        *count -= 1;
+        if *count > 0 {
+            return false;
+        }
+        self.0.remove(key);
+        true
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct ProjectBackground {
     preview: bool,
@@ -156,7 +219,7 @@ impl ProjectBackground {
         }
         if self.settings.as_ref().map(|s| &s.path) != settings.as_ref().map(|s| &s.path) {
             self.loading = false;
-            self.release(None, cx);
+            self.release(cx);
             self.error = None;
         }
         self.settings = settings;
@@ -165,16 +228,16 @@ impl ProjectBackground {
     }
     /// Give back a texture no other view draws. The asset cache would otherwise
     /// keep every artwork and effect variant, in memory and on the GPU, for good.
-    fn release(&mut self, window: Option<&mut Window>, cx: &mut App) {
-        let key = self.key.take();
-        let (Some(key), Some(image)) = (key, self.image.take()) else {
+    /// Hosts configure during their render, so the sprite is dropped afterwards.
+    fn release(&mut self, cx: &mut App) {
+        let (Some(key), image) = (self.key.take(), self.image.take()) else {
             return;
         };
-        // Only this view and the asset cache hold it.
-        if Arc::strong_count(&image) == 2 {
-            cx.remove_asset::<BackgroundTexture>(&TextureRequest { key });
-            cx.drop_image(image, window);
+        if !cx.default_global::<Users>().leave(&key) {
+            return;
         }
+        cx.remove_asset::<BackgroundTexture>(&TextureRequest { key });
+        crate::image_memory::release(image, cx);
     }
     pub(crate) fn fade_in(&mut self, cx: &mut Context<Self>) {
         if !cx.reduce_motion() {
@@ -197,17 +260,17 @@ impl ProjectBackground {
         } else {
             window.request_animation_frame();
         }
-        // Quadratic ease-out, as the tab strip's motion.
-        1. - (1. - t) * (1. - t)
+        crate::motion::quad_out(t)
     }
     fn prepare(&mut self, key: Key, window: &mut Window, cx: &mut Context<Self>) {
         if self._release.is_none() {
-            self._release = Some(cx.on_release(|this, cx| this.release(None, cx)));
+            self._release = Some(cx.on_release(|this, cx| this.release(cx)));
         }
         if self.key.as_ref() != Some(&key) {
-            self.release(Some(window), cx);
+            self.release(cx);
+            cx.default_global::<Users>().join(&key);
+            self.key = Some(key.clone());
         }
-        self.key = Some(key.clone());
         self.error = None;
         // GPUI shares pending jobs and completed textures across views. A warm
         // hit returns in this render, with the same Image ID and decoded asset.
@@ -233,49 +296,79 @@ impl ProjectBackground {
         canvas(
             |_, _, _| {},
             move |bounds, _, window, _| {
-                #[cfg(target_os = "macos")]
-                window.paint_quad(
-                    gpui::fill(bounds, gpui::black())
-                        .corner_radii(corners(
-                            bounds,
-                            preview,
-                            clip.as_ref().and_then(AnchorSlot::get),
-                        ))
-                        .border_widths(gpui::Edges {
-                            left: px(1.),
-                            ..Default::default()
-                        })
-                        .border_color(gpui_apple::metal_renderer::background_mask_marker(
-                            begin, empty, haze, preview, opacity,
-                        )),
-                );
-                #[cfg(not(target_os = "macos"))]
-                if !begin {
-                    // Other backends have an opaque chat surface. Reveal that
-                    // surface with the same view-relative stops while it resizes.
-                    use crate::theme::CHAT;
-                    use monocode_core::project_appearance::background_fade;
-                    let _ = (preview, &clip, opacity);
-                    let height = bounds.size.height.as_f32().ceil() as usize;
-                    for y in 0..height {
-                        let mut color: gpui::Hsla = gpui::rgb(CHAT).into();
-                        color.a =
-                            1. - background_fade((y as f32 + 0.5) / height as f32, empty, haze);
-                        window.paint_quad(gpui::fill(
-                            Bounds::new(
-                                gpui::point(bounds.left(), bounds.top() + px(y as f32)),
-                                gpui::size(bounds.size.width, px(1.)),
-                            ),
-                            color,
-                        ));
-                    }
-                }
+                paint_mask(begin, bounds, empty, haze, preview, &clip, opacity, window)
             },
         )
         .absolute()
         .top_0()
         .left_0()
         .size_full()
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[allow(clippy::too_many_arguments)]
+fn paint_mask(
+    begin: bool,
+    bounds: Bounds<Pixels>,
+    empty: bool,
+    haze: bool,
+    preview: bool,
+    clip: &Option<AnchorSlot>,
+    opacity: f32,
+    window: &mut Window,
+) {
+    let marker = gpui_apple::metal_renderer::Marker::BackgroundMask {
+        empty,
+        haze,
+        preview,
+        opacity,
+    };
+    window.paint_quad(
+        marker
+            .quad(begin, bounds)
+            .corner_radii(corners(
+                bounds,
+                preview,
+                clip.as_ref().and_then(AnchorSlot::get),
+            ))
+            .border_widths(gpui::Edges {
+                left: px(1.),
+                ..Default::default()
+            }),
+    );
+}
+
+/// Other backends have an opaque chat surface. Reveal that surface with the
+/// same view-relative stops while it resizes.
+#[cfg(not(target_os = "macos"))]
+#[allow(clippy::too_many_arguments)]
+fn paint_mask(
+    begin: bool,
+    bounds: Bounds<Pixels>,
+    empty: bool,
+    haze: bool,
+    _preview: bool,
+    _clip: &Option<AnchorSlot>,
+    _opacity: f32,
+    window: &mut Window,
+) {
+    if begin {
+        return;
+    }
+    use crate::theme::CHAT;
+    use monocode_core::project_appearance::background_fade;
+    let height = bounds.size.height.as_f32().ceil() as usize;
+    for y in 0..height {
+        let mut color: gpui::Hsla = gpui::rgb(CHAT).into();
+        color.a = 1. - background_fade((y as f32 + 0.5) / height as f32, empty, haze);
+        window.paint_quad(gpui::fill(
+            Bounds::new(
+                gpui::point(bounds.left(), bounds.top() + px(y as f32)),
+                gpui::size(bounds.size.width, px(1.)),
+            ),
+            color,
+        ));
     }
 }
 
@@ -353,6 +446,19 @@ impl Render for ProjectBackground {
 mod tests {
     use super::*;
     use gpui::{TestAppContext, point, size};
+
+    #[test]
+    fn each_display_is_covered_at_its_own_scale() {
+        let display = |width: f32, height: f32| gpui::size(px(width), px(height));
+        // A 1x external display needs its points, not twice them.
+        assert_eq!(screen_pixels([(display(1920., 1080.), 1.)]), (1920, 1080));
+        assert_eq!(screen_pixels([(display(1440., 900.), 2.)]), (2880, 1800));
+        assert_eq!(
+            screen_pixels([(display(2560., 1440.), 1.), (display(1512., 982.), 2.)]),
+            (3024, 1964)
+        );
+        assert_eq!(screen_pixels([]), (0, 0));
+    }
 
     #[test]
     fn textures_shrink_only_to_still_cover_the_largest_screen() {
@@ -437,9 +543,9 @@ mod tests {
             .unwrap();
         let warm = window
             .update(cx, |surface, _, cx| {
-                // Drop the original views, as Close All does before its new tab
-                // appears. The application's prepared artwork remains available.
-                surface.0.clear();
+                // Close one tab while another keeps drawing the artwork: its
+                // prepared texture stays available for the tab opened next.
+                surface.0.truncate(1);
                 let warm = cx.new(|_| ProjectBackground {
                     preview: true,
                     settings: Some(Background {
@@ -502,6 +608,91 @@ mod tests {
         });
     }
 
+    fn prepared(path: &str, image: &Arc<RenderImage>) -> ProjectBackground {
+        ProjectBackground {
+            settings: Some(Background {
+                path: path.into(),
+                effect: Effect::Dither,
+                ..Default::default()
+            }),
+            empty: true,
+            key: Some(Key {
+                path: path.into(),
+                effect: Effect::Dither,
+                #[cfg(not(target_os = "macos"))]
+                empty: true,
+                #[cfg(not(target_os = "macos"))]
+                preview: false,
+            }),
+            image: Some(image.clone()),
+            ..Default::default()
+        }
+    }
+    fn pixel() -> Arc<RenderImage> {
+        Arc::new(RenderImage::new(vec![image::Frame::new(
+            image::RgbaImage::new(2, 2),
+        )]))
+    }
+    fn sprite_in_window(window: &mut gpui::VisualTestContext, image: &Arc<RenderImage>) -> bool {
+        window.update(|window, _| window.has_image_atlas_entry(image))
+    }
+    fn draw_sprite(window: &mut gpui::VisualTestContext, image: &Arc<RenderImage>) {
+        let image = image.clone();
+        window.draw(
+            point(px(0.), px(0.)),
+            size(px(10.), px(10.)),
+            move |_, _| img(image.clone()).into_any_element(),
+        );
+    }
+
+    #[gpui::test]
+    fn changing_the_artwork_during_a_draw_gives_the_old_sprite_back(cx: &mut TestAppContext) {
+        let old = pixel();
+        let background = cx.new(|_| prepared("old-artwork", &old));
+        let window = cx.add_empty_window();
+        draw_sprite(window, &old);
+        assert!(sprite_in_window(window, &old));
+        // Hosts configure during their render; the window is then busy, so a
+        // direct drop would never reach its atlas.
+        window.draw(point(px(0.), px(0.)), size(px(10.), px(10.)), {
+            let background = background.clone();
+            move |_, cx| {
+                background.update(cx, |background, cx| {
+                    let mut settings = background.settings.clone().unwrap();
+                    settings.path = "new-artwork".into();
+                    background.configure(Some(settings), true, None, cx);
+                });
+                div().into_any_element()
+            }
+        });
+        let app: &TestAppContext = window;
+        app.update(|_| {});
+        assert!(!sprite_in_window(window, &old));
+        background.read_with(cx, |background, _| assert!(background.image.is_none()));
+    }
+
+    #[gpui::test]
+    fn a_texture_two_views_draw_is_freed_only_when_the_last_one_leaves(cx: &mut TestAppContext) {
+        let shared = pixel();
+        let first = cx.new(|_| prepared("shared-artwork", &shared));
+        let second = cx.new(|_| prepared("shared-artwork", &shared));
+        cx.update(|cx| {
+            let key = first.read(cx).key.clone().unwrap();
+            let users = cx.default_global::<Users>();
+            users.join(&key);
+            users.join(&key);
+        });
+        let window = cx.add_empty_window();
+        draw_sprite(window, &shared);
+        first.update(window, |background, cx| background.release(cx));
+        assert!(
+            sprite_in_window(window, &shared),
+            "another view still draws it"
+        );
+        second.update(window, |background, cx| background.release(cx));
+        assert!(!sprite_in_window(window, &shared));
+    }
+
     #[gpui::test]
     fn live_resize_and_opacity_reuse_the_texture_without_a_background_job(cx: &mut TestAppContext) {
         struct Surface(gpui::Entity<ProjectBackground>);
@@ -552,9 +743,13 @@ mod tests {
                         );
                         #[cfg(target_os = "macos")]
                         {
-                            let marker = gpui_apple::metal_renderer::background_mask_marker(
-                                false, true, false, true, 0.24,
-                            );
+                            let marker = gpui_apple::metal_renderer::Marker::BackgroundMask {
+                                empty: true,
+                                haze: false,
+                                preview: true,
+                                opacity: 0.24,
+                            }
+                            .color(false);
                             let quads = _window.painted_quads();
                             let mask = quads
                                 .iter()

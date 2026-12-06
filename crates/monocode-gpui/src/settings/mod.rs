@@ -1,34 +1,37 @@
-//! Port of src/features/settings/ui/SettingsView.tsx and
-//! src/app/shell/SettingsRail.tsx: the Settings pages, their rail and the
-//! breadcrumb, search and actions the inset layout puts in its title bar.
+//! The Settings pages, their rail and the breadcrumb, search and actions the
+//! inset layout puts in its title bar.
 mod data;
-mod keymap;
 #[cfg(test)]
 mod layout_tests;
 mod management;
 mod model;
 mod notification_preferences;
 mod pages;
-mod palettes;
 mod preferences;
 mod skill_document;
-pub(crate) use palettes::{PALETTES, palette};
+pub(crate) mod slider;
+pub(crate) use crate::theme::{PALETTES, preset_tint};
+pub(crate) use slider::SliderKind;
 pub(crate) mod widgets;
 
-pub(crate) use keymap::apply as apply_keybindings;
+pub(crate) use crate::theme::{DiffPalette, ThemeMode};
 pub(crate) use model::Section;
-pub(crate) use pages::{ACCENTS, command_shortcut, swatch};
-pub(crate) use preferences::{ModelChoice, Preferences, UI_SCALE_PERCENTS};
+pub(crate) use pages::{ACCENTS, swatch};
+pub(crate) use preferences::{
+    DiffViewMode, EmptySession, FileTabMode, FileViewMode, FollowUpMode, ModelChoice,
+    ModelControls, Preferences, TerminalPlacement, TranscriptLayout, UI_SCALE_PERCENTS,
+};
 
+use crate::ui::AnchorSlot;
+use crate::ui::icon;
 use crate::{
     input::{self, Input},
-    popover::{Align, Anchor, AnchorSlot, Side, popover},
+    popover::{Align, Anchor, Side, popover},
     theme::*,
 };
 use gpui::{
-    AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, MouseButton,
-    MouseMoveEvent, Role, ScrollHandle, SharedString, Subscription, Task, Window, div, prelude::*,
-    px,
+    AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, Role, ScrollHandle,
+    SharedString, Subscription, Task, Window, div, prelude::*, px,
 };
 use std::{cell::RefCell, collections::HashMap, time::Duration};
 
@@ -41,14 +44,25 @@ pub(crate) struct ArchivedSession {
     pub updated_at: u64,
 }
 
+/// The desktop's shared remote connection and SSH setup service. Two are
+/// equal only when they are the same service: a new one means reconnecting.
+#[derive(Clone, Debug)]
+pub(crate) struct SharedRemote(pub std::sync::Arc<monocode_core::remote::Connections>);
+impl PartialEq for SharedRemote {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 /// What Settings shows about the workspace around it.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct SettingsContext {
-    /// The desktop's shared remote connection and SSH setup service.
-    pub remote: Option<std::sync::Arc<monocode_core::remote::Connections>>,
+    /// A hash of the Shell state this was built from, so the Shell builds it
+    /// again only once that state changes.
+    pub built_from: u64,
+    pub remote: Option<SharedRemote>,
     pub monos: Vec<MonoSetting>,
-    pub classic: bool,
-    pub new_layout_boxy: bool,
+    pub layout: crate::workspace::LayoutMode,
     /// The selected project, or empty outside one.
     pub cwd: String,
     pub project_label: String,
@@ -60,36 +74,13 @@ pub(crate) struct SettingsContext {
     pub sessions: Vec<(i64, String, bool)>,
     pub quick_error: Option<String>,
     pub catalogs: HashMap<String, Vec<(String, String)>>,
-    pub inbox_connections: HashMap<String, (bool, String)>,
+    pub inbox_connections: HashMap<monocode_core::inbox::Provider, (bool, String)>,
     /// Mobile access, or `None` when this desktop cannot offer it.
     pub mobile: Option<monocode_core::mobile::Status>,
     /// The pairing code on show.
     pub mobile_invite: Option<monocode_core::mobile::Invite>,
 }
-impl PartialEq for SettingsContext {
-    fn eq(&self, other: &Self) -> bool {
-        match (&self.remote, &other.remote) {
-            (Some(a), Some(b)) if !std::sync::Arc::ptr_eq(a, b) => return false,
-            (None, Some(_)) | (Some(_), None) => return false,
-            _ => {}
-        }
-        self.monos == other.monos
-            && self.classic == other.classic
-            && self.new_layout_boxy == other.new_layout_boxy
-            && self.cwd == other.cwd
-            && self.project_label == other.project_label
-            && self.archived == other.archived
-            && self.archived_projects == other.archived_projects
-            && self.projects == other.projects
-            && self.sessions == other.sessions
-            && self.quick_error == other.quick_error
-            && self.catalogs == other.catalogs
-            && self.inbox_connections == other.inbox_connections
-            && self.mobile == other.mobile
-            && self.mobile_invite == other.mobile_invite
-    }
-}
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub(crate) struct MonoSetting {
     pub id: String,
     pub name: String,
@@ -104,11 +95,16 @@ pub(crate) enum SettingsEvent {
     WhatsNew,
     CheckAppUpdates,
     CheckHarnessUpdates,
-    ManageInboxProvider(String),
+    ManageInboxProvider(monocode_core::inbox::Provider),
     Changed(Box<Preferences>),
+    /// A slider on the move: show these preferences, but keep them only
+    /// once `Changed` follows on release.
+    Preview(Box<Preferences>),
     /// The Appearance page's Layout picker: true for Focused, false for Classic.
     NewLayout(bool),
     NewLayoutBoxy(bool),
+    /// Per-skill Preview/Source toggle; workspace UI state, not a global preference.
+    SkillSourceMode(std::path::PathBuf, bool),
     Section(Section),
     OpenSession(i64),
     Archive(i64, bool),
@@ -136,65 +132,53 @@ pub(crate) enum SettingsEvent {
     MobileRevoke(String),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum SliderKind {
-    Hue,
-    Saturation,
-    DarkLightness,
-    SidebarOpacity,
-    BackgroundEmpty,
-    BackgroundSession,
+struct SearchState {
+    input: Entity<Input>,
+    query: String,
+    /// The query last searched and what it found, reused until it changes.
+    results: RefCell<(String, Vec<model::SearchResult>)>,
+    active: usize,
+    anchor: AnchorSlot,
+    /// Where the search last drew, so its text follows the nav rows' size.
+    in_nav: bool,
+    reveal: Option<Reveal>,
+    targets: RefCell<HashMap<&'static str, AnchorSlot>>,
 }
-impl SliderKind {
-    fn id(self) -> &'static str {
-        match self {
-            SliderKind::Hue => "hue",
-            SliderKind::Saturation => "saturation",
-            SliderKind::DarkLightness => "dark-lightness",
-            SliderKind::SidebarOpacity => "sidebar-opacity",
-            SliderKind::BackgroundEmpty => "background-empty",
-            SliderKind::BackgroundSession => "background-session",
-        }
-    }
-    fn label(self) -> &'static str {
-        match self {
-            SliderKind::Hue => "Hue",
-            SliderKind::Saturation => "Saturation",
-            SliderKind::DarkLightness => "Dark-mode lightness",
-            SliderKind::SidebarOpacity => "Sidebar opacity",
-            SliderKind::BackgroundEmpty => "Empty chat background visibility",
-            SliderKind::BackgroundSession => "Session background visibility",
-        }
-    }
-    fn range(self) -> (u32, u32) {
-        match self {
-            SliderKind::Hue => (0, 360),
-            SliderKind::Saturation => (0, 100),
-            SliderKind::DarkLightness => (0, 30),
-            SliderKind::SidebarOpacity => (15, 100),
-            SliderKind::BackgroundEmpty | SliderKind::BackgroundSession => (5, 65),
-        }
-    }
-    fn get(self, p: &Preferences) -> u32 {
-        match self {
-            SliderKind::Hue => p.theme_hue,
-            SliderKind::Saturation => p.theme_saturation,
-            SliderKind::DarkLightness => p.theme_dark_lightness,
-            SliderKind::SidebarOpacity => p.sidebar_opacity,
-            SliderKind::BackgroundEmpty => p.chat_background_empty,
-            SliderKind::BackgroundSession => p.chat_background_session,
-        }
-    }
-    fn set(self, p: &mut Preferences, value: u32) {
-        match self {
-            SliderKind::Hue => p.theme_hue = value,
-            SliderKind::Saturation => p.theme_saturation = value,
-            SliderKind::DarkLightness => p.theme_dark_lightness = value,
-            SliderKind::SidebarOpacity => p.sidebar_opacity = value,
-            SliderKind::BackgroundEmpty => p.chat_background_empty = value,
-            SliderKind::BackgroundSession => p.chat_background_session = value,
-        }
-    }
+
+struct SelectState {
+    open: Option<&'static str>,
+    active: usize,
+    focus: FocusHandle,
+    /// Filter field atop long selects, and the open select's list scroll.
+    filter: Entity<Input>,
+    query: String,
+    scroll: ScrollHandle,
+    anchors: RefCell<HashMap<&'static str, AnchorSlot>>,
+}
+
+#[derive(Default)]
+struct SliderState {
+    tracks: RefCell<HashMap<SliderKind, AnchorSlot>>,
+    /// The held slider and its value when the drag began.
+    drag: Option<(SliderKind, u32)>,
+}
+
+struct DiscoveryState {
+    data: data::Discovery,
+    /// The parts found for the selected project since the last refresh.
+    discovered: std::collections::HashSet<data::Part>,
+    /// The part being found. It runs on after its page is left, so only
+    /// that page shows it loading.
+    discovering: Option<data::Part>,
+    task: Option<Task<()>>,
+    selected_project: String,
+    /// Whether pages may run the provider CLIs and Git and read the home
+    /// folder to find what they list. Not without Outside's threads, as in
+    /// the unit tests.
+    reads_machine: bool,
+    /// How many times a page asked the machine, so tests can see none did.
+    #[cfg(test)]
+    machine_asks: usize,
 }
 
 pub(crate) struct SettingsView {
@@ -204,64 +188,32 @@ pub(crate) struct SettingsView {
     ctx: SettingsContext,
     focus: FocusHandle,
     scroll: ScrollHandle,
-    /// The row or group search just landed on, flashing for 1.8s.
-    revealed: Option<String>,
-    pending_scroll: bool,
-    _reveal: Option<Task<()>>,
-    targets: RefCell<HashMap<&'static str, AnchorSlot>>,
-    slider_tracks: RefCell<HashMap<SliderKind, AnchorSlot>>,
-    slider_drag: Option<SliderKind>,
-    select_open: Option<&'static str>,
-    select_active: usize,
-    select_focus: FocusHandle,
-    /// Filter field atop long selects, and the open select's list scroll.
-    select_filter: Entity<Input>,
-    select_query: String,
-    select_scroll: ScrollHandle,
-    select_anchors: RefCell<HashMap<&'static str, AnchorSlot>>,
-    search: Entity<Input>,
-    search_query: String,
-    search_active: usize,
-    search_anchor: AnchorSlot,
-    /// Where the search last drew, so its text follows the nav rows' size.
-    search_in_nav: Option<bool>,
-    keybinding_filter: Entity<Input>,
-    keybinding_query: String,
-    /// The Keybindings row recording new keys.
-    recording: Option<String>,
-    recording_preview: String,
-    recorder_focus: FocusHandle,
-    recording_error: Option<String>,
-    management: Option<management::Editor>,
-    management_generation: u64,
-    binary_anchors: RefCell<HashMap<monocode_core::provider::Kind, AnchorSlot>>,
-    mcp_show_all: bool,
-    mcp_remove_scopes: HashMap<String, String>,
-    mcp_busy: bool,
-    mcp_health: Option<Task<()>>,
-    discovery: data::Discovery,
-    discovery_loading: bool,
-    discovery_task: Option<Task<()>>,
-    selected_project: String,
-    provider_scope: String,
-    mcp_filter: String,
-    fields: HashMap<&'static str, Entity<Input>>,
+    search: SearchState,
+    select: SelectState,
+    sliders: SliderState,
+    providers: pages::ProvidersState,
+    keybindings: pages::KeybindingsState,
+    management: management::State,
+    mcp: pages::McpState,
+    discovery: DiscoveryState,
     connections: pages::ConnectionsState,
-    skill_preview: Option<std::path::PathBuf>,
-    skill_preview_text: Option<Result<std::sync::Arc<skill_document::DocumentData>, String>>,
-    skill_preview_generation: u64,
-    skill_preview_task: Option<Task<()>>,
-    skill_documents: HashMap<(std::path::PathBuf, bool), Entity<skill_document::SkillDocument>>,
-    skill_surface: AnchorSlot,
-    skill_filter: Entity<Input>,
-    skill_query: String,
-    accent_custom: Entity<Input>,
-    accent_custom_open: bool,
-    accent_anchor: AnchorSlot,
+    skills: pages::SkillsState,
+    appearance: pages::AppearanceState,
     mobile: pages::MobileState,
     _subscriptions: Vec<Subscription>,
 }
 impl EventEmitter<SettingsEvent> for SettingsView {}
+
+/// How long the row or group search lands on stays highlighted.
+const REVEAL_FLASH: Duration = Duration::from_millis(1800);
+
+/// The row or group search just landed on.
+struct Reveal {
+    setting: &'static str,
+    /// Still to be scrolled into view, once it has been laid out.
+    scroll: bool,
+    _clear: Task<()>,
+}
 impl Focusable for SettingsView {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus.clone()
@@ -275,12 +227,12 @@ impl SettingsView {
         ctx: SettingsContext,
         cx: &mut Context<Self>,
     ) -> Self {
-        if let Some(center) = crate::accounts::get(cx) {
+        if let Some(center) = crate::accounts::ui(cx) {
             center.update(cx, |center, _| center.hide_emails());
         }
         let search = cx.new(|cx| {
             let mut input = Input::field("Search settings", "Search settings", content(0.35), cx);
-            input.set_font_size(12.);
+            input.set_font_size(14.);
             input
         });
         let keybinding_filter = cx.new(|cx| {
@@ -305,46 +257,56 @@ impl SettingsView {
         });
         let mut subscriptions = vec![
             cx.subscribe(&select_filter, |this, input, _: &input::Changed, cx| {
-                this.select_query = input.read(cx).content.to_string();
-                this.select_active = 0;
-                this.select_scroll.scroll_to_item(0);
+                this.select.query = input.read(cx).text().to_string();
+                this.select.active = 0;
+                this.select.scroll.scroll_to_item(0);
                 cx.notify();
             }),
             cx.subscribe(&skill_filter, |this, input, _: &input::Changed, cx| {
-                this.skill_query = input.read(cx).content.to_string();
+                this.skills.query = input.read(cx).text().to_string();
                 cx.notify();
             }),
             cx.subscribe(&search, |this, input, _: &input::Changed, cx| {
-                this.search_query = input.read(cx).content.to_string();
-                this.search_active = 0;
+                this.search.query = input.read(cx).text().to_string();
+                this.search.active = 0;
                 cx.notify();
             }),
             cx.subscribe(&search, |this, _, _: &input::Submitted, cx| {
-                let results = model::search(&this.search_query, cx.compositor_name());
-                if let Some(result) = results.get(this.search_active).cloned() {
+                let results = this.search_results(cx.compositor_name());
+                if let Some(result) = results.get(this.search.active).cloned() {
                     this.go(result, cx);
                 }
             }),
             cx.subscribe(&keybinding_filter, |this, input, _: &input::Changed, cx| {
-                this.keybinding_query = input.read(cx).content.to_string();
+                this.keybindings.query = input.read(cx).text().to_string();
                 cx.notify();
             }),
             cx.subscribe(&accent_custom, |this, input, _: &input::Changed, cx| {
-                let text = input.read(cx).content.trim().to_owned();
-                if pages::parse_hex(&text).is_some() {
-                    this.update(cx, |p| p.accent_color = Some(text.to_lowercase()));
+                if let Some(color) = crate::theme::parse_hex(input.read(cx).text()) {
+                    this.update(cx, |p| p.accent_color = Some(format!("#{color:06x}")));
                 }
             }),
         ];
-        if let Some(center) = crate::accounts::get(cx) {
-            subscriptions.push(cx.observe(&center, |_, _, cx| cx.notify()));
+        subscriptions.push(cx.on_release(|this, cx| this.connections.cancel_job(cx)));
+        // About shows the updater's status and its check/install button.
+        if let Some(updater) = cx
+            .try_global::<crate::notifications::updater::Shared>()
+            .map(|shared| shared.0.clone())
+        {
+            subscriptions.push(cx.observe(&updater, |_, _, cx| cx.notify()));
+        }
+        // The MCP page lists the servers of the accounts the project runs with.
+        if let Some(accounts) = crate::accounts::get(cx) {
+            subscriptions.push(cx.observe(&accounts, |this, _, cx| this.mcp_accounts_changed(cx)));
         }
         let recorder = cx.weak_entity();
         subscriptions.push(cx.intercept_keystrokes(move |event, window, cx| {
             let _ = recorder.update(cx, |this, cx| {
-                if this.recording.is_some() && this.recorder_focus.is_focused(window) {
+                if this.keybindings.recording.is_some()
+                    && this.keybindings.recorder_focus.is_focused(window)
+                {
                     this.record_key(&event.keystroke, cx);
-                    if this.recording.is_none() {
+                    if this.keybindings.recording.is_none() {
                         window.focus(&this.focus, cx);
                     }
                 }
@@ -358,112 +320,203 @@ impl SettingsView {
             ctx,
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
-            revealed: None,
-            pending_scroll: false,
-            _reveal: None,
-            targets: Default::default(),
-            slider_tracks: Default::default(),
-            slider_drag: None,
-            select_open: None,
-            select_active: 0,
-            select_focus: cx.focus_handle(),
-            select_filter,
-            select_query: String::new(),
-            select_scroll: ScrollHandle::new(),
-            select_anchors: Default::default(),
-            search,
-            search_query: String::new(),
-            search_active: 0,
-            search_anchor: AnchorSlot::default(),
-            search_in_nav: None,
-            keybinding_filter,
-            keybinding_query: String::new(),
-            recording: None,
-            recording_preview: String::new(),
-            recorder_focus: cx.focus_handle(),
-            recording_error: None,
-            management: None,
-            management_generation: 0,
-            binary_anchors: RefCell::default(),
-            mcp_show_all: false,
-            mcp_remove_scopes: HashMap::new(),
-            mcp_busy: false,
-            mcp_health: None,
-            discovery: data::Discovery::default(),
-            discovery_loading: false,
-            discovery_task: None,
-            selected_project,
-            provider_scope: "global".into(),
-            mcp_filter: "all".into(),
-            fields: HashMap::new(),
+            search: SearchState {
+                input: search,
+                query: String::new(),
+                results: Default::default(),
+                active: 0,
+                anchor: AnchorSlot::default(),
+                in_nav: true,
+                reveal: None,
+                targets: Default::default(),
+            },
+            select: SelectState {
+                open: None,
+                active: 0,
+                focus: cx.focus_handle(),
+                filter: select_filter,
+                query: String::new(),
+                scroll: ScrollHandle::new(),
+                anchors: Default::default(),
+            },
+            sliders: SliderState::default(),
+            providers: pages::ProvidersState::new(),
+            keybindings: pages::KeybindingsState {
+                filter: keybinding_filter,
+                query: String::new(),
+                recording: None,
+                preview: String::new(),
+                recorder_focus: cx.focus_handle(),
+                error: None,
+            },
+            management: management::State::default(),
+            mcp: pages::McpState::new(pages::mcp_profiles(cx, &selected_project)),
+            discovery: DiscoveryState {
+                data: data::Discovery::default(),
+                discovered: Default::default(),
+                discovering: None,
+                task: None,
+                selected_project,
+                reads_machine: crate::outside::live(cx),
+                #[cfg(test)]
+                machine_asks: 0,
+            },
             connections: pages::ConnectionsState::default(),
-            skill_preview: None,
-            skill_preview_text: None,
-            skill_preview_generation: 0,
-            skill_preview_task: None,
-            skill_documents: HashMap::new(),
-            skill_surface: AnchorSlot::default(),
-            skill_filter,
-            skill_query: String::new(),
-            accent_custom,
-            accent_custom_open: false,
-            accent_anchor: AnchorSlot::default(),
+            skills: pages::SkillsState {
+                preview: None,
+                preview_text: None,
+                preview_generation: 0,
+                preview_task: None,
+                documents: HashMap::new(),
+                source_paths: std::collections::HashSet::new(),
+                surface: AnchorSlot::default(),
+                filter: skill_filter,
+                query: String::new(),
+                matches: RefCell::default(),
+            },
+            appearance: pages::AppearanceState {
+                accent_custom,
+                accent_custom_open: false,
+                accent_anchor: AnchorSlot::default(),
+                chat_background_file: RefCell::default(),
+            },
             mobile: pages::MobileState::default(),
             _subscriptions: subscriptions,
         };
-        this.watch_mobile(cx);
-        this.watch_connections(cx);
+        this.load_providers(cx);
+        this.enter_page(cx);
         if this.prefs.notifications {
             this.probe_notification_permission(false, cx);
         }
         this.notification_deadline(cx);
-        this.refresh(cx);
         this
     }
+    /// Find everything again: after a project change, an edit, or a click
+    /// on Refresh. Pages not on show find theirs when they next show.
     pub(super) fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.load_providers(cx);
+        self.discovery.discovered.clear();
+        self.discovery.discovering = None;
+        self.discovery.task = None;
+        self.mcp.health = None;
+        self.mcp.health_cache = None;
+        self.mcp.accounts = pages::mcp_profiles(cx, &self.discovery.selected_project);
+        self.appearance.chat_background_file.take();
+        self.discover_page(cx);
+        cx.notify();
+    }
+    fn load_providers(&mut self, cx: &mut Context<Self>) {
         if self.section == Section::Providers
             && let Some(center) = crate::accounts::get(cx)
         {
             center.update(cx, |center, cx| {
-                for kind in monocode_core::accounts::PROVIDERS {
+                for kind in monocode_core::accounts::providers() {
                     center.load_provider(kind, true, cx);
                 }
             });
         }
-        let cwd = self.selected_project.clone();
-        self.discovery_loading = true;
+    }
+    /// Whether the page on show waits for what it lists.
+    pub(super) fn discovery_loading(&self) -> bool {
+        self.discovery.discovering.is_some()
+            && self.discovery.discovering == data::Part::of(self.section)
+    }
+    /// Find what the page on show lists, unless it has been found already.
+    pub(super) fn discover_page(&mut self, cx: &mut Context<Self>) {
+        let Some(part) = data::Part::of(self.section) else {
+            return;
+        };
+        if !self.discovery.reads_machine
+            || self.discovery.discovered.contains(&part)
+            || self.discovery.discovering == Some(part)
+        {
+            return;
+        }
+        #[cfg(test)]
+        {
+            self.discovery.machine_asks += 1;
+        }
+        let cwd = self.discovery.selected_project.clone();
+        let accounts = crate::accounts::mcp_accounts(cx, &cwd);
+        self.discovery.discovering = Some(part);
+        let outside = crate::outside::get(cx);
         let work = cx
             .background_executor()
-            .spawn(async move { data::discover(&cwd) });
-        self.discovery_task = Some(cx.spawn(async move |this, cx| {
-            let data = work.await;
+            .spawn(async move { data::discover(outside.as_deref(), &cwd, part, &accounts) });
+        self.discovery.task = Some(cx.spawn(async move |this, cx| {
+            let found = work.await;
             let _ = this.update(cx, |this, cx| {
-                this.skill_documents.clear();
-                this.discovery = data;
-                this.discovery_loading = false;
-                if this.section == Section::Mcp {
-                    this.refresh_mcp_health(cx);
+                this.discovery.data.store(found);
+                this.discovery.discovered.insert(part);
+                this.discovery.discovering = None;
+                match part {
+                    data::Part::Skills => this.skills.documents.clear(),
+                    data::Part::Mcp => this.mcp_health(cx),
+                    _ => {}
                 }
                 cx.notify();
             });
         }));
-        cx.notify();
     }
     pub(crate) fn set_context(&mut self, ctx: SettingsContext, cx: &mut Context<Self>) {
         if self.ctx != ctx {
-            let remote_changed = match (&self.ctx.remote, &ctx.remote) {
-                (Some(a), Some(b)) => !std::sync::Arc::ptr_eq(a, b),
-                (None, None) => false,
-                _ => true,
-            };
+            let remote_changed = self.ctx.remote != ctx.remote;
             self.ctx = ctx;
             self.mobile_context_changed(cx);
             if remote_changed {
-                self.leave_connections(cx);
+                self.reset_connections(cx);
                 self.watch_connections(cx);
             }
             cx.notify();
         }
+    }
+    pub(crate) fn context(&self) -> &SettingsContext {
+        &self.ctx
+    }
+    pub(crate) fn preferences(&self) -> &Preferences {
+        &self.prefs
+    }
+    pub(crate) fn search_in_nav(&self) -> bool {
+        self.search.in_nav
+    }
+    pub(crate) fn set_skill_source_paths(
+        &mut self,
+        paths: impl IntoIterator<Item = std::path::PathBuf>,
+    ) {
+        self.skills.source_paths = paths.into_iter().collect();
+    }
+    #[cfg(test)]
+    pub(crate) fn machine_asks(&self) -> usize {
+        self.discovery.machine_asks
+    }
+    #[cfg(test)]
+    pub(crate) fn preview_skill_for_test(
+        &mut self,
+        path: std::path::PathBuf,
+        body: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.discovery.data.skills = vec![data::Skill {
+            name: "review".into(),
+            description: "Review changes.".into(),
+            path: path.clone(),
+            scope: "user".into(),
+            provider: "agents".into(),
+        }];
+        self.skills.preview = Some(path);
+        self.skills.preview_text = Some(Ok(skill_document::DocumentData::new(body.to_owned())));
+        cx.notify();
+    }
+    #[cfg(test)]
+    pub(crate) fn is_skill_source(&self, path: &std::path::Path) -> bool {
+        self.skills.source_paths.contains(path)
+    }
+    #[cfg(test)]
+    pub(crate) fn search_text_size(&self, cx: &App) -> f32 {
+        self.search.input.read(cx).text_size()
+    }
+    pub(crate) fn mobile_status(&self) -> Option<monocode_core::mobile::Status> {
+        self.ctx.mobile.clone()
     }
     pub(crate) fn set_preferences(&mut self, prefs: &Preferences, cx: &mut Context<Self>) {
         if &self.prefs != prefs {
@@ -474,21 +527,25 @@ impl SettingsView {
     }
     pub(crate) fn select_section(&mut self, section: Section, cx: &mut Context<Self>) {
         if self.section != section {
-            if let Some(center) = crate::accounts::get(cx) {
+            if let Some(center) = crate::accounts::ui(cx) {
                 center.update(cx, |center, _| center.hide_emails());
             }
-            self.management = None;
-            self.management_generation += 1;
-            self.leave_mobile(cx);
-            self.leave_connections(cx);
-            self.section = section;
-            self.watch_mobile(cx);
-            self.watch_connections(cx);
-            if section == Section::Mcp {
-                self.refresh_mcp_health(cx);
+            // A form waiting on its job stays, hidden, until the job ends;
+            // one left on another page waits there to show its error.
+            if self
+                .management
+                .editor
+                .as_ref()
+                .is_some_and(|e| e.section == self.section && !e.busy)
+            {
+                self.management.editor = None;
+                self.management.generation += 1;
             }
-            self.select_open = None;
-            self.recording = None;
+            self.leave_page(cx);
+            self.section = section;
+            self.enter_page(cx);
+            self.select.open = None;
+            self.keybindings.recording = None;
             self.scroll.set_offset(gpui::point(px(0.), px(0.)));
             cx.notify();
         }
@@ -508,31 +565,37 @@ impl SettingsView {
         if self.dismiss_connections(cx) {
             return true;
         }
-        if self.recording.take().is_some() {
-            self.recording_preview.clear();
+        if self.keybindings.recording.take().is_some() {
+            self.keybindings.preview.clear();
             window.focus(&self.focus, cx);
             cx.notify();
             return true;
         }
-        if self.select_open.take().is_some() {
+        if self.select.open.take().is_some() {
             window.focus(&self.focus, cx);
             cx.notify();
             return true;
         }
-        if !self.search_query.is_empty() {
-            self.search_query.clear();
+        if !self.search.query.is_empty() {
+            self.search.query.clear();
             self.search
+                .input
                 .update(cx, |i, cx| i.set_text(String::new(), cx));
             window.focus(&self.focus, cx);
             cx.notify();
             return true;
         }
-        if self.management.is_some() {
+        if self
+            .management
+            .editor
+            .as_ref()
+            .is_some_and(|e| e.section == self.section)
+        {
             self.close_management(window, cx);
             return true;
         }
-        if self.skill_preview.take().is_some() {
-            window.focus(&self.skill_filter.read(cx).focus_handle(cx), cx);
+        if self.skills.preview.take().is_some() {
+            window.focus(&self.skills.filter.read(cx).focus_handle(cx), cx);
             cx.notify();
             return true;
         }
@@ -546,9 +609,9 @@ impl SettingsView {
         cx.notify();
     }
     fn restore_defaults(&mut self, cx: &mut Context<Self>) {
-        self.accent_custom_open = false;
+        self.appearance.accent_custom_open = false;
         self.update(cx, |p| p.restore_appearance());
-        // onInsetLayout(INSET_LAYOUT_DEFAULT): React's default is the classic layout.
+        // Resetting appearance goes back to the classic layout.
         cx.emit(SettingsEvent::NewLayout(false));
     }
     /// Jump to a search result, on this page or another.
@@ -557,32 +620,36 @@ impl SettingsView {
             self.select_section(result.section, cx);
             cx.emit(SettingsEvent::Section(result.section));
         }
-        self.revealed = result.setting.map(str::to_owned);
-        self.pending_scroll = self.revealed.is_some();
-        self.search_query.clear();
+        self.search.reveal = result.setting.map(|setting| Reveal {
+            setting,
+            scroll: true,
+            _clear: cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(REVEAL_FLASH).await;
+                let _ = this.update(cx, |this, cx| {
+                    this.search.reveal = None;
+                    cx.notify();
+                });
+            }),
+        });
+        self.search.query.clear();
         self.search
+            .input
             .update(cx, |input, cx| input.set_text(String::new(), cx));
-        self._reveal = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(1800))
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                this.revealed = None;
-                this.pending_scroll = false;
-                cx.notify();
-            });
-        }));
         cx.notify();
     }
     /// Centre the revealed row in the page once it has been laid out.
     fn scroll_to_revealed(&mut self) {
-        let Some(id) = self.revealed.clone() else {
-            self.pending_scroll = false;
+        let Some(reveal) = self.search.reveal.as_mut().filter(|reveal| reveal.scroll) else {
             return;
         };
-        let target = self.targets.borrow().get(id.as_str()).and_then(|s| s.get());
+        reveal.scroll = false;
+        let target = self
+            .search
+            .targets
+            .borrow()
+            .get(reveal.setting)
+            .and_then(|s| s.get());
         let viewport = self.scroll.bounds();
-        self.pending_scroll = false;
         let Some(target) = target else {
             return;
         };
@@ -612,7 +679,7 @@ impl SettingsView {
             .flex()
             .items_center()
             .child(
-                crate::shell::titlebar_drag_area()
+                crate::ui::titlebar_drag_area()
                     .min_w_0()
                     .flex_1()
                     .flex()
@@ -682,41 +749,57 @@ impl SettingsView {
 
     /// Moves the highlighted search result; false while no results show.
     fn step_search(&mut self, delta: isize, cx: &mut Context<Self>) -> bool {
-        if self.search_query.trim().is_empty() {
+        if self.search.query.trim().is_empty() {
             return false;
         }
-        let count = model::search(&self.search_query, cx.compositor_name()).len();
+        let count = self.search_results(cx.compositor_name()).len();
         let last = count.saturating_sub(1);
-        self.search_active = self.search_active.saturating_add_signed(delta).min(last);
+        self.search.active = self.search.active.saturating_add_signed(delta).min(last);
         cx.notify();
         true
     }
 
-    /// What the search field shows, so a cached rail can tell it changed.
-    pub(crate) fn search_state(&self) -> (String, usize) {
-        (self.search_query.clone(), self.search_active)
+    fn search_results(&self, compositor: &str) -> Vec<model::SearchResult> {
+        let mut cache = self.search.results.borrow_mut();
+        if cache.0 != self.search.query {
+            *cache = (
+                self.search.query.clone(),
+                model::search(&self.search.query, compositor),
+            );
+        }
+        cache.1.clone()
     }
 
-    /// The settings search: atop the settings nav, or in the header while
-    /// the nav is collapsed.
-    pub(crate) fn search_field(&mut self, in_nav: bool, cx: &mut Context<Self>) -> AnyElement {
-        let results = model::search(&self.search_query, cx.compositor_name());
-        let open = !self.search_query.trim().is_empty();
-        let weak = cx.weak_entity();
-        if self.search_in_nav != Some(in_nav) {
-            self.search_in_nav = Some(in_nav);
-            self.search.update(cx, |i, cx| {
+    #[cfg(test)]
+    pub(crate) fn search_state(&self) -> (String, usize) {
+        (self.search.query.clone(), self.search.active)
+    }
+
+    /// The search sits atop the nav, or in the header while the nav is
+    /// collapsed; its text follows the nav rows' size.
+    pub(crate) fn set_search_in_nav(&mut self, in_nav: bool, cx: &mut Context<Self>) {
+        if self.search.in_nav != in_nav {
+            self.search.in_nav = in_nav;
+            self.search.input.update(cx, |i, cx| {
                 i.set_font_size(if in_nav { 14. } else { 12. });
                 cx.notify();
             });
         }
+    }
+
+    /// The settings search: atop the settings nav, or in the header while
+    /// the nav is collapsed.
+    pub(crate) fn search_field(&self, in_nav: bool, cx: &mut Context<Self>) -> AnyElement {
+        let results = self.search_results(cx.compositor_name());
+        let open = !self.search.query.trim().is_empty();
+        let weak = cx.weak_entity();
         div()
             .id("settings-search")
             .debug_selector(|| "settings-search".into())
             .relative()
             .flex_shrink_0()
             .when(in_nav, |d| d.w_full())
-            .child(self.search_anchor.probe())
+            .child(self.search.anchor.probe())
             .child(
                 div()
                     .flex()
@@ -740,8 +823,8 @@ impl SettingsView {
                             .flex_shrink_0()
                             .text_color(content(0.45)),
                     )
-                    .child(div().min_w_0().flex_1().child(self.search.clone()))
-                    .when(!self.search_query.is_empty(), |d| {
+                    .child(div().min_w_0().flex_1().child(self.search.input.clone()))
+                    .when(!self.search.query.is_empty(), |d| {
                         d.child(
                             div()
                                 .id("clear-settings-search")
@@ -757,9 +840,10 @@ impl SettingsView {
                                 .child(icon("x", 12.).text_color(content(0.45)))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.search
+                                        .input
                                         .update(cx, |i, cx| i.set_text(String::new(), cx));
-                                    this.search_query.clear();
-                                    window.focus(&this.search.focus_handle(cx), cx);
+                                    this.search.query.clear();
+                                    window.focus(&this.search.input.focus_handle(cx), cx);
                                     cx.notify();
                                 })),
                         )
@@ -779,32 +863,24 @@ impl SettingsView {
                 }
             }))
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
-                if this.search_query.trim().is_empty() {
+                if this.search.query.trim().is_empty() {
                     return;
                 }
-                match event.keystroke.key.as_str() {
-                    "down" => {
-                        this.step_search(1, cx);
-                    }
-                    "up" => {
-                        this.step_search(-1, cx);
-                    }
-                    "escape" => {
-                        this.search_query.clear();
-                        this.search
-                            .update(cx, |i, cx| i.set_text(String::new(), cx));
-                    }
-                    _ => return,
+                if event.keystroke.key == "escape" {
+                    this.search.query.clear();
+                    this.search
+                        .input
+                        .update(cx, |i, cx| i.set_text(String::new(), cx));
+                    cx.stop_propagation();
+                    cx.notify();
                 }
-                cx.stop_propagation();
-                cx.notify();
             }))
             .when(open, |d| {
-                let active = self.search_active;
+                let active = self.search.active;
                 d.child(
                     popover(
                         "settings-search-results",
-                        Anchor::Slot(self.search_anchor.clone()),
+                        Anchor::Slot(self.search.anchor.clone()),
                     )
                     .side(Side::Bottom)
                     .align(if in_nav { Align::Start } else { Align::End })
@@ -813,8 +889,9 @@ impl SettingsView {
                     .padding(4.)
                     .on_dismiss(move |_, cx| {
                         let _ = weak.update(cx, |this, cx| {
-                            this.search_query.clear();
+                            this.search.query.clear();
                             this.search
+                                .input
                                 .update(cx, |i, cx| i.set_text(String::new(), cx));
                             cx.notify();
                         });
@@ -876,8 +953,8 @@ impl SettingsView {
                                             .child(tag),
                                     )
                                     .on_mouse_move(cx.listener(move |this, _, _, cx| {
-                                        if this.search_active != ix {
-                                            this.search_active = ix;
+                                        if this.search.active != ix {
+                                            this.search.active = ix;
                                             cx.notify();
                                         }
                                     }))
@@ -1058,32 +1135,29 @@ pub(crate) fn nav(
 
 impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.pending_scroll {
-            let weak = cx.weak_entity();
-            window.on_next_frame(move |_, cx| {
-                let _ = weak.update(cx, |this, cx| {
-                    this.scroll_to_revealed();
-                    cx.notify();
-                });
+        if self
+            .search
+            .reveal
+            .as_ref()
+            .is_some_and(|reveal| reveal.scroll)
+        {
+            crate::frame::after_paint(&cx.weak_entity(), window, |this, cx| {
+                this.scroll_to_revealed();
+                cx.notify();
             });
         }
         self.notification_window_state(window, cx);
         self.connections_window_state(window, cx);
         let page = self.page(window, cx);
-        let narrow = self
-            .scroll
-            .bounds()
-            .size
-            .width
-            .as_f32()
-            .finite_and(|w| w > 0. && w < 560.);
+        let width = self.scroll.bounds().size.width.as_f32();
+        let narrow = width.is_finite() && width > 0. && width < 560.;
         div()
             .id("settings-view")
             .debug_selector(|| "settings-view".into())
             .role(Role::Region)
             .aria_label("Settings")
-            .track_focus(if self.recording.is_some() {
-                &self.recorder_focus
+            .track_focus(if self.keybindings.recording.is_some() {
+                &self.keybindings.recorder_focus
             } else {
                 &self.focus
             })
@@ -1094,19 +1168,7 @@ impl Render for SettingsView {
             .flex()
             .flex_col()
             .text_color(content(1.))
-            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
-                if let Some(kind) = this.slider_drag {
-                    if event.pressed_button == Some(MouseButton::Left) {
-                        this.slide(kind, event.position.x, cx);
-                    } else {
-                        this.slider_drag = None;
-                    }
-                }
-            }))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _, _, _| this.slider_drag = None),
-            )
+            .child(slider::drag_watch(cx.weak_entity(), Self::drag_slider))
             .children(if self.section == Section::Skills {
                 page
             } else {
@@ -1140,14 +1202,5 @@ impl Render for SettingsView {
             })
             .children(self.management_overlay(window, cx))
             .children(self.notification_overlay(cx))
-    }
-}
-
-trait FiniteAnd {
-    fn finite_and(self, f: impl FnOnce(f32) -> bool) -> bool;
-}
-impl FiniteAnd for f32 {
-    fn finite_and(self, f: impl FnOnce(f32) -> bool) -> bool {
-        self.is_finite() && f(self)
     }
 }

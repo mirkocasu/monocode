@@ -1,14 +1,30 @@
 //! Mono details content inside the shell's shared right sidebar.
-use super::panel_stack::{PanelStack, Pose};
-use super::*;
+use super::{
+    Monos,
+    panel_stack::{PanelStack, Pose},
+    panels::Route,
+};
+use gpui::{
+    AnyElement, App, Context, Entity, Focusable, Render, Role, SharedString, Subscription,
+    WeakEntity, Window, div, prelude::*, px,
+};
+use monocode_core::mono::Mono;
 use std::time::Instant;
 
 impl Monos {
     pub(crate) fn native_detail_content(&self, cx: &App) -> bool {
-        self.details.read(cx).native_content()
-            || matches!(&self.route, Some(Route::Document(id))
-                if self.current().is_some_and(|m| m.documents.iter().any(|d| &d.id == id && d.kind == "html")))
+        self.surfaces.overview.details.read(cx).native_content()
+            || self
+                .current()
+                .zip(self.surfaces.overview.route.as_ref())
+                .is_some_and(|(mono, route)| shows_html(mono, route))
     }
+}
+/// Whether `route` shows one of the Mono's legacy html documents: a native
+/// web view, which replaying cached quads would leave out of place.
+fn shows_html(mono: &Mono, route: &Route) -> bool {
+    matches!(route, Route::Document(id)
+        if mono.documents.iter().any(|d| &d.id == id && d.kind == "html"))
 }
 
 pub(crate) struct Overview {
@@ -94,11 +110,15 @@ impl Focusable for Overview {
 
 impl Render for Overview {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        let _frame_guard = crate::store::frame_lock_guard();
         let now = Instant::now();
         let state = self
             .manager
             .read_with(cx, |m, _| {
-                m.current().cloned().map(|mono| (mono, m.route.clone()))
+                m.current()
+                    .cloned()
+                    .map(|mono| (mono, m.surfaces.overview.route.clone()))
             })
             .ok()
             .flatten();
@@ -113,9 +133,10 @@ impl Render for Overview {
             if frame.animating {
                 window.request_animation_frame();
             }
-            self.native_content = frame.pages.iter().any(|page| {
-                matches!(&page.route, Route::Document(id) if mono.documents.iter().any(|d| &d.id == id && d.kind == "html"))
-            });
+            self.native_content = frame
+                .pages
+                .iter()
+                .any(|page| shows_html(&mono, &page.route));
             let original = self.original_chrome;
             let _ = self.manager.update(cx, |m, cx| {
                 let content = m.overview_panel(&mono, window, cx);
@@ -162,7 +183,7 @@ impl Render for Overview {
                         .h(px(self.top_inset))
                         .flex_shrink_0()
                         .border_b_1()
-                        .border_color(crate::right_panel::stroke()),
+                        .border_color(crate::ui::stroke()),
                 )
             })
             .child(

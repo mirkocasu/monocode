@@ -1,8 +1,19 @@
-//! App.tsx / handoffTurn.ts's bounded recap from the outgoing bound provider.
+//! The bounded recap a provider switch takes from the outgoing provider.
 use super::*;
 use monocode_core::agent::{AccessMode, Decision, Handoff, ProviderSwitch};
+use monocode_core::transcript::edited_paths;
 use std::{path::Path, sync::mpsc, time::Instant};
 
+/// The outgoing provider is asked for a recap only when its turns changed
+/// files: a failed or cancelled edit left nothing to recap.
+pub(super) fn has_edits(rows: &[Row]) -> bool {
+    !edited_paths(rows).is_empty()
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "The turn worker's inputs, passed through as they stand"
+)]
 pub(super) fn prepare(
     session: i64,
     source: &ProviderSwitch,
@@ -11,6 +22,7 @@ pub(super) fn prepare(
     rows: &[Row],
     root: Option<std::path::PathBuf>,
     user_cancel: Arc<AtomicBool>,
+    resolve_binary: &dyn Fn(Kind) -> Option<std::path::PathBuf>,
 ) -> Handoff {
     let kind = Kind::from_id(&source.from);
     let cwd = if source.cwd.is_empty() {
@@ -20,21 +32,12 @@ pub(super) fn prepare(
     };
     let mut brief = String::new();
     let mut binding = source.provider_id.clone();
-    let has_edits = rows.iter().filter(|row| row.role == "tool").any(|row| {
-        serde_json::from_str::<monocode_core::tool::ToolCall>(&row.text)
-            .ok()
-            .is_some_and(|tool| {
-                matches!(
-                    tool.summary().0.as_str(),
-                    "Edit" | "Write" | "MultiEdit" | "NotebookEdit"
-                )
-            })
-    });
+    let has_edits = has_edits(rows);
     if !source.skip_outgoing_recap
         && source.provider_id.is_some()
         && has_edits
         && !user_cancel.load(Ordering::Relaxed)
-        && let Some(binary) = provider::resolve(kind)
+        && let Some(binary) = resolve_binary(kind)
     {
         let cancel = Arc::new(AtomicBool::new(false));
         let timer_cancel = cancel.clone();
@@ -55,10 +58,9 @@ pub(super) fn prepare(
             }
         });
         let mut account = source.account.clone();
-        if account.id != monocode_core::accounts::DEFAULT && account.root.is_none() {
-            account.root = root;
-        }
+        account.attach_root(root.as_deref());
         let request = Request {
+            owner: Some(session),
             kind,
             binary,
             cwd: cwd.into(),
@@ -76,42 +78,41 @@ pub(super) fn prepare(
                 access: AccessMode::Supervised,
                 ..Default::default()
             },
+            turn: Default::default(),
         };
         let (controls, control_rx) = mpsc::channel();
-        let _ = monocode_core::process::owned_by(session, || {
-            provider::run_with_controls(request, cancel, Some(control_rx), |events| {
-                for event in events {
-                    match event {
-                        Event::Text(text) => {
-                            // The retained packet is at most 1,800 characters.
-                            // Ignore an unhelpful oversized recap without
-                            // introducing another provider failure condition.
-                            if brief.len() < 64 * 1024 {
-                                let mut end = text.len().min(64 * 1024 - brief.len());
-                                while !text.is_char_boundary(end) {
-                                    end -= 1;
-                                }
-                                brief.push_str(&text[..end]);
+        let _ = provider::run_with_controls(request, cancel, Some(control_rx), |events| {
+            for event in events {
+                match event {
+                    Event::Text(text) => {
+                        // Read at most 64 KiB of the recap; the brief kept from it is
+                        // limited to 1,800 characters. An oversized recap is cut,
+                        // not failed, so the switch adds no provider failure.
+                        if brief.len() < 64 * 1024 {
+                            let mut end = text.len().min(64 * 1024 - brief.len());
+                            while !text.is_char_boundary(end) {
+                                end -= 1;
                             }
+                            brief.push_str(&text[..end]);
                         }
-                        Event::SessionId(id) => binding = Some(id),
-                        Event::Approval(request) => {
-                            let _ = controls.send(Control {
-                                id: request.id,
-                                decision: Decision::Deny,
-                            });
-                        }
-                        Event::Question(request) => {
-                            let _ = controls.send(Control {
-                                id: request.id,
-                                decision: Decision::Deny,
-                            });
-                        }
-                        _ => {}
                     }
+                    Event::SessionId(id) => binding = Some(id),
+                    Event::Approval(request) => {
+                        let _ = controls.send(Control {
+                            id: request.id,
+                            decision: Decision::Deny,
+                        });
+                    }
+                    Event::Question(request) => {
+                        let _ = controls.send(Control {
+                            id: request.id,
+                            decision: Decision::Deny,
+                        });
+                    }
+                    _ => {}
                 }
-                Ok(())
-            })
+            }
+            Ok(())
         });
         let _ = settled.send(());
         let _ = timer.join();

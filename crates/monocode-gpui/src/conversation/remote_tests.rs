@@ -1,9 +1,15 @@
 //! UI invariants around the host-owned conversation and the next local draft.
-use super::*;
-use gpui::TestAppContext;
+use super::{Conversation, SessionChanged};
+use crate::store::Database;
+use gpui::{Entity, TestAppContext, prelude::*};
 use serde_json::json;
-use std::path::PathBuf;
-use std::sync::Mutex;
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 fn conversation(cx: &mut TestAppContext) -> Entity<Conversation> {
     let store = monocode_core::store::Store::open(Path::new(":memory:")).unwrap();
@@ -11,15 +17,15 @@ fn conversation(cx: &mut TestAppContext) -> Entity<Conversation> {
     summary.cwd = "remote://remote-ui-tests/home/me/project".into();
     cx.update(|cx| {
         cx.new(|cx| {
-            let mut view = Conversation::new(summary, Arc::new(Mutex::new(store)), cx);
-            view.loaded = true;
-            view.remote_state.online = true;
-            view.remote_state.capabilities =
-                ["sessions.draft", "sessions.plan", "attachments.upload"]
-                    .into_iter()
-                    .map(str::to_owned)
-                    .collect();
-            view.input.update(cx, |input, cx| {
+            let mut view = Conversation::new(summary, Database::new(store), cx);
+            view.turn.set_loaded(true);
+            view.remote_state.set_online_for_test(true);
+            view.remote_state.set_capabilities_for_test(&[
+                "sessions.draft",
+                "sessions.plan",
+                "attachments.upload",
+            ]);
+            view.composer.input().update(cx, |input, cx| {
                 input.set_text("Keep this next message".into(), cx)
             });
             view
@@ -44,17 +50,24 @@ fn offline_pending_and_busy_guards_preserve_typed_message(cx: &mut TestAppContex
                 (true, true, true, false, "command needs confirmation"),
                 (true, true, false, true, "remote turn to finish"),
             ] {
-                view.loaded = loaded;
-                view.remote_state.online = online;
-                view.remote_state.pending = pending;
-                view.busy = busy;
+                view.turn.set_loaded(loaded);
+                view.remote_state.set_online_for_test(online);
+                view.remote_state.set_pending_for_test(pending);
+                view.turn.set_busy(busy);
                 view.send(cx);
-                assert!(view.status.contains(expected), "{}", view.status);
-                assert_eq!(view.input.read(cx).content, "Keep this next message");
-                assert!(view.follow_ups.state.messages.is_empty());
+                assert!(
+                    view.turn.status().contains(expected),
+                    "{}",
+                    view.turn.status()
+                );
+                assert_eq!(
+                    view.composer.input().read(cx).text(),
+                    "Keep this next message"
+                );
+                assert!(view.follow_ups.is_empty());
                 assert!(view.transcript.read(cx).source_rows().is_empty());
             }
-            view.busy = false;
+            view.turn.set_busy(false);
         })
     });
 }
@@ -64,29 +77,30 @@ fn remote_capability_and_command_guards_keep_composer_and_attachments(cx: &mut T
     let view = conversation(cx);
     cx.update(|cx| {
         view.update(cx, |view, cx| {
-            view.remote_state.capabilities.clear();
-            view.attachments = vec![PathBuf::from("/home/me/design.png")];
+            view.remote_state.clear_capabilities_for_test();
+            view.composer.attachments_mut().paths = vec![PathBuf::from("/home/me/design.png")];
             assert!(view.remote_send_guard(cx));
-            assert!(view.status.contains("attachments"));
-            assert_eq!(view.attachments.len(), 1);
-            view.attachments.clear();
+            assert!(view.turn.status().contains("attachments"));
+            assert_eq!(view.composer.attachments().paths.len(), 1);
+            view.composer.attachments_mut().paths.clear();
             view.settings.plan = true;
             assert!(view.remote_send_guard(cx));
-            assert!(view.status.contains("Plan mode"));
+            assert!(view.turn.status().contains("Plan mode"));
             view.settings.plan = false;
-            view.follow_ups.draft_selected = true;
+            view.follow_ups.set_draft_selected(true);
             assert!(view.remote_send_guard(cx));
-            assert!(view.status.contains("save drafts"));
-            view.follow_ups.draft_selected = false;
+            assert!(view.turn.status().contains("save drafts"));
+            view.follow_ups.set_draft_selected(false);
             for command in [
                 "/operator delegate this",
                 "/orchestrate a task",
                 "/add-to-folder name",
             ] {
-                view.input
+                view.composer
+                    .input()
                     .update(cx, |input, cx| input.set_text(command.into(), cx));
                 assert!(view.remote_send_guard(cx));
-                assert_eq!(view.input.read(cx).content.as_ref(), command);
+                assert_eq!(view.composer.input().read(cx).text().as_ref(), command);
             }
         })
     });
@@ -100,13 +114,19 @@ fn restoring_host_saved_draft_preserves_the_next_typed_message(cx: &mut TestAppC
             view.install_remote_draft(&json!({"session": {"blocks": [
             {"id": "saved-remote-draft", "role": "user", "draft": true, "text": "Saved on the host"}
         ]}}), cx);
-            let draft = view.follow_ups.state.draft.as_ref().unwrap();
+            let draft = view.follow_ups.draft().unwrap();
             assert_eq!(draft.id, "saved-remote-draft");
             assert_eq!(draft.text, "Saved on the host");
-            assert_eq!(view.input.read(cx).content, "Keep this next message");
+            assert_eq!(
+                view.composer.input().read(cx).text(),
+                "Keep this next message"
+            );
             view.install_remote_draft(&json!({"session": {"blocks": []}}), cx);
-            assert!(view.follow_ups.state.draft.is_none());
-            assert_eq!(view.input.read(cx).content, "Keep this next message");
+            assert!(!view.follow_ups.has_draft());
+            assert_eq!(
+                view.composer.input().read(cx).text(),
+                "Keep this next message"
+            );
         })
     });
 }
@@ -114,7 +134,7 @@ fn restoring_host_saved_draft_preserves_the_next_typed_message(cx: &mut TestAppC
 #[gpui::test]
 fn dropping_remote_conversation_does_not_cancel_its_host_turn(cx: &mut TestAppContext) {
     let view = conversation(cx);
-    let cancel = cx.update(|cx| view.read(cx).cancel.clone());
+    let cancel = cx.update(|cx| view.read(cx).turn.cancel().clone());
     cx.update(|_| drop(view));
     cx.run_until_parked();
     assert!(!cancel.load(Ordering::Relaxed));
@@ -123,7 +143,7 @@ fn dropping_remote_conversation_does_not_cancel_its_host_turn(cx: &mut TestAppCo
     let local_cancel = cx.update(|cx| {
         local.update(cx, |view, _| {
             view.summary.cwd = "/local/project".into();
-            view.cancel.clone()
+            view.turn.cancel().clone()
         })
     });
     cx.update(|_| drop(local));
@@ -138,11 +158,16 @@ struct HostFixture {
     requests: Arc<Mutex<Vec<serde_json::Value>>>,
     stop: Arc<AtomicBool>,
     server: Option<std::thread::JoinHandle<()>>,
-    directory: PathBuf,
+    address: std::net::SocketAddr,
+    _directory: crate::shell::scratch_dir::ScratchDir,
     /// A running host turn goes idle after this many syncs.
     idle_after: Arc<std::sync::atomic::AtomicUsize>,
     /// From this sync on (0: never) the host reports a title it chose itself.
     rename_at: Arc<std::sync::atomic::AtomicUsize>,
+    /// While set, the host refuses every sync.
+    refusing: Arc<AtomicBool>,
+    snapshot: Arc<Mutex<serde_json::Value>>,
+    sync_by_revision: Arc<Mutex<std::collections::HashMap<Option<u64>, serde_json::Value>>>,
 }
 impl HostFixture {
     fn new(running: bool, saved_draft: bool) -> Self {
@@ -151,11 +176,14 @@ impl HostFixture {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let environment = format!("remote-ui-{}-{nonce}", std::process::id());
-        let directory = std::env::temp_dir().join(&environment);
+        // The clock ticks in microseconds; hosts made together need distinct identities.
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let serial = NEXT.fetch_add(1, Ordering::Relaxed);
+        let environment = format!("remote-ui-{}-{nonce}-{serial}", std::process::id());
+        let directory = crate::shell::scratch_dir::ScratchDir::new("remote-ui");
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
+        let address = listener.local_addr().unwrap();
+        let url = format!("http://{address}");
         let descriptor = json!({"protocolVersion": 1, "environmentId": environment, "name": "UI test host", "providers": ["codex"], "capabilities": ["sessions.draft", "sessions.plan", "attachments.upload", "sessions.sync"]});
         let snapshot = json!({"projectId": "project", "revision": 1, "status": if running {"running"} else {"idle"}, "runId": if running {json!("host-run")} else {serde_json::Value::Null}, "updatedAt": 42,
             "session": {"id": "host-session", "title": "Conversation on host", "harness": "codex", "model": "codex:gpt-test", "runtimeMode": "supervised", "modelSettings": {}, "blocks": if saved_draft { json!([{ "id": "host-saved-draft", "role": "user", "draft": true, "text": "Saved host draft" }]) } else {json!([])} }
@@ -169,19 +197,19 @@ impl HostFixture {
         let idles = idle_after.clone();
         let rename_at = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let renames = rename_at.clone();
+        let refusing = Arc::new(AtomicBool::new(false));
+        let refuses = refusing.clone();
+        let snapshot_state = Arc::new(Mutex::new(snapshot));
+        let server_snapshot = snapshot_state.clone();
+        let sync_by_revision = Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let server_by_revision = sync_by_revision.clone();
         let server = std::thread::spawn(move || {
-            let mut snapshot = snapshot;
             let mut syncs = 0;
             while !done.load(Ordering::Relaxed) {
-                let (mut stream, _) = match listener.accept() {
-                    Ok(value) => value,
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(std::time::Duration::from_millis(1));
-                        continue;
-                    }
-                    Err(error) => panic!("host accept: {error}"),
-                };
-                stream.set_nonblocking(false).unwrap();
+                let (mut stream, _) = listener.accept().expect("host accept");
+                if done.load(Ordering::Relaxed) {
+                    break;
+                }
                 stream
                     .set_read_timeout(Some(std::time::Duration::from_secs(2)))
                     .unwrap();
@@ -207,24 +235,40 @@ impl HostFixture {
                     "environment.describe" => descriptor.clone(),
                     "sessions.sync" => {
                         syncs += 1;
-                        let renamed = renames.load(Ordering::Relaxed);
-                        if renamed > 0 && syncs >= renamed {
-                            snapshot["session"]["title"] = json!("Named by the host");
+                        let asked_revision = request["params"]["revision"].as_u64();
+                        if let Some(response) =
+                            server_by_revision.lock().unwrap().remove(&asked_revision)
+                        {
+                            json!({"kind": "snapshot", "value": response})
+                        } else {
+                            let mut snapshot = server_snapshot.lock().unwrap();
+                            let renamed = renames.load(Ordering::Relaxed);
+                            if renamed > 0 && syncs >= renamed {
+                                snapshot["session"]["title"] = json!("Named by the host");
+                            }
+                            if running && syncs > idles.load(Ordering::Relaxed) {
+                                snapshot["status"] = json!("idle");
+                                snapshot["runId"] = serde_json::Value::Null;
+                                snapshot["revision"] = json!(2);
+                            }
+                            json!({"kind": "snapshot", "value": snapshot.clone()})
                         }
-                        if running && syncs > idles.load(Ordering::Relaxed) {
-                            snapshot["status"] = json!("idle");
-                            snapshot["runId"] = serde_json::Value::Null;
-                            snapshot["revision"] = json!(2);
-                        }
-                        json!({"kind": "snapshot", "value": snapshot})
                     }
                     "commands.dispatch" => {
                         let command = &request["params"];
+                        // A host's snapshot reaches the revision it receipted.
+                        server_snapshot.lock().unwrap()["revision"] = json!(2);
                         json!({"commandId": command["commandId"], "sessionId": "host-session", "revision": 2})
                     }
                     _ => json!({}),
                 };
-                let body = json!({"result": result}).to_string();
+                let body =
+                    if request["method"] == "sessions.sync" && refuses.load(Ordering::Relaxed) {
+                        json!({"error": "The host is busy"})
+                    } else {
+                        json!({"result": result})
+                    }
+                    .to_string();
                 write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
             }
         });
@@ -240,22 +284,37 @@ impl HostFixture {
         let summary = store.register_remote_summary(&project, &initial).unwrap();
         Self {
             client,
-            store: Arc::new(Mutex::new(store)),
+            store: Database::new(store),
             summary,
             requests,
             stop,
             server: Some(server),
-            directory,
+            address,
+            _directory: directory,
             idle_after,
             rename_at,
+            refusing,
+            snapshot: snapshot_state,
+            sync_by_revision,
         }
+    }
+    fn set_blocks(&self, revision: u64, blocks: serde_json::Value) {
+        let mut snapshot = self.snapshot.lock().unwrap();
+        snapshot["revision"] = json!(revision);
+        snapshot["session"]["blocks"] = blocks;
+    }
+    fn reply_for_revision(&self, asked: Option<u64>, revision: u64, blocks: serde_json::Value) {
+        let mut next = self.snapshot.lock().unwrap().clone();
+        next["revision"] = json!(revision);
+        next["session"]["blocks"] = blocks;
+        self.sync_by_revision.lock().unwrap().insert(asked, next);
     }
     fn conversation(&self, cx: &mut TestAppContext) -> Entity<Conversation> {
         cx.update(|cx| {
             cx.new(|cx| {
                 let mut view = Conversation::new(self.summary.clone(), self.store.clone(), cx);
-                view.remote_state.client = Some(self.client.clone());
-                view.input.update(cx, |input, cx| {
+                view.remote_state.set_client_for_test(self.client.clone());
+                view.composer.input().update(cx, |input, cx| {
                     input.set_text("Keep this next message".into(), cx)
                 });
                 view.load_remote(cx);
@@ -264,20 +323,14 @@ impl HostFixture {
         })
     }
     fn wait(&self, view: &Entity<Conversation>, cx: &mut TestAppContext, settled: bool) {
-        for _ in 0..1000 {
-            cx.run_until_parked();
-            if cx.update(|cx| {
-                let view = view.read(cx);
-                view.loaded && (!settled || (!view.busy && !view.remote_state.refreshing))
-            }) {
-                return;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
+        cx.run_until_parked();
         cx.update(|cx| {
-            panic!(
+            let view = view.read(cx);
+            assert!(
+                view.turn.loaded()
+                    && (!settled || (!view.turn.busy() && !view.remote_state.refreshing())),
                 "remote conversation did not settle: {}",
-                view.read(cx).status
+                view.turn.status()
             )
         });
     }
@@ -285,13 +338,14 @@ impl HostFixture {
 impl Drop for HostFixture {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        // Unblocks the server thread's pending accept.
+        let _ = std::net::TcpStream::connect(self.address);
         if let Some(server) = self.server.take() {
             let result = server.join();
             if !std::thread::panicking() {
                 result.unwrap();
             }
         }
-        let _ = std::fs::remove_dir_all(&self.directory);
     }
 }
 
@@ -302,13 +356,13 @@ fn snapshot_load_restores_host_draft_without_replacing_unsent_composer(cx: &mut 
     host.wait(&view, cx, true);
     cx.update(|cx| {
         let view = view.read(cx);
-        assert!(view.remote_state.online);
+        assert!(view.remote_state.online());
         assert_eq!(view.summary.title, "Conversation on host");
+        assert_eq!(view.follow_ups.draft().unwrap().text, "Saved host draft");
         assert_eq!(
-            view.follow_ups.state.draft.as_ref().unwrap().text,
-            "Saved host draft"
+            view.composer.input().read(cx).text(),
+            "Keep this next message"
         );
-        assert_eq!(view.input.read(cx).content, "Keep this next message");
     });
     assert!(
         !host
@@ -322,6 +376,8 @@ fn snapshot_load_restores_host_draft_without_replacing_unsent_composer(cx: &mut 
 
 /// The GPUI test executor runs the remote observer inline, so the host itself
 /// scripts the turn: it renames the conversation on sync 3 and goes idle on 4.
+/// The consumer folds what queued up, so the rename and the idle arrive
+/// together here; the update-by-update case is covered in `submission_tests`.
 #[gpui::test]
 fn a_host_title_change_reaches_the_busy_view_without_a_rename_request(cx: &mut TestAppContext) {
     let host = HostFixture::new(true, false);
@@ -335,7 +391,7 @@ fn a_host_title_change_reaches_the_busy_view_without_a_rename_request(cx: &mut T
             let view = view.read(cx);
             log.lock()
                 .unwrap()
-                .push((view.busy, view.summary.title.to_string()));
+                .push((view.turn.busy(), view.summary.title.to_string()));
         })
     });
     host.wait(&view, cx, true);
@@ -346,8 +402,8 @@ fn a_host_title_change_reaches_the_busy_view_without_a_rename_request(cx: &mut T
     });
     let seen = seen.lock().unwrap();
     assert!(
-        seen.contains(&(true, "Named by the host".to_owned())),
-        "chrome must be told while the turn is still running: {seen:?}"
+        seen.iter().any(|(_, title)| title == "Named by the host"),
+        "chrome must be told the host's title: {seen:?}"
     );
     let requests = host.requests.lock().unwrap();
     assert!(
@@ -371,6 +427,118 @@ fn a_host_title_change_reaches_the_busy_view_without_a_rename_request(cx: &mut T
     );
 }
 
+impl HostFixture {
+    fn syncs(&self) -> usize {
+        self.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r["method"] == "sessions.sync")
+            .count()
+    }
+    /// One beat of the shell's remote clock for this conversation.
+    fn poll(&self, view: &Entity<Conversation>, cx: &mut TestAppContext) {
+        cx.update(|cx| view.update(cx, |view, cx| view.poll_remote(cx)));
+        self.wait(view, cx, true);
+    }
+}
+
+#[gpui::test]
+fn a_poll_of_an_unchanged_host_wakes_nobody(cx: &mut TestAppContext) {
+    let host = HostFixture::new(false, false);
+    let view = host.conversation(cx);
+    host.wait(&view, cx, true);
+    let changes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let redraws = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (counted, drawn) = (changes.clone(), redraws.clone());
+    let _subscriptions = cx.update(|cx| {
+        (
+            cx.subscribe(&view, move |_, _: &SessionChanged, _| {
+                counted.fetch_add(1, Ordering::Relaxed);
+            }),
+            cx.observe(&view, move |_, _| {
+                drawn.fetch_add(1, Ordering::Relaxed);
+            }),
+        )
+    });
+    let before = host.syncs();
+    host.poll(&view, cx);
+    assert!(host.syncs() > before, "the host was asked");
+    assert_eq!(changes.load(Ordering::Relaxed), 0);
+    assert_eq!(redraws.load(Ordering::Relaxed), 0);
+
+    host.rename_at.store(1, Ordering::Relaxed);
+    host.poll(&view, cx);
+    assert_eq!(changes.load(Ordering::Relaxed), 1);
+    cx.update(|cx| assert_eq!(view.read(cx).summary.title, "Named by the host"));
+}
+
+#[gpui::test]
+fn a_poll_keeps_a_message_the_user_is_reading_and_an_edit_the_host_has_not_echoed(
+    cx: &mut TestAppContext,
+) {
+    let host = HostFixture::new(false, false);
+    let view = host.conversation(cx);
+    host.wait(&view, cx, true);
+    cx.update(|cx| {
+        view.update(cx, |view, _| {
+            view.turn
+                .set_status("Wait for the current turn and queued messages before /visualize.");
+            view.summary.pinned = true;
+        })
+    });
+    host.poll(&view, cx);
+    cx.update(|cx| {
+        let view = view.read(cx);
+        assert!(
+            view.turn.status().starts_with("Wait for the current turn"),
+            "{}",
+            view.turn.status()
+        );
+        assert!(view.summary.pinned, "the host has not echoed the pin yet");
+    });
+}
+
+#[gpui::test]
+fn a_failed_poll_keeps_the_held_session_so_the_next_asks_only_for_changes(cx: &mut TestAppContext) {
+    let host = HostFixture::new(false, false);
+    let view = host.conversation(cx);
+    host.wait(&view, cx, true);
+    host.refusing.store(true, Ordering::Relaxed);
+    host.poll(&view, cx);
+    cx.update(|cx| assert!(!view.read(cx).remote_state.online()));
+    host.refusing.store(false, Ordering::Relaxed);
+    host.poll(&view, cx);
+    let asked = host
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .rfind(|r| r["method"] == "sessions.sync")
+        .map(|r| r["params"]["revision"].clone());
+    assert_eq!(asked, Some(json!(1)), "the held revision, not a fresh copy");
+    cx.update(|cx| assert!(view.read(cx).remote_state.online()));
+}
+
+#[gpui::test]
+fn a_poll_clears_only_the_status_the_connection_error_set(cx: &mut TestAppContext) {
+    let host = HostFixture::new(false, false);
+    let view = host.conversation(cx);
+    host.wait(&view, cx, true);
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            view.remote_connection_error("The machine is unreachable", cx)
+        })
+    });
+    cx.update(|cx| assert!(!view.read(cx).remote_state.online()));
+    host.poll(&view, cx);
+    cx.update(|cx| {
+        let view = view.read(cx);
+        assert!(view.remote_state.online());
+        assert_eq!(view.turn.status(), "Ready");
+    });
+}
+
 #[gpui::test]
 fn opening_running_host_reattaches_without_dispatching_another_turn(cx: &mut TestAppContext) {
     let host = HostFixture::new(true, false);
@@ -378,13 +546,16 @@ fn opening_running_host_reattaches_without_dispatching_another_turn(cx: &mut Tes
     host.wait(&view, cx, true);
     cx.update(|cx| {
         let view = view.read(cx);
-        assert!(view.remote_state.online);
-        assert_eq!(view.input.read(cx).content, "Keep this next message");
+        assert!(view.remote_state.online());
         assert_eq!(
-            view.remote_state.snapshot.as_ref().unwrap()["status"],
+            view.composer.input().read(cx).text(),
+            "Keep this next message"
+        );
+        assert_eq!(
+            view.remote_state.snapshot_for_test().unwrap()["status"],
             "idle"
         );
-        assert!(!view.cancel.load(Ordering::Relaxed));
+        assert!(!view.turn.cancel().load(Ordering::Relaxed));
     });
     let requests = host.requests.lock().unwrap();
     assert!(
@@ -412,12 +583,16 @@ fn explicit_retry_reuses_pending_command_and_preserves_new_composer_and_attachme
     }
     cx.update(|cx| {
         view.update(cx, |view, cx| {
-            view.remote_state.pending = true;
-            view.attachments = vec![PathBuf::from("/unsent/new-attachment.png")];
+            view.remote_state.set_pending_for_test(true);
+            view.composer.attachments_mut().paths =
+                vec![PathBuf::from("/unsent/new-attachment.png")];
             view.retry_remote(cx);
-            assert_eq!(view.input.read(cx).content, "Keep this next message");
             assert_eq!(
-                view.attachments,
+                view.composer.input().read(cx).text(),
+                "Keep this next message"
+            );
+            assert_eq!(
+                view.composer.attachments().paths,
                 [PathBuf::from("/unsent/new-attachment.png")]
             );
         })
@@ -438,8 +613,11 @@ fn explicit_retry_reuses_pending_command_and_preserves_new_composer_and_attachme
     drop(requests);
     cx.update(|cx| {
         let view = view.read(cx);
-        assert_eq!(view.input.read(cx).content, "Keep this next message");
-        assert_eq!(view.attachments.len(), 1);
+        assert_eq!(
+            view.composer.input().read(cx).text(),
+            "Keep this next message"
+        );
+        assert_eq!(view.composer.attachments().paths.len(), 1);
     });
 }
 
@@ -450,7 +628,7 @@ fn rejected_message_restore_preserves_new_draft_then_restores_original_text_and_
     let view = conversation(cx);
     cx.update(|cx| {
         view.update(cx, |view, cx| {
-        view.remote_state.rejected = Some(json!({
+            view.remote_state.set_rejected_for_test(json!({
             "error": "Host rejected request: permission denied",
             "commands": [
                 {"type": "configure", "commandId": "configure-original"},
@@ -458,18 +636,32 @@ fn rejected_message_restore_preserves_new_draft_then_restores_original_text_and_
             ],
             "uploads": [{"commandId": "send-original", "path": "/original/rejected.png"}]
         }));
-        view.attachments = vec![PathBuf::from("/new/unsent.png")];
-        view.restore_remote_message(cx);
-        assert_eq!(view.input.read(cx).content, "Keep this next message");
-        assert_eq!(view.attachments, [PathBuf::from("/new/unsent.png")]);
-        assert!(view.status.contains("Clear the composer"));
+            view.composer.attachments_mut().paths = vec![PathBuf::from("/new/unsent.png")];
+            view.restore_remote_message(cx);
+            assert_eq!(
+                view.composer.input().read(cx).text(),
+                "Keep this next message"
+            );
+            assert_eq!(
+                view.composer.attachments().paths,
+                [PathBuf::from("/new/unsent.png")]
+            );
+            assert!(view.turn.status().contains("Clear the composer"));
 
-        view.input.update(cx, |input, cx| input.set_text(String::new(), cx));
-        view.attachments.clear();
-        view.restore_remote_message(cx);
-        assert_eq!(view.input.read(cx).content, "Original rejected message");
-        assert_eq!(view.attachments, [PathBuf::from("/original/rejected.png")]);
-    })
+            view.composer
+                .input()
+                .update(cx, |input, cx| input.set_text(String::new(), cx));
+            view.composer.attachments_mut().paths.clear();
+            view.restore_remote_message(cx);
+            assert_eq!(
+                view.composer.input().read(cx).text(),
+                "Original rejected message"
+            );
+            assert_eq!(
+                view.composer.attachments().paths,
+                [PathBuf::from("/original/rejected.png")]
+            );
+        })
     });
 }
 
@@ -480,23 +672,288 @@ fn ambiguous_legacy_requests_block_send_retry_and_restore_without_consuming_draf
     let view = conversation(cx);
     cx.update(|cx| {
         view.update(cx, |view, cx| {
-            view.remote_state.rejected = Some(json!({
+            view.remote_state.set_rejected_for_test(json!({
                 "legacyRecovery": true,
                 "error": "Open the original desktop to recover older pending requests.",
                 "commands": [{"type": "send", "text": "Ambiguous original message"}]
             }));
-            view.remote_state.pending = true;
+            view.remote_state.set_pending_for_test(true);
             view.send(cx);
             view.retry_remote(cx);
             view.restore_remote_message(cx);
             assert_eq!(
-                view.status,
+                view.turn.status(),
                 "Open the original desktop to recover older pending requests."
             );
-            assert_eq!(view.input.read(cx).content, "Keep this next message");
-            assert!(!view.busy);
-            assert!(view.settings.remote_action.is_none());
+            assert_eq!(
+                view.composer.input().read(cx).text(),
+                "Keep this next message"
+            );
+            assert!(!view.turn.busy());
             assert!(view.transcript.read(cx).source_rows().is_empty());
         })
+    });
+}
+
+#[gpui::test]
+fn a_bound_remote_conversation_refuses_a_provider_switch_before_it_has_a_provider_id(
+    cx: &mut TestAppContext,
+) {
+    let host = HostFixture::new(false, false);
+    let view = host.conversation(cx);
+    host.wait(&view, cx, true);
+    view.update(cx, |view, cx| {
+        assert!(view.summary.provider_id.is_none());
+        assert!(view.remote_state.bound());
+        assert!(!view.apply_model_pick(
+            &crate::pickers::ModelPicked(monocode_core::provider::Kind::Claude, None),
+            cx
+        ));
+        assert_eq!(view.summary.provider, "codex");
+        assert_eq!(
+            view.turn.status(),
+            "Start a new remote conversation to change provider"
+        );
+    });
+}
+
+fn transcript_row(role: &str, text: &str) -> monocode_core::transcript::Row {
+    monocode_core::transcript::Row {
+        role: role.into(),
+        text: text.into(),
+        first: true,
+        sent_at: None,
+        action: None,
+    }
+}
+
+fn message_blocks(pairs: &[(&str, &str)]) -> serde_json::Value {
+    json!(
+        pairs
+            .iter()
+            .enumerate()
+            .map(|(ix, (role, text))| json!({
+                "id": format!("block-{ix}"),
+                "role": role,
+                "text": text,
+            }))
+            .collect::<Vec<_>>()
+    )
+}
+
+#[gpui::test]
+fn in_flight_remote_refresh_ignores_concurrent_turn_and_generation_changes(
+    cx: &mut TestAppContext,
+) {
+    let host = HostFixture::new(false, false);
+    host.set_blocks(1, message_blocks(&[("user", "Q1"), ("assistant", "A1")]));
+    let view = host.conversation(cx);
+    host.wait(&view, cx, true);
+    // Remote user blocks project a companion attachments metadata row alongside the prompt.
+    view.read_with(cx, |view, cx| {
+        assert_eq!(view.transcript.read(cx).source_rows().len(), 3);
+    });
+
+    // Advance host to rev 2 (6 rows) so the poll returns history = Some(6 rows).
+    host.set_blocks(
+        2,
+        message_blocks(&[
+            ("user", "Q1"),
+            ("assistant", "A1"),
+            ("user", "Q2"),
+            ("assistant", "A2"),
+        ]),
+    );
+    view.update(cx, |view, cx| view.poll_remote(cx));
+
+    // A new turn starts while the refresh is in flight and grows the transcript to 8 rows.
+    view.update(cx, |view, cx| {
+        view.turn.begin();
+        view.transcript.update(cx, |t, cx| {
+            t.patch(
+                3,
+                vec![
+                    transcript_row("user", "Q2"),
+                    transcript_row("assistant", "A2"),
+                    transcript_row("user", "Q3"),
+                    transcript_row("assistant", "A3"),
+                    transcript_row("assistant", "A3 tail"),
+                ],
+                cx,
+            );
+        });
+    });
+
+    // The earlier refresh resolves with 6 rows; it must not truncate the active turn's 8 rows.
+    cx.run_until_parked();
+    view.update(cx, |view, cx| {
+        assert_eq!(view.transcript.read(cx).source_rows().len(), 8);
+        view.transcript.update(cx, |t, cx| {
+            t.patch(7, vec![transcript_row("assistant", "A3 streamed")], cx);
+        });
+        assert_eq!(
+            view.transcript.read(cx).source_rows()[7].text,
+            "A3 streamed"
+        );
+        view.turn.finish_turn();
+    });
+
+    // Even after the turn has finished (busy == false), a stale refresh from an earlier
+    // submission generation must still be ignored.
+    host.set_blocks(
+        3,
+        message_blocks(&[
+            ("user", "Q1"),
+            ("assistant", "A1"),
+            ("user", "Q2"),
+            ("assistant", "A2"),
+            ("user", "Q3"),
+            ("assistant", "A3 streamed"),
+        ]),
+    );
+    host.poll(&view, cx);
+    host.set_blocks(
+        4,
+        message_blocks(&[("user", "Stale"), ("assistant", "Old")]),
+    );
+    view.update(cx, |view, cx| {
+        view.poll_remote(cx);
+        view.turn.begin();
+        view.turn.finish_turn();
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |view, cx| {
+        assert_eq!(view.transcript.read(cx).source_rows().len(), 9);
+        assert_eq!(
+            view.transcript.read(cx).source_rows()[8].text,
+            "A3 streamed"
+        );
+    });
+
+    // A newer refresh started after finish_refresh() supersedes an older in-flight refresh,
+    // regardless of which background HTTP response arrives first.
+    host.set_blocks(
+        5,
+        message_blocks(&[
+            ("user", "Q1"),
+            ("assistant", "A1"),
+            ("user", "Q2"),
+            ("assistant", "A2"),
+            ("user", "Q3"),
+            ("assistant", "A3 streamed"),
+        ]),
+    );
+    host.poll(&view, cx);
+    let changes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = changes.clone();
+    let _sub = cx.update(|cx| {
+        cx.subscribe(&view, move |_, _: &SessionChanged, _| {
+            counted.fetch_add(1, Ordering::Relaxed);
+        })
+    });
+    // Refresh #1 holds rev 5 and asks with revision=5; refresh #2 starts with snapshot=None
+    // and asks with revision=None.
+    host.reply_for_revision(
+        Some(5),
+        6,
+        message_blocks(&[("user", "Older"), ("assistant", "One")]),
+    );
+    host.reply_for_revision(
+        None,
+        7,
+        message_blocks(&[
+            ("user", "Q1"),
+            ("assistant", "A1"),
+            ("user", "Q2"),
+            ("assistant", "A2"),
+            ("user", "Q3"),
+            ("assistant", "Final"),
+        ]),
+    );
+    view.update(cx, |view, cx| {
+        view.refresh_remote_snapshot(cx);
+        view.remote_state.finish_refresh();
+        view.refresh_remote_snapshot(cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        changes.load(Ordering::Relaxed),
+        1,
+        "only the superseding refresh publishes"
+    );
+    view.read_with(cx, |view, cx| {
+        assert!(!view.remote_state.refreshing());
+        assert_eq!(view.transcript.read(cx).source_rows().len(), 9);
+        assert_eq!(view.transcript.read(cx).source_rows()[8].text, "Final");
+    });
+}
+
+#[gpui::test]
+fn unload_history_during_non_initial_remote_poll_never_leaves_chat_blank(cx: &mut TestAppContext) {
+    let host = HostFixture::new(false, false);
+    host.set_blocks(
+        1,
+        message_blocks(&[("user", "Saved question"), ("assistant", "Saved answer")]),
+    );
+    let view = host.conversation(cx);
+    host.wait(&view, cx, true);
+    view.update(cx, |view, cx| {
+        view.composer
+            .input()
+            .update(cx, |input, cx| input.set_text(String::new(), cx));
+        view.transcript.update(cx, |t, cx| t.visible(false, cx));
+        assert_eq!(view.transcript.read(cx).source_rows().len(), 3);
+    });
+
+    // Non-initial poll with unchanged revision (history == None): unload_history must not
+    // suspend the transcript mid-refresh and leave reopening blank.
+    view.update(cx, |view, cx| {
+        view.poll_remote(cx);
+        assert!(!view.turn.loading());
+        assert!(!view.unload_history(cx));
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |view, cx| {
+        assert!(!view.turn.history_unloaded());
+        assert_eq!(view.transcript.read(cx).source_rows().len(), 3);
+    });
+
+    // Once the poll settles, unload_history succeeds and load() restores the transcript.
+    view.update(cx, |view, cx| {
+        assert!(view.unload_history(cx));
+        assert!(view.turn.history_unloaded());
+        assert!(view.transcript.read(cx).source_rows().is_empty());
+        assert!(view.remote_state.snapshot_for_test().is_none());
+        view.load(cx);
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |view, cx| {
+        assert!(!view.turn.history_unloaded());
+        assert_eq!(view.transcript.read(cx).source_rows().len(), 3);
+    });
+
+    // Defensive check: even if history is already unloaded when an unchanged poll resolves
+    // with history == None, it must not clear history_unloaded or restore snapshot.
+    view.update(cx, |view, cx| {
+        view.poll_remote(cx);
+        assert!(view.transcript.update(cx, |t, cx| t.suspend_history(cx)));
+        view.turn.set_history_unloaded(true);
+        view.release_remote_snapshot();
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |view, cx| {
+        assert!(view.turn.history_unloaded());
+        assert!(view.remote_state.snapshot_for_test().is_none());
+        assert!(view.transcript.read(cx).source_rows().is_empty());
+    });
+    view.update(cx, |view, cx| view.load(cx));
+    cx.run_until_parked();
+    view.read_with(cx, |view, cx| {
+        assert!(!view.turn.history_unloaded());
+        assert_eq!(view.transcript.read(cx).source_rows().len(), 3);
+        assert_eq!(
+            view.transcript.read(cx).source_rows()[2].text,
+            "Saved answer"
+        );
     });
 }

@@ -1,5 +1,11 @@
 //! Permission requests use the queued-message shelf and its upward reveal.
-use super::*;
+use super::{Conversation, composer_shelf};
+use crate::{
+    theme::{content, shell_fill},
+    ui::icon,
+};
+use gpui::{AnyElement, Context, MouseButton, Role, Window, div, prelude::*, px};
+use monocode_core::agent::Decision;
 use std::cell::RefCell;
 
 #[derive(Default)]
@@ -23,12 +29,14 @@ impl State {
 
 impl Conversation {
     pub(super) fn approval_shelf(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let width = self.composer_anchor.get().map(|bounds| bounds.size.width);
+        let width = self.composer.anchor().get().map(|bounds| bounds.size.width);
         self.approval_ui.sync(
-            self.approvals.front().map(|approval| approval.id.as_str()),
+            self.turn
+                .front_approval()
+                .map(|approval| approval.id.as_str()),
             !cx.reduce_motion() && width.is_some(),
         );
-        let Some(approval) = self.approvals.front() else {
+        let Some(approval) = self.turn.front_approval() else {
             return div().into_any_element();
         };
         let mut ink = shell_fill();
@@ -70,7 +78,7 @@ impl Conversation {
                     })),
             );
         // The question and its answers share one row; any detail follows below.
-        let card = composer_shelf::card("approval-request", self.classic_layout)
+        let card = composer_shelf::card("approval-request", self.composer.classic_layout())
             .role(Role::Group)
             .aria_label(approval.title.clone())
             .child(
@@ -80,7 +88,7 @@ impl Conversation {
                     .flex()
                     .items_center()
                     .gap(px(10.))
-                    .child(icon("square-lock", 14.).text_color(gpui::rgb(0xfbbf24)))
+                    .child(icon("square-lock", 14.).text_color(gpui::rgb(crate::ui::WARNING)))
                     .child(
                         div()
                             .min_w_0()
@@ -137,28 +145,34 @@ fn approval_button(id: &'static str, label: &'static str) -> gpui::Stateful<gpui
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use gpui::{TestAppContext, VisualTestContext, WindowHandle};
-    use monocode_core::store::Store;
-    use std::{sync::Mutex, time::Duration};
+    use super::Conversation;
+    use crate::{input, store::Database};
+    use gpui::{TestAppContext, VisualTestContext, WindowHandle, prelude::*, px};
+    use monocode_core::{
+        agent::{Approval, Decision},
+        store::Store,
+    };
+    use std::{path::Path, time::Duration};
 
     fn conversation(cx: &mut TestAppContext) -> WindowHandle<Conversation> {
         let store = Store::open(Path::new(":memory:")).unwrap();
         let summary = store.create("codex", "/tmp").unwrap();
         cx.update(|cx| {
             input::bind(cx);
-            cx.set_global(crate::settings::Preferences {
-                composer_mascot: false,
-                follow_up: "queue".into(),
-                ..Default::default()
-            });
+            cx.set_global(crate::settings::Preferences::from(
+                monocode_core::prefs_schema::Preferences {
+                    composer_mascot: false,
+                    follow_up: "queue".into(),
+                    ..Default::default()
+                },
+            ));
             cx.open_window(Default::default(), |_, cx| {
                 cx.new(|cx| {
-                    let mut view = Conversation::new(summary, Arc::new(Mutex::new(store)), cx);
-                    view.loaded = true;
+                    let mut view = Conversation::new(summary, Database::new(store), cx);
+                    view.turn.set_loaded(true);
                     view.summary.has_messages = true;
-                    view.busy = true;
-                    view.follow_ups.state.paused = true;
+                    view.turn.set_busy(true);
+                    view.follow_ups.set_paused_for_test(true);
                     view
                 })
             })
@@ -186,10 +200,11 @@ mod tests {
         for queued in [false, true] {
             window
                 .update(visual, |view, _, cx| {
-                    view.approvals.clear();
+                    view.turn.clear_approvals();
                     if queued {
                         view.enqueue_follow_up("A queued follow-up".into(), None, cx);
-                        view.follow_ups.motion.elapsed(Duration::from_secs(1));
+                        view.follow_ups
+                            .advance_motion_for_test(Duration::from_secs(1));
                     }
                     cx.notify();
                 })
@@ -197,8 +212,8 @@ mod tests {
             visual.refresh().unwrap();
             window
                 .update(visual, |view, _, cx| {
-                    view.approvals
-                        .push_back(request(if queued { "second" } else { "first" }, true));
+                    view.turn
+                        .push_approval(request(if queued { "second" } else { "first" }, true));
                     cx.notify();
                 })
                 .unwrap();
@@ -236,8 +251,8 @@ mod tests {
         visual.update(|_, cx| cx.set_reduce_motion(true));
         window
             .update(visual, |view, _, cx| {
-                view.approvals.clear();
-                view.approvals.push_back(request("reduced-motion", true));
+                view.turn.clear_approvals();
+                view.turn.push_approval(request("reduced-motion", true));
                 cx.notify();
             })
             .unwrap();
@@ -255,8 +270,8 @@ mod tests {
         let (send, receive) = std::sync::mpsc::channel();
         window
             .update(cx, |view, _, cx| {
-                view.controls = Some(send);
-                view.approvals.extend([
+                view.turn.set_controls(send);
+                view.turn.extend_approvals([
                     request("once", true),
                     request("session", true),
                     request("denied", false),
@@ -297,7 +312,7 @@ mod tests {
         }
         assert!(visual.debug_bounds("approval-shelf").is_none());
         window
-            .read_with(visual, |view, _| assert!(view.approvals.is_empty()))
+            .read_with(visual, |view, _| assert!(!view.turn.has_approvals()))
             .unwrap();
     }
 }

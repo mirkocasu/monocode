@@ -1,37 +1,112 @@
-//! A prompt's GitHub issue or pull request link as a chip with a hover card,
-//! ported from src/features/sessions/ui/UserLinkPreview.tsx.
+//! A prompt's GitHub issue or pull request link as a chip with a hover card.
 use super::*;
 use crate::popover::Align;
-use gpui::{AnyElement, HighlightStyle, Hsla, StyledText, Task};
+use crate::ui::icon;
+use gpui::{AnyElement, App, HighlightStyle, Hsla, StyledText, Task};
 use monocode_core::inbox::{Details, Item};
 use monocode_core::user_links::{GithubWorkItemLink, plain_text_summary};
 use std::{
     ops::Range,
     path::Path,
-    sync::{LazyLock, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const HOVER_OPEN_DELAY: Duration = Duration::from_millis(220);
 const HOVER_CLOSE_DELAY: Duration = Duration::from_millis(100);
 const CARD_WIDTH: f32 = 360.;
 const VIOLET: u32 = 0xa78bfa;
-const EMERALD: u32 = 0x34d399;
 const ROSE: u32 = 0xfb7185;
+/// A looked-up item is shown this long before the next hover asks again.
+const FRESH: Duration = Duration::from_secs(300);
+/// A failed lookup is tried again by a hover this much later.
+const RETRY: Duration = Duration::from_secs(30);
+const CAPACITY: usize = 64;
 
-/// githubTasks.ts's workItemByKey and detailsByKey: one cache for the app.
 type Key = (String, &'static str, u64);
-static ITEMS: LazyLock<Mutex<HashMap<Key, Item>>> = LazyLock::new(Default::default);
-static DETAILS: LazyLock<Mutex<HashMap<Key, Details>>> = LazyLock::new(Default::default);
-
 fn key(work: &GithubWorkItemLink) -> Key {
     (work.repo.to_lowercase(), work.kind, work.number)
 }
-fn peek_item(key: &Key) -> Option<Item> {
-    ITEMS.lock().ok()?.get(key).cloned()
+
+/// The GitHub items the app knows, from link lookups and from the Inbox list,
+/// so a chip and the Inbox show one state.
+#[derive(Default)]
+pub(crate) struct WorkItems {
+    items: HashMap<Key, (Item, Instant)>,
+    details: HashMap<Key, (Details, Instant)>,
 }
-fn peek_details(key: &Key) -> Option<Details> {
-    DETAILS.lock().ok()?.get(key).cloned()
+impl gpui::Global for WorkItems {}
+impl WorkItems {
+    fn item(&self, key: &Key) -> Option<&Item> {
+        self.items.get(key).map(|(item, _)| item)
+    }
+    fn details(&self, key: &Key) -> Option<&Details> {
+        self.details.get(key).map(|(details, _)| details)
+    }
+    /// Whether the item and the details are known and still fresh at `now`.
+    fn fresh(&self, key: &Key, now: Instant) -> (bool, bool) {
+        let fresh = |at: Instant| now.saturating_duration_since(at) < FRESH;
+        (
+            self.items.get(key).is_some_and(|(_, at)| fresh(*at)),
+            self.details.get(key).is_some_and(|(_, at)| fresh(*at)),
+        )
+    }
+    fn remember_item(&mut self, key: Key, item: Item, now: Instant) {
+        make_room(&mut self.items, &key, now);
+        self.items.insert(key, (item, now));
+    }
+    /// The card shows the body only as a plain-text summary, so the summary
+    /// replaces the body once here instead of on every render.
+    fn remember_details(&mut self, key: Key, mut details: Details, now: Instant) {
+        details.body = plain_text_summary(&details.body);
+        make_room(&mut self.details, &key, now);
+        self.details.insert(key, (details, now));
+    }
+    /// The Inbox listed `items`: the ones chips looked up take the listed
+    /// state, so a chip and the Inbox agree. The rest stay out: a long list
+    /// would push the looked-up items out of the bounded cache.
+    pub(crate) fn refresh_from_inbox(items: &[Item], cx: &mut App) {
+        let Some(known) = cx.try_global::<Self>() else {
+            return;
+        };
+        let key = |item: &Item| {
+            let kind = match item.kind.as_str() {
+                "pr" => "pr",
+                "issue" => "issue",
+                _ => return None,
+            };
+            (item.provider == monocode_core::inbox::Provider::GitHub && item.number > 0)
+                .then(|| (item.repo.to_lowercase(), kind, item.number as u64))
+                .filter(|key| known.items.contains_key(key))
+        };
+        let listed: Vec<_> = items
+            .iter()
+            .filter_map(|item| Some((key(item)?, item.clone())))
+            .collect();
+        if listed.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let known = cx.global_mut::<Self>();
+        for (key, item) in listed {
+            known.items.insert(key, (item, now));
+        }
+    }
+}
+/// Keeps a map under `CAPACITY`: stale entries go first, then everything.
+fn make_room<T>(map: &mut HashMap<Key, (T, Instant)>, key: &Key, now: Instant) {
+    if map.len() < CAPACITY || map.contains_key(key) {
+        return;
+    }
+    map.retain(|_, (_, at)| now.saturating_duration_since(*at) < FRESH);
+    if map.len() >= CAPACITY {
+        map.clear();
+    }
+}
+fn peek_item(key: &Key, cx: &App) -> Option<Item> {
+    cx.try_global::<WorkItems>()?.item(key).cloned()
+}
+fn peek_details(key: &Key, cx: &App) -> Option<Details> {
+    cx.try_global::<WorkItems>()?.details(key).cloned()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,8 +123,29 @@ pub(super) struct Cards {
     anchors: HashMap<usize, AnchorSlot>,
     opening: Option<Task<()>>,
     closing: Option<Task<()>>,
-    /// Each chip requests its details once, as React's `requestStarted`.
-    loads: HashMap<Key, Load>,
+    /// The last lookup a chip of this view started, and when it ended.
+    loads: HashMap<Key, (Load, Instant)>,
+}
+impl Cards {
+    /// Whether a hover at `now` should look `key` up: not while a lookup
+    /// runs, not right after a failure, and not while what is known is fresh.
+    fn should_load(&self, key: &Key, known: Option<&WorkItems>, now: Instant) -> bool {
+        match self.loads.get(key) {
+            Some((Load::Loading, _)) => false,
+            Some((Load::Unavailable, at)) if now.saturating_duration_since(*at) < RETRY => false,
+            _ => known.is_none_or(|known| known.fresh(key, now) != (true, true)),
+        }
+    }
+    /// Forgets the chips of rows from source row `len` on.
+    pub(super) fn retain_sources(&mut self, len: usize) {
+        self.anchors.retain(|&start, _| start < len);
+        self.loads.retain(|_, (load, _)| *load == Load::Loading);
+        if self.open.as_ref().is_some_and(|(start, _)| *start >= len) {
+            self.open = None;
+            self.opening = None;
+            self.closing = None;
+        }
+    }
 }
 
 impl TranscriptView {
@@ -59,7 +155,7 @@ impl TranscriptView {
         &mut self,
         text: &SharedString,
         link: &UserMessageLink,
-        row: (usize, usize),
+        row: RowKey,
         message_start: usize,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -69,10 +165,7 @@ impl TranscriptView {
             highlights: markdown::mark_styles(
                 text,
                 vec![],
-                self.search_match.as_ref().map_or("", |(_, q)| q.as_str()),
-                self.search_match
-                    .as_ref()
-                    .is_some_and(|(start, _)| *start == message_start),
+                self.markdown_cache.search_for(message_start),
             ),
             selection: self
                 .text_selection(row, message_start, false, cx)
@@ -86,7 +179,7 @@ impl TranscriptView {
         let line_end = text[url.end..]
             .find('\n')
             .map_or(text.len(), |i| url.end + i);
-        // The space after the link is text in React; here it is the chip's gap.
+        // The space after the link becomes the chip's gap.
         let space_after = text[url.end..line_end].starts_with([' ', '\t']);
         let line = div()
             .w_full()
@@ -110,7 +203,7 @@ impl TranscriptView {
             })
             .into_any_element()
     }
-    /// GithubWorkItemPreview's compact chip: "PR #12" or "Issue #7".
+    /// The compact chip: "PR #12" or "Issue #7".
     fn work_item_chip(
         &mut self,
         message_start: usize,
@@ -125,8 +218,8 @@ impl TranscriptView {
             .or_default()
             .clone();
         let pr = work.kind == "pr";
-        let ink = rgb(if pr { VIOLET } else { EMERALD });
-        let title = peek_item(&key(work))
+        let ink = rgb(if pr { VIOLET } else { crate::ui::SUCCESS });
+        let title = peek_item(&key(work), cx)
             .map(|item| item.title.trim().to_owned())
             .filter(|title| !title.is_empty());
         let label = format!(
@@ -233,62 +326,71 @@ impl TranscriptView {
     }
     fn load_work_item(&mut self, work: &GithubWorkItemLink, cx: &mut Context<Self>) {
         let key = key(work);
-        if self.work_item_cards.loads.contains_key(&key) {
+        let now = Instant::now();
+        let known = cx.try_global::<WorkItems>();
+        if !self.work_item_cards.should_load(&key, known, now) {
             return;
         }
-        let item = peek_item(&key);
-        let details = peek_details(&key);
-        if item.is_some() && details.is_some() {
-            self.work_item_cards.loads.insert(key, Load::Ready);
-            return;
-        }
+        let (item_fresh, details_fresh) =
+            known.map_or((false, false), |known| known.fresh(&key, now));
         self.work_item_cards
             .loads
-            .insert(key.clone(), Load::Loading);
+            .insert(key.clone(), (Load::Loading, now));
         let cwd = self.file_link_base.clone().unwrap_or_else(|| ".".into());
         let (repo, kind, number) = (work.repo.clone(), work.kind, work.number as i64);
         let executor = cx.background_executor().clone();
-        let fetch_item = item.is_none().then(|| {
+        let fetch_item = (!item_fresh).then(|| {
             let (cwd, repo) = (cwd.clone(), repo.clone());
             executor.spawn(async move {
                 monocode_core::inbox::github_work_item(Path::new(&cwd), &repo, kind, number)
             })
         });
-        let fetch_details = details.is_none().then(|| {
+        let fetch_details = (!details_fresh).then(|| {
             executor.spawn(async move {
                 monocode_core::inbox::github_work_item_details(Path::new(&cwd), &repo, kind, number)
             })
         });
         cx.spawn(async move |this, cx| {
             let item = match fetch_item {
-                Some(task) => task.await.ok().inspect(|item| {
-                    if let Ok(mut items) = ITEMS.lock() {
-                        items.insert(key.clone(), item.clone());
-                    }
-                }),
-                None => item,
+                Some(task) => task.await.ok(),
+                None => None,
             };
             let details = match fetch_details {
-                Some(task) => task.await.ok().inspect(|details| {
-                    if let Ok(mut all) = DETAILS.lock() {
-                        all.insert(key.clone(), details.clone());
-                    }
-                }),
-                None => details,
-            };
-            let load = if item.is_some() || details.is_some() {
-                Load::Ready
-            } else {
-                Load::Unavailable
+                Some(task) => task.await.ok(),
+                None => None,
             };
             let _ = this.update(cx, |this, cx| {
-                this.work_item_cards.loads.insert(key, load);
-                cx.notify();
+                this.work_item_loaded(key, item, details, Instant::now(), cx);
             });
         })
         .detach();
     }
-    /// The open chip's card, above it (GithubWorkItemCard).
+    /// A lookup ended with what it could fetch. Something already known, even
+    /// stale, keeps the card readable when the fetch failed.
+    fn work_item_loaded(
+        &mut self,
+        key: Key,
+        item: Option<Item>,
+        details: Option<Details>,
+        now: Instant,
+        cx: &mut Context<Self>,
+    ) {
+        let known = cx.default_global::<WorkItems>();
+        if let Some(item) = item {
+            known.remember_item(key.clone(), item, now);
+        }
+        if let Some(details) = details {
+            known.remember_details(key.clone(), details, now);
+        }
+        let load = if known.fresh(&key, now) == (true, true) {
+            Load::Ready
+        } else {
+            Load::Unavailable
+        };
+        self.work_item_cards.loads.insert(key, (load, now));
+        cx.notify();
+    }
+    /// The open chip's card, above it.
     pub(super) fn work_item_card(
         &mut self,
         window: &mut Window,
@@ -297,20 +399,24 @@ impl TranscriptView {
         let (message_start, work) = self.work_item_cards.open.clone()?;
         let anchor = self.work_item_cards.anchors.get(&message_start)?.clone();
         let key = key(&work);
-        let item = peek_item(&key);
-        let details = peek_details(&key);
+        let item = peek_item(&key, cx);
+        let details = peek_details(&key, cx);
         let load = self
             .work_item_cards
             .loads
             .get(&key)
-            .copied()
-            .unwrap_or(Load::Loading);
+            .map_or(Load::Loading, |(load, _)| *load);
         let pr = work.kind == "pr";
         let (status_icon, status_label, status_ink) = status(pr, item.as_ref());
-        let summary = plain_text_summary(details.as_ref().map_or("", |d| d.body.as_str()));
+        let summary = details.as_ref().map(|d| d.body.clone()).unwrap_or_default();
         let updated = item
             .as_ref()
-            .map(|item| crate::inbox::relative_time(&item.updated_at))
+            .map(|item| {
+                monocode_core::time::relative_phrase(
+                    monocode_core::inbox::timestamp_ms(&item.updated_at),
+                    monocode_core::time::now_ms() as i64,
+                )
+            })
             .unwrap_or_default();
         let author = details
             .as_ref()
@@ -436,7 +542,12 @@ impl TranscriptView {
                                     .items_center()
                                     .gap(px(6.))
                                     .child(crate::inbox::avatar_image(
-                                        "github", &name, &avatar, 16., window, cx,
+                                        monocode_core::inbox::Provider::GitHub,
+                                        &name,
+                                        &avatar,
+                                        16.,
+                                        window,
+                                        cx,
                                     ))
                                     .child(
                                         div()
@@ -523,7 +634,7 @@ impl TranscriptView {
                                         .border_1()
                                         .border_color(crate::theme::pane_fill())
                                         .child(crate::inbox::avatar_image(
-                                            "github",
+                                            monocode_core::inbox::Provider::GitHub,
                                             &person.login,
                                             &person.avatar_url,
                                             16.,
@@ -572,7 +683,7 @@ impl TranscriptView {
 struct Pieces {
     text: SharedString,
     highlights: Vec<(Range<usize>, HighlightStyle)>,
-    selection: Option<crate::transcript::selection::TextSelection>,
+    selection: Option<crate::markdown::Selection>,
 }
 impl Pieces {
     /// `range` of the chunk, selectable and search-highlighted in place.
@@ -633,7 +744,7 @@ fn alpha(color: gpui::Rgba, a: f32) -> Hsla {
     color
 }
 
-/// workItemStatus: draft before merged before closed, as the React card.
+/// Icon, label and color of a work item: draft before merged before closed.
 fn status(pr: bool, item: Option<&Item>) -> (&'static str, &'static str, Hsla) {
     let open_icon = if pr { "git-pull-request" } else { "circle-dot" };
     match item {
@@ -653,16 +764,13 @@ fn status(pr: bool, item: Option<&Item>) -> (&'static str, &'static str, Hsla) {
             "Closed",
             alpha(rgb(ROSE), 0.9),
         ),
-        Some(_) => (open_icon, "Open", alpha(rgb(EMERALD), 0.9)),
+        Some(_) => (open_icon, "Open", alpha(rgb(crate::ui::SUCCESS), 0.9)),
     }
 }
 
 fn label_chip(label: &monocode_core::inbox::Label) -> gpui::Div {
-    let hex = label.color.trim();
-    let dot = (hex.len() == 6)
-        .then(|| u32::from_str_radix(hex, 16).ok())
-        .flatten()
-        .map_or_else(|| content(0.55), |c| rgb(c).into());
+    let dot =
+        crate::theme::parse_hex(&label.color).map_or_else(|| content(0.55), |c| rgb(c).into());
     div()
         .max_w(px(112.))
         .flex()
@@ -705,6 +813,7 @@ fn skeleton() -> AnyElement {
 mod tests {
     use super::*;
     use gpui::{Bounds, TestAppContext, WindowBounds, WindowOptions, point, size};
+    use monocode_core::transcript::Role as RowRole;
 
     #[gpui::test]
     fn a_prompt_with_a_plain_link_wraps_inside_its_bubble(cx: &mut TestAppContext) {
@@ -724,7 +833,7 @@ mod tests {
         window
             .update(cx, |view, _, cx| {
                 let mut source = monocode_core::transcript::Transcript::default();
-                source.begin("user");
+                source.begin(RowRole::User);
                 source.append(&format!(
                     "{}see https://github.com/spacedriveapp/spacedrive for ideas",
                     "a long sentence that needs several lines ".repeat(8)
@@ -771,18 +880,19 @@ mod tests {
             number: 1142,
         };
         // Seed the app cache so the card never shells out to `gh`.
-        ITEMS.lock().unwrap().insert(
-            key(&work),
-            Item {
-                title: "Fix long bubble widths".into(),
-                state: "merged".into(),
-                ..Default::default()
-            },
-        );
-        DETAILS
-            .lock()
-            .unwrap()
-            .insert(key(&work), Details::default());
+        cx.update(|cx| {
+            let known = cx.default_global::<WorkItems>();
+            known.remember_item(
+                key(&work),
+                Item {
+                    title: "Fix long bubble widths".into(),
+                    state: "merged".into(),
+                    ..Default::default()
+                },
+                Instant::now(),
+            );
+            known.remember_details(key(&work), Details::default(), Instant::now());
+        });
         let tail = (1..=12)
             .map(|i| format!("Line {i}"))
             .collect::<Vec<_>>()
@@ -790,7 +900,7 @@ mod tests {
         window
             .update(cx, |view, _, cx| {
                 let mut source = monocode_core::transcript::Transcript::default();
-                source.begin("user");
+                source.begin(RowRole::User);
                 source.append(&format!(
                     "hey lets review this pr\n\nhttps://github.com/acme/chip-test/pull/1142 its for the native one\n{tail}"
                 ));
@@ -806,8 +916,8 @@ mod tests {
                 let (chunk, link) = view.messages[0].user_link.clone().unwrap();
                 assert_eq!(chunk, 0);
                 assert_eq!(link.link.github_work_item, Some(work.clone()));
-                // React shows a message with a link preview in full.
-                assert!(view.clamped_prompts.is_empty());
+                // A message with a link preview shows in full.
+                assert!(view.indexed.clamped_prompts.is_empty());
                 // The chip sits on the third line, after the blank one, below
                 // the transcript's top inset and the bubble's padding.
                 let chip = view.work_item_cards.anchors[&0].get().unwrap();
@@ -829,9 +939,9 @@ mod tests {
         cx.run_until_parked();
         window
             .update(cx, |view, window, cx| {
-                assert_eq!(view.work_item_cards.loads[&key(&work)], Load::Ready);
+                assert!(!view.work_item_cards.loads.contains_key(&key(&work)));
                 assert!(view.work_item_card(window, cx).is_some());
-                let item = peek_item(&key(&work));
+                let item = peek_item(&key(&work), cx);
                 assert_eq!(status(true, item.as_ref()).1, "Merged");
                 view.hide_work_item_card_after_delay(cx);
             })
@@ -843,5 +953,128 @@ mod tests {
                 assert!(view.work_item_cards.open.is_none())
             })
             .unwrap();
+    }
+
+    fn work(number: u64) -> GithubWorkItemLink {
+        GithubWorkItemLink {
+            kind: "pr",
+            repo: "acme/cache-test".into(),
+            number,
+        }
+    }
+
+    #[test]
+    fn a_stale_item_is_looked_up_again_and_a_failure_is_retried_later() {
+        let start = Instant::now();
+        let key = key(&work(7));
+        let mut known = WorkItems::default();
+        let mut cards = Cards::default();
+        assert!(cards.should_load(&key, Some(&known), start));
+        cards.loads.insert(key.clone(), (Load::Loading, start));
+        assert!(!cards.should_load(&key, Some(&known), start));
+
+        // The lookup failed: the next hover waits, then tries again.
+        cards.loads.insert(key.clone(), (Load::Unavailable, start));
+        assert!(!cards.should_load(&key, Some(&known), start + RETRY / 2));
+        assert!(cards.should_load(&key, Some(&known), start + RETRY));
+
+        known.remember_item(key.clone(), Item::default(), start);
+        known.remember_details(key.clone(), Details::default(), start);
+        cards.loads.insert(key.clone(), (Load::Ready, start));
+        assert!(!cards.should_load(&key, Some(&known), start + FRESH / 2));
+        // A pull request merged meanwhile is seen after the fresh window, and
+        // the old state stays readable until the answer arrives.
+        assert!(cards.should_load(&key, Some(&known), start + FRESH));
+        assert!(known.item(&key).is_some());
+    }
+
+    #[test]
+    fn details_keep_the_summary_the_card_shows() {
+        let mut known = WorkItems::default();
+        let key = key(&work(3));
+        let body = "## Summary\n\nFixes [the bug](https://x.y) in `foo`.";
+        known.remember_details(
+            key.clone(),
+            Details {
+                body: body.into(),
+                ..Default::default()
+            },
+            Instant::now(),
+        );
+        assert_eq!(known.details(&key).unwrap().body, plain_text_summary(body));
+        assert_eq!(
+            known.details(&key).unwrap().body,
+            "Summary Fixes the bug in foo ."
+        );
+    }
+
+    #[test]
+    fn the_work_item_cache_is_bounded() {
+        let start = Instant::now();
+        let mut known = WorkItems::default();
+        for number in 0..CAPACITY as u64 {
+            known.remember_item(key(&work(number)), Item::default(), start);
+            known.remember_details(key(&work(number)), Details::default(), start);
+        }
+        // Full of stale entries: only those go.
+        let later = start + FRESH;
+        known.remember_item(key(&work(1000)), Item::default(), later);
+        assert_eq!(known.items.len(), 1);
+        for number in 0..2 * CAPACITY as u64 {
+            known.remember_item(key(&work(number)), Item::default(), later);
+            known.remember_details(key(&work(number)), Details::default(), later);
+            assert!(known.items.len() <= CAPACITY);
+            assert!(known.details.len() <= CAPACITY);
+        }
+    }
+
+    #[gpui::test]
+    fn chips_show_the_state_the_inbox_listed(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let listed = |number: i64| Item {
+                provider: monocode_core::inbox::Provider::GitHub,
+                kind: "pr".into(),
+                repo: "Acme/Cache-Test".into(),
+                number,
+                state: "closed".into(),
+                ..Default::default()
+            };
+            let linear = Item {
+                provider: monocode_core::inbox::Provider::Linear,
+                kind: "issue".into(),
+                number: 7,
+                ..Default::default()
+            };
+            let start = Instant::now();
+            cx.default_global::<WorkItems>().remember_item(
+                key(&work(7)),
+                Item {
+                    state: "open".into(),
+                    ..Default::default()
+                },
+                start,
+            );
+            // A list longer than the cache leaves the looked-up item in it.
+            let mut list: Vec<_> = (100..100 + 2 * CAPACITY as i64).map(listed).collect();
+            list.extend([linear, listed(7)]);
+            WorkItems::refresh_from_inbox(&list, cx);
+            let item = peek_item(&key(&work(7)), cx).expect("the looked-up pull request");
+            assert_eq!(item.state, "closed");
+            assert_eq!(cx.global::<WorkItems>().items.len(), 1);
+        });
+    }
+
+    #[gpui::test]
+    fn a_failed_lookup_leaves_the_card_unavailable_until_the_retry(cx: &mut TestAppContext) {
+        let view = cx.new(|_| TranscriptView::new());
+        view.update(cx, |view, cx| {
+            let key = key(&work(9));
+            let now = Instant::now();
+            view.work_item_loaded(key.clone(), None, None, now, cx);
+            assert_eq!(view.work_item_cards.loads[&key].0, Load::Unavailable);
+            let known = cx.try_global::<WorkItems>();
+            assert!(!view.work_item_cards.should_load(&key, known, now));
+            assert!(view.work_item_cards.should_load(&key, known, now + RETRY));
+        });
     }
 }

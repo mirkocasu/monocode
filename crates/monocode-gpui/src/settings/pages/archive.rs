@@ -1,8 +1,7 @@
+use crate::ui::provider_icon;
+use crate::ui::secondary_button;
 use crate::{
-    settings::{
-        SettingsEvent, SettingsView,
-        widgets::{note, secondary_button},
-    },
+    settings::{SettingsEvent, SettingsView, widgets::note},
     theme::*,
 };
 use gpui::{AnyElement, Context, Role, SharedString, div, prelude::*, px};
@@ -13,14 +12,14 @@ impl SettingsView {
             true,
             "Show archived in the sidebar",
             Some("Keep archived conversations listed alongside the active ones.".into()),
-            vec![self.toggle(
+            self.toggle(
                 "show-archived",
                 "Show archived in the sidebar",
                 self.prefs.show_archived,
                 false,
                 cx,
                 |this, on, cx| this.update(cx, |p| p.show_archived = on),
-            )],
+            ),
         )];
         if self.ctx.cwd.is_empty() {
             rows.push(note("Open a project to see its archived conversations."));
@@ -29,12 +28,11 @@ impl SettingsView {
         }
         for session in &self.ctx.archived {
             let id = session.id;
-            let date = chrono::DateTime::from_timestamp_millis(
-                session.updated_at.min(i64::MAX as u64) as i64,
-            )
-            .filter(|_| session.updated_at > 0)
-            .map(|d| d.format("%b %-d").to_string())
-            .unwrap_or_default();
+            let date = if session.updated_at > 0 {
+                monocode_core::time::date_label(session.updated_at)
+            } else {
+                String::new()
+            };
             rows.push(
                 div()
                     .flex()

@@ -1,9 +1,10 @@
 use super::Profile;
 use crate::provider::Kind;
+use crate::util::json::text_field;
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 #[derive(Clone, Serialize, Deserialize, Default, Debug, PartialEq)]
 pub struct Identity {
     pub email: Option<String>,
@@ -12,28 +13,15 @@ pub struct Identity {
     pub organization: Option<String>,
 }
 pub(super) fn read(profile: &Profile, kind: Kind) -> Option<Identity> {
-    let dir = profile.directory(kind).ok()?;
     match kind {
-        Kind::Claude => claude_identity(dir),
-        Kind::Codex => codex_identity(dir),
+        Kind::Claude => claude_identity(profile),
+        Kind::Codex => codex_identity(profile),
         _ => None,
     }
-}
-fn home() -> Option<PathBuf> {
-    super::home()
 }
 
 fn read_json(path: &Path) -> Option<Value> {
     serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
-}
-
-fn text(value: &Value, key: &str) -> Option<String> {
-    value
-        .get(key)
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from)
 }
 
 fn capitalize(value: &str) -> String {
@@ -44,35 +32,27 @@ fn capitalize(value: &str) -> String {
         .unwrap_or_default()
 }
 
-fn claude_identity(dir: Option<PathBuf>) -> Option<Identity> {
-    let path = match dir {
-        Some(dir) => dir.join(".claude.json"),
-        None => home()?.join(".claude.json"),
-    };
-    parse_claude_identity(&read_json(&path)?)
+fn claude_identity(profile: &Profile) -> Option<Identity> {
+    let path = profile.claude_json().ok()?;
+    parse_claude_identity(super::claude_json::read(&path)?.as_ref())
 }
 
 /// Parse the `oauthAccount` block Claude Code writes to `.claude.json`.
 fn parse_claude_identity(config: &Value) -> Option<Identity> {
     let account = config.get("oauthAccount")?;
     // organizationType is e.g. "claude_max", "claude_pro", "claude_team".
-    let plan = text(account, "organizationType")
+    let plan = text_field(account, "organizationType")
         .map(|kind| capitalize(kind.strip_prefix("claude_").unwrap_or(&kind)));
     Some(Identity {
-        email: text(account, "emailAddress"),
-        name: text(account, "displayName").or_else(|| text(account, "fullName")),
+        email: text_field(account, "emailAddress"),
+        name: text_field(account, "displayName").or_else(|| text_field(account, "fullName")),
         plan,
-        organization: text(account, "organizationName"),
+        organization: text_field(account, "organizationName"),
     })
 }
 
-fn codex_identity(dir: Option<PathBuf>) -> Option<Identity> {
-    let dir = match dir {
-        Some(dir) => dir,
-        None => std::env::var_os("CODEX_HOME")
-            .map(PathBuf::from)
-            .or_else(|| home().map(|home| home.join(".codex")))?,
-    };
+fn codex_identity(profile: &Profile) -> Option<Identity> {
+    let dir = profile.home(Kind::Codex).ok()?;
     parse_codex_identity(&read_json(&dir.join("auth.json"))?)
 }
 
@@ -92,16 +72,16 @@ fn parse_codex_identity(auth: &Value) -> Option<Identity> {
             orgs.iter()
                 .find(|org| org.get("is_default").and_then(Value::as_bool) == Some(true))
         })
-        .and_then(|org| text(org, "title"));
+        .and_then(|org| text_field(org, "title"));
     Some(Identity {
-        email: text(&claims, "email").or_else(|| {
+        email: text_field(&claims, "email").or_else(|| {
             claims
                 .get("https://api.openai.com/profile")
-                .and_then(|profile| text(profile, "email"))
+                .and_then(|profile| text_field(profile, "email"))
         }),
-        name: text(&claims, "name"),
+        name: text_field(&claims, "name"),
         plan: openai
-            .and_then(|auth| text(auth, "chatgpt_plan_type"))
+            .and_then(|auth| text_field(auth, "chatgpt_plan_type"))
             .map(|plan| capitalize(&plan)),
         organization,
     })

@@ -1,8 +1,15 @@
 //! A paired phone's view of and commands for this chat, through the same paths
 //! the composer and its pickers use.
-use super::*;
-use crate::notifications::approvals::InputKind;
-use monocode_core::agent::{Question, QuestionItem, QuestionOption};
+use super::{Conversation, SessionChanged, readiness::Blocker};
+use crate::{
+    notifications::approvals::InputKind,
+    pickers::{ModelPicked, remember_model},
+};
+use gpui::Context;
+use monocode_core::{
+    agent::{AccessMode, Question, QuestionItem, QuestionOption, Settings, control},
+    provider::Kind,
+};
 use serde_json::{Value, json};
 
 /// The phone's own "Other" choice, as the desktop's question form names it.
@@ -25,13 +32,19 @@ impl Conversation {
                 .flatten()
         });
         usage_state(
-            self.summary.id,
-            &self.summary.provider,
-            self.model.as_deref(),
-            &self.settings,
+            Usage {
+                session_id: self.summary.id,
+                provider: &self.summary.provider,
+                model: self.composer.model(),
+                settings: &self.settings,
+                receipts: self.turn.receipts(),
+                busy: self.blocked_by(
+                    &[Blocker::Busy, Blocker::Stopping, Blocker::AccountSwitch],
+                    cx,
+                ) || self.needs_history_restore(),
+                remote: self.is_remote(),
+            },
             limit.as_ref(),
-            self.busy || self.stopping || self.account_switching || self.needs_history_restore(),
-            self.is_remote(),
         )
     }
 
@@ -53,7 +66,7 @@ impl Conversation {
         if automatic != Some(false)
             && self.settings.account.id != monocode_core::accounts::DEFAULT
             && crate::accounts::get(cx)
-                .is_some_and(|center| !center.read(cx).book.exists(kind, &self.settings.account.id))
+                .is_some_and(|center| !center.read(cx).exists(kind, &self.settings.account.id))
         {
             return Err(
                 "This provider account was removed. Choose an account on desktop and try again."
@@ -92,7 +105,7 @@ impl Conversation {
         if let Some(limit) = &mut self.settings.usage_limit {
             limit.resume_at_reset = enabled;
             self.save_settings(cx);
-            cx.emit(SessionChanged);
+            cx.emit(SessionChanged::Summary);
             cx.notify();
         }
     }
@@ -112,31 +125,34 @@ impl Conversation {
             );
             return;
         }
-        let composer_busy = self.attaching
-            || !self.input.read(cx).content.is_empty()
-            || !self.attachments.is_empty();
-        if self.busy
-            || self.stopping
-            || self.preparing_worktree
+        let composer_busy = self.composer.attachments().reading
+            || !self.composer.input().read(cx).text().is_empty()
+            || !self.composer.attachments().is_empty();
+        if self.turn.busy()
+            || self.turn.stopping()
+            || self.turn.preparing_worktree()
             || composer_busy
             || self.editing_last_turn.pending()
             || self.settings.pending_provider_switch.is_some()
-            || (!self.follow_ups.state.messages.is_empty() && !self.follow_ups.state.paused)
+            || self.follow_ups.has_active_queue()
         {
-            let composer = std::mem::replace(&mut self.attachments, attachments);
+            let composer = self.composer.take_attachment_paths();
+            self.composer.attachments_mut().paths = attachments;
             self.enqueue_follow_up(prompt, None, cx);
-            self.attachments = composer;
-            if !self.busy {
+            self.composer.attachments_mut().paths = composer;
+            if !self.turn.busy() {
                 self.pump_follow_ups(cx);
             }
-            cx.emit(SessionChanged);
+            cx.emit(SessionChanged::Queue);
             cx.notify();
             return;
         }
-        self.attachments = attachments;
-        self.input.update(cx, |i, cx| i.set_text(prompt, cx));
+        self.composer.attachments_mut().paths = attachments;
+        self.composer
+            .input()
+            .update(cx, |i, cx| i.set_text(prompt, cx));
         self.send(cx);
-        cx.emit(SessionChanged);
+        cx.emit(SessionChanged::Busy);
     }
 
     /// The phone's model and access sheets. A provider switch is armed as the
@@ -149,7 +165,7 @@ impl Conversation {
         cx: &mut Context<Self>,
     ) {
         if let Some((kind, model)) = model
-            && (self.summary.provider != kind.id() || self.model != model)
+            && (self.summary.provider != kind.id() || self.composer.model() != model.as_deref())
         {
             let picked = ModelPicked(kind, model);
             if self.apply_model_pick(&picked, cx) {
@@ -170,7 +186,7 @@ impl Conversation {
                     self.settings.thinking = Some(value == "true");
                     self.save_settings(cx);
                 }
-                key if is_effort_key(key) => self.menu_choice(&format!("effort:{value}"), cx),
+                key if control::is_effort(key) => self.menu_choice(&format!("effort:{value}"), cx),
                 _ => {
                     if let Ok(choice) = serde_json::to_string(&(key, value)) {
                         self.menu_choice(&format!("model-setting:{choice}"), cx);
@@ -181,13 +197,13 @@ impl Conversation {
         if let Some(access) = access {
             self.menu_choice(&format!("access:{}", access.id()), cx);
         }
-        cx.emit(SessionChanged);
+        cx.emit(SessionChanged::Summary);
         cx.notify();
     }
 
     /// The current model id, as a picker would select it.
     pub(crate) fn mobile_model(&self) -> Option<&str> {
-        self.model.as_deref().or(self.resolved_model.as_deref())
+        self.composer.active_model()
     }
 
     /// The model sheet's settings as the phone names them.
@@ -206,24 +222,22 @@ impl Conversation {
     /// The approvals waiting on the desktop, for the phone's transcript;
     /// saved rows never record them. Questions are left out: the phone shows
     /// the waiting one as a card of its own (see `mobile_question`).
-    pub(crate) fn mobile_pending(&self, cx: &gpui::App) -> Vec<crate::mobile::transcript::Pending> {
+    pub(crate) fn mobile_pending(
+        &self,
+        cx: &gpui::App,
+    ) -> Vec<crate::notifications::approvals::PendingInput> {
         self.pending_notification_inputs(cx)
             .into_iter()
             .filter(|input| input.kind != InputKind::Question)
-            .map(|input| crate::mobile::transcript::Pending {
-                id: input.request_id,
-                question: input.kind == InputKind::Question,
-                label: input.label,
-            })
             .collect()
     }
 
-    /// The question the agent waits on, as the phone's `QuestionPrompt`; null
-    /// for none. Only the first: the desktop answers its questions in order.
+    /// The question the agent waits on, shaped for the phone; null for none.
+    /// Only the first: the desktop answers its questions in order.
     pub(crate) fn mobile_question(&self, cx: &gpui::App) -> Value {
-        self.questions.front().map_or(Value::Null, |(card, _)| {
-            question_prompt(card.read(cx).request())
-        })
+        self.turn
+            .front_question()
+            .map_or(Value::Null, |card| question_prompt(card.read(cx).request()))
     }
 
     /// A phone's reply to the question it was shown, or with no reply its ask
@@ -236,9 +250,9 @@ impl Conversation {
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         let card = self
-            .questions
-            .front()
-            .map(|(card, _)| card.clone())
+            .turn
+            .front_question()
+            .cloned()
             .filter(|card| question_request_id(card.read(cx).id()) == request_id)
             .ok_or("This question was already answered")?;
         match reply {
@@ -295,7 +309,7 @@ fn is_other(option: &QuestionOption) -> bool {
     option.label.trim().eq_ignore_ascii_case("other")
 }
 
-/// The question as the phone's `QuestionPrompt`.
+/// The question shaped for the phone.
 fn question_prompt(request: &Question) -> Value {
     let questions: Vec<Value> = request
         .items
@@ -403,25 +417,40 @@ fn question_answers(request: &Question, reply: &Value) -> Result<Option<Vec<Vec<
 /// The permission modes a phone offers, with the desktop picker's hints.
 pub(crate) fn mobile_access_modes()
 -> impl Iterator<Item = (&'static str, &'static str, &'static str)> {
-    ACCESS_MODES
-        .iter()
-        .map(|(id, label, hint, _)| (*id, *label, *hint))
+    AccessMode::CHOOSABLE
+        .into_iter()
+        .map(|mode| (mode.id(), mode.label(), mode.hint()))
+}
+
+/// What a usage state is read from, whether the conversation is saved or live.
+pub(crate) struct Usage<'a> {
+    pub(crate) session_id: i64,
+    pub(crate) provider: &'a str,
+    pub(crate) model: Option<&'a str>,
+    pub(crate) settings: &'a Settings,
+    pub(crate) receipts: &'a monocode_core::agent::TurnReceipts,
+    pub(crate) busy: bool,
+    pub(crate) remote: bool,
 }
 
 /// Saved and live watches use the same desktop-owned state and reset wording.
 pub(crate) fn usage_state(
-    session_id: i64,
-    provider: &str,
-    model: Option<&str>,
-    settings: &Settings,
+    conversation: Usage<'_>,
     limit: Option<&monocode_core::usage::Limit>,
-    busy: bool,
-    remote: bool,
 ) -> serde_json::Value {
+    let Usage {
+        session_id,
+        provider,
+        model,
+        settings,
+        receipts,
+        busy,
+        remote,
+    } = conversation;
     let Some(limit) = limit else {
         return serde_json::Value::Null;
     };
-    let now = monocode_core::usage::now_ms();
+    let now = monocode_core::time::now_ms() as i64;
     let waiting = limit.waiting(now);
     let supported = !remote && !settings.worktree_removed;
     // Match the desktop notice: automatic controls while waiting, manual
@@ -431,7 +460,7 @@ pub(crate) fn usage_state(
     serde_json::json!({
         "token": serde_json::json!([
             session_id, provider, model, settings.account.id,
-            settings.turns.len(), settings.turns.keys().max(), limit
+            receipts.len(), receipts.keys().max(), limit
         ]).to_string(),
         "resetsAt": limit.resets_at,
         "resumeAtReset": limit.resume_at_reset,
@@ -450,87 +479,72 @@ pub(crate) fn usage_state(
 
 #[cfg(test)]
 mod usage_tests {
-    use super::*;
-    use monocode_core::usage::{self, Limit};
+    use super::{Usage, usage_state};
+    use crate::{
+        conversation::Conversation,
+        store::{Database, locked},
+    };
+    use gpui::prelude::*;
+    use monocode_core::{agent::Settings, usage::Limit};
+
+    fn usage(
+        session_id: i64,
+        limit: Option<&Limit>,
+        busy: bool,
+        remote: bool,
+    ) -> serde_json::Value {
+        usage_state(
+            Usage {
+                session_id,
+                provider: "codex",
+                model: None,
+                settings: &Settings::default(),
+                receipts: &Default::default(),
+                busy,
+                remote,
+            },
+            limit,
+        )
+    }
 
     #[test]
     fn usage_capabilities_use_actual_reset_and_desktop_wording() {
-        let reset = usage::now_ms() + 7 * 24 * 3_600_000;
+        let reset = monocode_core::time::now_ms() as i64 + 7 * 24 * 3_600_000;
         let limit = Limit {
             resets_at: Some(reset),
             resume_at_reset: false,
         };
-        let state = usage_state(
-            1,
-            "codex",
-            None,
-            &Settings::default(),
-            Some(&limit),
-            false,
-            false,
-        );
+        let state = usage(1, Some(&limit), false, false);
         assert_eq!(state["resetsAt"], reset);
         assert_eq!(state["canResume"], false);
         assert_eq!(state["canAutoResume"], true);
         assert!(state["resetLabel"].as_str().unwrap().starts_with("Resets "));
-        let unknown = usage_state(
-            1,
-            "codex",
-            None,
-            &Settings::default(),
-            Some(&Limit::default()),
-            false,
-            false,
-        );
+        let unknown = usage(1, Some(&Limit::default()), false, false);
         assert_eq!(unknown["resetLabel"], "Reset time unknown");
         assert_eq!(unknown["canResume"], true);
         assert_eq!(unknown["canAutoResume"], false);
         for (busy, remote) in [(true, false), (false, true)] {
-            let blocked = usage_state(
-                1,
-                "codex",
-                None,
-                &Settings::default(),
-                Some(&limit),
-                busy,
-                remote,
-            );
+            let blocked = usage(1, Some(&limit), busy, remote);
             assert_eq!(blocked["canResume"], false);
             assert_eq!(blocked["canAutoResume"], false);
         }
         assert_ne!(
             state["token"],
-            usage_state(
-                2,
-                "codex",
-                None,
-                &Settings::default(),
-                Some(&limit),
-                false,
-                false
-            )["token"]
+            usage(2, Some(&limit), false, false)["token"]
         );
-        assert!(usage_state(1, "codex", None, &Settings::default(), None, false, false).is_null());
+        assert!(usage(1, None, false, false).is_null());
     }
 
     #[test]
     fn automatic_controls_exist_only_while_waiting_even_if_already_armed() {
-        let now = usage::now_ms();
+        let now = monocode_core::time::now_ms() as i64;
         for reset in [None, Some(now - 60_000), Some(now + 60_000)] {
             for armed in [false, true] {
                 let limit = Limit {
                     resets_at: reset,
                     resume_at_reset: armed,
                 };
-                let state = usage_state(
-                    1,
-                    "codex",
-                    None,
-                    &Settings::default(),
-                    Some(&limit),
-                    false,
-                    false,
-                );
+                let state = usage(1, Some(&limit), false, false);
                 assert_eq!(state["canAutoResume"], limit.waiting(now));
                 assert_eq!(state["canResume"], !limit.waiting(now));
             }
@@ -538,26 +552,57 @@ mod usage_tests {
     }
 
     #[gpui::test]
-    fn mobile_usage_rejects_removed_worktrees_and_changed_model_account_or_desktop_resume(
+    fn mobile_usage_cannot_resume_while_the_chat_is_busy_stopping_switching_or_restoring(
         cx: &mut gpui::TestAppContext,
     ) {
-        let store = Arc::new(std::sync::Mutex::new(
+        let store = Database::new(
             monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap(),
-        ));
+        );
         let summary = locked(&store).unwrap().create("codex", "/fixture").unwrap();
         let view = cx.new(|cx| Conversation::new(summary, store, cx));
         cx.run_until_parked();
         view.update(cx, |v, cx| {
-            v.loaded = true;
+            v.turn.set_loaded(true);
+            v.settings.usage_limit = Some(Limit::default());
+            assert_eq!(v.mobile_usage_limit(cx)["canResume"], true);
+            v.turn.set_busy(true);
+            assert_eq!(v.mobile_usage_limit(cx)["canResume"], false);
+            v.turn.set_busy(false);
+            v.turn.set_stopping(true);
+            assert_eq!(v.mobile_usage_limit(cx)["canResume"], false);
+            v.turn.set_stopping(false);
+            v.accounts.set_switching_for_test(true);
+            assert_eq!(v.mobile_usage_limit(cx)["canResume"], false);
+            v.accounts.set_switching_for_test(false);
+            v.turn.set_loaded(false);
+            v.summary.has_messages = true;
+            assert_eq!(v.mobile_usage_limit(cx)["canResume"], false);
+            v.turn.set_loaded(true);
+            assert_eq!(v.mobile_usage_limit(cx)["canResume"], true);
+        });
+    }
+
+    #[gpui::test]
+    fn mobile_usage_rejects_removed_worktrees_and_changed_model_account_or_desktop_resume(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let store = Database::new(
+            monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap(),
+        );
+        let summary = locked(&store).unwrap().create("codex", "/fixture").unwrap();
+        let view = cx.new(|cx| Conversation::new(summary, store, cx));
+        cx.run_until_parked();
+        view.update(cx, |v, cx| {
+            v.turn.set_loaded(true);
             v.settings.usage_limit = Some(Limit::default());
             let token = v.mobile_usage_limit(cx)["token"].clone();
-            v.model = Some("different-model".into());
+            v.composer.set_model(Some("different-model".into()));
             assert!(
                 v.mobile_resume_usage(&token, None, cx)
                     .unwrap_err()
                     .contains("changed")
             );
-            v.model = None;
+            v.composer.set_model(None);
             v.settings.account.id = "different-account".into();
             assert!(v.mobile_resume_usage(&token, None, cx).is_err());
             v.settings.account = Default::default();
@@ -585,9 +630,9 @@ mod usage_tests {
     fn mobile_controls_persist_the_desktop_preference_and_use_its_mono_resume_and_scheduler(
         cx: &mut gpui::TestAppContext,
     ) {
-        let store = Arc::new(std::sync::Mutex::new(
+        let store = Database::new(
             monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap(),
-        ));
+        );
         let summary = locked(&store).unwrap().create("codex", "/fixture").unwrap();
         let id = summary.id;
         let view = cx.new(|cx| Conversation::new(summary, store.clone(), cx));
@@ -601,14 +646,15 @@ mod usage_tests {
             .detach();
         });
         view.update(cx, |v, cx| {
-            v.loaded = true;
-            v.settings.mono = Some(monocode_core::agent::MonoContext {
-                mono: Default::default(),
-                root: "/fixture".into(),
-                executable: "/fixture/binary".into(),
-            });
+            v.turn.set_loaded(true);
+            v.mono
+                .set_context_for_test(Some(monocode_core::agent::MonoContext {
+                    mono: Default::default(),
+                    root: "/fixture".into(),
+                    executable: "/fixture/binary".into(),
+                }));
             v.settings.usage_limit = Some(Limit {
-                resets_at: Some(usage::now_ms() + 60_000),
+                resets_at: Some(monocode_core::time::now_ms() as i64 + 60_000),
                 resume_at_reset: false,
             });
             let token = v.mobile_usage_limit(cx)["token"].clone();
@@ -647,7 +693,8 @@ mod usage_tests {
         view.update(cx, |v, cx| {
             let token = v.mobile_usage_limit(cx)["token"].clone();
             v.mobile_resume_usage(&token, Some(false), cx).unwrap();
-            v.settings.usage_limit.as_mut().unwrap().resets_at = Some(usage::now_ms() - 31_000);
+            v.settings.usage_limit.as_mut().unwrap().resets_at =
+                Some(monocode_core::time::now_ms() as i64 - 31_000);
             v.tick_usage(cx);
             assert!(v.settings.usage_limit.is_some()); // disabling cancels the real scheduler
             let token = v.mobile_usage_limit(cx)["token"].clone();
@@ -659,12 +706,13 @@ mod usage_tests {
         assert_eq!(resumed.get(), 1);
         view.update(cx, |v, cx| {
             v.settings.usage_limit = Some(Limit {
-                resets_at: Some(usage::now_ms() + 60_000),
+                resets_at: Some(monocode_core::time::now_ms() as i64 + 60_000),
                 resume_at_reset: false,
             });
             let token = v.mobile_usage_limit(cx)["token"].clone();
             v.mobile_resume_usage(&token, Some(true), cx).unwrap();
-            v.settings.usage_limit.as_mut().unwrap().resets_at = Some(usage::now_ms() - 31_000);
+            v.settings.usage_limit.as_mut().unwrap().resets_at =
+                Some(monocode_core::time::now_ms() as i64 - 31_000);
             v.tick_usage(cx); // the existing desktop clock, without a phone
             assert!(v.settings.usage_limit.is_none());
             v.tick_usage(cx);
@@ -676,7 +724,9 @@ mod usage_tests {
 
 #[cfg(test)]
 mod question_tests {
-    use super::*;
+    use super::{question_answers, question_prompt, question_request_id};
+    use monocode_core::agent::{Question, QuestionItem, QuestionOption};
+    use serde_json::json;
 
     fn question() -> Question {
         Question {

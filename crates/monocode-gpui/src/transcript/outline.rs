@@ -1,11 +1,12 @@
-// The prompt outline rail, ported from src/features/sessions/ui/PromptOutline.tsx
-// and its model in src/features/sessions/model/promptOutline.ts.
+// The prompt outline rail.
 use super::TranscriptView;
-use crate::popover::{Align, Anchor, AnchorSlot, Side, popover};
+use crate::popover::{Align, Anchor, Side, popover};
 use crate::theme::*;
-use gpui::{Context, ListOffset, Role, Task, Window, div, prelude::*, px};
+use crate::ui::AnchorSlot;
+use gpui::{Context, ListOffset, Role, SharedString, Task, Window, div, prelude::*, px};
+use monocode_core::transcript::Role as RowRole;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     time::{Duration, Instant},
 };
 
@@ -23,14 +24,14 @@ const BAR_GAP: f32 = 10.;
 const BAR_GAP_MIN: f32 = 1.;
 const BAR_STACK_MAX: f32 = 330.;
 const BAR_STACK_PANE_SHARE: f32 = 0.75;
-// The React rail hides below a 58rem container.
+// The rail hides below a 58rem container.
 const MIN_PANE_WIDTH: f32 = 928.;
 const NEAR_END: f32 = 16.;
 /// How far the hover ripple reaches, in bars on each side.
 const RIPPLE_SPAN: usize = 2;
 const REPLY_SCAN_CHARS: usize = 2000;
 
-/// A bar's width and opacity, eased like the rail's CSS transition.
+/// A bar's width and opacity, eased.
 #[derive(Clone, Copy)]
 struct Tween {
     from: (f32, f32),
@@ -40,14 +41,14 @@ struct Tween {
 impl Tween {
     fn at(&self, now: Instant) -> (f32, f32) {
         let t = now.saturating_duration_since(self.start).as_secs_f32() / BAR_TRANSITION;
-        let k = crate::reveal::bezier(t.clamp(0., 1.), 0., 0., 0.58, 1.);
+        let k = crate::motion::bezier(t.clamp(0., 1.), 0., 0., 0.58, 1.);
         (
             self.from.0 + (self.to.0 - self.from.0) * k,
             self.from.1 + (self.to.1 - self.from.1) * k,
         )
     }
     fn done(&self, now: Instant) -> bool {
-        now >= self.start + Duration::from_secs_f32(BAR_TRANSITION)
+        self.from == self.to || now >= self.start + Duration::from_secs_f32(BAR_TRANSITION)
     }
 }
 
@@ -61,19 +62,52 @@ pub(super) struct Outline {
     opening: Option<Task<()>>,
     anchors: HashMap<usize, AnchorSlot>,
     tweens: HashMap<usize, Tween>,
+    /// Each prompt's label, until a patch reaches it.
+    labels: HashMap<usize, SharedString>,
 }
 impl Outline {
+    fn label(&mut self, source: &[monocode_core::transcript::Row], prompt: usize) -> SharedString {
+        self.labels
+            .entry(prompt)
+            .or_insert_with(|| {
+                prompt_label(&monocode_core::transcript::message_text(source, prompt)).into()
+            })
+            .clone()
+    }
+    /// Follows the source rows to their new numbers; `None` drops a prompt.
+    pub(super) fn renumber(&mut self, f: &dyn Fn(usize) -> Option<usize>) {
+        self.prompts = std::mem::take(&mut self.prompts)
+            .into_iter()
+            .filter_map(f)
+            .collect();
+        self.active = self.active.and_then(f);
+        self.hovered = self.hovered.and_then(f);
+        super::indexed::map(&mut self.anchors, f);
+        super::indexed::map(&mut self.tweens, f);
+        super::indexed::map(&mut self.labels, f);
+    }
+    /// `count` older rows now sit above the prompts renumbered by
+    /// `renumber`.
+    pub(super) fn prepended(&mut self, source: &[monocode_core::transcript::Row], count: usize) {
+        let older = (0..count).filter(|&ix| source[ix].first && source[ix].role == RowRole::User);
+        self.prompts.splice(0..0, older);
+    }
     /// Patches only replace or extend the source from `start`.
     pub(super) fn patched(&mut self, source: &[monocode_core::transcript::Row], start: usize) {
         self.prompts.retain(|&ix| ix < start);
+        self.labels.retain(|&ix, _| ix < start);
         let from = self.prompts.last().map_or(0, |&ix| ix + 1).max(start);
         self.prompts.extend(
-            (from..source.len()).filter(|&ix| source[ix].first && source[ix].role == "user"),
+            (from..source.len()).filter(|&ix| source[ix].first && source[ix].role == RowRole::User),
         );
     }
 }
 
 impl TranscriptView {
+    #[cfg(test)]
+    pub(super) fn outline_prompts_for_test(&self) -> &[usize] {
+        &self.outline.prompts
+    }
     /// The display rows of the prompt that starts at source index `start`.
     fn prompt_rows(&self, start: usize) -> Option<(usize, usize)> {
         let message = self
@@ -87,16 +121,20 @@ impl TranscriptView {
             .map_or(self.rows.len(), |m| m.display_start);
         (end > first).then_some((first, end))
     }
-    /// Read after the list lays out, like the React rail's deferred measure.
+    /// Read after the list lays out.
     pub(super) fn update_outline(&mut self, cx: &mut Context<Self>) {
-        if self.mono || !self.visible || self.viewport.size.height <= px(0.) {
-            return;
-        }
-        let active = self.measure_active();
-        if self.outline.active != active {
+        if let Some(active) = self.outline_change() {
             self.outline.active = active;
             cx.notify();
         }
+    }
+    /// The prompt the rail should mark, when scrolling moved it.
+    pub(super) fn outline_change(&self) -> Option<Option<usize>> {
+        if self.mode.chat().is_none() || !self.visible || self.viewport.size.height <= px(0.) {
+            return None;
+        }
+        let active = self.measure_active();
+        (self.outline.active != active).then_some(active)
     }
     fn measure_active(&self) -> Option<usize> {
         let prompts = &self.outline.prompts;
@@ -123,9 +161,10 @@ impl TranscriptView {
         }
         above.or(prompts.first().copied())
     }
+    // The rail floats over the rows, so hovering it resizes none of them.
     fn hover_prompt(&mut self, prompt: usize, cx: &mut Context<Self>) {
         self.outline.hovered = Some(prompt);
-        cx.notify();
+        cx.notify_paint();
         if self.outline.open || self.outline.opening.is_some() {
             return;
         }
@@ -135,7 +174,7 @@ impl TranscriptView {
             let _ = this.update(cx, |this, cx| {
                 this.outline.opening = None;
                 this.outline.open = true;
-                cx.notify();
+                cx.notify_paint();
             });
         }));
     }
@@ -143,9 +182,16 @@ impl TranscriptView {
         self.outline.opening = None;
         self.outline.hovered = None;
         self.outline.open = false;
-        cx.notify();
+        cx.notify_paint();
     }
-    fn jump_to_prompt(&mut self, prompt: usize, cx: &mut Context<Self>) {
+    pub(super) fn jump_to_prompt(&mut self, prompt: usize, cx: &mut Context<Self>) {
+        if prompt < self.history_start {
+            // Its turn is above the rows shown so far.
+            self.history_jump = Some(prompt);
+            self.list.pause_following_tail();
+            self.load_older_history(cx);
+            return;
+        }
         let Some((first, _)) = self.prompt_rows(prompt) else {
             return;
         };
@@ -156,8 +202,7 @@ impl TranscriptView {
         cx.notify();
     }
     pub(super) fn outline_visible_at(&self, width: gpui::Pixels) -> bool {
-        !self.mono
-            && !self.document
+        self.mode.chat().is_some()
             && self.visible
             && self.outline.prompts.len() >= MIN_PROMPTS
             && width >= px(MIN_PANE_WIDTH)
@@ -186,12 +231,13 @@ impl TranscriptView {
             .and_then(|hovered| bars.iter().position(|&p| p == hovered));
         let now = Instant::now();
         let reduced = cx.reduce_motion();
+        let shown: HashSet<usize> = bars.iter().copied().collect();
         self.outline
             .tweens
-            .retain(|prompt, _| bars.contains(prompt));
+            .retain(|prompt, _| shown.contains(prompt));
         self.outline
             .anchors
-            .retain(|prompt, _| bars.contains(prompt));
+            .retain(|prompt, _| shown.contains(prompt));
         let mut animating = false;
         let mut rail = div()
             .id("prompt-outline")
@@ -252,8 +298,9 @@ impl TranscriptView {
             rail = rail.child(
                 div()
                     .id(("prompt-bar", prompt))
+                    .when(lit, |d| d.debug_selector(|| "prompt-bar-lit".into()))
                     .role(Role::Button)
-                    .aria_label(prompt_label(&self.message_text(prompt)))
+                    .aria_label(self.outline.label(&self.source, prompt))
                     .relative()
                     .flex()
                     .w_full()
@@ -278,7 +325,7 @@ impl TranscriptView {
             );
         }
         if animating {
-            window.request_animation_frame();
+            crate::motion::paint_next_frame(window);
         }
         if self.outline.open
             && let Some(hovered) = self.outline.hovered.filter(|_| hover_ix.is_some())
@@ -333,13 +380,7 @@ impl TranscriptView {
         )
     }
     fn message_text(&self, start: usize) -> String {
-        let end = (start + 1..self.source.len())
-            .find(|&ix| self.source[ix].first)
-            .unwrap_or(self.source.len());
-        self.source[start..end]
-            .iter()
-            .map(|r| r.text.as_str())
-            .collect()
+        monocode_core::transcript::message_text(&self.source, start).into_owned()
     }
     /// The prompt and the head of its reply, shown while a bar is hovered.
     fn preview(&self, prompt: usize) -> Preview {
@@ -349,10 +390,10 @@ impl TranscriptView {
             if !row.first {
                 continue;
             }
-            if row.role == "user" {
+            if row.role == RowRole::User {
                 break;
             }
-            if row.role != "assistant" {
+            if row.role != RowRole::Assistant {
                 continue;
             }
             reply = preview_lines(&self.message_text(ix), 2);
@@ -489,7 +530,29 @@ mod tests {
             text: text.into(),
             first,
             sent_at: None,
+            action: None,
         }
+    }
+
+    #[test]
+    fn a_prompt_label_is_built_once_until_a_patch_reaches_it() {
+        let mut outline = Outline::default();
+        let mut source = vec![
+            row("user", "fix   the", true),
+            row("user", " bug\nmore", false),
+            row("assistant", "ok", true),
+            row("user", "second", true),
+        ];
+        outline.patched(&source, 0);
+        assert_eq!(outline.label(&source, 0), "fix the bug");
+        assert_eq!(outline.label(&source, 3), "second");
+
+        source[0].text = "changed".into();
+        source[3].text = "later".into();
+        assert_eq!(outline.label(&source, 0), "fix the bug", "kept");
+        outline.patched(&source, 3);
+        assert_eq!(outline.label(&source, 0), "fix the bug", "before the patch");
+        assert_eq!(outline.label(&source, 3), "later");
     }
 
     #[test]
@@ -508,6 +571,24 @@ mod tests {
         source.push(row("user", "three", true));
         outline.patched(&source, 2);
         assert_eq!(outline.prompts, [0, 3]);
+    }
+
+    #[test]
+    fn a_tween_that_goes_nowhere_asks_for_no_frames() {
+        let now = Instant::now();
+        let still = Tween {
+            from: (6., 0.4),
+            to: (6., 0.4),
+            start: now,
+        };
+        assert!(still.done(now), "reduced motion jumps to the target");
+        let moving = Tween {
+            from: (6., 0.4),
+            to: (14., 0.9),
+            start: now,
+        };
+        assert!(!moving.done(now));
+        assert!(moving.done(now + Duration::from_secs(1)));
     }
 
     #[test]

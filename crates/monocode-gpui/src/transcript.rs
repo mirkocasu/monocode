@@ -1,38 +1,51 @@
 pub(crate) mod attachments;
-pub(crate) mod burst;
+pub(crate) mod cards;
+pub(crate) mod projection;
+pub(crate) use cards::{CardAction, Cards};
 pub(crate) mod dates;
 mod drafts;
 #[cfg(test)]
 mod follow_tests;
 pub(crate) mod git_turns;
 mod history;
+mod indexed;
+mod keys;
+#[cfg(test)]
+mod long_history_tests;
 pub(crate) use history::{HistoryPager, PreparedHistory};
-pub(crate) use links::existing_or_located;
+use keys::PromptAnchor;
+pub(crate) use keys::{RowKey, Slot};
 mod links;
 mod live_phase;
 mod mascot;
 mod measurements;
 mod mono_divider;
 mod outline;
+#[cfg(feature = "dev")]
 mod perf_scroll;
 pub(crate) mod phases;
+pub(crate) mod presented;
+pub(crate) use presented::Presented;
 mod provider_switch;
 mod remote_plans;
 pub(crate) mod selection;
 pub(crate) mod tasks;
 mod tools;
 mod user_links;
+pub(crate) use user_links::WorkItems;
 mod visuals;
 #[cfg(test)]
 pub(crate) use visuals::placements;
 
 use crate::markdown_model::MarkdownParser;
-use crate::popover::{Anchor, AnchorSlot, Side, popover};
-use crate::response_actions::{self, Request as ResponseRequest};
-use crate::syntax::{HighlightRequest, HighlightedDocument};
+use crate::popover::{Anchor, Side, popover};
+use crate::ui::icon;
+use crate::ui::{AnchorSlot, Feedback};
+use crate::{conversation::ResponseRequest, response_actions};
 use crate::{
     markdown::{self, Fence, MarkdownRow, Part},
-    reveal::{Disclosure, Motion, PacedText},
+    motion::DisclosureMotion,
+    reveal::{Disclosure, PacedText},
     theme::*,
 };
 use gpui::{
@@ -40,11 +53,13 @@ use gpui::{
     ListState, Pixels, Role, SharedString, StyleRefinement, Window, canvas, div, list, prelude::*,
     px, rgb, size,
 };
-use monocode_core::tool::{ToolCall, ToolState, tasks::Panel};
-use monocode_core::transcript::Row;
-use monocode_core::user_links::{UserMessageLink, parse_user_message_link};
+use monocode_core::tool::{ToolAction, ToolCall, ToolState, tasks::PanelKind};
+use monocode_core::transcript::{
+    Role as RowRole, Row, message_end, message_text, set_tool_call, tool_call, turn_after, turn_key,
+};
+use monocode_core::user_links::{UserMessageLink, link_in_chunks};
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet},
     sync::Arc,
     time::Instant,
 };
@@ -67,6 +82,8 @@ pub(crate) struct LaunchView {
     pub state: &'static str,
     pub harness: String,
     pub cwd: String,
+    /// The project's name as its appearance gives it.
+    pub project: String,
 }
 /// A message the Mono has not taken yet, shown where it will land.
 #[derive(Clone, PartialEq)]
@@ -108,21 +125,13 @@ fn work_title(model: Option<&str>, elapsed_ms: Option<u64>, live: bool) -> Strin
     let Some(ms) = elapsed_ms else {
         return if live { format!("{title}…") } else { title };
     };
-    let seconds = ms.saturating_add(500).saturating_div(1000).max(1);
-    let duration = if seconds < 60 {
-        format!("{seconds}s")
-    } else if seconds % 60 == 0 {
-        format!("{}m", seconds / 60)
-    } else {
-        format!("{}m {}s", seconds / 60, seconds % 60)
-    };
-    format!("{title} for {duration}")
+    format!("{title} for {}", monocode_core::time::elapsed(ms))
 }
 
 struct Message {
     start: usize,
     display_start: usize,
-    role: String,
+    role: RowRole,
     parser: MarkdownParser,
     markdown_blocks: Vec<RenderedBlock>,
     under_line: bool,
@@ -132,8 +141,8 @@ struct Message {
     /// A user message's displayed chunks and attachments, which its cached
     /// bubble width depends on.
     prompt_fingerprint: u64,
-    /// parseUserMessageLink: the prompt's first web link, with the index of
-    /// the text chunk that holds it.
+    /// The prompt's first web link, with the index of the text chunk that holds
+    /// it.
     user_link: Option<(usize, Arc<UserMessageLink>)>,
 }
 struct RenderedBlock {
@@ -141,25 +150,33 @@ struct RenderedBlock {
     rows: Vec<Arc<MarkdownRow>>,
     words: usize,
 }
+/// The copy button showing "Copied".
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Copied {
+    /// A code fence, by its row.
+    Fence(RowKey),
+    /// A sent message, by its source start.
+    Prompt(usize),
+}
 #[derive(Clone)]
 enum Body {
-    RemotePlan(crate::conversation::remote_plans::Plan),
+    RemotePlan(Arc<crate::conversation::remote_plans::Plan>),
     SavedDraft,
     Markdown(Arc<MarkdownRow>),
     /// A dithered break between text replies in one Mono turn.
     MonoDivider,
     Visual(Arc<monocode_core::visual::VisualDocument>),
     Plain(SharedString),
-    Interjection(monocode_core::transcript::Interjection),
-    MonoCard(serde_json::Value),
+    Interjection(Arc<monocode_core::transcript::Interjection>),
+    MonoCard(Arc<serde_json::Value>),
     /// A queued message's bubble, by its index in `pending`.
     Pending(usize),
-    /// LaunchedSessionCard for a session the run started.
+    /// A card for a session the run started.
     Launch(i64),
     /// A commit pill turn's status line, then its card.
     GitAction(Arc<git_turns::GitCard>),
     Tool {
-        call: Box<ToolCall>,
+        call: Arc<Presented>,
         group: Option<usize>,
         tail: bool,
         /// Its phase is still the live end of the turn.
@@ -168,7 +185,7 @@ enum Body {
     Phase {
         title: String,
         group: usize,
-        icon: &'static str,
+        kind: crate::activity::Kind,
         active: bool,
     },
     WorkLine {
@@ -183,17 +200,42 @@ enum Body {
 }
 #[derive(Clone)]
 struct UiRow {
-    key: (usize, usize),
+    key: RowKey,
     body: Body,
-    message: usize,
+    /// The message the row shows; the draft and queued bubbles show none.
+    message: Option<usize>,
     first: bool,
     last: bool,
     work: bool,
     work_tail: bool,
     /// Reasoning headers and their expanded Markdown share the tool phase.
     thought_phase: Option<(usize, bool)>,
+    /// Its content's generation: a rebuilt row keeps the stamp of the row it
+    /// replaces while it would lay out the same, so a measured height can be
+    /// checked against one number.
+    stamp: u64,
 }
 impl UiRow {
+    fn new(key: RowKey, body: Body, message: Option<usize>) -> Self {
+        Self {
+            key,
+            body,
+            message,
+            first: false,
+            last: false,
+            work: false,
+            work_tail: false,
+            thought_phase: None,
+            stamp: 0,
+        }
+    }
+    /// A message's row whose key is set once all the message's rows exist.
+    fn unkeyed(body: Body, message: usize) -> Self {
+        Self::new(RowKey::new(0, Slot::WorkLine), body, Some(message))
+    }
+    fn owner<'a>(&self, messages: &'a [Message]) -> Option<&'a Message> {
+        messages.get(self.message?)
+    }
     fn phase_group(&self) -> Option<usize> {
         self.thought_phase
             .map(|(group, _)| group)
@@ -206,26 +248,41 @@ impl UiRow {
         self.phase_group().is_some()
     }
 }
+/// Older turns are shown once the reader is this many rows from the first
+/// one shown, so scrolling up does not stop at the edge of a page.
+const HISTORY_LEAD_ROWS: usize = 16;
 const TOP_INSET: f32 = 20.;
-// Saved drafts are presentation rows, outside the provider transcript.
-const SAVED_DRAFT_START: usize = usize::MAX - 1;
 const BOTTOM_INSET: f32 = 40.;
-#[cfg(target_os = "macos")]
 const TOP_FADE: f32 = 24.;
-/// AgentTranscript.tsx's user bubble: `text-sm`, `max-w-[36rem]` and `px-3`.
-/// Measurement, line counting and render share these.
+/// The user bubble's text size and maximum width (36rem). Measurement, line
+/// counting and render share these.
 const PROMPT_TEXT_SIZE: Pixels = px(14.);
 const PROMPT_BUBBLE_MAX: Pixels = px(576.);
 /// Horizontal padding on both sides together.
 const PROMPT_PAD_X: Pixels = px(24.);
+/// The room a chat bubble leaves on the reply's side.
+const PROMPT_GUTTER: f32 = 56.;
+/// A one-line bubble is a pill, including when a window resize makes the same
+/// text wrap; a taller one, or one chunk of a split message, has 12px corners.
+fn prompt_bubble_radius(height: Pixels, whole: bool) -> f32 {
+    if whole && height <= px(37.) {
+        f32::from(height) * 0.5
+    } else {
+        12.
+    }
+}
 /// Text width that leaves room for "Show less" on a blank last chunk.
 const PROMPT_DISCLOSURE_MIN: Pixels = px(72.);
 /// `.turn-actions-hover`'s 120ms opacity transition, in seconds.
 const HOVER_FADE: f32 = 0.12;
+/// How long a copy or save button keeps showing its confirmation.
+const RESPONSE_COPIED: std::time::Duration = std::time::Duration::from_secs(2);
+const PROMPT_COPIED: std::time::Duration = std::time::Duration::from_secs(2);
+const CODE_COPIED: std::time::Duration = std::time::Duration::from_millis(1500);
+const NOTE_SAVED: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// useBottomChatMotion's follow: the list keeps its real position at the end
-/// while the painted chat eases into it, so a sent message or a streamed reply
-/// glides up instead of jumping.
+/// The list keeps its real position at the end while the painted chat eases
+/// into it, so a sent message or a streamed reply glides up instead of jumping.
 #[derive(Default)]
 struct Follow {
     offset: f32,
@@ -235,14 +292,12 @@ struct Follow {
     grown: f32,
     measured: Option<FollowMeasure>,
     last_frame: Option<Instant>,
-    #[cfg(test)]
-    frame_elapsed: Option<f32>,
     last_step: Option<Instant>,
     settled_at: Option<Instant>,
     /// Growth keeps easing this long after a reply ends.
     until: Option<Instant>,
 }
-/// Units are px per 60fps frame, as in useBottomChatMotion.ts.
+/// Units are px per 60fps frame.
 const SPRING_FRAME: f32 = 1000. / 60.;
 /// Row motion redraws the whole transcript, so it runs at no more than 60fps
 /// even on 120Hz displays; the slack keeps a 60Hz display at its full rate.
@@ -257,7 +312,7 @@ struct FollowMeasure {
     viewport: gpui::Size<Pixels>,
     bottom: Pixels,
     window_size: gpui::Size<Pixels>,
-    rows: Vec<((usize, usize), f32)>,
+    rows: Vec<(RowKey, f32)>,
     /// Regular chats fill the space below an anchored prompt before scrolling.
     footer: f32,
     /// A top-aligned chat that fits the viewport has no scroll distance yet.
@@ -267,9 +322,10 @@ impl FollowMeasure {
     fn resized_from(&self, previous: &Self) -> bool {
         self.viewport.width != previous.viewport.width || self.window_size != previous.window_size
     }
-    /// Compare the suffix below a surviving row, like React's connected anchor.
-    /// The composer's height moves that anchor too. Window resizing and changes
-    /// to wrapping start a fresh baseline; internal vertical layout joins the glide.
+    /// Compare the suffix below a surviving row, which anchors the glide. The
+    /// composer's height moves that anchor too. Window resizing and changes to
+    /// wrapping start a fresh baseline; internal vertical layout joins the
+    /// glide.
     fn shift_from(&self, previous: &Self) -> f32 {
         if self.resized_from(previous) {
             return 0.;
@@ -302,7 +358,7 @@ impl FollowMeasure {
     }
 }
 impl Follow {
-    /// stepFollowSpring: advance over `frames` and return the distance left.
+    /// Advance the spring over `frames` and return the distance left.
     fn step(
         &mut self,
         mut offset: f32,
@@ -371,53 +427,50 @@ pub(crate) fn run_launches(
     let mut at = turn;
     while at < end {
         let next = (at + 1..end).find(|&i| source[i].first).unwrap_or(end);
-        if source[at].role == "mono-launch" {
+        if source[at].role == RowRole::MonoLaunch {
             if let Ok(value) = serde_json::from_str::<serde_json::Value>(&source[at].text)
                 && let Some(id) = value["sessionId"].as_i64()
                 && !found.contains(&id)
             {
                 found.push(id);
             }
-        } else if source[at].role == "tool" {
-            let text: String = source[at..next].iter().map(|r| r.text.as_str()).collect();
-            if let Ok(tool) = serde_json::from_str::<ToolCall>(&text)
-                && tool.state == ToolState::Completed
-                && let Ok(input) = serde_json::from_str::<serde_json::Value>(&tool.input)
-                && let Some(action) = input["command"]
-                    .as_str()
-                    .or_else(|| input["cmd"].as_str())
-                    .and_then(monocode_core::mono::work::command_action)
-                && matches!(action.as_str(), "sessions.start" | "sessions.send")
-            {
-                let receipts = serde_json::from_str::<serde_json::Value>(&tool.output)
-                    .map(|v| vec![v])
-                    .unwrap_or_else(|_| {
-                        tool.output
-                            .lines()
-                            .filter_map(|line| serde_json::from_str(line.trim()).ok())
-                            .collect()
-                    });
-                for value in receipts {
-                    if value["ok"] == true
-                        && let Some(id) = value["result"]["sessionId"]
-                            .as_i64()
-                            .or_else(|| {
-                                monocode_core::mono::work::session_handle(&value["result"]["id"])
-                            })
-                            .or_else(|| {
-                                (value["result"]["submitted"] == true)
-                                    .then(|| {
-                                        monocode_core::mono::work::session_handle(
-                                            &value["result"]["sessionId"],
-                                        )
-                                    })
-                                    .flatten()
-                            })
-                        && (action == "sessions.start" || known(id))
-                        && !found.contains(&id)
-                    {
-                        found.push(id);
-                    }
+        } else if let Some(tool) = tool_call(source, at)
+            && tool.state == ToolState::Completed
+            && let Ok(input) = serde_json::from_str::<serde_json::Value>(&tool.input)
+            && let Some(action) = input["command"]
+                .as_str()
+                .or_else(|| input["cmd"].as_str())
+                .and_then(monocode_core::mono::work::command_action)
+            && matches!(action.as_str(), "sessions.start" | "sessions.send")
+        {
+            let receipts = serde_json::from_str::<serde_json::Value>(&tool.output)
+                .map(|v| vec![v])
+                .unwrap_or_else(|_| {
+                    tool.output
+                        .lines()
+                        .filter_map(|line| serde_json::from_str(line.trim()).ok())
+                        .collect()
+                });
+            for value in receipts {
+                if value["ok"] == true
+                    && let Some(id) = value["result"]["sessionId"]
+                        .as_i64()
+                        .or_else(|| {
+                            monocode_core::mono::work::session_handle(&value["result"]["id"])
+                        })
+                        .or_else(|| {
+                            (value["result"]["submitted"] == true)
+                                .then(|| {
+                                    monocode_core::mono::work::session_handle(
+                                        &value["result"]["sessionId"],
+                                    )
+                                })
+                                .flatten()
+                        })
+                    && (action == "sessions.start" || known(id))
+                    && !found.contains(&id)
+                {
+                    found.push(id);
                 }
             }
         }
@@ -434,8 +487,8 @@ pub(crate) fn mono_spoke(source: &[Row], from: usize, to: usize) -> bool {
     for (at, row) in source[from.min(to)..to].iter().enumerate() {
         if row.is_prompt() {
             working = false;
-        } else if row.first && row.role != "reasoning" {
-            if !working && row.role == "assistant" {
+        } else if row.first && row.role != RowRole::Reasoning {
+            if !working && row.role == RowRole::Assistant {
                 // One message spans its first row and the continuations after it.
                 let at = from.min(to) + at;
                 let text: String = std::iter::once(row)
@@ -460,7 +513,7 @@ pub(crate) fn prompt_start(source: &[Row], turn: usize) -> usize {
     }
     at
 }
-/// groupMonoChatTurns: the turn a completion run at `turn` continues, if any.
+/// The turn a completion run at `turn` continues, if any.
 pub(crate) fn mono_continues(source: &[Row], turn: usize) -> Option<usize> {
     let last = turn.checked_sub(1)?;
     if !source.get(last).is_some_and(|r| r.is_prompt()) {
@@ -468,20 +521,17 @@ pub(crate) fn mono_continues(source: &[Row], turn: usize) -> Option<usize> {
     }
     let prompt = prompt_start(source, turn);
     if prompt == 0
-        || source[prompt..turn].iter().any(|r| r.role != "mono-system")
+        || source[prompt..turn]
+            .iter()
+            .any(|r| r.role != RowRole::MonoSystem)
         || source[prompt - 1].is_prompt()
         || dates::mono_opens_stretch(source, prompt)
     {
         return None;
     }
-    Some(
-        source[..prompt]
-            .iter()
-            .rposition(|r| r.is_prompt())
-            .map_or(0, |i| i + 1),
-    )
+    Some(turn_key(&source[..prompt]))
 }
-/// monoWorkStatus: a short status for the turn's latest activity.
+/// A short status for the turn's latest activity.
 pub(crate) fn mono_work_label(source: &[Row], group: usize) -> String {
     let turn = source[group.min(source.len())..]
         .iter()
@@ -503,36 +553,29 @@ pub(crate) fn mono_work_label(source: &[Row], group: usize) -> String {
         if !row.first {
             continue;
         }
-        match row.role.as_str() {
-            "assistant" => {
+        match row.role {
+            RowRole::Assistant => {
                 thought += 1;
                 latest = None;
                 reasoning = None;
             }
-            "reasoning" => {
+            RowRole::Reasoning => {
                 thought += 1;
                 latest = None;
                 reasoning = Some(turn + ix);
             }
-            "tool" => {
+            RowRole::Tool => {
                 latest = Some(turn + ix);
                 reasoning = None;
             }
             _ => {}
         }
     }
-    let message = |at: usize| -> String {
-        let end = (at + 1..source.len())
-            .find(|&i| source[i].first)
-            .unwrap_or(source.len());
-        source[at..end].iter().map(|r| r.text.as_str()).collect()
-    };
     // A reasoning summary's own heading says what it is working on.
-    if let Some(heading) = reasoning.and_then(|at| reasoning_heading(&message(at))) {
+    if let Some(heading) = reasoning.and_then(|at| reasoning_heading(&message_text(source, at))) {
         return format!("{heading}…");
     }
-    let Some(tool) = latest.and_then(|at| serde_json::from_str::<ToolCall>(&message(at)).ok())
-    else {
+    let Some(tool) = latest.and_then(|at| tool_call(source, at)) else {
         return THINKING[thought.saturating_sub(1) % THINKING.len()].into();
     };
     if tool.is_milestone() {
@@ -548,6 +591,25 @@ pub(crate) fn mono_work_label(source: &[Row], group: usize) -> String {
 }
 /// A reasoning summary's heading, as Codex writes them (`**Finding the repo**`),
 /// when it is short enough for a status line.
+/// The celebration a freshly sent prompt plays, if its mode has one.
+fn burst_kind(
+    prompt: &str,
+    settings: &monocode_core::agent::Settings,
+) -> Option<crate::motion::burst::Kind> {
+    use crate::motion::burst::Kind;
+    if monocode_core::composer::consume_command(prompt, "visualize").is_some() {
+        Some(Kind::Visualize)
+    } else if settings.orchestrator {
+        Some(Kind::Orchestrator)
+    } else if settings.plan {
+        Some(Kind::Plan)
+    } else if settings.operator {
+        Some(Kind::Operator)
+    } else {
+        None
+    }
+}
+
 fn reasoning_heading(text: &str) -> Option<String> {
     let line = text.lines().map(str::trim).find(|l| !l.is_empty())?;
     let heading = line
@@ -572,8 +634,8 @@ fn tool_status(tool: &ToolCall) -> String {
         return format!("{} {}…", shown.action, shown.target);
     }
     let (action, _) = tool.summary();
-    match action.as_str() {
-        "Run" => {
+    match action {
+        ToolAction::Run => {
             // The model's own one-line description of the command, when given.
             if let Some(description) = shown
                 .description
@@ -585,11 +647,11 @@ fn tool_status(tool: &ToolCall) -> String {
             }
             command_status(shown.command.as_deref().unwrap_or("")).into()
         }
-        "Edit" | "Write" => "Editing file…".into(),
-        "Read" => "Reading file…".into(),
-        "Search" => "Searching the web…".into(),
-        "Find" | "List" | "Glob" | "Grep" => "Exploring project…".into(),
-        "Agent" | "Task" => "Running agent…".into(),
+        ToolAction::Edit | ToolAction::Write => "Editing file…".into(),
+        ToolAction::Read => "Reading file…".into(),
+        ToolAction::Search => "Searching the web…".into(),
+        ToolAction::Find | ToolAction::List => "Exploring project…".into(),
+        ToolAction::Agent => "Running agent…".into(),
         _ => mcp_status(&tool.name).unwrap_or_else(|| "Using tool…".into()),
     }
 }
@@ -619,7 +681,7 @@ fn mcp_status(name: &str) -> Option<String> {
     let first = chars.next()?;
     Some(format!("{}{}…", first.to_uppercase(), chars.as_str()))
 }
-/// isEmojiOnlyMessage: up to three emoji, which read as a reaction.
+/// Up to three emoji, which read as a reaction.
 pub(crate) fn is_emoji_only(text: &str) -> bool {
     use unicode_segmentation::UnicodeSegmentation;
     let mut count = 0;
@@ -638,15 +700,15 @@ pub(crate) fn is_emoji_only(text: &str) -> bool {
     count > 0
 }
 
-/// A single clipping boundary across virtualized siblings, matching React's
-/// grid body. Fully revealed steps keep their height; only the boundary row clips.
+/// A single clipping boundary across virtualized siblings. Fully revealed steps
+/// keep their height; only the boundary row clips.
 struct PhaseLayout {
     width: Pixels,
     height: f32,
-    rows: HashMap<(usize, usize), (f32, f32)>,
+    rows: HashMap<RowKey, (f32, f32)>,
 }
 impl PhaseLayout {
-    fn row_progress(&self, key: (usize, usize), progress: f32) -> f32 {
+    fn row_progress(&self, key: RowKey, progress: f32) -> f32 {
         let (top, height) = self.rows[&key];
         if height <= 0. {
             return 0.;
@@ -655,19 +717,121 @@ impl PhaseLayout {
     }
 }
 
+struct ChatMode {
+    side_question: bool,
+    chat_layout: bool,
+    anchor_prompts: bool,
+    anchor_turn: Option<PromptAnchor>,
+    prompt_rise: Option<(PromptAnchor, Instant)>,
+    prompt_rise_pending: bool,
+    burst: Option<crate::motion::burst::Burst>,
+    introduced_prompt: Option<usize>,
+    commit_files: git_turns::CommitFiles,
+    copied_commit: Feedback<String>,
+    jump_beside_pill: bool,
+    target_action: Option<(usize, monocode_core::response::TransferKind)>,
+}
+
+impl Default for ChatMode {
+    fn default() -> Self {
+        Self {
+            side_question: false,
+            chat_layout: true,
+            anchor_prompts: true,
+            anchor_turn: None,
+            prompt_rise: None,
+            prompt_rise_pending: false,
+            burst: None,
+            introduced_prompt: None,
+            commit_files: HashMap::new(),
+            copied_commit: Feedback::single(),
+            jump_beside_pill: false,
+            target_action: None,
+        }
+    }
+}
+
+struct MonoMode {
+    look: (String, u32, SharedString),
+    cards: Cards,
+    groups: std::cell::RefCell<HashMap<usize, usize>>,
+    pending: Vec<PendingMessage>,
+    submitted_message: Option<String>,
+    taken: Vec<TakenMessage>,
+    pending_entrances: HashMap<String, Instant>,
+    launches: HashMap<i64, LaunchView>,
+}
+
+struct DocumentMode;
+
+struct ActivityMode;
+
+enum Mode {
+    Chat(ChatMode),
+    Mono(MonoMode),
+    Document(DocumentMode),
+    Activity(ActivityMode),
+}
+
+impl Mode {
+    fn is_mono(&self) -> bool {
+        matches!(self, Self::Mono(_))
+    }
+    fn is_document_like(&self) -> bool {
+        matches!(self, Self::Document(_) | Self::Activity(_))
+    }
+    fn is_chat_layout(&self) -> bool {
+        matches!(self, Self::Mono(_)) || matches!(self, Self::Chat(chat) if chat.chat_layout)
+    }
+    fn is_side_question(&self) -> bool {
+        matches!(self, Self::Chat(chat) if chat.side_question)
+    }
+    fn chat(&self) -> Option<&ChatMode> {
+        match self {
+            Self::Chat(chat) => Some(chat),
+            _ => None,
+        }
+    }
+    fn chat_mut(&mut self) -> Option<&mut ChatMode> {
+        match self {
+            Self::Chat(chat) => Some(chat),
+            _ => None,
+        }
+    }
+    fn mono(&self) -> Option<&MonoMode> {
+        match self {
+            Self::Mono(mono) => Some(mono),
+            _ => None,
+        }
+    }
+    fn mono_mut(&mut self) -> Option<&mut MonoMode> {
+        match self {
+            Self::Mono(mono) => Some(mono),
+            _ => None,
+        }
+    }
+}
+
 pub(crate) struct TranscriptView {
+    mode: Mode,
+    /// State kept by source row, which the history operations move together.
+    indexed: indexed::Indexed,
     selection: selection::Selection,
     selection_focus: Option<gpui::FocusHandle>,
     links: links::State,
     work_item_cards: user_links::Cards,
-    source: Vec<Row>,
+    /// Shared with search, which reads it without a copy. A change while a
+    /// snapshot is out copies the rows once.
+    source: Arc<Vec<Row>>,
     source_bytes: usize,
-    attachment_images: HashMap<String, gpui::Entity<attachments::Photo>>,
-    visuals: HashMap<usize, visuals::CachedVisual>,
+    attachment_images: attachments::PhotoCache,
+    visuals: crate::visuals::pool::VisualPool<usize>,
+    /// Entrance clocks by visual id, which outlive an evicted view.
+    visual_entrances: HashMap<String, crate::visuals::dither::Motion>,
     /// Visual ids the answers place in their prose.
     placed: HashSet<String>,
-    /// Placed visuals by id: their message's start and document.
-    published: HashMap<String, (usize, Arc<monocode_core::visual::VisualDocument>)>,
+    /// Which source rows changed since the session's edits and commits were read.
+    work: crate::session_work::WorkEvidence,
     history_position: Option<history::HistoryPosition>,
     history_start: usize,
     history_loading: bool,
@@ -683,11 +847,9 @@ pub(crate) struct TranscriptView {
     /// The last page read failed; only a scroll retries it.
     history_failed: bool,
     history_search: Option<(usize, String)>,
-    prepared_parsers: HashMap<usize, MarkdownParser>,
-    mono: bool,
-    mono_groups: std::cell::RefCell<HashMap<usize, usize>>,
-    /// The Mono's mascot, colour and name, which sign its turns.
-    mono_look: Option<(String, u32, SharedString)>,
+    /// The outline prompt to scroll to once the turns down to it are shown.
+    history_jump: Option<usize>,
+    outline: outline::Outline,
     /// The turn whose actions show, and since when, as `.turn-actions-hover`.
     hovered_turn: Option<(usize, Instant)>,
     /// The prompt message whose copy action shows.
@@ -697,22 +859,9 @@ pub(crate) struct TranscriptView {
     hovered_prompt_actions: Option<usize>,
     /// Every hovered row and its turn. Entering the next row can arrive
     /// before leaving the last, so the turn is hovered while any row is.
-    hover_rows: HashMap<(usize, usize), usize>,
-    /// Messages entering the chat, by source start, as useBottomChatMotion.
-    entrances: HashMap<usize, Instant>,
-    /// The emoji a Mono answered a prompt with, by the prompt's start.
-    reactions: HashMap<usize, (String, Option<Instant>)>,
+    hover_rows: HashMap<RowKey, usize>,
     follow: Follow,
-    /// monoPendingTranscriptBlocks: queued messages, after the transcript.
-    pending: Vec<PendingMessage>,
-    /// The outbox keeps this message until storage accepts it, but its prompt
-    /// and Thinking header are already painted in the source transcript.
-    submitted_mono_message: Option<String>,
     saved_draft: Option<monocode_core::follow_up::Message>,
-    /// Pending messages just taken, including any entrance still in flight.
-    taken: Vec<TakenMessage>,
-    pending_entrances: HashMap<String, Instant>,
-    launches: HashMap<i64, LaunchView>,
     /// A clock for the tool and task shimmers.
     started_at: Instant,
     /// One clock per frame for row motion. The list measures rows and the
@@ -720,110 +869,124 @@ pub(crate) struct TranscriptView {
     /// short of a fast disclosure, so an anchored prompt bounces.
     frame_now: Instant,
     measurements: measurements::Measurements,
-    markdown_cache: markdown::RenderCache,
+    /// The last content stamp given to a row.
+    row_stamp: u64,
+    markdown_cache: markdown::RenderCache<RowKey>,
     messages: Vec<Message>,
     rows: Vec<UiRow>,
     streaming: bool,
+    /// Redraws the working time each second of a run.
+    working_clock: Option<crate::schedule::JobId>,
+    #[cfg(test)]
+    working_ticks: usize,
+    #[cfg(feature = "dev")]
     perf_scroll: perf_scroll::PerfScroll,
-    chat_layout: bool,
-    anchor_prompts: bool,
     smooth_reveal: bool,
     /// Tool groups open only when clicked, even while running.
     collapse_groups: bool,
     /// Finished replies fold their work under "worked for".
     fold_work: bool,
     search_match: Option<(usize, String)>,
-    highlights: HashMap<u64, Option<Arc<HighlightedDocument>>>,
-    highlighting: HashSet<u64>,
-    highlight_queue: VecDeque<Arc<Fence>>,
-    highlight_active: bool,
+    fence_highlights: markdown::FenceHighlights<RowKey>,
     highlight_epoch: u64,
-    highlight_order: VecDeque<(u64, usize)>,
-    highlight_bytes: usize,
-    copied: Option<u64>,
-    copied_response: Option<(usize, Instant)>,
-    note_pending: HashSet<usize>,
-    note_feedback: HashMap<usize, Result<(), String>>,
+    /// Advances when the loaded rows are replaced or released, so a page of
+    /// older turns read for the previous rows is dropped.
+    history_generation: u64,
+    copied: Feedback<Copied>,
+    /// Each settled reply's prose by turn, with the end of the rows it reads.
+    response_prose: HashMap<usize, (usize, SharedString)>,
+    #[cfg(test)]
+    prose_passes: usize,
+    /// Full passes over the rows made by animation frames.
+    #[cfg(test)]
+    row_scans: usize,
+    copied_response: Feedback<usize>,
+    note_saved: Feedback<usize>,
     action_anchors: HashMap<(usize, &'static str), AnchorSlot>,
     hovered_action: Option<(usize, &'static str)>,
-    /// Each work phase's tile, its own view so a hover redraws only it.
-    phase_tiles: HashMap<usize, Entity<crate::phase_tile::PhaseTile>>,
-    /// Each reply's "worked for" tile, keyed by turn.
-    work_tiles: HashMap<usize, Entity<crate::phase_tile::PhaseTile>>,
-    pub(crate) target_action: Option<(usize, monocode_core::response::TransferKind)>,
-    document: bool,
-    side_question: bool,
-    pub(crate) file_link_base: Option<String>,
-    expanded: HashSet<usize>,
+    file_link_base: Option<String>,
     agent_panels: tasks::AgentPanels,
-    /// User messages opened past their four-line clamp, by start.
-    expanded_prompts: HashSet<usize>,
-    /// Collapsed user messages whose later chunks are hidden, by start.
-    clamped_prompts: HashSet<usize>,
-    phases: HashMap<usize, bool>,
+    tool_details: tools::ToolDetails,
+    tool_cache: presented::ToolCache,
+    /// The id of a tool the chat runs outside a turn (a manual compaction).
+    tool_outside_turn: Option<String>,
     phase_toggle: Option<usize>,
     phase_layouts: HashMap<usize, PhaseLayout>,
-    phase_scrolls: HashMap<usize, live_phase::LiveScroll>,
-    windowed_phases: HashSet<usize>,
     phase_max_height: Pixels,
-    work_folds: HashMap<usize, bool>,
-    reveals: HashMap<usize, PacedText>,
     live_start: usize,
-    motions: HashMap<(usize, usize), Motion>,
-    reflow: crate::reflow_motion::ReflowMotion,
+    motions: HashMap<RowKey, DisclosureMotion>,
+    reflow: crate::motion::reflow::ReflowMotion,
     frame_scheduled: bool,
     last_motion_frame: Option<Instant>,
     visible: bool,
     viewport: Bounds<Pixels>,
-    anchor_turn: Option<usize>,
-    prompt_rise: Option<(usize, Instant)>,
-    /// The mode or /visualize burst inside a just-sent prompt.
-    burst: Option<burst::Burst>,
-    prompt_rise_pending: bool,
-    introduced_prompt: Option<usize>,
     show_jump: bool,
-    commit_files: git_turns::CommitFiles,
-    copied_commit: Option<(String, Instant)>,
-    /// The conversation's git action pill holds the column's left end, so the
-    /// jump button moves from the center to the right end.
-    jump_beside_pill: bool,
-    jump_anchor: crate::popover::AnchorSlot,
+    jump_anchor: crate::ui::AnchorSlot,
     scroll_bound: bool,
-    fold_targets: HashMap<usize, Option<usize>>,
-    step_queue: HashMap<usize, Instant>,
-    seen_steps: HashSet<usize>,
-    pub(crate) turns: HashMap<usize, monocode_core::agent::TurnInfo>,
+    turns: HashMap<usize, monocode_core::agent::TurnInfo>,
     provider: String,
     model: String,
     active_provider_turn_id: Option<String>,
     started: Option<std::time::Instant>,
-    elapsed: HashMap<usize, std::time::Duration>,
-    outline: outline::Outline,
-    pub(crate) list: ListState,
-    pub(crate) rendered: usize,
-    pub(crate) render_passes: usize,
+    list: ListState,
+    rendered: usize,
+    /// A row is being built only to be measured, which must leave nothing
+    /// behind: no highlight work, no retained tile or scroll state.
+    measuring: bool,
+    #[cfg(test)]
+    render_passes: usize,
     #[cfg(test)]
     rebuild_passes: usize,
 }
 impl TranscriptView {
     pub(crate) fn side_question(&mut self) {
-        self.side_question = true;
+        if let Some(chat) = self.mode.chat_mut() {
+            chat.side_question = true;
+        }
     }
     pub(crate) fn activity(rows: Vec<Row>, cx: &mut Context<Self>) -> Self {
         let mut view = Self::new();
-        view.document = true;
+        view.mode = Mode::Activity(ActivityMode);
         view.patch(0, rows, cx);
         view
     }
-    /// AgentTranscript with `agentMascot`, `bottomAligned` and `inlineWork`.
-    pub(crate) fn mono_mode(&mut self, mascot: &str, color: u32, name: &str) {
-        self.mono_look = Some((mascot.into(), color, name.to_owned().into()));
-        if self.mono {
+    /// Shows `rows` in a view made by `activity`, patching from the first row
+    /// that differs so the rows before it keep their measurements.
+    pub(crate) fn set_activity(&mut self, rows: Vec<Row>, cx: &mut Context<Self>) {
+        if !matches!(self.mode, Mode::Activity(_)) {
+            self.mode = Mode::Activity(ActivityMode);
+        }
+        let same = self
+            .source
+            .iter()
+            .zip(&rows)
+            .take_while(|(a, b)| a == b)
+            .count();
+        if rows.len() < self.source.len() {
+            self.replace_history(rows, cx);
+        } else {
+            self.patch(same, rows[same..].to_vec(), cx);
+        }
+    }
+    /// Switches to a Mono's chat: its mascot as the agent, bottom-aligned, with
+    /// work shown inline.
+    pub(crate) fn mono_mode(&mut self, mascot: &str, color: u32, name: &str, cards: Cards) {
+        let look = (mascot.into(), color, name.to_owned().into());
+        if let Some(mono) = self.mode.mono_mut() {
+            mono.look = look;
+            mono.cards = cards;
             return;
         }
-        self.mono = true;
-        self.anchor_prompts = false;
-        self.chat_layout = true;
+        self.mode = Mode::Mono(MonoMode {
+            look,
+            cards,
+            groups: Default::default(),
+            pending: Vec::new(),
+            submitted_message: None,
+            taken: Vec::new(),
+            pending_entrances: HashMap::new(),
+            launches: HashMap::new(),
+        });
         // A short chat rests on the composer, like `justify-end`.
         self.list = ListState::new(self.rows.len() + 1, ListAlignment::Bottom, px(320.));
         self.list.set_follow_mode(FollowMode::Tail);
@@ -851,12 +1014,12 @@ impl TranscriptView {
             .map(|m| m.turn)
             .unwrap_or(0);
         self.search_match = Some((start, query.to_owned()));
-        self.expanded.insert(start);
-        self.expanded_prompts.insert(start);
-        self.work_folds.insert(turn, true);
+        self.indexed.expanded.insert(start);
+        self.indexed.expanded_prompts.insert(start);
+        self.indexed.work_folds.insert(turn, true);
         for message in &self.messages {
             if message.turn == turn {
-                self.phases.insert(message.start, true);
+                self.indexed.phases.insert(message.start, true);
             }
         }
         self.list.pause_following_tail();
@@ -865,7 +1028,7 @@ impl TranscriptView {
             self.rows
                 .iter()
                 .enumerate()
-                .filter(|(_, r)| r.key.0 == start && !matches!(r.body, Body::WorkLine { .. }))
+                .filter(|(_, r)| r.key.at == start && !matches!(r.body, Body::WorkLine { .. }))
         };
         let matching = candidates()
             .find(|(_, r)| {
@@ -892,10 +1055,18 @@ impl TranscriptView {
     pub(crate) fn source_rows(&self) -> &[Row] {
         &self.source[self.base..]
     }
+    /// The edits and commits in the rows that changed since the last read.
+    pub(crate) fn read_work(&mut self) -> crate::session_work::WorkRead {
+        self.work.read(&self.source, self.base)
+    }
     /// Every loaded row, older pages included, numbered as this view's turns
     /// and response actions are.
     pub(crate) fn history_rows(&self) -> &[Row] {
         &self.source
+    }
+    /// `history_rows`, shared rather than copied.
+    pub(crate) fn history_snapshot(&self) -> Arc<Vec<Row>> {
+        self.source.clone()
     }
     /// Whether `history_rows` holds every turn, not only the newest pages.
     pub(crate) fn history_complete(&self) -> bool {
@@ -903,17 +1074,18 @@ impl TranscriptView {
     }
     pub(crate) fn document(text: String, cx: &mut Context<Self>) -> Self {
         let mut view = Self::new();
-        view.document = true;
+        view.mode = Mode::Document(DocumentMode);
         // A document reads from its top. Chat's tail-follow would open it
         // scrolled to the end and keep it pinned there on every rebuild.
         view.list.set_follow_mode(FollowMode::Normal);
         view.patch(
             0,
             vec![Row {
-                role: "assistant".into(),
+                role: RowRole::Assistant,
                 text,
                 first: true,
                 sent_at: None,
+                action: None,
             }],
             cx,
         );
@@ -923,8 +1095,89 @@ impl TranscriptView {
         });
         view
     }
-    /// liveAgents.ts's toLiveAgent: the last turn's latest tool, as "Read
-    /// src/app.rs", when that turn was sent, and how long it ran once done.
+    pub(crate) fn file_link_base(&self) -> Option<&str> {
+        self.file_link_base.as_deref()
+    }
+    pub(crate) fn init_file_link_base(&mut self, base: String) {
+        self.file_link_base = Some(base);
+    }
+    pub(crate) fn set_target_action(
+        &mut self,
+        action: Option<(usize, monocode_core::response::TransferKind)>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(chat) = self.mode.chat_mut()
+            && chat.target_action != action
+        {
+            chat.target_action = action;
+            cx.notify();
+        }
+    }
+    pub(crate) fn turn_info(&self, turn: usize) -> Option<&monocode_core::agent::TurnInfo> {
+        self.turns.get(&turn)
+    }
+    pub(crate) fn set_active_turn_model_id(&mut self, model_id: Option<String>) {
+        if let Some(turn) = self.active_turn()
+            && let Some(info) = self.turns.get_mut(&turn)
+        {
+            info.model_id = model_id;
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn viewport_bounds(&self) -> Bounds<Pixels> {
+        self.list.viewport_bounds()
+    }
+    #[cfg(test)]
+    pub(crate) fn rendered_count(&self) -> usize {
+        self.rendered
+    }
+    #[cfg(test)]
+    pub(crate) fn render_passes(&self) -> usize {
+        self.render_passes
+    }
+    #[cfg(test)]
+    pub(crate) fn list_item_count(&self) -> usize {
+        self.list.item_count()
+    }
+    #[cfg(test)]
+    pub(crate) fn pause_and_scroll_to_for_test(&mut self, offset: ListOffset) {
+        self.list.pause_following_tail();
+        self.list.scroll_to(offset);
+    }
+    #[cfg(test)]
+    pub(crate) fn logical_scroll_top_for_test(&self) -> ListOffset {
+        self.list.logical_scroll_top()
+    }
+    #[cfg(test)]
+    pub(crate) fn insert_turn_info_for_test(
+        &mut self,
+        turn: usize,
+        info: monocode_core::agent::TurnInfo,
+    ) {
+        self.turns.insert(turn, info);
+    }
+    #[cfg(test)]
+    pub(crate) fn set_turns_for_test(
+        &mut self,
+        turns: HashMap<usize, monocode_core::agent::TurnInfo>,
+    ) {
+        self.turns = turns;
+    }
+    /// Tool rows are presented against this folder when they are built, so a
+    /// new one rebuilds them.
+    pub(crate) fn set_file_link_base(&mut self, base: String, cx: &mut Context<Self>) {
+        if self.file_link_base.as_deref() == Some(base.as_str()) {
+            return;
+        }
+        self.file_link_base = Some(base);
+        if self.source.is_empty() {
+            cx.notify();
+        } else {
+            self.rebuild(0, cx);
+        }
+    }
+    /// The last turn's latest tool, as "Read src/app.rs", when that turn was
+    /// sent, and how long it ran once done.
     pub(crate) fn live_turn(&self, cwd: &str) -> (Option<String>, Option<u64>, Option<u64>) {
         let Some(prompt) = self.source.iter().rposition(|r| r.first && r.is_prompt()) else {
             return (None, None, None);
@@ -934,20 +1187,11 @@ impl TranscriptView {
             .unwrap_or(self.source.len());
         let tool = (turn..self.source.len())
             .rev()
-            .find(|&at| self.source[at].first && self.source[at].role == "tool")
-            .and_then(|at| {
-                let end = (at + 1..self.source.len())
-                    .find(|&i| self.source[i].first)
-                    .unwrap_or(self.source.len());
-                let text: String = self.source[at..end]
-                    .iter()
-                    .map(|r| r.text.as_str())
-                    .collect();
-                serde_json::from_str::<ToolCall>(&text).ok()
-            })
+            .find(|&at| self.source[at].first && self.source[at].role == RowRole::Tool)
+            .and_then(|at| tool_call(&self.source, at))
             .map(|tool| {
                 let shown = tool.presentation_in(Some(cwd));
-                [shown.action, shown.target]
+                [shown.action.to_string(), shown.target]
                     .into_iter()
                     .filter(|part| !part.is_empty())
                     .collect::<Vec<_>>()
@@ -987,10 +1231,13 @@ impl TranscriptView {
         };
         self.turns.entry(turn).or_default().provider_turn_id = Some(id);
     }
-    pub(crate) fn response_rows(&self, turn: usize) -> (Vec<Row>, Vec<Row>) {
+    /// The rows of `history_rows` that answer the prompt before `turn`, from
+    /// that prompt up to the next one.
+    pub(crate) fn response_range(&self, turn: usize) -> std::ops::Range<usize> {
+        let mono = self.mode.is_mono();
         let end = (turn..self.source.len())
             .find(|&i| {
-                self.source[i].is_prompt() && !(self.mono && self.mono_next_run_continues(turn, i))
+                self.source[i].is_prompt() && !(mono && self.mono_next_run_continues(turn, i))
             })
             .unwrap_or(self.source.len());
         let mut start = self.source[..turn.min(self.source.len())]
@@ -1000,10 +1247,21 @@ impl TranscriptView {
         while start > 0 && !self.source[start].first {
             start -= 1;
         }
-        (
-            self.source[start..end].to_vec(),
-            self.source[..end].to_vec(),
-        )
+        start..end
+    }
+    /// The reply's prose, as its copy and note actions take it.
+    fn response_prose(&mut self, turn: usize) -> SharedString {
+        if let Some((_, prose)) = self.response_prose.get(&turn) {
+            return prose.clone();
+        }
+        #[cfg(test)]
+        {
+            self.prose_passes += 1;
+        }
+        let range = self.response_range(turn);
+        let prose = SharedString::from(monocode_core::response::prose(&self.source[range.clone()]));
+        self.response_prose.insert(turn, (range.end, prose.clone()));
+        prose
     }
     pub(crate) fn note_result(
         &mut self,
@@ -1011,38 +1269,35 @@ impl TranscriptView {
         result: Result<(), String>,
         cx: &mut Context<Self>,
     ) {
-        self.note_pending.remove(&turn);
-        let success = result.is_ok();
-        self.note_feedback.insert(turn, result);
-        if success && self.selection_turn() == Some(turn) {
-            self.selection.clear();
-        }
-        cx.notify();
-        if success {
-            cx.spawn(async move |this, cx| {
-                cx.background_executor()
-                    .timer(std::time::Duration::from_secs(2))
-                    .await;
-                let _ = this.update(cx, |this, cx| {
-                    this.note_feedback.remove(&turn);
-                    cx.notify();
-                });
-            })
-            .detach();
+        self.indexed.note_pending.remove(&turn);
+        match result {
+            Ok(()) => {
+                self.indexed.note_error.remove(&turn);
+                if self.selection_turn() == Some(turn) {
+                    self.selection.clear();
+                }
+                self.note_saved
+                    .flash(turn, NOTE_SAVED, |this| &mut this.note_saved, cx);
+            }
+            Err(error) => {
+                self.note_saved.clear(&turn);
+                self.indexed.note_error.insert(turn, error);
+                cx.notify();
+            }
         }
     }
-    /// TurnDuration with `revealOnHover`: copy, save as note and activity in
-    /// the turn's fixed gap, then its time, shown while the turn is hovered.
+    /// The turn's hover actions: copy, save as note and activity in a fixed
+    /// gap, then its time.
     fn mono_actions(
         &mut self,
         turn: usize,
-        output: String,
+        output: SharedString,
         before_user: bool,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        let copied = self.copied_response.is_some_and(|(id, _)| id == turn);
-        let saved = self.note_feedback.get(&turn).is_some_and(|r| r.is_ok());
-        let pending = self.note_pending.contains(&turn);
+        let copied = self.copied_response.is_shown(&turn);
+        let saved = self.note_saved.is_shown(&turn);
+        let pending = self.indexed.note_pending.contains(&turn);
         let opacity = match self.hovered_turn {
             Some((hovered, since)) if hovered == turn => {
                 (since.elapsed().as_secs_f32() / HOVER_FADE).min(1.)
@@ -1079,22 +1334,13 @@ impl TranscriptView {
                         false,
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
-                        let born = Instant::now();
-                        this.copied_response = Some((turn, born));
-                        cx.notify();
-                        cx.spawn(async move |this, cx| {
-                            cx.background_executor()
-                                .timer(std::time::Duration::from_secs(2))
-                                .await;
-                            let _ = this.update(cx, |this, cx| {
-                                if this.copied_response == Some((turn, born)) {
-                                    this.copied_response = None;
-                                    cx.notify();
-                                }
-                            });
-                        })
-                        .detach();
+                        cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
+                        this.copied_response.flash(
+                            turn,
+                            RESPONSE_COPIED,
+                            |this| &mut this.copied_response,
+                            cx,
+                        );
                     })),
                 )
                 .child(
@@ -1113,11 +1359,12 @@ impl TranscriptView {
                     )
                     .when(pending, |d| d.opacity(0.4))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if this.note_pending.insert(turn) {
-                            this.note_feedback.remove(&turn);
+                        if this.indexed.note_pending.insert(turn) {
+                            this.note_saved.clear(&turn);
+                            this.indexed.note_error.remove(&turn);
                             cx.emit(ResponseRequest::SaveNote {
                                 turn,
-                                text: output.clone(),
+                                text: output.to_string(),
                                 selection: false,
                             });
                             cx.notify();
@@ -1134,7 +1381,7 @@ impl TranscriptView {
                     )
                     .on_click(cx.listener(move |_, _, window, cx| {
                         cx.emit(MonoResponseAction::Quote {
-                            text: quote.clone(),
+                            text: quote.to_string(),
                             window: window.window_handle(),
                         })
                     })),
@@ -1171,7 +1418,7 @@ impl TranscriptView {
                     div()
                         .flex_shrink_0()
                         .text_color(content(0.35))
-                        .child(monocode_core::response::local_clock(time)),
+                        .child(monocode_core::time::local_clock(time)),
                 )
             })
             .into_any_element()
@@ -1188,14 +1435,10 @@ impl TranscriptView {
     /// The latest live activity, without relabeling a completed turn before
     /// the next prompt arrives.
     fn mono_activity(&self) -> Option<(usize, String)> {
-        if !self.mono || !self.streaming || self.source.len() <= self.live_start {
+        if !self.mode.is_mono() || !self.streaming || self.source.len() <= self.live_start {
             return None;
         }
-        let latest = self
-            .source
-            .iter()
-            .rposition(|r| r.is_prompt())
-            .map_or(0, |ix| ix + 1);
+        let latest = turn_key(&self.source);
         if latest < self.live_start && self.source[..latest].iter().any(Row::is_prompt) {
             return None;
         }
@@ -1203,7 +1446,7 @@ impl TranscriptView {
             .rev()
             .find(|&at| self.source[at].first)
             .is_some_and(|message| {
-                self.source[message].role == "assistant"
+                self.source[message].role == RowRole::Assistant
                     && self.source[message..]
                         .iter()
                         .any(|row| !row.text.trim().is_empty())
@@ -1225,9 +1468,11 @@ impl TranscriptView {
         label: Option<String>,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        let Some((mascot, color, name)) = self.mono_look.clone() else {
+        let Some(mono) = self.mode.mono() else {
             return div().into_any_element();
         };
+        let (mascot, color, name) = mono.look.clone();
+        let cards = mono.cards;
         // As a model's "Worked for" line: the Mono's mascot on a tile, then
         // its name.
         let pill = div()
@@ -1242,7 +1487,7 @@ impl TranscriptView {
                 crate::tab_tile::mark_tile(
                     &crate::tab_tile::ACTIVITY_TILE,
                     crate::tab_tile::Face::Neutral,
-                    crate::monos::avatar::avatar(&mascot, color, "idle", 14., true),
+                    (cards.avatar)(&mascot, color),
                 )
                 .flex_shrink_0(),
             )
@@ -1271,9 +1516,9 @@ impl TranscriptView {
                             .child(if cx.reduce_motion() {
                                 div().child(label).into_any_element()
                             } else {
-                                crate::activity::shimmer(
+                                crate::ui::live::shimmer(
                                     label,
-                                    self.started.map_or(0., |s| s.elapsed().as_secs_f32()),
+                                    self.started.unwrap_or_else(Instant::now),
                                 )
                             })
                             .when(turn < self.source.len(), |d| {
@@ -1287,14 +1532,14 @@ impl TranscriptView {
             })
             .into_any_element()
     }
-    /// MonoReactionBadge, on the top left corner of the message it answers.
+    /// The Mono's reaction, on the top left corner of the message it answers.
     fn reaction_badge(&self, prompt: usize) -> Option<gpui::AnyElement> {
-        let (emoji, born) = self.reactions.get(&prompt)?;
+        let (emoji, born) = self.indexed.reactions.get(&prompt)?;
         // agent-chat-bubble-in: it lands with a small bounce.
         let (scale, opacity) = born.map_or((1., 1.), |born| {
             let t = (born.elapsed().as_secs_f32() / 0.32).min(1.);
             (
-                0.9 + 0.1 * crate::reveal::bezier(t, 0.2, 1.4, 0.4, 1.),
+                0.9 + 0.1 * crate::motion::bezier(t, 0.2, 1.4, 0.4, 1.),
                 (t / 0.4).min(1.),
             )
         });
@@ -1322,6 +1567,15 @@ impl TranscriptView {
                 .into_any_element(),
         )
     }
+    fn copy_prompt(&mut self, start: usize, text: String, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.copied.flash(
+            Copied::Prompt(start),
+            PROMPT_COPIED,
+            |this| &mut this.copied,
+            cx,
+        );
+    }
     /// The sent message's actions, under its bubble while it is hovered.
     fn prompt_actions(&mut self, start: usize, cx: &mut Context<Self>) -> gpui::AnyElement {
         let end = (start + 1..self.source.len())
@@ -1331,7 +1585,7 @@ impl TranscriptView {
             .iter()
             .map(|r| r.text.as_str())
             .collect();
-        let copied = self.copied.is_some_and(|id| id == start as u64);
+        let copied = self.copied.is_shown(&Copied::Prompt(start));
         let sent_at = self.source[start].sent_at;
         let base = self.base;
         let stamp_anchor = self
@@ -1352,7 +1606,8 @@ impl TranscriptView {
                 } else if this.hovered_prompt_actions == Some(start) {
                     this.hovered_prompt_actions = None;
                 }
-                cx.notify();
+                // The actions hang below the row, outside its height.
+                cx.notify_paint();
             }))
             .flex()
             .items_center()
@@ -1365,15 +1620,13 @@ impl TranscriptView {
                     if copied { "check" } else { "response-copy" },
                     false,
                 )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
-                    this.copied = Some(start as u64);
-                    cx.notify();
-                })),
+                .on_click(
+                    cx.listener(move |this, _, _, cx| this.copy_prompt(start, text.clone(), cx)),
+                ),
             )
             .when(
-                !self.mono
-                    && !self.side_question
+                !self.mode.is_mono()
+                    && !self.mode.is_side_question()
                     && !self.streaming
                     && monocode_core::provider::supports_rewind(
                         monocode_core::provider::Kind::from_id(&self.provider),
@@ -1382,7 +1635,7 @@ impl TranscriptView {
                     && self
                         .source
                         .iter()
-                        .rposition(|row| row.first && row.role == "user")
+                        .rposition(|row| row.first && row.role == RowRole::User)
                         == Some(start),
                 |d| {
                     d.child(
@@ -1411,7 +1664,7 @@ impl TranscriptView {
                         .text_color(content(0.4))
                         .aria_label(label.clone())
                         .child(stamp_anchor.probe())
-                        .child(monocode_core::response::local_clock(at))
+                        .child(monocode_core::time::local_clock(at))
                         .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                             this.action_hover(start, "sent-at", *hovered, cx)
                         })),
@@ -1437,7 +1690,7 @@ impl TranscriptView {
         prompt: bool,
         start: usize,
         turn: usize,
-        key: (usize, usize),
+        key: RowKey,
         hovered: bool,
         cx: &mut Context<Self>,
     ) {
@@ -1463,19 +1716,22 @@ impl TranscriptView {
         if current != self.hovered_turn.map(|(t, _)| t) {
             self.hovered_turn = current.map(|t| (t, Instant::now()));
         }
-        cx.notify();
+        // Hover fades actions in and out and shows a prompt's hanging ones;
+        // no row changes height.
+        cx.notify_paint();
     }
     /// Measures the live turn's tail before the list lays it out, so growth
     /// the list follows is painted as an offset that eases away.
     fn update_follow(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let now = Instant::now();
+        let now = crate::motion::now(cx);
         let animated = self.streaming || self.follow.until.is_some_and(|until| now < until);
-        if self.document || !self.visible || cx.reduce_motion() {
+        let mono = self.mode.is_mono();
+        if self.mode.is_document_like() || !self.visible || cx.reduce_motion() {
             self.follow = Follow::default();
             return;
         }
         if !self.list.is_following_tail() {
-            // Hand the painted position to native scrolling once, like React's pause.
+            // Hand the painted position to native scrolling once.
             self.list.scroll_by(px(-self.follow.offset));
             self.follow = Follow::default();
             return;
@@ -1483,11 +1739,7 @@ impl TranscriptView {
         if self.viewport.size.width <= px(0.) {
             return;
         }
-        let turn = self
-            .source
-            .iter()
-            .rposition(|r| r.is_prompt())
-            .map_or(0, |ix| ix + 1);
+        let turn = turn_key(&self.source);
         let prompt = self.prompt_start(self.mono_group_start(turn));
         let group = self
             .messages
@@ -1523,7 +1775,7 @@ impl TranscriptView {
             let height = f32::from(self.measure_row_height(ix, window, cx));
             measured.rows.push((self.rows[ix].key, height));
         }
-        if !self.mono {
+        if !mono {
             measured.footer = f32::from(self.footer_height(window, cx));
             let mut height = TOP_INSET
                 + measured.footer
@@ -1564,8 +1816,7 @@ impl TranscriptView {
             }
         });
         let resized = self.follow.measured.as_ref().is_some_and(|m| {
-            measured.resized_from(m)
-                || (!self.mono && measured.viewport.height != m.viewport.height)
+            measured.resized_from(m) || (!mono && measured.viewport.height != m.viewport.height)
         });
         let shift = self.follow.measured.as_ref().map_or(0., |previous| {
             measured.shift_from(previous) - self.closing_shrink(&measured, previous)
@@ -1581,10 +1832,6 @@ impl TranscriptView {
             .last_frame
             .map_or(0., |at| now.duration_since(at).as_secs_f32() * 1000.)
             .min(64.);
-        #[cfg(test)]
-        if let Some(frame_elapsed) = self.follow.frame_elapsed {
-            elapsed = frame_elapsed;
-        }
         self.follow.last_frame = Some(now);
         if animated && shift.abs() > 0. {
             if self.follow.offset.abs() < 0.25 {
@@ -1602,13 +1849,13 @@ impl TranscriptView {
             }
             self.follow.settled_at = None;
             self.follow
-                .add_shift(shift, f32::from(self.viewport.size.height), self.mono);
+                .add_shift(shift, f32::from(self.viewport.size.height), mono);
         }
         if let Some(overflow) = prompt_overflow {
             self.follow.offset = self.follow.offset.min(overflow);
         }
-        // As in React's measure/tick split, the first growth frame only
-        // records distance. Sample its velocity after real frame time passes.
+        // The first growth frame only records distance. Sample its velocity
+        // after real frame time passes.
         if elapsed == 0. {
             return;
         }
@@ -1624,7 +1871,7 @@ impl TranscriptView {
                 grown,
                 elapsed / SPRING_FRAME,
                 sample.min(60.),
-                if self.mono {
+                if mono {
                     CHAT_FOLLOW_MAX_SPEED
                 } else {
                     f32::INFINITY
@@ -1642,12 +1889,13 @@ impl TranscriptView {
     /// Content is measured before layout; compensate for vertical layout once
     /// its actual bounds are known, before the list builds its painted rows.
     fn update_follow_viewport(&mut self, bounds: Bounds<Pixels>, window: &Window) -> bool {
+        let mono = self.mode.is_mono();
         let Some(measured) = self.follow.measured.as_mut() else {
             return false;
         };
         let resized = measured.viewport.width != bounds.size.width
             || measured.window_size != window.viewport_size()
-            || (!self.mono && measured.viewport.height != bounds.size.height);
+            || (!mono && measured.viewport.height != bounds.size.height);
         let shift = f32::from(measured.bottom - bounds.bottom());
         measured.viewport = bounds.size;
         measured.bottom = bounds.bottom();
@@ -1663,7 +1911,7 @@ impl TranscriptView {
                 || self.follow.offset.abs() >= 0.25
             {
                 self.follow
-                    .add_shift(shift, f32::from(bounds.size.height), self.mono);
+                    .add_shift(shift, f32::from(bounds.size.height), mono);
             } else {
                 self.follow.reset();
             }
@@ -1697,49 +1945,53 @@ impl TranscriptView {
     }
     /// Shows queued messages as bubbles at the end of the chat.
     pub(crate) fn set_pending(&mut self, pending: Vec<PendingMessage>, cx: &mut Context<Self>) {
-        if self.pending == pending {
+        let Some(mono) = self.mode.mono_mut() else {
+            return;
+        };
+        if mono.pending == pending {
             return;
         }
         let now = Instant::now();
         let animate = self.visible && !cx.reduce_motion();
-        for old in &self.pending {
+        for old in &mono.pending {
             if !pending.iter().any(|p| p.id == old.id) {
-                self.taken.push(TakenMessage {
+                mono.taken.push(TakenMessage {
                     text: old.text.clone(),
                     removed_at: now,
-                    entrance: self.pending_entrances.get(&old.id).copied(),
+                    entrance: mono.pending_entrances.get(&old.id).copied(),
                 });
             }
         }
-        self.taken
+        mono.taken
             .retain(|message| now.duration_since(message.removed_at).as_secs_f32() < 2.);
         let added: Vec<_> = pending
             .iter()
-            .filter(|p| !self.pending.iter().any(|o| o.id == p.id))
+            .filter(|p| !mono.pending.iter().any(|o| o.id == p.id))
             .map(|p| p.id.clone())
             .collect();
-        self.pending = pending;
-        if !self.pending.iter().any(|message| {
-            message.error.is_none() && Some(&message.id) == self.submitted_mono_message.as_ref()
+        mono.pending = pending;
+        if !mono.pending.iter().any(|message| {
+            message.error.is_none() && Some(&message.id) == mono.submitted_message.as_ref()
         }) {
-            self.submitted_mono_message = None;
+            mono.submitted_message = None;
         }
         if animate {
             for id in added {
-                if let Some(ix) = self.pending.iter().position(|p| p.id == id) {
-                    self.pending_entrances
-                        .insert(self.pending[ix].id.clone(), now);
+                if let Some(ix) = mono.pending.iter().position(|p| p.id == id) {
+                    mono.pending_entrances
+                        .insert(mono.pending[ix].id.clone(), now);
                 }
             }
             self.follow.until = Some(now + std::time::Duration::from_millis(1200));
         }
+        let pending_len = mono.pending.len();
         let from = self.source.iter().rposition(|r| r.is_prompt()).unwrap_or(0);
         if self.source.is_empty() {
             self.rows.clear();
             self.messages.clear();
             self.push_pending(0);
             self.list.reset(self.rows.len() + 1);
-            if self.list.is_following_tail() || self.rows.len() <= self.pending.len() {
+            if self.list.is_following_tail() || self.rows.len() <= pending_len {
                 self.list.scroll_to_end();
             }
         } else {
@@ -1748,20 +2000,22 @@ impl TranscriptView {
         cx.notify();
     }
     fn push_pending(&mut self, at: usize) {
-        for i in 0..self.pending.len() {
-            if Some(&self.pending[i].id) == self.submitted_mono_message.as_ref() {
-                continue;
-            }
-            self.rows.push(UiRow {
-                key: (at, 100_000 + i),
-                body: Body::Pending(i),
-                message: usize::MAX,
-                first: false,
-                last: false,
-                work: false,
-                work_tail: false,
-                thought_phase: None,
-            });
+        let Some(mono) = self.mode.mono() else {
+            return;
+        };
+        let keys: Vec<usize> = mono
+            .pending
+            .iter()
+            .enumerate()
+            .filter(|(_, message)| Some(&message.id) != mono.submitted_message.as_ref())
+            .map(|(i, _)| i)
+            .collect();
+        for i in keys {
+            self.rows.push(UiRow::new(
+                RowKey::new(at, Slot::Pending(i)),
+                Body::Pending(i),
+                None,
+            ));
         }
     }
     /// Starting the provider precedes its new prompt. Until that prompt
@@ -1782,30 +2036,23 @@ impl TranscriptView {
                 })
     }
     /// Whether `at` sits in a completion run that continues the turn above,
-    /// returning the turn that opens the group: groupMonoChatTurns.
-    fn mono_group_start(&self, mut turn: usize) -> usize {
+    /// returning the turn that opens the group.
+    pub(crate) fn mono_group_start(&self, mut turn: usize) -> usize {
+        let Some(mono) = self.mode.mono() else {
+            return projection::group_start(&self.source, &self.turns, turn);
+        };
         let mut visited = Vec::new();
         let group = loop {
-            if let Some(group) = self.mono_groups.borrow().get(&turn).copied() {
+            if let Some(group) = mono.groups.borrow().get(&turn).copied() {
                 break group;
             }
             visited.push(turn);
-            match self
-                .turns
-                .get(&turn)
-                .and_then(|info| info.joined_turn)
-                // A steer stays beside the prompt it joins only until the
-                // Mono has replied in words; after that, the chat reads in order.
-                .filter(|&root| {
-                    root < turn && !mono_spoke(&self.source, root, prompt_start(&self.source, turn))
-                })
-                .or_else(|| mono_continues(&self.source, turn))
-            {
+            match projection::group_parent(&self.source, &self.turns, turn) {
                 Some(previous) => turn = previous,
                 None => break turn,
             }
         };
-        let mut groups = self.mono_groups.borrow_mut();
+        let mut groups = mono.groups.borrow_mut();
         for turn in visited {
             groups.insert(turn, group);
         }
@@ -1813,27 +2060,19 @@ impl TranscriptView {
     }
     fn mono_next_run_continues(&self, turn: usize, end: usize) -> bool {
         end < self.source.len()
-            && self.mono_group_start(
-                (end..self.source.len())
-                    .find(|&at| !self.source[at].is_prompt())
-                    .unwrap_or(self.source.len()),
-            ) == self.mono_group_start(turn)
+            && self.mono_group_start(turn_after(&self.source, end)) == self.mono_group_start(turn)
     }
-    /// The first row of the prompt block that opens `turn`.
     fn prompt_start(&self, turn: usize) -> usize {
         prompt_start(&self.source, turn)
     }
-    /// groupMonoTurnItems: prose stays in the activity trail while its run is
-    /// live, and when later work in the run follows it.
+    /// Prose stays in the activity trail while its run is live, and when later
+    /// work in the run follows it.
     fn mono_prose_hidden(&self, at: usize) -> bool {
         let end = (at + 1..self.source.len())
             .find(|&i| self.source[i].is_prompt())
             .unwrap_or(self.source.len());
-        let turn = self.source[..at]
-            .iter()
-            .rposition(Row::is_prompt)
-            .map_or(0, |prompt| prompt + 1);
-        let internal = turn > 0 && self.source[turn - 1].role == "mono-system";
+        let turn = turn_key(&self.source[..at]);
+        let internal = projection::internal_run(&self.source, turn);
         // A direct reply keeps its opening sentence for the conversation.
         // Notification runs keep all commentary in activity and show only
         // their final message. Every Mono message appears whole.
@@ -1843,28 +2082,26 @@ impl TranscriptView {
             .unwrap_or(at);
         let complete = (start + 1..self.source.len()).any(|i| self.source[i].first)
             || !(self.streaming && start >= self.live_start);
-        if !internal
-            && self.source[turn..start]
-                .iter()
-                .all(|r| !r.first || r.role == "reasoning")
-        {
+        if !internal && projection::opens_reply(&self.source, turn, start) {
             return !complete;
         }
         // Starting a request precedes delivery of its prompt. History remains
         // settled during that gap, even though it is still the source's tail.
         (self.streaming && at >= self.live_start && end == self.source.len())
-            || (self.source.get(end).is_some_and(|row| row.role == "user")
+            || (self
+                .source
+                .get(end)
+                .is_some_and(|row| row.role == RowRole::User)
                 && self.mono_next_run_continues(turn, end))
-            || self.source[at + 1..end].iter().any(|r| {
-                r.first
-                    && (matches!(r.role.as_str(), "tool" | "reasoning")
-                        || (internal && r.role == "assistant"))
-            })
+            || projection::work_follows(&self.source, at + 1, end, internal)
     }
     /// monoSpawnedSessions: sessions a run's `sessions.start` calls accepted.
     fn run_launches(&self, turn: usize, end: usize) -> Vec<i64> {
+        let Some(mono) = self.mode.mono() else {
+            return Vec::new();
+        };
         run_launches(&self.source, turn, end, |id| {
-            self.launches.contains_key(&id)
+            mono.launches.contains_key(&id)
         })
     }
     /// The live state of the sessions this Mono launched, for their cards.
@@ -1873,10 +2110,13 @@ impl TranscriptView {
         launches: HashMap<i64, LaunchView>,
         cx: &mut Context<Self>,
     ) {
-        if self.launches != launches {
-            let structure_changed = self.launches.len() != launches.len()
-                || self.launches.keys().any(|id| !launches.contains_key(id));
-            self.launches = launches;
+        let Some(mono) = self.mode.mono_mut() else {
+            return;
+        };
+        if mono.launches != launches {
+            let structure_changed = mono.launches.len() != launches.len()
+                || mono.launches.keys().any(|id| !launches.contains_key(id));
+            mono.launches = launches;
             if structure_changed {
                 self.rebuild(0, cx);
             } else {
@@ -1884,9 +2124,16 @@ impl TranscriptView {
             }
         }
     }
+    #[cfg(test)]
+    pub(crate) fn launch_view(&self, id: i64) -> Option<&LaunchView> {
+        self.mode.mono()?.launches.get(&id)
+    }
     fn launch_row(&mut self, ix: usize, id: i64, cx: &mut Context<Self>) -> gpui::AnyElement {
         let (top, bottom) = self.mono_card_spacing(ix);
-        let view = self.launches.get(&id).cloned();
+        let card = self.mode.mono().map(|mono| {
+            let view = mono.launches.get(&id).cloned();
+            (mono.cards.launch)(id, view.as_ref(), cx)
+        });
         div()
             .w_full()
             .flex()
@@ -1899,7 +2146,7 @@ impl TranscriptView {
                     .px(px(COLUMN_PAD))
                     .pt(px(top))
                     .pb(px(bottom))
-                    .child(crate::monos::cards::launch(id, view.as_ref(), cx)),
+                    .children(card),
             )
             .into_any_element()
     }
@@ -1919,33 +2166,30 @@ impl TranscriptView {
         };
         (top, bottom)
     }
-    /// A queued message's bubble, as UserMessageBlock draws one, with its
-    /// delivery line when it could not be sent.
+    /// A queued message's bubble, with its delivery line when it could not be
+    /// sent.
     fn pending_row(&mut self, ix: usize, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let Some(message) = self.pending.get(ix).cloned() else {
+        let Some(mono) = self.mode.mono() else {
             return div().into_any_element();
         };
-        let stacked = self
+        let Some(message) = mono.pending.get(ix).cloned() else {
+            return div().into_any_element();
+        };
+        let stacked = mono
             .pending
             .get(ix + 1)
             .is_some_and(|next| !dates::opens_stretch(next.sent_at, message.sent_at));
-        let thinking = ix + 1 == self.pending.len()
+        let thinking = ix + 1 == mono.pending.len()
             && !self.mono_pending_joins_live_turn()
-            && self
+            && mono
                 .pending
                 .first()
                 .is_some_and(|message| message.error.is_none());
         let (mut opacity, mut rise) = (1., 0.);
-        if let Some(born) = self.pending_entrances.get(&message.id)
+        if let Some(born) = mono.pending_entrances.get(&message.id)
             && !cx.reduce_motion()
         {
-            let t = crate::reveal::bezier(
-                (born.elapsed().as_secs_f32() / 0.36).min(1.),
-                0.22,
-                1.,
-                0.36,
-                1.,
-            );
+            let t = crate::motion::ease_out((born.elapsed().as_secs_f32() / 0.36).min(1.));
             opacity = t;
             rise = 16. * (1. - t);
         }
@@ -1970,7 +2214,7 @@ impl TranscriptView {
                     .w_full()
                     .max_w(px(COLUMN))
                     .min_w_0()
-                    .pl(px(56.))
+                    .pl(px(PROMPT_GUTTER))
                     .pr(px(COLUMN_PAD))
                     .pt_1()
                     .pb(px(if stacked { 0. } else { 20. }))
@@ -1982,7 +2226,7 @@ impl TranscriptView {
                     .child(
                         div()
                             .relative()
-                            .max_w(px(576.))
+                            .max_w(PROMPT_BUBBLE_MAX)
                             .min_w_0()
                             .flex()
                             .flex_col()
@@ -1992,11 +2236,7 @@ impl TranscriptView {
                                 canvas(
                                     |_, _, _| {},
                                     move |bounds, _, window, _| {
-                                        let radius = if bounds.size.height <= px(37.) {
-                                            f32::from(bounds.size.height) * 0.5
-                                        } else {
-                                            12.
-                                        };
+                                        let radius = prompt_bubble_radius(bounds.size.height, true);
                                         window.paint_quad(
                                             gpui::fill(bounds, user_bubble_fill())
                                                 .corner_radii(px(radius)),
@@ -2088,24 +2328,27 @@ impl TranscriptView {
             })
             .into_any_element()
     }
-    /// isCompactFollowUp: the next message is the user's too, directly or
-    /// past a reply that was only a reaction, so it stacks onto this one.
+    /// The next message is the user's too, directly or past a reply that was
+    /// only a reaction, so it stacks onto this one.
     fn stacks_on_next(&self, start: usize) -> bool {
+        let Some(mono) = self.mode.mono() else {
+            return false;
+        };
         let mut at = start + 1;
         while at < self.source.len() && !self.source[at].first {
             at += 1;
         }
         if let Some(next) =
             (at..self.source.len()).find(|&i| self.source[i].first && self.source[i].is_prompt())
-            && self.source[next].role == "user"
+            && self.source[next].role == RowRole::User
             && self.mono_next_run_continues(at, next)
         {
             return !self.mono_opens_stretch(next);
         }
-        if let Some(message) = self
+        if let Some(message) = mono
             .pending
             .iter()
-            .find(|message| Some(&message.id) != self.submitted_mono_message.as_ref())
+            .find(|message| Some(&message.id) != mono.submitted_message.as_ref())
             && self.mono_pending_joins_live_turn()
             && self
                 .source
@@ -2127,7 +2370,7 @@ impl TranscriptView {
                 .iter()
                 .map(|r| r.text.as_str())
                 .collect();
-            if !(row.role == "assistant" && text.trim().starts_with("<reaction>")) {
+            if !(row.role == RowRole::Assistant && text.trim().starts_with("<reaction>")) {
                 return false;
             }
             at = end;
@@ -2136,9 +2379,16 @@ impl TranscriptView {
     }
     /// Motions a person started: these run at the display's full rate.
     fn chat_animating(&self) -> bool {
-        !self.entrances.is_empty()
-            || !self.pending_entrances.is_empty()
-            || self.reactions.values().any(|(_, born)| born.is_some())
+        !self.indexed.entrances.is_empty()
+            || self
+                .mode
+                .mono()
+                .is_some_and(|mono| !mono.pending_entrances.is_empty())
+            || self
+                .indexed
+                .reactions
+                .values()
+                .any(|(_, born)| born.is_some())
             || self
                 .hovered_turn
                 .is_some_and(|(_, since)| since.elapsed().as_secs_f32() < HOVER_FADE)
@@ -2147,7 +2397,7 @@ impl TranscriptView {
     /// easing after growth. Only while one is under way, never for as long as
     /// the provider is busy: a stalled stream must not keep redrawing.
     fn stream_animating(&self, now: Instant) -> bool {
-        self.reveals.values().any(|r| r.active(now)) || self.follow.offset.abs() >= 0.25
+        self.indexed.reveals.values().any(|r| r.active(now)) || self.follow.offset.abs() >= 0.25
     }
     fn action_hover(
         &mut self,
@@ -2161,7 +2411,8 @@ impl TranscriptView {
         } else if self.hovered_action == Some((turn, action)) {
             self.hovered_action = None;
         }
-        cx.notify();
+        // Only a tooltip comes and goes.
+        cx.notify_paint();
     }
     fn response_actions(
         &mut self,
@@ -2170,30 +2421,32 @@ impl TranscriptView {
         before_user: bool,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
+        let mono = self.mode.is_mono();
         if !complete {
             // Reserve the action gap while the ticker works in the header.
             return div()
-                .h(px(if self.mono {
+                .h(px(if mono {
                     if before_user { 24. } else { 28. }
                 } else {
                     38.
                 }))
                 .into_any_element();
         }
-        let (rows, _) = self.response_rows(turn);
-        let output = monocode_core::response::prose(&rows);
-        if self.mono {
+        let output = self.response_prose(turn);
+        if mono {
             return self.mono_actions(turn, output, before_user, cx);
         }
-        let copied = self.copied_response.is_some_and(|(id, _)| id == turn);
-        let saved = self.note_feedback.get(&turn).is_some_and(|r| r.is_ok());
-        let pending = self.note_pending.contains(&turn);
+        let copied = self.copied_response.is_shown(&turn);
+        let saved = self.note_saved.is_shown(&turn);
+        let pending = self.indexed.note_pending.contains(&turn);
         let info = self.turns.get(&turn).cloned().unwrap_or_default();
         let metrics = info.metrics.filter(|m| m.reported());
+        let side_question = self.mode.is_side_question();
+        let target_action = self.mode.chat().and_then(|chat| chat.target_action);
         // Reserve the full icon strip before the sibling clock is laid out.
         // Intrinsic flex measurement otherwise reports only its widest button.
         let strip_width = if output.is_empty() { 14. } else { 44. }
-            + if self.side_question { 0. } else { 52. }
+            + if side_question { 0. } else { 52. }
             + if metrics.is_some() { 29. } else { 0. };
         let mut actions = div()
             .flex()
@@ -2223,22 +2476,13 @@ impl TranscriptView {
                     this.action_hover(turn, "copy", *hovered, cx)
                 }))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
-                    let born = Instant::now();
-                    this.copied_response = Some((turn, born));
-                    cx.notify();
-                    cx.spawn(async move |this, cx| {
-                        cx.background_executor()
-                            .timer(std::time::Duration::from_secs(2))
-                            .await;
-                        let _ = this.update(cx, |this, cx| {
-                            if this.copied_response == Some((turn, born)) {
-                                this.copied_response = None;
-                                cx.notify();
-                            }
-                        });
-                    })
-                    .detach();
+                    cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
+                    this.copied_response.flash(
+                        turn,
+                        RESPONSE_COPIED,
+                        |this| &mut this.copied_response,
+                        cx,
+                    );
                 })),
             );
             let anchor = self
@@ -2266,11 +2510,12 @@ impl TranscriptView {
                     this.action_hover(turn, "note", *hovered, cx)
                 }))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    if this.note_pending.insert(turn) {
-                        this.note_feedback.remove(&turn);
+                    if this.indexed.note_pending.insert(turn) {
+                        this.note_saved.clear(&turn);
+                        this.indexed.note_error.remove(&turn);
                         cx.emit(ResponseRequest::SaveNote {
                             turn,
-                            text: output.clone(),
+                            text: output.to_string(),
                             selection: false,
                         });
                         cx.notify();
@@ -2295,7 +2540,7 @@ impl TranscriptView {
             ),
         ]
         .into_iter()
-        .filter(|_| !self.side_question)
+        .filter(|_| !side_question)
         {
             let anchor = self
                 .action_anchors
@@ -2303,7 +2548,7 @@ impl TranscriptView {
                 .or_default()
                 .clone();
             let click_anchor = anchor.clone();
-            let active = self.target_action == Some((turn, kind));
+            let active = target_action == Some((turn, kind));
             actions = actions.child(
                 response_actions::button(turn, glyph, label, glyph, active)
                     .aria_expanded(active)
@@ -2366,10 +2611,10 @@ impl TranscriptView {
                     div()
                         .flex_shrink_0()
                         .text_color(content(0.35))
-                        .child(monocode_core::response::local_clock(time)),
+                        .child(monocode_core::time::local_clock(time)),
                 )
             });
-        if let Some(Err(error)) = self.note_feedback.get(&turn) {
+        if let Some(error) = self.indexed.note_error.get(&turn) {
             row = row.child(
                 div()
                     .id(("note-save-error", turn))
@@ -2456,16 +2701,18 @@ impl TranscriptView {
     }
     pub(crate) fn new() -> Self {
         Self {
+            mode: Mode::Chat(ChatMode::default()),
             selection: Default::default(),
             selection_focus: None,
             links: Default::default(),
             work_item_cards: Default::default(),
-            source: Vec::new(),
+            source: Default::default(),
             source_bytes: 0,
-            attachment_images: HashMap::new(),
-            visuals: HashMap::new(),
+            attachment_images: Default::default(),
+            visuals: crate::visuals::pool::VisualPool::new(crate::visuals::pool::RETAINED),
+            visual_entrances: HashMap::new(),
             placed: HashSet::new(),
-            published: HashMap::new(),
+            work: Default::default(),
             history_position: None,
             history_start: 0,
             history_loading: false,
@@ -2476,23 +2723,14 @@ impl TranscriptView {
             history_pager: None,
             history_failed: false,
             history_search: None,
-            prepared_parsers: HashMap::new(),
-            mono: false,
-            mono_groups: Default::default(),
-            mono_look: None,
+            history_jump: None,
+            outline: outline::Outline::default(),
             hovered_turn: None,
             hovered_prompt: None,
             hovered_prompt_actions: None,
             hover_rows: HashMap::new(),
-            entrances: HashMap::new(),
-            reactions: HashMap::new(),
             follow: Follow::default(),
-            pending: Vec::new(),
-            submitted_mono_message: None,
             saved_draft: None,
-            taken: Vec::new(),
-            pending_entrances: HashMap::new(),
-            launches: HashMap::new(),
             started_at: Instant::now(),
             frame_now: Instant::now(),
             measurements: Default::default(),
@@ -2500,44 +2738,36 @@ impl TranscriptView {
             messages: Vec::new(),
             rows: Vec::new(),
             streaming: false,
+            working_clock: None,
+            #[cfg(test)]
+            working_ticks: 0,
+            #[cfg(feature = "dev")]
             perf_scroll: Default::default(),
-            chat_layout: true,
-            anchor_prompts: true,
             smooth_reveal: true,
             collapse_groups: false,
             fold_work: true,
             search_match: None,
-            highlights: HashMap::new(),
-            highlighting: HashSet::new(),
-            highlight_queue: VecDeque::new(),
-            highlight_active: false,
+            fence_highlights: Default::default(),
             highlight_epoch: 0,
-            highlight_order: VecDeque::new(),
-            highlight_bytes: 0,
-            copied: None,
-            copied_response: None,
-            note_pending: HashSet::new(),
-            note_feedback: HashMap::new(),
+            history_generation: 0,
+            copied: Feedback::single(),
+            response_prose: HashMap::new(),
+            #[cfg(test)]
+            prose_passes: 0,
+            #[cfg(test)]
+            row_scans: 0,
+            copied_response: Feedback::single(),
+            note_saved: Feedback::default(),
             action_anchors: HashMap::new(),
             hovered_action: None,
-            phase_tiles: HashMap::new(),
-            work_tiles: HashMap::new(),
-            target_action: None,
-            document: false,
-            side_question: false,
             file_link_base: None,
-            expanded: HashSet::new(),
             agent_panels: Default::default(),
-            expanded_prompts: HashSet::new(),
-            clamped_prompts: HashSet::new(),
-            phases: HashMap::new(),
+            tool_details: Default::default(),
+            tool_cache: Default::default(),
+            tool_outside_turn: None,
             phase_toggle: None,
             phase_layouts: HashMap::new(),
-            phase_scrolls: HashMap::new(),
-            windowed_phases: HashSet::new(),
             phase_max_height: px(280.),
-            work_folds: HashMap::new(),
-            reveals: HashMap::new(),
             live_start: 0,
             motions: HashMap::new(),
             reflow: Default::default(),
@@ -2545,27 +2775,15 @@ impl TranscriptView {
             last_motion_frame: None,
             visible: true,
             viewport: Bounds::default(),
-            anchor_turn: None,
-            prompt_rise: None,
-            prompt_rise_pending: false,
-            burst: None,
-            introduced_prompt: None,
             show_jump: false,
-            commit_files: HashMap::new(),
-            copied_commit: None,
-            jump_beside_pill: false,
             jump_anchor: Default::default(),
             scroll_bound: false,
-            fold_targets: HashMap::new(),
-            step_queue: HashMap::new(),
-            seen_steps: HashSet::new(),
             turns: HashMap::new(),
             provider: "codex".into(),
             model: "Codex".into(),
             active_provider_turn_id: None,
             started: None,
-            elapsed: HashMap::new(),
-            outline: outline::Outline::default(),
+            indexed: Default::default(),
             list: {
                 // The trailing item holds the viewport's bottom padding and,
                 // after a send, the unused part of the current turn's min-height.
@@ -2574,9 +2792,12 @@ impl TranscriptView {
                 list
             },
             rendered: 0,
+            measuring: false,
+            #[cfg(test)]
             render_passes: 0,
             #[cfg(test)]
             rebuild_passes: 0,
+            row_stamp: 0,
         }
     }
     pub(crate) fn apply_preferences(
@@ -2584,28 +2805,29 @@ impl TranscriptView {
         p: &crate::settings::Preferences,
         cx: &mut Context<Self>,
     ) {
-        let chat = p.transcript_layout == "chat" || self.mono;
-        let anchor_prompts = p.anchor_prompts && !self.mono;
-        if self.chat_layout == chat
-            && self.anchor_prompts == anchor_prompts
-            && self.smooth_reveal == p.paced_reveal
+        let chat_layout = p.transcript_layout_mode() == crate::settings::TranscriptLayout::Chat;
+        if self.mode.chat().is_none_or(|chat| {
+            chat.chat_layout == chat_layout && chat.anchor_prompts == p.anchor_prompts
+        }) && self.smooth_reveal == p.paced_reveal
             && self.collapse_groups == p.collapse_tool_groups
             && self.fold_work == p.fold_finished_work
         {
             return;
         }
+        if let Some(chat) = self.mode.chat_mut() {
+            chat.chat_layout = chat_layout;
+            chat.anchor_prompts = p.anchor_prompts;
+            if !chat.anchor_prompts {
+                chat.anchor_turn = None;
+            }
+        }
         self.collapse_groups = p.collapse_tool_groups;
         self.fold_work = p.fold_finished_work;
-        self.chat_layout = chat;
-        self.anchor_prompts = anchor_prompts;
         self.smooth_reveal = p.paced_reveal;
         self.measurements.clear();
-        if !self.anchor_prompts {
-            self.anchor_turn = None;
-        }
         if !self.smooth_reveal {
-            for reveal in self.reveals.values_mut() {
-                reveal.settle(Instant::now());
+            for reveal in self.indexed.reveals.values_mut() {
+                reveal.settle();
             }
         }
         self.rebuild(0, cx);
@@ -2613,53 +2835,47 @@ impl TranscriptView {
     }
     /// Stop visible work immediately, while the provider drains and saves.
     pub(crate) fn stop_streaming(&mut self, cx: &mut Context<Self>) {
-        let start = self
-            .source
-            .iter()
-            .rposition(Row::is_prompt)
-            .map_or(0, |at| at + 1);
-        for row in self
-            .source
-            .iter_mut()
-            .skip(start)
-            .filter(|row| row.role == "tool")
-        {
-            if let Ok(mut tool) = serde_json::from_str::<ToolCall>(&row.text)
+        let start = turn_key(&self.source);
+        for at in start..self.source.len() {
+            if let Some(mut tool) = tool_call(&self.source, at)
                 && tool.state == ToolState::Running
             {
                 tool.state = ToolState::Cancelled;
                 if tool.output.is_empty() {
                     tool.output = "Cancelled".into();
                 }
-                let previous_bytes = row.text.len();
-                row.text = serde_json::to_string(&tool).unwrap_or_else(|_| row.text.clone());
+                let message = at..message_end(&self.source, at);
+                let bytes = |rows: &[Row]| rows.iter().map(|row| row.text.len()).sum::<usize>();
+                let previous_bytes = bytes(&self.source[message.clone()]);
+                set_tool_call(Arc::make_mut(&mut self.source).as_mut_slice(), at, &tool);
                 self.source_bytes = self
                     .source_bytes
                     .saturating_sub(previous_bytes)
-                    .saturating_add(row.text.len());
+                    .saturating_add(bytes(&self.source[message]));
             }
         }
-        let now = Instant::now();
-        for reveal in self.reveals.values_mut() {
-            reveal.settle(now);
+        for reveal in self.indexed.reveals.values_mut() {
+            reveal.settle();
         }
-        self.streaming(false, cx);
-        self.rebuild(start, cx);
-        cx.notify();
+        // The cancelled tools changed the source even when nothing was streaming.
+        if !self.set_streaming(false, cx) {
+            self.rebuild(start, cx);
+        }
     }
 
     pub(crate) fn streaming(&mut self, streaming: bool, cx: &mut Context<Self>) {
+        self.set_streaming(streaming, cx);
+    }
+    /// Whether the change rebuilt the current turn's rows.
+    fn set_streaming(&mut self, streaming: bool, cx: &mut Context<Self>) -> bool {
         if self.streaming == streaming {
-            return;
+            return false;
         }
+        let mono = self.mode.is_mono();
         // What the user already reads while the Mono works, such as its
         // opening sentence, must not enter again when the run settles.
-        let shown: HashSet<usize> = if self.mono && !streaming {
-            let run = self
-                .source
-                .iter()
-                .rposition(|r| r.is_prompt())
-                .map_or(0, |i| i + 1);
+        let shown: HashSet<usize> = if mono && !streaming {
+            let run = turn_key(&self.source);
             (run..self.source.len())
                 .filter(|&at| self.source[at].first && !self.mono_prose_hidden(at))
                 .collect()
@@ -2672,41 +2888,43 @@ impl TranscriptView {
             self.live_start = self.source.len();
             // The provider starts before its prompt arrives. Keep an ordinary
             // chat's existing spacer and scroll position until patch accepts
-            // that prompt, just as React pins on lastUserId rather than busy.
-            // Otherwise the old spacer collapses for a frame before the new
-            // prompt gets its own anchor and entrance.
-            if self.mono {
+            // that prompt, not merely until the turn is busy. Otherwise the old
+            // spacer collapses for a frame before the new prompt gets its own
+            // anchor and entrance.
+            if mono {
                 self.show_jump = false;
                 self.list.set_follow_mode(FollowMode::Tail);
             }
             self.started = Some(std::time::Instant::now());
-            cx.spawn(async move |this, cx| {
-                loop {
-                    cx.background_executor()
-                        .timer(std::time::Duration::from_secs(1))
-                        .await;
-                    let keep = this
-                        .update(cx, |this, cx| {
-                            // The working time redraws the whole transcript;
-                            // skip it while the tab or the app is out of view.
-                            if this.streaming && this.visible && crate::pulse::app_active(cx) {
-                                cx.notify_paint();
-                            }
-                            this.streaming
-                        })
-                        .unwrap_or(false);
-                    if !keep {
-                        break;
+            if let Some(clock) = self.working_clock.take() {
+                crate::schedule::cancel(clock, cx);
+            }
+            // The title's clock only matters while the tab is in view.
+            self.working_clock = Some(crate::schedule::every(
+                cx,
+                std::time::Duration::from_secs(1),
+                crate::schedule::Rule::Visible,
+                |this: &mut Self, _, cx| {
+                    #[cfg(test)]
+                    {
+                        this.working_ticks += 1;
                     }
-                }
-            })
-            .detach();
+                    if this.visible {
+                        cx.notify_live();
+                    }
+                    crate::schedule::Next::Every
+                },
+            ));
         } else {
-            self.follow.until = Some(Instant::now() + std::time::Duration::from_millis(1200));
+            if let Some(clock) = self.working_clock.take() {
+                crate::schedule::cancel(clock, cx);
+            }
+            self.follow.until =
+                Some(crate::motion::now(cx) + std::time::Duration::from_millis(1200));
             if let Some(started) = self.started.take()
                 && let Some(turn) = self.active_turn()
             {
-                self.elapsed.insert(turn, started.elapsed());
+                self.indexed.elapsed.insert(turn, started.elapsed());
                 let completed_at = monocode_core::time::now_ms();
                 let started_at =
                     Some(completed_at.saturating_sub(started.elapsed().as_millis() as u64));
@@ -2719,36 +2937,30 @@ impl TranscriptView {
                 info.completed_at = started_at.and_then(|at| at.checked_add(info.duration_ms));
             }
         }
-        if !streaming && self.mono && self.visible && !cx.reduce_motion() {
+        if !streaming && mono && self.visible && !cx.reduce_motion() {
             // The reply a Mono kept in its trail while it worked appears now.
             let now = Instant::now();
-            let run = self
-                .source
-                .iter()
-                .rposition(|r| r.is_prompt())
-                .map_or(0, |i| i + 1);
+            let run = turn_key(&self.source);
             for at in run..self.source.len() {
                 let row = &self.source[at];
                 if row.first
-                    && row.role == "assistant"
+                    && row.role == RowRole::Assistant
                     && !shown.contains(&at)
                     && !row.text.trim_start().starts_with("<reaction>")
                 {
-                    self.entrances.insert(at, now);
+                    self.indexed.entrances.insert(at, now);
                 }
             }
         }
         // Starting a normal turn must not re-open the previous turn's work or
         // rebuild it as live while the new prompt is still in transit.
-        if (!streaming || self.mono) && !self.messages.is_empty() {
-            let start = self
-                .source
-                .iter()
-                .rposition(|r| r.is_prompt())
-                .map_or(0, |i| i + 1);
+        if (!streaming || mono) && !self.messages.is_empty() {
+            let start = turn_key(&self.source);
             self.rebuild(start, cx);
+            true
         } else {
             cx.notify();
+            false
         }
     }
     pub(crate) fn visible(&mut self, visible: bool, cx: &mut Context<Self>) {
@@ -2756,11 +2968,11 @@ impl TranscriptView {
             return;
         }
         self.selection.clear();
-        let now = Instant::now();
         // Settled tabs retain their parsed rows, measured heights and scroll
         // anchor. Only undisplayed text or outgoing animation rows need a
         // source rebuild when visibility changes.
         let rebuild_from = self
+            .indexed
             .reveals
             .iter()
             .filter(|(_, reveal)| reveal.behind())
@@ -2769,28 +2981,30 @@ impl TranscriptView {
                 self.motions
                     .iter()
                     .filter(|(_, motion)| !motion.opening)
-                    .map(|(key, _)| key.0),
+                    .map(|(key, _)| key.at),
             )
             .min();
         let panels: HashSet<_> = self.agent_panels.animate().into_iter().collect();
         if !self.motions.is_empty() || !panels.is_empty() {
             self.phase_layouts.clear();
             for (ix, row) in self.rows.iter().enumerate() {
-                if self.motions.contains_key(&row.key) || panels.contains(&row.key.0) {
+                if self.motions.contains_key(&row.key) || panels.contains(&row.key.at) {
                     self.list.remeasure_items(ix..ix + 1);
                 }
             }
         }
-        self.prompt_rise = None;
-        self.prompt_rise_pending = false;
-        self.burst = None;
-        self.entrances.clear();
+        if let Some(chat) = self.mode.chat_mut() {
+            chat.prompt_rise = None;
+            chat.prompt_rise_pending = false;
+            chat.burst = None;
+        }
+        self.indexed.entrances.clear();
         self.follow = Follow::default();
-        for reveal in self.reveals.values_mut() {
-            reveal.settle(now);
+        for reveal in self.indexed.reveals.values_mut() {
+            reveal.settle();
         }
         self.visible = false;
-        for scroll in self.phase_scrolls.values_mut() {
+        for scroll in self.indexed.phase_scrolls.values_mut() {
             scroll.enable(false);
         }
         self.motions.clear();
@@ -2819,12 +3033,15 @@ impl TranscriptView {
         let Some(end) = self
             .source
             .iter()
-            .rposition(|row| row.role == "assistant" && !row.text.trim().is_empty())
+            .rposition(|row| row.role == RowRole::Assistant && !row.text.trim().is_empty())
         else {
             return String::new();
         };
         let mut start = end;
-        while start > 0 && !self.source[start].first && self.source[start - 1].role == "assistant" {
+        while start > 0
+            && !self.source[start].first
+            && self.source[start - 1].role == RowRole::Assistant
+        {
             start -= 1;
         }
         let mut text = String::new();
@@ -2840,49 +3057,33 @@ impl TranscriptView {
         crate::notifications::delivery::clip_body(&text)
     }
 
-    /// Tauri's appendUser: paint the prompt and working receipt in the send
-    /// handler. The worker replaces these same rows after saving them. Build
-    /// the attachment manifest without touching the filesystem on the UI thread.
+    /// Paints the prompt and working receipt in the send handler. The worker
+    /// replaces these same rows after saving them. Build the attachment
+    /// manifest without touching the filesystem on the UI thread.
     pub(crate) fn submit_prompt(
         &mut self,
         prompt: &str,
         settings: &monocode_core::agent::Settings,
+        turn: &monocode_core::agent::TurnRequest,
         cx: &mut Context<Self>,
     ) {
         let mut submitted = monocode_core::transcript::Transcript::default();
-        submitted.begin(if settings.internal_message {
-            "mono-system"
-        } else {
-            "user"
-        });
-        submitted.rows[0].sent_at = settings
-            .mono_sent_at
-            .or_else(|| {
-                settings
-                    .turn_model
-                    .as_ref()
-                    .and_then(|turn| turn.started_at)
-            })
-            .or(submitted.rows[0].sent_at);
-        submitted.append(prompt);
-        if !settings.attachments.is_empty() {
-            submitted.rows.push(Row {
-                role: monocode_core::transcript::attachments::ROLE.into(),
-                text: monocode_core::transcript::attachments::from_paths(&settings.attachments)
-                    .to_string(),
-                first: true,
-                sent_at: None,
-            });
+        turn.begin_prompt(&mut submitted, prompt);
+        submitted.list_files(&turn.attachments);
+        submitted.begin(RowRole::Assistant);
+        let source_len = self.source.len();
+        if !turn.internal_message
+            && self.visible
+            && !cx.reduce_motion()
+            && let Some(chat) = self.mode.chat_mut()
+        {
+            chat.burst = burst_kind(prompt, settings)
+                .map(|kind| crate::motion::burst::Burst::new(source_len, kind));
         }
-        submitted.begin("assistant");
-        if !settings.internal_message && !self.mono && self.visible && !cx.reduce_motion() {
-            self.burst = burst::Kind::from_prompt(prompt, settings)
-                .map(|kind| burst::Burst::new(self.source.len(), kind));
+        if let Some(mono) = self.mode.mono_mut() {
+            mono.submitted_message = turn.mono_message_id.clone();
         }
-        if self.mono {
-            self.submitted_mono_message = settings.mono_message_id.clone();
-        }
-        self.patch_view(self.source.len(), submitted.rows, cx);
+        self.patch_view(source_len, submitted.rows, cx);
     }
 
     /// Patch the store's window from `start`, a row of `source_rows`.
@@ -2898,47 +3099,54 @@ impl TranscriptView {
             "transcript patches must be contiguous"
         );
         let known = self.source.len();
+        let patches_visual = rows.iter().any(|row| row.role == RowRole::Visual);
+        let source = Arc::make_mut(&mut self.source);
         for (ix, row) in rows.into_iter().enumerate() {
             let ix = start + ix;
-            let bytes = row.text.capacity().saturating_add(row.role.capacity());
-            if ix < self.source.len() {
-                let old = &self.source[ix];
-                self.source_bytes = self
-                    .source_bytes
-                    .saturating_sub(old.text.capacity().saturating_add(old.role.capacity()));
-                self.source[ix] = row;
+            let bytes = row.text.capacity();
+            if ix < source.len() {
+                let old = &source[ix];
+                self.source_bytes = self.source_bytes.saturating_sub(old.text.capacity());
+                source[ix] = row;
             } else {
-                self.source.push(row);
+                source.push(row);
             }
             self.source_bytes = self.source_bytes.saturating_add(bytes);
         }
-        self.visuals.retain(|&start, _| {
+        self.visuals.retain(|&start| {
             self.source
                 .get(start)
-                .is_some_and(|row| row.role == "visual")
+                .is_some_and(|row| row.role == RowRole::Visual)
         });
         if start == 0 {
             self.placed.clear();
         }
-        self.published.retain(|_, (at, _)| *at < start);
+        self.indexed.published.patched(start, patches_visual);
+        self.work.changed(start);
         let placed = self.placed.len();
-        for row in &self.source[start..] {
-            if row.role == "assistant" {
-                visuals::placements(&row.text, &mut self.placed);
+        let mut at = (0..=start.min(self.source.len().saturating_sub(1)))
+            .rev()
+            .find(|&ix| self.source[ix].first)
+            .unwrap_or(0);
+        while at < self.source.len() {
+            if self.source[at].role == RowRole::Assistant {
+                visuals::placements(&message_text(&self.source, at), &mut self.placed);
             }
+            at = message_end(&self.source, at);
         }
         let placed = self.placed.len() != placed;
-        if known == 0 && self.mono && !self.streaming {
-            self.history_start = history::page_start(&self.source, self.source.len());
-        }
-        if self.mono {
-            let affected = self.source[..start.min(self.source.len())]
+        let is_mono = self.mode.is_mono();
+        self.open_window(known);
+        let affected = is_mono.then(|| {
+            self.source[..start.min(self.source.len())]
                 .iter()
                 .rposition(|row| row.first && row.is_prompt())
-                .unwrap_or(0);
-            self.mono_groups
-                .get_mut()
-                .retain(|&turn, _| turn < affected);
+                .unwrap_or(0)
+        });
+        if let Some(mono) = self.mode.mono_mut()
+            && let Some(affected) = affected
+        {
+            mono.groups.get_mut().retain(|&turn, _| turn < affected);
         }
         if self.streaming
             && let Some(id) = self.active_provider_turn_id.clone()
@@ -2970,7 +3178,7 @@ impl TranscriptView {
                     let provider_turn_id = self.active_provider_turn_id.clone();
                     let joined_turn = self
                         .active_turn()
-                        .filter(|&root| root < turn && self.source[prompt].role == "user");
+                        .filter(|&root| root < turn && self.source[prompt].role == RowRole::User);
                     self.turns
                         .entry(turn)
                         .or_insert_with(|| monocode_core::agent::TurnInfo {
@@ -2983,58 +3191,71 @@ impl TranscriptView {
                 }
             }
         }
-        // React pins on a change to lastUserId, including an accepted steer
-        // inside the current provider turn. Continuation rows and replayed
-        // snapshots must not move the anchor or resume following the tail.
-        if self.streaming
-            && !self.mono
-            && let Some(prompt) = (known..self.source.len())
-                .rfind(|&ix| self.source[ix].first && self.source[ix].is_prompt())
-        {
-            self.anchor_turn = self.anchor_prompts.then_some(prompt);
-            // React's ordinary transcript introduces a sent prompt itself.
-            // Start a fresh follow baseline instead of adding a second glide.
-            self.follow = Follow::default();
-            self.show_jump = false;
-            self.list.set_follow_mode(FollowMode::Tail);
-        }
-        if let Some(prompt) = self.anchor_turn
-            && self.source.get(prompt).is_some_and(|r| r.is_prompt())
-            && self.introduced_prompt != Some(prompt)
-            && self.streaming
-            && start <= prompt
-        {
-            self.introduced_prompt = Some(prompt);
-            if self.visible && !cx.reduce_motion() {
-                self.prompt_rise = Some((prompt, Instant::now()));
-                self.prompt_rise_pending = true;
+        // The anchor follows a change of the last user prompt, including an
+        // accepted steer inside the current provider turn. Continuation rows
+        // and replayed snapshots must not move the anchor or resume following
+        // the tail.
+        let steered = self
+            .streaming
+            .then(|| {
+                (known..self.source.len())
+                    .rfind(|&ix| self.source[ix].first && self.source[ix].is_prompt())
+            })
+            .flatten();
+        let source_len = self.source.len();
+        let streaming = self.streaming;
+        let visible = self.visible;
+        let reduce_motion = cx.reduce_motion();
+        let source = &self.source;
+        if let Some(chat) = self.mode.chat_mut() {
+            if let Some(prompt) = steered {
+                chat.anchor_turn = chat.anchor_prompts.then_some(PromptAnchor::Prompt(prompt));
+                // The transcript introduces a sent prompt itself. Start a fresh
+                // follow baseline instead of adding a second glide.
+                self.follow = Follow::default();
+                self.show_jump = false;
+                self.list.set_follow_mode(FollowMode::Tail);
+            }
+            if let Some(prompt) = chat.anchor_turn.and_then(PromptAnchor::prompt)
+                && source.get(prompt).is_some_and(|r| r.is_prompt())
+                && chat.introduced_prompt != Some(prompt)
+                && streaming
+                && start <= prompt
+            {
+                chat.introduced_prompt = Some(prompt);
+                if visible && !reduce_motion {
+                    chat.prompt_rise = Some((PromptAnchor::Prompt(prompt), Instant::now()));
+                    chat.prompt_rise_pending = true;
+                }
             }
         }
+        self.outline.patched(&self.source, start);
         // Messages that arrive while the chat is open slide and fade in;
         // history that loads or replays does not.
-        if self.mono && self.streaming && self.visible && !cx.reduce_motion() {
+        if let Some(mono) = self.mode.mono()
+            && streaming
+            && visible
+            && !reduce_motion
+        {
             let now = Instant::now();
-            for ix in start.max(known)..self.source.len() {
-                let row = &self.source[ix];
-                if !row.first || !matches!(row.role.as_str(), "user" | "assistant") {
+            for ix in start.max(known)..source_len {
+                let row = &source[ix];
+                if !row.first || !matches!(row.role, RowRole::User | RowRole::Assistant) {
                     continue;
                 }
-                let queued = if row.role == "user" {
+                let queued = if row.role == RowRole::User {
                     // A long prompt spans storage rows. Match its full text so
                     // wrapping and newline chunking don't create another entrance.
-                    let end = (ix + 1..self.source.len())
-                        .find(|&at| self.source[at].first)
-                        .unwrap_or(self.source.len());
-                    let text: String = self.source[ix..end]
-                        .iter()
-                        .map(|r| r.text.as_str())
-                        .collect();
-                    self.pending
+                    let end = (ix + 1..source_len)
+                        .find(|&at| source[at].first)
+                        .unwrap_or(source_len);
+                    let text: String = source[ix..end].iter().map(|r| r.text.as_str()).collect();
+                    mono.pending
                         .iter()
                         .find(|message| text.starts_with(message.text.as_ref()))
-                        .map(|message| self.pending_entrances.get(&message.id).copied())
+                        .map(|message| mono.pending_entrances.get(&message.id).copied())
                         .or_else(|| {
-                            self.taken
+                            mono.taken
                                 .iter()
                                 .rev()
                                 .find(|message| {
@@ -3053,18 +3274,14 @@ impl TranscriptView {
                     born.filter(|born| now.duration_since(*born).as_secs_f32() < 0.36)
                 });
                 if let Some(born) = entrance {
-                    self.entrances.insert(ix, born);
+                    self.indexed.entrances.insert(ix, born);
                 }
             }
         }
-        self.outline.patched(&self.source, start);
         // A newly placed visual leaves its own row earlier in the turn, so the
         // whole turn rebuilds rather than just the changed suffix.
         let start = if placed {
-            self.source[..start]
-                .iter()
-                .rposition(|r| r.is_prompt())
-                .map_or(0, |i| i + 1)
+            turn_key(&self.source[..start])
         } else {
             start
         };
@@ -3074,7 +3291,6 @@ impl TranscriptView {
         self.rebuild_rows(start, cx);
         cx.notify();
     }
-    /// `rebuild` for a caller that notifies itself.
     fn rebuild_rows(&mut self, start: usize, cx: &mut Context<Self>) {
         #[cfg(test)]
         {
@@ -3088,22 +3304,22 @@ impl TranscriptView {
         let anchor_turn = self
             .rows
             .get(offset.item_ix)
-            .and_then(|r| self.messages.get(r.message))
+            .and_then(|r| r.owner(&self.messages))
             .map(|m| m.turn);
-        let current_turn = self.source[..(start + 1).min(self.source.len())]
-            .iter()
-            .rposition(|r| r.is_prompt())
-            .map_or(0, |i| i + 1);
+        let current_turn = turn_key(&self.source[..(start + 1).min(self.source.len())]);
         let current_end = (current_turn..self.source.len())
             .find(|&i| self.source[i].is_prompt())
             .unwrap_or(self.source.len());
+        let is_mono = self.mode.is_mono();
+        let is_document = self.mode.is_document_like();
+        let fold_work = self.fold_work;
         // Advance incoming prose before choosing the displayed block. Its
         // first visible words and the previous block's replacement must be
         // committed together, including after an empty provider placeholder.
-        if !self.mono
+        if !is_mono
             && let Some(at) = (current_turn..current_end)
                 .rev()
-                .find(|&i| self.source[i].role == "assistant" && self.source[i].first)
+                .find(|&i| self.source[i].role == RowRole::Assistant && self.source[i].first)
         {
             let end = (at + 1..current_end)
                 .find(|&i| self.source[i].first)
@@ -3115,21 +3331,29 @@ impl TranscriptView {
             self.prepare_reveal(at, end, &text, true, now, cx.reduce_motion());
         }
         let candidate = (current_turn..current_end).rev().find(|&i| {
-            self.source[i].role == "assistant" && self.source[i].first && self.answer_visible(i)
+            self.source[i].role == RowRole::Assistant
+                && self.source[i].first
+                && self.answer_visible(i)
         });
         let target = candidate.filter(|&answer| {
             self.source[current_turn..answer]
                 .iter()
-                .any(|r| r.role == "tool")
+                .any(|r| r.role == RowRole::Tool)
         });
-        let layout_changed = self.fold_targets.get(&current_turn).copied().flatten() != target;
+        let layout_changed = self
+            .indexed
+            .fold_targets
+            .get(&current_turn)
+            .copied()
+            .flatten()
+            != target;
         let known_message = self.messages.iter().any(|m| {
             m.start <= start
-                && m.role == "assistant"
+                && m.role == RowRole::Assistant
                 && self
                     .source
                     .get(start)
-                    .is_some_and(|r| r.role == "assistant")
+                    .is_some_and(|r| r.role == RowRole::Assistant)
         });
         let mut message_ix = self
             .messages
@@ -3137,49 +3361,56 @@ impl TranscriptView {
             .saturating_sub(1);
         while message_ix > 0
             && matches!(
-                self.messages[message_ix].role.as_str(),
-                "tool" | "reasoning"
+                self.messages[message_ix].role,
+                RowRole::Tool | RowRole::Reasoning
             )
             && matches!(
-                self.messages[message_ix - 1].role.as_str(),
-                "tool" | "reasoning"
+                self.messages[message_ix - 1].role,
+                RowRole::Tool | RowRole::Reasoning
             )
         {
             message_ix -= 1;
         }
         if (layout_changed
             || !known_message
-            || self.source.get(start).is_none_or(|r| r.role != "assistant"))
+            || self
+                .source
+                .get(start)
+                .is_none_or(|r| r.role != RowRole::Assistant))
             && self.source[..start.min(self.source.len())]
                 .iter()
                 .rev()
                 .take_while(|r| !r.is_prompt())
-                .any(|r| r.role == "tool")
+                .any(|r| r.role == RowRole::Tool)
         {
             while message_ix > 0
                 && !matches!(
-                    self.messages[message_ix - 1].role.as_str(),
-                    "user" | "mono-system"
+                    self.messages[message_ix - 1].role,
+                    RowRole::User | RowRole::MonoSystem
                 )
             {
                 message_ix -= 1;
             }
         }
-        if !self.mono
-            && (self.source[current_turn..current_end].iter().any(|row| {
-                row.role == "tool"
-                    && row.first
-                    && serde_json::from_str::<ToolCall>(&row.text)
-                        .is_ok_and(|call| matches!(call.panel(), Some(Panel::Agent(_))))
-            }) || self.rows.iter().any(|row| {
-                self.messages
-                    .get(row.message)
-                    .is_some_and(|message| message.turn == current_turn)
-                    && matches!(
-                        &row.body,
-                        Body::Tool { call, .. } if matches!(call.panel(), Some(Panel::Agent(_)))
-                    )
-            }))
+        let agent_in_turn = !is_mono && {
+            let cwd = self.file_link_base.as_deref();
+            let live = phases::live_turn(&self.source, self.streaming);
+            (current_turn..current_end).any(|at| {
+                self.tool_cache
+                    .get(&self.source, at, cwd)
+                    .is_some_and(|call| phases::pins(&call, at, live))
+            })
+        };
+        if !is_mono
+            && (agent_in_turn
+                || self.rows.iter().any(|row| {
+                    row.owner(&self.messages)
+                        .is_some_and(|message| message.turn == current_turn)
+                        && matches!(
+                            &row.body,
+                            Body::Tool { call, .. } if call.panel_kind() == Some(PanelKind::Agent)
+                        )
+                }))
         {
             // Pinned runs sit below the fold's work rather than at their
             // original source offset. Rebuild the whole turn so a suffix
@@ -3189,7 +3420,7 @@ impl TranscriptView {
                 message_ix -= 1;
             }
         }
-        if self.mono {
+        if is_mono {
             // A run's prose hides behind later work, and a completion run
             // takes over the actions of the turn it continues, so rebuild from
             // the prompt that opens the whole group.
@@ -3209,6 +3440,8 @@ impl TranscriptView {
         } else {
             self.messages[message_ix].start
         };
+        // Tools before the turn only stay while a row shows them.
+        self.tool_cache.keep_from(current_turn.min(source_start));
         let display_start = if message_ix == 0 {
             0
         } else {
@@ -3221,6 +3454,13 @@ impl TranscriptView {
                 .min()
                 .unwrap_or(self.rows.len())
         };
+        if is_mono {
+            // A later run can join an earlier reply, so a Mono's reply
+            // depends on rows past its own end.
+            self.response_prose.clear();
+        } else {
+            self.response_prose.retain(|_, (end, _)| *end < start);
+        }
         let old_count = self.rows.len();
         let old_rows = self.rows[display_start..].to_vec();
         let old_layouts: Vec<_> = old_rows
@@ -3240,10 +3480,17 @@ impl TranscriptView {
             .map(|m| (m.start, m))
             .collect();
         self.rows.truncate(display_start);
-        let activity = if self.mono {
+        let activity = if is_mono {
             phases::Phases::default()
         } else {
-            phases::collect(&self.source, source_start, self.streaming)
+            let (source, cache, cwd) = (
+                &self.source,
+                &mut self.tool_cache,
+                self.file_link_base.as_deref(),
+            );
+            phases::collect(source, source_start, self.streaming, |at| {
+                cache.get(source, at, cwd)
+            })
         };
         let mut at = source_start;
         let mut turn = 0;
@@ -3266,8 +3513,8 @@ impl TranscriptView {
                 .map(|r| r.text.as_str())
                 .collect();
             // Older native versions saved user cancellation as an error row.
-            let stopped_notice = role == "error" && text.trim() == "Stopped";
-            let (display_text, attachments) = if role == "user" {
+            let stopped_notice = role == RowRole::Error && text.trim() == "Stopped";
+            let (display_text, attachments) = if role == RowRole::User {
                 attachments::message(&self.source, end, &text)
             } else {
                 (None, Arc::default())
@@ -3278,7 +3525,10 @@ impl TranscriptView {
                 .map(|p| (p.parser, p.markdown_blocks))
                 .unwrap_or_else(|| {
                     (
-                        self.prepared_parsers.remove(&at).unwrap_or_default(),
+                        self.indexed
+                            .prepared_parsers
+                            .remove(&at)
+                            .unwrap_or_default(),
                         Vec::new(),
                     )
                 });
@@ -3290,86 +3540,81 @@ impl TranscriptView {
                         .find(|&i| !self.source[i].is_prompt())
                         .unwrap_or(self.source.len())
                 } else {
-                    self.source[..at]
-                        .iter()
-                        .rposition(|r| r.is_prompt())
-                        .map_or(0, |i| i + 1)
+                    turn_key(&self.source[..at])
                 };
                 turn_end = (turn..self.source.len())
                     .find(|&i| self.source[i].is_prompt())
                     .unwrap_or(self.source.len());
                 awaiting_answer = (turn..turn_end)
                     .rev()
-                    .find(|&i| self.source[i].role == "assistant" && self.source[i].first)
+                    .find(|&i| self.source[i].role == RowRole::Assistant && self.source[i].first)
                     .filter(|&i| !self.answer_visible(i));
                 final_answer = (turn..turn_end).rev().find(|&i| {
-                    self.source[i].role == "assistant"
+                    self.source[i].role == RowRole::Assistant
                         && self.source[i].first
                         && self.answer_visible(i)
                 });
                 // A Mono's work stays in its activity panel, never folded inline.
-                has_work = !self.mono
+                has_work = !is_mono
                     && final_answer.is_some_and(|answer| {
-                        self.source[turn..answer].iter().any(|r| r.role == "tool")
+                        self.source[turn..answer]
+                            .iter()
+                            .any(|r| r.role == RowRole::Tool)
                     });
                 ready = final_answer.is_some_and(|answer| self.answer_visible(answer));
-                self.fold_targets
+                self.indexed
+                    .fold_targets
                     .insert(turn, final_answer.filter(|_| has_work && ready));
                 git_card = self.git_card(turn, turn_end, final_answer);
                 git_live_shown = false;
             }
-            let folded = self.fold_work
+            let folded = fold_work
                 && !is_prompt
                 && !activity.pinned.contains(&at)
                 && has_work
                 && ready
                 && final_answer.is_some_and(|answer| at < answer)
                 && !self
+                    .indexed
                     .work_folds
                     .get(&turn)
                     .copied()
-                    .unwrap_or(!self.fold_work);
-            if !self.document
+                    .unwrap_or(!fold_work);
+            if !is_document
                 && !is_prompt
                 && !stopped_notice
                 && !matches!(
-                    role.as_str(),
-                    "mono-card"
-                        | "remote-plan"
-                        | "visual"
-                        | "mono-document"
-                        | "mono-note"
-                        | "mono-launch"
-                        | monocode_core::transcript::attachments::ROLE
+                    role,
+                    RowRole::MonoCard
+                        | RowRole::RemotePlan
+                        | RowRole::Visual
+                        | RowRole::MonoDocument
+                        | RowRole::MonoNote
+                        | RowRole::MonoLaunch
+                        | RowRole::Attachments
                 )
-                && !(self.mono && text.trim().starts_with("<reaction>"))
+                && !(is_mono && text.trim().starts_with("<reaction>"))
                 && (at == 0
                     || self.source[..at]
                         .iter()
                         .rev()
-                        .find(|row| row.role != monocode_core::transcript::attachments::ROLE)
+                        .find(|row| row.role != RowRole::Attachments)
                         .is_some_and(Row::is_prompt)
                     // A run on a later day, such as a habit report, signs
                     // again under its own day.
-                    || (self.mono && dates::opens_later_day(&self.source, at)))
-                && !(self.mono
+                    || (is_mono && dates::opens_later_day(&self.source, at)))
+                && !(is_mono
                     && self.mono_group_start(turn) != turn
                     && !(self.history_start > 0 && self.prompt_start(turn) == self.history_start))
             {
-                self.rows.push(UiRow {
-                    key: (0, 0),
-                    body: Body::WorkLine {
+                self.rows.push(UiRow::unkeyed(
+                    Body::WorkLine {
                         turn,
                         // Unfolded work is always shown; the header only labels it.
-                        expandable: has_work && ready && self.fold_work,
+                        expandable: has_work && ready && fold_work,
                     },
                     message,
-                    first: false,
-                    last: false,
-                    work: false,
-                    work_tail: false,
-                    thought_phase: None,
-                });
+                ));
             }
             let phase = activity.at(at);
             // A lone tool call gets the same header as a run of them ("Ran a
@@ -3385,6 +3630,7 @@ impl TranscriptView {
             let phase_open = phase.is_none_or(|group| {
                 !grouped
                     || self
+                        .indexed
                         .phases
                         .get(&group.start)
                         .copied()
@@ -3395,7 +3641,10 @@ impl TranscriptView {
             let git_stand_in = git_card.clone().filter(|card| {
                 !is_prompt
                     && if card.live() {
-                        matches!(role.as_str(), "tool" | "reasoning" | "assistant")
+                        matches!(
+                            role,
+                            RowRole::Tool | RowRole::Reasoning | RowRole::Assistant
+                        )
                     } else {
                         card.answer == Some(at)
                     }
@@ -3404,79 +3653,52 @@ impl TranscriptView {
                 && !(card.live() && git_live_shown)
             {
                 git_live_shown = true;
-                self.rows.push(UiRow {
-                    key: (0, 0),
-                    body: Body::GitAction(card.clone()),
-                    message,
-                    first: false,
-                    last: false,
-                    work: false,
-                    work_tail: false,
-                    thought_phase: None,
-                });
+                self.rows
+                    .push(UiRow::unkeyed(Body::GitAction(card.clone()), message));
             }
             let git_hidden = git_stand_in.as_ref().is_some_and(|card| card.live());
-            if !self.mono
+            if !is_mono
                 && !folded
                 && !git_hidden
                 && grouped
                 && phase.is_some_and(|group| group.start == at)
             {
                 let group = phase.unwrap();
-                let (title, icon) = if group.calls.is_empty() {
-                    (if active { "Thinking…" } else { "Thought" }.into(), "minus")
+                let (title, kind) = if group.calls.is_empty() {
+                    (
+                        if active { "Thinking…" } else { "Thought" }.into(),
+                        crate::activity::Kind::Think,
+                    )
                 } else {
                     crate::activity::summary(&group.calls, active)
                 };
-                self.rows.push(UiRow {
-                    key: (0, 0),
-                    body: Body::Phase {
+                self.rows.push(UiRow::unkeyed(
+                    Body::Phase {
                         title,
                         group: group.start,
-                        icon,
+                        kind,
                         active,
                     },
                     message,
-                    first: false,
-                    last: false,
-                    work: false,
-                    work_tail: false,
-                    thought_phase: None,
-                });
+                ));
             }
             let reaction =
-                self.mono && role == "assistant" && text.trim().starts_with("<reaction>");
+                is_mono && role == RowRole::Assistant && text.trim().starts_with("<reaction>");
             if git_hidden {
-                if role == "tool" {
-                    self.seen_steps.insert(at);
+                if role == RowRole::Tool {
+                    self.indexed.seen_steps.insert(at);
                 }
-            } else if role == "interjection" {
+            } else if role == RowRole::Interjection {
                 if let Ok(note) = serde_json::from_str(&text) {
-                    self.rows.push(UiRow {
-                        key: (0, 0),
-                        body: Body::Interjection(note),
-                        message,
-                        first: false,
-                        last: false,
-                        work: false,
-                        work_tail: false,
-                        thought_phase: None,
-                    });
+                    self.rows
+                        .push(UiRow::unkeyed(Body::Interjection(Arc::new(note)), message));
                 }
-            } else if role == "remote-plan" {
+            } else if role == RowRole::RemotePlan {
                 if let Ok(plan) = serde_json::from_str(&text) {
-                    self.rows.push(UiRow {
-                        key: (0, 0),
-                        body: Body::RemotePlan(plan),
-                        message,
-                        first: false,
-                        last: false,
-                        work: false,
-                        work_tail: false,
-                        thought_phase: None,
-                    });
+                    self.rows
+                        .push(UiRow::unkeyed(Body::RemotePlan(Arc::new(plan)), message));
                 }
-            } else if role == "visual" {
+            } else if role == RowRole::Visual {
                 let document = serde_json::from_str::<monocode_core::visual::VisualDocument>(&text)
                     .ok()
                     .filter(|document| document.validate().is_ok());
@@ -3491,107 +3713,82 @@ impl TranscriptView {
                         Some(document) => Body::Visual(Arc::new(document)),
                         None => Body::Plain("This visual could not be loaded.".into()),
                     };
-                    self.rows.push(UiRow {
-                        key: (0, 0),
-                        body,
-                        message,
-                        first: false,
-                        last: false,
-                        work: false,
-                        work_tail: false,
-                        thought_phase: None,
-                    });
+                    self.rows.push(UiRow::unkeyed(body, message));
                 }
-            } else if matches!(role.as_str(), "mono-card" | "mono-note") {
+            } else if matches!(role, RowRole::MonoCard | RowRole::MonoNote) {
                 if let Ok(value) = serde_json::from_str(&text) {
-                    self.rows.push(UiRow {
-                        key: (0, 0),
-                        body: Body::MonoCard(value),
-                        message,
-                        first: false,
-                        last: false,
-                        work: false,
-                        work_tail: false,
-                        thought_phase: None,
-                    });
+                    self.rows
+                        .push(UiRow::unkeyed(Body::MonoCard(Arc::new(value)), message));
                 }
             } else if stopped_notice
                 || matches!(
-                    role.as_str(),
-                    "mono-document" | "mono-launch" | monocode_core::transcript::attachments::ROLE
+                    role,
+                    RowRole::MonoDocument | RowRole::MonoLaunch | RowRole::Attachments
                 )
             {
                 // Saved work references are rendered once under the settled reply.
             } else if reaction {
-                // MonoReactionBadge: the emoji sits on the message it answers.
-                if let Some(emoji) = text
-                    .trim()
-                    .strip_prefix("<reaction>")
-                    .and_then(|s| s.strip_suffix("</reaction>"))
-                    .filter(|e| e.chars().count() <= 16)
-                    && let Some(prompt) = self.source[..at].iter().rposition(|r| r.is_prompt())
+                // The emoji sits on the message it answers.
+                if let Some(emoji) = projection::reaction(&text)
+                    && let Some(prompt) = projection::reaction_target(&self.source, at)
                 {
-                    let prompt = self.source[..=prompt]
-                        .iter()
-                        .rposition(|r| r.first)
-                        .unwrap_or(prompt);
                     let live = self.streaming && at >= self.live_start && self.visible;
-                    match self.reactions.get(&prompt) {
+                    match self.indexed.reactions.get(&prompt) {
                         Some((current, _)) if current == emoji => {}
                         _ => {
-                            self.reactions
+                            self.indexed
+                                .reactions
                                 .insert(prompt, (emoji.into(), live.then_some(now)));
                         }
                     }
                 }
-            } else if self.mono
-                && (matches!(role.as_str(), "tool" | "reasoning")
-                    || (role == "assistant" && self.mono_prose_hidden(at)))
+            } else if is_mono
+                && (matches!(role, RowRole::Tool | RowRole::Reasoning)
+                    || (role == RowRole::Assistant && self.mono_prose_hidden(at)))
             {
-                // groupMonoTurnItems: the header carries the process, and the
-                // prose said while working stays in the activity trail.
-                if role == "tool" {
-                    self.seen_steps.insert(at);
+                // The header carries the process, and the prose said while
+                // working stays in the activity trail.
+                if role == RowRole::Tool {
+                    self.indexed.seen_steps.insert(at);
                 }
             } else if folded || activity.hidden.contains(&at) || !phase_open {
-                if role == "tool" {
-                    self.seen_steps.insert(at);
+                if role == RowRole::Tool {
+                    self.indexed.seen_steps.insert(at);
                 }
-                // WorkFoldLine puts earlier commentary and work behind its receipt.
-            } else if role == "tool"
-                && let Ok(tool) = serde_json::from_str::<ToolCall>(&text)
+                // Earlier commentary and work fold behind the turn's receipt.
+            } else if role == RowRole::Tool
+                && let Some(tool) =
+                    self.tool_cache
+                        .get(&self.source, at, self.file_link_base.as_deref())
             {
-                self.rows.push(UiRow {
-                    key: (0, 0),
-                    body: Body::Tool {
-                        call: Box::new(tool),
+                self.rows.push(UiRow::unkeyed(
+                    Body::Tool {
+                        call: tool,
                         group: phase.filter(|_| grouped).map(|group| group.start),
                         tail: phase.is_none_or(|group| group.last == at),
                         live: active,
                     },
                     message,
-                    first: false,
-                    last: false,
-                    work: false,
-                    work_tail: false,
-                    thought_phase: None,
-                });
-            } else if matches!(role.as_str(), "assistant" | "reasoning") {
-                if role == "reasoning" {
-                    self.rows.push(UiRow {
-                        key: (0, 0),
-                        body: Body::Reasoning,
-                        message,
-                        first: false,
-                        last: false,
-                        work: false,
-                        work_tail: false,
-                        thought_phase: None,
-                    });
+                ));
+            } else if matches!(role, RowRole::Assistant | RowRole::Reasoning) {
+                if role == RowRole::Reasoning {
+                    self.rows.push(UiRow::unkeyed(Body::Reasoning, message));
                 }
-                self.prepare_reveal(at, end, &text, role == "assistant", now, cx.reduce_motion());
-                parser.set_text(self.reveals.get(&at).map_or(text.as_str(), PacedText::text));
-                let tree = if self.reveals.get(&at).is_some_and(PacedText::behind)
+                self.prepare_reveal(
+                    at,
+                    end,
+                    &text,
+                    role == RowRole::Assistant,
+                    now,
+                    cx.reduce_motion(),
+                );
+                parser.set_text(
+                    self.indexed
+                        .reveals
+                        .get(&at)
+                        .map_or(text.as_str(), PacedText::text),
+                );
+                let tree = if self.indexed.reveals.get(&at).is_some_and(PacedText::behind)
                     || (self.streaming && end == self.source.len())
                 {
                     parser.display_tree()
@@ -3604,7 +3801,7 @@ impl TranscriptView {
                 for (block_ix, block) in tree
                     .blocks
                     .iter()
-                    .filter(|_| role != "reasoning" || self.expanded.contains(&at))
+                    .filter(|_| role != RowRole::Reasoning || self.indexed.expanded.contains(&at))
                     .enumerate()
                 {
                     let (rows, words) = if let Some(old) = markdown_blocks
@@ -3629,16 +3826,8 @@ impl TranscriptView {
                         (rows, base - word_cursor)
                     };
                     for row in &rows {
-                        self.rows.push(UiRow {
-                            key: (0, 0),
-                            body: Body::Markdown(row.clone()),
-                            message,
-                            first: false,
-                            last: false,
-                            work: false,
-                            work_tail: false,
-                            thought_phase: None,
-                        });
+                        self.rows
+                            .push(UiRow::unkeyed(Body::Markdown(row.clone()), message));
                     }
                     word_cursor += words;
                     cached.push(RenderedBlock {
@@ -3648,13 +3837,13 @@ impl TranscriptView {
                     });
                 }
                 markdown_blocks = cached;
-                if let Some(paced) = self.reveals.get_mut(&at) {
+                if let Some(paced) = self.indexed.reveals.get_mut(&at) {
                     paced.words(word_cursor, now);
                 }
             } else {
-                let text_rows = if let Some(text) = display_text {
+                let mut text_rows = if let Some(text) = display_text {
                     let mut transcript = monocode_core::transcript::Transcript::default();
-                    transcript.begin("user");
+                    transcript.begin(RowRole::User);
                     transcript.append(&text);
                     transcript
                         .rows
@@ -3664,65 +3853,58 @@ impl TranscriptView {
                 } else {
                     self.source[at..end]
                         .iter()
-                        .filter(|r| r.role != "mono-system")
+                        .filter(|r| r.role != RowRole::MonoSystem)
                         .map(|row| row.text.clone())
                         .collect()
                 };
-                if role == "user" {
-                    user_link = text_rows.iter().enumerate().find_map(|(chunk, text)| {
-                        parse_user_message_link(text).map(|link| (chunk, Arc::new(link)))
-                    });
+                if role == RowRole::User {
+                    user_link =
+                        link_in_chunks(&mut text_rows).map(|(chunk, link)| (chunk, Arc::new(link)));
                 }
-                // `line-clamp-4`: a collapsed message shows its first lines only.
-                // A message with a link preview is never clamped, as in React.
-                let clamped = role == "user"
+                // A collapsed message shows its first four lines only. A
+                // message with a link preview is never clamped.
+                let clamped = role == RowRole::User
                     && user_link.is_none()
-                    && !self.expanded_prompts.contains(&at)
+                    && !self.indexed.expanded_prompts.contains(&at)
                     && text_rows.len() > 1;
                 if clamped {
-                    self.clamped_prompts.insert(at);
+                    self.indexed.clamped_prompts.insert(at);
                 } else {
-                    self.clamped_prompts.remove(&at);
+                    self.indexed.clamped_prompts.remove(&at);
                 }
                 let shown = if clamped { 1 } else { text_rows.len() };
                 for text in text_rows.into_iter().take(shown) {
-                    self.rows.push(UiRow {
-                        key: (0, 0),
-                        body: Body::Plain(text.into()),
-                        message,
-                        first: false,
-                        last: false,
-                        work: false,
-                        work_tail: false,
-                        thought_phase: None,
-                    });
+                    self.rows
+                        .push(UiRow::unkeyed(Body::Plain(text.into()), message));
                 }
             }
-            let mut prose_ordinal = 16;
+            let mut prose_ordinal = 0;
             for row in &mut self.rows[first..] {
-                if role == "reasoning" && matches!(row.body, Body::Reasoning | Body::Markdown(_)) {
+                if role == RowRole::Reasoning
+                    && matches!(row.body, Body::Reasoning | Body::Markdown(_))
+                {
                     row.thought_phase = phase
                         .filter(|_| grouped)
                         .map(|group| (group.start, group.last == at));
                 }
-                let ordinal = match row.body {
-                    Body::WorkLine { .. } => 0,
-                    Body::Phase { .. } => 1,
-                    Body::Tool { .. } => 2,
-                    Body::Reasoning => 4,
+                let slot = match row.body {
+                    Body::WorkLine { .. } => Slot::WorkLine,
+                    Body::Phase { .. } => Slot::Phase,
+                    Body::Tool { .. } => Slot::Tool,
+                    Body::Reasoning => Slot::Reasoning,
                     _ => {
-                        let key = prose_ordinal;
+                        let slot = Slot::Prose(prose_ordinal);
                         prose_ordinal += 1;
-                        key
+                        slot
                     }
                 };
-                row.key = (at, ordinal);
+                row.key = RowKey::new(at, slot);
                 // Unfolded work lays out like the answer: no rail, indent or
                 // dimmed text. Tool groups keep their own connectors.
-                row.work = self.fold_work
+                row.work = fold_work
                     && has_work
                     && ready
-                    && role != "visual"
+                    && role != RowRole::Visual
                     && !activity.pinned.contains(&at)
                     && final_answer.is_some_and(|answer| at < answer)
                     && !matches!(row.body, Body::WorkLine { .. });
@@ -3733,7 +3915,7 @@ impl TranscriptView {
             if self.rows.len() > first {
                 self.rows.last_mut().unwrap().last = true;
             }
-            let prompt_fingerprint = if role == "user" {
+            let prompt_fingerprint = if role == RowRole::User {
                 measurements::prompt_fingerprint(&self.rows[first..], &attachments)
             } else {
                 0
@@ -3751,9 +3933,9 @@ impl TranscriptView {
                 // instead of jumping when the next tool or the end arrives.
                 under_line: has_work
                     && final_answer == Some(at)
-                    && self.fold_work
+                    && fold_work
                     && !(self.streaming && turn_end == self.source.len()),
-                turn: if self.mono {
+                turn: if is_mono {
                     self.mono_group_start(turn)
                 } else {
                     turn
@@ -3762,7 +3944,7 @@ impl TranscriptView {
                 prompt_fingerprint,
             });
             let last_prompt = self.source.iter().rposition(|r| r.is_prompt());
-            if self.mono
+            if is_mono
                 && is_prompt
                 && self.mono_pending_joins_live_turn()
                 && last_prompt.is_some_and(|p| end > p)
@@ -3770,102 +3952,69 @@ impl TranscriptView {
                 // The running turn keeps the user's messages together above its work.
                 self.push_pending(at);
             }
-            if self.mono && !is_prompt && end == turn_end {
+            if is_mono && !is_prompt && end == turn_end {
                 // Starting a provider precedes its hidden notification prompt.
                 // Cards from the completed run stay in place during that gap.
                 let settled = !(self.streaming
                     && turn_end == self.source.len()
                     && turn_end > self.live_start);
                 if settled {
-                    let mut documents = Vec::new();
-                    for row in &self.source[self.prompt_start(turn)..turn_end] {
-                        if row.role == "mono-document"
-                            && let Ok(value) = serde_json::from_str::<serde_json::Value>(&row.text)
-                        {
-                            if let Some(old) =
-                                documents.iter_mut().find(|old: &&mut serde_json::Value| {
-                                    old["documentId"] == value["documentId"]
-                                })
-                            {
-                                *old = value;
-                            } else {
-                                documents.push(value);
-                            }
-                        }
-                    }
+                    let documents =
+                        projection::run_documents(&self.source, self.prompt_start(turn)..turn_end);
                     for (k, value) in documents.into_iter().enumerate() {
-                        self.rows.push(UiRow {
-                            key: (at, usize::MAX - 128 + k.min(60)),
-                            body: Body::MonoCard(value),
-                            message,
-                            first: false,
-                            last: false,
-                            work: false,
-                            work_tail: false,
-                            thought_phase: None,
-                        });
+                        self.rows.push(UiRow::new(
+                            RowKey::new(at, Slot::Document(k)),
+                            Body::MonoCard(Arc::new(value)),
+                            Some(message),
+                        ));
                     }
                     for (k, id) in self.run_launches(turn, turn_end).into_iter().enumerate() {
-                        self.rows.push(UiRow {
-                            key: (at, usize::MAX - 64 + k.min(60)),
-                            body: Body::Launch(id),
-                            message,
-                            first: false,
-                            last: false,
-                            work: false,
-                            work_tail: false,
-                            thought_phase: None,
-                        });
+                        self.rows.push(UiRow::new(
+                            RowKey::new(at, Slot::Launch(k)),
+                            Body::Launch(id),
+                            Some(message),
+                        ));
                     }
                 }
             }
-            if !self.document
+            if !is_document
                 && !is_prompt
-                && self.source[at].role != "mono-card"
-                && self.source[at].role != monocode_core::transcript::attachments::ROLE
+                && self.source[at].role != RowRole::MonoCard
+                && self.source[at].role != RowRole::Attachments
                 && !reaction
                 && end == turn_end
-                && !(self.mono && self.mono_next_run_continues(turn, turn_end))
+                && !(is_mono && self.mono_next_run_continues(turn, turn_end))
             {
-                self.rows.push(UiRow {
-                    key: (at, usize::MAX - 1),
-                    body: Body::Actions {
-                        turn: if self.mono {
+                self.rows.push(UiRow::new(
+                    RowKey::new(at, Slot::Actions),
+                    Body::Actions {
+                        turn: if is_mono {
                             self.mono_group_start(turn)
                         } else {
                             turn
                         },
                         complete: !self.streaming || end < self.source.len(),
                     },
-                    message,
-                    first: false,
-                    last: false,
-                    work: false,
-                    work_tail: false,
-                    thought_phase: None,
-                });
+                    Some(message),
+                ));
             }
             at = end;
         }
-        self.prepared_parsers.clear();
-        if self.mono && !self.rows.iter().any(|r| matches!(r.body, Body::Pending(_))) {
+        self.indexed.prepared_parsers.clear();
+        if is_mono && !self.rows.iter().any(|r| matches!(r.body, Body::Pending(_))) {
             self.push_pending(self.source.len());
         }
-        if self.mono {
+        if is_mono {
             // An accepted steer stays beside the original user prompt, both
             // while streaming and after the provider's final answer is saved.
             let messages = &self.messages;
             let pending_group = self.mono_pending_joins_live_turn().then(|| {
-                let latest = self
-                    .source
-                    .iter()
-                    .rposition(Row::is_prompt)
-                    .map_or(0, |at| at + 1);
+                let latest = turn_key(&self.source);
                 self.mono_group_start(latest)
             });
             let tail = self.source.len();
             self.rows[display_start..].sort_by_key(|row| {
-                let message = messages.get(row.message);
+                let message = row.owner(messages);
                 let pending = matches!(row.body, Body::Pending(_));
                 let group = message
                     .map(|m| m.turn)
@@ -3873,7 +4022,7 @@ impl TranscriptView {
                     .unwrap_or(tail);
                 (
                     group,
-                    !(pending || message.is_some_and(|m| m.role == "user")),
+                    !(pending || message.is_some_and(|m| m.role == RowRole::User)),
                     row.key,
                 )
             });
@@ -3885,22 +4034,23 @@ impl TranscriptView {
             let mut parked: HashMap<usize, Vec<UiRow>> = HashMap::new();
             let mut ordered = Vec::new();
             for row in self.rows.drain(display_start..) {
-                let answer = self
-                    .fold_targets
-                    .get(&self.messages[row.message].turn)
+                // The saved draft's row belongs to no message.
+                let answer = row
+                    .owner(&self.messages)
+                    .and_then(|message| self.indexed.fold_targets.get(&message.turn))
                     .copied()
                     .flatten();
-                if activity.pinned.contains(&row.key.0)
+                if activity.pinned.contains(&row.key.at)
                     && matches!(row.body, Body::Tool { .. })
-                    && let Some(answer) = answer.filter(|answer| row.key.0 < *answer)
+                    && let Some(answer) = answer.filter(|answer| row.key.at < *answer)
                 {
-                    pinned_answers.insert(row.key.0, answer);
+                    pinned_answers.insert(row.key.at, answer);
                     parked.entry(answer).or_default().push(row);
                 } else {
                     let mut due: Vec<_> = parked
                         .keys()
                         .copied()
-                        .filter(|answer| *answer <= row.key.0)
+                        .filter(|answer| *answer <= row.key.at)
                         .collect();
                     due.sort_unstable();
                     for answer in due {
@@ -3930,16 +4080,18 @@ impl TranscriptView {
         let target = self.rows.split_off(display_start);
         let merged = if self.visible && !cx.reduce_motion() {
             let replaced_work = self
+                .indexed
                 .fold_targets
                 .get(&current_turn)
                 .copied()
                 .flatten()
                 .filter(|_| {
                     !self
+                        .indexed
                         .work_folds
                         .get(&current_turn)
                         .copied()
-                        .unwrap_or(!self.fold_work)
+                        .unwrap_or(!fold_work)
                 })
                 .filter(|_| layout_changed)
                 .map(|answer| current_turn..answer);
@@ -3955,34 +4107,59 @@ impl TranscriptView {
         };
         self.phase_toggle = None;
         self.rows.extend(merged);
-        self.windowed_phases = self
-            .rows
-            .iter()
-            .filter_map(|row| match row.body {
-                Body::Phase { group, active, .. }
-                    if active
-                        || (self.phase_scrolls.contains_key(&group)
-                            && !self
-                                .phases
-                                .get(&group)
-                                .copied()
-                                .unwrap_or(self.phase_opens(active))) =>
-                {
-                    Some(group)
+        let replaced: HashMap<_, _> = old_layouts.iter().map(|(row, _)| (row.key, row)).collect();
+        for row in &mut self.rows[display_start..] {
+            row.stamp = match replaced.get(&row.key) {
+                Some(old) if measurements::same_content(old, row) => old.stamp,
+                _ => {
+                    self.row_stamp += 1;
+                    self.row_stamp
                 }
-                _ => None,
-            })
-            .collect();
+            };
+        }
+        drop(replaced);
+        let mut live_phases = HashSet::new();
+        let mut shown_phases = HashSet::new();
+        let mut shown_turns = HashSet::new();
+        self.indexed.windowed_phases.clear();
+        for row in &self.rows {
+            if let Body::WorkLine { turn, .. } = row.body {
+                shown_turns.insert(turn);
+            }
+            if let Body::Phase { group, active, .. } = row.body {
+                shown_phases.insert(group);
+                if active {
+                    live_phases.insert(group);
+                }
+                if active
+                    || (self.indexed.phase_scrolls.contains_key(&group)
+                        && !self
+                            .indexed
+                            .phases
+                            .get(&group)
+                            .copied()
+                            .unwrap_or(self.phase_opens(active)))
+                {
+                    self.indexed.windowed_phases.insert(group);
+                }
+            }
+        }
+        self.indexed.retain_shown(&shown_phases, &shown_turns);
         // A closing live phase keeps its bounded window for the exit. Once
         // settled, an explicitly opened group returns to virtualized rows.
         let opens_running = self.phase_opens(true);
-        for (&group, scroll) in &mut self.phase_scrolls {
-            let enabled = self.visible && self.rows.iter().any(|row| {
-                matches!(row.body, Body::Phase { group: id, active: true, .. } if id == group)
-            }) && self.phases.get(&group).copied().unwrap_or(opens_running);
+        for (&group, scroll) in &mut self.indexed.phase_scrolls {
+            let enabled = self.visible
+                && live_phases.contains(&group)
+                && self
+                    .indexed
+                    .phases
+                    .get(&group)
+                    .copied()
+                    .unwrap_or(opens_running);
             scroll.enable(enabled);
         }
-        self.index_messages();
+        self.index_messages_from(message_ix, display_start);
         // Preserve surviving indices and scroll offsets while the tail reflows.
         let common = old_count.min(self.rows.len());
         self.measurements.rows_changed();
@@ -4000,7 +4177,7 @@ impl TranscriptView {
         }
         self.list
             .remeasure_items(self.footer_ix()..self.footer_ix() + 1);
-        if self.mono && display_start > 0 {
+        if is_mono && display_start > 0 {
             // A new message can stack the one before it, changing its spacing.
             self.list
                 .remeasure_items(display_start.saturating_sub(8)..display_start.min(common));
@@ -4023,8 +4200,7 @@ impl TranscriptView {
                 // turn, on the nearest surviving row at or above it, else the
                 // first below, rather than on whatever now holds the old
                 // index or the index GPUI's splice moved the scroll to.
-                let in_turn =
-                    |r: &UiRow| self.messages.get(r.message).is_some_and(|m| m.turn == turn);
+                let in_turn = |r: &UiRow| r.owner(&self.messages).is_some_and(|m| m.turn == turn);
                 let item_ix = self
                     .rows
                     .iter()
@@ -4045,7 +4221,8 @@ impl TranscriptView {
             .streaming
             .then(|| self.source.iter().rposition(|row| row.first))
             .flatten();
-        self.reveals
+        self.indexed
+            .reveals
             .retain(|at, reveal| Some(*at) == latest || reveal.active(now));
     }
     fn prepare_reveal(
@@ -4057,7 +4234,7 @@ impl TranscriptView {
         now: Instant,
         reduced: bool,
     ) {
-        if !self.reveals.contains_key(&at)
+        if !self.indexed.reveals.contains_key(&at)
             && !(self.visible
                 && self.smooth_reveal
                 && !reduced
@@ -4068,7 +4245,7 @@ impl TranscriptView {
         {
             return;
         }
-        let paced = self.reveals.entry(at).or_insert_with(|| {
+        let paced = self.indexed.reveals.entry(at).or_insert_with(|| {
             PacedText::new(
                 text,
                 self.visible
@@ -4082,7 +4259,7 @@ impl TranscriptView {
         });
         paced.update(text, now);
         if !self.visible || !self.smooth_reveal || reduced {
-            paced.settle(now);
+            paced.settle();
         }
         paced.step(now, self.streaming && end == self.source.len());
     }
@@ -4093,19 +4270,35 @@ impl TranscriptView {
         if answer < self.live_start || !self.visible || !self.smooth_reveal {
             return true;
         }
-        self.reveals
+        self.indexed
+            .reveals
             .get(&answer)
             .is_none_or(|r| !r.text().trim().is_empty())
     }
     fn index_messages(&mut self) {
+        self.index_messages_from(0, 0);
+    }
+    /// Point each message at its first row, or at the next message's when it
+    /// shows none, after the rows from `rows_from` on were replaced by those
+    /// of the messages from `messages_from` on. Messages whose rows all come
+    /// before `rows_from` keep their place and are not visited.
+    fn index_messages_from(&mut self, messages_from: usize, rows_from: usize) {
         let mut first = HashMap::new();
-        for (ix, row) in self.rows.iter().enumerate() {
-            first.entry(row.message).or_insert(ix);
+        let mut lowest = messages_from;
+        for (ix, row) in self.rows.iter().enumerate().skip(rows_from) {
+            let Some(message) = row.message else {
+                continue;
+            };
+            first.entry(message).or_insert(ix);
+            // A reordered run can sit below rows of a later message.
+            lowest = lowest.min(message);
         }
         let mut next = self.rows.len();
         for (ix, message) in self.messages.iter_mut().enumerate().rev() {
             if let Some(at) = first.get(&ix) {
                 next = *at;
+            } else if ix < lowest && message.display_start < rows_from {
+                break;
             }
             message.display_start = next;
         }
@@ -4126,8 +4319,8 @@ impl TranscriptView {
             .map(|(index, message)| (message.start, index))
             .collect();
         old.retain_mut(|row| {
-            if let Some(&message) = owners.get(&row.key.0) {
-                row.message = message;
+            if let Some(&message) = owners.get(&row.key.at) {
+                row.message = Some(message);
                 true
             } else {
                 self.motions.remove(&row.key);
@@ -4140,11 +4333,11 @@ impl TranscriptView {
         }
         let order = |row: &UiRow| {
             if matches!(row.body, Body::Tool { .. })
-                && let Some(&answer) = pinned_answers.get(&row.key.0)
+                && let Some(&answer) = pinned_answers.get(&row.key.at)
             {
-                (answer, 0, row.key.0, row.key.1)
+                (answer, 0, row.key.at, row.key.slot)
             } else {
-                (row.key.0, 1, row.key.0, row.key.1)
+                (row.key.at, 1, row.key.at, row.key.slot)
             }
         };
         // Source keys stay stable when runs are lifted below the work. The
@@ -4156,12 +4349,14 @@ impl TranscriptView {
         let mut merged = Vec::new();
         let mut cursor = 0;
         let source = &self.source;
-        let windowed = &self.windowed_phases;
-        let keep_old = |row: &UiRow, motions: &mut HashMap<_, Motion>| -> bool {
-            // "Show less" hides the rest of a message at once, as in React.
+        let windowed = &self.indexed.windowed_phases;
+        let keep_old = |row: &UiRow, motions: &mut HashMap<_, DisclosureMotion>| -> bool {
+            // "Show less" hides the rest of a message at once.
             if matches!(row.body, Body::Plain(_))
-                && wanted.contains(&(row.key.0, 16))
-                && source.get(row.key.0).is_some_and(|r| r.role == "user")
+                && wanted.contains(&RowKey::prose(row.key.at, 0))
+                && source
+                    .get(row.key.at)
+                    .is_some_and(|r| r.role == RowRole::User)
             {
                 return false;
             }
@@ -4178,13 +4373,13 @@ impl TranscriptView {
             if wanted.contains(&row.key) {
                 return false;
             }
-            // React replaces the live prose/work block when its answer moves
-            // on. Keeping both blocks in layout for an exit animation can
-            // temporarily overflow an otherwise short anchored turn.
-            // Explicit disclosure toggles still animate in place.
+            // The live prose/work block is replaced when its answer moves on.
+            // Keeping both blocks in layout for an exit animation can
+            // temporarily overflow an otherwise short anchored turn. Explicit
+            // disclosure toggles still animate in place.
             if replaced_work
                 .as_ref()
-                .is_some_and(|range| range.contains(&row.key.0))
+                .is_some_and(|range| range.contains(&row.key.at))
             {
                 motions.remove(&row.key);
                 return false;
@@ -4194,9 +4389,9 @@ impl TranscriptView {
                     .phase_group()
                     .filter(|g| Some(*g) == phase_toggle || windowed.contains(g))
                 {
-                    Motion::phase(group, false, now)
+                    DisclosureMotion::phase(group, false, now)
                 } else {
-                    Motion::new(false, false, now)
+                    DisclosureMotion::new(false, false, now)
                 }
             });
             if motion.opening {
@@ -4228,36 +4423,44 @@ impl TranscriptView {
                 }
             } else {
                 let unseen = if matches!(row.body, Body::Tool { .. }) {
-                    self.seen_steps.insert(row.key.0)
+                    self.indexed.seen_steps.insert(row.key.at)
                 } else {
                     false
                 };
                 let phase = row.phase_group().filter(|g| Some(*g) == phase_toggle);
                 let step = phase.is_none()
                     && self.streaming
-                    && row.key.0 >= self.live_start
+                    && row.key.at >= self.live_start
                     && unseen
                     && !row.work;
                 if step
                     || matches!(row.body, Body::Tool { .. } | Body::Reasoning)
-                    || self.expanded.contains(&row.key.0)
+                    || self.indexed.expanded.contains(&row.key.at)
                     || row.work
                 {
                     let mut motion = phase.map_or_else(
-                        || Motion::new(true, step, now),
-                        |group| Motion::phase(group, true, now),
+                        || DisclosureMotion::new(true, step, now),
+                        |group| DisclosureMotion::phase(group, true, now),
                     );
                     if step {
                         let group = match row.body {
-                            Body::Tool { group, .. } => group.unwrap_or(row.key.0),
-                            _ => row.key.0,
+                            Body::Tool { group, .. } => group.unwrap_or(row.key.at),
+                            _ => row.key.at,
                         };
-                        let start = self.step_queue.get(&group).copied().unwrap_or(now).max(now);
+                        let start = self
+                            .indexed
+                            .step_queue
+                            .get(&group)
+                            .copied()
+                            .unwrap_or(now)
+                            .max(now);
                         let wait = start.duration_since(now).as_secs_f32();
                         let pace = (0.48 * ((2. - wait) / (2. - 0.96)).min(1.)).max(0.16);
                         motion.start = start;
                         motion.duration = std::time::Duration::from_secs_f32(pace);
-                        self.step_queue.insert(group, start + motion.duration);
+                        self.indexed
+                            .step_queue
+                            .insert(group, start + motion.duration);
                     }
                     self.motions.insert(row.key, motion);
                 }
@@ -4280,9 +4483,10 @@ impl TranscriptView {
             || !self.motions.is_empty()
             || self.agent_panels.animating()
             || self
-                .prompt_rise
+                .mode
+                .chat()
+                .and_then(|chat| chat.prompt_rise)
                 .is_some_and(|(_, born)| born.elapsed().as_secs_f32() < 0.88)
-            || self.burst.is_some_and(|burst| burst.active(now))
             || self.chat_animating();
         if smooth {
             self.frame_scheduled = true;
@@ -4293,7 +4497,7 @@ impl TranscriptView {
             // frames reuse the parsed blocks, prepared text and measured rows.
             self.frame_scheduled = true;
             let view = cx.entity().downgrade();
-            crate::pulse::request_frame(crate::pulse::Rate::Smooth, window, cx, move |cx| {
+            crate::pulse::request_frame(crate::pulse::Rate::Smooth, cx, move |cx| {
                 let _ = view.update(cx, |this, cx| this.animate_frame(cx));
             });
         }
@@ -4306,21 +4510,13 @@ impl TranscriptView {
         if !self.visible {
             return;
         }
-        let mut changed_phases = HashSet::new();
         // Revealing words keeps every size but the revealed rows', which
         // measure again by their content; anything else here resizes rows.
         let mut resized = self.agent_panels.animating() || !self.motions.is_empty();
-        for start in self.agent_panels.animate() {
-            for (ix, row) in self.rows.iter().enumerate() {
-                if row.key.0 == start {
-                    self.list.remeasure_items(ix..ix + 1);
-                    changed_phases.extend(row.phase_group());
-                }
-            }
-        }
+        let panels: HashSet<usize> = self.agent_panels.animate().into_iter().collect();
         let now = Instant::now();
         let mut changed = None;
-        for (&at, reveal) in &mut self.reveals {
+        for (&at, reveal) in &mut self.indexed.reveals {
             if reveal.step(now, self.streaming) {
                 changed = Some(changed.map_or(at, |old: usize| old.min(at)));
             }
@@ -4328,55 +4524,30 @@ impl TranscriptView {
         if let Some(start) = changed {
             self.rebuild_rows(start, cx);
         }
-        let mut removed = Vec::new();
-        let offset = self.list.logical_scroll_top();
-        let anchor = (!self.list.is_following_tail())
-            .then(|| self.rows.get(offset.item_ix).map(|r| r.key))
-            .flatten();
-        for (ix, row) in self.rows.iter().enumerate() {
-            if let Some(motion) = self.motions.get(&row.key) {
-                changed_phases.extend(row.phase_group());
-                if motion.finished(now) && !motion.opening {
-                    removed.push(ix);
-                } else {
-                    self.list.remeasure_items(ix..ix + 1);
-                }
-            }
-        }
-        for (ix, row) in self.rows.iter().enumerate() {
-            if matches!(row.body, Body::Phase { group, .. } if changed_phases.contains(&group) && self.windowed_phase(group))
-            {
-                self.list.remeasure_items(ix..ix + 1);
-            }
-        }
-        for ix in removed.into_iter().rev() {
-            self.rows.remove(ix);
-            self.list.splice(ix..ix + 1, 0);
-        }
-        if let Some(key) = anchor
-            && let Some(item_ix) = self.rows.iter().position(|r| r.key == key)
-            && item_ix != offset.item_ix
-        {
-            self.list.scroll_to(ListOffset {
-                item_ix,
-                offset_in_item: offset.offset_in_item,
-            });
+        // Only rows that move, and the panels and phase windows that hold
+        // them, measure again; a frame that animates none reads no rows.
+        if !panels.is_empty() || !self.motions.is_empty() {
+            self.remeasure_moving_rows(&panels, now);
         }
         self.motions.retain(|_, motion| !motion.finished(now));
-        self.burst = self.burst.filter(|burst| burst.active(now));
-        self.entrances
+        if let Some(chat) = self.mode.chat_mut() {
+            chat.burst = chat.burst.filter(|burst| burst.active(now));
+        }
+        self.indexed
+            .entrances
             .retain(|_, born| now.duration_since(*born).as_secs_f32() < 0.4);
-        self.pending_entrances
-            .retain(|_, born| now.duration_since(*born).as_secs_f32() < 0.4);
+        if let Some(mono) = self.mode.mono_mut() {
+            mono.pending_entrances
+                .retain(|_, born| now.duration_since(*born).as_secs_f32() < 0.4);
+        }
         self.prune_reveals(now);
-        for (_, born) in self.reactions.values_mut() {
+        for (_, born) in self.indexed.reactions.values_mut() {
             if born.is_some_and(|b| now.duration_since(b).as_secs_f32() >= 0.4) {
                 *born = None;
             }
         }
         self.list
             .remeasure_items(self.footer_ix()..self.footer_ix() + 1);
-        self.index_messages();
         resized |= self.agent_panels.animating() || !self.motions.is_empty();
         if resized {
             cx.notify();
@@ -4384,69 +4555,78 @@ impl TranscriptView {
             cx.notify_paint();
         }
     }
-    fn highlight(&mut self, fence: &Arc<Fence>, cx: &mut Context<Self>) {
-        if self.highlights.contains_key(&fence.key) || self.highlighting.contains(&fence.key) {
-            return;
+    /// Measure again the rows of the agent `panels` that stepped and every
+    /// row in motion, and drop the rows whose exit has finished.
+    fn remeasure_moving_rows(&mut self, panels: &HashSet<usize>, now: Instant) {
+        #[cfg(test)]
+        {
+            self.row_scans += 1;
         }
-        // Replace an obsolete queued version of a growing fence before it starts.
-        self.highlight_queue.retain(|queued| {
-            let obsolete =
-                fence.language == queued.language && fence.code.starts_with(queued.code.as_ref());
-            if obsolete {
-                self.highlighting.remove(&queued.key);
+        let mut changed_phases = HashSet::new();
+        let mut removed = Vec::new();
+        for (ix, row) in self.rows.iter().enumerate() {
+            let mut remeasure = panels.contains(&row.key.at);
+            if let Some(motion) = self.motions.get(&row.key) {
+                if motion.finished(now) && !motion.opening {
+                    removed.push(ix);
+                } else {
+                    remeasure = true;
+                }
+            } else if !remeasure {
+                continue;
             }
-            !obsolete
-        });
-        if self.highlight_queue.len() >= 8 {
+            changed_phases.extend(row.phase_group());
+            if remeasure {
+                self.list.remeasure_items(ix..ix + 1);
+            }
+        }
+        if changed_phases
+            .iter()
+            .any(|&group| self.windowed_phase(group))
+        {
+            #[cfg(test)]
+            {
+                self.row_scans += 1;
+            }
+            for (ix, row) in self.rows.iter().enumerate() {
+                if matches!(row.body, Body::Phase { group, .. } if changed_phases.contains(&group) && self.windowed_phase(group))
+                {
+                    self.list.remeasure_items(ix..ix + 1);
+                }
+            }
+        }
+        if removed.is_empty() {
             return;
         }
-        self.highlighting.insert(fence.key);
-        self.highlight_queue.push_back(fence.clone());
-        self.pump_highlights(cx);
+        let offset = self.list.logical_scroll_top();
+        let anchored = !self.list.is_following_tail() && offset.item_ix < self.rows.len();
+        for &ix in removed.iter().rev() {
+            self.rows.remove(ix);
+            self.list.splice(ix..ix + 1, 0);
+        }
+        // The row being read keeps its place as rows above it leave.
+        let above = removed.partition_point(|&ix| ix < offset.item_ix);
+        if anchored && above > 0 && removed.get(above) != Some(&offset.item_ix) {
+            self.list.scroll_to(ListOffset {
+                item_ix: offset.item_ix - above,
+                offset_in_item: offset.offset_in_item,
+            });
+        }
+        self.index_messages();
     }
     fn pump_highlights(&mut self, cx: &mut Context<Self>) {
-        if self.highlight_active {
-            return;
-        }
-        let Some(fence) = self.highlight_queue.pop_front() else {
+        let Some(fence) = self.fence_highlights.start() else {
             return;
         };
-        self.highlight_active = true;
         let epoch = self.highlight_epoch;
-        let key = fence.key;
-        let bytes = fence.code.len();
-        let code = fence.code.to_string();
-        let language = fence.language.clone();
-        let task = cx.background_executor().spawn(async move {
-            crate::syntax::highlight(HighlightRequest {
-                source: &code,
-                path: None,
-                fence_tag: Some(&language),
-            })
-            .ok()
-            .map(Arc::new)
-        });
+        let task = markdown::highlight_task(cx, &fence);
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
                 if this.highlight_epoch != epoch {
                     return;
                 }
-                this.highlighting.remove(&key);
-                this.highlight_active = false;
-                let bytes = if result.is_some() { bytes } else { 0 };
-                while this.highlight_order.len() >= 100 || this.highlight_bytes + bytes > 500_000 {
-                    let Some((key, bytes)) = this.highlight_order.pop_front() else {
-                        break;
-                    };
-                    this.highlights.remove(&key);
-                    this.highlight_bytes -= bytes;
-                }
-                // Oversized fences stay readable without retaining their tokens.
-                this.highlight_order.push_back((key, bytes.min(500_000)));
-                this.highlight_bytes += bytes.min(500_000);
-                this.highlights
-                    .insert(key, if bytes <= 500_000 { result } else { None });
+                this.fence_highlights.finish(result);
                 this.pump_highlights(cx);
                 cx.notify();
             });
@@ -4458,163 +4638,63 @@ impl TranscriptView {
         fence: Arc<Fence>,
         lines: std::ops::Range<usize>,
         ix: usize,
+        prepared: Option<&markdown::PreparedRow>,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        self.highlight(&fence, cx);
-        let first = lines.start == 0;
-        let last = lines.end == fence.lines.len();
-        let key = fence.key;
+        let row_key = self.rows[ix].key;
+        let chunk = lines.start / markdown::PART_LINES;
+        let fence_id = row_key.block_start(chunk);
+        if !self.measuring {
+            self.fence_highlights.want(fence_id, &fence);
+            self.pump_highlights(cx);
+        }
         let code = fence.code.clone();
-        let copied = self.copied == Some(key);
+        let copied = self.copied.is_shown(&Copied::Fence(row_key));
         let file_link = fence.path.as_ref().map(|raw| {
-            let (path, location) = crate::file_editor::file_location(
+            markdown::file_target(
                 raw,
                 self.file_link_base.as_deref().unwrap_or(""),
-            );
-            let (line, column) = location.unwrap_or((fence.start_line, 1));
-            format!("{path}:{line}:{column}")
-        });
-        div()
-            .relative()
-            .w_full()
-            .min_w_0()
-            .overflow_hidden()
-            .rounded_t(px(if first { 10. } else { 0. }))
-            .rounded_b(px(if last { 10. } else { 0. }))
-            .border_x_1()
-            .when(first, |d| d.border_t_1())
-            .when(last, |d| d.border_b_1())
-            .border_color(content(0.1))
-            .bg(content(0.06))
-            .when(first, |d| {
-                d.child(
-                    div()
-                        .when(!fence.label.is_empty(), |d| d.min_h(px(36.)))
-                        .when(fence.label.is_empty(), |d| {
-                            d.absolute().top(px(6.)).right(px(6.))
-                        })
-                        .px(px(10.))
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .text_size(px(12.))
-                        .text_color(content(0.65))
-                        .when(!fence.label.is_empty(), |d| {
-                            let extension = match fence.language.as_str() {
-                                "rust" => "rs",
-                                "javascript" => "js",
-                                "typescript" => "ts",
-                                "python" => "py",
-                                "bash" | "shell" => "sh",
-                                "markdown" => "md",
-                                other => other,
-                            };
-                            let file = if fence.label.contains('.') {
-                                fence.label.clone()
-                            } else {
-                                format!("code.{extension}")
-                            };
-                            d.child(crate::activity::file_icon(&file, 16.))
-                        })
-                        .child(
-                            div()
-                                .id(("code-file-link", ix))
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .when_some(file_link, |d, path| {
-                                    let menu_path = path.clone();
-                                    d.role(Role::Link)
-                                        .cursor_pointer()
-                                        .hover(|s| s.text_color(rgb(0x7dd3fc)))
-                                        .on_click(move |event, window, cx| {
-                                            if event.click_count() == 1 {
-                                                window.dispatch_action(
-                                                    Box::new(crate::file_editor::OpenPath(
-                                                        path.clone(),
-                                                    )),
-                                                    cx,
-                                                );
-                                            }
-                                        })
-                                        .on_mouse_down(
-                                            gpui::MouseButton::Right,
-                                            move |event, window, cx| {
-                                                markdown::link_menu(
-                                                    &menu_path,
-                                                    event.position,
-                                                    window,
-                                                    cx,
-                                                );
-                                                cx.stop_propagation();
-                                            },
-                                        )
-                                })
-                                .child(fence.label.clone()),
-                        )
-                        .child(
-                            icon_button(
-                                "copy-code",
-                                if copied { "Copied" } else { "Copy code" },
-                                if copied { "check" } else { "copy" },
-                            )
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        code.strip_suffix("\r\n")
-                                            .or_else(|| code.strip_suffix('\n'))
-                                            .unwrap_or(&code)
-                                            .to_owned(),
-                                    ));
-                                    this.copied = Some(key);
-                                    cx.notify();
-                                    cx.spawn(async move |this, cx| {
-                                        cx.background_executor()
-                                            .timer(std::time::Duration::from_millis(1500))
-                                            .await;
-                                        let _ = this.update(cx, |this, cx| {
-                                            if this.copied == Some(key) {
-                                                this.copied = None;
-                                                cx.notify();
-                                            }
-                                        });
-                                    })
-                                    .detach();
-                                },
-                            )),
-                        ),
-                )
-            })
-            .child(
-                div()
-                    .id(("code-scroll", ix))
-                    .overflow_x_scroll()
-                    .w_full()
-                    .py(px(10.))
-                    .pr_2()
-                    .when(first && !fence.label.is_empty(), |d| {
-                        d.border_t_1().border_color(content(0.1))
-                    })
-                    .child(markdown::code_lines_selected(
-                        &fence,
-                        lines,
-                        self.highlights.get(&key).and_then(|v| v.as_deref()),
-                        self.search_match.as_ref().map_or("", |(_, q)| q.as_str()),
-                        self.search_match
-                            .as_ref()
-                            .is_some_and(|(start, _)| *start == self.rows[ix].key.0),
-                        self.text_selection(
-                            self.rows[ix].key,
-                            self.messages[self.rows[ix].message].start,
-                            self.messages[self.rows[ix].message].role == "assistant",
-                            cx,
-                        ),
-                    )),
+                Some(fence.start_line),
             )
-            .into_any_element()
+        });
+        let message = self.rows[ix]
+            .owner(&self.messages)
+            .expect("code rows belong to a message");
+        let (message_start, assistant) = (message.start, message.role == RowRole::Assistant);
+        let selection = self
+            .text_selection(row_key, message_start, assistant, cx)
+            .map(|selection| {
+                selection.with_text(prepared.map_or_else(
+                    || markdown::code_text(&fence, lines.clone()).into(),
+                    |prepared| prepared.selection.clone(),
+                ))
+            });
+        let on_copy = cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(markdown::copyable(&code)));
+            this.copied.flash(
+                Copied::Fence(row_key),
+                CODE_COPIED,
+                |this| &mut this.copied,
+                cx,
+            );
+        });
+        markdown::code_card(markdown::CodeCard {
+            id: ix,
+            fence: &fence,
+            lines,
+            highlighted: self.fence_highlights.get(fence_id, &fence),
+            search: self.markdown_cache.search_for(row_key.at),
+            selection,
+            scroll: prepared.and_then(|p| p.scroll.as_ref()),
+            file_link,
+            copied,
+            on_copy: Box::new(on_copy),
+        })
     }
     fn row(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
-        self.rendered += 1;
+        if !self.measuring {
+            self.rendered += 1;
+        }
         if let Some(group) = self.rows[ix].phase_group()
             && self.windowed_phase(group)
         {
@@ -4678,8 +4758,27 @@ impl TranscriptView {
         }
         self.row_body(ix, true, window, cx)
     }
+    /// The mark tile of a phase or work header.
+    /// A row measured without being shown gets one that is dropped again.
+    fn tile(
+        tiles: &mut HashMap<usize, Entity<crate::phase_tile::PhaseTile>>,
+        measuring: bool,
+        key: usize,
+        cx: &mut Context<Self>,
+    ) -> Entity<crate::phase_tile::PhaseTile> {
+        if measuring {
+            return tiles
+                .get(&key)
+                .cloned()
+                .unwrap_or_else(|| cx.new(|_| crate::phase_tile::PhaseTile::new()));
+        }
+        tiles
+            .entry(key)
+            .or_insert_with(|| cx.new(|_| crate::phase_tile::PhaseTile::new()))
+            .clone()
+    }
     fn windowed_phase(&self, group: usize) -> bool {
-        self.windowed_phases.contains(&group)
+        self.indexed.windowed_phases.contains(&group)
     }
     fn phase_window(
         &mut self,
@@ -4691,6 +4790,7 @@ impl TranscriptView {
     ) -> gpui::AnyElement {
         let header = self.row_body(ix, true, window, cx);
         let open = self
+            .indexed
             .phases
             .get(&group)
             .copied()
@@ -4711,9 +4811,15 @@ impl TranscriptView {
         for i in indices {
             steps = steps.child(self.row_body(i, true, window, cx));
         }
+        let mut unshown = live_phase::LiveScroll::default();
+        let scroll = if self.measuring {
+            &mut unshown
+        } else {
+            self.indexed.phase_scrolls.entry(group).or_default()
+        };
         let body = live_phase::live_phase(
             steps.into_any_element(),
-            self.phase_scrolls.entry(group).or_default(),
+            scroll,
             live_phase::max_height(window),
             active && open && self.visible,
             cx,
@@ -4739,10 +4845,15 @@ impl TranscriptView {
         self.messages
             .get(message + 1..)?
             .iter()
-            .find(|m| m.role == "user")
+            .find(|m| m.role == RowRole::User)
             .and_then(|m| self.source.get(m.start))
             .map(|row| row.text.clone())
-            .or_else(|| self.pending.first().map(|p| p.text.to_string()))
+            .or_else(|| {
+                self.mode
+                    .mono()
+                    .and_then(|mono| mono.pending.first())
+                    .map(|p| p.text.to_string())
+            })
     }
     fn row_body(
         &mut self,
@@ -4753,12 +4864,17 @@ impl TranscriptView {
     ) -> gpui::AnyElement {
         let row = self.rows[ix].clone();
         let prompt_width = self.split_prompt_width(ix, window);
-        let message = &self.messages[row.message];
-        let user = message.role == "user";
-        let stacked = user && self.mono && self.stacks_on_next(message.start);
+        let Some(message) = row.owner(&self.messages) else {
+            return div().into_any_element();
+        };
+        let is_mono = self.mode.is_mono();
+        let fold_work = self.fold_work;
+        let chat_layout = self.mode.is_chat_layout();
+        let user = message.role == RowRole::User;
+        let stacked = user && is_mono && self.stacks_on_next(message.start);
         let message_turn = message.turn;
-        let error = message.role == "error";
-        let reasoning = message.role == "reasoning";
+        let error = message.role == RowRole::Error;
+        let reasoning = message.role == RowRole::Reasoning;
         let message_start = message.start;
         let first = row.first;
         let last = row.last;
@@ -4766,13 +4882,15 @@ impl TranscriptView {
         // is leaving. Its padding must not change when those rows are removed.
         let after_receipt = message.under_line
             || (ix > 0 && matches!(self.rows[ix - 1].body, Body::WorkLine { .. }));
-        let first_prose = row.key.1 == 16;
+        let first_prose = row.key.is_first_prose();
         let nested_phase = row.in_phase();
         let thought_header = matches!(row.body, Body::Reasoning);
         let attachments = message.attachments.clone();
         // A Mono's chat shows sent images above the bubble, like photos in a
         // messaging app; only other files stay inside it.
-        let (photos, bubble_files) = if user && first && self.mono {
+        let (photos, bubble_files) = if !(user && first) {
+            (Vec::new(), Vec::new())
+        } else if is_mono {
             attachments::split_photos(&attachments)
         } else {
             (Vec::new(), attachments.to_vec())
@@ -4795,12 +4913,12 @@ impl TranscriptView {
             Body::RemotePlan(plan) => self.remote_plan_card(&plan, cx),
             Body::Visual(document) => self.visual_row(message_start, document, cx),
             Body::Interjection(ref note) => {
-                let open = self.expanded.contains(&message_start);
+                let open = self.indexed.expanded.contains(&message_start);
                 let long = note.text.lines().count() > 4 || note.text.len() > 300;
                 let severity = note.severity.as_deref();
                 let color = match severity {
-                    Some("blocker") => rgb(0xf87171).into(),
-                    Some("concern") => rgb(0xfbbf24).into(),
+                    Some("blocker") => rgb(crate::ui::DANGER).into(),
+                    Some("concern") => rgb(crate::ui::WARNING).into(),
                     _ => content(0.55),
                 };
                 div()
@@ -4869,26 +4987,33 @@ impl TranscriptView {
                     .into_any_element()
             }
             Body::MonoCard(ref value) => {
-                let chosen = self.reply_after(row.message);
-                crate::monos::cards::render(value, chosen.as_deref(), cx)
+                let chosen = row.message.and_then(|message| self.reply_after(message));
+                match self.mode.mono().map(|mono| mono.cards) {
+                    Some(cards) => (cards.card)(value, chosen.as_deref(), cx),
+                    None => div().into_any_element(),
+                }
             }
             Body::MonoDivider => mono_divider::render(),
             Body::Pending(_) | Body::Launch(_) | Body::SavedDraft => div().into_any_element(),
             Body::Actions { turn, complete } => {
                 // Tighten only a visible Mono reply followed by a user bubble;
                 // stacked user messages keep their existing spacing.
-                let before_user = self.mono
+                let before_user = is_mono
                     && ix > 0
                     && matches!(self.rows[ix - 1].body, Body::Markdown(_))
-                    && self.messages[self.rows[ix - 1].message].role == "assistant"
+                    && self.rows[ix - 1]
+                        .owner(&self.messages)
+                        .is_some_and(|message| message.role == RowRole::Assistant)
                     && self.rows.get(ix + 1).is_some_and(|next| {
                         matches!(next.body, Body::Pending(_))
                             || (matches!(next.body, Body::Plain(_))
-                                && self.messages[next.message].role == "user")
+                                && next
+                                    .owner(&self.messages)
+                                    .is_some_and(|message| message.role == RowRole::User))
                     });
                 self.response_actions(turn, complete, before_user, cx)
             }
-            Body::WorkLine { turn, .. } if self.mono => self.mono_turn_header(turn, cx),
+            Body::WorkLine { turn, .. } if is_mono => self.mono_turn_header(turn, cx),
             Body::WorkLine { turn, expandable } => {
                 let live = self.streaming
                     && message_start >= self.live_start
@@ -4896,7 +5021,7 @@ impl TranscriptView {
                 let elapsed = if live {
                     self.started.map(|at| at.elapsed())
                 } else {
-                    self.elapsed.get(&turn).copied().or_else(|| {
+                    self.indexed.elapsed.get(&turn).copied().or_else(|| {
                         self.turns
                             .get(&turn)
                             .filter(|info| info.has_duration())
@@ -4915,10 +5040,11 @@ impl TranscriptView {
                     live,
                 );
                 let open = self
+                    .indexed
                     .work_folds
                     .get(&turn)
                     .copied()
-                    .unwrap_or(!self.fold_work);
+                    .unwrap_or(!fold_work);
                 let label = if expandable {
                     if open {
                         "Hide the work".into()
@@ -4936,11 +5062,7 @@ impl TranscriptView {
                     .unwrap_or(self.provider.as_str())
                     .to_owned()
                     .into();
-                let work_tile = self
-                    .work_tiles
-                    .entry(turn)
-                    .or_insert_with(|| cx.new(|_| crate::phase_tile::PhaseTile::new(turn)))
-                    .clone();
+                let work_tile = Self::tile(&mut self.indexed.work_tiles, self.measuring, turn, cx);
                 // Only a fold that opens shows the chevron; a header that just
                 // labels unfolded work keeps the logo.
                 work_tile.update(cx, |tile, cx| {
@@ -4986,19 +5108,29 @@ impl TranscriptView {
                         })
                     })
                     .child(div().min_w_0().flex_1().truncate().child(
-                        if live && !cx.reduce_motion() {
-                            crate::activity::shimmer(
-                                title,
-                                self.started.map_or(0., |s| s.elapsed().as_secs_f32()),
-                            )
-                        } else {
-                            div().child(title).into_any_element()
+                        match self.started.filter(|_| live) {
+                            // The clock and the sweep repaint only the title.
+                            Some(started) => {
+                                let model = model.map(str::to_owned);
+                                crate::ui::live::ticking_title(
+                                    started,
+                                    !cx.reduce_motion(),
+                                    move |elapsed| {
+                                        work_title(
+                                            model.as_deref(),
+                                            Some(elapsed.as_millis() as u64),
+                                            true,
+                                        )
+                                    },
+                                )
+                            }
+                            None => div().child(title).into_any_element(),
                         },
                     ))
                     .when(expandable, |d| d.hover(|s| s.text_color(content(0.8))))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if expandable {
-                            this.work_folds.insert(turn, !open);
+                            this.indexed.work_folds.insert(turn, !open);
                             this.list.pause_following_tail();
                             this.rebuild(turn, cx);
                         }
@@ -5008,10 +5140,11 @@ impl TranscriptView {
             Body::Phase {
                 title,
                 group,
-                icon: glyph,
+                kind,
                 active,
             } => {
                 let open = self
+                    .indexed
                     .phases
                     .get(&group)
                     .copied()
@@ -5021,16 +5154,13 @@ impl TranscriptView {
                     .values()
                     .find(|m| m.group == Some(group))
                     .map_or(if open { 1. } else { 0. }, |m| m.rotation(self.frame_now));
-                let phase_tile = self
-                    .phase_tiles
-                    .entry(group)
-                    .or_insert_with(|| cx.new(|_| crate::phase_tile::PhaseTile::new(group)))
-                    .clone();
+                let phase_tile =
+                    Self::tile(&mut self.indexed.phase_tiles, self.measuring, group, cx);
                 let spinning = active && !cx.reduce_motion();
                 // A running phase keeps its spinner unless pointed at.
                 phase_tile.update(cx, |tile, cx| {
                     tile.set(
-                        crate::phase_tile::Mark::Work(glyph),
+                        crate::phase_tile::Mark::Work(kind),
                         spinning,
                         open && !active,
                         rotation,
@@ -5065,9 +5195,9 @@ impl TranscriptView {
                     )
                     .child(div().min_w_0().flex_1().truncate().child(
                         if active && !cx.reduce_motion() {
-                            crate::activity::shimmer(
+                            crate::ui::live::shimmer(
                                 title,
-                                self.started.map_or(0., |s| s.elapsed().as_secs_f32()),
+                                self.started.unwrap_or_else(Instant::now),
                             )
                         } else {
                             div().child(title).into_any_element()
@@ -5095,15 +5225,16 @@ impl TranscriptView {
                 // a second step joins it. It keeps spinning after it settles,
                 // until whatever comes next arrives, so the hand-off to the
                 // group header never drops the loader.
-                let tiled = group.is_none() && !call.is_milestone() && call.panel().is_none();
-                let loading =
-                    tiled && (call.state == ToolState::Running || live) && !cx.reduce_motion();
+                let tiled = group.is_none() && !call.is_milestone() && call.panel_kind().is_none();
+                let loading = tiled
+                    && (self.running_live(call.as_ref(), message_start) || live)
+                    && !cx.reduce_motion();
                 div()
                     .relative()
                     .w_full()
                     .when(group.is_some(), |d| {
                         d.pl(px(crate::activity::TILE_RAIL_INDENT))
-                            .child(crate::activity::tile_rail(tail))
+                            .child(crate::activity::tile_rail_branch(tail, true))
                     })
                     // A lone step leads with a tile like a group's, coloured by
                     // the kind of work; while it runs, its spinner sits there.
@@ -5113,15 +5244,10 @@ impl TranscriptView {
                             crate::tab_tile::mark_tile(
                                 &tile,
                                 crate::tab_tile::Face::Neutral,
-                                crate::session_mark::spinner(
-                                    ("tool-loader", message_start),
-                                    crate::pulse::Rate::Half,
-                                ),
+                                crate::ui::live::spinner(crate::pulse::Rate::Half),
                             )
                         } else {
-                            let glyph =
-                                crate::activity::summary(std::slice::from_ref(&*call), false).1;
-                            let (face, mark, _) = crate::tab_tile::activity_face(glyph);
+                            let (face, mark, _) = crate::tab_tile::activity_face(call.kind());
                             crate::tab_tile::mark_tile(&tile, face, mark)
                         };
                         d.flex().items_start().gap(px(8.)).child(
@@ -5138,24 +5264,19 @@ impl TranscriptView {
                         div()
                             .when(tiled, |d| d.min_w_0().flex_1())
                             .opacity(step_opacity)
-                            .child(self.tool(*call, message_start, tiled, cx)),
+                            .child(self.tool(&call, message_start, None, None, tiled, cx)),
                     )
                     .into_any_element()
             }
             Body::Reasoning => {
-                let summary = self.messages[row.message]
-                    .parser
-                    .tree()
-                    .blocks
-                    .iter()
-                    .flat_map(|block| markdown::rows(&block.block))
-                    .map(|row| markdown::row_text(&row))
-                    .find(|text| !text.trim().is_empty())
-                    .unwrap_or_else(|| "Thinking…".into())
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                let open = self.expanded.contains(&message_start);
+                let summary = match row
+                    .owner(&self.messages)
+                    .map_or("", |message| message.parser.summary(markdown::summary))
+                {
+                    "" => "Thinking…".to_owned(),
+                    summary => summary.to_owned(),
+                };
+                let open = self.indexed.expanded.contains(&message_start);
                 div()
                     .id(("thinking", message_start))
                     .debug_selector(move || format!("thinking-{message_start}"))
@@ -5186,11 +5307,11 @@ impl TranscriptView {
                 let prepared = self.markdown_cache.get(row.key, md);
                 let md = &prepared.row;
                 let body = if let Part::Code { fence, lines } = &md.part {
-                    self.code(fence.clone(), lines.clone(), ix, cx)
+                    self.code(fence.clone(), lines.clone(), ix, Some(&prepared), cx)
                 } else if let Part::Visual { id, caption } = &md.part {
                     self.placed_visual(id, caption, cx)
                 } else {
-                    markdown::body_selected(
+                    markdown::body(
                         md,
                         format!("md-{ix}").into(),
                         if reasoning {
@@ -5200,8 +5321,7 @@ impl TranscriptView {
                         } else {
                             markdown::Tone::Normal
                         },
-                        self.reveals.get(&message_start).map(|r| &r.fades),
-                        self.frame_now,
+                        self.indexed.reveals.get(&message_start).map(|r| &r.fades),
                         if reasoning {
                             None
                         } else {
@@ -5211,39 +5331,27 @@ impl TranscriptView {
                     )
                     .into_any_element()
                 };
-                div()
-                    .when(self.mono, |d| {
-                        let key = row.key;
-                        d.debug_selector(move || format!("mono-prose-{}-{}", key.0, key.1))
-                    })
-                    .w_full()
-                    .flex()
-                    .pt(px(if first_prose {
+                markdown::frame(
+                    md,
+                    markdown::Frame::Chat,
+                    if first_prose {
                         if after_receipt || row.work { 4. } else { 12. }
                     } else if row.work {
                         md.gap.min(12.)
                     } else {
                         md.gap
-                    }))
-                    .pl(px(md.indent.saturating_sub(1) as f32 * 24.))
-                    .when(md.quote > 0, |d| {
-                        d.ml(px(4.)).pl_4().border_l_4().border_color(content(0.2))
-                    })
-                    .when(md.indent > 0, |d| {
-                        d.child(
-                            div()
-                                .w(px(24.))
-                                .flex_shrink_0()
-                                .text_color(content(0.78))
-                                .child(md.marker.clone().unwrap_or_default()),
-                        )
-                    })
-                    .child(body)
-                    .into_any_element()
+                    },
+                    body,
+                )
+                .when(is_mono, |d| {
+                    let key = row.key;
+                    d.debug_selector(move || format!("mono-prose-{key}"))
+                })
+                .into_any_element()
             }
             Body::Plain(text)
                 if user
-                    && self.mono
+                    && is_mono
                     && first
                     && last
                     && attachments.is_empty()
@@ -5259,27 +5367,35 @@ impl TranscriptView {
                     .into_any_element()
             }
             Body::Plain(text) => {
-                let burst = self.burst.filter(|burst| {
-                    user && first && burst.prompt == message_start && burst.active(self.frame_now)
-                });
-                let now = self.frame_now;
-                // UserLinkPreview: the prompt's first link, drawn in its chunk.
-                let message_link = self.messages[row.message].user_link.clone();
+                let burst = self
+                    .mode
+                    .chat()
+                    .and_then(|chat| chat.burst)
+                    .filter(|burst| {
+                        user && first
+                            && burst.prompt == message_start
+                            && burst.active(self.frame_now)
+                    });
+                // The prompt's first link, drawn in its chunk.
+                let message_link = row
+                    .message
+                    .and_then(|message| self.messages.get(message))
+                    .and_then(|message| message.user_link.clone());
                 let link = message_link
                     .as_ref()
-                    .filter(|(chunk, _)| user && *chunk + 16 == row.key.1)
+                    .filter(|(chunk, _)| user && row.key.slot == Slot::Prose(*chunk))
                     .map(|(_, link)| link.clone());
-                let collapsed = !self.expanded_prompts.contains(&message_start);
+                let collapsed = !self.indexed.expanded_prompts.contains(&message_start);
                 let clamp = user && first && collapsed && message_link.is_none();
                 // Images sent on their own need no bubble beneath them.
                 let bare = photo_body.is_some() && text.is_empty() && attachment_body.is_none();
                 // `overflows`: hidden chunks, or more than four wrapped lines.
-                // React never clamps a message that shows a link preview.
+                // A message that shows a link preview is never clamped.
                 let overflows = user
                     && message_link.is_none()
                     && last
                     && (!first
-                        || self.clamped_prompts.contains(&message_start)
+                        || self.indexed.clamped_prompts.contains(&message_start)
                         || self.prompt_lines(&text, window) > 4);
                 let bubble = div()
                     .when(photo_body.is_none(), |d| d.w_full())
@@ -5287,12 +5403,11 @@ impl TranscriptView {
                     .flex()
                     .flex_col()
                     .text_color(if error {
-                        rgb(0xf87171).into()
+                        rgb(crate::ui::DANGER).into()
                     } else {
                         content(1.)
                     })
                     .when(user && !bare, |d| {
-                        // AgentTranscript.tsx: text-sm (14px / 20px), px-3 py-2.
                         // Measurement shapes this font at the same size.
                         d.font(gpui::font(crate::fonts::UI))
                             .text_size(PROMPT_TEXT_SIZE)
@@ -5304,14 +5419,8 @@ impl TranscriptView {
                                 canvas(
                                     |_, _, _| {},
                                     move |bounds, _, window, cx| {
-                                        // Match React's measured single-line bubble, including
-                                        // when a window resize makes the same text wrap.
                                         let radius =
-                                            if first && last && bounds.size.height <= px(37.) {
-                                                f32::from(bounds.size.height) * 0.5
-                                            } else {
-                                                12.
-                                            };
+                                            prompt_bubble_radius(bounds.size.height, first && last);
                                         let corners = gpui::Corners {
                                             top_left: px(if first { radius } else { 0. }),
                                             top_right: px(if first { radius } else { 0. }),
@@ -5322,9 +5431,10 @@ impl TranscriptView {
                                             gpui::fill(bounds, user_bubble_fill())
                                                 .corner_radii(corners),
                                         );
-                                        if let Some(burst) = burst.filter(burst::Burst::behind_text)
+                                        if let Some(burst) =
+                                            burst.filter(crate::motion::burst::Burst::behind_text)
                                         {
-                                            burst.paint(bounds, corners, now, window, cx);
+                                            burst.paint_live(bounds, corners, window, cx);
                                         }
                                     },
                                 )
@@ -5342,7 +5452,10 @@ impl TranscriptView {
                         // A commit pill's message leads with that action's icon.
                         let action_icon = (user && first && last)
                             .then(|| {
-                                crate::conversation::git_actions::GitAction::message_icon(&text)
+                                self.source
+                                    .get(message_start)
+                                    .and_then(crate::session_work::GitAction::of_row)
+                                    .map(crate::session_work::GitAction::icon)
                             })
                             .flatten();
                         d.when_some(action_icon, |d, path| {
@@ -5363,12 +5476,7 @@ impl TranscriptView {
                                             .with_highlights(markdown::mark_styles(
                                                 &text,
                                                 vec![],
-                                                self.search_match
-                                                    .as_ref()
-                                                    .map_or("", |(_, q)| q.as_str()),
-                                                self.search_match.as_ref().is_some_and(
-                                                    |(start, _)| *start == message_start,
-                                                ),
+                                                self.markdown_cache.search_for(message_start),
                                             ));
                                         let layout = styled.layout().clone();
                                         let child = styled.into_any_element();
@@ -5384,16 +5492,11 @@ impl TranscriptView {
                         })
                     })
                     .children(burst.filter(|burst| !burst.behind_text()).map(|burst| {
-                        let now = self.frame_now;
                         canvas(
                             |_, _, _| {},
                             move |bounds, _, window, cx| {
-                                // The same corners the bubble's fill paints.
-                                let radius = if last && bounds.size.height <= px(37.) {
-                                    f32::from(bounds.size.height) * 0.5
-                                } else {
-                                    12.
-                                };
+                                // The burst is drawn on a message's first chunk.
+                                let radius = prompt_bubble_radius(bounds.size.height, last);
                                 let bottom = px(if last { radius } else { 0. });
                                 let corners = gpui::Corners {
                                     top_left: px(radius),
@@ -5401,7 +5504,7 @@ impl TranscriptView {
                                     bottom_left: bottom,
                                     bottom_right: bottom,
                                 };
-                                burst.paint(bounds, corners, now, window, cx);
+                                burst.paint_live(bounds, corners, window, cx);
                             },
                         )
                         .absolute()
@@ -5434,7 +5537,7 @@ impl TranscriptView {
                             ),
                         )
                     })
-                    .when(user && self.mono && first, |d| {
+                    .when(user && is_mono && first, |d| {
                         d.children(self.reaction_badge(message_start))
                     })
                     .when(
@@ -5486,7 +5589,7 @@ impl TranscriptView {
             );
         // Unfolded work that opens with a tool group: the header's tile
         // connects down into that group's tile.
-        let leads_into_group = !self.fold_work
+        let leads_into_group = !fold_work
             && matches!(self.rows[ix].body, Body::WorkLine { .. })
             && matches!(
                 self.rows.get(ix + 1).map(|r| &r.body),
@@ -5494,13 +5597,13 @@ impl TranscriptView {
             );
         let receipt_open = match self.rows[ix].body {
             // Only folding work hangs it from the header on a rail.
-            Body::WorkLine { turn, .. } if self.fold_work => {
-                self.work_folds.get(&turn).copied().unwrap_or(false)
+            Body::WorkLine { turn, .. } if fold_work => {
+                self.indexed.work_folds.get(&turn).copied().unwrap_or(false)
             }
             _ => leads_into_group,
         };
         // The other end of that connector: from the row's top into the tile.
-        let joined_to_header = !self.fold_work
+        let joined_to_header = !fold_work
             && matches!(self.rows[ix].body, Body::Phase { .. })
             && ix > 0
             && matches!(self.rows[ix - 1].body, Body::WorkLine { .. });
@@ -5511,7 +5614,7 @@ impl TranscriptView {
         // Keep a phase header the same height whether its body is present or
         // leaving. The last tool carries the group's animated bottom padding.
         let card = matches!(self.rows[ix].body, Body::MonoCard(_));
-        let (card_top, card_bottom) = if card && self.mono {
+        let (card_top, card_bottom) = if card && is_mono {
             self.mono_card_spacing(ix)
         } else if self
             .rows
@@ -5563,12 +5666,12 @@ impl TranscriptView {
                             .max_w(px(COLUMN))
                             .min_w_0()
                             .px(px(COLUMN_PAD))
-                            .pt(px(if card && self.mono {
+                            .pt(px(if card && is_mono {
                                 card_top
                             } else if first && !is_tool && !prose {
                                 if user {
                                     4.
-                                } else if receipt && !self.mono {
+                                } else if receipt && !is_mono {
                                     12.
                                 } else {
                                     0.
@@ -5578,27 +5681,28 @@ impl TranscriptView {
                             }))
                             .pb(px(if row.work {
                                 0.
-                            } else if self.mono && user {
-                                // `pt-1 pb-5`, or `pb-0` when the next message stacks on it.
+                            } else if is_mono && user {
+                                // 20px below, or none when the next message
+                                // stacks on it.
                                 if last && !stacked { 20. } else { 0. }
-                            } else if self.mono && receipt {
+                            } else if is_mono && receipt {
                                 0.
                             } else {
                                 bottom
                             }))
                             .text_size(px(14.))
                             .line_height(px(24.))
-                            .when(user && self.chat_layout, |d| {
-                                d.pl(px(56.)).flex().justify_end()
+                            .when(user && chat_layout, |d| {
+                                d.pl(px(PROMPT_GUTTER)).flex().justify_end()
                             })
-                            .when(user && self.mono, |d| d.pr(px(COLUMN_PAD)))
+                            .when(user && is_mono, |d| d.pr(px(COLUMN_PAD)))
                             .child(
                                 div()
                                     .relative()
                                     .min_w_0()
-                                    .when(user && self.chat_layout, |d| d.max_w(PROMPT_BUBBLE_MAX))
+                                    .when(user && chat_layout, |d| d.max_w(PROMPT_BUBBLE_MAX))
                                     .when_some(prompt_width, |d, width| d.w(width))
-                                    .when(user && !self.chat_layout, |d| d.w_full())
+                                    .when(user && !chat_layout, |d| d.w_full())
                                     .when(!user, |d| d.w_full())
                                     .when(row.work, |d| {
                                         d.pl(px(crate::activity::TILE_RAIL_INDENT))
@@ -5642,8 +5746,8 @@ impl TranscriptView {
             );
         let outer = div()
             .id(gpui::SharedString::from(format!(
-                "motion-{}-{}",
-                key.0, key.1
+                "motion-{}-{:?}",
+                key.at, key.slot
             )))
             .w_full()
             .flex()
@@ -5659,40 +5763,34 @@ impl TranscriptView {
         if let Some(((_, fade), step)) = motion {
             opacity = if step { 1. } else { fade };
         }
-        if let Some((prompt, born)) = self.prompt_rise
+        if let Some((PromptAnchor::Prompt(prompt), born)) =
+            self.mode.chat().and_then(|chat| chat.prompt_rise)
             && message_start >= prompt
             && !cx.reduce_motion()
         {
             let elapsed = born.elapsed().as_secs_f32();
             if message_start == prompt {
-                let rise = crate::reveal::bezier((elapsed / 0.56).min(1.), 0.22, 1., 0.36, 1.);
-                let fade = crate::reveal::bezier((elapsed / 0.48).min(1.), 0., 0., 0.58, 1.);
+                let rise = crate::motion::ease_out((elapsed / 0.56).min(1.));
+                let fade = crate::motion::bezier((elapsed / 0.48).min(1.), 0., 0., 0.58, 1.);
                 translate_y =
                     (f32::from(self.viewport.size.height) * 0.3 - TOP_INSET).max(0.) * (1. - rise);
                 opacity *= fade;
             } else {
                 let t = ((elapsed - 0.56) / 0.32).clamp(0., 1.);
-                let reveal = crate::reveal::bezier(t, 0.22, 1., 0.36, 1.);
+                let reveal = crate::motion::ease_out(t);
                 translate_y = 10. * (1. - reveal);
                 opacity *= reveal;
             }
         }
         if matches!(self.rows[ix].body, Body::Plain(_) | Body::Markdown(_))
-            && let Some(born) = self.entrances.get(&message_start)
+            && let Some(born) = self.indexed.entrances.get(&message_start)
             && !cx.reduce_motion()
         {
             // The identity line and footer persist while only the message body
-            // enters, matching React's data-chat-message boundary.
-            // useBottomChatMotion's entrance: a sent message rises 16px over
-            // 360ms, a reply 10px over 280ms.
+            // enters. A sent message rises 16px over 360ms, a reply 10px over
+            // 280ms.
             let (rise, duration) = if user { (16., 0.36) } else { (10., 0.28) };
-            let t = crate::reveal::bezier(
-                (born.elapsed().as_secs_f32() / duration).min(1.),
-                0.22,
-                1.,
-                0.36,
-                1.,
-            );
+            let t = crate::motion::ease_out((born.elapsed().as_secs_f32() / duration).min(1.));
             translate_y += rise * (1. - t);
             opacity *= t;
         }
@@ -5709,7 +5807,7 @@ impl TranscriptView {
         };
         outer
             .when(motion.is_some(), |d| d.overflow_hidden())
-            .when(self.mono || user, |d| {
+            .when(is_mono || user, |d| {
                 d.on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                     this.mono_hover(user, message_start, message_turn, key, *hovered, cx)
                 }))
@@ -5720,18 +5818,20 @@ impl TranscriptView {
     }
 
     fn anchor_row(&self) -> Option<usize> {
-        self.anchor_turn.and_then(|prompt| {
-            if prompt == SAVED_DRAFT_START {
-                self.rows
+        self.mode
+            .chat()
+            .and_then(|chat| chat.anchor_turn)
+            .and_then(|anchor| match anchor {
+                PromptAnchor::Draft => self
+                    .rows
                     .iter()
-                    .position(|row| matches!(row.body, Body::SavedDraft))
-            } else {
-                self.messages
+                    .position(|row| matches!(row.body, Body::SavedDraft)),
+                PromptAnchor::Prompt(prompt) => self
+                    .messages
                     .binary_search_by_key(&prompt, |m| m.start)
                     .ok()
-                    .map(|message| self.messages[message].display_start)
-            }
-        })
+                    .map(|message| self.messages[message].display_start),
+            })
     }
     // Only measure enough of the live turn to fill the viewport. Older history
     // stays virtualized, and a long reply needs no additional blank space.
@@ -5755,16 +5855,22 @@ impl TranscriptView {
             .into_any_element()
     }
     fn update_jump(&mut self, cx: &mut Context<Self>) {
-        let show =
-            !self.list.is_following_tail() && self.list.max_offset_for_scrollbar().y > px(1.);
-        if self.show_jump != show {
+        if let Some(show) = self.jump_change() {
             self.show_jump = show;
             cx.notify();
         }
     }
+    /// Whether the jump button should show, when the list moved it.
+    fn jump_change(&self) -> Option<bool> {
+        let show =
+            !self.list.is_following_tail() && self.list.max_offset_for_scrollbar().y > px(1.);
+        (self.show_jump != show).then_some(show)
+    }
     pub(crate) fn set_jump_beside_pill(&mut self, beside: bool, cx: &mut Context<Self>) {
-        if self.jump_beside_pill != beside {
-            self.jump_beside_pill = beside;
+        if let Some(chat) = self.mode.chat_mut()
+            && chat.jump_beside_pill != beside
+        {
+            chat.jump_beside_pill = beside;
             cx.notify();
         }
     }
@@ -5779,16 +5885,16 @@ impl TranscriptView {
         cx.notify();
     }
     fn toggle(&mut self, start: usize, cx: &mut Context<Self>) {
-        if !self.expanded.remove(&start) {
-            self.expanded.insert(start);
+        if !self.indexed.expanded.remove(&start) {
+            self.indexed.expanded.insert(start);
         }
         self.list.pause_following_tail();
         self.rebuild(start, cx);
     }
     /// "Show more" opens a message in place, without a transition.
     fn toggle_prompt(&mut self, start: usize, cx: &mut Context<Self>) {
-        if !self.expanded_prompts.remove(&start) {
-            self.expanded_prompts.insert(start);
+        if !self.indexed.expanded_prompts.remove(&start) {
+            self.indexed.expanded_prompts.insert(start);
         }
         self.list.pause_following_tail();
         self.rebuild(start, cx);
@@ -5796,11 +5902,11 @@ impl TranscriptView {
     /// Wrapped lines of a user message's text at the bubble's text width.
     fn prompt_lines(&self, text: &str, window: &Window) -> usize {
         let column = self.viewport.size.width.min(px(COLUMN));
-        // Row padding (`pl-14` and `COLUMN_PAD` in the chat layout,
-        // `COLUMN_PAD` both sides otherwise), the bubble's 36rem cap and its
-        // `px-3`.
-        let bubble = if self.chat_layout {
-            (column - px(56. + COLUMN_PAD)).min(PROMPT_BUBBLE_MAX)
+        // Row padding (`PROMPT_GUTTER` and `COLUMN_PAD` in the chat layout,
+        // `COLUMN_PAD` both sides otherwise), the bubble's 576px cap and its
+        // 12px padding.
+        let bubble = if self.mode.is_chat_layout() {
+            (column - px(PROMPT_GUTTER + COLUMN_PAD)).min(PROMPT_BUBBLE_MAX)
         } else {
             column - px(2. * COLUMN_PAD)
         };
@@ -5809,8 +5915,6 @@ impl TranscriptView {
             .map(|line| line.wrap_boundaries.len() + 1)
             .sum()
     }
-    /// How far phase `group`'s tile has morphed into its chevron, eased:
-    /// 0 is the tile, 1 the chevron.
     /// Whether a tool group nobody has opened or closed shows its steps: a
     /// running one does, unless groups are set to stay collapsed.
     fn phase_opens(&self, active: bool) -> bool {
@@ -5818,7 +5922,7 @@ impl TranscriptView {
     }
     fn toggle_phase(&mut self, group: usize, open: bool, cx: &mut Context<Self>) {
         self.phase_toggle = Some(group);
-        self.phases.insert(group, open);
+        self.indexed.phases.insert(group, open);
         self.list.pause_following_tail();
         self.rebuild(group, cx);
     }
@@ -5826,6 +5930,7 @@ impl TranscriptView {
 impl gpui::EventEmitter<ResponseRequest> for TranscriptView {}
 impl Render for TranscriptView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(feature = "dev")]
         self.perf_scroll(window, cx);
         let top = self.list.logical_scroll_top();
         // Rows that don't fill the viewport can't scroll, so their top being
@@ -5837,7 +5942,7 @@ impl Render for TranscriptView {
             && self.list.bounds_for_item(0).is_some();
         if (std::mem::take(&mut self.history_requested)
             && !self.list.is_following_tail()
-            && top.item_ix <= 2)
+            && top.item_ix <= HISTORY_LEAD_ROWS)
             || short
         {
             self.load_older_history(cx);
@@ -5848,11 +5953,12 @@ impl Render for TranscriptView {
         self.selection.begin_frame();
         self.phase_max_height = live_phase::max_height(window);
         self.frame_now = Instant::now();
-        for reveal in self.reveals.values_mut() {
+        for reveal in self.indexed.reveals.values_mut() {
             reveal.fades.advance(self.frame_now);
         }
         self.markdown_cache
             .begin_frame(&self.file_link_base, &self.search_match);
+        self.fence_highlights.begin_frame();
         self.begin_measurements(window, cx);
         if !self.scroll_bound {
             self.scroll_bound = true;
@@ -5868,14 +5974,19 @@ impl Render for TranscriptView {
         }
         self.update_follow(window, cx);
         let now = Instant::now();
-        if self.prompt_rise_pending {
-            self.prompt_rise_pending = false;
-            if let Some((_, born)) = self.prompt_rise.as_mut() {
+        if let Some(chat) = self.mode.chat_mut()
+            && chat.prompt_rise_pending
+        {
+            chat.prompt_rise_pending = false;
+            if let Some((_, born)) = chat.prompt_rise.as_mut() {
                 *born = now;
             }
         }
         self.rendered = 0;
-        self.render_passes += 1;
+        #[cfg(test)]
+        {
+            self.render_passes += 1;
+        }
         let view = cx.entity().downgrade();
         let after = cx.entity().downgrade();
         div()
@@ -5883,7 +5994,15 @@ impl Render for TranscriptView {
             .key_context("TranscriptSelection")
             .track_focus(self.selection_focus.as_ref().unwrap())
             .on_action(cx.listener(Self::copy_selection))
-            .on_action(cx.listener(Self::open_link_menu))
+            .on_mouse_down(
+                gpui::MouseButton::Right,
+                cx.listener(|this, _, window, cx| {
+                    if let Some(request) = markdown::take_link_menu(window, cx) {
+                        this.open_link_menu(&request, window, cx);
+                        cx.stop_propagation();
+                    }
+                }),
+            )
             .capture_any_mouse_down(cx.listener(
                 |this, event: &gpui::MouseDownEvent, window, cx| {
                     if event.button == gpui::MouseButton::Right && this.links.open.is_none() {
@@ -5909,7 +6028,7 @@ impl Render for TranscriptView {
             .on_mouse_up(gpui::MouseButton::Left, cx.listener(Self::finish_selection))
             .on_mouse_up_out(gpui::MouseButton::Left, cx.listener(Self::finish_selection))
             .role(Role::Log)
-            .aria_label(if self.document {
+            .aria_label(if self.mode.is_document_like() {
                 "Note body"
             } else {
                 "Conversation transcript"
@@ -5932,7 +6051,9 @@ impl Render for TranscriptView {
                                     let view = cx.entity();
                                     cx.defer(move |cx| view.update(cx, |_, cx| cx.notify()));
                                 }
-                                this.selection.clear();
+                                // The selection is byte anchors in rows, which
+                                // a reflow keeps; only the menu's point moves.
+                                this.selection.hide_menu();
                                 this.viewport = bounds;
                                 this.list
                                     .remeasure_items(this.footer_ix()..this.footer_ix() + 1);
@@ -5967,11 +6088,18 @@ impl Render for TranscriptView {
             )
             .child(
                 canvas(
-                    move |_, _, cx| {
-                        let _ = after.update(cx, |this, cx| {
-                            this.update_jump(cx);
-                            this.update_outline(cx);
+                    move |_, window, cx| {
+                        // The list settles its scroll position as it lays out, before this runs.
+                        let moved = after.upgrade().is_some_and(|view| {
+                            let view = view.read(cx);
+                            view.jump_change().is_some() || view.outline_change().is_some()
                         });
+                        if moved {
+                            crate::frame::after_paint(&after, window, |this, cx| {
+                                this.update_jump(cx);
+                                this.update_outline(cx);
+                            });
+                        }
                     },
                     |bounds, _, window, _| paint_edge_fade(bounds, false, window),
                 )
@@ -5987,7 +6115,7 @@ impl Render for TranscriptView {
             .when(self.show_jump, |d| {
                 // Centered, or the column's right end when the commit pill
                 // takes the left.
-                let beside_pill = self.jump_beside_pill;
+                let beside_pill = self.mode.chat().is_some_and(|chat| chat.jump_beside_pill);
                 d.child(
                     div()
                         .absolute()
@@ -6012,6 +6140,7 @@ impl Render for TranscriptView {
                                 .child(
                                     div()
                                         .id("jump-to-bottom")
+                                        .debug_selector(|| "jump-to-bottom".into())
                                         .child(self.jump_anchor.probe())
                                         .role(Role::Button)
                                         .aria_label("Scroll to bottom")
@@ -6046,14 +6175,8 @@ pub(crate) fn floating_surface() -> impl IntoElement {
         |_, _, _| {},
         |bounds, _, window, _| {
             let radius = bounds.size.height / 2.;
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
-            window.paint_quad(
-                gpui::fill(bounds, content(0.04))
-                    .corner_radii(radius)
-                    .border_color(gpui::backdrop_blur_marker(12. * window.scale_factor())),
-            );
-            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-            window.paint_quad(gpui::fill(bounds, rgb(CHAT)).corner_radii(radius));
+            let quad = crate::ui::blurred(bounds, content(0.04), 12., rgb(CHAT).into(), window);
+            window.paint_quad(quad.corner_radii(radius));
         },
     )
     .absolute()
@@ -6063,18 +6186,7 @@ pub(crate) fn floating_surface() -> impl IntoElement {
 }
 
 fn paint_edge_fade(bounds: Bounds<Pixels>, begin: bool, window: &mut Window) {
-    #[cfg(target_os = "macos")]
-    window.paint_quad(gpui::fill(bounds, gpui::black()).border_color(
-        gpui_apple::metal_renderer::edge_fade_marker(
-            begin,
-            TOP_FADE * window.scale_factor(),
-            BOTTOM_INSET * window.scale_factor(),
-        ),
-    ));
-    // A color overlay cannot mask text without tinting the pane and creating
-    // a seam above the composer. Only the Metal backend supports a real mask.
-    #[cfg(not(target_os = "macos"))]
-    let _ = (bounds, begin, window);
+    crate::ui::paint_edge_fade(bounds, begin, TOP_FADE, BOTTOM_INSET, window);
 }
 
 #[cfg(test)]
@@ -6087,6 +6199,7 @@ mod mono_status_tests {
             text: text.into(),
             first: true,
             sent_at: None,
+            action: None,
         }
     }
     fn tool(name: &str, input: serde_json::Value) -> Row {
@@ -6170,15 +6283,160 @@ mod scroll_tests {
             text: text.into(),
             first: true,
             sent_at: None,
+            action: None,
         }
     }
     fn settle(view: &mut TranscriptView, cx: &mut Context<TranscriptView>) {
-        for reveal in view.reveals.values_mut() {
-            reveal.settle(Instant::now());
+        for reveal in view.indexed.reveals.values_mut() {
+            reveal.settle();
         }
-        view.prompt_rise = None;
+        if let Some(chat) = view.mode.chat_mut() {
+            chat.prompt_rise = None;
+        }
         view.motions.clear();
         view.rebuild(0, cx);
+    }
+
+    /// Delivers frames as the display would, until the window asks for none.
+    fn display_frames(visual: &mut gpui::VisualTestContext) {
+        for _ in 0..10 {
+            visual.run_until_parked();
+            if visual.update(|window, cx| window.simulate_next_frame(cx)) == 0 {
+                break;
+            }
+        }
+        visual.run_until_parked();
+    }
+    /// Three prompts with long answers, scrolled to the end.
+    fn three_long_turns(cx: &mut TestAppContext, width: f32) -> gpui::WindowHandle<TranscriptView> {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let window = cx.update(|cx| {
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(px(0.), px(0.)),
+                        size(px(width), px(600.)),
+                    ))),
+                    ..Default::default()
+                },
+                |_, cx| cx.new(|_| TranscriptView::new()),
+            )
+            .unwrap()
+        });
+        window
+            .update(cx, |view, _, cx| {
+                let answer = "A paragraph of the answer, long enough to wrap.\n\n".repeat(40);
+                view.patch(
+                    0,
+                    vec![
+                        row("user", "First question"),
+                        row("assistant", &answer),
+                        row("user", "Second question"),
+                        row("assistant", &answer),
+                        row("user", "Third question"),
+                        row("assistant", &answer),
+                    ],
+                    cx,
+                );
+                settle(view, cx);
+            })
+            .unwrap();
+        window
+    }
+    fn scroll_to_top(
+        visual: &mut gpui::VisualTestContext,
+        window: gpui::WindowHandle<TranscriptView>,
+    ) {
+        window
+            .update(visual, |view, _, cx| {
+                view.list.scroll_to(ListOffset {
+                    item_ix: 0,
+                    offset_in_item: px(0.),
+                });
+                cx.notify();
+            })
+            .unwrap();
+        display_frames(visual);
+    }
+    fn scroll_to_end(
+        visual: &mut gpui::VisualTestContext,
+        window: gpui::WindowHandle<TranscriptView>,
+    ) {
+        window
+            .update(visual, |view, _, cx| {
+                view.list.scroll_by(px(100_000.));
+                cx.notify();
+            })
+            .unwrap();
+        display_frames(visual);
+    }
+
+    #[gpui::test]
+    fn scrolling_away_and_back_shows_and_hides_the_jump_button_without_more_input(
+        cx: &mut TestAppContext,
+    ) {
+        let window = three_long_turns(cx, 1000.);
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        display_frames(visual);
+        assert!(visual.debug_bounds("jump-to-bottom").is_none());
+        scroll_to_top(visual, window);
+        assert!(
+            visual.debug_bounds("jump-to-bottom").is_some(),
+            "scrolling away from the end shows the jump button"
+        );
+        scroll_to_end(visual, window);
+        assert!(
+            visual.debug_bounds("jump-to-bottom").is_none(),
+            "back at the end the jump button goes"
+        );
+    }
+
+    #[gpui::test]
+    fn scrolling_moves_the_rail_mark_without_more_input(cx: &mut TestAppContext) {
+        let window = three_long_turns(cx, 1000.);
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        display_frames(visual);
+        let newest = visual.debug_bounds("prompt-bar-lit").unwrap();
+        scroll_to_top(visual, window);
+        assert!(
+            visual.debug_bounds("prompt-bar-lit").unwrap().top() < newest.top(),
+            "the rail marks the first prompt"
+        );
+        scroll_to_end(visual, window);
+        assert_eq!(visual.debug_bounds("prompt-bar-lit").unwrap(), newest);
+    }
+
+    #[gpui::test]
+    fn the_rail_mark_moves_without_asking_for_frames_under_reduced_motion(cx: &mut TestAppContext) {
+        let window = three_long_turns(cx, 1000.);
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        display_frames(visual);
+        let newest = visual.debug_bounds("prompt-bar-lit").unwrap();
+        window
+            .update(visual, |view, _, cx| {
+                view.list.scroll_to(ListOffset {
+                    item_ix: 0,
+                    offset_in_item: px(0.),
+                });
+                cx.notify();
+            })
+            .unwrap();
+        visual.run_until_parked();
+        assert_eq!(
+            visual.update(|window, cx| window.simulate_next_frame(cx)),
+            1,
+            "the rail reads the scroll position once the list has laid out"
+        );
+        visual.run_until_parked();
+        assert!(
+            visual.debug_bounds("prompt-bar-lit").unwrap().top() < newest.top(),
+            "the rail marks the first prompt"
+        );
+        assert_eq!(
+            visual.update(|window, cx| window.simulate_next_frame(cx)),
+            0,
+            "the bars jump to their new look and draw no more frames"
+        );
     }
 
     #[gpui::test]
@@ -6207,7 +6465,7 @@ mod scroll_tests {
         ] {
             cx.simulate_window_resize(window.into(), size(px(width), px(1000.)));
             let mut transcript = monocode_core::transcript::Transcript::default();
-            transcript.begin("user");
+            transcript.begin(RowRole::User);
             transcript.append(&format!(
                 "{}\n{wide}\n{}",
                 "x\n".repeat(12),
@@ -6217,7 +6475,7 @@ mod scroll_tests {
             window
                 .update(cx, |view, _, cx| {
                     view.patch(0, transcript.rows, cx);
-                    if !view.expanded_prompts.contains(&0) {
+                    if !view.indexed.expanded_prompts.contains(&0) {
                         view.toggle_prompt(0, cx);
                     }
                     settle(view, cx);
@@ -6359,7 +6617,7 @@ mod scroll_tests {
             .update(cx, |view, _, cx| {
                 // The second source row now continues the first message, so
                 // the answer's row exits while only one message remains.
-                assert!(view.rows.iter().any(|r| r.key.0 == 1));
+                assert!(view.rows.iter().any(|r| r.key.at == 1));
                 let mut continuation = row("assistant", " continued");
                 continuation.first = false;
                 view.patch(0, vec![row("assistant", "Answer"), continuation], cx);
@@ -6370,7 +6628,10 @@ mod scroll_tests {
         cx.run_until_parked();
         window
             .update(cx, |view, _, _| {
-                assert!(view.rows.iter().all(|r| r.message < view.messages.len()));
+                assert!(view.rows.iter().all(|r| {
+                    r.message
+                        .is_none_or(|message| message < view.messages.len())
+                }));
             })
             .unwrap();
     }
@@ -6390,7 +6651,7 @@ mod scroll_tests {
                 cx,
             );
             // Reproduce a response still catching up to its received text.
-            view.reveals.insert(
+            view.indexed.reveals.insert(
                 1,
                 PacedText::new(
                     "The complete live answer has arrived.",
@@ -6398,11 +6659,11 @@ mod scroll_tests {
                     Instant::now(),
                 ),
             );
-            assert!(view.reveals[&1].behind());
+            assert!(view.indexed.reveals[&1].behind());
             let before = view.rebuild_passes;
             view.visible(false, cx);
             assert_eq!(view.rebuild_passes, before + 1);
-            assert!(!view.reveals[&1].behind());
+            assert!(!view.indexed.reveals[&1].behind());
             view.patch(1, vec![row("assistant", "Updated while hidden.")], cx);
             let updated = view.rebuild_passes;
             view.visible(true, cx);
@@ -6482,14 +6743,14 @@ mod scroll_tests {
             width: px(600.),
             height: 100.,
             rows: HashMap::from([
-                ((1, 2), (0., 20.)),
-                ((2, 2), (20., 50.)),
-                ((3, 2), (70., 30.)),
+                (RowKey::new(1, Slot::Tool), (0., 20.)),
+                (RowKey::new(2, Slot::Tool), (20., 50.)),
+                (RowKey::new(3, Slot::Tool), (70., 30.)),
             ]),
         };
-        assert_eq!(layout.row_progress((1, 2), 0.5), 1.);
-        assert_eq!(layout.row_progress((2, 2), 0.5), 0.6);
-        assert_eq!(layout.row_progress((3, 2), 0.5), 0.);
+        assert_eq!(layout.row_progress(RowKey::new(1, Slot::Tool), 0.5), 1.);
+        assert_eq!(layout.row_progress(RowKey::new(2, Slot::Tool), 0.5), 0.6);
+        assert_eq!(layout.row_progress(RowKey::new(3, Slot::Tool), 0.5), 0.);
         for progress in [0., 0.2, 0.5, 0.9, 1.] {
             let visible: f32 = layout
                 .rows
@@ -6537,7 +6798,7 @@ mod scroll_tests {
                     ],
                     cx,
                 );
-                view.work_folds.insert(1, true);
+                view.indexed.work_folds.insert(1, true);
                 view.rebuild(1, cx);
                 view.motions.clear();
                 view.toggle_phase(1, true, cx);
@@ -6573,7 +6834,7 @@ mod scroll_tests {
                 // Hold a partial reveal long enough to inspect actual list geometry.
                 let start = Instant::now() - std::time::Duration::from_secs(25);
                 for motion in view.motions.values_mut() {
-                    *motion = Motion::phase(1, true, start);
+                    *motion = DisclosureMotion::phase(1, true, start);
                     motion.duration = std::time::Duration::from_secs(100);
                 }
                 view.visible = false;
@@ -6621,7 +6882,8 @@ mod scroll_tests {
                                 name: "Read".into(),
                                 input: format!(r#"{{"file_path":"file-{ix}.rs"}}"#),
                                 output: "A tool result that can wrap at a narrower width. "
-                                    .repeat(3),
+                                    .repeat(3)
+                                    .into(),
                                 state: ToolState::Completed,
                                 panel: None,
                                 display: None,
@@ -6632,9 +6894,9 @@ mod scroll_tests {
                     source.push(row("assistant", "The tools have finished."));
                     source.push(row("assistant", "Here is the final answer."));
                     view.patch(0, source, cx);
-                    view.work_folds.insert(1, true);
-                    view.phases.insert(2, true);
-                    view.expanded.insert(3);
+                    view.indexed.work_folds.insert(1, true);
+                    view.indexed.phases.insert(2, true);
+                    view.indexed.expanded.insert(3);
                     view.rebuild(0, cx);
                     view.list.pause_following_tail();
                     view.list.scroll_to(ListOffset {
@@ -6752,7 +7014,7 @@ mod scroll_tests {
                             id: id.into(),
                             name: "Read".into(),
                             input: format!(r#"{{"file_path":"{id}.rs"}}"#),
-                            output: String::new(),
+                            output: Default::default(),
                             state: ToolState::Completed,
                             panel: None,
                             display: None,
@@ -6787,14 +7049,14 @@ mod scroll_tests {
                 .update(cx, |view, w, cx| {
                     w.resize(size(px(width), px(1200.)));
                     view.visible = true;
-                    view.work_folds.insert(1, true);
-                    view.phases.insert(2, true);
+                    view.indexed.work_folds.insert(1, true);
+                    view.indexed.phases.insert(2, true);
                     view.rebuild(1, cx);
                     view.motions.clear();
                     for row in view.rows.iter().filter(|row| row.work) {
                         view.motions.insert(
                             row.key,
-                            Motion::new(
+                            DisclosureMotion::new(
                                 true,
                                 false,
                                 Instant::now() - std::time::Duration::from_secs(1),
@@ -6835,7 +7097,7 @@ mod scroll_tests {
                 assert!(view.action_anchors.contains_key(&(1, "copy")));
                 assert!(view.action_anchors.contains_key(&(1, "note")));
                 assert!(!view.action_anchors.contains_key(&(1, "activity")));
-                view.work_folds.insert(1, false);
+                view.indexed.work_folds.insert(1, false);
                 view.rebuild(1, cx);
             }).unwrap();
         }
@@ -6847,7 +7109,7 @@ mod scroll_tests {
     ) {
         let view = cx.new(|_| {
             let mut view = TranscriptView::new();
-            view.mono_mode("cat", 0xe86b5f, "MonoCat");
+            view.mono_mode("cat", 0xe86b5f, "MonoCat", cards::stub());
             view
         });
         view.update(cx, |view, cx| {
@@ -6857,11 +7119,11 @@ mod scroll_tests {
                 cx,
             );
             // The next row reports its enter before the last one leaves.
-            view.mono_hover(false, 1, 1, (1, 16), true, cx);
-            view.mono_hover(false, 1, 1, (1, usize::MAX - 1), true, cx);
-            view.mono_hover(false, 1, 1, (1, 16), false, cx);
+            view.mono_hover(false, 1, 1, RowKey::prose(1, 0), true, cx);
+            view.mono_hover(false, 1, 1, RowKey::new(1, Slot::Actions), true, cx);
+            view.mono_hover(false, 1, 1, RowKey::prose(1, 0), false, cx);
             assert_eq!(view.hovered_turn.map(|(t, _)| t), Some(1));
-            view.mono_hover(false, 1, 1, (1, usize::MAX - 1), false, cx);
+            view.mono_hover(false, 1, 1, RowKey::new(1, Slot::Actions), false, cx);
             assert!(view.hovered_turn.is_none());
         });
     }
@@ -6870,7 +7132,7 @@ mod scroll_tests {
     fn mono_messages_stack_past_a_reaction_and_queued_bubbles_hand_over(cx: &mut TestAppContext) {
         let view = cx.new(|_| {
             let mut view = TranscriptView::new();
-            view.mono_mode("cat", 0xe86b5f, "MonoCat");
+            view.mono_mode("cat", 0xe86b5f, "MonoCat", cards::stub());
             view
         });
         view.update(cx, |view, cx| {
@@ -6899,12 +7161,12 @@ mod scroll_tests {
                 cx,
             );
             assert!(matches!(view.rows.last().unwrap().body, Body::Pending(0)));
-            let born = view.pending_entrances["q"];
+            let born = view.mode.mono().unwrap().pending_entrances["q"];
             view.streaming(true, cx);
             view.patch(3, vec![row("user", "Queued")], cx);
             view.set_pending(Vec::new(), cx);
             assert_eq!(
-                view.entrances.get(&3),
+                view.indexed.entrances.get(&3),
                 Some(&born),
                 "delivery continues the same entrance without restarting it"
             );
@@ -6919,7 +7181,7 @@ mod scroll_tests {
     ) {
         let view = cx.new(|_| {
             let mut view = TranscriptView::new();
-            view.mono_mode("cat", 0xe86b5f, "MonoCat");
+            view.mono_mode("cat", 0xe86b5f, "MonoCat", cards::stub());
             view
         });
         let start = serde_json::to_string(&ToolCall {
@@ -7029,7 +7291,7 @@ mod scroll_tests {
     ) {
         let view = cx.new(|_| {
             let mut view = TranscriptView::new();
-            view.mono_mode("cat", 0xe86b5f, "MonoCat");
+            view.mono_mode("cat", 0xe86b5f, "MonoCat", cards::stub());
             view
         });
         view.update(cx, |view,cx| {
@@ -7050,72 +7312,38 @@ mod scroll_tests {
     }
 
     #[gpui::test]
-    fn mono_document_and_session_cards_are_one_line_like_react(cx: &mut TestAppContext) {
-        cx.update(|cx| cx.set_reduce_motion(true));
-        let start = serde_json::to_string(&ToolCall {
-            id: "t".into(),
-            name: "Bash".into(),
-            input: r#"{"command":"monocode app sessions.start --json {}"}"#.into(),
-            output: r#"{"ok":true,"result":{"sessionId":7,"accepted":true}}"#.into(),
-            state: ToolState::Completed,
-            panel: None,
-            display: None,
-        })
-        .unwrap();
-        let window = cx.update(|cx| {
-            cx.open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                        point(px(0.), px(0.)),
-                        size(px(900.), px(600.)),
-                    ))),
-                    ..Default::default()
-                },
-                |_, cx| {
-                    cx.new(|cx| {
-                        let mut view = TranscriptView::new();
-                        view.mono_mode("cat", 0xe86b5f, "MonoCat");
-                        view.patch(
-                            0,
-                            vec![
-                                row("user", "Start one and write it up"),
-                                row("tool", &start),
-                                row("assistant", "Started it."),
-                                row(
-                                    "mono-card",
-                                    r#"{"id":"c","type":"document","documentId":"d","title":"Test Document"}"#,
-                                ),
-                            ],
-                            cx,
-                        );
-                        view.set_launches(
-                            HashMap::from([(
-                                7,
-                                LaunchView {
-                                    title: "Fix the composer".into(),
-                                    state: "working",
-                                    harness: "codex".into(),
-                                    cwd: "/tmp/project".into(),
-                                },
-                            )]),
-                            cx,
-                        );
-                        view
-                    })
-                },
-            )
-            .unwrap()
+    fn a_run_with_more_than_sixty_documents_and_launches_gives_every_card_its_own_key(
+        cx: &mut TestAppContext,
+    ) {
+        let view = cx.new(|_| {
+            let mut view = TranscriptView::new();
+            view.mono_mode("cat", 0xe86b5f, "MonoCat", cards::stub());
+            view
         });
-        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
-        visual.run_until_parked();
-        let document = visual.debug_bounds("mono-artifact-card").unwrap();
-        let session = visual.debug_bounds("mono-launch-card-7").unwrap();
-        // ArtifactCard: min-h-[38px] and w-fit; LaunchedSessionCard: py-1.5
-        // around its project chip, both at most 24rem wide.
-        assert_eq!(document.size.height, px(38.));
-        assert!(document.size.width < px(384.));
-        assert_eq!(session.size.height, px(40.));
-        assert!(session.size.width <= px(384.));
+        view.update(cx, |view, cx| {
+            let mut rows = vec![row("user", "Write the reports")];
+            for n in 0..70 {
+                rows.push(row(
+                    "mono-document",
+                    &format!(r#"{{"id":"artifact:{n}","type":"document","documentId":"d{n}","title":"Report {n}"}}"#),
+                ));
+                rows.push(row("mono-launch", &format!(r#"{{"sessionId":{}}}"#, n + 1)));
+            }
+            rows.push(row("assistant", "Written and checked."));
+            view.patch(0, rows, cx);
+            let cards = |is_card: fn(&Body) -> bool| {
+                view.rows
+                    .iter()
+                    .filter(|r| is_card(&r.body))
+                    .map(|r| r.key)
+                    .collect::<Vec<_>>()
+            };
+            let documents = cards(|body| matches!(body, Body::MonoCard(_)));
+            let launches = cards(|body| matches!(body, Body::Launch(_)));
+            assert_eq!((documents.len(), launches.len()), (70, 70));
+            let keys: HashSet<_> = view.rows.iter().map(|r| r.key).collect();
+            assert_eq!(keys.len(), view.rows.len(), "no two rows share a key");
+        });
     }
 
     #[gpui::test]
@@ -7132,7 +7360,7 @@ mod scroll_tests {
                 |_, cx| {
                     cx.new(|_| {
                         let mut view = TranscriptView::new();
-                        view.mono_mode("cat", 0xe86b5f, "MonoCat");
+                        view.mono_mode("cat", 0xe86b5f, "MonoCat", cards::stub());
                         view
                     })
                 },
@@ -7162,7 +7390,10 @@ mod scroll_tests {
         cx.run_until_parked();
         window
             .update(cx, |view, w, _| {
-                assert!(view.entrances.is_empty(), "history must not slide in");
+                assert!(
+                    view.indexed.entrances.is_empty(),
+                    "history must not slide in"
+                );
                 assert!(
                     bubble_top(w) > 400.,
                     "a short Mono chat sits at the bottom, like justify-end"
@@ -7181,9 +7412,16 @@ mod scroll_tests {
                 );
                 view.streaming(true, cx);
                 view.patch(2, vec![row("user", "A sent line")], cx);
-                assert!(view.entrances.contains_key(&2), "the sent message enters");
-                assert_eq!(view.reactions.get(&0).map(|r| r.0.as_str()), Some("👍"));
-                view.entrances
+                assert!(
+                    view.indexed.entrances.contains_key(&2),
+                    "the sent message enters"
+                );
+                assert_eq!(
+                    view.indexed.reactions.get(&0).map(|r| r.0.as_str()),
+                    Some("👍")
+                );
+                view.indexed
+                    .entrances
                     .insert(2, Instant::now() - std::time::Duration::from_millis(10));
             })
             .unwrap();
@@ -7200,7 +7438,7 @@ mod scroll_tests {
             .unwrap();
         window
             .update(cx, |view, _, cx| {
-                view.entrances.clear();
+                view.indexed.entrances.clear();
                 cx.notify();
             })
             .unwrap();
@@ -7239,8 +7477,12 @@ mod scroll_tests {
                     cx,
                 );
                 view.streaming(false, cx);
-                view.prompt_rise_pending = false;
-                view.prompt_rise = Some((0, Instant::now() - std::time::Duration::from_millis(40)));
+                let chat = view.mode.chat_mut().unwrap();
+                chat.prompt_rise_pending = false;
+                chat.prompt_rise = Some((
+                    PromptAnchor::Prompt(0),
+                    Instant::now() - std::time::Duration::from_millis(40),
+                ));
             })
             .unwrap();
         cx.refresh().unwrap();
@@ -7258,12 +7500,14 @@ mod scroll_tests {
                 assert_eq!(
                     bubble.bounds.size.height.0 / w.scale_factor(),
                     36.,
-                    "React's 20px line height plus 8px padding above and below"
+                    "20px line height plus 8px padding above and below"
                 );
                 let position = bubble.bounds.top().0 / w.scale_factor();
                 let anchor = view.list.logical_scroll_top();
-                view.prompt_rise =
-                    Some((0, Instant::now() - std::time::Duration::from_millis(900)));
+                view.mode.chat_mut().unwrap().prompt_rise = Some((
+                    PromptAnchor::Prompt(0),
+                    Instant::now() - std::time::Duration::from_millis(900),
+                ));
                 cx.notify();
                 (position, anchor)
             })
@@ -7357,8 +7601,14 @@ mod scroll_tests {
                         view.live_start, 2,
                         "steering keeps the provider turn running"
                     );
-                    assert_eq!(view.anchor_turn, Some(start));
-                    assert_eq!(view.prompt_rise.map(|(at, _)| at), Some(start));
+                    assert_eq!(
+                        view.mode.chat().unwrap().anchor_turn,
+                        Some(PromptAnchor::Prompt(start))
+                    );
+                    assert_eq!(
+                        view.mode.chat().unwrap().prompt_rise.map(|(at, _)| at),
+                        Some(PromptAnchor::Prompt(start))
+                    );
                     assert!(view.list.is_following_tail());
                     assert!(!view.show_jump);
                     settle(view, cx);
@@ -7389,7 +7639,7 @@ mod scroll_tests {
                 assert!((bounds.top() - view.viewport.top()).abs() < px(1.));
                 view.list.scroll_by(px(-100.));
                 let offset = view.list.logical_scroll_top();
-                view.patch(0, view.source.clone(), cx);
+                view.patch(0, view.history_rows().to_vec(), cx);
                 assert!(
                     !view.list.is_following_tail(),
                     "a replay must respect the reader's scroll"
@@ -7400,7 +7650,7 @@ mod scroll_tests {
                     offset.offset_in_item
                 );
                 assert!(
-                    view.prompt_rise.is_none(),
+                    view.mode.chat().unwrap().prompt_rise.is_none(),
                     "a replay must not repeat the entrance"
                 );
             })
@@ -7414,35 +7664,64 @@ mod scroll_tests {
         let entity = cx.new(|_| TranscriptView::new());
         entity.update(cx, |view, cx| {
             view.patch(0, vec![row("user", "Restored history")], cx);
-            assert!(view.anchor_turn.is_none());
-            assert!(view.prompt_rise.is_none());
+            assert!(view.mode.chat().unwrap().anchor_turn.is_none());
+            assert!(view.mode.chat().unwrap().prompt_rise.is_none());
             view.streaming(true, cx);
             view.visible(false, cx);
             view.patch(1, vec![row("user", "A steer while hidden")], cx);
-            assert_eq!(view.anchor_turn, Some(1));
-            assert!(view.prompt_rise.is_none());
+            assert_eq!(
+                view.mode.chat().unwrap().anchor_turn,
+                Some(PromptAnchor::Prompt(1))
+            );
+            assert!(view.mode.chat().unwrap().prompt_rise.is_none());
             view.visible(true, cx);
             view.patch(1, vec![row("user", "A steer while hidden")], cx);
             assert!(
-                view.prompt_rise.is_none(),
+                view.mode.chat().unwrap().prompt_rise.is_none(),
                 "showing a tab must not replay a steer"
             );
 
             view.apply_preferences(
-                &crate::settings::Preferences {
+                &crate::settings::Preferences::from(monocode_core::prefs_schema::Preferences {
                     anchor_prompts: false,
                     ..Default::default()
-                },
+                }),
                 cx,
             );
             view.list.pause_following_tail();
             view.patch(2, vec![row("user", "A steer with anchoring disabled")], cx);
-            assert!(view.anchor_turn.is_none());
-            assert!(view.prompt_rise.is_none());
+            assert!(view.mode.chat().unwrap().anchor_turn.is_none());
+            assert!(view.mode.chat().unwrap().prompt_rise.is_none());
             assert!(
                 view.list.is_following_tail(),
                 "a newly sent message still resumes following"
             );
+        });
+    }
+
+    #[gpui::test]
+    fn a_mono_transcript_follows_the_tool_group_and_folding_preferences(cx: &mut TestAppContext) {
+        let entity = cx.new(|_| {
+            let mut view = TranscriptView::new();
+            view.mono_mode("cat", 0xe86b5f, "MonoCat", cards::stub());
+            view
+        });
+        entity.update(cx, |view, cx| {
+            assert!(view.phase_opens(true));
+            assert!(view.fold_work, "finished work folds by default");
+            view.apply_preferences(
+                &crate::settings::Preferences::from(monocode_core::prefs_schema::Preferences {
+                    collapse_tool_groups: true,
+                    fold_finished_work: false,
+                    ..Default::default()
+                }),
+                cx,
+            );
+            assert!(
+                !view.phase_opens(true),
+                "a running group stays collapsed when groups are set to"
+            );
+            assert!(!view.fold_work);
         });
     }
 
@@ -7492,22 +7771,16 @@ mod scroll_tests {
             .update(cx, |view, w, cx| {
                 #[cfg(target_os = "macos")]
                 {
+                    let fade = gpui_apple::metal_renderer::Marker::EdgeFade {
+                        top: TOP_FADE * w.scale_factor(),
+                        bottom: BOTTOM_INSET * w.scale_factor(),
+                    };
                     let markers: Vec<_> = w
                         .painted_quads()
                         .into_iter()
                         .filter(|q| {
-                            q.border_color
-                                == gpui_apple::metal_renderer::edge_fade_marker(
-                                    true,
-                                    TOP_FADE * w.scale_factor(),
-                                    BOTTOM_INSET * w.scale_factor(),
-                                )
-                                || q.border_color
-                                    == gpui_apple::metal_renderer::edge_fade_marker(
-                                        false,
-                                        TOP_FADE * w.scale_factor(),
-                                        BOTTOM_INSET * w.scale_factor(),
-                                    )
+                            q.border_color == fade.color(true)
+                                || q.border_color == fade.color(false)
                         })
                         .collect();
                     assert_eq!(
@@ -7520,7 +7793,7 @@ mod scroll_tests {
                 let prompt = view
                     .rows
                     .iter()
-                    .position(|r| view.messages[r.message].start == 2)
+                    .position(|r| view.messages[r.message.unwrap()].start == 2)
                     .unwrap();
                 let bounds = view.list.bounds_for_item(prompt).unwrap();
                 assert!(
@@ -7539,7 +7812,7 @@ mod scroll_tests {
                 let prompt = view
                     .rows
                     .iter()
-                    .position(|r| view.messages[r.message].start == 2)
+                    .position(|r| view.messages[r.message.unwrap()].start == 2)
                     .unwrap();
                 assert!(
                     (view.list.bounds_for_item(prompt).unwrap().top() - view.viewport.top()).abs()
@@ -7582,6 +7855,212 @@ mod scroll_tests {
                 );
                 view.jump_to_bottom(cx);
                 assert!(!view.show_jump && view.list.is_following_tail());
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn the_parts_of_one_code_fence_scroll_sideways_together(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let window = cx.update(|cx| {
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(px(0.), px(0.)),
+                        size(px(800.), px(1400.)),
+                    ))),
+                    ..Default::default()
+                },
+                |_, cx| cx.new(|_| TranscriptView::new()),
+            )
+            .unwrap()
+        });
+        let line = format!("let wide = \"{}\";\n", "w".repeat(300));
+        let answer = format!("```rust\n{}```", line.repeat(30));
+        window
+            .update(cx, |view, _, cx| {
+                view.patch(0, vec![row("user", "Show"), row("assistant", &answer)], cx);
+                settle(view, cx);
+            })
+            .unwrap();
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        display_frames(visual);
+        let x = |visual: &mut gpui::VisualTestContext, line: &'static str| {
+            visual.debug_bounds(line).unwrap().origin.x
+        };
+        let (first, second) = (x(visual, "code-line-0"), x(visual, "code-line-24"));
+        let target = visual.debug_bounds("code-line-0").unwrap().origin + point(px(100.), px(10.));
+        visual.simulate_event(gpui::ScrollWheelEvent {
+            position: target,
+            delta: gpui::ScrollDelta::Pixels(point(px(-120.), px(0.))),
+            ..Default::default()
+        });
+        display_frames(visual);
+        assert!(
+            x(visual, "code-line-0") < first,
+            "the wheel scrolls the first part"
+        );
+        assert_eq!(
+            x(visual, "code-line-24") - second,
+            x(visual, "code-line-0") - first
+        );
+    }
+    #[gpui::test]
+    fn copying_one_of_two_identical_code_blocks_marks_only_that_block(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let window = cx.update(|cx| {
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(px(0.), px(0.)),
+                        size(px(800.), px(800.)),
+                    ))),
+                    ..Default::default()
+                },
+                |_, cx| cx.new(|_| TranscriptView::new()),
+            )
+            .unwrap()
+        });
+        let block = "```rust\nlet same = 1;\n```";
+        window
+            .update(cx, |view, _, cx| {
+                view.patch(
+                    0,
+                    vec![
+                        row("user", "Show"),
+                        row("assistant", &format!("{block}\n\nand again\n\n{block}")),
+                    ],
+                    cx,
+                );
+                settle(view, cx);
+            })
+            .unwrap();
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        display_frames(visual);
+        let buttons: Vec<_> = (0..window.read_with(visual, |view, _| view.rows.len()).unwrap())
+            .filter_map(|ix| {
+                let selector: &'static str = Box::leak(format!("copy-code-{ix}").into_boxed_str());
+                Some((ix, visual.debug_bounds(selector)?))
+            })
+            .collect();
+        assert_eq!(buttons.len(), 2, "both blocks have a copy button");
+        visual.simulate_click(buttons[0].1.center(), gpui::Modifiers::none());
+        let shown = |visual: &mut gpui::VisualTestContext| {
+            window
+                .read_with(visual, |view, _| {
+                    view.rows
+                        .iter()
+                        .filter(|row| view.copied.is_shown(&Copied::Fence(row.key)))
+                        .count()
+                })
+                .unwrap()
+        };
+        assert_eq!(shown(visual), 1);
+        visual.executor().advance_clock(CODE_COPIED);
+        visual.run_until_parked();
+        assert_eq!(shown(visual), 0, "the confirmation ends by itself");
+    }
+
+    #[gpui::test]
+    fn a_copied_prompt_stops_saying_copied_after_a_moment(cx: &mut TestAppContext) {
+        let view = cx.new(|_| TranscriptView::new());
+        view.update(cx, |view, cx| view.copy_prompt(0, "Show".into(), cx));
+        view.read_with(cx, |view, _| {
+            assert!(view.copied.is_shown(&Copied::Prompt(0)))
+        });
+        cx.executor().advance_clock(PROMPT_COPIED);
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert!(!view.copied.is_shown(&Copied::Prompt(0)));
+        });
+    }
+
+    #[gpui::test]
+    fn copying_another_message_takes_the_copied_mark_from_the_first(cx: &mut TestAppContext) {
+        let view = cx.new(|_| TranscriptView::new());
+        view.update(cx, |view, cx| {
+            view.copied.flash(
+                Copied::Fence(RowKey::prose(1, 0)),
+                CODE_COPIED,
+                |view| &mut view.copied,
+                cx,
+            );
+            view.copy_prompt(0, "Show".into(), cx);
+            view.copy_prompt(4, "Again".into(), cx);
+        });
+        view.read_with(cx, |view, _| {
+            assert!(!view.copied.is_shown(&Copied::Fence(RowKey::prose(1, 0))));
+            assert!(!view.copied.is_shown(&Copied::Prompt(0)));
+            assert!(view.copied.is_shown(&Copied::Prompt(4)));
+        });
+    }
+
+    #[gpui::test]
+    fn saving_a_note_again_keeps_the_second_saved_mark_for_its_full_time(cx: &mut TestAppContext) {
+        let view = cx.new(|_| TranscriptView::new());
+        view.update(cx, |view, cx| view.note_result(3, Ok(()), cx));
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(1500));
+        cx.run_until_parked();
+        view.update(cx, |view, cx| view.note_result(3, Ok(()), cx));
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(1000));
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| assert!(view.note_saved.is_shown(&3)));
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(1100));
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| assert!(!view.note_saved.is_shown(&3)));
+    }
+
+    #[gpui::test]
+    fn a_failed_note_stays_visible_until_the_next_save(cx: &mut TestAppContext) {
+        let view = cx.new(|_| TranscriptView::new());
+        view.update(cx, |view, cx| {
+            view.note_result(3, Err("disk full".into()), cx)
+        });
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(10));
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(
+                view.indexed.note_error.get(&3).map(String::as_str),
+                Some("disk full")
+            );
+            assert!(!view.note_saved.is_shown(&3));
+        });
+        view.update(cx, |view, cx| view.note_result(3, Ok(()), cx));
+        view.read_with(cx, |view, _| {
+            assert!(view.note_saved.is_shown(&3));
+            assert!(view.indexed.note_error.is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn two_large_visible_fences_in_transcript_highlight_once_without_looping(
+        cx: &mut TestAppContext,
+    ) {
+        let line = "a".repeat(crate::memory_policy::FENCE_BYTES / 2 + 10_000);
+        let text = format!("```\n{line}\n```\n\n```\n{line}\n```\n");
+        let window = cx.open_window(Default::default(), |_, _| TranscriptView::new());
+        window
+            .update(cx, |view, _, cx| {
+                view.patch(0, vec![row("user", "Show"), row("assistant", &text)], cx);
+                settle(view, cx);
+            })
+            .unwrap();
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.simulate_resize(gpui::size(px(900.), px(600.)));
+        visual.run_until_parked();
+        window
+            .read_with(visual, |view, _| {
+                assert_eq!(view.fence_highlights.asked(), 2, "both fences stay cached");
+                assert_eq!(
+                    view.fence_highlights.started(),
+                    2,
+                    "each fence is highlighted once without thrashing"
+                );
+                assert!(view.fence_highlights.bytes() > crate::memory_policy::FENCE_BYTES);
             })
             .unwrap();
     }

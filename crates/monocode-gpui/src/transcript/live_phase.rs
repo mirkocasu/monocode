@@ -1,4 +1,4 @@
-//! ActivityPhaseGroup's bounded live window and useLivePhaseScroll.
+//! The bounded live window of an activity phase group, and its scroll.
 use gpui::{
     AnyElement, Bounds, Context, Pixels, ScrollHandle, Window, canvas, div, prelude::*, px,
 };
@@ -43,7 +43,7 @@ struct Edges {
 impl Edges {
     fn value(&self, now: Instant) -> (f32, f32) {
         let progress = self.changed.map_or(1., |at| {
-            crate::reveal::bezier(
+            crate::motion::bezier(
                 (now.duration_since(at).as_secs_f32() / 0.16).min(1.),
                 0.,
                 0.,
@@ -72,8 +72,8 @@ impl Edges {
 }
 
 /// GPUI deltas are negative toward the bottom. Consume only a direction with
-/// room, as nestedScrollAbsorbsWheel does; reaching an edge releases the next
-/// wheel to the transcript. Upward input pauses follow until the reader returns.
+/// room; reaching an edge releases the next wheel to the transcript. Upward
+/// input pauses follow until the reader returns.
 fn wheel(scroll: &ScrollHandle, following: &Cell<bool>, delta: Pixels) -> bool {
     let max = scroll.max_offset().y;
     let offset = scroll.offset().y;
@@ -145,34 +145,42 @@ fn edge_mask(scroll: &LiveScroll, begin: bool, enabled: bool) -> AnyElement {
     canvas(
         |_, _, _| {},
         move |bounds, _, window, cx| {
-            // Read during paint, after the scroller has clamped its offset and
-            // measured this frame's content. A live append can change both.
-            let offset = handle.offset().y;
-            let maximum = handle.max_offset().y;
-            let mut edges = edges.borrow_mut();
-            // Both markers must use the very same ramp for this frame.
-            if begin {
-                let target = if enabled {
-                    (
-                        if -offset > px(1.) { 24. } else { 0. },
-                        if maximum + offset > px(1.) { 32. } else { 0. },
-                    )
-                } else {
-                    (0., 0.)
-                };
-                let now = Instant::now();
-                edges.frame = edges.update(target, now, cx.reduce_motion());
-                if edges
-                    .changed
-                    .is_some_and(|at| now.duration_since(at).as_secs_f32() < 0.16)
-                {
-                    window.on_next_frame(|window, _| window.refresh());
-                }
-            }
-            let (top, bottom) = edges.frame;
-            if top > 0. || bottom > 0. {
-                paint_mask(bounds, begin, top, bottom, window);
-            }
+            let (handle, edges) = (handle.clone(), edges.clone());
+            // Live paint, so the ease redraws only the two masks.
+            window.paint_live(
+                bounds,
+                move |bounds, window, cx| {
+                    // Read during paint, after the scroller has clamped its offset and
+                    // measured this frame's content. A live append can change both.
+                    let offset = handle.offset().y;
+                    let maximum = handle.max_offset().y;
+                    let mut edges = edges.borrow_mut();
+                    // Both markers must use the very same ramp for this frame.
+                    if begin {
+                        let target = if enabled {
+                            (
+                                if -offset > px(1.) { 24. } else { 0. },
+                                if maximum + offset > px(1.) { 32. } else { 0. },
+                            )
+                        } else {
+                            (0., 0.)
+                        };
+                        let now = Instant::now();
+                        edges.frame = edges.update(target, now, cx.reduce_motion());
+                        if edges
+                            .changed
+                            .is_some_and(|at| now.duration_since(at).as_secs_f32() < 0.16)
+                        {
+                            crate::motion::live_next_frame(window);
+                        }
+                    }
+                    let (top, bottom) = edges.frame;
+                    if top > 0. || bottom > 0. {
+                        paint_mask(bounds, begin, top, bottom, window);
+                    }
+                },
+                cx,
+            );
         },
     )
     .absolute()
@@ -185,13 +193,13 @@ fn edge_mask(scroll: &LiveScroll, begin: bool, enabled: bool) -> AnyElement {
 fn paint_mask(bounds: Bounds<Pixels>, begin: bool, top: f32, bottom: f32, window: &mut Window) {
     #[cfg(target_os = "macos")]
     window.paint_layer(bounds, |window| {
-        window.paint_quad(gpui::fill(bounds, gpui::black()).border_color(
-            gpui_apple::metal_renderer::edge_fade_marker(
-                begin,
-                top * window.scale_factor(),
-                bottom * window.scale_factor(),
-            ),
-        ));
+        window.paint_quad(
+            gpui_apple::metal_renderer::Marker::EdgeFade {
+                top: top * window.scale_factor(),
+                bottom: bottom * window.scale_factor(),
+            }
+            .quad(begin, bounds),
+        );
     });
     #[cfg(not(target_os = "macos"))]
     if !begin {
@@ -238,6 +246,7 @@ mod tests {
             text: text.into(),
             first: true,
             sent_at: None,
+            action: None,
         }
     }
     fn tool(i: usize) -> Row {
@@ -301,7 +310,7 @@ mod tests {
         visual.run_until_parked();
         let (position, outer) = window
             .update(visual, |view, _, _| {
-                let scroll = &view.phase_scrolls[&1];
+                let scroll = &view.indexed.phase_scrolls[&1];
                 assert_eq!(scroll.handle.bounds().size.height, px(280.));
                 assert!(scroll.handle.max_offset().y > px(300.));
                 assert_eq!(scroll.handle.offset().y, -scroll.handle.max_offset().y);
@@ -325,7 +334,7 @@ mod tests {
         visual.run_until_parked();
         let paused = window
             .update(visual, |view, _, _| {
-                let scroll = &view.phase_scrolls[&1];
+                let scroll = &view.indexed.phase_scrolls[&1];
                 assert!(!scroll.following.get());
                 assert_eq!(
                     scroll.handle.offset().y,
@@ -349,7 +358,7 @@ mod tests {
         window
             .update(visual, |view, _, _| {
                 assert_eq!(
-                    view.phase_scrolls[&1].handle.offset().y,
+                    view.indexed.phase_scrolls[&1].handle.offset().y,
                     paused,
                     "new calls must not move a reader who scrolled up"
                 );
@@ -359,21 +368,21 @@ mod tests {
         visual.run_until_parked();
         window
             .update(visual, |view, _, _| {
-                assert!(!view.phase_scrolls[&1].following.get())
+                assert!(!view.indexed.phase_scrolls[&1].following.get())
             })
             .unwrap();
         visual.simulate_event(wheel_event(position, -10000.));
         visual.run_until_parked();
         window
             .update(visual, |view, _, cx| {
-                assert!(view.phase_scrolls[&1].following.get());
+                assert!(view.indexed.phase_scrolls[&1].following.get());
                 view.patch(view.source.len(), vec![tool(25)], cx);
             })
             .unwrap();
         visual.run_until_parked();
         window
             .update(visual, |view, _, _| {
-                let scroll = &view.phase_scrolls[&1];
+                let scroll = &view.indexed.phase_scrolls[&1];
                 assert_eq!(scroll.handle.offset().y, -scroll.handle.max_offset().y);
             })
             .unwrap();
@@ -383,8 +392,11 @@ mod tests {
         visual.run_until_parked();
         window
             .update(visual, |view, _, _| {
-                assert_eq!(view.phase_scrolls[&1].handle.offset().y, px(0.));
-                assert_eq!(view.phase_scrolls[&1].edges.borrow().frame, (0., 32.));
+                assert_eq!(view.indexed.phase_scrolls[&1].handle.offset().y, px(0.));
+                assert_eq!(
+                    view.indexed.phase_scrolls[&1].edges.borrow().frame,
+                    (0., 32.)
+                );
                 assert_eq!(outer_wheels.get(), 0);
             })
             .unwrap();
@@ -395,7 +407,10 @@ mod tests {
         visual.run_until_parked();
         window
             .update(visual, |view, _, cx| {
-                assert_eq!(view.phase_scrolls[&1].handle.bounds().size.height, px(180.));
+                assert_eq!(
+                    view.indexed.phase_scrolls[&1].handle.bounds().size.height,
+                    px(180.)
+                );
                 view.streaming(false, cx);
                 view.toggle_phase(1, true, cx);
             })
@@ -408,6 +423,65 @@ mod tests {
                     view.list.max_offset_for_scrollbar().y > px(300.),
                     "finished groups reopen at natural height"
                 );
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn the_fade_eases_without_rendering_the_transcript(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|_| TranscriptView::new())
+            })
+            .unwrap()
+        });
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        window
+            .update(visual, |view, _, cx| {
+                view.streaming(true, cx);
+                let mut rows = vec![row("user", "Inspect the project")];
+                rows.extend((0..24).map(tool));
+                view.patch(0, rows, cx);
+            })
+            .unwrap();
+        visual.run_until_parked();
+        let position = window
+            .update(visual, |view, _, cx| {
+                cx.set_reduce_motion(false);
+                view.indexed.phase_scrolls[&1].handle.bounds().center()
+            })
+            .unwrap();
+        visual.simulate_event(wheel_event(position, 80.));
+        visual.run_until_parked();
+        // The wheel's own follow-up frame, which the scroll needs.
+        visual.update(|window, cx| window.simulate_next_frame(cx));
+        visual.run_until_parked();
+        let (passes, start) = window
+            .update(visual, |view, _, _| {
+                let edges = view.indexed.phase_scrolls[&1].edges.borrow();
+                assert!(edges.changed.is_some(), "the bottom fade starts easing in");
+                (view.render_passes, edges.frame)
+            })
+            .unwrap();
+        let mut frames = 0;
+        loop {
+            std::thread::sleep(Duration::from_millis(20));
+            let ran = visual.update(|window, cx| window.simulate_next_frame(cx));
+            visual.run_until_parked();
+            if ran == 0 {
+                break;
+            }
+            frames += 1;
+            assert!(frames < 100, "the ease settles");
+        }
+        window
+            .update(visual, |view, _, _| {
+                let frame = view.indexed.phase_scrolls[&1].edges.borrow().frame;
+                assert_ne!(frame, start);
+                assert_eq!(frame, (24., 32.));
+                assert!(frames > 0);
+                assert_eq!(view.render_passes, passes, "only the masks repaint");
             })
             .unwrap();
     }
@@ -433,7 +507,7 @@ mod tests {
         visual.run_until_parked();
         window
             .update(visual, |view, _, cx| {
-                let scroll = &view.phase_scrolls[&1];
+                let scroll = &view.indexed.phase_scrolls[&1];
                 assert_eq!(scroll.handle.max_offset().y, px(0.));
                 assert_eq!(scroll.edges.borrow().frame, (0., 0.));
                 view.patch(3, (2..24).map(tool).collect(), cx);
@@ -449,7 +523,11 @@ mod tests {
                 for motion in view.motions.values_mut() {
                     assert_eq!(motion.group, Some(1));
                     assert!(!motion.opening);
-                    *motion = crate::reveal::Motion::phase(1, false, now - Duration::from_secs(25));
+                    *motion = crate::motion::DisclosureMotion::phase(
+                        1,
+                        false,
+                        now - Duration::from_secs(25),
+                    );
                     motion.duration = Duration::from_secs(100);
                 }
                 view.visible = false;

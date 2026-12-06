@@ -1,125 +1,131 @@
-//! Inbox: the original provider rail and work-item detail surface, backed by
-//! the native adapters and the desktop app's existing credential files.
+//! Inbox: the provider rail and work-item detail surface, backed by the native
+//! adapters and the desktop app's existing credential files.
+mod actions;
 mod avatar;
+mod connections;
+mod detail;
 mod diff;
 mod document;
+mod extras;
+mod list;
 mod ui;
 pub(crate) use avatar::image as avatar_image;
-pub(crate) use ui::relative_time;
+pub(crate) use ui::provider_icon;
 
+use crate::inbox_service::InboxService;
+use crate::ui::{AnchorSlot, Feedback};
 use crate::{
     diff_view::{DiffEvent, DiffView},
     input::{self, Input},
-    popover::AnchorSlot,
-    runtime::{Database, locked},
+    schedule::{self, Next, Rule},
+    store::{Database, locked},
     theme::*,
 };
+use detail::Tab;
 use gpui::{
-    App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, ListAlignment,
-    ListState, Pixels, Subscription, px,
+    App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, KeyBinding,
+    ListAlignment, ListState, MouseButton, Role, Subscription, Window, div, prelude::*, px,
 };
-use monocode_core::{
-    inbox::{self as model, Checks, Details, Diff, Item, Service, Snapshot, Thread, ViewState},
-    store::Session,
-};
+use list::poll_due;
+use monocode_core::inbox::{Item, Service, Snapshot, ViewState};
 use std::{
-    path::PathBuf,
+    collections::HashMap,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
+use ui::error;
+
+gpui::actions!(inbox, [Dismiss]);
+
+/// Escape steps back one level: the connection dialog, a confirmation, open
+/// menus, then the Inbox itself.
+pub(crate) fn bind(cx: &mut App) {
+    cx.bind_keys([KeyBinding::new("escape", Dismiss, Some("Inbox"))]);
+}
+
+/// How long a change to the view state waits, so a run of them is one write.
+const SAVE_DELAY: Duration = Duration::from_millis(400);
+
+/// Whether the Inbox has ever been fed by a provider, so it is worth polling
+/// before anyone opens it.
+pub(crate) fn used_before(store: &Database) -> bool {
+    locked(store).is_ok_and(|db| ViewState::load(&db).seen.seeded)
+}
 
 pub(crate) enum Event {
     Close,
+    /// How many items are unread changed; the shell marks the Inbox with it.
+    UnreadChanged,
     OpenSession(i64),
-    StartSession { item: Box<Item>, prompt: String },
-    ItemsChanged(Vec<Item>),
+    StartSession {
+        item: Box<Item>,
+        prompt: String,
+    },
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Tab {
-    Summary,
-    Code,
-    Checks,
+#[derive(Default, Clone, Copy)]
+struct PreloadEdits {
+    source: bool,
+    filters: bool,
+    list_width: bool,
+}
+
+#[derive(Default)]
+struct SaveState {
+    loaded: bool,
+    dirty: bool,
+    edited: PreloadEdits,
+    timer: Option<gpui::Task<()>>,
+    in_flight: Option<async_channel::Receiver<()>>,
+}
+
+/// Applies edits made before the stored view state finished loading onto the
+/// loaded state so neither side clobbers the other.
+fn merge_loaded_state(
+    mut loaded: ViewState,
+    current: &ViewState,
+    edited: PreloadEdits,
+    projects: &[PathBuf],
+    cwd: &Path,
+) -> ViewState {
+    if edited.source {
+        loaded.source = current.source;
+    }
+    if edited.filters {
+        loaded.filters = current.filters.clone();
+        loaded.hidden_linear_teams = current.hidden_linear_teams.clone();
+        loaded.hidden_jira_projects = current.hidden_jira_projects.clone();
+    } else {
+        loaded.scope_to(projects, cwd);
+    }
+    if edited.list_width {
+        loaded.list_width = current.list_width;
+    }
+    loaded.seen.seeded |= current.seen.seeded;
+    loaded.seen.pruned_through = loaded.seen.pruned_through.max(current.seen.pruned_through);
+    for (key, &at) in &current.seen.items {
+        let entry = loaded.seen.items.entry(key.clone()).or_default();
+        *entry = (*entry).max(at);
+    }
+    loaded
 }
 
 pub(crate) struct Inbox {
     store: Database,
     service: Service,
+    connections_service: Entity<InboxService>,
     projects: Vec<PathBuf>,
-    appearances:
-        std::collections::HashMap<String, monocode_core::project_appearance::ProjectAppearance>,
-    state: ViewState,
-    snapshot: Snapshot,
-    sessions: Vec<Session>,
+    appearances: Entity<crate::appearances::Appearances>,
+    sessions_error: Option<String>,
     focus: FocusHandle,
-    search: Entity<Input>,
-    comment: Entity<Input>,
-    summary_scroll: ListState,
-    summary_width: std::rc::Rc<std::cell::Cell<Pixels>>,
-    activity: Vec<ui::Activity>,
-    activity_revision: u64,
-    summary_rows: std::cell::RefCell<ui::SummaryRows>,
-    focus_comment: bool,
-    selected: Option<String>,
-    /// The address last copied and the press that copied it, until the tick fades.
-    copied_link: Option<(String, u64)>,
-    details: Option<Details>,
-    thread: Option<Thread>,
-    document: Option<Entity<document::InboxDocument>>,
-    comments: Vec<(model::Comment, Entity<document::InboxDocument>)>,
-    diff: Option<Diff>,
-    diff_view: Entity<DiffView>,
-    checks: Option<Checks>,
-    tab: Tab,
-    loading: bool,
-    detail_loading: bool,
-    extra_loading: bool,
-    posting: bool,
-    acting: bool,
-    error: Option<String>,
-    detail_error: Option<String>,
-    extra_error: Option<String>,
-    post_error: Option<String>,
-    thread_error: Option<String>,
-    expanded_comments: std::collections::HashSet<String>,
-    merge_action: String,
-    reply: Option<(String, String)>,
-    generation: u64,
-    detail_generation: u64,
-    extra_request: u64,
-    filters_open: bool,
-    connections_open: bool,
-    filter_anchor: AnchorSlot,
-    connection_anchor: AnchorSlot,
-    connect_provider: Option<String>,
-    connect_url: Entity<Input>,
-    connect_email: Entity<Input>,
-    connect_token: Entity<Input>,
-    connecting: bool,
-    connect_error: Option<String>,
-    start_project: PathBuf,
-    project_picker: bool,
-    project_anchor: AnchorSlot,
-    action_menu: bool,
-    action_anchor: AnchorSlot,
-    pr_action_anchors: [AnchorSlot; 4],
-    action_error: Option<String>,
-    action_notice: Option<String>,
-    confirm_action: Option<String>,
-    resize_start: Option<(f32, f32)>,
     active: bool,
-    refresh_queued: bool,
-    notifications: model::NotificationTracker,
-    last_refresh: Instant,
+    list: list::State,
+    detail: detail::State,
+    extras: extras::State,
+    actions: actions::State,
+    connections: connections::State,
+    save: SaveState,
     _subscriptions: Vec<Subscription>,
-}
-
-/// The inbox opens scoped to the project it was opened from.
-fn other_projects(projects: &[PathBuf], cwd: &PathBuf) -> Vec<String> {
-    projects
-        .iter()
-        .filter(|project| *project != cwd)
-        .map(|project| project.to_string_lossy().into_owned())
-        .collect()
 }
 
 impl EventEmitter<Event> for Inbox {}
@@ -130,190 +136,258 @@ impl Focusable for Inbox {
 }
 
 impl Inbox {
-    fn copy_link(&mut self, url: String, cx: &mut Context<Self>) {
-        if url.is_empty() {
-            return;
-        }
-        cx.write_to_clipboard(gpui::ClipboardItem::new_string(url.clone()));
-        let press = self.copied_link.as_ref().map_or(0, |(_, press)| press + 1);
-        self.copied_link = Some((url, press));
-        cx.notify();
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(Duration::from_secs(2)).await;
-            let _ = this.update(cx, |this, cx| {
-                if this.copied_link.as_ref().is_some_and(|(_, p)| *p == press) {
-                    this.copied_link = None;
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-    }
     pub(crate) fn new(
         store: Database,
-        projects: Vec<PathBuf>,
-        cwd: PathBuf,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        Self::new_inner(store, projects, cwd, true, cx)
-    }
-
-    fn new_inner(
-        store: Database,
+        connections: Entity<InboxService>,
         mut projects: Vec<PathBuf>,
         cwd: PathBuf,
-        poll: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let poll = crate::outside::live(cx);
         if !projects.contains(&cwd) {
             projects.push(cwd.clone());
         }
-        let (mut state, data_dir) = locked(&store)
-            .map(|db| {
-                (
-                    ViewState::load(&db),
-                    db.data_dir()
-                        .map(PathBuf::from)
-                        .unwrap_or_else(|| cwd.clone()),
-                )
-            })
-            .unwrap_or_else(|_| (ViewState::default(), cwd.clone()));
-        state.filters.hidden_projects = other_projects(&projects, &cwd);
+        let data_dir = store
+            .data_dir()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| cwd.clone());
+        let mut state = ViewState::default();
+        state.scope_to(&projects, &cwd);
+        let load_store = store.clone();
+        let loaded_state = cx.background_executor().spawn(async move {
+            load_store
+                .read(|db| Ok(ViewState::load(db)))
+                .unwrap_or_default()
+        });
+        cx.spawn(async move |this, cx| {
+            let loaded = loaded_state.await;
+            let _ = this.update(cx, |this, cx| {
+                this.save.loaded = true;
+                let edited = std::mem::take(&mut this.save.edited);
+                this.list.state = merge_loaded_state(
+                    loaded,
+                    &this.list.state,
+                    edited,
+                    &this.projects,
+                    &this.service.cwd,
+                );
+                this.recount_unread(cx);
+                if this.save.dirty {
+                    this.save(cx);
+                }
+                if std::mem::take(&mut this.list.refresh_queued) {
+                    this.refresh(cx);
+                } else if poll {
+                    this.refresh_on_open(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
         let search = cx.new(|cx| Input::field("Filter inbox", "Filter inbox", content(0.4), cx));
-        let comment = cx.new(Input::inbox_comment);
+        let comment = cx.new(|cx| {
+            let input = Input::textarea(cx).label("Comment").rows(40., 144.);
+            let placeholder = match input.submit_hint(cx) {
+                Some(keys) => format!("Leave a comment ({keys})"),
+                None => "Leave a comment".into(),
+            };
+            input.placeholder(placeholder)
+        });
         let connect_url = cx.new(|cx| Input::field("Instance URL", "https://", content(0.4), cx));
         let connect_email = cx.new(|cx| Input::field("Email", "you@example.com", content(0.4), cx));
         let connect_token =
             cx.new(|cx| Input::field("API token", "Personal access token", content(0.4), cx));
         let diff_view = cx.new(DiffView::new);
+        let appearances = crate::appearances::Appearances::global(cx);
         let subscriptions = vec![
+            cx.observe(&appearances, |_, _, cx| cx.notify()),
+            // Wait for any active background write, then flush dirty state so
+            // quitting never drops read marks or reorders writes.
+            cx.on_app_quit(|this, cx| {
+                this.save.timer.take();
+                let in_flight = this.save.in_flight.take();
+                let pending = this.save.dirty.then(|| {
+                    this.save.dirty = false;
+                    (
+                        this.save.loaded,
+                        this.save.edited,
+                        this.projects.clone(),
+                        this.service.cwd.clone(),
+                        this.list.state.clone(),
+                        this.store.clone(),
+                    )
+                });
+                let bg = cx.background_executor().clone();
+                async move {
+                    if let Some(in_flight) = in_flight {
+                        let _ = in_flight.recv().await;
+                    }
+                    if let Some((loaded, edited, projects, cwd, state, store)) = pending {
+                        store.flush_writes().await;
+                        bg.spawn(async move {
+                            let _ = locked(&store).and_then(|db| {
+                                let state = if loaded {
+                                    state
+                                } else {
+                                    merge_loaded_state(
+                                        ViewState::load(&db),
+                                        &state,
+                                        edited,
+                                        &projects,
+                                        &cwd,
+                                    )
+                                };
+                                state.save(&db)
+                            });
+                        })
+                        .await;
+                    }
+                }
+            }),
             cx.subscribe(&search, |_, _, _: &input::Changed, cx| cx.notify()),
             cx.subscribe(&comment, |this, _, _: &input::Changed, cx| {
-                let count = this.summary_scroll.item_count();
-                this.summary_scroll
+                let count = this.detail.summary_scroll.item_count();
+                this.detail
+                    .summary_scroll
                     .remeasure_items(count.saturating_sub(1)..count);
                 cx.notify();
             }),
             cx.subscribe(&comment, |this, _, _: &input::Submitted, cx| {
                 this.post_comment(cx)
             }),
-            cx.subscribe(&diff_view, |this, _, event: &DiffEvent, cx| {
-                if let DiffEvent::Comment(text) = event {
-                    this.comment
-                        .update(cx, |input, cx| input.set_text(text.clone(), cx));
-                    this.tab = Tab::Summary;
-                    this.summary_scroll.scroll_to_end();
-                    this.focus_comment = true;
-                    cx.notify();
-                }
-            }),
+            cx.subscribe_in(
+                &diff_view,
+                window,
+                |this, _, event: &DiffEvent, window, cx| {
+                    if let DiffEvent::Comment(text) = event {
+                        this.actions
+                            .comment
+                            .update(cx, |input, cx| input.set_text(text.clone(), cx));
+                        this.detail.tab = Tab::Summary;
+                        this.detail.summary_scroll.scroll_to_end();
+                        window.focus(&this.actions.comment.focus_handle(cx), cx);
+                        cx.notify();
+                    }
+                },
+            ),
         ];
         if poll {
-            cx.spawn(async move |this, cx| {
-                if this.update(cx, |this, cx| this.refresh(cx)).is_err() {
-                    return;
-                }
-                loop {
-                    cx.background_executor()
-                        .timer(Duration::from_secs(30))
-                        .await;
-                    if this
-                        .update(cx, |this, cx| {
-                            let interval = Duration::from_secs(if this.active { 120 } else { 300 });
-                            if this.last_refresh.elapsed() >= interval {
-                                this.refresh(cx);
-                            }
-                            if this.active
-                                && this.selected.is_some()
-                                && !this.detail_loading
-                                && !this.posting
-                                && !this.acting
-                            {
-                                this.load_detail(false, cx);
-                                if this.tab == Tab::Checks && !this.extra_loading {
-                                    this.checks = None;
-                                    this.set_tab(Tab::Checks, cx);
-                                }
-                            }
-                        })
-                        .is_err()
-                    {
-                        break;
+            schedule::every(
+                cx,
+                Duration::from_secs(30),
+                Rule::Always,
+                |this: &mut Self, tick, cx| {
+                    let Some(due) = poll_due(
+                        tick.visibility,
+                        this.active,
+                        this.list.last_refresh.elapsed(),
+                    ) else {
+                        return Next::Idle;
+                    };
+                    if due.list {
+                        this.refresh(cx);
                     }
-                }
-            })
-            .detach();
+                    if due.detail
+                        && this.list.selected.is_some()
+                        && !this.detail.loading
+                        && !this.actions.posting
+                        && !this.actions.acting
+                    {
+                        this.load_detail(false, cx);
+                        if this.detail.tab == Tab::Checks && !this.extras.loading {
+                            this.refresh_checks(cx);
+                        }
+                    }
+                    Next::Every
+                },
+            );
         }
         Self {
             service: Service {
                 data_dir,
                 cwd: cwd.clone(),
             },
+            connections_service: connections,
             store,
             projects,
-            appearances: Default::default(),
-            state,
-            snapshot: Snapshot::default(),
-            sessions: vec![],
+            appearances,
+            sessions_error: None,
             focus: cx.focus_handle(),
-            search,
-            comment,
-            summary_scroll: ListState::new(0, ListAlignment::Top, px(200.)),
-            summary_width: Default::default(),
-            activity: vec![],
-            activity_revision: 0,
-            summary_rows: Default::default(),
-            focus_comment: false,
-            selected: None,
-            copied_link: None,
-            details: None,
-            thread: None,
-            document: None,
-            comments: vec![],
-            diff: None,
-            diff_view,
-            checks: None,
-            tab: Tab::Summary,
-            loading: false,
-            detail_loading: false,
-            extra_loading: false,
-            posting: false,
-            acting: false,
-            error: None,
-            detail_error: None,
-            extra_error: None,
-            post_error: None,
-            thread_error: None,
-            expanded_comments: Default::default(),
-            merge_action: "merge".into(),
-            reply: None,
-            generation: 0,
-            detail_generation: 0,
-            extra_request: 0,
-            filters_open: false,
-            connections_open: false,
-            filter_anchor: AnchorSlot::default(),
-            connection_anchor: AnchorSlot::default(),
-            connect_provider: None,
-            connect_url,
-            connect_email,
-            connect_token,
-            connecting: false,
-            connect_error: None,
-            start_project: cwd,
-            project_picker: false,
-            project_anchor: AnchorSlot::default(),
-            action_menu: false,
-            action_anchor: AnchorSlot::default(),
-            pr_action_anchors: std::array::from_fn(|_| AnchorSlot::default()),
-            action_error: None,
-            action_notice: None,
-            confirm_action: None,
-            resize_start: None,
             active: false,
-            refresh_queued: false,
-            notifications: model::NotificationTracker::default(),
-            last_refresh: Instant::now(),
+            list: list::State {
+                state,
+                snapshot: Snapshot::default(),
+                unread: 0,
+                item_index: HashMap::new(),
+                rows: Vec::new(),
+                linked: vec![],
+                search,
+                selected: None,
+                loading: false,
+                error: None,
+                filters_open: false,
+                filter_anchor: AnchorSlot::default(),
+                resize_start: None,
+                refresh_queued: false,
+                last_refresh: Instant::now(),
+                fetched: None,
+            },
+            detail: detail::State {
+                tab: Tab::Summary,
+                details: None,
+                thread: None,
+                generation: 0,
+                loading: false,
+                stale: true,
+                error: None,
+                thread_error: None,
+                copied_link: Feedback::single(),
+                document: None,
+                documents: HashMap::new(),
+                summary_scroll: ListState::new(0, ListAlignment::Top, px(200.)),
+                summary_width: Default::default(),
+                activity: vec![],
+                activity_revision: 0,
+                summary_rows: Default::default(),
+                expanded_comments: Default::default(),
+            },
+            extras: extras::State {
+                request: 0,
+                loading: false,
+                error: None,
+                diff_truncated: None,
+                diff_view,
+                checks: None,
+            },
+            actions: actions::State {
+                comment,
+                posting: false,
+                post_error: None,
+                reply: None,
+                acting: false,
+                merge_action: "merge".into(),
+                start_project: cwd,
+                project_picker: false,
+                project_anchor: AnchorSlot::default(),
+                action_menu: false,
+                action_anchor: AnchorSlot::default(),
+                pr_action_anchors: std::array::from_fn(|_| AnchorSlot::default()),
+                error: None,
+                notice: None,
+                confirm_action: None,
+            },
+            connections: connections::State {
+                menu_open: false,
+                anchor: AnchorSlot::default(),
+                provider: None,
+                url: connect_url,
+                email: connect_email,
+                token: connect_token,
+                connecting: false,
+                error: None,
+            },
+            save: SaveState::default(),
             _subscriptions: subscriptions,
         }
     }
@@ -330,42 +404,29 @@ impl Inbox {
         if self.projects != projects || self.service.cwd != cwd {
             let switched = self.service.cwd != cwd;
             if switched {
-                self.state.filters.hidden_projects = other_projects(&projects, &cwd);
-                self.save();
+                self.list.state.scope_to(&projects, &cwd);
+                self.save(cx);
             }
             self.projects = projects;
             self.service.cwd = cwd.clone();
-            self.start_project = cwd;
+            self.actions.start_project = cwd;
             if switched {
-                let visible = self.visible_items(cx);
+                let visible = self.visible_indices(cx);
                 if self
+                    .list
                     .selected
                     .as_ref()
-                    .is_some_and(|key| !visible.iter().any(|item| &item.key() == key))
+                    .is_some_and(|key| !visible.iter().any(|&ix| &self.list.rows[ix].key == key))
                 {
                     self.deselect(cx);
                     if self.active
-                        && let Some(item) = visible.first()
+                        && let Some(key) = self.first_visible_key(cx)
                     {
-                        self.select(item.key(), cx);
+                        self.select(key, cx);
                     }
                 }
             }
             self.refresh(cx);
-        }
-    }
-
-    pub(crate) fn set_appearances(
-        &mut self,
-        appearances: std::collections::HashMap<
-            String,
-            monocode_core::project_appearance::ProjectAppearance,
-        >,
-        cx: &mut Context<Self>,
-    ) {
-        if self.appearances != appearances {
-            self.appearances = appearances;
-            cx.notify();
         }
     }
 
@@ -376,587 +437,1286 @@ impl Inbox {
         self.active = active;
         if active {
             if let Some(item) = self.item() {
-                self.state.seen.mark(&item);
-                self.save();
-            } else if let Some(item) = self.visible_items(cx).first() {
-                self.select(item.key(), cx);
+                self.mark_seen(&item, cx);
+            } else if let Some(key) = self.first_visible_key(cx) {
+                self.select(key, cx);
             }
         }
         cx.notify();
     }
 
-    pub(crate) fn unread_count(&self) -> usize {
-        self.snapshot
-            .items
-            .iter()
-            .filter(|item| self.state.seen.unseen(item))
-            .count()
-    }
-
-    pub(crate) fn connection_statuses(&self) -> std::collections::HashMap<String, (bool, String)> {
-        let mut statuses = self
-            .snapshot
-            .connections
-            .iter()
-            .map(|(provider, status)| {
-                let description = if !status.connected {
-                    "Not connected".into()
-                } else if !status.site.is_empty() {
-                    status.site.clone()
-                } else if !status.url.is_empty() {
-                    status.url.clone()
-                } else if !status.organization.is_empty() {
-                    status.organization.clone()
-                } else {
-                    "Connected".into()
-                };
-                (provider.clone(), (status.connected, description))
-            })
-            .collect::<std::collections::HashMap<_, _>>();
-        for (provider, error) in &self.snapshot.errors {
-            if !statuses.contains_key(provider) {
-                statuses.insert(provider.clone(), (false, error.clone()));
-            }
-        }
-        statuses
-    }
-
-    pub(crate) fn refresh(&mut self, cx: &mut Context<Self>) {
-        if self.loading {
-            self.refresh_queued = true;
+    /// Writes the view state a moment later, off the UI thread: it changes on
+    /// every selection, and a write waits for the store, which workers share.
+    fn save(&mut self, cx: &mut Context<Self>) {
+        self.save.dirty = true;
+        if !self.save.loaded || self.save.timer.is_some() || self.save.in_flight.is_some() {
             return;
         }
-        self.loading = true;
-        self.last_refresh = Instant::now();
-        self.generation += 1;
-        let generation = self.generation;
-        let service = self.service.clone();
-        let state = self.state.clone();
-        let projects = self.projects.clone();
-        let scope = self.fetch_scope();
-        let store = self.store.clone();
-        let task = cx.background_executor().spawn(async move {
-            let snapshot = service.list(&projects, &state);
-            let sessions = locked(&store)
-                .and_then(|db| db.sessions())
-                .unwrap_or_default();
-            (snapshot, sessions)
-        });
-        cx.spawn(async move |this, cx| {
-            let (mut snapshot, sessions) = task.await;
+        self.save.timer = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SAVE_DELAY).await;
             let _ = this.update(cx, |this, cx| {
-                if this.generation != generation {
-                    return;
+                this.save.timer = None;
+                if this.save.dirty && this.save.in_flight.is_none() {
+                    this.flush_save(cx);
                 }
-                this.loading = false;
-                if scope != this.fetch_scope() {
-                    this.refresh_queued = false;
-                    this.refresh(cx);
-                    return;
+            });
+        }));
+    }
+
+    fn flush_save(&mut self, cx: &mut Context<Self>) {
+        self.save.dirty = false;
+        let state = self.list.state.clone();
+        let (done_tx, done_rx) = async_channel::bounded(1);
+        self.save.in_flight = Some(done_rx);
+        let write = self.store.write(cx, move |db| state.save(db));
+        cx.spawn(async move |this, cx| {
+            let result = write.await;
+            drop(done_tx);
+            let _ = this.update(cx, |this, cx| {
+                this.save.in_flight = None;
+                if let Err(error) = result {
+                    this.list.error = Some(error);
+                    cx.notify();
                 }
-                let appeared = this.notifications.observe(&snapshot, scope);
-                // A temporary outage must not erase the last usable provider list.
-                for provider in snapshot.errors.keys() {
-                    snapshot.items.extend(
-                        this.snapshot
-                            .items
-                            .iter()
-                            .filter(|i| &i.provider == provider)
-                            .cloned(),
+                if this.save.dirty {
+                    this.save(cx);
+                }
+            });
+        })
+        .detach();
+    }
+}
+
+impl gpui::Render for Inbox {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let list = self.list_view(cx);
+        let detail = self.detail_view(window, cx);
+        div()
+            .id("inbox-view")
+            .role(Role::Group)
+            .aria_label("Inbox")
+            .track_focus(&self.focus)
+            .relative()
+            .size_full()
+            .flex()
+            .flex_col()
+            .key_context("Inbox")
+            .on_action(cx.listener(|this, _: &Dismiss, _, cx| {
+                if this.connections.provider.is_some() && !this.connections.connecting {
+                    this.connections.provider = None;
+                } else if this.actions.confirm_action.is_some() && !this.actions.acting {
+                    this.actions.confirm_action = None;
+                } else if this.list.filters_open
+                    || this.connections.menu_open
+                    || this.actions.project_picker
+                    || this.actions.action_menu
+                {
+                    this.list.filters_open = false;
+                    this.connections.menu_open = false;
+                    this.actions.project_picker = false;
+                    this.actions.action_menu = false;
+                } else {
+                    cx.emit(Event::Close);
+                }
+                cx.notify();
+            }))
+            .on_mouse_move(
+                cx.listener(|this, event: &gpui::MouseMoveEvent, window, cx| {
+                    if let Some((start, width)) = this.list.resize_start {
+                        let max = (f32::from(window.viewport_size().width) * 0.5).clamp(240., 420.);
+                        this.list.state.list_width =
+                            (width + f32::from(event.position.x) - start).clamp(240., max);
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.list.resize_start.take().is_some() {
+                        if !this.save.loaded {
+                            this.save.edited.list_width = true;
+                        }
+                        this.save(cx);
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.list.resize_start.take().is_some() {
+                        if !this.save.loaded {
+                            this.save.edited.list_width = true;
+                        }
+                        this.save(cx);
+                        cx.notify();
+                    }
+                }),
+            )
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .flex()
+                    .child(list)
+                    .child(div().flex_1().min_w_0().min_h_0().child(detail)),
+            )
+            .when_some(self.list.error.clone(), |d, text| d.child(error(text)))
+            .when_some(self.sessions_error.clone(), |d, text| d.child(error(text)))
+            .when(self.list.filters_open, |d| d.child(self.filters_menu(cx)))
+            .when(self.connections.menu_open, |d| {
+                d.child(self.connection_menu(cx))
+            })
+            .when(self.actions.project_picker, |d| {
+                d.child(self.project_menu(cx))
+            })
+            .when(self.actions.action_menu, |d| {
+                d.child(self.action_menu_view(cx))
+            })
+            .when(self.connections.provider.is_some(), |d| {
+                d.child(crate::modal::window_overlay(
+                    window,
+                    self.connection_dialog(cx),
+                ))
+            })
+            .when(self.actions.confirm_action.is_some(), |d| {
+                d.child(self.action_confirmation(cx))
+            })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::detail::{Linked, ParsedThread, Tab, body_key};
+    use super::list::{PollDue, fallback_source, merge, open_refresh_due, poll_due};
+    use super::*;
+    use crate::schedule::Visibility;
+    use gpui::{TestAppContext, WindowHandle};
+    use monocode_core::{
+        inbox::{self as model, Check, Checks, Details, Provider, Status, Thread},
+        session_groups::WorkItem,
+    };
+    use std::path::Path;
+    use std::time::Duration;
+
+    #[test]
+    fn a_hidden_app_does_not_poll_the_inbox_view() {
+        let waited = Duration::from_secs(400);
+        assert_eq!(poll_due(Visibility::Hidden, true, waited), None);
+        assert_eq!(
+            poll_due(Visibility::Inactive, true, Duration::from_secs(60)),
+            Some(PollDue {
+                list: false,
+                detail: true
+            })
+        );
+        let closed = poll_due(Visibility::Active, false, Duration::from_secs(200));
+        assert_eq!(
+            closed,
+            Some(PollDue {
+                list: false,
+                detail: false
+            }),
+            "a closed Inbox refreshes every five minutes"
+        );
+    }
+
+    #[test]
+    fn an_inbox_nobody_fed_is_not_polled_before_it_is_opened() {
+        let store =
+            Database::new(monocode_core::store::Store::open(Path::new(":memory:")).unwrap());
+        assert!(!used_before(&store));
+        let mut state = ViewState::default();
+        state
+            .seen
+            .seed(&[item("github", 1, "2026-01-01T00:00:00Z")]);
+        state.save(&locked(&store).unwrap()).unwrap();
+        assert!(used_before(&store));
+    }
+
+    fn item(provider: &str, number: i64, updated: &str) -> Item {
+        Item {
+            provider: Provider::parse(provider).unwrap(),
+            kind: "pr".into(),
+            number,
+            repo: "acme/app".into(),
+            updated_at: updated.into(),
+            ..Default::default()
+        }
+    }
+    fn connected(providers: &[&str]) -> Snapshot {
+        Snapshot {
+            connections: providers
+                .iter()
+                .map(|p| {
+                    (
+                        Provider::parse(p).unwrap(),
+                        Status {
+                            connected: true,
+                            ..Default::default()
+                        },
+                    )
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn an_offline_github_keeps_its_rows_and_the_source() {
+        let offline = || {
+            let mut fresh = connected(&["linear"]);
+            fresh.connections.insert(
+                Provider::GitHub,
+                Status {
+                    installed: true,
+                    ..Default::default()
+                },
+            );
+            fresh.items = vec![item("linear", 2, "2026-01-03T00:00:00Z")];
+            fresh
+        };
+        let mut merged = connected(&["github", "linear"]);
+        merged.items = vec![item("github", 1, "2026-01-02T00:00:00Z")];
+        // The outage outlasts several polls.
+        for _ in 0..3 {
+            merged = merge(&merged, offline());
+            assert!(merged.errors.contains_key(&Provider::GitHub));
+            assert!(
+                merged.connections[&Provider::GitHub].connected,
+                "it stays in the source bar"
+            );
+            assert_eq!(
+                merged.items.iter().map(|i| i.number).collect::<Vec<_>>(),
+                [2, 1],
+                "the last GitHub rows stay, newest first"
+            );
+            assert_eq!(fallback_source(&merged, Provider::GitHub), None);
+        }
+    }
+
+    #[test]
+    fn a_github_that_was_never_connected_or_signed_out_is_dropped() {
+        let mut fresh = connected(&["linear"]);
+        fresh
+            .connections
+            .insert(Provider::GitHub, Status::default());
+        let merged = merge(&connected(&["linear"]), fresh);
+        assert!(merged.errors.is_empty());
+        assert_eq!(
+            fallback_source(&merged, Provider::GitHub),
+            Some(Provider::Linear)
+        );
+
+        let mut fresh = connected(&["linear"]);
+        fresh
+            .connections
+            .insert(Provider::GitHub, Status::default());
+        let mut previous = connected(&["github", "linear"]);
+        previous.items = vec![item("github", 1, "2026-01-02T00:00:00Z")];
+        let merged = merge(&previous, fresh);
+        assert!(
+            merged.errors.is_empty() && merged.items.is_empty(),
+            "without gh installed it is gone, not offline"
+        );
+    }
+
+    #[test]
+    fn a_failed_tracker_fetch_keeps_the_teams_and_projects_to_hide() {
+        let option = |id: &str| model::OptionRow {
+            id: id.into(),
+            ..Default::default()
+        };
+        let mut previous = connected(&["linear", "jira"]);
+        previous.linear_teams = vec![option("web")];
+        previous.jira_projects = vec![option("10001")];
+        let mut failed = connected(&["linear", "jira"]);
+        failed
+            .errors
+            .insert(Provider::Linear, "rate limited".into());
+        let merged = merge(&previous, failed);
+        assert_eq!(merged.linear_teams, [option("web")]);
+        assert!(merged.jira_projects.is_empty(), "Jira answered");
+
+        let mut answered = connected(&["linear"]);
+        answered.linear_teams = vec![option("mobile")];
+        let merged = merge(&previous, answered);
+        assert_eq!(merged.linear_teams, [option("mobile")]);
+    }
+
+    #[test]
+    fn a_refresh_keeps_the_order_core_gave_it_unless_old_rows_came_back() {
+        let mut fresh = connected(&["github"]);
+        fresh.items = vec![
+            item("github", 1, "2026-01-01T00:00:00Z"),
+            item("github", 2, "2026-03-01T00:00:00Z"),
+        ];
+        let merged = merge(&Snapshot::default(), fresh);
+        assert_eq!(
+            merged.items.iter().map(|i| i.number).collect::<Vec<_>>(),
+            [1, 2]
+        );
+    }
+
+    #[gpui::test]
+    fn the_comment_hint_names_the_submit_key_of_the_keymap(cx: &mut TestAppContext) {
+        cx.update(crate::input::bind);
+        let store = monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap();
+        let (_, inbox) = crate::ui::testing::open_under_workspace(cx, |window, cx| {
+            cx.new(|cx| {
+                Inbox::new(
+                    Database::new(store),
+                    cx.new(|_| InboxService::default()),
+                    vec![],
+                    PathBuf::from("/private/tmp/inbox-hint"),
+                    window,
+                    cx,
+                )
+            })
+        });
+        let key = if cfg!(target_os = "macos") {
+            "⌘"
+        } else {
+            "Ctrl+"
+        };
+        inbox.read_with(cx, |inbox, cx| {
+            assert_eq!(
+                inbox.actions.comment.read(cx).placeholder_text().as_ref(),
+                format!("Leave a comment ({key}↩)")
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn escape_closes_open_menus_before_the_inbox(cx: &mut TestAppContext) {
+        cx.update(bind);
+        let store = monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap();
+        let store = Database::new(store);
+        let (window, inbox) = crate::ui::testing::open_under_workspace(cx, |window, cx| {
+            cx.new(|cx| {
+                Inbox::new(
+                    store,
+                    cx.new(|_| InboxService::default()),
+                    vec![],
+                    PathBuf::from("/private/tmp/inbox-p66"),
+                    window,
+                    cx,
+                )
+            })
+        });
+        let closed = std::rc::Rc::new(std::cell::Cell::new(false));
+        let seen = closed.clone();
+        let subscription = cx.update(|cx| {
+            cx.subscribe(&inbox, move |_, event: &Event, _| {
+                if matches!(event, Event::Close) {
+                    seen.set(true);
+                }
+            })
+        });
+        window
+            .update(cx, |_, window, cx| {
+                inbox.update(cx, |inbox, cx| {
+                    inbox.list.filters_open = true;
+                    window.focus(&inbox.focus, cx);
+                    cx.notify();
+                })
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.simulate_keystrokes(window.into(), "escape");
+        assert!(!inbox.read_with(cx, |inbox, _| inbox.list.filters_open));
+        assert!(!closed.get());
+        cx.simulate_keystrokes(window.into(), "escape");
+        assert!(closed.get());
+        let dismissed = window.read_with(cx, |host, _| host.dismissed).unwrap();
+        assert!(!dismissed, "the shell's Escape never ran");
+        drop(subscription);
+    }
+
+    fn open(cx: &mut TestAppContext) -> WindowHandle<Inbox> {
+        let store = monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap();
+        let store = Database::new(store);
+        cx.update(|cx| {
+            cx.open_window(Default::default(), |window, cx| {
+                cx.new(|cx| {
+                    Inbox::new(
+                        store,
+                        cx.new(|_| InboxService::default()),
+                        vec![],
+                        PathBuf::from("/private/tmp/inbox-p21"),
+                        window,
+                        cx,
+                    )
+                })
+            })
+            .unwrap()
+        })
+    }
+
+    #[gpui::test]
+    fn a_run_of_view_changes_is_written_once_after_the_delay(cx: &mut TestAppContext) {
+        let store = monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap();
+        let store = Database::new(store);
+        let shared = store.clone();
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |window, cx| {
+                cx.new(|cx| {
+                    Inbox::new(
+                        store,
+                        cx.new(|_| InboxService::default()),
+                        vec![],
+                        PathBuf::from("/private/tmp/inbox-p48"),
+                        window,
+                        cx,
+                    )
+                })
+            })
+            .unwrap()
+        });
+        let saved = || {
+            shared
+                .lock()
+                .unwrap()
+                .setting("native-inbox-state")
+                .unwrap()
+        };
+        window
+            .update(cx, |inbox, _, cx| {
+                for number in 1..=3 {
+                    inbox.mark_seen(&item("github", number, "2026-01-01T00:00:00Z"), cx);
+                }
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(saved().is_none(), "nothing is written while changes arrive");
+        cx.executor().advance_clock(SAVE_DELAY);
+        cx.run_until_parked();
+        let state: ViewState =
+            serde_json::from_str(&saved().expect("written after the delay")).unwrap();
+        assert_eq!(state.seen.items.len(), 3, "the run went out in one write");
+    }
+
+    #[gpui::test]
+    fn quitting_writes_the_view_state_that_was_waiting(cx: &mut TestAppContext) {
+        let store = monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap();
+        let store = Database::new(store);
+        let shared = store.clone();
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |window, cx| {
+                cx.new(|cx| {
+                    Inbox::new(
+                        store,
+                        cx.new(|_| InboxService::default()),
+                        vec![],
+                        PathBuf::from("/private/tmp/inbox-p48-quit"),
+                        window,
+                        cx,
+                    )
+                })
+            })
+            .unwrap()
+        });
+        window
+            .update(cx, |inbox, _, cx| {
+                inbox.mark_seen(&item("github", 1, "2026-01-01T00:00:00Z"), cx);
+            })
+            .unwrap();
+        cx.update(|cx| cx.shutdown());
+        let saved = shared
+            .lock()
+            .unwrap()
+            .setting("native-inbox-state")
+            .unwrap()
+            .expect("written on quit");
+        let state: ViewState = serde_json::from_str(&saved).unwrap();
+        assert_eq!(state.seen.items.len(), 1);
+    }
+
+    #[gpui::test]
+    fn a_change_while_saving_flushes_in_order_on_quit(cx: &mut TestAppContext) {
+        let store = monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap();
+        let store = Database::new(store);
+        let shared = store.clone();
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |window, cx| {
+                cx.new(|cx| {
+                    Inbox::new(
+                        store,
+                        cx.new(|_| InboxService::default()),
+                        vec![],
+                        PathBuf::from("/private/tmp/inbox-p48-inflight"),
+                        window,
+                        cx,
+                    )
+                })
+            })
+            .unwrap()
+        });
+        let (gate_tx, gate_rx) = async_channel::bounded::<()>(1);
+        let (done_tx, done_rx) = async_channel::bounded::<()>(1);
+        let stale_store = shared.clone();
+        cx.background_executor
+            .spawn(async move {
+                let _ = gate_rx.recv().await;
+                let mut stale = ViewState::default();
+                stale.seen.mark(&item("github", 1, "2026-01-01T00:00:00Z"));
+                let _ = locked(&stale_store).and_then(|db| stale.save(&db));
+                drop(done_tx);
+            })
+            .detach();
+        window
+            .update(cx, |inbox, _, cx| {
+                inbox.save.in_flight = Some(done_rx);
+                inbox.mark_seen(&item("github", 1, "2026-01-01T00:00:00Z"), cx);
+                inbox.mark_seen(&item("github", 2, "2026-01-01T00:00:00Z"), cx);
+                assert!(inbox.save.timer.is_none(), "waits for the active write");
+                assert!(inbox.save.dirty);
+            })
+            .unwrap();
+        // Unblocks the in-flight write once shutdown polls background work.
+        cx.background_executor
+            .spawn(async move {
+                let _ = gate_tx.send(()).await;
+            })
+            .detach();
+        cx.update(|cx| cx.shutdown());
+        let saved = shared
+            .lock()
+            .unwrap()
+            .setting("native-inbox-state")
+            .unwrap()
+            .expect("latest state written after in-flight save");
+        let state: ViewState = serde_json::from_str(&saved).unwrap();
+        assert_eq!(state.seen.items.len(), 2);
+    }
+
+    #[gpui::test]
+    fn changes_before_stored_state_loads_preserve_saved_view_state(cx: &mut TestAppContext) {
+        let store = monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap();
+        let mut stored = ViewState {
+            source: Provider::Linear,
+            hidden_linear_teams: vec!["ops".into()],
+            hidden_jira_projects: vec!["ENG".into()],
+            list_width: 360.,
+            ..Default::default()
+        };
+        stored.filters.assigned_to_me = true;
+        stored.seen.seeded = true;
+        stored.seen.mark(&item("github", 1, "2026-01-01T00:00:00Z"));
+        stored.save(&store).unwrap();
+
+        let store = Database::new(store);
+        let shared = store.clone();
+        let proj_a = PathBuf::from("/private/tmp/inbox-r1-16-a");
+        let proj_b = PathBuf::from("/private/tmp/inbox-r1-16-b");
+        let window = cx.update(|cx| {
+            let proj_a = proj_a.clone();
+            let proj_b = proj_b.clone();
+            cx.open_window(Default::default(), |window, cx| {
+                cx.new(|cx| {
+                    Inbox::new(
+                        store,
+                        cx.new(|_| InboxService::default()),
+                        vec![proj_a.clone(), proj_b],
+                        proj_a,
+                        window,
+                        cx,
+                    )
+                })
+            })
+            .unwrap()
+        });
+        // Trigger saves before the background ViewState::load returns.
+        window
+            .update(cx, |inbox, _, cx| {
+                assert!(!inbox.save.loaded);
+                inbox.set_context(vec![proj_a.clone(), proj_b.clone()], proj_b.clone(), cx);
+                inbox.mark_seen(&item("github", 2, "2026-01-02T00:00:00Z"), cx);
+                assert!(
+                    inbox.save.timer.is_none(),
+                    "saves wait until the stored state has loaded"
+                );
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.executor().advance_clock(SAVE_DELAY);
+        cx.run_until_parked();
+        window
+            .update(cx, |inbox, _, _| {
+                assert_eq!(
+                    inbox.list.state.filters.hidden_projects,
+                    vec![proj_a.to_string_lossy().into_owned()],
+                    "the switched cwd scope stays applied in memory"
+                );
+            })
+            .unwrap();
+        let saved = shared
+            .lock()
+            .unwrap()
+            .setting("native-inbox-state")
+            .unwrap()
+            .expect("merged state saved after load");
+        let state: ViewState = serde_json::from_str(&saved).unwrap();
+        assert_eq!(state.source, Provider::Linear);
+        assert!(state.filters.assigned_to_me);
+        assert_eq!(state.hidden_linear_teams, vec!["ops"]);
+        assert_eq!(state.hidden_jira_projects, vec!["ENG"]);
+        assert_eq!(state.list_width, 360.);
+        assert!(state.seen.seeded);
+        assert_eq!(state.seen.items.len(), 2);
+    }
+
+    #[gpui::test]
+    fn the_unread_count_follows_the_snapshot_and_the_marks(cx: &mut TestAppContext) {
+        let window = open(cx);
+        window
+            .update(cx, |inbox, _, cx| {
+                let first = item("github", 1, "2026-01-02T00:00:00Z");
+                let second = item("github", 2, "2026-01-02T00:00:00Z");
+                inbox.list.state.seen.seeded = true;
+                inbox.set_snapshot(
+                    Snapshot {
+                        items: vec![first.clone(), second],
+                        ..Default::default()
+                    },
+                    cx,
+                );
+                assert_eq!(inbox.unread_count(), 2);
+                inbox.mark_seen(&first, cx);
+                assert_eq!(inbox.unread_count(), 1);
+                inbox.list.state.seen.items.clear();
+                assert_eq!(
+                    inbox.unread_count(),
+                    1,
+                    "the count is cached, so it moves only when the Inbox recounts"
+                );
+                inbox.recount_unread(cx);
+                assert_eq!(inbox.unread_count(), 2);
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn a_heartbeat_reads_the_last_rows_only_when_they_answer_its_question(cx: &mut TestAppContext) {
+        let window = open(cx);
+        cx.run_until_parked();
+        window
+            .update(cx, |inbox, _, cx| {
+                let mono = inbox.service.cwd.to_string_lossy().into_owned();
+                let other = "/private/tmp/inbox-other".to_string();
+                inbox.projects = vec![PathBuf::from(&other), inbox.service.cwd.clone()];
+                // The default lists every state, which a heartbeat never asks for.
+                inbox.list.state.filters.status.open = true;
+                let mut mine = item("github", 1, "2026-01-02T00:00:00Z");
+                mine.project_path = mono.clone();
+                let mut theirs = item("github", 2, "2026-01-02T00:00:00Z");
+                theirs.project_path = other.clone();
+                let mut issue = item("linear", 3, "2026-01-02T00:00:00Z");
+                issue.project_path = mono.clone();
+                let mut snapshot = connected(&["github", "linear"]);
+                snapshot.items = vec![mine.clone(), theirs, issue];
+                inbox.set_snapshot(snapshot, cx);
+                let now = monocode_core::time::now_ms();
+                let fetched = now - 60_000;
+                let projects = [mono.clone()];
+                let since = now - 30 * 60_000;
+                assert_eq!(
+                    inbox.heartbeat_items(&projects, since),
+                    None,
+                    "never fetched"
+                );
+                inbox.list.fetched = Some((inbox.fetch_scope(), fetched));
+                assert_eq!(
+                    inbox.heartbeat_items(&projects, since),
+                    Some((vec![mine], fetched))
+                );
+                assert_eq!(inbox.heartbeat_items(&projects, fetched), None, "no newer");
+                assert_eq!(
+                    inbox.heartbeat_items(std::slice::from_ref(&other), since),
+                    None,
+                    "a shared repository's rows would go to the active checkout"
+                );
+                inbox.list.fetched = Some((inbox.fetch_scope(), now - 10 * 60_000));
+                assert_eq!(inbox.heartbeat_items(&projects, 0), None, "too old");
+                inbox.list.fetched = Some((inbox.fetch_scope(), fetched));
+                inbox.list.state.filters.assigned_to_me = true;
+                assert_eq!(
+                    inbox.heartbeat_items(&projects, since),
+                    None,
+                    "another scope"
+                );
+                inbox.list.fetched = Some((inbox.fetch_scope(), fetched));
+                assert_eq!(
+                    inbox.heartbeat_items(&projects, since),
+                    None,
+                    "only the user's"
+                );
+                inbox.list.state.filters.assigned_to_me = false;
+                inbox.list.state.filters.status.closed = true;
+                inbox.list.fetched = Some((inbox.fetch_scope(), fetched));
+                assert_eq!(
+                    inbox.heartbeat_items(&projects, since),
+                    None,
+                    "closed ones too"
+                );
+                inbox.list.state.filters.status.closed = false;
+                inbox.list.fetched = Some((inbox.fetch_scope(), fetched));
+                inbox
+                    .list
+                    .snapshot
+                    .errors
+                    .insert(Provider::Linear, "Linear is down".into());
+                assert!(inbox.heartbeat_items(&projects, since).is_some());
+                inbox
+                    .list
+                    .snapshot
+                    .errors
+                    .insert(Provider::GitHub, "GitHub is down".into());
+                assert_eq!(inbox.heartbeat_items(&projects, since), None, "stale rows");
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn a_diff_comment_moves_focus_to_the_composer_without_a_frame(cx: &mut TestAppContext) {
+        cx.skip_drawing();
+        let window = open(cx);
+        window
+            .update(cx, |inbox, _, cx| {
+                inbox
+                    .extras
+                    .diff_view
+                    .update(cx, |_, cx| cx.emit(DiffEvent::Comment("Check this".into())));
+            })
+            .unwrap();
+        window
+            .update(cx, |inbox, window, cx| {
+                assert_eq!(inbox.actions.comment.read(cx).text(), "Check this");
+                assert!(inbox.actions.comment.focus_handle(cx).is_focused(window));
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn only_a_changed_unread_count_is_announced(cx: &mut TestAppContext) {
+        let window = open(cx);
+        cx.run_until_parked();
+        let inbox = window.root(cx).unwrap();
+        let announced = std::rc::Rc::new(std::cell::Cell::new(0));
+        let count = announced.clone();
+        let _events = cx.update(|cx| {
+            cx.subscribe(&inbox, move |_, event: &Event, _| {
+                if matches!(event, Event::UnreadChanged) {
+                    count.set(count.get() + 1);
+                }
+            })
+        });
+        let first = item("github", 1, "2026-01-02T00:00:00Z");
+        window
+            .update(cx, |inbox, _, cx| {
+                inbox.list.state.seen.seeded = true;
+                let snapshot = Snapshot {
+                    items: vec![first.clone(), item("github", 2, "2026-01-02T00:00:00Z")],
+                    ..Default::default()
+                };
+                inbox.set_snapshot(snapshot.clone(), cx);
+                inbox.set_snapshot(snapshot, cx);
+                cx.notify();
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            announced.get(),
+            1,
+            "the same items and a redraw say nothing"
+        );
+        window
+            .update(cx, |inbox, _, cx| inbox.mark_seen(&first, cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(announced.get(), 2);
+    }
+
+    #[gpui::test]
+    fn checks_refresh_behind_the_rows_already_shown(cx: &mut TestAppContext) {
+        let window = open(cx);
+        window
+            .update(cx, |inbox, _, cx| {
+                let pr = item("github", 7, "");
+                inbox.set_snapshot(
+                    Snapshot {
+                        items: vec![pr.clone()],
+                        ..Default::default()
+                    },
+                    cx,
+                );
+                inbox.list.selected = Some(pr.key());
+                inbox.detail.tab = Tab::Checks;
+                let check = |name: &str| Check {
+                    name: name.into(),
+                    state: "failure".into(),
+                    ..Default::default()
+                };
+                inbox.extras.checks = Some(Checks {
+                    checks: vec![check("build")],
+                    ..Default::default()
+                });
+                let request = inbox.extras.request;
+
+                inbox.checks_refreshed(&pr.key(), request, Err("offline".into()), cx);
+                assert_eq!(inbox.extras.checks.as_ref().unwrap().checks.len(), 1);
+                inbox.checks_refreshed(&pr.key(), request + 1, Ok(Checks::default()), cx);
+                assert_eq!(
+                    inbox.extras.checks.as_ref().unwrap().checks.len(),
+                    1,
+                    "an answer to an older request is dropped"
+                );
+                inbox.checks_refreshed(
+                    &pr.key(),
+                    request,
+                    Ok(Checks {
+                        checks: vec![check("build"), check("lint")],
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+                assert_eq!(inbox.extras.checks.as_ref().unwrap().checks.len(), 2);
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn clearing_the_selection_drops_the_detail_and_its_in_flight_request(cx: &mut TestAppContext) {
+        let window = open(cx);
+        window
+            .update(cx, |inbox, _, cx| {
+                let pr = item("github", 7, "");
+                inbox.set_snapshot(
+                    Snapshot {
+                        items: vec![pr.clone()],
+                        ..Default::default()
+                    },
+                    cx,
+                );
+                inbox.list.state.source = Provider::Linear;
+                inbox.list.selected = Some(pr.key());
+                inbox.detail.details = Some(Details::default());
+                inbox.detail.loading = true;
+                let request = inbox.detail.generation;
+
+                inbox.filters_changed(false, cx);
+
+                assert_eq!(inbox.list.selected, None);
+                assert!(inbox.detail.details.is_none() && !inbox.detail.loading);
+                assert_ne!(inbox.detail.generation, request);
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn a_background_refetch_does_not_block_opening_a_session(cx: &mut TestAppContext) {
+        let window = open(cx);
+        window
+            .update(cx, |inbox, _, _| {
+                assert!(!inbox.can_start());
+                inbox.detail.details = Some(Details::default());
+                inbox.detail.loading = true;
+                assert!(inbox.can_start());
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn opening_while_a_fetch_runs_does_not_queue_another(cx: &mut TestAppContext) {
+        let window = open(cx);
+        window
+            .update(cx, |inbox, _, cx| {
+                inbox.list.loading = true;
+                inbox.refresh_on_open(cx);
+                assert!(!inbox.list.refresh_queued);
+                inbox.refresh(cx);
+                assert!(
+                    inbox.list.refresh_queued,
+                    "a refresh after a change still waits"
+                );
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn opening_with_fresh_answered_rows_starts_no_fetch(cx: &mut TestAppContext) {
+        let window = open(cx);
+        window
+            .update(cx, |inbox, _, cx| {
+                inbox.list.snapshot = connected(&["github"]);
+                inbox.list.last_refresh = Instant::now();
+                inbox.refresh_on_open(cx);
+                assert!(!inbox.list.loading, "fresh answered rows need no refetch");
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn opening_fetches_only_when_the_rows_are_old_or_never_came() {
+        let moment = Duration::from_secs(3);
+        let old = Duration::from_secs(60);
+        assert!(!open_refresh_due(true, true, old), "one is under way");
+        assert!(!open_refresh_due(false, true, moment), "it just answered");
+        assert!(open_refresh_due(false, true, old));
+        assert!(
+            open_refresh_due(false, false, moment),
+            "a fetch that failed is not a fresh answer"
+        );
+    }
+
+    #[gpui::test]
+    fn the_selected_item_comes_from_the_index(cx: &mut TestAppContext) {
+        let window = open(cx);
+        window
+            .update(cx, |inbox, _, cx| {
+                let items = (0..500).map(|n| item("github", n, "")).collect::<Vec<_>>();
+                let wanted = items[321].clone();
+                inbox.set_snapshot(
+                    Snapshot {
+                        items,
+                        ..Default::default()
+                    },
+                    cx,
+                );
+                assert_eq!(inbox.list.item_index.len(), 500);
+                inbox.list.selected = Some(wanted.key());
+                assert_eq!(inbox.item().map(|i| i.number), Some(321));
+                inbox.list.snapshot.items.rotate_left(10);
+                assert_eq!(
+                    inbox.item().map(|i| i.number),
+                    Some(321),
+                    "a stale index falls back to a scan"
+                );
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn documents_arrive_parsed_and_the_ui_thread_only_wraps_them(cx: &mut TestAppContext) {
+        let window = open(cx);
+        let parsed = std::thread::spawn(|| {
+            let mut parsed = ParsedThread {
+                body: Some(document::Parsed::new("Body **text**", Path::new("/repo"))),
+                ..Default::default()
+            };
+            parsed.comments.insert(
+                "c1".into(),
+                (
+                    body_key("first"),
+                    document::Parsed::new("first", Path::new("/repo")),
+                ),
+            );
+            parsed
+        })
+        .join()
+        .unwrap();
+        let thread = Thread {
+            comments: vec![model::Comment {
+                id: "c1".into(),
+                body: "first".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let before = document::PARSES.with(|parses| parses.get());
+        window
+            .update(cx, |inbox, _, cx| {
+                inbox.detail_loaded(Ok(Details::default()), Ok(thread), parsed, cx);
+                assert!(inbox.detail.document.is_some());
+                assert!(inbox.detail.documents.contains_key("c1"));
+            })
+            .unwrap();
+        assert_eq!(
+            document::PARSES.with(|parses| parses.get()),
+            before,
+            "nothing was parsed on this thread"
+        );
+    }
+
+    #[gpui::test]
+    fn row_data_is_derived_once_per_snapshot_and_per_link_change(cx: &mut TestAppContext) {
+        let window = open(cx);
+        window
+            .update(cx, |inbox, _, cx| {
+                let derivations = || list::DERIVATIONS.with(|count| count.get());
+                let before = derivations();
+                inbox.set_snapshot(
+                    Snapshot {
+                        items: vec![item("github", 7, ""), item("github", 8, "")],
+                        ..Default::default()
+                    },
+                    cx,
+                );
+                for _ in 0..5 {
+                    assert_eq!(inbox.visible_indices(cx), [0, 1]);
+                    assert_eq!(
+                        inbox.first_visible_key(cx),
+                        Some(item("github", 7, "").key())
                     );
                 }
-                snapshot
-                    .items
-                    .sort_by_key(|item| std::cmp::Reverse(item.updated_ms()));
-                this.state.seen.seed(&snapshot.items);
-                this.snapshot = snapshot;
-                this.sessions = sessions;
-                if this.active
-                    && let Some(item) = this.item()
-                {
-                    this.state.seen.mark(&item);
-                }
-                if !this
-                    .snapshot
-                    .connections
-                    .get(&this.state.source)
-                    .is_some_and(|s| s.connected)
-                    && let Some(source) = model::PROVIDERS.into_iter().find(|p| {
-                        this.snapshot
-                            .connections
-                            .get(*p)
-                            .is_some_and(|s| s.connected)
-                    })
-                {
-                    this.state.source = source.into();
-                }
-                this.save();
-                cx.emit(Event::ItemsChanged(appeared));
-                if this.selected.is_some()
-                    && this
-                        .item()
-                        .is_none_or(|item| item.provider != this.state.source)
-                {
-                    this.deselect(cx);
-                }
-                if this.active
-                    && this.selected.is_none()
-                    && let Some(item) = this.visible_items(cx).first()
-                {
-                    this.select(item.key(), cx);
-                }
-                if std::mem::take(&mut this.refresh_queued) {
-                    this.refresh(cx);
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+                assert_eq!(derivations() - before, 1, "reading rows derives nothing");
+                assert!(inbox.list.rows.iter().all(|row| row.sessions == 0));
+                inbox.set_linked(vec![Linked {
+                    id: 1,
+                    title: "Session".into(),
+                    work: WorkItem {
+                        kind: "pr".into(),
+                        repo: "acme/app".into(),
+                        number: 8,
+                        url: String::new(),
+                    },
+                }]);
+                assert_eq!(derivations() - before, 2);
+                assert_eq!(
+                    inbox
+                        .list
+                        .rows
+                        .iter()
+                        .map(|row| row.sessions)
+                        .collect::<Vec<_>>(),
+                    [0, 1]
+                );
+            })
+            .unwrap();
     }
 
-    /// Rows are assigned to the active checkout, so a fetch made for another
-    /// one is stale even when the project list is the same.
-    fn fetch_scope(&self) -> String {
-        format!(
-            "{}:{}",
-            self.state.fetch_scope(&self.projects),
-            monocode_core::files::path_key(&self.service.cwd.to_string_lossy())
-        )
-    }
-    fn save(&mut self) {
-        if let Err(error) = locked(&self.store).and_then(|db| self.state.save(&db)) {
-            self.error = Some(error);
-        }
-    }
-    fn visible_items(&self, cx: &App) -> Vec<Item> {
-        let search = self.search.read(cx).content.as_ref();
-        self.snapshot
-            .items
-            .iter()
-            .filter(|item| self.state.filters.matches(item, &self.state.source, search))
-            .filter(|item| {
-                item.provider != "linear" || !self.state.hidden_linear_teams.contains(&item.team_id)
+    #[gpui::test]
+    fn related_threads_come_from_the_linked_sessions_only(cx: &mut TestAppContext) {
+        let window = open(cx);
+        window
+            .update(cx, |inbox, _, _| {
+                let link = |id, number| Linked {
+                    id,
+                    title: format!("Session {id}"),
+                    work: WorkItem {
+                        kind: "pr".into(),
+                        repo: "ACME/app".into(),
+                        number,
+                        url: String::new(),
+                    },
+                };
+                inbox.set_linked(vec![link(1, 7), link(2, 8)]);
+                let related = inbox.related_sessions(&item("github", 7, ""));
+                assert_eq!(related.iter().map(|l| l.id).collect::<Vec<_>>(), [1]);
             })
-            .cloned()
-            .collect()
+            .unwrap();
     }
-    fn item(&self) -> Option<Item> {
-        self.snapshot
-            .items
-            .iter()
-            .find(|item| Some(item.key()) == self.selected)
-            .cloned()
-    }
-    fn select(&mut self, key: String, cx: &mut Context<Self>) {
-        if self.selected.as_ref() == Some(&key) {
-            return;
-        }
-        self.selected = Some(key);
-        self.reset_detail(cx);
-        if let Some(item) = self.item() {
-            if self.active {
-                self.state.seen.mark(&item);
-                self.save();
-            }
-            if !item.project_path.is_empty() {
-                self.start_project = PathBuf::from(&item.project_path);
-            }
-        }
-        self.load_detail(true, cx);
-        cx.notify();
-    }
-    fn deselect(&mut self, cx: &mut Context<Self>) {
-        self.selected = None;
-        self.reset_detail(cx);
-        cx.notify();
-    }
-    /// Drops the detail pane's state and invalidates its in-flight requests.
-    fn reset_detail(&mut self, cx: &mut Context<Self>) {
-        self.detail_generation += 1;
-        self.detail_loading = false;
-        self.detail_error = None;
-        self.summary_scroll = ListState::new(0, ListAlignment::Top, px(200.));
-        self.activity.clear();
-        self.activity_revision += 1;
-        self.summary_rows = Default::default();
-        self.focus_comment = false;
-        self.tab = Tab::Summary;
-        self.diff = None;
-        self.extra_request += 1;
-        self.diff_view
-            .update(cx, |view, cx| view.set_files(vec![], cx));
-        self.checks = None;
-        self.extra_loading = false;
-        self.extra_error = None;
-        self.details = None;
-        self.thread = None;
-        self.document = None;
-        self.comments.clear();
-        self.reply = None;
-        self.post_error = None;
-        self.thread_error = None;
-        self.expanded_comments.clear();
-        self.merge_action = "merge".into();
-        self.confirm_action = None;
-        self.action_error = None;
-        self.action_notice = None;
-        self.action_menu = false;
-        self.comment
-            .update(cx, |input, cx| input.set_text(String::new(), cx));
-    }
-    fn change_source(&mut self, source: String, cx: &mut Context<Self>) {
-        self.state.source = source;
-        self.selected = None;
-        self.details = None;
-        self.document = None;
-        self.comments.clear();
-        self.search
-            .update(cx, |input, cx| input.set_text(String::new(), cx));
-        if let Some(item) = self.visible_items(cx).first() {
-            self.select(item.key(), cx);
-        }
-        self.save();
-        cx.notify();
-    }
-    fn load_detail(&mut self, clear: bool, cx: &mut Context<Self>) {
-        let Some(item) = self.item() else {
-            return;
+
+    #[gpui::test]
+    fn refresh_on_open_and_set_context_wait_for_loaded_view_state(cx: &mut TestAppContext) {
+        let store = monocode_core::store::Store::open(Path::new(":memory:")).unwrap();
+        let mut stored = ViewState {
+            hidden_linear_teams: vec!["ops".into()],
+            hidden_jira_projects: vec!["ENG".into()],
+            ..Default::default()
         };
-        self.detail_generation += 1;
-        let generation = self.detail_generation;
-        self.detail_loading = true;
-        self.detail_error = None;
-        self.thread_error = None;
-        if clear {
-            self.document = None;
-            self.comments.clear();
-        }
-        let service = self.service.clone();
-        let task = cx
-            .background_executor()
-            .spawn(async move { (service.details(&item), service.thread(&item)) });
-        cx.spawn(async move |this, cx| {
-            let (details, thread) = task.await;
-            let _ = this.update(cx, |this, cx| {
-                if this.detail_generation != generation {
-                    return;
-                }
-                this.detail_loading = false;
-                match details {
-                    Ok(details) => {
-                        if this
-                            .details
-                            .as_ref()
-                            .is_none_or(|old| old.body != details.body)
-                        {
-                            this.document = Some(cx.new(|cx| {
-                                document::InboxDocument::new(
-                                    details.body.clone(),
-                                    this.document_cwd(),
-                                    cx,
-                                )
-                            }));
-                        }
-                        this.details = Some(details);
-                    }
-                    Err(error) => this.detail_error = Some(error),
-                }
-                match thread {
-                    Ok(thread) => {
-                        let mut rows = vec![];
-                        for comment in &thread.comments {
-                            let document = this
-                                .comments
-                                .iter()
-                                .find(|(old, _)| old.id == comment.id && old.body == comment.body)
-                                .map(|(_, document)| document.clone())
-                                .unwrap_or_else(|| {
-                                    cx.new(|cx| {
-                                        document::InboxDocument::new(
-                                            comment.body.clone(),
-                                            this.document_cwd(),
-                                            cx,
-                                        )
-                                    })
-                                });
-                            rows.push((comment.clone(), document));
-                            for reply in &comment.replies {
-                                let document = this
-                                    .comments
-                                    .iter()
-                                    .find(|(old, _)| old.id == reply.id && old.body == reply.body)
-                                    .map(|(_, document)| document.clone())
-                                    .unwrap_or_else(|| {
-                                        cx.new(|cx| {
-                                            document::InboxDocument::new(
-                                                reply.body.clone(),
-                                                this.document_cwd(),
-                                                cx,
-                                            )
-                                        })
-                                    });
-                                rows.push((reply.clone(), document));
-                            }
-                        }
-                        this.comments = rows;
-                        this.thread = Some(thread);
-                        this.rebuild_activity();
-                    }
-                    Err(error) => this.thread_error = Some(error),
-                }
-                this.summary_scroll.remeasure();
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-    fn set_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
-        self.tab = tab;
-        self.extra_error = None;
-        let Some(item) = self.item() else {
-            return;
-        };
-        if tab == Tab::Summary
-            || (tab == Tab::Code && self.diff.is_some())
-            || (tab == Tab::Checks && self.checks.is_some())
-        {
-            self.extra_loading = false;
-            cx.notify();
-            return;
-        }
-        self.extra_loading = true;
-        self.extra_request += 1;
-        let request = self.extra_request;
-        let key = item.key();
-        let service = self.service.clone();
-        let task = cx.background_executor().spawn(async move {
-            if tab == Tab::Code {
-                service.diff(&item).map(|diff| {
-                    let files = diff::models(&diff);
-                    (Some((diff, files)), None)
-                })
-            } else {
-                service.checks(&item).map(|checks| (None, Some(checks)))
-            }
+        stored.filters.assigned_to_me = true;
+        stored.filters.status.open = true;
+        stored.seen.seeded = true;
+        stored.seen.mark(&item("github", 1, "2026-01-01T00:00:00Z"));
+        stored.save(&store).unwrap();
+
+        let recorded = std::sync::Arc::new(std::sync::Mutex::new(
+            Vec::<(Vec<PathBuf>, ViewState)>::new(),
+        ));
+        let log = recorded.clone();
+        let fake = std::sync::Arc::new(crate::outside::fake::Fake {
+            inbox_list: Some(std::sync::Arc::new(move |projects, state| {
+                log.lock().unwrap().push((projects.to_vec(), state.clone()));
+                let mut snapshot = connected(&["github"]);
+                snapshot.items = vec![
+                    item("github", 1, "2026-01-02T00:00:00Z"),
+                    item("github", 2, "2026-01-02T00:00:00Z"),
+                ];
+                snapshot
+            })),
+            ..Default::default()
         });
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            let _ = this.update(cx, |this, cx| {
-                if this.selected.as_ref() != Some(&key)
-                    || this.tab != tab
-                    || request != this.extra_request
-                {
-                    return;
-                }
-                this.extra_loading = false;
-                match result {
-                    Ok((diff, checks)) => {
-                        if let Some((diff, files)) = diff {
-                            this.diff_view.update(cx, |view, cx| {
-                                view.file_count = Some(diff.files.len());
-                                view.totals = Some((
-                                    diff.additions.max(0).min(u32::MAX as i64) as u32,
-                                    diff.deletions.max(0).min(u32::MAX as i64) as u32,
-                                ));
-                                view.set_files(files, cx);
-                            });
-                            this.diff = Some(diff);
-                        }
-                        if let Some(checks) = checks {
-                            this.checks = Some(checks);
-                        }
-                    }
-                    Err(error) => this.extra_error = Some(error),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
-    }
-    fn post_comment(&mut self, cx: &mut Context<Self>) {
-        if self.posting {
-            return;
+        cx.update(|cx| crate::outside::install(fake.clone(), cx));
+
+        let store = Database::new(store);
+        let shared = store.clone();
+        let proj_a = PathBuf::from("/private/tmp/inbox-r2-11-a");
+        let proj_b = PathBuf::from("/private/tmp/inbox-r2-11-b");
+        let window = cx.update(|cx| {
+            let proj_a = proj_a.clone();
+            let proj_b = proj_b.clone();
+            cx.open_window(Default::default(), |window, cx| {
+                cx.new(|cx| {
+                    Inbox::new(
+                        store,
+                        cx.new(|_| InboxService::default()),
+                        vec![proj_a.clone(), proj_b],
+                        proj_a,
+                        window,
+                        cx,
+                    )
+                })
+            })
+            .unwrap()
+        });
+        window
+            .update(cx, |inbox, _, cx| {
+                assert!(!inbox.save.loaded);
+                inbox.refresh_on_open(cx);
+                inbox.set_context(vec![proj_a.clone(), proj_b.clone()], proj_b.clone(), cx);
+                assert!(!inbox.list.loading, "must wait for ViewState::load");
+                assert!(inbox.list.refresh_queued);
+                assert_eq!(fake.asked("inbox_list"), 0);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            fake.asked("inbox_list"),
+            1,
+            "providers are fetched once after stored filters load"
+        );
+        {
+            let calls = recorded.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            let (_, state) = &calls[0];
+            assert!(state.filters.assigned_to_me);
+            assert!(state.filters.status.open);
+            assert_eq!(state.hidden_linear_teams, vec!["ops"]);
+            assert_eq!(state.hidden_jira_projects, vec!["ENG"]);
+            assert_eq!(
+                state.filters.hidden_projects,
+                vec![proj_a.to_string_lossy().into_owned()]
+            );
         }
-        let Some(item) = self.item() else {
-            return;
-        };
-        let body = self.comment.read(cx).content.trim().to_string();
-        if body.is_empty() {
-            return;
-        }
-        self.posting = true;
-        self.post_error = None;
-        let key = item.key();
-        let service = self.service.clone();
-        let reply = self.reply.as_ref().map(|r| r.0.clone()).unwrap_or_default();
-        let task = cx
-            .background_executor()
-            .spawn(async move { service.comment(&item, body, reply) });
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            let _ = this.update(cx, |this, cx| {
-                this.posting = false;
-                if this.selected.as_ref() != Some(&key) {
-                    cx.notify();
-                    return;
-                }
-                match result {
-                    Ok(_) => {
-                        this.comment
-                            .update(cx, |input, cx| input.set_text(String::new(), cx));
-                        this.reply = None;
-                        this.load_detail(false, cx);
-                        this.refresh(cx);
-                    }
-                    Err(error) => this.post_error = Some(error),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+        window
+            .read_with(cx, |inbox, _| {
+                assert_eq!(inbox.unread_count(), 2, "unread marks are not wiped");
+            })
+            .unwrap();
+        cx.executor().advance_clock(SAVE_DELAY);
+        cx.run_until_parked();
+        let saved: ViewState = serde_json::from_str(
+            &shared
+                .lock()
+                .unwrap()
+                .setting("native-inbox-state")
+                .unwrap()
+                .expect("view state saved"),
+        )
+        .unwrap();
+        assert!(saved.seen.seeded);
+        assert_eq!(
+            saved.seen.items.get(&item("github", 1, "").key()).copied(),
+            Some(model::timestamp_ms("2026-01-01T00:00:00Z")),
+            "existing read mark stays older than the new update"
+        );
+        assert!(
+            !saved.seen.items.contains_key(&item("github", 2, "").key()),
+            "new item stays unread"
+        );
     }
-    fn document_cwd(&self) -> PathBuf {
-        self.item()
-            .filter(|item| !item.project_path.is_empty())
-            .map(|item| PathBuf::from(item.project_path))
-            .unwrap_or_else(|| self.start_project.clone())
+
+    #[gpui::test]
+    fn finish_refresh_before_loaded_does_not_seed_seen_or_keep_snapshot(cx: &mut TestAppContext) {
+        let store = monocode_core::store::Store::open(Path::new(":memory:")).unwrap();
+        let mut stored = ViewState::default();
+        stored.filters.assigned_to_me = true;
+        stored.seen.seeded = true;
+        stored.seen.mark(&item("github", 1, "2026-01-01T00:00:00Z"));
+        stored.save(&store).unwrap();
+
+        let fake = std::sync::Arc::new(crate::outside::fake::Fake {
+            inbox_list: Some(std::sync::Arc::new(|_, state| {
+                assert!(state.filters.assigned_to_me);
+                let mut snapshot = connected(&["github"]);
+                snapshot.items = vec![
+                    item("github", 1, "2026-01-02T00:00:00Z"),
+                    item("github", 2, "2026-01-02T00:00:00Z"),
+                ];
+                snapshot
+            })),
+            ..Default::default()
+        });
+        cx.update(|cx| crate::outside::install(fake.clone(), cx));
+
+        let store = Database::new(store);
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |window, cx| {
+                cx.new(|cx| {
+                    Inbox::new(
+                        store,
+                        cx.new(|_| InboxService::default()),
+                        vec![],
+                        PathBuf::from("/private/tmp/inbox-r2-11-finish"),
+                        window,
+                        cx,
+                    )
+                })
+            })
+            .unwrap()
+        });
+        window
+            .update(cx, |inbox, _, cx| {
+                assert!(!inbox.save.loaded);
+                let mut early = connected(&["github"]);
+                early.items = vec![
+                    item("github", 1, "2026-01-02T00:00:00Z"),
+                    item("github", 2, "2026-01-02T00:00:00Z"),
+                ];
+                let scope = inbox.fetch_scope();
+                inbox.finish_refresh(scope, 1, early, Ok(vec![]), cx);
+                assert!(!inbox.list.state.seen.seeded);
+                assert!(inbox.list.state.seen.items.is_empty());
+                assert!(inbox.list.snapshot.items.is_empty());
+                assert!(!inbox.save.dirty);
+                assert!(inbox.list.refresh_queued);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(fake.asked("inbox_list"), 1);
+        window
+            .read_with(cx, |inbox, _| {
+                assert!(inbox.save.loaded);
+                assert_eq!(inbox.unread_count(), 2);
+            })
+            .unwrap();
     }
-    fn start(&mut self, cx: &mut Context<Self>) {
-        if let Some(mut item) = self.item() {
-            if item.project_path.is_empty() {
-                item.project_path = self.start_project.to_string_lossy().into_owned();
-            }
-            let body = self.details.as_ref().map(|d| d.body.as_str()).unwrap_or("");
-            let discussion = self
-                .comments
-                .iter()
-                .map(|(c, _)| format!("{}: {}", c.author, c.body))
-                .collect::<Vec<_>>()
-                .join("\n\n");
-            let prompt = item.prompt(&format!("{body}\n\n{discussion}"), false);
-            cx.emit(Event::StartSession {
-                item: Box::new(item),
-                prompt,
-            });
-        }
-    }
-    pub(crate) fn open_connection(&mut self, provider: String, cx: &mut Context<Self>) {
-        self.connections_open = false;
-        self.connect_error = None;
-        let status = self
-            .snapshot
-            .connections
-            .get(&provider)
-            .cloned()
-            .unwrap_or_default();
-        let url = if !status.site.is_empty() {
-            status.site
-        } else if !status.url.is_empty() {
-            status.url
-        } else if !status.organization.is_empty() {
-            status.organization
-        } else if provider == "gitlab" {
-            "https://gitlab.com".into()
-        } else {
-            String::new()
-        };
-        self.connect_url
-            .update(cx, |input, cx| input.set_text(url, cx));
-        self.connect_email
-            .update(cx, |input, cx| input.set_text(status.email, cx));
-        self.connect_token
-            .update(cx, |input, cx| input.set_text(String::new(), cx));
-        self.connect_provider = Some(provider);
-        cx.notify();
-    }
-    fn connect(&mut self, disconnect: bool, cx: &mut Context<Self>) {
-        if self.connecting {
-            return;
-        }
-        let Some(provider) = self.connect_provider.clone() else {
-            return;
-        };
-        let url = self.connect_url.read(cx).content.to_string();
-        let email = self.connect_email.read(cx).content.to_string();
-        let token = if disconnect {
-            String::new()
-        } else {
-            self.connect_token.read(cx).content.to_string()
-        };
-        if provider != "github" && !disconnect && token.trim().is_empty() {
-            self.connect_error = Some("Enter an API token".into());
-            cx.notify();
-            return;
-        }
-        self.connecting = true;
-        self.connect_error = None;
-        let service = self.service.clone();
-        let source = provider.clone();
-        let task = cx
-            .background_executor()
-            .spawn(async move { service.connect(&source, url, email, token) });
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            let _ = this.update(cx, |this, cx| {
-                this.connecting = false;
-                match result {
-                    Ok(status) => {
-                        let connected = status.connected;
-                        this.snapshot.connections.insert(provider.clone(), status);
-                        this.connect_token.update(cx, |input, cx| input.set_text(String::new(), cx));
-                        if connected || disconnect {
-                            this.connect_provider = None;
-                            if connected { this.change_source(provider, cx); }
-                            this.refresh(cx);
-                        } else { this.connect_error = Some("GitHub is not connected. Run gh auth login in a terminal, then check again.".into()); }
-                    }
-                    Err(error) => this.connect_error = Some(error),
-                }
-                cx.notify();
-            });
-        }).detach();
-        cx.notify();
-    }
-    fn run_action(&mut self, cx: &mut Context<Self>) {
-        if self.acting {
-            return;
-        }
-        let (Some(item), Some(action)) = (self.item(), self.confirm_action.clone()) else {
-            return;
-        };
-        self.acting = true;
-        self.action_error = None;
-        let service = self.service.clone();
-        let key = item.key();
-        let merging = matches!(action.as_str(), "merge" | "squash" | "rebase");
-        let task = cx
-            .background_executor()
-            .spawn(async move { service.action(&item, &action) });
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            let _ = this.update(cx, |this, cx| {
-                this.acting = false;
-                match result {
-                    Ok(item) => {
-                        this.action_notice = (merging
-                            && !item.state.eq_ignore_ascii_case("merged"))
-                        .then(|| "Merge queued or auto-merge enabled.".into());
-                        if let Some(old) = this.snapshot.items.iter_mut().find(|i| i.key() == key) {
-                            *old = item;
-                        }
-                        this.confirm_action = None;
-                        this.load_detail(false, cx);
-                        this.refresh(cx);
-                    }
-                    Err(error) => this.action_error = Some(error),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+
+    #[gpui::test]
+    fn refresh_on_open_and_set_context_skip_provider_fetch_without_outside(
+        cx: &mut TestAppContext,
+    ) {
+        let window = open(cx);
+        cx.run_until_parked();
+        let proj_a = PathBuf::from("/private/tmp/inbox-r2-12-a");
+        let proj_b = PathBuf::from("/private/tmp/inbox-r2-12-b");
+        window
+            .update(cx, |inbox, _, cx| {
+                assert!(inbox.save.loaded);
+                inbox.refresh_on_open(cx);
+                assert!(
+                    !inbox.list.loading,
+                    "refresh_on_open must not start a fetch without outside"
+                );
+                inbox.set_context(vec![proj_a.clone(), proj_b.clone()], proj_b.clone(), cx);
+                assert!(
+                    !inbox.list.loading,
+                    "set_context must not start a fetch without outside"
+                );
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .read_with(cx, |inbox, _| {
+                assert!(!inbox.list.loading);
+                assert!(inbox.list.fetched.is_none());
+                assert!(inbox.list.snapshot.connections.is_empty());
+                assert!(inbox.list.snapshot.errors.is_empty());
+            })
+            .unwrap();
     }
 }

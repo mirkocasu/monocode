@@ -1,16 +1,18 @@
 //! A transcript tile that folds something open: a work phase ("Ran 5
 //! commands") or a reply's "worked for" header. Hovering pushes its mark out
 //! to the right as the expand chevron slides in from the left, and an open
-//! fold keeps the chevron. The tile animates by itself, so a hover redraws
-//! this tile, not the transcript.
-use crate::{tab_tile, theme::*};
+//! fold keeps the chevron. The tile animates by itself, so hover state lives
+//! in this tile and not in the transcript.
+use crate::tab_tile;
+use crate::tab_tile::{provider_glyph, provider_tile};
+use crate::ui::icon;
 use gpui::{Context, Render, SharedString, Transformation, Window, percentage, prelude::*};
 
 /// What the tile shows when it isn't showing its chevron.
 #[derive(Clone, PartialEq)]
 pub(crate) enum Mark {
     /// A kind of work, coloured as [`tab_tile::activity_face`] has it.
-    Work(&'static str),
+    Work(crate::activity::Kind),
     /// The provider that did the work, on its brand colour.
     Provider(SharedString),
 }
@@ -20,7 +22,6 @@ use std::time::{Duration, Instant};
 const MORPH: f32 = 0.3;
 
 pub(crate) struct PhaseTile {
-    group: usize,
     mark: Mark,
     /// The phase is running: its spinner stands in for the glyph.
     spinning: bool,
@@ -34,10 +35,9 @@ pub(crate) struct PhaseTile {
 }
 
 impl PhaseTile {
-    pub(crate) fn new(group: usize) -> Self {
+    pub(crate) fn new() -> Self {
         Self {
-            group,
-            mark: Mark::Work("terminal"),
+            mark: Mark::Work(crate::activity::Kind::Run),
             spinning: false,
             open: false,
             rotation: 0.,
@@ -70,10 +70,14 @@ impl PhaseTile {
         }
     }
     /// How far the glyph has turned into the chevron, eased (0 glyph, 1
-    /// chevron), and whether it is still moving.
-    fn step(&mut self) -> (f32, bool) {
+    /// chevron), and whether it is still moving. Reduced motion snaps to the
+    /// target.
+    fn step(&mut self, reduced: bool, now: Instant) -> (f32, bool) {
         let wanted = self.open || self.hovered;
-        let now = Instant::now();
+        if reduced {
+            self.morph = None;
+            return (if wanted { 1. } else { 0. }, false);
+        }
         let progress =
             |at: Instant| (now.saturating_duration_since(at).as_secs_f32() / MORPH).min(1.);
         match self.morph {
@@ -96,14 +100,14 @@ impl PhaseTile {
         if !on && t >= 1. {
             self.morph = None;
         }
-        let eased = crate::reveal::bezier(t, 0.22, 1., 0.36, 1.);
+        let eased = crate::motion::ease_out(t);
         (if on { eased } else { 1. - eased }, t < 1.)
     }
 }
 
 impl Render for PhaseTile {
-    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        let (morph, moving) = self.step();
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (morph, moving) = self.step(cx.reduce_motion(), crate::motion::now(cx));
         if moving {
             window.request_animation_frame();
         }
@@ -112,16 +116,12 @@ impl Render for PhaseTile {
         let (face, mark, ink) = if self.spinning {
             (
                 tab_tile::Face::Neutral,
-                crate::session_mark::spinner(
-                    ("phase-loader", self.group),
-                    crate::pulse::Rate::Half,
-                )
-                .into_any_element(),
+                crate::ui::live::spinner(crate::pulse::Rate::Half).into_any_element(),
                 tab_tile::tile_ink(),
             )
         } else {
             match &self.mark {
-                Mark::Work(glyph) => tab_tile::activity_face(glyph),
+                Mark::Work(kind) => tab_tile::activity_face(*kind),
                 Mark::Provider(provider) => (
                     tab_tile::Face::provider(provider),
                     provider_glyph(provider, 12.),
@@ -140,5 +140,22 @@ impl Render for PhaseTile {
             .with_transformation(Transformation::rotate(percentage(self.rotation * 0.25)))
             .into_any_element();
         tab_tile::push_tile(&tab_tile::ACTIVITY_TILE, face, mark, chevron, morph)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reduced_motion_snaps_the_chevron_without_asking_for_frames() {
+        let mut tile = PhaseTile::new();
+        tile.hovered = true;
+        assert_eq!(tile.step(true, Instant::now()), (1., false));
+        tile.hovered = false;
+        assert_eq!(tile.step(true, Instant::now()), (0., false));
+        tile.hovered = true;
+        let (_, moving) = tile.step(false, Instant::now());
+        assert!(moving, "full motion still slides");
     }
 }

@@ -1,5 +1,11 @@
-use super::*;
+use super::{
+    NewCodex, OpenProject, OpenSettings, Shell, SwitchModel, ToggleLayout, ToggleRightPanel,
+    ToggleSidebar, ToggleTerminal, ToggleWorkspaceStyle,
+};
+use crate::popover::{Anchor, popover};
 use crate::quick_open::{Command, Picked, QuickOpen};
+use gpui::prelude::*;
+use gpui::{AnyElement, Context, Entity, FocusHandle, Focusable, Subscription, Window, div, px};
 pub(super) struct Open {
     picker: Entity<QuickOpen>,
     restore: Option<FocusHandle>,
@@ -57,15 +63,13 @@ impl Shell {
                         window.dispatch_action(Box::new(ToggleWorkspaceStyle), cx)
                     }
                     Command::Plan | Command::Operator | Command::Orchestrator => {
-                        if let Some(view) =
-                            this.workspace.active.and_then(|id| this.sessions.get(&id))
-                        {
+                        if let Some(view) = this.active_chat(cx) {
                             view.update(cx, |v, cx| {
                                 v.toggle_mode(
                                     match command {
-                                        Command::Plan => "plan",
-                                        Command::Operator => "operator",
-                                        _ => "orchestrator",
+                                        Command::Plan => crate::input::Command::Plan,
+                                        Command::Operator => crate::input::Command::Operator,
+                                        _ => crate::input::Command::Orchestrator,
                                     },
                                     cx,
                                 )
@@ -104,7 +108,7 @@ impl Shell {
                 .child(crate::modal::scrim("quick-open-scrim"))
                 .child(
                     popover("quick-open-modal", anchor)
-                        .modal_surface(self.workspace.boxy_layout())
+                        .modal_surface(self.layout_mode().squared())
                         .width(width)
                         .gap(0.)
                         .priority(80)
@@ -121,13 +125,14 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use gpui::TestAppContext;
     #[gpui::test]
     fn titlebar_search_opens_files_and_sidebar_search_opens_global_search(cx: &mut TestAppContext) {
         let (window, _, active) = crate::shell::tests::window(cx);
         window
             .update(cx, |shell, _, cx| {
-                let input = shell.sessions[&active].read(cx).input.clone();
+                let input = shell.sessions[&active].read(cx).input().clone();
                 input.update(cx, |input, cx| input.set_text("keep this draft".into(), cx));
             })
             .unwrap();
@@ -135,7 +140,7 @@ mod tests {
         for classic in [false, true] {
             window
                 .update(visual, |shell, _, cx| {
-                    shell.workspace.classic_layout = classic;
+                    shell.workspace.set_classic_layout(classic);
                     shell.invalidate_chrome(cx);
                     cx.notify();
                 })
@@ -149,7 +154,7 @@ mod tests {
                     assert!(shell.quick_open.is_some());
                     assert!(shell.app_search.is_none());
                     assert_eq!(
-                        shell.sessions[&active].read(cx).input.read(cx).content,
+                        shell.sessions[&active].read(cx).input().read(cx).text(),
                         "keep this draft"
                     );
                     shell.close_quick_open(w, cx);
@@ -185,7 +190,7 @@ mod tests {
         let (window, _, active) = crate::shell::tests::window(cx);
         window
             .update(cx, |shell, w, cx| {
-                let input = shell.sessions[&active].read(cx).input.clone();
+                let input = shell.sessions[&active].read(cx).input().clone();
                 input.update(cx, |i, cx| i.set_text("keep this draft".into(), cx));
                 w.focus(&input.focus_handle(cx), cx);
             })
@@ -205,8 +210,8 @@ mod tests {
         window
             .update(cx, |shell, w, cx| {
                 assert!(shell.quick_open.is_none());
-                let input = &shell.sessions[&active].read(cx).input;
-                assert_eq!(input.read(cx).content, "keep this draft");
+                let input = &shell.sessions[&active].read(cx).input();
+                assert_eq!(input.read(cx).text(), "keep this draft");
                 assert!(input.focus_handle(cx).is_focused(w));
             })
             .unwrap();
@@ -223,9 +228,47 @@ mod tests {
                         .read(cx)
                         .search
                         .read(cx)
-                        .content,
+                        .text(),
                     ">"
                 )
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn quick_open_mode_toggles_apply_to_host_chat_when_non_chat_pane_is_focused(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, _, active) = crate::shell::tests::window(cx);
+        let picker = window
+            .update(cx, |shell, window, cx| {
+                let pane = shell
+                    .workspace
+                    .add_terminal_pane(active, shell.workspace.project.clone());
+                shell.workspace.open(pane);
+                assert_eq!(shell.workspace.active, Some(pane));
+                assert!(shell.sessions.view(pane).is_none());
+                assert!(shell.active_chat(cx).is_some());
+                shell.open_quick_open(true, window, cx);
+                shell.quick_open.as_ref().unwrap().picker.clone()
+            })
+            .unwrap();
+        picker.update(cx, |_, cx| cx.emit(Picked::Command(Command::Plan)));
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, window, cx| {
+                assert!(shell.sessions[&active].read(cx).settings().plan);
+                assert!(!shell.sessions[&active].read(cx).settings().operator);
+                shell.open_quick_open(true, window, cx);
+                shell.quick_open.as_ref().unwrap().picker.clone()
+            })
+            .unwrap()
+            .update(cx, |_, cx| cx.emit(Picked::Command(Command::Operator)));
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, _, cx| {
+                assert!(shell.sessions[&active].read(cx).settings().operator);
+                assert!(!shell.sessions[&active].read(cx).settings().plan);
             })
             .unwrap();
     }

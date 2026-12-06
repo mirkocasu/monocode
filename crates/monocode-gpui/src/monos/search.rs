@@ -1,10 +1,13 @@
-use super::*;
+use super::Monos;
+use crate::conversation::Conversation;
+use gpui::{Context, Entity, Window};
 
 impl Monos {
     pub(crate) fn search_conversations(&self) -> Vec<Entity<Conversation>> {
-        self.chats
+        self.roster
+            .chats
             .values()
-            .chain(self.running.values().map(|r| &r.view))
+            .chain(self.scheduler.running.values().map(|r| &r.view))
             .cloned()
             .collect()
     }
@@ -14,8 +17,8 @@ impl Monos {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Entity<Conversation>> {
-        let id = self.roster.of_session(session)?.id.clone();
+        let id = self.roster.data.of_session(session)?.id.clone();
         self.open(&id, window, cx);
-        self.chats.get(&id).cloned()
+        self.roster.chats.get(&id).cloned()
     }
 }

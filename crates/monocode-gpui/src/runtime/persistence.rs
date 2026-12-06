@@ -1,31 +1,27 @@
 //! UI batches stay responsive while the shared JSON transcript is saved at a
 //! bounded cadence. Delivery receipts and settled turns always flush immediately.
 use super::*;
+use monocode_core::agent::TurnReceipts;
 use std::time::Instant;
 
-// Match the desktop's routine-save window. Accepted messages and settled turns
-// still commit immediately, independently of this streaming debounce.
-const SHARED_SAVE_INTERVAL: Duration = Duration::from_millis(650);
+// Match the desktop's routine-save window, for every schema. Accepted messages
+// and settled turns still commit immediately, independently of this streaming
+// debounce.
+const SAVE_INTERVAL: Duration = Duration::from_millis(650);
 
 pub(super) struct PendingSave {
     from: Option<usize>,
     context_dirty: bool,
     last_flush: Instant,
-    interval: Duration,
     context_owner: Option<(String, String)>,
 }
 
 impl PendingSave {
-    pub(super) fn new(shared: bool, now: Instant) -> Self {
+    pub(super) fn new(now: Instant) -> Self {
         Self {
             from: None,
             context_dirty: false,
             last_flush: now,
-            interval: if shared {
-                SHARED_SAVE_INTERVAL
-            } else {
-                Duration::ZERO
-            },
             context_owner: None,
         }
     }
@@ -44,7 +40,7 @@ impl PendingSave {
 
     pub(super) fn due(&self, boundary: bool, now: Instant) -> bool {
         (self.from.is_some() || self.context_dirty)
-            && (boundary || now.saturating_duration_since(self.last_flush) >= self.interval)
+            && (boundary || now.saturating_duration_since(self.last_flush) >= SAVE_INTERVAL)
     }
 
     pub(super) fn flush(
@@ -58,19 +54,13 @@ impl PendingSave {
         if self.from.is_none() && !self.context_dirty {
             return Ok(());
         }
-        let mut store = locked(store)?;
+        let store = locked(store)?;
         if let Some(from) = self.from {
             store.write_rows(session, from, &transcript.rows[from..])?;
         }
         if self.context_dirty {
             let selected = if let Some((provider, account)) = &self.context_owner {
-                store
-                    .agent_settings(session)?
-                    .is_some_and(|settings| settings.account.id == *account)
-                    && store
-                        .sessions()?
-                        .iter()
-                        .any(|current| current.id == session && current.provider == *provider)
+                store.context_owner_matches(session, provider, account)?
             } else {
                 true
             };
@@ -95,12 +85,7 @@ impl PendingSave {
         now: Instant,
     ) -> Result<(), String> {
         let from = self.from.map_or(from, |old| old.min(from));
-        locked(store)?.write_rows_with_message(
-            session,
-            from,
-            &transcript.rows[from..],
-            Some(message),
-        )?;
+        locked(store)?.deliver_follow_up(session, from, &transcript.rows[from..], message)?;
         self.from = None;
         self.last_flush = now;
         Ok(())
@@ -113,48 +98,47 @@ pub(super) fn save_turn_receipt(
     turn: usize,
     info: monocode_core::agent::TurnInfo,
 ) -> Result<(), String> {
-    let store = locked(store)?;
-    // The picker/composer may have changed during the run. Update only its
-    // immutable turn receipts, using the latest settings revision.
-    let mut settings = store.agent_settings(session)?.unwrap_or_default();
-    settings.turns.insert(turn, info);
-    store.save_agent_settings(session, &settings)
+    // The picker and composer may change during the run, so a receipt goes
+    // straight to the history it describes and never through the settings.
+    locked(store)?.save_turn_receipts(session, &TurnReceipts::from([(turn, info)]))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use monocode_core::follow_up::{Message, State};
+    use monocode_core::store::Store;
+    use monocode_core::transcript::Role as RowRole;
 
     fn conversation() -> (Database, i64, Transcript) {
-        let mut store = Store::open_monocode(std::path::Path::new(":memory:")).unwrap();
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
         let session = store.create("codex", "/project").unwrap();
         let mut transcript = Transcript::default();
-        transcript.begin("user");
+        transcript.begin(RowRole::User);
         transcript.append("Prompt");
-        transcript.begin("assistant");
+        transcript.begin(RowRole::Assistant);
         store.write_rows(session.id, 0, &transcript.rows).unwrap();
-        (Arc::new(Mutex::new(store)), session.id, transcript)
+        (Database::new(store), session.id, transcript)
     }
 
     #[test]
     fn token_batches_coalesce_but_final_stop_flush_preserves_all_pending_rows() {
         let (store, id, mut transcript) = conversation();
         let now = Instant::now();
-        let mut pending = PendingSave::new(true, now);
+        let mut pending = PendingSave::new(now);
         for text in ["One ", "two ", "three"] {
             pending.changed(transcript.append(text));
         }
-        assert!(!pending.due(false, now + Duration::from_millis(200)));
-        assert!(!pending.due(false, now + Duration::from_millis(600)));
-        assert!(pending.due(true, now + Duration::from_millis(200)));
-        assert!(pending.due(false, now + SHARED_SAVE_INTERVAL));
+        assert!(!pending.due(false, now + SAVE_INTERVAL / 2));
+        assert!(!pending.due(false, now + SAVE_INTERVAL - Duration::from_millis(1)));
+        assert!(pending.due(true, now));
+        assert!(pending.due(false, now + SAVE_INTERVAL));
         assert!(
             locked(&store).unwrap().load(id).unwrap().rows[1]
                 .text
                 .is_empty()
         );
-        let stopped = transcript.begin("error");
+        let stopped = transcript.begin(RowRole::Error);
         transcript.append("Stopped");
         pending.changed(stopped);
         pending
@@ -186,9 +170,9 @@ mod tests {
             )
             .unwrap();
         let now = Instant::now();
-        let mut pending = PendingSave::new(true, now);
+        let mut pending = PendingSave::new(now);
         pending.changed(transcript.append("Still streaming"));
-        let from = transcript.begin("user");
+        let from = transcript.begin(RowRole::User);
         transcript.append("Next");
         pending
             .accept(&store, id, from, &transcript, "queued", now)
@@ -197,19 +181,9 @@ mod tests {
         assert_eq!(store.load(id).unwrap().rows, transcript.rows);
         assert!(store.follow_ups(id).unwrap().messages.is_empty());
         assert_eq!(
-            store
-                .setting(&format!("mono-delivered:{id}:queued"))
-                .unwrap(),
-            Some("1".into())
+            store.delivered_messages(id, &["queued"]).unwrap(),
+            ["queued".to_string()].into()
         );
-    }
-
-    #[test]
-    fn legacy_row_store_keeps_incremental_save_behavior() {
-        let now = Instant::now();
-        let mut pending = PendingSave::new(false, now);
-        pending.changed(0);
-        assert!(pending.due(false, now));
     }
 
     #[test]
@@ -246,11 +220,12 @@ mod tests {
         .unwrap();
         let store = locked(&store).unwrap();
         let saved = store.agent_settings(id).unwrap().unwrap();
+        let receipts = store.turn_receipts(id).unwrap();
         assert_eq!(saved.revision, 42);
         assert_eq!(saved.model.as_deref(), Some("next-turn-model"));
-        assert_eq!(saved.turns[&1].model, "Turn Model");
-        assert_eq!(saved.turns[&1].duration_ms, 9000);
-        assert_eq!(saved.turns[&1].provider_turn_id.as_deref(), Some("turn-id"));
+        assert_eq!(receipts[&1].model, "Turn Model");
+        assert_eq!(receipts[&1].duration_ms, 9000);
+        assert_eq!(receipts[&1].provider_turn_id.as_deref(), Some("turn-id"));
         assert_eq!(store.load(id).unwrap().rows, transcript.rows);
     }
 
@@ -266,18 +241,20 @@ mod tests {
             summary,
             "Accepted before stopping".into(),
             Settings::default(),
+            TurnRequest::default(),
             controls,
             store.clone(),
             Arc::new(AtomicBool::new(true)),
             tx,
+            |_| None,
         );
         let result = rx.try_recv().unwrap();
-        assert!(result.finished);
+        assert!(result.finished());
         assert_eq!(result.status, "Ready");
         assert_eq!(result.start, history.rows.len());
         assert_eq!(result.rows.len(), 2);
         assert_eq!(result.rows[0].text, "Accepted before stopping");
-        assert_eq!(result.rows[1].role, "assistant");
+        assert_eq!(result.rows[1].role, RowRole::Assistant);
         let mut visible = history.rows;
         visible.extend(result.rows);
         assert_eq!(visible, locked(&store).unwrap().load(id).unwrap().rows);
@@ -295,6 +272,9 @@ mod tests {
             "Unsent".into(),
             Settings {
                 worktree_removed: true,
+                ..Default::default()
+            },
+            TurnRequest {
                 mono_message_id: Some("not-accepted".into()),
                 ..Default::default()
             },
@@ -302,9 +282,10 @@ mod tests {
             store.clone(),
             Arc::new(AtomicBool::new(false)),
             tx,
+            |_| None,
         );
         let result = rx.try_recv().unwrap();
-        assert!(result.finished);
+        assert!(result.finished());
         assert!(result.status.contains("worktree"));
         assert!(result.rows.is_empty());
         assert!(
@@ -321,7 +302,7 @@ mod tests {
     fn worktree_creation_follows_message_acceptance_and_reports_the_checkout_in_the_final_update() {
         let root = std::env::temp_dir().join(format!(
             "monocode-optimistic-worktree-{}",
-            monocode_core::mono::new_id()
+            monocode_core::util::ids::new_id()
         ));
         let repo = root.join("repo");
         std::fs::create_dir_all(&repo).unwrap();
@@ -339,6 +320,8 @@ mod tests {
             ],
         ] {
             let result = std::process::Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
                 .current_dir(&repo)
                 .args(args)
                 .output()
@@ -353,7 +336,7 @@ mod tests {
         let mut summary = store.create("codex", repo.to_str().unwrap()).unwrap();
         summary.provider = "invalid-test-provider".into();
         let id = summary.id;
-        let store = Arc::new(Mutex::new(store));
+        let store = Database::new(store);
         let (tx, rx) = async_channel::bounded(8);
         let (_control, controls) = std::sync::mpsc::channel();
         run_turn(
@@ -363,13 +346,15 @@ mod tests {
                 new_worktree: true,
                 ..Default::default()
             },
+            TurnRequest::default(),
             controls,
             store.clone(),
             Arc::new(AtomicBool::new(false)),
             tx,
+            |_| None,
         );
         let first = rx.try_recv().unwrap();
-        assert!(!first.finished);
+        assert!(!first.finished());
         assert_eq!(first.status, "Creating worktree…");
         assert_eq!(first.rows[0].text, "Create the checkout");
         assert!(first.worktree_cwd.is_none());
@@ -377,7 +362,7 @@ mod tests {
         let cwd = created.worktree_cwd.unwrap();
         assert!(std::path::Path::new(&cwd).is_dir());
         let finished = rx.try_recv().unwrap();
-        assert!(finished.finished);
+        assert!(finished.finished());
         assert_eq!(finished.worktree_cwd.as_deref(), Some(cwd.as_str()));
         let store = locked(&store).unwrap();
         let settings = store.agent_settings(id).unwrap().unwrap();

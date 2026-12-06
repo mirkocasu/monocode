@@ -1,29 +1,19 @@
-//! SettingsView.tsx's building blocks: PageHeader, Group, Row, Toggle,
-//! Segmented, Slider, Select and SecondaryButton, at their Tailwind metrics.
-use super::{SettingsView, SliderKind};
+//! The Settings building blocks: PageHeader, Group, Row, Toggle, Segmented,
+//! Slider, Select and SecondaryButton.
+use super::{SettingsEvent, SettingsView, SliderKind, slider};
+use crate::ui::AnchorSlot;
+use crate::ui::icon;
 use crate::{
-    popover::{Align, Anchor, AnchorSlot, Side, popover},
+    popover::{Align, Anchor, Side, popover},
     theme::*,
 };
 use gpui::{
-    AnyElement, Context, Div, ElementId, FontWeight, Hsla, MouseButton, MouseDownEvent, Role,
-    SharedString, Stateful, div, prelude::*, px, relative, rgb,
+    AnyElement, Context, Div, FontWeight, MouseButton, MouseDownEvent, Role, SharedString, div,
+    prelude::*, px, relative, rgb,
 };
 
-pub(super) const RED: u32 = 0xf87171;
-/// `text-[12px] leading-relaxed` and `text-[13px]` line boxes.
+/// The line box of 12px text.
 const RELAXED_12: f32 = 19.5;
-
-pub(super) fn red(alpha: f32) -> Hsla {
-    let mut color: Hsla = rgb(RED).into();
-    color.a = alpha;
-    color
-}
-pub(super) fn accent(alpha: f32) -> Hsla {
-    let mut color: Hsla = accent_color();
-    color.a = alpha;
-    color
-}
 
 /// PageHeader: the page's title and what it is for.
 pub(super) fn page_header(title: &'static str, description: &'static str) -> Div {
@@ -61,116 +51,45 @@ pub(super) fn note(text: impl Into<SharedString>) -> AnyElement {
         .into_any_element()
 }
 
-/// SecondaryButton.tsx.
-pub(crate) fn secondary_button(
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    danger: bool,
-    disabled: bool,
-) -> Stateful<Div> {
-    button_base(id, label).map(|d| {
-        if disabled {
-            d.opacity(0.4).text_color(if danger {
-                rgb(RED).into()
-            } else {
-                content(0.7)
-            })
-        } else if danger {
-            d.cursor_pointer()
-                .text_color(rgb(RED))
-                .hover(|s| s.border_color(red(0.4)).bg(red(0.1)))
-        } else {
-            d.cursor_pointer()
-                .text_color(content(0.7))
-                .hover(|s| s.bg(content(0.1)).text_color(content(1.)))
-        }
-    })
+/// A row's controls. A switch keeps its place beside the label at any
+/// width; anything wider moves below the label on a narrow page.
+pub(super) enum Controls {
+    Switch(Vec<AnyElement>),
+    Wide(Vec<AnyElement>),
+}
+impl From<Vec<AnyElement>> for Controls {
+    fn from(controls: Vec<AnyElement>) -> Self {
+        Controls::Wide(controls)
+    }
+}
+impl From<Switch> for Controls {
+    fn from(switch: Switch) -> Self {
+        Controls::Switch(vec![switch.0])
+    }
 }
 
-fn button_base(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
-    let label = label.into();
-    div()
-        .id(id)
-        .role(Role::Button)
-        .aria_label(label.clone())
-        .flex()
-        .flex_shrink_0()
-        .items_center()
-        .gap(px(6.))
-        .rounded_md()
-        .border_1()
-        .border_color(content(0.1))
-        .px(px(10.))
-        .py_1()
-        .text_size(px(12.))
-        .line_height(px(16.))
-        .whitespace_nowrap()
+/// What [`SettingsView::toggle`] draws.
+pub(super) struct Switch(AnyElement);
+impl Switch {
+    /// The switch with a hint or permission prompt before it.
+    pub(super) fn after(self, mut lead: Vec<AnyElement>) -> Controls {
+        lead.push(self.0);
+        Controls::Switch(lead)
+    }
 }
-
-/// Borderless, square icon actions used by SkillsPage and MonoRow.
-pub(super) fn icon_action(
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    path: &'static str,
-    side: f32,
-    icon_side: f32,
-    alpha: f32,
-    disabled: bool,
-) -> Stateful<Div> {
-    div()
-        .id(id)
-        .role(Role::Button)
-        .aria_label(label.into())
-        .group("settings-icon-action")
-        .size(px(side))
-        .flex_shrink_0()
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(px(if side == 20. { 4. } else { 6. }))
-        .text_color(content(alpha))
-        .when(disabled, |d| d.opacity(0.4))
-        .when(!disabled, |d| {
-            d.cursor_pointer()
-                .hover(|s| s.bg(content(0.1)).text_color(content(1.)))
-        })
-        .child(
-            icon(path, icon_side)
-                .text_color(content(alpha))
-                .when(!disabled, |i| {
-                    i.group_hover("settings-icon-action", |s| s.text_color(content(1.)))
-                }),
-        )
-}
-
-pub(crate) fn primary_button(
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    disabled: bool,
-) -> Stateful<Div> {
-    let mut ink = shell_fill();
-    ink.a = 1.;
-    button_base(id, label)
-        .border_0()
-        .bg(content(1.))
-        .text_color(ink)
-        .font_weight(gpui::FontWeight::MEDIUM)
-        .map(|d| {
-            if disabled {
-                d.opacity(0.4)
-            } else {
-                d.cursor_pointer()
-                    .hover(move |s| s.bg(content(0.85)).text_color(ink))
-            }
-        })
+impl IntoElement for Switch {
+    type Element = AnyElement;
+    fn into_element(self) -> AnyElement {
+        self.0
+    }
 }
 
 impl SettingsView {
     pub(super) fn flashing(&self, id: Option<&str>) -> bool {
-        id.is_some() && self.revealed.as_deref() == id
+        id.is_some() && self.search.reveal.as_ref().map(|reveal| reveal.setting) == id
     }
 
-    /// Group: a titled card. `first` drops the `pt-8` the CSS `first:` does.
+    /// Group: a titled card. `first` drops the space above it.
     pub(super) fn group(
         &self,
         id: Option<&'static str>,
@@ -223,7 +142,11 @@ impl SettingsView {
                     .overflow_hidden()
                     .rounded_xl()
                     .border_1()
-                    .border_color(if flash { accent(0.6) } else { content(0.1) })
+                    .border_color(if flash {
+                        crate::ui::accent(0.6)
+                    } else {
+                        content(0.1)
+                    })
                     .bg(content(0.03))
                     .flex()
                     .flex_col()
@@ -232,52 +155,24 @@ impl SettingsView {
             .into_any_element()
     }
 
-    /// Row: a label and description beside its controls. Rows draw their
-    /// own top rule, which reads the same as Tailwind's `border-b` with
-    /// `last:border-b-0`.
+    /// Row: a label and description beside its controls. Rows draw their own
+    /// top rule, except the first.
     pub(super) fn row(
         &self,
         id: Option<&'static str>,
         first: bool,
         label: impl IntoElement,
         description: Option<SharedString>,
-        controls: Vec<AnyElement>,
+        controls: impl Into<Controls>,
     ) -> AnyElement {
         let flash = self.flashing(id);
         let narrow =
             self.scroll.bounds().size.width > px(0.) && self.scroll.bounds().size.width < px(560.);
-        let toggle_only = id.is_some_and(|id| {
-            matches!(
-                id,
-                "sounds"
-                    | "notifications"
-                    | "tab-animations"
-                    | "notes"
-                    | "quick-composer"
-                    | "working-agents"
-                    | "action-opens-terminal"
-                    | "close-to-tray"
-                    | "main-pane-glass"
-                    | "show-excluded-files"
-                    | "anchor-prompts"
-                    | "paced-reveal"
-                    | "collapse-tool-groups"
-                    | "fold-finished-work"
-                    | "composer-autocorrect"
-                    | "format-on-save"
-                    | "composer-mascot"
-                    | "empty-session-games"
-                    | "show-remaining-usage"
-                    | "mask-emails"
-                    | "claude-hooks"
-                    | "claude-entrypoint"
-                    | "monos-enabled"
-                    | "rail-monos-pinned"
-                    | "mono-menu-bar-icon"
-                    | "show-archived"
-            )
-        });
-        let stacked = narrow && !toggle_only;
+        let (stacks, controls) = match controls.into() {
+            Controls::Switch(controls) => (false, controls),
+            Controls::Wide(controls) => (true, controls),
+        };
+        let stacked = narrow && stacks;
         div()
             .debug_selector(|| format!("settings-row-{}", id.unwrap_or("anonymous")))
             .relative()
@@ -293,7 +188,7 @@ impl SettingsView {
             .px_4()
             .py(px(14.))
             .when(!first, |d| d.border_t_1().border_color(content(0.05)))
-            .when(flash, |d| d.bg(accent(0.1)))
+            .when(flash, |d| d.bg(crate::ui::accent(0.1)))
             .when_some(id, |d, id| d.child(self.reveal_probe(id)))
             .child(
                 div()
@@ -347,7 +242,13 @@ impl SettingsView {
 
     /// Where search lands: each target reports its place in the page.
     pub(in crate::settings) fn reveal_probe(&self, id: &'static str) -> AnyElement {
-        let slot = self.targets.borrow_mut().entry(id).or_default().clone();
+        let slot = self
+            .search
+            .targets
+            .borrow_mut()
+            .entry(id)
+            .or_default()
+            .clone();
         div()
             .absolute()
             .top_0()
@@ -357,7 +258,6 @@ impl SettingsView {
             .into_any_element()
     }
 
-    /// Toggle: a 36×20 switch with a 16px knob.
     pub(super) fn toggle(
         &self,
         id: &'static str,
@@ -366,38 +266,40 @@ impl SettingsView {
         disabled: bool,
         cx: &mut Context<Self>,
         change: impl Fn(&mut Self, bool, &mut Context<Self>) + 'static,
-    ) -> AnyElement {
-        div()
-            .id(SharedString::from(format!("toggle-{id}")))
-            .debug_selector(move || format!("settings-toggle-{id}"))
-            .role(Role::Switch)
-            .aria_label(label.into())
-            .aria_toggled(if on {
-                gpui::Toggled::True
-            } else {
-                gpui::Toggled::False
-            })
-            .relative()
-            .h(px(20.))
-            .w(px(36.))
-            .flex_shrink_0()
-            .rounded_full()
-            .bg(if on { accent_color() } else { content(0.2) })
-            .when(disabled, |d| d.opacity(0.4))
-            .child(
-                div()
-                    .absolute()
-                    .top(px(2.))
-                    .left(px(if on { 18. } else { 2. }))
-                    .size(px(16.))
-                    .rounded_full()
-                    .bg(rgb(0xffffff)),
-            )
-            .when(!disabled, |d| {
-                d.cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| change(this, !on, cx)))
-            })
-            .into_any_element()
+    ) -> Switch {
+        Switch(
+            div()
+                .id(SharedString::from(format!("toggle-{id}")))
+                .debug_selector(move || format!("settings-toggle-{id}"))
+                .role(Role::Switch)
+                .aria_label(label.into())
+                .aria_toggled(if on {
+                    gpui::Toggled::True
+                } else {
+                    gpui::Toggled::False
+                })
+                .relative()
+                .h(px(20.))
+                .w(px(36.))
+                .flex_shrink_0()
+                .rounded_full()
+                .bg(if on { accent_color() } else { content(0.2) })
+                .when(disabled, |d| d.opacity(0.4))
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(2.))
+                        .left(px(if on { 18. } else { 2. }))
+                        .size(px(16.))
+                        .rounded_full()
+                        .bg(rgb(0xffffff)),
+                )
+                .when(!disabled, |d| {
+                    d.cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| change(this, !on, cx)))
+                })
+                .into_any_element(),
+        )
     }
 
     /// Segmented: equal-width options in a hairline frame.
@@ -463,15 +365,9 @@ impl SettingsView {
         disabled: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let (min, max) = kind.range();
-        let value = kind.get(&self.prefs);
-        let fraction = if max > min {
-            (value.saturating_sub(min)) as f32 / (max - min) as f32
-        } else {
-            0.
-        };
         let slot = self
-            .slider_tracks
+            .sliders
+            .tracks
             .borrow_mut()
             .entry(kind)
             .or_default()
@@ -484,34 +380,18 @@ impl SettingsView {
             .gap_3()
             .when(disabled, |d| d.opacity(0.4))
             .child(
-                div()
+                slider::track(&slot, kind.fraction(kind.get(&self.prefs)))
                     .id(SharedString::from(format!("slider-{}", kind.id())))
                     .debug_selector(move || format!("settings-slider-{}", kind.id()))
                     .role(Role::Slider)
                     .aria_label(kind.label())
                     .min_w_0()
                     .flex_1()
-                    .h(px(12.))
-                    .relative()
-                    .flex()
-                    .items_center()
-                    .child(slot.layout_probe())
-                    .child(div().w_full().h(px(4.)).rounded_full().bg(content(0.15)))
-                    .child(
-                        div()
-                            .absolute()
-                            .top_0()
-                            .left(relative(fraction))
-                            .ml(px(-6. + 12. * (0.5 - fraction)))
-                            .size(px(12.))
-                            .rounded_full()
-                            .bg(content(1.)),
-                    )
                     .when(!disabled, |d| {
                         d.cursor_pointer().on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                                this.slider_drag = Some(kind);
+                                this.sliders.drag = Some((kind, kind.get(&this.prefs)));
                                 this.slide(kind, event.position.x, cx);
                                 cx.stop_propagation();
                             }),
@@ -530,17 +410,36 @@ impl SettingsView {
             )
             .into_any_element()
     }
-    pub(super) fn slide(&mut self, kind: SliderKind, x: gpui::Pixels, cx: &mut Context<Self>) {
-        let Some(bounds) = self.slider_tracks.borrow().get(&kind).and_then(|s| s.get()) else {
+    /// Shows the value under the pointer; the shell keeps it on release.
+    fn slide(&mut self, kind: SliderKind, x: gpui::Pixels, cx: &mut Context<Self>) {
+        let Some(bounds) = self
+            .sliders
+            .tracks
+            .borrow()
+            .get(&kind)
+            .and_then(|s| s.get())
+        else {
             return;
         };
-        let (min, max) = kind.range();
-        // A range input's thumb travels the track less its own width.
-        let travel = (bounds.size.width.as_f32() - 12.).max(1.);
-        let fraction = ((x - bounds.left()).as_f32() - 6.).clamp(0., travel) / travel;
-        let value = min + ((max - min) as f32 * fraction).round() as u32;
+        let value = kind.value_at(bounds, x);
         if kind.get(&self.prefs) != value {
-            self.update(cx, |p| kind.set(p, value));
+            kind.set(&mut self.prefs, value);
+            cx.emit(SettingsEvent::Preview(Box::new(self.prefs.clone())));
+            cx.notify();
+        }
+    }
+    pub(super) fn drag_slider(&mut self, x: Option<gpui::Pixels>, cx: &mut Context<Self>) {
+        let Some((kind, start)) = self.sliders.drag else {
+            return;
+        };
+        match x {
+            Some(x) => self.slide(kind, x, cx),
+            None => {
+                self.sliders.drag = None;
+                if kind.get(&self.prefs) != start {
+                    self.update(cx, |_| {});
+                }
+            }
         }
     }
 
@@ -551,14 +450,15 @@ impl SettingsView {
         id: &'static str,
         label: &'static str,
         value: &str,
-        options: Vec<(String, SharedString, Option<AnyElement>)>,
+        options: Vec<(String, SharedString, Option<OptionIcon>)>,
         width: Option<f32>,
         cx: &mut Context<Self>,
         change: impl Fn(&mut Self, String, &mut Context<Self>) + Clone + 'static,
     ) -> AnyElement {
-        let open = self.select_open == Some(id);
+        let open = self.select.open == Some(id);
         let slot: AnchorSlot = self
-            .select_anchors
+            .select
+            .anchors
             .borrow_mut()
             .entry(id)
             .or_default()
@@ -567,15 +467,15 @@ impl SettingsView {
         let mut options = options;
         let (trigger_label, trigger_icon) = match selected {
             Some(ix) => {
-                let (_, text, icon) = &mut options[ix];
-                (text.clone(), icon.take())
+                let (_, text, icon) = &options[ix];
+                (text.clone(), icon.as_ref().map(|icon| icon()))
             }
             None => (SharedString::from(value.to_owned()), None),
         };
         // Long lists get a filter field; the list shows only matching rows.
         let searchable = options.len() > SEARCHABLE_SELECT;
         let query = if open && searchable {
-            self.select_query.trim().to_lowercase()
+            self.select.query.trim().to_lowercase()
         } else {
             String::new()
         };
@@ -645,29 +545,30 @@ impl SettingsView {
                             }),
                     )
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        if this.select_open == Some(id) {
-                            this.select_open = None;
+                        if this.select.open == Some(id) {
+                            this.select.open = None;
                         } else {
-                            this.select_open = Some(id);
-                            this.select_active = selected.unwrap_or(0);
-                            this.select_scroll.scroll_to_item(this.select_active);
-                            this.select_query.clear();
+                            this.select.open = Some(id);
+                            this.select.active = selected.unwrap_or(0);
+                            this.select.scroll.scroll_to_item(this.select.active);
+                            this.select.query.clear();
                             if searchable {
-                                this.select_filter
+                                this.select
+                                    .filter
                                     .update(cx, |i, cx| i.set_text(String::new(), cx));
                                 window.focus(
-                                    &gpui::Focusable::focus_handle(&this.select_filter, cx),
+                                    &gpui::Focusable::focus_handle(&this.select.filter, cx),
                                     cx,
                                 );
                             } else {
-                                window.focus(&this.select_focus, cx);
+                                window.focus(&this.select.focus, cx);
                             }
                         }
                         cx.notify();
                     })),
             )
             .when(open, |d| {
-                let active = self.select_active;
+                let active = self.select.active;
                 let rows = options
                     .into_iter()
                     .enumerate()
@@ -703,12 +604,15 @@ impl SettingsView {
                             .when_some(icon_el, |d, icon_el| {
                                 d.child(
                                     div()
+                                        .debug_selector(move || {
+                                            format!("settings-option-icon-{id}-{ix}")
+                                        })
                                         .size_4()
                                         .flex_shrink_0()
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .child(icon_el),
+                                        .child(icon_el()),
                                 )
                             })
                             .child(div().min_w_0().flex_1().truncate().child(text))
@@ -716,13 +620,13 @@ impl SettingsView {
                                 d.child(icon("check-hi", 14.).text_color(content(1.)))
                             })
                             .on_mouse_move(cx.listener(move |this, _, _, cx| {
-                                if this.select_active != ix {
-                                    this.select_active = ix;
+                                if this.select.active != ix {
+                                    this.select.active = ix;
                                     cx.notify();
                                 }
                             }))
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.select_open = None;
+                                this.select.open = None;
                                 change(this, option.clone(), cx);
                                 window.focus(&this.focus, cx);
                                 cx.notify();
@@ -743,7 +647,7 @@ impl SettingsView {
                         .border_color(content(0.1))
                         .px_2()
                         .child(icon("search-01", 14.).text_color(content(0.45)))
-                        .child(div().min_w_0().flex_1().child(self.select_filter.clone()))
+                        .child(div().min_w_0().flex_1().child(self.select.filter.clone()))
                 });
                 let keys_change = change.clone();
                 d.child(
@@ -758,7 +662,7 @@ impl SettingsView {
                     .padding(4.)
                     .on_dismiss(move |window, cx| {
                         let _ = weak.update(cx, |this, cx| {
-                            this.select_open = None;
+                            this.select.open = None;
                             window.focus(&this.focus, cx);
                             cx.notify();
                         });
@@ -775,8 +679,8 @@ impl SettingsView {
                                     .id(SharedString::from(format!("select-list-{id}")))
                                     .role(Role::ListBox)
                                     .aria_label(label)
-                                    .track_focus(&self.select_focus)
-                                    .track_scroll(&self.select_scroll)
+                                    .track_focus(&self.select.focus)
+                                    .track_scroll(&self.select.scroll)
                                     .flex_1()
                                     .min_h_0()
                                     .overflow_y_scroll()
@@ -801,28 +705,28 @@ impl SettingsView {
                                     let last = count.saturating_sub(1);
                                     match key {
                                         "down" => {
-                                            this.select_active = (this.select_active + 1).min(last)
+                                            this.select.active = (this.select.active + 1).min(last)
                                         }
                                         "up" => {
-                                            this.select_active =
-                                                this.select_active.saturating_sub(1)
+                                            this.select.active =
+                                                this.select.active.saturating_sub(1)
                                         }
-                                        "home" => this.select_active = 0,
-                                        "end" => this.select_active = last,
+                                        "home" => this.select.active = 0,
+                                        "end" => this.select.active = last,
                                         "enter" | "tab" => {
-                                            if let Some(v) = values.get(this.select_active) {
+                                            if let Some(v) = values.get(this.select.active) {
                                                 keys_change(this, v.clone(), cx);
                                             }
-                                            this.select_open = None;
+                                            this.select.open = None;
                                             window.focus(&this.focus, cx);
                                         }
                                         "escape" => {
-                                            this.select_open = None;
+                                            this.select.open = None;
                                             window.focus(&this.focus, cx);
                                         }
                                         _ => return,
                                     }
-                                    this.select_scroll.scroll_to_item(this.select_active);
+                                    this.select.scroll.scroll_to_item(this.select.active);
                                     cx.stop_propagation();
                                     cx.notify();
                                 },
@@ -833,6 +737,10 @@ impl SettingsView {
             .into_any_element()
     }
 }
+
+/// Draws a select option's icon: in the list, and again in the trigger
+/// while the option is the selected one.
+pub(super) type OptionIcon = Box<dyn Fn() -> AnyElement>;
 
 /// Selects with more options than this get a filter field.
 const SEARCHABLE_SELECT: usize = 8;
@@ -847,11 +755,11 @@ impl SettingsView {
                 (
                     path.clone(),
                     SharedString::from(label.clone()),
-                    Some(icon("folder", 14.).into_any_element()),
+                    Some(Box::new(|| icon("folder", 14.).into_any_element()) as OptionIcon),
                 )
             })
             .collect();
-        let value = self.selected_project.clone();
+        let value = self.discovery.selected_project.clone();
         self.select(
             "settings-project",
             "Project",
@@ -860,7 +768,7 @@ impl SettingsView {
             None,
             cx,
             |this, value, cx| {
-                this.selected_project = value;
+                this.discovery.selected_project = value;
                 this.refresh(cx);
             },
         )
@@ -871,10 +779,10 @@ impl SettingsView {
         label: &'static str,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        secondary_button(id, label, false, self.discovery_loading)
+        crate::ui::secondary_button(id, label, false, self.discovery_loading())
             .child(icon("refresh-cw", 14.))
             .child(label)
-            .when(!self.discovery_loading, |d| {
+            .when(!self.discovery_loading(), |d| {
                 d.on_click(cx.listener(|this, _, _, cx| this.refresh(cx)))
             })
             .into_any_element()

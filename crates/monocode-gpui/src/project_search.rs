@@ -1,30 +1,19 @@
-//! ProjectSearch.tsx: content search inside the Explorer, scoped to its checkout.
+//! Content search inside the Explorer, scoped to its checkout.
+use crate::ui::icon;
 use crate::{
     file_icons::file_type_icon,
+    git_status::checkout,
     input::{self, Input},
-    right_panel::{RED_400, spinner, stroke, tabular},
+    search::SearchGate,
     theme::*,
+    ui::{DANGER, stroke, tabular},
 };
 use gpui::{
     AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, HighlightStyle, Role,
-    ScrollHandle, StyledText, Subscription, Task, Window, div, point, prelude::*, px, rgb,
+    ScrollHandle, StyledText, Window, div, point, prelude::*, px, rgb,
 };
 use monocode_core::search::project::{self, SearchMatch, SearchOptions};
-use std::{
-    collections::HashMap,
-    ops::Range,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Duration,
-};
-
-fn accent(alpha: f32) -> gpui::Hsla {
-    let mut color = accent_color();
-    color.a = alpha;
-    color
-}
+use std::{collections::HashMap, ops::Range, sync::atomic::Ordering};
 
 pub(crate) enum SearchEvent {
     Open {
@@ -36,6 +25,8 @@ pub(crate) enum SearchEvent {
 }
 
 struct Match {
+    /// The match's place in the whole result, unique across groups.
+    id: usize,
     source: SearchMatch,
     highlight: Option<Range<usize>>,
 }
@@ -60,10 +51,9 @@ pub(crate) struct ProjectSearch {
     groups: Vec<Group>,
     count: usize,
     truncated: bool,
-    cancel: Arc<AtomicBool>,
-    debounce: Option<Task<()>>,
+    gate: SearchGate,
     scroll: ScrollHandle,
-    _subscriptions: Vec<Subscription>,
+    _subscriptions: Vec<gpui::Subscription>,
 }
 
 impl EventEmitter<SearchEvent> for ProjectSearch {}
@@ -71,12 +61,6 @@ impl EventEmitter<SearchEvent> for ProjectSearch {}
 impl Focusable for ProjectSearch {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
         self.query.focus_handle(cx)
-    }
-}
-
-impl Drop for ProjectSearch {
-    fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Release);
     }
 }
 
@@ -115,8 +99,7 @@ impl ProjectSearch {
             groups: Vec::new(),
             count: 0,
             truncated: false,
-            cancel: Arc::new(AtomicBool::new(false)),
-            debounce: None,
+            gate: SearchGate::default(),
             scroll: ScrollHandle::new(),
             _subscriptions: subscriptions,
         }
@@ -124,7 +107,7 @@ impl ProjectSearch {
 
     pub(crate) fn focus(&self, window: &mut Window, cx: &mut App) {
         self.query.update(cx, |input, cx| {
-            let length = input.content.len();
+            let length = input.text().len();
             input.select_range(0..length, cx);
         });
         window.focus(&self.query.focus_handle(cx), cx);
@@ -154,30 +137,27 @@ impl ProjectSearch {
 
     fn options(&self, cx: &App) -> SearchOptions {
         let filter = |input: &Entity<Input>| {
-            let text = input.read(cx).content.trim();
+            let text = input.read(cx).text().trim();
             (!text.is_empty()).then(|| text.to_owned())
         };
         SearchOptions {
             cwd: self.cwd.clone(),
-            query: self.query.read(cx).content.trim().to_owned(),
+            query: self.query.read(cx).text().trim().to_owned(),
             case_sensitive: self.case_sensitive,
             whole_word: self.whole_word,
             regex: self.regex,
             include: filter(&self.include),
             exclude: filter(&self.exclude),
-            search_id: String::new(),
         }
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
-        self.cancel.store(true, Ordering::Release);
-        self.cancel = Arc::new(AtomicBool::new(false));
-        self.debounce = None;
+        self.gate.reset();
         self.loading = false;
         self.error = None;
         self.truncated = false;
         let options = self.options(cx);
-        if options.query.is_empty() || self.cwd.is_empty() || self.cwd == "~" {
+        if options.query.is_empty() || checkout(&self.cwd).is_none() {
             self.groups.clear();
             self.count = 0;
             self.scroll.set_offset(point(px(0.), px(0.)));
@@ -185,22 +165,14 @@ impl ProjectSearch {
             return;
         }
         if self.active {
-            let check = self.cancel.clone();
-            self.debounce = Some(cx.spawn(async move |this, cx| {
-                cx.background_executor()
-                    .timer(Duration::from_millis(200))
-                    .await;
-                if !check.load(Ordering::Acquire) {
-                    let _ = this.update(cx, |this, cx| this.start(options, cx));
-                }
-            }));
+            self.gate.debounce(cx, |this, cx| this.start(options, cx));
         }
         cx.notify();
     }
 
     fn start(&mut self, options: SearchOptions, cx: &mut Context<Self>) {
         self.loading = true;
-        let flag = self.cancel.clone();
+        let flag = self.gate.token();
         let check = flag.clone();
         let work = cx.background_executor().spawn(async move {
             let result =
@@ -209,22 +181,21 @@ impl ProjectSearch {
             let mut groups: Vec<Group> = Vec::new();
             let mut by_path = HashMap::new();
             let count = result.matches.len();
-            for (source, highlight) in result.matches.into_iter().zip(ranges) {
+            for (id, (source, highlight)) in result.matches.into_iter().zip(ranges).enumerate() {
                 let index = *by_path.entry(source.path.clone()).or_insert_with(|| {
                     let index = groups.len();
                     groups.push(Group {
-                        name: source
-                            .relative
-                            .rsplit('/')
-                            .next()
-                            .unwrap_or(&source.relative)
-                            .to_owned(),
+                        name: monocode_core::util::paths::basename(&source.relative),
                         relative: source.relative.clone(),
                         matches: Vec::new(),
                     });
                     index
                 });
-                groups[index].matches.push(Match { source, highlight });
+                groups[index].matches.push(Match {
+                    id,
+                    source,
+                    highlight,
+                });
             }
             Ok::<_, String>((groups, count, result.truncated))
         });
@@ -311,7 +282,7 @@ impl ProjectSearch {
 
 impl Render for ProjectSearch {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.cwd.is_empty() || self.cwd == "~" {
+        if checkout(&self.cwd).is_none() {
             return div()
                 .px_3()
                 .py_2()
@@ -324,7 +295,7 @@ impl Render for ProjectSearch {
             "Searching…".to_owned()
         } else if let Some(error) = &self.error {
             error.clone()
-        } else if self.query.read(cx).content.trim().is_empty() {
+        } else if self.query.read(cx).text().trim().is_empty() {
             "Type to search across the project".to_owned()
         } else if self.count == 0 {
             "No results".to_owned()
@@ -369,7 +340,7 @@ impl Render for ProjectSearch {
                             .child(
                                 div()
                                     .rounded_full()
-                                    .bg(accent(0.2))
+                                    .bg(crate::ui::accent(0.2))
                                     .px(px(6.))
                                     .py(px(2.))
                                     .text_size(px(10.))
@@ -393,14 +364,14 @@ impl Render for ProjectSearch {
                                 (
                                     range,
                                     HighlightStyle {
-                                        background_color: Some(accent(0.35)),
+                                        background_color: Some(crate::ui::accent(0.35)),
                                         color: Some(content(1.)),
                                         ..Default::default()
                                     },
                                 )
                             }));
                         div()
-                            .id(("project-search-match", group_index * 501 + index))
+                            .id(("project-search-match", matched.id))
                             .role(Role::Button)
                             .aria_label(format!(
                                 "{}:{} {}",
@@ -465,7 +436,7 @@ impl Render for ProjectSearch {
                     cx.propagate();
                 }
             }))
-            .on_action(cx.listener(|this, _: &crate::shell::DismissMenu, _, cx| {
+            .on_action(cx.listener(|this, _: &crate::ui::DismissMenu, _, cx| {
                 if !this.is_composing(cx) {
                     cx.emit(SearchEvent::Close);
                 }
@@ -594,12 +565,12 @@ impl Render for ProjectSearch {
                     .py(px(6.))
                     .text_size(px(11.))
                     .text_color(if self.error.is_some() {
-                        rgb(RED_400).into()
+                        rgb(DANGER).into()
                     } else {
                         content(0.45)
                     })
                     .when(self.loading, |d| {
-                        d.child(spinner("project-search-spinner", "loader", 12.))
+                        d.child(crate::ui::live::loader("loader", 12.))
                     })
                     .child(div().min_w_0().flex_1().child(status)),
             )

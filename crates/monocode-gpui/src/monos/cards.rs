@@ -1,8 +1,40 @@
-use super::*;
-use gpui::{Div, ElementId, Stateful};
+use super::{
+    Monos, panels,
+    panels::{OverviewTab, Route},
+};
+use crate::conversation::Conversation;
+use crate::theme::*;
+use crate::transcript::CardAction;
+use crate::ui::{icon, provider_icon};
+use gpui::{
+    AnyElement, App, Context, Div, ElementId, Role, SharedString, Stateful, div, prelude::*, px,
+    rgb,
+};
+use monocode_core::mono::{
+    self,
+    cards::LaunchState,
+    habits::{self, Habit},
+};
+use monocode_core::transcript::Role as RowRole;
 use serde_json::{Value, json};
-pub(crate) struct CardAction(pub Value);
-impl EventEmitter<CardAction> for crate::transcript::TranscriptView {}
+use std::collections::HashMap;
+
+#[derive(Default)]
+pub(super) struct State {
+    pub(super) refresh: HashMap<String, u64>,
+    /// Keeps launch cards on their project's current name.
+    pub(super) appearances: Option<gpui::Subscription>,
+}
+
+/// What the Mono feature draws in its chat.
+pub(crate) const CARDS: crate::transcript::Cards = crate::transcript::Cards {
+    card: render,
+    launch,
+    avatar: signature_avatar,
+};
+fn signature_avatar(mascot: &str, color: u32) -> AnyElement {
+    super::avatar::avatar(mascot, color, "idle", 14., true)
+}
 /// The chat's one-line cards: a 12px-round outline that brightens on hover.
 fn line_card(id: impl Into<ElementId>) -> Stateful<Div> {
     div()
@@ -48,7 +80,7 @@ fn choices(
                     .size(px(16.))
                     .flex_shrink_0()
                     .rounded_full()
-                    .bg(rgb(0x34d399))
+                    .bg(rgb(crate::ui::SUCCESS))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -107,7 +139,7 @@ fn choices(
         }))
         .into_any_element()
 }
-/// ArtifactCard: the document's icon and title, opening it in the reader.
+/// The document's icon and title, opening it in the reader.
 fn artifact(value: &Value, cx: &mut Context<crate::transcript::TranscriptView>) -> AnyElement {
     let html = value["kind"] == "html";
     let label = if html { "visual" } else { "document" };
@@ -139,23 +171,40 @@ fn artifact(value: &Value, cx: &mut Context<crate::transcript::TranscriptView>) 
         )
         .into_any_element()
 }
-/// LaunchedSessionCard: its status, title and the provider and project it
-/// runs in. Without a known state it shows the plain chat mark.
+fn state_label(state: LaunchState) -> &'static str {
+    match state {
+        LaunchState::Working => "Working",
+        LaunchState::Input => "Needs input",
+        LaunchState::Draft => "Draft",
+        LaunchState::Failed => "Failed",
+        LaunchState::Stopped => "Stopped",
+        LaunchState::Done => "Done",
+        LaunchState::Unavailable => "Unavailable",
+    }
+}
+/// A launched session's status, title and the provider and project it runs in.
+/// Without a known state it shows the plain chat mark.
 pub(crate) fn launch(
     id: i64,
     view: Option<&crate::transcript::LaunchView>,
     cx: &mut Context<crate::transcript::TranscriptView>,
 ) -> AnyElement {
     let title = view.map_or("Agent session".to_string(), |v| v.title.clone());
-    let (label, glyph, color) = match view.map(|v| v.state) {
-        Some("working") => ("Working", "loader-03", content(0.55)),
-        Some("input") => ("Needs input", "clock", rgb(0xfbbf24).into()),
-        Some("draft") => ("Draft", "circle-dashed-hi", content(0.45)),
-        Some("failed") => ("Failed", "alert-circle", rgb(0xf87171).into()),
-        Some("stopped") => ("Stopped", "circle-x", content(0.45)),
-        Some("unavailable") => ("Unavailable", "chatting", content(0.45)),
-        Some(_) => ("Done", "check-circle", {
-            let mut c: gpui::Hsla = rgb(0x34d399).into();
+    let (label, glyph, color) = match view.map(|v| LaunchState::parse(v.state)) {
+        Some(state @ LaunchState::Working) => (state_label(state), "loader-03", content(0.55)),
+        Some(state @ LaunchState::Input) => {
+            (state_label(state), "clock", rgb(crate::ui::WARNING).into())
+        }
+        Some(state @ LaunchState::Draft) => (state_label(state), "circle-dashed-hi", content(0.45)),
+        Some(state @ LaunchState::Failed) => (
+            state_label(state),
+            "alert-circle",
+            rgb(crate::ui::DANGER).into(),
+        ),
+        Some(state @ LaunchState::Stopped) => (state_label(state), "circle-x", content(0.45)),
+        Some(state @ LaunchState::Unavailable) => (state_label(state), "chatting", content(0.45)),
+        Some(state @ LaunchState::Done) => (state_label(state), "check-circle", {
+            let mut c: gpui::Hsla = rgb(crate::ui::SUCCESS).into();
             c.a = 0.9;
             c
         }),
@@ -164,27 +213,11 @@ pub(crate) fn launch(
     // A working session's loader turns on the shared clock, at 15fps since
     // each step repaints the transcript it sits in.
     let mark = if glyph == "loader-03" {
-        crate::pulse::looping(
-            gpui::SharedString::from(format!("launch-loader-{id}")),
-            std::time::Duration::from_secs(1),
-            crate::pulse::Rate::Half,
-            move |turn| {
-                icon(glyph, 16.)
-                    .text_color(color)
-                    .with_transformation(gpui::Transformation::rotate(gpui::percentage(turn)))
-            },
-        )
-        .into_any_element()
+        crate::ui::live::turning(glyph, 16., crate::pulse::Rate::Half, color).into_any_element()
     } else {
         icon(glyph, 16.).text_color(color).into_any_element()
     };
-    let project = view
-        .map(|v| {
-            std::path::Path::new(&v.cwd)
-                .file_name()
-                .map_or(v.cwd.clone(), |n| n.to_string_lossy().to_string())
-        })
-        .unwrap_or_default();
+    let project = view.map(|v| v.project.clone()).unwrap_or_default();
     let harness = view.map(|v| v.harness.clone()).unwrap_or_default();
     div()
         .flex()
@@ -251,16 +284,17 @@ pub(crate) fn render(
                 .as_str()
                 .map(|state| crate::transcript::LaunchView {
                     title: value["title"].as_str().unwrap_or("Agent session").into(),
-                    state: match state {
-                        "working" => "working",
-                        "input" => "input",
-                        "draft" => "draft",
-                        "failed" => "failed",
-                        "stopped" => "stopped",
-                        _ => "done",
-                    },
+                    state: LaunchState::parse(state).as_str(),
                     harness: value["harness"].as_str().unwrap_or_default().into(),
                     cwd: value["cwd"].as_str().unwrap_or_default().into(),
+                    project: value["project"]
+                        .as_str()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| {
+                            monocode_core::util::paths::basename(
+                                value["cwd"].as_str().unwrap_or_default(),
+                            )
+                        }),
                 });
             return launch(id, view.as_ref(), cx);
         }
@@ -316,10 +350,12 @@ pub(crate) fn render(
         )
         .when(kind == "session", |d| {
             d.child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(content(0.5))
-                    .child(value["state"].as_str().unwrap_or("Saved").to_string()),
+                div().text_size(px(12.)).text_color(content(0.5)).child(
+                    state_label(LaunchState::parse(
+                        value["state"].as_str().unwrap_or_default(),
+                    ))
+                    .to_string(),
+                ),
             )
         })
         .when(kind == "pr", |d| {
@@ -358,32 +394,30 @@ pub(crate) fn render(
         )
         .into_any_element()
 }
-/// launchedSessionState: where a session the Mono started stands.
-fn launched_state(session: &Conversation, cx: &App) -> &'static str {
+/// Where a session the Mono started stands.
+fn launched_state(session: &Conversation, cx: &App) -> LaunchState {
     if session.needs_approval() {
-        "input"
-    } else if session.busy {
-        "working"
-    } else if !session.summary.has_messages {
-        "draft"
+        LaunchState::Input
+    } else if session.is_busy() {
+        LaunchState::Working
+    } else if !session.summary().has_messages {
+        LaunchState::Draft
     } else {
         match session.external_outcome(cx) {
-            (false, status) if status.starts_with("Stopped") => "stopped",
-            (false, _) => "failed",
-            _ => "done",
+            (false, status) if status.starts_with("Stopped") => LaunchState::Stopped,
+            (false, _) => LaunchState::Failed,
+            _ => LaunchState::Done,
         }
     }
 }
-/// LaunchedSessionCard: how each session `mono` started stands, for its cards
-/// in the chat and on the phone.
+/// How each session `mono` started stands, for its cards in the chat and on the
+/// phone.
 pub(crate) fn launch_views(
     mono: &monocode_core::mono::Mono,
     owner: &crate::shell::Shell,
     cx: &App,
 ) -> HashMap<i64, crate::transcript::LaunchView> {
-    // Saved summaries keep cards current without opening their providers.
-    let summaries = owner.mono_session_views(cx);
-    // LaunchedSessionCard: each launch's live state, for the chat's cards.
+    // Each launch's live state, for the chat's cards.
     mono.launches
         .iter()
         .map(|launch| {
@@ -391,34 +425,34 @@ pub(crate) fn launch_views(
             let view = match session {
                 Some(session) => {
                     let session = session.read(cx);
+                    let cwd = session.summary().cwd.clone();
                     crate::transcript::LaunchView {
-                        title: session.summary.title.clone(),
-                        state: launched_state(session, cx),
-                        harness: session.summary.provider.clone(),
-                        cwd: session.summary.cwd.clone(),
+                        title: session.summary().title.clone(),
+                        state: launched_state(session, cx).as_str(),
+                        harness: session.summary().provider.clone(),
+                        project: owner.project_label(&cwd, cx),
+                        cwd,
                     }
                 }
                 None => {
-                    let summary = summaries.iter().find(|s| s.id == launch.session_id);
+                    // Saved summaries keep cards current without opening their providers.
+                    let summary = owner.mono_session_view(launch.session_id, cx);
+                    let summary = summary.as_ref();
+                    let cwd = summary
+                        .map(|s| s.cwd.clone())
+                        .unwrap_or_else(|| launch.cwd.clone());
                     crate::transcript::LaunchView {
                         title: summary
                             .map(|s| s.title.clone())
                             .unwrap_or_else(|| launch.title.clone()),
-                        state: summary.map_or("unavailable", |s| {
-                            if s.needs_input {
-                                "input"
-                            } else if s.busy {
-                                "working"
-                            } else if !s.has_messages {
-                                "draft"
-                            } else {
-                                "done"
-                            }
-                        }),
+                        state: summary
+                            .map_or(LaunchState::Unavailable, |s| {
+                                LaunchState::of_summary(s.needs_input, s.busy, s.has_messages)
+                            })
+                            .as_str(),
                         harness: launch.harness.clone(),
-                        cwd: summary
-                            .map(|s| s.cwd.clone())
-                            .unwrap_or_else(|| launch.cwd.clone()),
+                        project: owner.project_label(&cwd, cx),
+                        cwd,
                     }
                 }
             };
@@ -440,7 +474,7 @@ impl Monos {
             .upgrade()
             .map(|owner| launch_views(&mono, owner.read(cx), cx))
             .unwrap_or_default();
-        let transcript = chat.read(cx).transcript.clone();
+        let transcript = chat.read(cx).transcript().clone();
         transcript.update(cx, |t, cx| t.set_launches(launches, cx));
         // Only mutable cards need a snapshot; never clone the conversation's
         // prose or tool output while refreshing a few card states.
@@ -449,7 +483,7 @@ impl Monos {
             .mono_rows(cx)
             .iter()
             .enumerate()
-            .filter(|(_, r)| r.role == "mono-card")
+            .filter(|(_, r)| r.role == RowRole::MonoCard)
             .map(|(index, row)| (index, row.text.clone()))
             .collect::<Vec<_>>();
         for (index, text) in cards {
@@ -467,13 +501,22 @@ impl Monos {
                         .and_then(|o| o.read(cx).mono_session_entity(id))
                 }) {
                     let session = session.read(cx);
-                    value["title"] = json!(session.summary.title);
-                    value["state"] = json!(launched_state(session, cx));
-                    value["harness"] = json!(session.summary.provider);
-                    value["cwd"] = json!(session.summary.cwd);
+                    value["title"] = json!(session.summary().title);
+                    value["state"] = json!(launched_state(session, cx).as_str());
+                    value["harness"] = json!(session.summary().provider);
+                    value["cwd"] = json!(session.summary().cwd);
+                    if let Some(owner) = self.owner.upgrade() {
+                        value["project"] =
+                            json!(owner.read(cx).project_label(&session.summary().cwd, cx));
+                    }
                 }
             } else if value["type"] == "habit" {
-                value["started"] = json!(self.habits.iter().any(|h| h.id == format!("card-{id}")));
+                value["started"] = json!(
+                    self.scheduler
+                        .habits
+                        .iter()
+                        .any(|h| h.id == format!("card-{id}"))
+                );
             } else if value["type"] == "document" {
                 if let Some(document) = mono
                     .documents
@@ -485,14 +528,18 @@ impl Monos {
                     value["summary"] = json!(document.summary);
                 }
             } else if value["type"] == "pr" {
-                if self
-                    .card_refresh
-                    .get(&id)
-                    .is_some_and(|at| now.saturating_sub(*at) < 60000)
+                // A merged or closed pull request no longer changes.
+                if ["MERGED", "CLOSED"].contains(&value["state"].as_str().unwrap_or_default())
+                    || !crate::outside::live(cx)
+                    || self
+                        .cards
+                        .refresh
+                        .get(&id)
+                        .is_some_and(|at| now.saturating_sub(*at) < 60000)
                 {
                     continue;
                 }
-                self.card_refresh.insert(id.clone(), now);
+                self.cards.refresh.insert(id.clone(), now);
                 let cwd = mono.projects.first().cloned().unwrap_or_else(|| ".".into());
                 let repo = value["repo"].as_str().map(str::to_owned);
                 let number = value["number"].as_u64().unwrap_or(0);
@@ -505,7 +552,10 @@ impl Monos {
                         for key in ["title", "state", "url", "isDraft", "additions", "deletions"] {
                             value[key] = metadata[key].clone();
                         }
-                        let _ = view.update(cx, |v, cx| v.mono_patch_card(index, &id, value, cx));
+                        if value != original {
+                            let _ =
+                                view.update(cx, |v, cx| v.mono_patch_card(index, &id, value, cx));
+                        }
                     }
                 })
                 .detach();
@@ -518,7 +568,7 @@ impl Monos {
     }
 
     pub(super) fn hold_card(&mut self, session: i64, mono: &str, value: Value) {
-        if let Some(run) = self.running.get_mut(&session) {
+        if let Some(run) = self.scheduler.running.get_mut(&session) {
             run.cards.push(value);
         } else if let Some(mono) = self.roster.get_mut(mono) {
             mono.pending_reports.push(format!("mono-card:{value}"));
@@ -527,7 +577,7 @@ impl Monos {
 
     pub(super) fn card_action(&mut self, mono: &str, value: &Value, cx: &mut Context<Self>) {
         if value["type"] != "choice" {
-            self.active = Some(mono.into());
+            self.roster.active = Some(mono.into());
             if let Some(handle) = self.parent_window {
                 let app: &mut App = cx;
                 app.defer(move |cx| {
@@ -543,29 +593,32 @@ impl Monos {
             }
             "session" => {
                 if let Some(id) = value["sessionId"].as_i64() {
-                    self.route = Some(Route::Session(id));
+                    self.set_overview_route(Some(Route::Session(id)), cx);
                     self.show_overview(cx);
-                    self.overview_tab = OverviewTab::Sessions;
+                    self.surfaces.overview.tab = OverviewTab::Sessions;
                     cx.notify();
                 }
             }
             "document" => {
                 if let Some(id) = value["documentId"].as_str() {
                     self.open_document(id, cx);
-                    self.route = Some(Route::Document(id.into()));
+                    self.set_overview_route(Some(Route::Document(id.into())), cx);
                     self.show_overview(cx);
-                    self.overview_tab = OverviewTab::Documents;
+                    self.surfaces.overview.tab = OverviewTab::Documents;
                     cx.notify();
                 }
             }
             "habit" => {
                 if value["started"] == true {
                     self.show_overview(cx);
-                    self.overview_tab = OverviewTab::Habits;
-                    self.route = Some(Route::Habit(format!(
-                        "card-{}",
-                        value["id"].as_str().unwrap_or_default()
-                    )));
+                    self.surfaces.overview.tab = OverviewTab::Habits;
+                    self.set_overview_route(
+                        Some(Route::Habit(format!(
+                            "card-{}",
+                            value["id"].as_str().unwrap_or_default()
+                        ))),
+                        cx,
+                    );
                     cx.notify();
                     return;
                 }
@@ -597,8 +650,8 @@ impl Monos {
                             cx,
                         );
                         self.show_overview(cx);
-                        self.overview_tab = OverviewTab::Habits;
-                        self.route = None;
+                        self.surfaces.overview.tab = OverviewTab::Habits;
+                        self.set_overview_route(None, cx);
                     }
                     Err(e) => self.error = Some(e),
                 }

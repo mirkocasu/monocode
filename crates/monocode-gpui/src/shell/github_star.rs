@@ -1,7 +1,10 @@
 //! A quiet rail button asking people to star MonoCode on GitHub. It only
 //! appears once `gh` confirms the active account hasn't starred it yet, and
 //! goes away for good when they star it or dismiss it.
-use super::*;
+use super::Shell;
+use crate::ui::icon;
+use gpui::prelude::*;
+use gpui::{AnyElement, Context, FontWeight, Role, div, px};
 use monocode_core::github_star::{self, StarStatus};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -28,9 +31,9 @@ impl Shell {
     /// Checks once at launch, and again on each window focus when `force`,
     /// so starring in the browser hides the prompt on return.
     pub(super) fn check_github_star(&mut self, force: bool, cx: &mut Context<Self>) {
-        if cfg!(test) {
+        let Some(outside) = crate::outside::get(cx) else {
             return;
-        }
+        };
         let state = &mut self.github_star;
         if self.workspace.github_star_prompt_dismissed {
             state.phase = Phase::Hidden;
@@ -42,7 +45,7 @@ impl Shell {
         let initial = state.phase == Phase::Loading;
         let work = cx
             .background_executor()
-            .spawn(async move { github_star::status() });
+            .spawn(async move { outside.github_star() });
         state.task = Some(cx.spawn(async move |this, cx| {
             let status = work.await;
             let _ = this.update(cx, |this, cx| {
@@ -69,7 +72,7 @@ impl Shell {
         self.github_star.phase = Phase::Starring;
         let work = cx
             .background_executor()
-            .spawn(async move { github_star::star() });
+            .spawn(async move { github_star::star_blocking() });
         self.github_star.task = Some(cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
@@ -92,7 +95,7 @@ impl Shell {
             phase: Phase::Hidden,
             task: None,
         };
-        self.persist(cx);
+        self.save(cx);
         cx.notify();
     }
 
@@ -127,17 +130,11 @@ impl Shell {
                     .items_center()
                     .justify_center()
                     .child(if busy {
-                        crate::pulse::looping(
-                            "github-star-spin",
-                            std::time::Duration::from_secs(1),
+                        crate::ui::live::turning(
+                            "loader",
+                            13.,
                             crate::pulse::Rate::Smooth,
-                            |turn| {
-                                icon("loader", 13.)
-                                    .text_color(orange(1.))
-                                    .with_transformation(gpui::Transformation::rotate(
-                                        gpui::percentage(turn),
-                                    ))
-                            },
+                            orange(1.),
                         )
                         .into_any_element()
                     } else {

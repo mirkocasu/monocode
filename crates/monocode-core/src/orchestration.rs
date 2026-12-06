@@ -6,8 +6,8 @@ use std::{
     path::{Component, Path},
 };
 
-/// orchestrationSummary.ts: what the sidebar shows of a lead's run, kept after
-/// it ends so the lead still lists its agents.
+/// What the sidebar shows of a lead's run, kept after it ends so the lead
+/// still lists its agents.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Summary {
@@ -26,7 +26,7 @@ pub struct SummaryTask {
     pub status: String,
 }
 impl SummaryTask {
-    /// orchestrationTaskLabel, given whether the worker needs input.
+    /// The task's state label, given whether the worker needs input.
     pub fn label(&self, summary: &Summary, needs_input: bool) -> &'static str {
         if needs_input {
             return "Needs input";
@@ -151,11 +151,19 @@ pub fn validate(plan: &Plan) -> Result<(), String> {
     }
 }
 pub fn overlaps(a: &[String], b: &[String]) -> bool {
-    a.iter().any(|a| {
-        b.iter().any(|b| {
-            a == "." || b == "." || Path::new(a).starts_with(b) || Path::new(b).starts_with(a)
-        })
+    a.iter().map(|a| scope(a)).any(|a| {
+        b.iter()
+            .map(|b| scope(b))
+            .any(|b| a.starts_with(&b) || b.starts_with(&a))
     })
+}
+/// The scope without `.` components; `.` alone becomes the empty path, which
+/// every scope starts with.
+fn scope(file: &str) -> std::path::PathBuf {
+    Path::new(file)
+        .components()
+        .filter(|c| !matches!(c, Component::CurDir))
+        .collect()
 }
 pub fn worker_prompt(task: &Task, previous: &str) -> String {
     format!("You are completing assignment {} in a MonoCode orchestration.\n{}\n\n{}\n\nWrite only within these project-relative scopes: {}. Other agents may work in this checkout; preserve their changes and do not reset the repository. If you need a change outside your scopes, report the blocker. Run focused checks and report your changes, validation and any remaining issues.\n\nDependency reports:\n{}", task.id, task.title, task.prompt, task.files.join(", "), previous)
@@ -186,5 +194,15 @@ mod tests {
         assert!(validate(&plan).is_err());
         assert!(overlaps(&["src".into()], &["src/main.rs".into()]));
         assert!(!overlaps(&["src".into()], &["src2/main.rs".into()]));
+    }
+    #[test]
+    fn scopes_spelled_with_dot_components_still_overlap() {
+        let one = |s: &str| vec![s.to_owned()];
+        assert!(overlaps(&one("./src"), &one("src/main.rs")));
+        assert!(overlaps(&one("src/./lib"), &one("src/lib/a.rs")));
+        assert!(overlaps(&one("src/"), &one("./src")));
+        assert!(overlaps(&one("./"), &one("docs")));
+        assert!(overlaps(&one("."), &one("docs")));
+        assert!(!overlaps(&one("./src"), &one("./tests")));
     }
 }

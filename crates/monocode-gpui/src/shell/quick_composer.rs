@@ -1,6 +1,10 @@
-use super::*;
+use super::{Shell, new_chat_choice, session_loading};
+use crate::store::locked;
+use gpui::prelude::*;
+use gpui::{App, Context, Window, px};
 impl Shell {
     pub(super) fn configure_quick_composer(&mut self, cx: &mut Context<Self>) {
+        self.quick.sweep_staging(cx);
         if let Some(receiver) = self.quick.configure(&self.workspace.preferences) {
             self.quick.task = Some(cx.spawn(async move |this, cx| {
                 while receiver.recv().await.is_ok() {
@@ -36,27 +40,26 @@ impl Shell {
             cwd.clone(),
             new.kind,
             new.model,
-            crate::conversation::default_access(cx),
+            crate::pickers::default_access(cx),
         );
         let mut choice = self
             .quick
             .last
             .clone()
-            .filter(|v| self.workspace.projects.contains(&v.cwd))
+            .filter(|v| self.workspace.projects().contains(&v.cwd))
             .unwrap_or(initial);
-        choice.access = crate::conversation::default_access(cx);
+        choice.access = crate::pickers::default_access(cx);
         choice
     }
     /// The menu bar's Quick Composer: brings the composer forward rather
     /// than dismissing it, and never raises the workspace window.
     pub(super) fn show_quick_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let choice = self.quick_choice(cx);
-        let projects = self.workspace.projects.clone();
-        let appearance = self.workspace.project_appearance.clone();
+        let projects = self.workspace.projects().to_vec();
         if let Some(handle) = self.quick.window
             && handle
                 .update(cx, |view, window, cx| {
-                    view.reopen(projects.clone(), appearance.clone(), choice.clone(), cx);
+                    view.reopen(projects.clone(), choice.clone(), cx);
                     view.focus(window, cx);
                 })
                 .is_ok()
@@ -95,11 +98,10 @@ impl Shell {
                 ..Default::default()
             },
             move |window, cx| {
-                #[cfg(all(target_os = "macos", not(test)))]
-                crate::traffic_lights::floating_panel(window, false);
-                let view = cx.new(|cx| {
-                    crate::quick_composer::QuickComposer::new(projects, appearance, choice, cx)
-                });
+                #[cfg(target_os = "macos")]
+                crate::appkit::floating_panel(window, false);
+                let view =
+                    cx.new(|cx| crate::quick_composer::QuickComposer::new(projects, choice, cx));
                 view.update(cx, |v, cx| v.focus(window, cx));
                 view
             },
@@ -126,7 +128,7 @@ impl Shell {
             Err(e) => self.quick.error = Some(e.to_string()),
         }
     }
-    fn launch_quick_composer(
+    pub(super) fn launch_quick_composer(
         &mut self,
         launch: crate::quick_composer::Launch,
         _window: &mut Window,
@@ -135,26 +137,31 @@ impl Shell {
         let store = self.store.clone();
         let mut choice = launch.clone();
         let attachments = std::mem::take(&mut choice.attachments);
-        crate::conversation::remember_access(choice.access, cx);
+        crate::pickers::remember_access(choice.access, cx);
         crate::pickers::remember_model(choice.kind, choice.model.clone(), cx);
-        let account = crate::accounts::get(cx)
-            .map(|a| a.read(cx).selected(launch.kind, &launch.cwd))
-            .unwrap_or_default();
+        let defaults = session_loading::NewSessionDefaults::read(
+            new_chat_choice::NewChatChoice {
+                kind: choice.kind,
+                model: choice.model.clone(),
+            },
+            &choice.cwd,
+            cx,
+        );
         let work = cx.background_executor().spawn(async move {
             let store = locked(&store)?;
-            let summary = store.create(choice.kind.id(), &choice.cwd)?;
-            let settings = monocode_core::agent::Settings {
-                account,
-                model: choice.model,
-                access: choice.access,
-                effort: choice.effort,
-                fast: choice.fast,
-                new_worktree: choice.new_worktree,
-                worktree_base: choice.worktree_base,
-                worktree_cwd: choice.worktree_cwd,
-                ..Default::default()
-            };
-            store.save_agent_settings(summary.id, &settings)?;
+            let (summary, settings) = defaults.create_with(
+                &store,
+                &choice.cwd,
+                session_loading::NewSessionOverrides {
+                    access: Some(choice.access),
+                    effort: Some(choice.effort),
+                    fast: Some(choice.fast),
+                    new_worktree: choice.new_worktree,
+                    worktree_base: choice.worktree_base,
+                    worktree_cwd: choice.worktree_cwd,
+                    ..Default::default()
+                },
+            )?;
             let attachments = store.adopt_attachments(
                 summary.id,
                 &crate::quick_composer::paste_staging_dir(),
@@ -168,14 +175,14 @@ impl Shell {
             let _ = this.update_in(cx, |this, window, cx| match result {
                 Ok((summary, settings, attachments)) => {
                     let id = summary.id;
-                    if !this.workspace.projects.contains(&launch.cwd) {
-                        this.workspace.projects.push(launch.cwd.clone());
-                    }
+                    this.workspace.add_project(&launch.cwd);
                     this.add(summary, cx);
-                    this.sessions[&id].update(cx, |v, cx| {
-                        v.quick_attach(attachments, cx);
-                        v.quick_submit(launch.prompt, settings, cx)
-                    });
+                    if let Some(view) = this.sessions.view(id).cloned() {
+                        view.update(cx, |v, cx| {
+                            v.quick_attach(attachments, cx);
+                            v.quick_submit(launch.prompt, settings, cx)
+                        });
+                    }
                     this.order.retain(|i| *i != id);
                     this.order.insert(0, id);
                     if launch.foreground {
@@ -186,7 +193,7 @@ impl Shell {
                         cx.activate(true);
                     }
                     this.invalidate_chrome(cx);
-                    this.persist(cx);
+                    this.save(cx);
                     cx.notify();
                 }
                 Err(e) => {

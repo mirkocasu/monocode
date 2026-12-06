@@ -3,6 +3,12 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+/// Where a session's queued and draft attachments are copied to, under the
+/// database's folder. Deleting the session removes it whole.
+pub(crate) fn composer_messages_dir(data_dir: &std::path::Path, session: i64) -> PathBuf {
+    data_dir.join("composer-messages").join(session.to_string())
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Message {
@@ -39,12 +45,11 @@ impl Message {
             .prepared_prompt
             .as_deref()
             .and_then(|prepared| prepared.strip_suffix(self.text.as_str()))
-            .filter(|prefix| prefix.starts_with("MCP context:"))
+            .filter(|prefix| prefix.starts_with(crate::composer::MCP_CONTEXT))
             .map(str::to_owned);
         let tokens = |text: &str| {
-            text.lines()
-                .filter(|line| !line.trim_start().starts_with('>'))
-                .flat_map(str::split_whitespace)
+            crate::composer::live_text(text)
+                .split_whitespace()
                 .map(|word| word.trim_matches(|c: char| "()[]{}.!?;,".contains(c)))
                 .filter(|word| word.starts_with("@mcp/"))
                 .map(str::to_owned)
@@ -75,25 +80,20 @@ pub struct State {
 }
 
 impl State {
-    /// Snapshot picked files just once, as React persists queued attachment
-    /// bytes. A later rename, edit or deletion of the original must not change
-    /// the message the user already saved.
+    /// Snapshot picked files just once, as the desktop app persists queued
+    /// attachment bytes. A later rename, edit or deletion of the original must
+    /// not change the message the user already saved.
     pub fn retain_attachments(
         &mut self,
         session: i64,
         directory: Option<&std::path::Path>,
     ) -> Result<(), String> {
-        use std::hash::{Hash, Hasher};
         let Some(directory) = directory else {
             return Ok(());
         };
         for message in self.messages.iter_mut().chain(self.draft.iter_mut()) {
-            let mut hash = std::collections::hash_map::DefaultHasher::new();
-            message.id.hash(&mut hash);
-            let root = directory
-                .join("composer-messages")
-                .join(session.to_string())
-                .join(format!("{:016x}", hash.finish()));
+            let root = composer_messages_dir(directory, session)
+                .join(crate::util::ids::content_hash(&message.id));
             for (index, source) in message.attachments.iter_mut().enumerate() {
                 let name = source.file_name().ok_or("An attachment has no file name")?;
                 let parent = root.join(index.to_string());
@@ -103,13 +103,9 @@ impl State {
                 }
                 if !target.exists() {
                     std::fs::create_dir_all(&parent).map_err(|e| e.to_string())?;
-                    let temporary = parent.join(format!(".copy-{}", crate::mono::new_id()));
-                    if let Err(error) = std::fs::copy(&*source, &temporary)
-                        .and_then(|_| std::fs::rename(&temporary, &target))
-                    {
-                        let _ = std::fs::remove_file(&temporary);
-                        return Err(format!("Could not retain {}: {error}", source.display()));
-                    }
+                    crate::util::fsx::copy_atomic(source, &target).map_err(|error| {
+                        format!("Could not retain {}: {error}", source.display())
+                    })?;
                 }
                 *source = target;
             }
@@ -118,65 +114,17 @@ impl State {
     }
 }
 
-impl crate::store::Store {
-    pub fn follow_ups(&self, session: i64) -> Result<State, String> {
-        let mut state: State = if self.uses_monocode_schema() && session >= 0 {
-            self.shared_follow_ups(session)?
-        } else {
-            self.setting(&format!("follow-up:{session}"))?
-                .map(|text| serde_json::from_str(&text).map_err(|e| e.to_string()))
-                .transpose()?
-                .unwrap_or_default()
-        };
-        let mut remaining = Vec::new();
-        for message in state.messages {
-            if self
-                .setting(&format!("mono-delivered:{session}:{}", message.id))?
-                .is_none()
-            {
-                remaining.push(message);
-            }
-        }
-        state.messages = remaining;
-        if let Some(draft) = &state.draft {
-            if self
-                .setting(&format!("mono-delivered:{session}:{}", draft.id))?
-                .is_some()
-            {
-                state.draft = None;
-            }
-        }
-        // Recovery is always explicit, as in React's deserializeSession.
-        state.paused = !state.messages.is_empty();
-        Ok(state)
-    }
-    pub fn save_follow_ups(&self, session: i64, state: &State) -> Result<(), String> {
-        if self.uses_monocode_schema() && session >= 0 {
-            return self.shared_save_follow_ups(session, state);
-        }
-        let key = format!("follow-up:{session}");
-        let previous = self
-            .setting(&key)?
-            .and_then(|text| serde_json::from_str::<State>(&text).ok());
-        if previous.is_some_and(|previous| previous.revision > state.revision) {
-            return Ok(());
-        }
-        self.save_setting(
-            &key,
-            &serde_json::to_string(state).map_err(|e| e.to_string())?,
-        )
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transcript::Role;
     use crate::{store::Store, transcript::Transcript};
     #[test]
     fn prepared_context_is_durable_without_changing_the_visible_message() {
+        let servers = ["\"docs\" (codex)".to_owned()];
         let mut message = Message {
             text: "Use @mcp/docs".into(),
-            prepared_prompt: Some("MCP context: Use docs.\n\nUse @mcp/docs".into()),
+            prepared_prompt: Some(crate::composer::with_mcp_context(&servers, "Use @mcp/docs")),
             ..Default::default()
         };
         let restored: Message =
@@ -188,25 +136,18 @@ mod tests {
             "Ask @mcp/docs instead".into(),
         );
         assert_eq!(
-            message.prepared_prompt.as_deref(),
-            Some("MCP context: Use docs.\n\nAsk @mcp/docs instead")
+            message.prepared_prompt,
+            Some(crate::composer::with_mcp_context(
+                &servers,
+                "Ask @mcp/docs instead"
+            ))
         );
         message.replace_text("Ask without a server".into(), "Ask without a server".into());
         assert!(message.prepared_prompt.is_none());
     }
     #[test]
-    fn prepared_context_never_serializes_into_agent_settings() {
-        let settings = crate::agent::Settings {
-            prepared_prompt: Some("MCP context: transport only".into()),
-            ..Default::default()
-        };
-        assert!(!serde_json::to_string(&settings)
-            .unwrap()
-            .contains("transport only"));
-    }
-    #[test]
     fn recovery_preserves_attachments_and_edits_but_never_replays_delivered_messages() {
-        let mut store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
         let session = store.create("codex", "/tmp").unwrap();
         let message = Message {
             id: "first".into(),
@@ -233,10 +174,10 @@ mod tests {
         store.save_follow_ups(session.id, &state).unwrap();
         assert_eq!(store.follow_ups(session.id).unwrap().messages.len(), 1);
         let mut transcript = Transcript::default();
-        transcript.begin("user");
+        transcript.begin(Role::User);
         transcript.append("delivered");
         store
-            .write_rows_with_message(session.id, 0, &transcript.rows, Some("first"))
+            .deliver_follow_up(session.id, 0, &transcript.rows, "first")
             .unwrap();
         assert!(store.follow_ups(session.id).unwrap().messages.is_empty());
         assert!(store.follow_ups(session.id).unwrap().draft.is_some());

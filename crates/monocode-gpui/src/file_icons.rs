@@ -1,5 +1,5 @@
-//! FileTypeIcon.tsx's Material Icon Theme lookup, from the same
-//! react-material-icon-theme 1.2.0 tables (scripts/generate-material-icons.mjs).
+//! The Material Icon Theme lookup, from the react-material-icon-theme 1.2.0
+//! tables (scripts/generate-material-icons.mjs).
 use gpui::{AnyElement, img, prelude::*, px};
 use serde::Deserialize;
 use std::{collections::HashMap, sync::OnceLock};
@@ -37,7 +37,11 @@ pub(crate) fn file_icon_name(name: &str) -> &'static str {
 }
 /// `getFolderIcon` with the specific theme, never as a root.
 pub(crate) fn folder_icon_name(name: &str, open: bool) -> String {
-    let base = table().folders.get(name).map_or("folder", String::as_str);
+    let folders = &table().folders;
+    let base = folders
+        .get(name)
+        .or_else(|| folders.get(&name.to_lowercase()))
+        .map_or("folder", String::as_str);
     if open {
         format!("{base}-open")
     } else {
@@ -49,7 +53,6 @@ pub(crate) fn svg(asset: &str) -> Option<&'static [u8]> {
     let name = asset.strip_prefix("mi/")?.strip_suffix(".svg")?;
     table().svgs.get(name).map(|svg| svg.as_bytes())
 }
-/// Colored, so drawn as an image rather than a monochrome SVG mask.
 /// A file's type icon as a one-colour shape in `color`, for a tile.
 pub(crate) fn file_type_glyph(name: &str, side: f32, color: gpui::Hsla) -> AnyElement {
     gpui::svg()
@@ -59,6 +62,8 @@ pub(crate) fn file_type_glyph(name: &str, side: f32, color: gpui::Hsla) -> AnyEl
         .text_color(color)
         .into_any_element()
 }
+/// A file or folder icon in its own colours, so drawn as an image rather than
+/// a monochrome SVG mask.
 pub(crate) fn file_type_icon(name: &str, is_dir: bool, open: bool, side: f32) -> AnyElement {
     let icon = if is_dir {
         folder_icon_name(name, open)
@@ -87,6 +92,16 @@ mod tests {
         assert_eq!(folder_icon_name("src", false), "folder-src");
         assert_eq!(folder_icon_name("src", true), "folder-src-open");
         assert_eq!(folder_icon_name("zzz-unknown", true), "folder-open");
+        assert_eq!(folder_icon_name("Src", false), "folder-src");
+        assert_eq!(
+            folder_icon_name("DOCS", true),
+            folder_icon_name("docs", true)
+        );
+        assert!(table().folders.contains_key("META-INF"));
+        assert_eq!(
+            folder_icon_name("META-INF", false),
+            table().folders["META-INF"]
+        );
         for icon in ["rust", "file", "folder", "folder-open", "folder-src-open"] {
             assert!(svg(&format!("mi/{icon}.svg")).is_some(), "{icon}");
         }

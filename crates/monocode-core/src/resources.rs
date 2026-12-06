@@ -1,8 +1,6 @@
-//! System pressure and the processes MonoCode owns, extracted from
-//! src-tauri/src/resources.rs and resourcePressure.ts.
+//! System pressure and the processes MonoCode owns.
 use crate::process::{self, Agent};
 use std::collections::{HashMap, HashSet};
-use std::process::Command;
 use std::time::{Duration, Instant};
 
 #[cfg(target_os = "macos")]
@@ -184,11 +182,11 @@ pub fn usage() -> Usage {
 }
 
 fn process_snapshot() -> Result<HashMap<u32, Process>, String> {
-    let output = Command::new("/bin/ps")
+    let output = crate::util::run::Run::new("/bin/ps")
         .env("LC_ALL", "C")
         .args(["-axww", "-o", "pid=,ppid=,%cpu=,rss=,command="])
-        .output()
-        .map_err(|error| error.to_string())?;
+        .run_blocking()
+        .map_err(|failure| failure.to_string())?;
     if !output.status.success() {
         return Err("Could not read process usage".into());
     }
@@ -232,8 +230,8 @@ fn verified_roots() -> Vec<Agent> {
         .collect()
 }
 
-/// Every live provider process and its descendants, busiest first. Blocking.
-pub fn processes() -> Result<Vec<OwnedProcess>, String> {
+/// Every live provider process and its descendants, busiest first.
+pub fn processes_blocking() -> Result<Vec<OwnedProcess>, String> {
     let roots = verified_roots();
     if roots.is_empty() {
         return Ok(Vec::new());
@@ -326,8 +324,8 @@ fn live_descendant(_pid: u32, _ancestor: u32, _stamp: &str) -> bool {
 }
 
 /// Called only by the user's Stop action for a build or tool, never by
-/// pressure detection. The agent keeps running. Blocking.
-pub fn stop_tool(pid: u32, stamp: &str) -> Result<(), String> {
+/// pressure detection. The agent keeps running.
+pub fn stop_tool_blocking(pid: u32, stamp: &str) -> Result<(), String> {
     stop_tool_in(pid, stamp, &verified_roots())
 }
 
@@ -389,6 +387,7 @@ fn stop_tool_in(pid: u32, stamp: &str, roots: &[Agent]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
 
     fn high() -> Sample {
         Sample {
@@ -501,7 +500,7 @@ mod tests {
     #[test]
     fn owned_children_are_listed_under_their_session() {
         let mut child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
-        let registration = process::owned_by(42, || process::register(child.id()));
+        let registration = process::register(child.id(), Some(42));
         let agents = process::agents();
         let mine = agents.iter().find(|a| a.pid == child.id()).unwrap();
         assert_eq!(mine.session, 42);

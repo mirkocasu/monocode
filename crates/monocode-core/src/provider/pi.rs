@@ -1,6 +1,7 @@
 //! Pi/omp's NDJSON RPC. Kept separate from JSON-RPC: acknowledgements are not
 //! turn completion, and retries/compaction can outlive an individual agent_end.
 use super::*;
+use std::borrow::Cow;
 
 #[derive(Default)]
 pub(super) struct State {
@@ -20,21 +21,24 @@ pub(super) struct State {
     catalog_poll: Option<Instant>,
     catalog_signature: String,
     catalog_models: HashMap<String, Value>,
+    /// Each tool's arguments as merged so far, so an update that repeats
+    /// them does not parse and print the input again.
+    pub(super) args: HashMap<String, Value>,
 }
 
-pub(super) fn configure(command: &mut Command, request: &Request, probe: bool) {
+pub(super) fn configure(command: &mut Command, request: &Request, operation: Operation) {
     command.args(["--mode", "rpc"]);
-    if probe || request.settings.text_only {
+    if matches!(operation, Operation::Models | Operation::Commands) || request.turn.text_only {
         command.arg("--no-session");
     }
-    if request.settings.text_only {
+    if request.turn.text_only {
         command.args(["--no-extensions", "--no-tools", "--no-skills"]);
         command.arg(if request.kind == Kind::Omp {
             "--no-rules"
         } else {
             "--no-context-files"
         });
-    } else if request.settings.plan || request.settings.access == AccessMode::ReadOnly {
+    } else if access::planning(&request.settings) {
         command.args([
             "--tools",
             if request.kind == Kind::Omp {
@@ -67,7 +71,6 @@ impl Protocol {
         &mut self,
         id: &'static str,
         mut request: Value,
-        seconds: u64,
         stdin: &mut impl Write,
     ) -> Result<(), String> {
         let wire = if self.pi.generation <= 1 {
@@ -81,9 +84,10 @@ impl Protocol {
         if id == "native-prompt" {
             self.pi.prompt_id = wire;
         }
-        self.pi
-            .deadlines
-            .insert(id, Instant::now() + Duration::from_secs(seconds));
+        self.pi.deadlines.insert(
+            id,
+            Instant::now() + deadlines::pi_request(self.request.kind, id),
+        );
         write_json(stdin, request)
     }
     pub(super) fn pi_cancel(&mut self, stdin: &mut impl Write) -> Result<(), String> {
@@ -105,14 +109,14 @@ impl Protocol {
                 stdin,
             )?;
         }
-        self.pi_send("native-abort", json!({"type":"abort"}), 5, stdin)
+        self.pi_send("native-abort", json!({"type":"abort"}), stdin)
     }
     pub(super) fn pi_tick(&mut self, stdin: &mut impl Write) -> Result<Vec<Event>, String> {
-        if self.probe && self.request.kind == Kind::Pi {
+        if self.operation == Operation::Models && self.request.kind == Kind::Pi {
             if self
                 .pi
                 .catalog_started
-                .is_some_and(|started| started.elapsed() >= Duration::from_secs(45))
+                .is_some_and(|started| started.elapsed() >= deadlines::PI_MODEL_CATALOG)
             {
                 if self.pi.catalog_models.is_empty() {
                     return Err("Pi model discovery timed out".into());
@@ -129,7 +133,6 @@ impl Protocol {
                 self.pi_send(
                     "native-models",
                     json!({"type":"get_available_models"}),
-                    45,
                     stdin,
                 )?;
             }
@@ -155,6 +158,7 @@ impl Protocol {
     fn pi_finish(&mut self) -> Result<Vec<Event>, String> {
         self.pi.deadlines.clear();
         self.pi.pending.clear();
+        self.pi.args.clear();
         if !self.pi.cancelling {
             if let Some(error) = self.pi.error.take() {
                 return Err(error);
@@ -170,7 +174,7 @@ impl Protocol {
         stdin: &mut impl Write,
     ) -> Result<Vec<Event>, String> {
         match id {
-            "native-commands" if !self.command_probe => Ok(Vec::new()),
+            "native-commands" if self.operation != Operation::Commands => Ok(Vec::new()),
             "native-thinking" => {
                 self.pi_fast(stdin)?;
                 Ok(Vec::new())
@@ -194,21 +198,20 @@ impl Protocol {
             generation,
             ..State::default()
         };
-        if self.command_probe {
+        if self.operation == Operation::Commands {
             self.pi_send(
-                "native-commands", json!({"type":if self.request.kind == Kind::Omp { "get_available_commands" } else { "get_commands" }}), 15, stdin,
+                "native-commands", json!({"type":if self.request.kind == Kind::Omp { "get_available_commands" } else { "get_commands" }}), stdin,
             )
-        } else if self.probe {
+        } else if self.operation == Operation::Models {
             self.pi.catalog_started = Some(Instant::now());
             self.pi.catalog_changed = self.pi.catalog_started;
             self.pi_send(
                 "native-models",
                 json!({"type":"get_available_models"}),
-                45,
                 stdin,
             )
         } else {
-            self.pi_send("native-state", json!({"type":"get_state"}), 45, stdin)
+            self.pi_send("native-state", json!({"type":"get_state"}), stdin)
         }
     }
     fn pi_catalog_finish(&mut self) {
@@ -219,12 +222,12 @@ impl Protocol {
         self.done = true;
     }
     fn pi_prompt(&mut self, stdin: &mut impl Write) -> Result<(), String> {
-        if self.compact {
-            return self.pi_send("native-compact", json!({"type":"compact"}), 30 * 60, stdin);
+        if self.operation == Operation::Compact {
+            return self.pi_send("native-compact", json!({"type":"compact"}), stdin);
         }
         self.pi_send(
             "native-prompt", json!({"type":"prompt","message":self.request.prompt,"images":self.request.pi_images()?}),
-            if self.request.kind == Kind::Omp {30 * 60} else {15}, stdin,
+            stdin,
         )
     }
     fn pi_fast(&mut self, stdin: &mut impl Write) -> Result<(), String> {
@@ -232,7 +235,6 @@ impl Protocol {
             self.pi_send(
                 "native-fast",
                 json!({"type":"set_fast_mode","enabled":self.request.settings.fast}),
-                15,
                 stdin,
             )
         } else {
@@ -246,17 +248,11 @@ impl Protocol {
             .model_settings
             .get("thinking")
             .or(self.request.settings.effort.as_ref())
-            .filter(|level| {
-                matches!(
-                    level.as_str(),
-                    "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
-                )
-            })
+            .filter(|level| is_thinking_level(level))
         {
             self.pi_send(
                 "native-thinking",
                 json!({"type":"set_thinking_level","level":level}),
-                15,
                 stdin,
             )
         } else {
@@ -267,12 +263,7 @@ impl Protocol {
         self.pi.finishing = true;
         // A provider may finish before its prompt acknowledgement arrives.
         self.pi.deadlines.remove("native-prompt");
-        self.pi_send(
-            "native-stats",
-            json!({"type":"get_session_stats"}),
-            4,
-            stdin,
-        )
+        self.pi_send("native-stats", json!({"type":"get_session_stats"}), stdin)
     }
     pub(super) fn pi_frame(
         &mut self,
@@ -346,7 +337,7 @@ impl Protocol {
                     }
                 }
                 "native-commands" => {
-                    if self.command_probe {
+                    if self.operation == Operation::Commands {
                         if !v["data"]["commands"].is_array() {
                             return Err(
                                 "Provider command catalog returned no commands array".into()
@@ -368,9 +359,9 @@ impl Protocol {
                     self.done = true;
                 }
                 "native-state" => {
-                    if !self.compact && !self.request.settings.text_only {
+                    if self.operation != Operation::Compact && !self.request.turn.text_only {
                         self.pi_send(
-                            "native-commands", json!({"type":if self.request.kind == Kind::Omp {"get_available_commands"} else {"get_commands"}}), 15, stdin,
+                            "native-commands", json!({"type":if self.request.kind == Kind::Omp {"get_available_commands"} else {"get_commands"}}), stdin,
                         )?;
                     }
                     if let Some(id) = v["data"]["sessionId"]
@@ -403,7 +394,6 @@ impl Protocol {
                         self.pi_send(
                             "native-model",
                             json!({"type":"set_model","provider":provider,"modelId":id}),
-                            15,
                             stdin,
                         )?;
                     } else {
@@ -437,7 +427,7 @@ impl Protocol {
             }
             return Ok(events);
         }
-        if self.probe {
+        if self.operation == Operation::Models {
             return Ok(events);
         }
         match kind {
@@ -474,12 +464,11 @@ impl Protocol {
                             text = notes.join("\n\n");
                         }
                     }
-                    events.push(Event::Interjection {
+                    events.push(self.between_answers(Event::Interjection {
                         text,
                         custom_type: custom_type.into(),
                         severity,
-                    });
-                    self.text_key = None;
+                    }));
                 }
             }
             "message_start" if v["message"]["role"] == "assistant" => self.pi.message += 1,
@@ -557,18 +546,31 @@ impl Protocol {
                     return Ok(events);
                 }
                 if let Some(input) = v.get("args").or_else(|| v.get("arguments")) {
-                    let input = input
-                        .as_str()
-                        .and_then(|s| serde_json::from_str::<Value>(s).ok())
-                        .unwrap_or_else(|| input.clone());
-                    let mut previous: Value =
-                        serde_json::from_str(&tool.input).unwrap_or_else(|_| json!({}));
+                    let input = match input.as_str().and_then(|s| serde_json::from_str(s).ok()) {
+                        Some(parsed) => Cow::Owned(parsed),
+                        None => Cow::Borrowed(input),
+                    };
+                    let previous = self.pi.args.entry(id.into()).or_insert_with(|| {
+                        if tool.input.is_empty() {
+                            json!({})
+                        } else {
+                            serde_json::from_str(&tool.input).unwrap_or_else(|_| json!({}))
+                        }
+                    });
+                    let mut changed = tool.input.is_empty();
                     if let (Some(previous), Some(next)) =
                         (previous.as_object_mut(), input.as_object())
                     {
-                        previous.extend(next.clone());
+                        for (key, value) in next {
+                            if previous.get(key) != Some(value) {
+                                previous.insert(key.clone(), value.clone());
+                                changed = true;
+                            }
+                        }
                     }
-                    tool.input = serde_json::to_string_pretty(&previous).unwrap_or_default();
+                    if changed {
+                        tool.input = serde_json::to_string_pretty(previous).unwrap_or_default();
+                    }
                 }
                 let output = acp::content_text(
                     &v[if kind == "tool_execution_end" {
@@ -578,10 +580,10 @@ impl Protocol {
                     }]["content"],
                 );
                 if !output.is_empty() {
-                    tool.output = output;
+                    tool.output = output.into();
                 }
-                tool.bound_output();
                 if kind == "tool_execution_end" {
+                    self.pi.args.remove(id);
                     tool.state = if v["isCancelled"] == true || v["isCanceled"] == true {
                         ToolState::Cancelled
                     } else if v["isError"] == true {
@@ -608,7 +610,7 @@ impl Protocol {
                     }
                 } else if method == "confirm" {
                     self.approvals
-                        .insert(id.clone(), (v["id"].clone(), "pi".into(), v.clone()));
+                        .insert(id.clone(), (v["id"].clone(), ApprovalReply::Pi, v.clone()));
                     if self.pi.cancelling {
                         self.respond(
                             Control {
@@ -629,7 +631,13 @@ impl Protocol {
                         can_remember: false,
                     }));
                 } else if matches!(method, "select" | "input" | "editor") {
-                    self.question(v["id"].clone(), "pi", v.clone(), &mut events, stdin)?;
+                    self.question(
+                        v["id"].clone(),
+                        QuestionReply::Pi,
+                        v.clone(),
+                        &mut events,
+                        stdin,
+                    )?;
                     if self.pi.cancelling {
                         self.respond(
                             Control {
@@ -705,12 +713,10 @@ impl Protocol {
                 }
                 self.pi.window = v["model"]["contextWindow"].as_u64().or(self.pi.window);
                 let mut model_settings = HashMap::new();
-                if let Some(thinking) = v["thinkingLevel"].as_str().filter(|level| {
-                    matches!(
-                        *level,
-                        "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
-                    )
-                }) {
+                if let Some(thinking) = v["thinkingLevel"]
+                    .as_str()
+                    .filter(|level| is_thinking_level(level))
+                {
                     model_settings.insert("thinking".into(), thinking.into());
                 }
                 if let Some(fast) = v["fastModeEnabled"].as_bool() {
@@ -743,6 +749,10 @@ impl Protocol {
     }
 }
 
+/// Pi's thinking levels are the common ladder with `off` in place of `none`.
+fn is_thinking_level(level: &str) -> bool {
+    level == "off" || Effort::parse(level).is_some_and(|effort| effort != Effort::None)
+}
 fn custom_message_text(content: &Value) -> String {
     if let Some(text) = content.as_str() {
         return text.into();
@@ -762,6 +772,7 @@ mod tests {
     use super::*;
     fn protocol(kind: Kind) -> Protocol {
         Protocol::new(Request {
+            owner: None,
             kind,
             binary: "unused".into(),
             cwd: "/tmp".into(),
@@ -769,6 +780,7 @@ mod tests {
             provider_id: None,
             model: None,
             settings: Default::default(),
+            turn: Default::default(),
         })
     }
     #[test]
@@ -788,10 +800,13 @@ mod tests {
                 .unwrap();
             p.frame(json!({"type":"agent_end","willRetry":true}), &mut out)
                 .unwrap();
-            assert!(!p.pi.finishing);
+            assert!(
+                !String::from_utf8_lossy(&out).contains("get_session_stats"),
+                "a turn that will retry must not be settled"
+            );
             p.frame(json!({"type":"auto_retry_end"}), &mut out).unwrap();
             p.frame(json!({"type":"agent_end"}), &mut out).unwrap();
-            assert!(p.pi.finishing);
+            assert!(String::from_utf8_lossy(&out).contains("get_session_stats"));
             assert!(!p.done);
             let events = p.frame(json!({"type":"response","id":"native-stats","success":true,"data":{"contextUsage":{"tokens":50,"contextWindow":200000}}}),&mut out).unwrap();
             assert!(events.contains(&Event::Done));
@@ -818,6 +833,38 @@ mod tests {
         assert_eq!(p.metrics.input_tokens, 100);
     }
     #[test]
+    fn a_tool_update_that_repeats_the_args_leaves_the_input_text_alone() {
+        let mut p = protocol(Kind::Pi);
+        let mut out = Vec::new();
+        p.frame(json!({"type":"tool_execution_start","toolCallId":"t","toolName":"bash","args":{"command":"make"}}),&mut out).unwrap();
+        let built = p.tools["t"].input.as_ptr();
+        for chunk in ["a", "b", "c"] {
+            p.frame(json!({"type":"tool_execution_update","toolCallId":"t","args":{"command":"make"},"partialResult":{"content":[{"text":chunk}]}}),&mut out).unwrap();
+        }
+        assert_eq!(p.tools["t"].input.as_ptr(), built);
+        assert_eq!(p.tools["t"].output, "c");
+    }
+    #[test]
+    fn string_and_object_args_merge_by_key_to_the_same_json() {
+        let mut p = protocol(Kind::Pi);
+        let mut out = Vec::new();
+        p.frame(json!({"type":"tool_execution_start","toolCallId":"t","toolName":"edit","args":"{\"path\":\"file\",\"lines\":[1,2]}"}),&mut out).unwrap();
+        p.frame(json!({"type":"tool_execution_update","toolCallId":"t","args":{"offset":2,"path":"file"}}),&mut out).unwrap();
+        let merged = json!({"path":"file","lines":[1,2],"offset":2});
+        assert_eq!(
+            p.tools["t"].input,
+            serde_json::to_string_pretty(&merged).unwrap()
+        );
+        let built = p.tools["t"].input.as_ptr();
+        p.frame(
+            json!({"type":"tool_execution_update","toolCallId":"t","args":"{\"offset\":2}"}),
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(p.tools["t"].input.as_ptr(), built);
+        assert_eq!(p.pi.args["t"], merged);
+    }
+    #[test]
     fn tool_events_merge_input_and_keep_terminal_errors() {
         let mut p = protocol(Kind::Omp);
         let mut out = Vec::new();
@@ -826,6 +873,11 @@ mod tests {
         p.frame(json!({"type":"tool_execution_end","toolCallId":"t","isError":true,"result":{"content":[{"text":"failed"}]}}),&mut out).unwrap();
         let tool = &p.tools["t"];
         assert!(tool.input.contains("file") && tool.input.contains("offset"));
+        assert_eq!(
+            serde_json::from_str::<Value>(&tool.input).unwrap(),
+            json!({"path":"file","offset":2})
+        );
+        assert!(!p.pi.args.contains_key("t"));
         assert_eq!(tool.output, "failed");
         assert_eq!(tool.state, ToolState::Failed);
         p.frame(json!({"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"Unauthorized"}}),&mut out).unwrap();
@@ -836,5 +888,80 @@ mod tests {
             )
             .unwrap_err()
             .contains("Unauthorized"));
+    }
+    #[test]
+    fn tool_args_are_released_on_tool_end_and_turn_finish() {
+        let mut p = protocol(Kind::Pi);
+        let mut out = Vec::new();
+        p.frame(
+            json!({"type":"tool_execution_start","toolCallId":"t1","toolName":"edit","args":{"path":"a.rs"}}),
+            &mut out,
+        )
+        .unwrap();
+        p.frame(
+            json!({"type":"tool_execution_update","toolCallId":"t1","args":{"content":"body"}}),
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(
+            p.pi.args.get("t1"),
+            Some(&json!({"path":"a.rs","content":"body"}))
+        );
+        p.frame(
+            json!({"type":"tool_execution_end","toolCallId":"t1","args":{"line":1},"result":{"content":[{"text":"ok"}]}}),
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&p.tools["t1"].input).unwrap(),
+            json!({"path":"a.rs","content":"body","line":1})
+        );
+        assert!(
+            !p.pi.args.contains_key("t1"),
+            "completed tool args should be released"
+        );
+        p.frame(
+            json!({"type":"tool_execution_update","toolCallId":"t1","args":{"late":true}}),
+            &mut out,
+        )
+        .unwrap();
+        assert!(!p.pi.args.contains_key("t1"));
+
+        p.frame(
+            json!({"type":"tool_execution_start","toolCallId":"t2","toolName":"read","args":{"path":"b.rs"}}),
+            &mut out,
+        )
+        .unwrap();
+        assert!(p.pi.args.contains_key("t2"));
+        p.frame(
+            json!({"type":"response","id":"native-stats","success":true,"data":{}}),
+            &mut out,
+        )
+        .unwrap();
+        assert!(p.pi.args.is_empty(), "pi_finish should clear leftover args");
+
+        let mut errored = protocol(Kind::Omp);
+        errored
+            .frame(
+                json!({"type":"tool_execution_start","toolCallId":"t3","toolName":"read","args":{"path":"c.rs"}}),
+                &mut out,
+            )
+            .unwrap();
+        errored
+            .frame(
+                json!({"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"boom"}}),
+                &mut out,
+            )
+            .unwrap();
+        assert!(errored
+            .frame(
+                json!({"type":"response","id":"native-stats","success":true,"data":{}}),
+                &mut out,
+            )
+            .is_err());
+        assert!(
+            errored.pi.args.is_empty(),
+            "pi_finish should clear args even on error"
+        );
     }
 }

@@ -1,8 +1,13 @@
-//! PanelStack.tsx's 280ms slide over a covered, fading overview.
+//! A 280ms slide of a panel over a covered, fading overview.
 use super::panels::Route;
-use std::time::Instant;
+use crate::motion::{Tween, bezier, lerp};
+use std::time::{Duration, Instant};
 
-const DURATION: f32 = 0.28;
+const DURATION: Duration = Duration::from_millis(280);
+
+fn slide_curve(t: f32) -> f32 {
+    bezier(t, 0.2, 0.9, 0.3, 1.)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Pose {
@@ -36,15 +41,14 @@ impl Motion {
             return (self.to, true);
         }
         let start = *self.start.get_or_insert(now);
-        let t = now.saturating_duration_since(start).as_secs_f32() / DURATION;
-        if t >= 1. {
+        let (p, done) = Tween::eased(0., 1., start, DURATION, slide_curve).at(now);
+        if done {
             return (self.to, true);
         }
-        let p = crate::reveal::bezier(t, 0.2, 0.9, 0.3, 1.);
         (
             Pose {
-                x: self.from.x + (self.to.x - self.from.x) * p,
-                opacity: self.from.opacity + (self.to.opacity - self.from.opacity) * p,
+                x: lerp(self.from.x, self.to.x, p),
+                opacity: lerp(self.from.opacity, self.to.opacity, p),
             },
             false,
         )

@@ -1,35 +1,33 @@
+use crate::ui::icon;
+use crate::ui::secondary_button;
 use crate::{
-    settings::{
-        SettingsView,
-        management::Target,
-        widgets::{note, secondary_button},
-    },
+    settings::{SettingsView, management::Target, widgets::note},
     theme::*,
 };
 use gpui::{AnyElement, Context, SharedString, div, prelude::*, px};
 impl SettingsView {
     pub(super) fn worktrees_page(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let project = self.project_picker(cx);
-        let ready = !self.discovery_loading
-            && self.discovery.worktrees.error.is_none()
-            && !self.discovery.worktrees.main.is_empty();
+        let ready = !self.discovery_loading()
+            && self.discovery.data.worktrees.error.is_none()
+            && !self.discovery.data.worktrees.main.is_empty();
         let mut page=vec![div().relative().child(self.reveal_probe("project-worktrees")).flex().items_center().gap_1().child(project).child(secondary_button("create-settings-worktree","Create worktree",false,!ready).child(icon("plus",12.)).child("Create worktree").on_click(cx.listener(move|this,_,window,cx|{if ready{this.open_management(Target::Worktree,window,cx);}}))).into_any_element(),div().mt_4().flex().items_center().justify_between().gap_3().child(div().min_w_0().flex_1().text_size(px(12.)).line_height(px(18.)).text_color(content(0.5)).child("Sessions can share a worktree. Deleting one keeps its sessions by default and discards uncommitted changes. Its branch and commits are kept.")).child(self.refresh_button("refresh-settings-worktrees","Refresh",cx)).into_any_element()];
-        if self.selected_project.is_empty() {
+        if self.discovery.selected_project.is_empty() {
             page.push(note("Add a project to manage its worktrees."));
-        } else if self.discovery_loading {
+        } else if self.discovery_loading() {
             page.push(note("Loading worktrees…"));
-        } else if let Some(error) = &self.discovery.worktrees.error {
+        } else if let Some(error) = &self.discovery.data.worktrees.error {
             page.push(
                 div()
                     .id("settings-page-error")
                     .mt_4()
                     .role(gpui::Role::Alert)
                     .text_size(px(12.))
-                    .text_color(gpui::rgb(0xf87171))
+                    .text_color(gpui::rgb(crate::ui::DANGER))
                     .child(error.clone())
                     .into_any_element(),
             );
-        } else if self.discovery.worktrees.trees.is_empty() {
+        } else if self.discovery.data.worktrees.trees.is_empty() {
             page.push(
                 div()
                     .mt_4()
@@ -57,7 +55,7 @@ impl SettingsView {
                     .into_any_element(),
             );
         } else {
-            let trees = self.discovery.worktrees.trees.clone();
+            let trees = self.discovery.data.worktrees.trees.clone();
             page.push(
                 div()
                     .mt_4()
@@ -85,7 +83,7 @@ impl SettingsView {
                         } else {
                             "Status unavailable"
                         };
-                        let blocked = tree.locked || t.branch.is_none();
+                        let blocked = t.locked || t.branch.is_none();
                         div()
                             .p_4()
                             .flex()
@@ -156,7 +154,7 @@ impl SettingsView {
                                                 } else {
                                                     String::new()
                                                 },
-                                                if tree.locked { " · Locked" } else { "" }
+                                                if t.locked { " · Locked" } else { "" }
                                             )),
                                     ),
                             )
@@ -167,8 +165,13 @@ impl SettingsView {
                                     false,
                                     t.missing,
                                 )
+                                .debug_selector(move || format!("settings-reveal-tree-{ix}"))
                                 .child(icon("folder-open", 16.))
-                                .on_click(move |_, _, cx| cx.reveal_path(&path)),
+                                .when(!t.missing, |d| {
+                                    d.on_click(move |_, _, cx| {
+                                        crate::file_editor::reveal(&path, cx).detach()
+                                    })
+                                }),
                             )
                             .child(
                                 secondary_button(
@@ -197,7 +200,7 @@ impl SettingsView {
         if ready {
             page.push(note(format!(
                 "New worktrees are created in {}.",
-                self.discovery.worktrees.default_root.display()
+                self.discovery.data.worktrees.default_root.display()
             )));
         }
         page

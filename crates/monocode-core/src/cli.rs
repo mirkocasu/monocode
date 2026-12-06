@@ -1,22 +1,22 @@
-//! Bounded CLI invocations for Settings management. Call only from workers.
+//! Bounded CLI invocations for Settings management.
 use crate::provider::Kind;
+use crate::util::run::{Failure, Keep, Run};
 use std::{
     collections::HashMap,
-    io::Read,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
     sync::{OnceLock, RwLock},
-    time::{Duration, Instant},
+    time::Duration,
 };
+
+const OUTPUT_TAIL: usize = 64 * 1024;
 fn paths() -> &'static RwLock<HashMap<String, String>> {
     static PATHS: OnceLock<RwLock<HashMap<String, String>>> = OnceLock::new();
     PATHS.get_or_init(Default::default)
 }
-pub fn initialize(overrides: &HashMap<String, String>) {
-    static INIT: OnceLock<()> = OnceLock::new();
-    INIT.get_or_init(|| {
-        *paths().write().unwrap() = overrides.clone();
-    });
+/// Replaces the CLI path overrides. The app calls it once at startup: Settings
+/// tells the user a changed path applies after a restart.
+pub fn configure(overrides: &HashMap<String, String>) {
+    *paths().write().unwrap() = overrides.clone();
 }
 pub fn configured(kind: Kind) -> Option<PathBuf> {
     paths()
@@ -26,57 +26,41 @@ pub fn configured(kind: Kind) -> Option<PathBuf> {
         .filter(|p| !p.trim().is_empty())
         .map(PathBuf::from)
 }
-pub fn output(
+pub fn output_blocking(
     binary: &Path,
     args: &[String],
     cwd: &Path,
     timeout: Duration,
 ) -> Result<String, String> {
-    let mut command = Command::new(binary);
-    crate::scm::shell::apply_gui_env(&mut command);
-    command
-        .args(args)
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    crate::process::isolate(&mut command);
-    let mut child = command.spawn().map_err(|e| e.to_string())?;
-    let _registration = crate::process::register(child.id());
-    let read = |mut pipe: Box<dyn Read + Send>| {
-        std::thread::spawn(move || {
-            let mut result = Vec::new();
-            let mut chunk = [0; 4096];
-            while let Ok(n) = pipe.read(&mut chunk) {
-                if n == 0 {
-                    break;
-                }
-                result.extend_from_slice(&chunk[..n]);
-                if result.len() > 65536 {
-                    result.drain(..result.len() - 65536);
-                }
-            }
-            String::from_utf8_lossy(&result).trim().to_owned()
-        })
-    };
-    let stdout = read(Box::new(child.stdout.take().unwrap()));
-    let stderr = read(Box::new(child.stderr.take().unwrap()));
-    let deadline = Instant::now() + timeout;
-    let result = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Ok(status),
-            Err(e) => break Err(e.to_string()),
-            Ok(None) if Instant::now() >= deadline => break Err("CLI command timed out".into()),
-            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
-        }
-    };
-    crate::process::terminate(&mut child);
-    let out = stdout.join().unwrap_or_default();
-    let err = stderr.join().unwrap_or_default();
-    if result?.success() {
+    output_blocking_with(binary, args, cwd, timeout, |_| Ok(()))
+}
+/// [`output_blocking`] with `configure` applied to the command first, such as
+/// the environment of the account it runs as.
+pub fn output_blocking_with(
+    binary: &Path,
+    args: &[String],
+    cwd: &Path,
+    timeout: Duration,
+    configure: impl FnOnce(&mut std::process::Command) -> Result<(), String>,
+) -> Result<String, String> {
+    let mut run = Run::gui(binary).args(args).current_dir(cwd);
+    configure(run.command_mut())?;
+    let output = run
+        .stdout(Keep::Tail(OUTPUT_TAIL))
+        .stderr(Keep::Tail(OUTPUT_TAIL))
+        .deadline(timeout)
+        .supervised()
+        .run_blocking()
+        .map_err(|failure| match failure {
+            Failure::TimedOut => "CLI command timed out".to_owned(),
+            failure => failure.to_string(),
+        })?;
+    let out = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if output.status.success() {
         Ok(out)
     } else {
-        Err(format!("{err} {out}").trim().to_owned())
+        let err = String::from_utf8_lossy(&output.stderr);
+        Err(format!("{} {out}", err.trim()).trim().to_owned())
     }
 }
 #[derive(Clone, Debug)]
@@ -84,7 +68,7 @@ pub struct Inspection {
     pub path: PathBuf,
     pub version: String,
 }
-pub fn inspect(kind: Kind, path: Option<&str>) -> Result<Inspection, String> {
+pub fn inspect_blocking(kind: Kind, path: Option<&str>) -> Result<Inspection, String> {
     let path = match path.filter(|s| !s.trim().is_empty()) {
         Some(p) => {
             let p = PathBuf::from(p);
@@ -98,10 +82,8 @@ pub fn inspect(kind: Kind, path: Option<&str>) -> Result<Inspection, String> {
     if !path.is_file() {
         return Err("CLI executable does not exist.".into());
     }
-    let cwd = crate::scm::shell::dirs_home()
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/"));
-    let version = output(&path, &["--version".into()], &cwd, Duration::from_secs(10))?;
+    let cwd = crate::util::env::home().unwrap_or_else(|| PathBuf::from("/"));
+    let version = output_blocking(&path, &["--version".into()], &cwd, Duration::from_secs(10))?;
     if kind == Kind::Codex
         && !regex::Regex::new(r"^codex-cli\s+\d+\.\d+\.\d+")
             .unwrap()
@@ -137,18 +119,36 @@ mod tests {
         std::fs::write(&path, "#!/bin/sh\nprintf 'codex-cli 1.2.3\\n'\n").unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert_eq!(
-            inspect(Kind::Codex, path.to_str()).unwrap().version,
+            inspect_blocking(Kind::Codex, path.to_str())
+                .unwrap()
+                .version,
             "codex-cli 1.2.3"
         );
-        assert!(inspect(Kind::Codex, Some("relative/path"))
+        assert!(inspect_blocking(Kind::Codex, Some("relative/path"))
             .unwrap_err()
             .contains("absolute"));
         std::fs::write(&path, "#!/bin/sh\nprintf '1.10.3\\n'\n").unwrap();
-        assert!(inspect(Kind::OpenCode, path.to_str())
+        assert!(inspect_blocking(Kind::OpenCode, path.to_str())
             .unwrap_err()
             .contains("1.14.19"));
-        assert!(inspect(Kind::Codex, path.to_str())
+        assert!(inspect_blocking(Kind::Codex, path.to_str())
             .unwrap_err()
             .contains("invalid version"));
+    }
+}
+
+#[cfg(test)]
+mod configure_tests {
+    use super::*;
+
+    #[test]
+    fn configure_replaces_the_overrides_every_time() {
+        let with = |path: &str| HashMap::from([(Kind::Fx.id().to_owned(), path.to_owned())]);
+        configure(&with("/opt/fx-one"));
+        assert_eq!(configured(Kind::Fx), Some(PathBuf::from("/opt/fx-one")));
+        configure(&with("/opt/fx-two"));
+        assert_eq!(configured(Kind::Fx), Some(PathBuf::from("/opt/fx-two")));
+        configure(&HashMap::new());
+        assert_eq!(configured(Kind::Fx), None);
     }
 }

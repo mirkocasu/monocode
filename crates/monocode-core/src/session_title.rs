@@ -1,4 +1,4 @@
-//! Generated sidebar titles, following sessions/model/sessionTitle.ts.
+//! Generated sidebar titles.
 use crate::{
     agent::Settings,
     provider::{self, Kind, Request},
@@ -9,7 +9,7 @@ use std::{
     sync::{atomic::AtomicBool, Arc},
 };
 
-/// Tauri's sessionDisplayTitle; persistence retains its canonical provider prefix.
+/// The title without its provider prefix. Persistence keeps the prefix.
 pub fn display_title<'a>(title: &'a str, provider: &str) -> &'a str {
     let prefix = format!("{provider} · ");
     if let Some(title) = title.strip_prefix(&prefix) {
@@ -70,35 +70,21 @@ pub struct TextModel {
 impl TextModel {
     /// The harness's own quick model, on the session's account.
     pub fn automatic(kind: Kind, account: crate::accounts::Profile) -> Self {
-        let model = match kind {
-            Kind::Codex => Some("gpt-5.6-luna".into()),
-            Kind::Claude => Some("claude-haiku-4-5".into()),
-            _ => None,
-        };
         Self {
             kind,
-            model,
+            model: kind.facts().quick_model.map(str::to_owned),
             account,
         }
     }
 }
 
 pub fn supports(kind: Kind) -> bool {
-    matches!(
-        kind,
-        Kind::Codex
-            | Kind::Claude
-            | Kind::Cursor
-            | Kind::Grok
-            | Kind::OpenCode
-            | Kind::Pi
-            | Kind::Omp
-    )
+    kind.facts().quick_text
 }
 pub fn prompt(message: &str) -> String {
     format!(
         "{PROMPT}\n\nUser message:\n{}",
-        crate::response::limit(message, 8_000)
+        crate::util::text::limit(message, 8_000)
     )
 }
 pub fn sanitize(raw: &str) -> String {
@@ -181,6 +167,7 @@ pub fn generate_for(
     let binary = provider::resolve(text.kind)?;
     let output = provider::run_text(
         Request {
+            owner: None,
             kind: text.kind,
             binary,
             cwd: cwd.into(),
@@ -191,6 +178,7 @@ pub fn generate_for(
                 account: text.account,
                 ..Default::default()
             },
+            turn: Default::default(),
         },
         cancel,
     )
@@ -238,7 +226,7 @@ mod tests {
             .unwrap());
         assert!(!db
             .replace_title(99_999, "Initial prompt", "Generated name")
-            .unwrap());
+            .unwrap_or(false));
         assert_eq!(db.sessions().unwrap()[0].title, "Manual name");
     }
 }

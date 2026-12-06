@@ -1,49 +1,204 @@
-use super::panels::{button, empty_state, matches_query, search_bar};
-use super::*;
-use monocode_core::mono::habits::{Run, Schedule};
-use monocode_core::mono::heartbeat;
-use monocode_core::time::now_ms;
+use super::{
+    Monos, NotificationChanged, NotificationFinished,
+    panels::{
+        Field, HabitField, OpenPicker, Route, button, empty_note, empty_state, matches_query,
+        search_bar, section_title,
+    },
+};
+use crate::{
+    conversation::{Conversation, SessionChanged},
+    input::{self, Input},
+    markdown::{self, MarkdownRow},
+    popover::{Anchor, Menu, MenuEvent},
+    store::{Database, locked},
+    theme::*,
+    ui::{AnchorSlot, icon},
+};
+use gpui::{
+    AnyElement, App, Context, Entity, Focusable, Role, SharedString, Subscription, Window, div,
+    prelude::*, px, rgb,
+};
+use monocode_core::{
+    agent::{AccessMode, Settings},
+    inbox,
+    mono::{
+        self, Message, Mono,
+        habits::{self, Habit, Outcome, Run, Schedule},
+        heartbeat,
+    },
+    provider::Kind,
+    time::{elapsed, now_ms},
+};
+use std::{
+    collections::{HashMap, HashSet},
+    pin::Pin,
+    sync::Arc,
+    time::Duration,
+};
 
-enum Claimed {
-    Habit(Box<Habit>),
-    Heartbeat(String),
+pub(super) struct RunningHabit {
+    pub(super) mono: String,
+    /// None for a heartbeat.
+    pub(super) habit: Option<String>,
+    pub(super) view: Entity<Conversation>,
+    pub(super) started: u64,
+    pub(super) launched: u64,
+    pub(super) failure: Option<String>,
+    pub(super) waiting_since: Option<u64>,
+    pub(super) cards: Vec<serde_json::Value>,
+    pub(super) mailbox: Vec<String>,
+    _changed: Subscription,
 }
+
+#[derive(Default)]
+pub(super) struct State {
+    pub(super) habits: Vec<Habit>,
+    pub(super) ui: HabitUi,
+    pub(super) running: HashMap<i64, RunningHabit>,
+    pub(super) active_run: Option<i64>,
+    /// Habit settlements whose habits.json write hasn't landed yet.
+    pub(super) finishing: usize,
+    pub(super) run_hooks: RunHooks,
+    /// The minute the clock labels were last drawn for.
+    pub(super) clock_minute: u64,
+    /// A pass claiming due habits is under way.
+    pub(super) scheduling: bool,
+    /// A heartbeat is being prepared. Habits are still claimed meanwhile: its
+    /// inbox fetch may take a minute.
+    pub(super) beating: bool,
+    /// A prepared heartbeat waiting for the current run to end.
+    pub(super) beat_ready: Option<(String, String)>,
+    /// Whether a scheduling pass has recorded the runs the last process left
+    /// unfinished. Only that first pass may: later, a claimed habit is one
+    /// this app or the desktop app sharing habits.json is running.
+    pub(super) recovered: bool,
+    pub(super) tick_job: Option<crate::schedule::JobId>,
+    pub(super) tick_idle: bool,
+    #[cfg(test)]
+    pub(super) ticks: usize,
+    #[cfg(test)]
+    pub(super) schedule_passes: usize,
+}
+
 /// What a worker needs to decide whether a Mono's heartbeat is due.
-struct HeartbeatCandidate {
+pub(super) struct HeartbeatCandidate {
     mono: Mono,
     /// The Mono's own chat, habit runs and other app-hidden sessions.
-    skip: HashSet<i64>,
+    pub(super) skip: Arc<HashSet<i64>>,
 }
+/// What one scheduling pass did to a Mono's habits.
+#[derive(Debug, Default)]
+struct Pass {
+    /// False when the habits were left as they were: nothing to write.
+    changed: bool,
+    claimed: Option<Habit>,
+}
+/// Records the runs a restart interrupted (on the first pass after launch,
+/// when `recover` is set), moves habits missed beyond the grace period to
+/// their next slot, and claims the first due habit.
+fn schedule_pass(all: &mut [Habit], now: u64, recover: bool) -> Result<Pass, String> {
+    let mut changed = false;
+    for h in all.iter_mut() {
+        // A process restart cannot resume an old provider turn.
+        // Record the interruption instead of leaving it claimed forever.
+        if let Some(start) = h.running_since.filter(|_| recover) {
+            h.finish(Run {
+                at: start,
+                duration_ms: now.saturating_sub(start),
+                outcome: Outcome::Interrupted,
+                report: None,
+                error: Some("The app closed before this run finished".into()),
+            });
+            changed = true;
+        }
+        if h.enabled && h.next_run_at < now && now - h.next_run_at > habits::GRACE_MS {
+            h.next_run_at = h.schedule.next(now)?;
+            changed = true;
+        }
+    }
+    let Some(h) = all.iter_mut().find(|h| h.due(now)) else {
+        return Ok(Pass {
+            changed,
+            claimed: None,
+        });
+    };
+    h.running_since = Some(now);
+    let manual = std::mem::take(&mut h.run_requested);
+    if !manual || h.next_run_at <= now {
+        h.next_run_at = h.schedule.next(now)?;
+    }
+    Ok(Pass {
+        changed: true,
+        claimed: Some(h.clone()),
+    })
+}
+/// Claims `id`'s first due habit, writing habits.json only when the pass
+/// changes it.
+fn claim_habit(
+    root: &std::path::Path,
+    id: &str,
+    now: u64,
+    recover: bool,
+) -> Result<Option<Habit>, String> {
+    if !schedule_pass(&mut habits::load(root, id)?, now, recover)?.changed {
+        return Ok(None);
+    }
+    habits::update(
+        root,
+        id,
+        |all| Ok(schedule_pass(all, now, recover)?.claimed),
+    )
+}
+/// How a habit or heartbeat run reaches outside the app. Tests swap these so
+/// a run neither starts a provider turn nor asks the inbox providers.
+#[derive(Clone, Copy)]
+pub(super) struct RunHooks {
+    pub(super) dispatch: fn(&mut Conversation, &Message, &mut Context<Conversation>) -> bool,
+    pub(super) inbox: Option<fn(&Database, &Mono) -> InboxFetch>,
+}
+impl Default for RunHooks {
+    fn default() -> Self {
+        Self {
+            dispatch: Conversation::mono_dispatch,
+            inbox: None,
+        }
+    }
+}
+pub(super) type InboxFetch = Pin<Box<dyn Future<Output = Vec<inbox::Item>> + Send>>;
+/// How long a heartbeat waits for its own inbox fetch before it goes ahead
+/// without inbox lines. The next heartbeat reads the inbox from where this
+/// one could not.
+const INBOX_DEADLINE: Duration = Duration::from_secs(60);
 /// The user's inbox across the Mono's projects. Fetched without holding the
-/// database: providers are network calls.
-fn fetch_inbox(store: &Database, mono: &Mono) -> Vec<monocode_core::inbox::Item> {
-    let Some(cwd) = mono.projects.first() else {
-        return Vec::new();
-    };
-    let Some((data_dir, state)) = locked(store).ok().and_then(|db| {
-        Some((
-            db.data_dir()?.to_path_buf(),
-            monocode_core::inbox::ViewState::load(&db),
-        ))
-    }) else {
-        return Vec::new();
-    };
-    let service = monocode_core::inbox::Service {
-        data_dir,
-        cwd: cwd.into(),
-    };
-    let projects: Vec<std::path::PathBuf> = mono.projects.iter().map(Into::into).collect();
-    service.list(&projects, &state).items
+/// database or reading the Inbox UI's filters: providers are network calls.
+fn fetch_inbox(store: &Database, mono: &Mono) -> InboxFetch {
+    let store = store.clone();
+    let projects = mono.projects.clone();
+    Box::pin(async move {
+        let Some(data_dir) = locked(&store)
+            .ok()
+            .and_then(|db| db.data_dir().map(std::path::Path::to_path_buf))
+        else {
+            return Vec::new();
+        };
+        heartbeat::fetch_inbox(&data_dir, &projects)
+    })
 }
-/// Runs on a worker. Advances the cursor whenever a heartbeat is due, even when
-/// nothing changed, so a quiet Mono costs no model call.
-fn prepare_heartbeat(
+/// What a due heartbeat found before it reads the inbox.
+struct Gathered {
+    state: heartbeat::State,
+    rows: Vec<monocode_core::transcript::Row>,
+    sessions: Vec<heartbeat::SessionLead>,
+    notes: Vec<heartbeat::NoteLead>,
+}
+/// Runs on a worker. None when no heartbeat is due; seeds the cursor on the
+/// first sight of a Mono.
+fn gather_heartbeat(
     store: &Database,
     root: &std::path::Path,
     beat: &HeartbeatCandidate,
     now: u64,
-    inbox: fn(&Database, &Mono) -> Vec<monocode_core::inbox::Item>,
-) -> Result<Option<String>, String> {
+) -> Result<Option<Gathered>, String> {
     let mono = &beat.mono;
     let state = heartbeat::load(root, &mono.id)?;
     if state.last_run_at == 0 {
@@ -51,8 +206,7 @@ fn prepare_heartbeat(
         heartbeat::update(root, &mono.id, |s| s.last_run_at = now)?;
         return Ok(None);
     }
-    let (rows, sessions, notes) = {
-        let db = locked(store)?;
+    let Some((rows, idle, notes)) = store.read(|db| {
         let chat = mono
             .session_id
             .map(|id| db.mono_session(id))
@@ -63,17 +217,15 @@ fn prepare_heartbeat(
             return Ok(None);
         }
         let rows = chat
-            .map(|s| db.load(s.id))
+            .map(|s| db.recent_turns(s.id, heartbeat::BRIEF_TURNS))
             .transpose()?
-            .map(|t| t.rows)
             .unwrap_or_default();
         if activity > state.last_run_at {
             heartbeat::update(root, &mono.id, |s| s.quiet_streak = 0)?;
         }
         let all = db.sessions()?;
         let since = state.last_run_at;
-        let mut sessions = Vec::new();
-        for s in heartbeat::idle_sessions(
+        let idle: Vec<_> = heartbeat::idle_sessions(
             &all,
             &mono.projects,
             |id| beat.skip.contains(&id),
@@ -82,22 +234,53 @@ fn prepare_heartbeat(
         )
         .into_iter()
         .take(5)
-        {
-            let (user, agent) = heartbeat::last_exchange(&db.load(s.id)?.rows);
-            sessions.push(heartbeat::SessionLead {
-                id: s.id,
-                title: s.title.clone(),
-                idle_ms: now.saturating_sub(s.updated_at),
-                user,
-                agent,
-            });
-        }
+        .cloned()
+        .collect();
         let notes = heartbeat::changed_notes(&db.list_notes()?, &mono.projects, since, now);
-        (rows, sessions, notes)
+        Ok(Some((rows, idle, notes)))
+    })?
+    else {
+        return Ok(None);
     };
+    let mut sessions = Vec::new();
+    for s in idle {
+        let rows = store.read(|db| db.recent_turns(s.id, 1))?;
+        let (user, agent) = heartbeat::last_exchange(&rows);
+        sessions.push(heartbeat::SessionLead {
+            id: s.id,
+            title: s.title,
+            idle_ms: now.saturating_sub(s.updated_at),
+            user,
+            agent,
+        });
+    }
+    Ok(Some(Gathered {
+        state,
+        rows,
+        sessions,
+        notes,
+    }))
+}
+/// Runs on a worker. Advances the cursor whenever a heartbeat is due, even when
+/// nothing changed, so a quiet Mono costs no model call. `inbox` holds the
+/// items as they stood at `through`.
+fn compose_heartbeat(
+    root: &std::path::Path,
+    mono: &Mono,
+    gathered: Gathered,
+    inbox: &[inbox::Item],
+    through: u64,
+    now: u64,
+) -> Result<Option<String>, String> {
+    let Gathered {
+        state,
+        rows,
+        sessions,
+        notes,
+    } = gathered;
     let since = state.last_run_at;
-    heartbeat::update(root, &mono.id, |s| s.last_run_at = now)?;
-    let inbox = heartbeat::changed_inbox(&inbox(store, mono), &mono.projects, since, now);
+    heartbeat::update(root, &mono.id, |s| s.advance(now, through))?;
+    let inbox = heartbeat::changed_inbox(inbox, &mono.projects, state.inbox_since(), now);
     let files = mono::load_files(root, mono)?;
     let standing = files
         .soul
@@ -123,20 +306,10 @@ pub(super) struct HabitUi {
     saving: bool,
     revision: u64,
     error: Option<String>,
-    picker_field: Option<&'static str>,
-    expanded: HashSet<(String, u64)>,
+    /// The runs shown open, with their reports parsed once.
+    pub(super) expanded: HashMap<(String, u64), Vec<MarkdownRow>>,
 }
 
-fn duration(ms: u64) -> String {
-    let seconds = (ms.saturating_add(500) / 1000).max(1);
-    if seconds < 60 {
-        format!("{seconds}s")
-    } else if seconds.is_multiple_of(60) {
-        format!("{}m", seconds / 60)
-    } else {
-        format!("{}m {}s", seconds / 60, seconds % 60)
-    }
-}
 fn when(at: u64, now: u64) -> String {
     let Some(at) = chrono::DateTime::from_timestamp_millis(at as i64) else {
         return String::new();
@@ -209,14 +382,7 @@ fn section(title: &'static str) -> gpui::Div {
         .flex()
         .flex_col()
         .gap_2()
-        .child(
-            div()
-                .px_2()
-                .text_size(px(11.))
-                .font_weight(gpui::FontWeight::MEDIUM)
-                .text_color(content(0.4))
-                .child(title),
-        )
+        .child(section_title(title).px_2())
 }
 fn property(label: &'static str, value: impl IntoElement) -> gpui::Div {
     div()
@@ -278,19 +444,18 @@ fn habit_icon_button(
 impl Monos {
     pub(super) fn attention_views(&self, id: &str, cx: &App) -> Vec<Entity<Conversation>> {
         let mut views = Vec::new();
-        for (&session, run) in self.running.iter().filter(|(_, r)| r.mono == id) {
+        for (&session, run) in self.scheduler.running.iter().filter(|(_, r)| r.mono == id) {
             if run.view.read(cx).needs_approval() {
                 views.push(run.view.clone());
             }
             if let Some(owner) = self.owner.upgrade() {
                 for launch in self
                     .roster
+                    .data
                     .monos
                     .iter()
                     .flat_map(|m| m.launches.iter())
-                    .filter(|l| {
-                        (l.origin_turn >> 32) as i64 == session && !l.completed && !l.dismissed
-                    })
+                    .filter(|l| l.awaits(session))
                 {
                     if let Some(view) = owner
                         .read(cx)
@@ -306,9 +471,13 @@ impl Monos {
     }
 
     pub(super) fn habit_running_since(&self, habit: &Habit) -> Option<u64> {
-        self.running
+        self.scheduler
+            .running
             .values()
-            .find(|r| r.habit == habit.id && self.active.as_deref() == Some(r.mono.as_str()))
+            .find(|r| {
+                r.habit.as_ref() == Some(&habit.id)
+                    && self.roster.active.as_deref() == Some(r.mono.as_str())
+            })
             .map(|r| r.launched)
             .or(habit.running_since)
     }
@@ -318,47 +487,79 @@ impl Monos {
             || habit.enabled && habit.next_run_at <= now_ms()
     }
     pub(super) fn habits_list(&mut self, mono: &Mono, cx: &mut Context<Self>) -> AnyElement {
-        let filter = self.field(
-            "mono-habit-search",
-            "Search habits…",
-            String::new(),
-            false,
-            cx,
-        );
-        let query = filter.read(cx).content.to_string();
-        let groups =
-            grouped_habits(&self.habits, now_ms(), |h| self.habit_running_since(h)).map(|items| {
-                items
+        let filter = self.field(Field::HabitSearch, "Search habits…", String::new(), cx);
+        let query = filter.read(cx).text().to_string();
+        let groups = grouped_habits(&self.scheduler.habits, now_ms(), |h| {
+            self.habit_running_since(h)
+        })
+        .map(|items| {
+            items
+                .into_iter()
+                .filter(|ix| {
+                    let h = &self.scheduler.habits[*ix];
+                    matches_query(
+                        &query,
+                        &format!("{} {} {}", h.name, h.instructions, h.schedule.label()),
+                    )
+                })
+                .collect::<Vec<_>>()
+        });
+        let no_matches =
+            !self.scheduler.habits.is_empty() && groups.iter().all(|items| items.is_empty());
+        let list = div()
+            .id("mono-habits-list")
+            .debug_selector(|| "mono-habits-list".into())
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .overflow_y_scroll()
+            .p_2()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .when(no_matches, |d| {
+                d.child(empty_state("search-01", "No habits match this search."))
+            })
+            .when(self.scheduler.habits.is_empty(), |d| {
+                d.child(
+                    empty_note("clock")
+                        .flex_1()
+                        .min_h(px(160.))
+                        .child(format!(
+                            "Ask {} to put recurring work on a schedule, like a morning digest or a weekly report.",
+                            mono.label()
+                        )),
+                )
+            })
+            .children(
+                ["Up next today", "Done today", "Later"]
                     .into_iter()
-                    .filter(|ix| {
-                        let h = &self.habits[*ix];
-                        matches_query(
-                            &query,
-                            &format!("{} {} {}", h.name, h.instructions, h.schedule.label()),
-                        )
-                    })
-                    .collect::<Vec<_>>()
-            });
-        let no_matches = !self.habits.is_empty() && groups.iter().all(|items| items.is_empty());
-        let list = div().id("mono-habits-list").debug_selector(|| "mono-habits-list".into())
-            .flex_1().min_h_0().min_w_0().overflow_y_scroll().p_2().flex().flex_col().gap_4()
-            .when(no_matches, |d| d.child(empty_state("search-01", "No habits match this search.")))
-            .when(self.habits.is_empty(), |d| d.child(
-                div().flex_1().min_h(px(160.)).flex().flex_col().items_center().justify_center()
-                    .gap_3().px_6().py_10().text_center().text_size(px(12.)).line_height(px(18.))
-                    .text_color(content(0.55)).child(icon("clock", 18.))
-                    .child(format!("Ask {} to put recurring work on a schedule, like a morning digest or a weekly report.", mono.label()))))
-            .children(["Up next today", "Done today", "Later"].into_iter().zip(groups).filter(|(_, items)| !items.is_empty()).map(|(title, items)| {
-                div().flex_shrink_0().w_full().min_w_0().flex().flex_col().gap_1p5()
-                    .child(div().px_2().text_size(px(11.)).text_color(content(0.4)).child(title))
-                    .children(items.into_iter().map(|ix| self.habit_row(&self.habits[ix], mono, cx)))
-            }));
+                    .zip(groups)
+                    .filter(|(_, items)| !items.is_empty())
+                    .map(|(title, items)| {
+                        div()
+                            .flex_shrink_0()
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .child(div().px_2().text_size(px(11.)).text_color(content(0.4)).child(title))
+                            .children(
+                                items
+                                    .into_iter()
+                                    .map(|ix| self.habit_row(&self.scheduler.habits[ix], mono, cx)),
+                            )
+                    }),
+            );
         div()
             .size_full()
             .min_w_0()
             .flex()
             .flex_col()
-            .when(!self.habits.is_empty(), |d| d.child(search_bar(filter)))
+            .when(!self.scheduler.habits.is_empty(), |d| {
+                d.child(search_bar(filter))
+            })
             .child(list)
             .into_any_element()
     }
@@ -366,7 +567,7 @@ impl Monos {
         let id = h.id.clone();
         let since = self.habit_running_since(h);
         let subtitle = if let Some(since) = since {
-            format!("Running now · {}", duration(now_ms().saturating_sub(since)))
+            format!("Running now · {}", elapsed(now_ms().saturating_sub(since)))
         } else if self.habit_busy(h) {
             "Starting…".into()
         } else if h.enabled {
@@ -444,7 +645,7 @@ impl Monos {
                             ),
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.route = Some(Route::Habit(id.clone()));
+                        this.surfaces.overview.route = Some(Route::Habit(id.clone()));
                         this.clear_habit_fields();
                         cx.notify();
                     })),
@@ -520,12 +721,14 @@ impl Monos {
             )
     }
     pub(super) fn clear_habit_fields(&mut self) {
-        self.fields.retain(|key, _| !key.starts_with("habit-"));
-        self.habit_ui.error = None;
-        self.habit_ui.revision = self.habit_ui.revision.wrapping_add(1);
+        self.surfaces
+            .editor
+            .retain_fields(|key| !matches!(key, Field::Habit(_)));
+        self.scheduler.ui.error = None;
+        self.scheduler.ui.revision = self.scheduler.ui.revision.wrapping_add(1);
     }
     pub(super) fn habit_toggle(&mut self, id: &str, cx: &mut Context<Self>) {
-        let Some(mono) = self.active.clone() else {
+        let Some(mono) = self.roster.active.clone() else {
             return;
         };
         let root = self.root.clone();
@@ -557,7 +760,7 @@ impl Monos {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         if let Some(id) = id {
-            let Some(h) = self.habits.iter().find(|h| h.id == id).cloned() else {
+            let Some(h) = self.scheduler.habits.iter().find(|h| h.id == id).cloned() else {
                 return div()
                     .size_full()
                     .min_w_0()
@@ -626,7 +829,7 @@ impl Monos {
                         div()
                             .flex_shrink_0()
                             .text_color(content(0.4))
-                            .child(duration(now_ms().saturating_sub(since))),
+                            .child(elapsed(now_ms().saturating_sub(since))),
                     ),
             );
         }
@@ -693,22 +896,24 @@ impl Monos {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let key = (h.id.clone(), run.at);
-        let expanded = self.habit_ui.expanded.contains(&key);
+        let expanded = self.scheduler.ui.expanded.contains_key(&key);
         let detail = run
             .report
             .as_ref()
             .or(run.error.as_ref())
             .is_some_and(|text| !text.is_empty());
-        let (label, color) = match run.outcome.as_str() {
-            "posted" => ("Messaged you", rgb(mono.color).into()),
-            "quiet" => ("Nothing to report", content(0.25)),
-            _ => ("Couldn't finish", rgb(0xf87171).into()),
+        let (label, color) = match run.outcome {
+            Outcome::Posted => ("Messaged you", rgb(mono.color).into()),
+            Outcome::Quiet => ("Nothing to report", content(0.25)),
+            Outcome::Failed | Outcome::Interrupted => {
+                ("Couldn't finish", rgb(crate::ui::DANGER).into())
+            }
         };
         let time = format!(
             "{}{}",
             when(run.at, now_ms()),
             if run.duration_ms > 0 {
-                format!(" · {}", duration(run.duration_ms))
+                format!(" · {}", elapsed(run.duration_ms))
             } else {
                 String::new()
             }
@@ -759,14 +964,19 @@ impl Monos {
                             .text_color(content(0.4))
                             .child(time),
                     )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if detail {
-                            if !this.habit_ui.expanded.remove(&key) {
-                                this.habit_ui.expanded.insert(key.clone());
+                    .on_click({
+                        let key = key.clone();
+                        let project = mono.projects.first().cloned().unwrap_or_default();
+                        cx.listener(move |this, _, _, cx| {
+                            if detail {
+                                if this.scheduler.ui.expanded.remove(&key).is_none() {
+                                    let rows = this.report_rows(&key, &project);
+                                    this.scheduler.ui.expanded.insert(key.clone(), rows);
+                                }
+                                cx.notify();
                             }
-                            cx.notify();
-                        }
-                    })),
+                        })
+                    }),
             );
         if expanded && detail {
             let mut body = div()
@@ -788,47 +998,64 @@ impl Monos {
                 .pb_3()
                 .text_size(px(12.))
                 .line_height(px(20.));
-            if let Some(report) = &run.report {
-                for (ix, mut row) in crate::markdown_model::parse_full(report)
-                    .blocks
-                    .iter()
-                    .flat_map(|b| crate::markdown::rows(&b.block))
-                    .enumerate()
-                {
-                    crate::markdown::resolve_file_links(
-                        &mut row,
-                        &mono.projects.first().cloned().unwrap_or_default(),
-                    );
-                    body = body.child(div().w_full().min_w_0().flex_shrink_0().child(
-                        crate::markdown::body(
-                            &row,
-                            format!("habit-report-{}-{}-{ix}", h.id, run.at).into(),
-                            crate::markdown::Tone::Normal,
-                            None,
-                            std::time::Instant::now(),
-                        ),
-                    ));
-                }
+            if run.report.is_some() {
+                body = body.children(
+                    self.scheduler
+                        .ui
+                        .expanded
+                        .get(&key)
+                        .into_iter()
+                        .flatten()
+                        .enumerate()
+                        .map(|(ix, row)| {
+                            markdown::document_row(
+                                row,
+                                format!("habit-report-{}-{}-{ix}", h.id, run.at).into(),
+                                None,
+                            )
+                        }),
+                );
             } else if let Some(error) = &run.error {
-                body = body.child(div().text_color(rgb(0xf87171)).child(error.clone()));
+                body = body.child(
+                    div()
+                        .text_color(rgb(crate::ui::DANGER))
+                        .child(error.clone()),
+                );
             }
             card = card.child(body);
         }
         card.into_any_element()
     }
-    fn new_habit_page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let fresh = !self.fields.contains_key("habit-name");
-        let name = self.field("habit-name", "Name", String::new(), false, cx);
-        let instructions = if let Some(field) = self.fields.get("habit-instructions") {
-            field.clone()
-        } else {
-            let field = cx.new(Input::habit_instructions);
-            self.observations
-                .push(cx.subscribe(&field, |_, _, _: &input::Changed, cx| cx.notify()));
-            self.fields
-                .insert("habit-instructions".into(), field.clone());
-            field
+    fn report_rows(&self, (habit, at): &(String, u64), project: &str) -> Vec<MarkdownRow> {
+        let Some(report) = self
+            .scheduler
+            .habits
+            .iter()
+            .find(|h| &h.id == habit)
+            .and_then(|h| h.runs.iter().find(|r| r.at == *at))
+            .and_then(|r| r.report.as_deref())
+        else {
+            return Vec::new();
         };
+        let mut rows = markdown::document_rows(report, Some(project), false);
+        if let Some(first) = rows.first_mut() {
+            first.gap = 0.;
+        }
+        rows
+    }
+    fn new_habit_page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let fresh = !self
+            .surfaces
+            .editor
+            .fields
+            .contains_key(&Field::Habit(HabitField::Name));
+        let name = self.field(Field::Habit(HabitField::Name), "Name", String::new(), cx);
+        let instructions = self.field(
+            Field::Habit(HabitField::Instructions),
+            "",
+            String::new(),
+            cx,
+        );
         if fresh {
             // Views are rendered lazily during prepaint. The chat composer may
             // already have claimed this frame's accessibility focus, so moving
@@ -836,14 +1063,16 @@ impl Monos {
             let manager = cx.weak_entity();
             let focus = name.focus_handle(cx);
             let field_id = name.entity_id();
-            let revision = self.habit_ui.revision;
+            let revision = self.scheduler.ui.revision;
             window.on_next_frame(move |window, cx| {
                 let _ = manager.update(cx, |this, cx| {
-                    if this.route == Some(Route::NewHabit)
-                        && this.habit_ui.revision == revision
+                    if this.surfaces.overview.route == Some(Route::NewHabit)
+                        && this.scheduler.ui.revision == revision
                         && this
+                            .surfaces
+                            .editor
                             .fields
-                            .get("habit-name")
+                            .get(&Field::Habit(HabitField::Name))
                             .is_some_and(|field| field.entity_id() == field_id)
                     {
                         window.focus(&focus, cx);
@@ -857,24 +1086,28 @@ impl Monos {
                 f.set_line_height(20.);
             });
             for field in [&name, &instructions] {
-                self.observations
-                    .push(cx.subscribe(field, |this, _, _: &input::Submitted, cx| {
-                        this.save_habit(cx)
-                    }));
+                let submitted = cx.subscribe(field, |this, _, _: &input::Submitted, cx| {
+                    this.save_habit(cx)
+                });
+                self.surfaces.editor.observe_field(field, submitted);
             }
         }
         for (key, text) in [
-            ("habit-kind", "daily"),
-            ("habit-time", "09:00"),
-            ("habit-minute", "0"),
-            ("habit-weekday", "1"),
+            (HabitField::Kind, "daily"),
+            (HabitField::Time, "09:00"),
+            (HabitField::Minute, "0"),
+            (HabitField::Weekday, "1"),
         ] {
-            self.field(key, key, text.into(), false, cx);
+            self.field(Field::Habit(key), key.id(), text.into(), cx);
         }
-        self.fields["habit-time"].update(cx, |f, _| f.set_max_chars(5));
-        let ready = !self.habit_ui.saving
-            && !self.value("habit-name", cx).trim().is_empty()
-            && !self.value("habit-instructions", cx).trim().is_empty();
+        self.surfaces.editor.fields[&Field::Habit(HabitField::Time)]
+            .update(cx, |f, _| f.set_max_chars(5));
+        let ready = !self.scheduler.ui.saving
+            && !self.habit_value(HabitField::Name, cx).trim().is_empty()
+            && !self
+                .habit_value(HabitField::Instructions, cx)
+                .trim()
+                .is_empty();
         let next = self
             .habit_schedule(cx)
             .next(now_ms())
@@ -891,7 +1124,7 @@ impl Monos {
                 self.page_header("New habit", cx).child(
                     button(
                         "mono-habit-save",
-                        if self.habit_ui.saving {
+                        if self.scheduler.ui.saving {
                             "Creating…"
                         } else {
                             "Create"
@@ -962,13 +1195,13 @@ impl Monos {
                                     .flex_shrink_0()
                                     .child(habit_field(instructions)),
                             )
-                            .when_some(self.habit_ui.error.clone(), |d, error| {
+                            .when_some(self.scheduler.ui.error.clone(), |d, error| {
                                 d.child(
                                     div()
                                         .px_2()
                                         .pt_2()
                                         .text_size(px(12.))
-                                        .text_color(rgb(0xf87171))
+                                        .text_color(rgb(crate::ui::DANGER))
                                         .child(error),
                                 )
                             }),
@@ -978,15 +1211,24 @@ impl Monos {
     }
     fn habit_schedule(&self, cx: &App) -> Schedule {
         Schedule {
-            schedule_kind: self.value("habit-kind", cx),
-            time: self.value("habit-time", cx).trim().into(),
-            minute: self.value("habit-minute", cx).parse().unwrap_or(60),
-            day_of_week: self.value("habit-weekday", cx).parse().unwrap_or(7),
+            schedule_kind: self.habit_value(HabitField::Kind, cx),
+            time: self.habit_value(HabitField::Time, cx).trim().into(),
+            minute: self
+                .habit_value(HabitField::Minute, cx)
+                .parse()
+                .unwrap_or(60),
+            day_of_week: self
+                .habit_value(HabitField::Weekday, cx)
+                .parse()
+                .unwrap_or(7),
         }
+    }
+    fn habit_value(&self, field: HabitField, cx: &App) -> String {
+        self.value(&Field::Habit(field), cx)
     }
     fn schedule_picker(
         &self,
-        field: &'static str,
+        field: HabitField,
         label: &'static str,
         current: String,
         choices: Vec<(String, String)>,
@@ -998,13 +1240,18 @@ impl Monos {
             .map(|(_, label)| label.clone())
             .unwrap_or_else(|| current.clone());
         let anchor = AnchorSlot::default();
-        let focus = self.fields[field].focus_handle(cx);
+        let focus = self.surfaces.editor.fields[&Field::Habit(field)].focus_handle(cx);
         let keyboard_choices = choices.clone();
         let keyboard_anchor = anchor.clone();
-        let expanded = self.picker.is_some() && self.habit_ui.picker_field == Some(field);
+        let expanded = self
+            .surfaces
+            .overlays
+            .picker
+            .as_ref()
+            .is_some_and(|p| p.schedule == Some(field));
         div()
-            .id(field)
-            .debug_selector(move || format!("mono-{field}-picker"))
+            .id(field.id())
+            .debug_selector(move || format!("mono-{}-picker", field.id()))
             .role(Role::ComboBox)
             .aria_label(format!("{label}: {selected}"))
             .aria_expanded(expanded)
@@ -1046,7 +1293,10 @@ impl Monos {
                 }),
             )
             .on_click(cx.listener(move |this, _, window, cx| {
-                window.focus(&this.fields[field].focus_handle(cx), cx);
+                window.focus(
+                    &this.surfaces.editor.fields[&Field::Habit(field)].focus_handle(cx),
+                    cx,
+                );
                 this.open_schedule_picker(
                     field,
                     label,
@@ -1060,14 +1310,14 @@ impl Monos {
     }
     fn open_schedule_picker(
         &mut self,
-        field: &'static str,
+        field: HabitField,
         label: &'static str,
         choices: Vec<(String, String)>,
         anchor: AnchorSlot,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let current = self.value(field, cx);
+        let current = self.habit_value(field, cx);
         let items = choices
             .into_iter()
             .map(|(value, label)| {
@@ -1083,16 +1333,15 @@ impl Monos {
         });
         let picked = cx.subscribe(&menu, move |this, _, event: &MenuEvent, cx| {
             if let MenuEvent::Picked(value, _) = event
-                && let Some(input) = this.fields.get(field)
+                && let Some(input) = this.surfaces.editor.fields.get(&Field::Habit(field))
             {
                 input.update(cx, |input, cx| input.set_text(value.to_string(), cx));
             }
-            this.picker = None;
-            this.habit_ui.picker_field = None;
+            this.surfaces.overlays.picker = None;
             cx.notify();
         });
-        self.habit_ui.picker_field = Some(field);
-        self.picker = Some(OpenPicker {
+        self.surfaces.overlays.picker = Some(OpenPicker {
+            schedule: Some(field),
             menu,
             anchor: Anchor::Slot(anchor),
             width: 240.,
@@ -1102,7 +1351,7 @@ impl Monos {
         cx.notify();
     }
     fn schedule_controls(&self, cx: &mut Context<Self>) -> AnyElement {
-        let kind = self.value("habit-kind", cx);
+        let kind = self.habit_value(HabitField::Kind, cx);
         let choices = |items: &[(&str, &str)]| {
             items
                 .iter()
@@ -1130,7 +1379,7 @@ impl Monos {
             .gap_1p5()
             .py_0p5()
             .child(self.schedule_picker(
-                "habit-kind",
+                HabitField::Kind,
                 "Repeats",
                 kind.clone(),
                 choices(&[
@@ -1144,9 +1393,9 @@ impl Monos {
             .when(kind == "weekly", |d| {
                 d.child(div().text_color(content(0.45)).child("on")).child(
                     self.schedule_picker(
-                        "habit-weekday",
+                        HabitField::Weekday,
                         "Day",
-                        self.value("habit-weekday", cx),
+                        self.habit_value(HabitField::Weekday, cx),
                         days.into_iter()
                             .enumerate()
                             .map(|(ix, label)| (ix.to_string(), label.into()))
@@ -1159,9 +1408,9 @@ impl Monos {
             .when(kind == "hourly", |d| {
                 d.child(
                     self.schedule_picker(
-                        "habit-minute",
+                        HabitField::Minute,
                         "Minute",
-                        self.value("habit-minute", cx),
+                        self.habit_value(HabitField::Minute, cx),
                         [0, 15, 30, 45]
                             .into_iter()
                             .map(|minute| (minute.to_string(), format!(":{minute:02}")))
@@ -1172,29 +1421,31 @@ impl Monos {
             })
             .when(kind != "hourly", |d| {
                 d.child(
-                    habit_field(self.fields["habit-time"].clone())
-                        .w(px(84.))
-                        .h(px(28.))
-                        .bg(content(0.1)),
+                    habit_field(
+                        self.surfaces.editor.fields[&Field::Habit(HabitField::Time)].clone(),
+                    )
+                    .w(px(84.))
+                    .h(px(28.))
+                    .bg(content(0.1)),
                 )
             })
             .into_any_element()
     }
     fn save_habit(&mut self, cx: &mut Context<Self>) {
-        if self.habit_ui.saving || self.route != Some(Route::NewHabit) {
+        if self.scheduler.ui.saving || self.surfaces.overview.route != Some(Route::NewHabit) {
             return;
         }
-        let Some(mono) = self.active.clone() else {
+        let Some(mono) = self.roster.active.clone() else {
             return;
         };
         let name = self
-            .value("habit-name", cx)
+            .habit_value(HabitField::Name, cx)
             .trim()
             .chars()
             .take(80)
             .collect();
         let instructions = self
-            .value("habit-instructions", cx)
+            .habit_value(HabitField::Instructions, cx)
             .trim()
             .chars()
             .take(4000)
@@ -1202,16 +1453,16 @@ impl Monos {
         let habit = match Habit::new(name, instructions, self.habit_schedule(cx), now_ms()) {
             Ok(h) => h,
             Err(error) => {
-                self.habit_ui.error = Some(error);
+                self.scheduler.ui.error = Some(error);
                 cx.notify();
                 return;
             }
         };
-        self.habit_ui.saving = true;
-        self.habit_ui.error = None;
+        self.scheduler.ui.saving = true;
+        self.scheduler.ui.error = None;
         let root = self.root.clone();
         let target = mono.clone();
-        let revision = self.habit_ui.revision;
+        let revision = self.scheduler.ui.revision;
         let work = cx.background_executor().spawn(async move {
             habits::update(&root, &target, |all| {
                 all.push(habit.clone());
@@ -1221,23 +1472,23 @@ impl Monos {
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
-                this.habit_ui.saving = false;
+                this.scheduler.ui.saving = false;
                 match result {
                     Ok(()) => {
                         this.reload_files(&mono, cx);
-                        if this.active.as_deref() == Some(&mono)
-                            && this.route == Some(Route::NewHabit)
-                            && this.habit_ui.revision == revision
+                        if this.roster.active.as_deref() == Some(&mono)
+                            && this.surfaces.overview.route == Some(Route::NewHabit)
+                            && this.scheduler.ui.revision == revision
                         {
-                            this.route = None;
+                            this.surfaces.overview.route = None;
                             this.clear_habit_fields();
                         }
                     }
                     Err(error) => {
-                        if this.active.as_deref() == Some(&mono)
-                            && this.habit_ui.revision == revision
+                        if this.roster.active.as_deref() == Some(&mono)
+                            && this.scheduler.ui.revision == revision
                         {
-                            this.habit_ui.error = Some(error);
+                            this.scheduler.ui.error = Some(error);
                         }
                     }
                 }
@@ -1249,6 +1500,7 @@ impl Monos {
     }
     fn request_habit(&mut self, id: &str, cx: &mut Context<Self>) {
         if self
+            .scheduler
             .habits
             .iter()
             .find(|h| h.id == id)
@@ -1256,13 +1508,13 @@ impl Monos {
         {
             return;
         }
-        let Some(mono) = self.active.clone() else {
+        let Some(mono) = self.roster.active.clone() else {
             return;
         };
         let root = self.root.clone();
         let target = mono.clone();
         let id = id.to_string();
-        if let Some(h) = self.habits.iter_mut().find(|h| h.id == id) {
+        if let Some(h) = self.scheduler.habits.iter_mut().find(|h| h.id == id) {
             h.run_requested = true;
         }
         let work = cx.background_executor().spawn(async move {
@@ -1281,7 +1533,7 @@ impl Monos {
                     this.error = Some(error);
                 }
                 this.reload_files(&mono, cx);
-                this.check_habits(cx);
+                this.check_habits(now_ms(), cx);
                 this.changed(cx);
             });
         })
@@ -1289,7 +1541,7 @@ impl Monos {
         cx.notify();
     }
     fn remove_habit(&mut self, id: &str, cx: &mut Context<Self>) {
-        let Some(mono) = self.active.clone() else {
+        let Some(mono) = self.roster.active.clone() else {
             return;
         };
         let root = self.root.clone();
@@ -1308,10 +1560,10 @@ impl Monos {
                 match result {
                     Ok(()) => {
                         this.reload_files(&mono, cx);
-                        if this.active.as_deref() == Some(&mono)
-                            && this.route == Some(Route::Habit(removed.clone()))
+                        if this.roster.active.as_deref() == Some(&mono)
+                            && this.surfaces.overview.route == Some(Route::Habit(removed.clone()))
                         {
-                            this.route = None;
+                            this.surfaces.overview.route = None;
                             this.clear_habit_fields();
                         }
                     }
@@ -1323,57 +1575,125 @@ impl Monos {
         .detach();
     }
     /// Monos whose chat is idle with nothing queued; habits run first.
-    fn heartbeat_candidates(&self, cx: &App) -> Vec<HeartbeatCandidate> {
-        let mut skip: HashSet<i64> = self.roster.hidden_sessions.iter().copied().collect();
-        for m in &self.roster.monos {
+    pub(super) fn heartbeat_candidates(&self, cx: &App) -> Vec<HeartbeatCandidate> {
+        let mut skip: HashSet<i64> = self.roster.data.hidden_sessions.iter().copied().collect();
+        for m in &self.roster.data.monos {
             skip.extend(m.session_id);
             skip.extend(m.habit_sessions.iter().copied());
         }
+        let skip = Arc::new(skip);
         self.roster
+            .data
             .monos
             .iter()
-            .filter(|m| m.heartbeat_minutes > 0 && m.session_id.is_some() && m.outbox.is_empty())
-            .filter(|m| !self.chats.get(&m.id).is_some_and(|v| v.read(cx).busy))
-            .filter(|m| !self.inflight.contains_key(&m.id))
+            .filter(|m| self.may_beat(m, cx))
             .map(|m| HeartbeatCandidate {
                 mono: m.clone(),
-                skip: skip.clone(),
+                skip: Arc::clone(&skip),
             })
             .collect()
+    }
+    /// Whether a heartbeat for `m` may run now: heartbeats are on and its chat
+    /// has nothing of its own under way.
+    fn may_beat(&self, m: &Mono, cx: &App) -> bool {
+        m.heartbeat_minutes > 0
+            && m.session_id.is_some()
+            && m.outbox.is_empty()
+            && !self
+                .roster
+                .chats
+                .get(&m.id)
+                .is_some_and(|v| v.read(cx).is_busy())
+            && !self.roster.inflight.contains_key(&m.id)
+    }
+    /// Starts a prepared heartbeat if its Mono may still beat. One whose Mono
+    /// is busy waits for a later pass; one whose Mono stopped beating is
+    /// dropped.
+    fn start_prepared_heartbeat(&mut self, id: String, text: String, cx: &mut Context<Self>) {
+        let Some(mono) = self.roster.get(&id) else {
+            return;
+        };
+        if mono.heartbeat_minutes == 0 || mono.session_id.is_none() {
+            return;
+        }
+        if self.may_beat(mono, cx) {
+            self.start_heartbeat(&id, text, cx);
+        } else {
+            self.scheduler.beat_ready = Some((id, text));
+        }
     }
     /// A quiet heartbeat leaves nothing behind: no hidden session, no history.
     fn discard_quiet_heartbeat(&mut self, mono: &str, session: i64, cx: &mut Context<Self>) {
         if let Some(m) = self.roster.get_mut(mono) {
             m.habit_sessions.retain(|&s| s != session);
         }
-        self.roster.hidden_sessions.retain(|&s| s != session);
+        self.roster.data.hidden_sessions.retain(|&s| s != session);
         self.save(cx);
         let store = self.store.clone();
-        cx.background_executor()
-            .spawn(async move {
-                if let Ok(mut db) = locked(&store) {
-                    let _ = db.delete(session);
-                }
-            })
-            .detach();
+        let work = cx.background_executor().spawn(async move {
+            let recordings = locked(&store)?.delete(session)?;
+            recordings.forget();
+            Ok(())
+        });
+        self.surface(work, cx);
     }
-    pub(super) fn tick(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        self.check_habits(cx);
-        cx.notify();
+    pub(super) fn needs_tick(&self) -> bool {
+        self.prefs.monos
+            && (!self.roster.data.monos.is_empty()
+                || !self.scheduler.running.is_empty()
+                || self.scheduler.active_run.is_some()
+                || self.scheduler.finishing > 0
+                || self.scheduler.beat_ready.is_some())
     }
-    fn check_habits(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn wake_tick(&mut self, cx: &mut Context<Self>) {
+        if self.scheduler.tick_idle && self.needs_tick() {
+            self.scheduler.tick_idle = false;
+            if let Some(job) = self.scheduler.tick_job {
+                crate::schedule::wake(job, cx);
+            }
+        }
+    }
+    pub(super) fn tick(&mut self, cx: &mut Context<Self>) -> crate::schedule::Next {
+        #[cfg(test)]
+        {
+            self.scheduler.ticks += 1;
+        }
+        self.scheduler.tick_idle = false;
+        self.sweep_receipts(cx);
+        if !self.needs_tick() {
+            self.scheduler.tick_idle = true;
+            return crate::schedule::Next::Idle;
+        }
         let now = now_ms();
-        if let Some(id) = self.active.clone() {
+        self.check_habits(now, cx);
+        if self.clock_labels_moved(now) {
+            cx.notify();
+        }
+        crate::schedule::Next::Every
+    }
+    /// Whether a label that counts time could read differently than when the
+    /// clock last redrew: a run's duration counts seconds, every other one
+    /// minutes. Nothing else on the Mono pages moves with the clock.
+    fn clock_labels_moved(&mut self, now: u64) -> bool {
+        let minute = now / 60_000;
+        let rolled = std::mem::replace(&mut self.scheduler.clock_minute, minute) != minute;
+        let shown = self.roster.active.is_some() || !self.floating.windows.is_empty();
+        shown && (rolled || !self.scheduler.running.is_empty())
+    }
+    pub(super) fn check_habits(&mut self, now: u64, cx: &mut Context<Self>) {
+        if let Some(id) = self.roster.active.clone() {
             self.refresh_work(&id, cx);
         }
         self.refresh_cards(cx);
         let waiting_monos = self
+            .scheduler
             .running
             .values()
             .filter(|r| !self.attention_views(&r.mono, cx).is_empty())
             .map(|r| r.mono.clone())
             .collect::<HashSet<_>>();
         let timed_out: Vec<_> = self
+            .scheduler
             .running
             .iter_mut()
             .filter_map(|(&id, run)| {
@@ -1390,17 +1710,18 @@ impl Monos {
             })
             .collect();
         for id in timed_out {
-            if let Some(run) = self.running.get_mut(&id) {
+            if let Some(run) = self.scheduler.running.get_mut(&id) {
                 run.failure = Some("Habit timed out while waiting for work or an answer".into());
                 run.mailbox.clear();
-                run.view.update(cx, |v, cx| v.mono_stop(cx));
+                run.view.update(cx, |v, cx| v.stop_if_busy(cx));
             }
             let children = self
                 .roster
+                .data
                 .monos
                 .iter_mut()
                 .flat_map(|m| m.launches.iter_mut())
-                .filter(|l| (l.origin_turn >> 32) as i64 == id && !l.completed && !l.dismissed)
+                .filter(|l| l.awaits(id))
                 .map(|l| {
                     l.dismissed = true;
                     l.session_id
@@ -1416,53 +1737,36 @@ impl Monos {
             self.habit_changed(id, cx);
         }
         self.check_completions(cx);
-        if self.scheduling || self.active_run.is_some() {
+        // A finished run's habits.json write may not have landed yet; a pass
+        // now would record that run as interrupted.
+        if self.scheduler.scheduling
+            || self.scheduler.active_run.is_some()
+            || self.scheduler.finishing > 0
+        {
             return;
         }
-        self.scheduling = true;
+        let ids: Vec<_> = self
+            .roster
+            .data
+            .monos
+            .iter()
+            .map(|m| m.id.clone())
+            .collect();
+        if ids.is_empty() {
+            self.heartbeat(now, cx);
+            return;
+        }
+        #[cfg(test)]
+        {
+            self.scheduler.schedule_passes += 1;
+        }
+        self.scheduler.scheduling = true;
         let root = self.root.clone();
-        let ids: Vec<_> = self.roster.monos.iter().map(|m| m.id.clone()).collect();
-        let beats = self.heartbeat_candidates(cx);
-        let store = self.store.clone();
+        let recover = !self.scheduler.recovered;
         let work = cx.background_executor().spawn(async move {
             for id in ids {
-                let claimed = habits::update(&root, &id, |all| {
-                    // A process restart cannot resume an old provider turn.
-                    // Record the interruption instead of leaving it claimed forever.
-                    for h in all.iter_mut() {
-                        if let Some(start) = h.running_since {
-                            h.finish(Run {
-                                at: start,
-                                duration_ms: now.saturating_sub(start),
-                                outcome: "interrupted".into(),
-                                report: None,
-                                error: Some("The app closed before this run finished".into()),
-                            })?;
-                        }
-                        if h.enabled
-                            && h.next_run_at < now
-                            && now - h.next_run_at > habits::GRACE_MS
-                        {
-                            h.next_run_at = h.schedule.next(now)?;
-                        }
-                    }
-                    if let Some(h) = all.iter_mut().find(|h| h.due(now)) {
-                        h.running_since = Some(now);
-                        let manual = std::mem::take(&mut h.run_requested);
-                        if !manual || h.next_run_at <= now {
-                            h.next_run_at = h.schedule.next(now)?;
-                        }
-                        return Ok(Some(h.clone()));
-                    }
-                    Ok(None)
-                })?;
-                if let Some(h) = claimed {
-                    return Ok::<_, String>(Some((id, Claimed::Habit(Box::new(h)))));
-                }
-            }
-            for beat in beats {
-                if let Some(text) = prepare_heartbeat(&store, &root, &beat, now, fetch_inbox)? {
-                    return Ok(Some((beat.mono.id.clone(), Claimed::Heartbeat(text))));
+                if let Some(habit) = claim_habit(&root, &id, now, recover)? {
+                    return Ok::<_, String>(Some((id, habit)));
                 }
             }
             Ok(None)
@@ -1470,10 +1774,104 @@ impl Monos {
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
-                this.scheduling = false;
+                this.scheduler.scheduling = false;
+                // A claim returns before the later Monos were recovered.
+                this.scheduler.recovered |= recover && matches!(result, Ok(None));
                 match result {
-                    Ok(Some((id, Claimed::Habit(habit)))) => this.start_habit(&id, *habit, cx),
-                    Ok(Some((id, Claimed::Heartbeat(text)))) => this.start_heartbeat(&id, text, cx),
+                    Ok(Some((id, habit))) => this.start_habit(&id, habit, cx),
+                    Ok(None) => this.heartbeat(now, cx),
+                    Err(e) => {
+                        this.error = Some(e);
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+    /// Habits go first: a heartbeat runs once a pass found no habit due.
+    fn heartbeat(&mut self, now: u64, cx: &mut Context<Self>) {
+        if let Some((id, text)) = self.scheduler.beat_ready.take() {
+            self.start_prepared_heartbeat(id, text, cx);
+            return;
+        }
+        if self.scheduler.beating {
+            return;
+        }
+        let beats = self.heartbeat_candidates(cx);
+        if beats.is_empty() {
+            return;
+        }
+        self.scheduler.beating = true;
+        let store = self.store.clone();
+        let root = self.root.clone();
+        let fetch = self.scheduler.run_hooks.inbox.or_else(|| {
+            crate::outside::live(cx).then_some(fetch_inbox as fn(&Database, &Mono) -> InboxFetch)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = async {
+                for beat in beats {
+                    let (beat, gathered) = cx
+                        .background_executor()
+                        .spawn({
+                            let (store, root) = (store.clone(), root.clone());
+                            async move {
+                                let gathered = gather_heartbeat(&store, &root, &beat, now);
+                                (beat, gathered)
+                            }
+                        })
+                        .await;
+                    let Some(gathered) = gathered? else {
+                        continue;
+                    };
+                    let since = gathered.state.inbox_since();
+                    let mono = beat.mono;
+                    let shown = this
+                        .update(cx, |this, cx| this.inbox_shown(&mono.projects, since, cx))
+                        .ok()
+                        .flatten();
+                    let (items, through) = match shown {
+                        Some(shown) => shown,
+                        None => match fetch {
+                            Some(fetch) => {
+                                let fetched = cx.background_executor().spawn(fetch(&store, &mono));
+                                let deadline = cx.background_executor().timer(INBOX_DEADLINE);
+                                match crate::schedule::within(fetched, deadline).await {
+                                    Some(items) => (items, now),
+                                    None => (Vec::new(), since),
+                                }
+                            }
+                            None => (Vec::new(), since),
+                        },
+                    };
+                    let root = root.clone();
+                    let id = mono.id.clone();
+                    let text = cx
+                        .background_executor()
+                        .spawn(async move {
+                            compose_heartbeat(&root, &mono, gathered, &items, through, now)
+                        })
+                        .await?;
+                    if let Some(text) = text {
+                        return Ok::<_, String>(Some((id, text)));
+                    }
+                }
+                Ok(None)
+            }
+            .await;
+            let _ = this.update(cx, |this, cx| {
+                this.scheduler.beating = false;
+                match result {
+                    Ok(Some((id, text))) => {
+                        if this.scheduler.scheduling
+                            || this.scheduler.active_run.is_some()
+                            || this.scheduler.finishing > 0
+                        {
+                            this.scheduler.beat_ready = Some((id, text));
+                        } else {
+                            this.start_prepared_heartbeat(id, text, cx);
+                        }
+                    }
                     Ok(None) => (),
                     Err(e) => {
                         this.error = Some(e);
@@ -1484,54 +1882,73 @@ impl Monos {
         })
         .detach();
     }
+    /// The Inbox's last rows when they answer what a heartbeat for `projects`
+    /// would fetch, with the time that fetch began.
+    fn inbox_shown(
+        &self,
+        projects: &[String],
+        since: u64,
+        cx: &App,
+    ) -> Option<(Vec<inbox::Item>, u64)> {
+        let shell = self.owner.upgrade()?;
+        shell.read(cx).inbox_for_heartbeat(projects, since, cx)
+    }
     fn start_habit(&mut self, id: &str, habit: Habit, cx: &mut Context<Self>) {
         let text = format!(
             "[Scheduled habit: {}]\n{}\n\nDo this scheduled work independently. Return a concise report; if nothing requires attention, reply exactly NOTHING_TO_REPORT. Any session you start belongs to this habit. Do not change the habit unless asked.",
             habit.name, habit.instructions
         );
-        self.start_run(id, habit.id, habit.name, text, false, cx);
+        self.start_run(id, Some(habit.id), habit.name, text, cx);
     }
     pub(super) fn start_heartbeat(&mut self, id: &str, text: String, cx: &mut Context<Self>) {
-        self.start_run(
-            id,
-            heartbeat::RUN_ID.into(),
-            "Heartbeat".into(),
-            text,
-            true,
-            cx,
-        );
+        self.start_run(id, None, "Heartbeat".into(), text, cx);
     }
     /// Habits and heartbeats run alike: a hidden side session that reports
-    /// back into the Mono's chat only when it has something to say.
+    /// back into the Mono's chat only when it has something to say. A run
+    /// with no habit is a heartbeat.
     fn start_run(
         &mut self,
         id: &str,
-        run_id: String,
+        habit: Option<String>,
         name: String,
         text: String,
-        triage: bool,
         cx: &mut Context<Self>,
     ) {
-        self.active_run = Some(-1);
+        let triage = habit.is_none();
         let Some(mono) = self.roster.get(id).cloned() else {
             return;
         };
+        self.scheduler.active_run = Some(-1);
         self.ensure_chat(id, cx);
-        let mut inherited = self
-            .chats
-            .get(id)
-            .map(|v| v.read(cx).settings.clone())
-            .unwrap_or_default();
-        let provider = self
-            .chats
-            .get(id)
-            .map(|v| v.read(cx).summary.provider.clone())
-            .unwrap_or_else(|| "codex".into());
+        // A chat that isn't loaded yet still has its settings in the store.
+        let live = self.roster.chats.get(id).map(|v| {
+            let v = v.read(cx);
+            (v.summary().provider.clone(), v.settings().clone())
+        });
+        let default_provider = self
+            .prefs
+            .default_provider
+            .as_deref()
+            .and_then(Kind::parse)
+            .unwrap_or(Kind::Codex);
+        let hooks = self.scheduler.run_hooks;
+        let outside = crate::outside::get(cx);
         let store = self.store.clone();
         let target = id.to_string();
+        let habit_id = habit.clone();
         let work = cx.background_executor().spawn(async move {
             let db = locked(&store)?;
-            let cwd = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+            let (provider, mut inherited) = match (live, mono.session_id) {
+                (Some(live), _) => live,
+                (None, Some(chat)) => (
+                    db.mono_session(chat)?
+                        .map_or_else(|| default_provider.id().to_string(), |s| s.provider),
+                    db.agent_settings(chat)?.unwrap_or_default(),
+                ),
+                (None, None) => (default_provider.id().to_string(), Settings::default()),
+            };
+            let cwd = monocode_core::util::env::home()
+                .map_or(".".into(), |home| home.display().to_string());
             let mut s = db.create(&provider, &cwd)?;
             s.title = format!("{} · {}", mono.label(), name);
             db.title(s.id, &s.title)?;
@@ -1539,9 +1956,8 @@ impl Monos {
             if triage && inherited.usage_limit.is_none() {
                 // The catalog is cached for a few minutes; a miss keeps the Mono's model.
                 let models = Kind::parse(&provider)
-                    .and_then(|kind| {
-                        monocode_core::catalog::models_for(kind, &inherited.account).ok()
-                    })
+                    .zip(outside)
+                    .and_then(|(kind, outside)| outside.models(kind, &inherited.account).ok())
                     .unwrap_or_default();
                 if let Some((model, effort)) =
                     heartbeat::model(&provider, inherited.model.as_deref(), &models)
@@ -1560,38 +1976,33 @@ impl Monos {
             let _ = this.update(cx, |this, cx| {
                 match result {
                     Err(e) => {
-                        this.active_run = None;
+                        this.scheduler.active_run = None;
                         this.error = Some(e);
+                        if let Some(habit) = habit_id {
+                            this.release_habit(target, habit, cx);
+                        }
                     }
                     Ok((summary, mono, mut settings)) => {
                         let session = summary.id;
                         let view = cx.new(|cx| Conversation::new(summary, this.store.clone(), cx));
                         let root = this.root.clone();
-                        let env = this
-                            .bridge
-                            .as_ref()
-                            .map(|b| b.environment(session))
-                            .unwrap_or_default();
+                        let env = this.host.environment(session);
                         if !triage {
                             settings.access = AccessMode::FullAccess;
                         }
-                        settings.internal_message = true;
-                        settings.mono = None;
-                        settings.environment.clear();
                         view.update(cx, |v, cx| {
                             v.install_transfer(settings, None, cx);
                             v.configure_mono(mono, root, env, cx);
                         });
-                        this.observations.push(
-                            cx.subscribe(&view, move |this, _, _: &SessionChanged, cx| {
+                        let changed = cx
+                            .subscribe(&view, move |this, _, _: &SessionChanged, cx| {
                                 this.habit_changed(session, cx)
-                            }),
-                        );
-                        this.running.insert(
+                            });
+                        this.scheduler.running.insert(
                             session,
                             RunningHabit {
                                 mono: target.clone(),
-                                habit: run_id,
+                                habit,
                                 view: view.clone(),
                                 started: now_ms(),
                                 launched: now_ms(),
@@ -1599,23 +2010,24 @@ impl Monos {
                                 waiting_since: None,
                                 cards: Vec::new(),
                                 mailbox: Vec::new(),
+                                _changed: changed,
                             },
                         );
-                        this.active_run = Some(session);
-                        this.roster.hidden_sessions.push(session);
+                        this.scheduler.active_run = Some(session);
+                        this.roster.data.hidden_sessions.push(session);
                         if let Some(m) = this.roster.get_mut(&target) {
                             m.habit_sessions.push(session);
                         }
                         this.save(cx);
                         let message = Message {
                             sent_at: Some(monocode_core::time::now_ms()),
-                            id: mono::new_id(),
+                            id: monocode_core::util::ids::new_id(),
                             text,
                             internal: true,
                             error: None,
                             attachments: Vec::new(),
                         };
-                        view.update(cx, |v, cx| v.mono_dispatch(&message, cx));
+                        view.update(cx, |v, cx| (hooks.dispatch)(v, &message, cx));
                     }
                 }
                 this.changed(cx);
@@ -1625,53 +2037,50 @@ impl Monos {
     }
     pub(super) fn habit_changed(&mut self, session: i64, cx: &mut Context<Self>) {
         cx.emit(NotificationChanged);
-        let Some(run) = self.running.get(&session) else {
+        let Some(run) = self.scheduler.running.get(&session) else {
             return;
         };
-        if run.view.read(cx).busy {
+        if run.view.read(cx).is_busy() {
             self.changed(cx);
             return;
         }
-        if let Some(text) = self.running.get_mut(&session).and_then(|r| {
+        if let Some(text) = self.scheduler.running.get_mut(&session).and_then(|r| {
             if r.mailbox.is_empty() {
                 None
             } else {
                 Some(r.mailbox.remove(0))
             }
         }) {
-            let view = self.running[&session].view.clone();
+            let view = self.scheduler.running[&session].view.clone();
+            let dispatch = self.scheduler.run_hooks.dispatch;
             let message = Message {
-                id: mono::new_id(),
+                id: monocode_core::util::ids::new_id(),
                 text,
                 sent_at: Some(monocode_core::time::now_ms()),
                 internal: true,
                 error: None,
                 attachments: Vec::new(),
             };
-            view.update(cx, |v, cx| v.mono_dispatch(&message, cx));
+            view.update(cx, |v, cx| dispatch(v, &message, cx));
             return;
         }
         if self
             .roster
+            .data
             .monos
             .iter()
             .flat_map(|m| m.launches.iter())
-            .any(|l| {
-                (l.origin_turn >> 32) as i64 == session
-                    && l.notify_on_complete
-                    && !l.completed
-                    && !l.dismissed
-            })
+            .any(|l| l.notify_on_complete && l.awaits(session))
         {
             self.changed(cx);
             return;
         }
-        let run = self.running.remove(&session).unwrap();
-        self.active_run = None;
+        let run = self.scheduler.running.remove(&session).unwrap();
+        self.scheduler.active_run = None;
         let completion = {
             let view = run.view.read(cx);
             NotificationFinished {
-                summary: view.summary.clone(),
+                summary: view.summary().clone(),
                 body: view.notification_reply_body(cx),
                 habit: true,
                 was_cancelled: view.notification_was_cancelled(),
@@ -1700,17 +2109,18 @@ impl Monos {
         let result = Run {
             at,
             duration_ms: duration,
-            outcome: if ok {
-                if report.is_some() { "posted" } else { "quiet" }
-            } else {
-                "failed"
-            }
-            .into(),
+            outcome: match (ok, report.is_some()) {
+                (false, _) => Outcome::Failed,
+                (true, true) => Outcome::Posted,
+                (true, false) => Outcome::Quiet,
+            },
             report: stored,
             error,
         };
-        let beat = habit == heartbeat::RUN_ID;
-        if beat {
+        let beat = habit.is_none();
+        if let Some(habit) = habit {
+            self.finish_habit(id, habit, move |h| h.finish(result.clone()), cx);
+        } else {
             let remembered = report.clone();
             let quiet = ok && report.is_none();
             self.file_work(
@@ -1730,19 +2140,6 @@ impl Monos {
             if ok && report.is_none() && run.cards.is_empty() {
                 self.discard_quiet_heartbeat(&run.mono, session, cx);
             }
-        } else {
-            self.file_work(
-                id.clone(),
-                move || {
-                    habits::update(&root, &id, |all| {
-                        if let Some(h) = all.iter_mut().find(|h| h.id == habit) {
-                            h.finish(result.clone())?;
-                        }
-                        Ok(())
-                    })
-                },
-                cx,
-            );
         }
         if let Some(report) = report {
             if let Some(m) = self.roster.get_mut(&run.mono) {
@@ -1761,31 +2158,74 @@ impl Monos {
         }
         self.changed(cx);
     }
+    /// A run that never started gives its habit back to the schedule.
+    pub(super) fn release_habit(&mut self, mono: String, habit: String, cx: &mut Context<Self>) {
+        self.finish_habit(mono, habit, |h| h.running_since = None, cx);
+    }
+    /// Settles a claimed habit in habits.json. Scheduling waits for the write.
+    fn finish_habit(
+        &mut self,
+        mono: String,
+        habit: String,
+        settle: impl Fn(&mut Habit) + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let root = self.root.clone();
+        self.scheduler.finishing += 1;
+        let work = cx.background_executor().spawn({
+            let mono = mono.clone();
+            async move {
+                habits::update(&root, &mono, |all| {
+                    if let Some(h) = all.iter_mut().find(|h| h.id == habit) {
+                        settle(h);
+                    }
+                    Ok(())
+                })
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| {
+                this.scheduler.finishing -= 1;
+                match result {
+                    Ok(()) => this.reload_files(&mono, cx),
+                    Err(e) => {
+                        this.error = Some(e);
+                        // The habit is still claimed in habits.json and would
+                        // never run again: the next pass records it as
+                        // interrupted, as after a restart.
+                        this.scheduler.recovered = false;
+                    }
+                }
+                this.changed(cx);
+            });
+        })
+        .detach();
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use chrono::TimeZone;
+    use monocode_core::transcript::Role as RowRole;
 
     #[test]
     fn heartbeat_seeds_waits_for_quiet_then_raises_a_left_session_once() {
-        let dir = std::env::temp_dir().join(format!("mono-heartbeat-{}", mono::new_id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::shell::scratch_dir::ScratchDir::new("mono-heartbeat");
         let project = dir.to_string_lossy().to_string();
-        let store: Database = std::sync::Arc::new(std::sync::Mutex::new(
-            monocode_core::store::Store::open(&dir.join("native.sqlite")).unwrap(),
-        ));
+        let store =
+            Database::new(monocode_core::store::Store::open(&dir.join("native.sqlite")).unwrap());
         let root = dir.join("monos");
         let (chat, left) = {
-            let mut db = locked(&store).unwrap();
+            let db = locked(&store).unwrap();
             let chat = db.create("codex", &project).unwrap();
             let left = db.create("codex", &project).unwrap();
             db.title(left.id, "Hermes effort").unwrap();
             let mut t = monocode_core::transcript::Transcript::default();
-            t.begin("user");
+            t.begin(RowRole::User);
             t.append("lets do option B");
-            t.begin("assistant");
+            t.begin(RowRole::Assistant);
             t.append("Plan ready. Want me to start?");
             db.write_rows(left.id, 0, &t.rows).unwrap();
             (chat.id, left.id)
@@ -1796,12 +2236,17 @@ mod tests {
                 projects: vec![project.clone()],
                 ..Default::default()
             },
-            skip: HashSet::from([chat]),
+            skip: Arc::new(HashSet::from([chat])),
         };
-        let no_inbox: fn(&Database, &Mono) -> Vec<monocode_core::inbox::Item> = |_, _| Vec::new();
         let t = now_ms();
         let min = 60_000;
-        let prepare = |at| prepare_heartbeat(&store, &root, &beat, at, no_inbox).unwrap();
+        let prepare = |at| {
+            gather_heartbeat(&store, &root, &beat, at)
+                .unwrap()
+                .and_then(|gathered| {
+                    compose_heartbeat(&root, &beat.mono, gathered, &[], at, at).unwrap()
+                })
+        };
         assert_eq!(prepare(t), None, "the first sight only seeds the cursor");
         assert_eq!(prepare(t + 10 * min), None, "not quiet for long enough");
         let text =
@@ -1818,7 +2263,6 @@ mod tests {
             heartbeat::load(&root, &beat.mono.id).unwrap().last_run_at,
             t + 2 * heartbeat::IDLE_MS + 31 * min
         );
-        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]
@@ -1885,7 +2329,5 @@ mod tests {
             grouped_habits(&[h], now, |_| None),
             [vec![0], vec![], vec![]]
         );
-        assert_eq!(duration(72_000), "1m 12s");
-        assert_eq!(duration(60_000), "1m");
     }
 }

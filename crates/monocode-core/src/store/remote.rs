@@ -4,17 +4,23 @@
 use super::{shared, Session, Store};
 use crate::{
     agent::{Settings, TurnInfo},
+    provider::Kind,
     remote::{Connections, Machine},
     transcript::Transcript,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
+use serde_json::Value;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
 const PROJECTS: &str = "remote-projects.v2";
-const SESSIONS: &str = "remote-sessions.v1";
+/// What a store method says when asked to do alone what needs the host too:
+/// conversations bound to a host change through `RemoteSessions`.
+pub const HOST_OWNED: &str =
+    "This conversation lives on another machine and changes through its host.";
+pub(super) const SESSIONS: &str = "remote-sessions.v1";
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoteProject {
     pub key: String,
@@ -24,7 +30,7 @@ pub struct RemoteProject {
 }
 
 /// Local bytes needed to retry the same journaled attachment references.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoteUpload {
     pub command_id: String,
@@ -33,7 +39,7 @@ pub struct RemoteUpload {
     pub size: u64,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RemoteSession {
     pub summary: Session,
     pub project: RemoteProject,
@@ -54,6 +60,37 @@ pub struct RemoteSession {
     #[serde(default)]
     pub needs_input: bool,
 }
+/// A conversation a host listed, as the store now holds it.
+pub struct Registered {
+    pub summary: Session,
+    pub running: bool,
+    pub needs_input: bool,
+}
+
+/// The persisted identity of the remote conversation `id`, as
+/// `Store::persisted_session_id` names it.
+fn remote_persisted(id: i64, remote: &RemoteSession) -> (i64, String) {
+    (
+        id,
+        format!(
+            "remote:{}:{}",
+            remote.project.environment_id,
+            remote.session_id.as_deref().unwrap_or(&id.to_string())
+        ),
+    )
+}
+
+/// Remote conversations as of one state of the databases.
+pub(super) struct RemoteIndex {
+    stamp: [i64; 4],
+    /// The bindings the store saved.
+    stored: BTreeMap<i64, RemoteSession>,
+    /// Those and the desktop's legacy remote tabs, under their canonical ids.
+    all: BTreeMap<i64, RemoteSession>,
+    /// Every id either holds.
+    ids: HashSet<i64>,
+}
+
 impl RemoteSession {
     pub fn machine(&self, client: &Connections) -> Result<Machine, String> {
         client
@@ -66,31 +103,29 @@ impl RemoteSession {
     }
 }
 fn host_settings(project: &RemoteProject, host: &Value) -> Settings {
-    let mut settings = Settings::default();
-    settings.model = host["model"].as_str().map(str::to_owned);
-    settings.access =
-        crate::agent::AccessMode::from_id(host["runtimeMode"].as_str().unwrap_or("supervised"));
-    settings.model_settings = host
-        .get("modelSettings")
-        .cloned()
-        .and_then(|v| serde_json::from_value(v).ok())
-        .unwrap_or_default();
-    settings.effort = settings
-        .model_settings
-        .get("reasoningEffort")
-        .or_else(|| settings.model_settings.get("effort"))
-        .cloned();
-    settings.fast = settings
-        .model_settings
-        .get("fast")
-        .is_some_and(|value| value == "true");
-    settings.service_tier = settings.model_settings.get("serviceTier").cloned();
-    settings.thinking = settings
-        .model_settings
-        .get("thinking")
-        .and_then(|value| value.parse::<bool>().ok());
+    let mut settings = Settings {
+        model: host["model"].as_str().map(str::to_owned),
+        access: crate::agent::AccessMode::from_id(
+            host["runtimeMode"].as_str().unwrap_or("supervised"),
+        ),
+        ..Default::default()
+    };
+    let kind = host["harness"]
+        .as_str()
+        .map_or(Kind::Unknown, Kind::from_id);
+    settings.set_controls(
+        kind,
+        host.get("modelSettings")
+            .cloned()
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default(),
+    );
+    settings.effort = crate::remote::protocol::wire_effort(kind, &settings.model_settings);
     if let Some(cwd) = host["cwd"].as_str().filter(|cwd| *cwd != project.cwd) {
-        settings.worktree_cwd = Some(crate::remote::remote_path(&project.environment_id, cwd));
+        settings.worktree_cwd = Some(crate::util::paths::remote_path(
+            &project.environment_id,
+            cwd,
+        ));
     }
     settings
 }
@@ -109,15 +144,22 @@ fn adopt_host_configuration(settings: &mut Settings, host: Settings) {
 
 impl Store {
     pub fn remote_projects(&self) -> Result<BTreeMap<String, RemoteProject>, String> {
+        self.remote_projects_with(self.setting(PROJECTS)?)
+    }
+    /// The desktop's remote projects with `saved`, the native ones, over them.
+    fn remote_projects_with(
+        &self,
+        saved: Option<String>,
+    ) -> Result<BTreeMap<String, RemoteProject>, String> {
         let mut projects: BTreeMap<String, RemoteProject> = self
             .desktop_preferences()
-            .and_then(|prefs| prefs.get("monocode.remote-projects.v2"))
+            .get(crate::desktop_preferences::keys::REMOTE_PROJECTS_V2)
             .map(|raw| {
                 serde_json::from_str(raw)
                     .map_err(|e| format!("Cannot read desktop remote projects: {e}"))
             })
             .unwrap_or_else(|| Ok(BTreeMap::new()))?;
-        if let Some(raw) = self.setting(PROJECTS)? {
+        if let Some(raw) = saved {
             projects.extend(
                 serde_json::from_str::<BTreeMap<String, RemoteProject>>(&raw)
                     .map_err(|e| format!("Cannot read remote projects: {e}"))?,
@@ -137,7 +179,7 @@ impl Store {
             .as_str()
             .ok_or("Host project has no identity")?;
         let remote = RemoteProject {
-            key: crate::remote::remote_path(
+            key: crate::util::paths::remote_path(
                 environment_id,
                 cwd.replace('\\', "/").trim_end_matches('/'),
             ),
@@ -145,26 +187,74 @@ impl Store {
             project_id: id.into(),
             cwd: cwd.into(),
         };
-        let mut projects = self.remote_projects()?;
-        projects.insert(remote.key.clone(), remote.clone());
-        self.save_setting(
-            PROJECTS,
-            &serde_json::to_string(&projects).map_err(|e| e.to_string())?,
-        )?;
+        self.update_setting(PROJECTS, |raw| {
+            let mut projects = self.remote_projects_with(raw)?;
+            projects.insert(remote.key.clone(), remote.clone());
+            serde_json::to_string(&projects).map_err(|e| e.to_string())
+        })?;
         Ok(remote)
     }
-    fn stored_remote_sessions(&self) -> Result<BTreeMap<i64, RemoteSession>, String> {
-        self.setting(SESSIONS)?
-            .map(|raw| {
-                serde_json::from_str(&raw).map_err(|e| format!("Cannot read remote sessions: {e}"))
-            })
-            .unwrap_or_else(|| Ok(BTreeMap::new()))
+    fn decode_remote_sessions(raw: Option<String>) -> Result<BTreeMap<i64, RemoteSession>, String> {
+        raw.map(|raw| {
+            serde_json::from_str(&raw).map_err(|e| format!("Cannot read remote sessions: {e}"))
+        })
+        .unwrap_or_else(|| Ok(BTreeMap::new()))
     }
-    fn remote_sessions(&self) -> Result<BTreeMap<i64, RemoteSession>, String> {
+    /// What the two databases have seen of writes, by this store or another.
+    fn remote_stamp(&self) -> Result<[i64; 4], String> {
+        let version = |conn: &rusqlite::Connection| {
+            conn.query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0))
+                .map_err(|e| e.to_string())
+        };
+        let (main, sidecar) = (&self.conn, self.native_db());
+        Ok([
+            version(main)?,
+            main.total_changes() as i64,
+            version(sidecar)?,
+            sidecar.total_changes() as i64,
+        ])
+    }
+    /// The remote conversations as they stand, rebuilt only after a write to
+    /// either database. Legacy tabs cost a scan of the desktop's preferences each.
+    fn remote_index(&self) -> Result<Arc<RemoteIndex>, String> {
+        let stamp = self.remote_stamp()?;
+        if let Some(index) = self
+            .shared
+            .remote_index
+            .borrow()
+            .as_ref()
+            .filter(|index| index.stamp == stamp)
+        {
+            return Ok(index.clone());
+        }
+        let stored = Self::decode_remote_sessions(self.setting(SESSIONS)?)?;
+        let all = self.merge_remote_sessions(&stored)?;
+        let ids = stored.keys().chain(all.keys()).copied().collect();
+        self.shared
+            .read_cache
+            .set_remote_persisted(all.iter().map(|(&id, remote)| remote_persisted(id, remote)));
+        let index = Arc::new(RemoteIndex {
+            stamp,
+            stored,
+            all,
+            ids,
+        });
+        *self.shared.remote_index.borrow_mut() = Some(index.clone());
+        #[cfg(test)]
+        self.shared
+            .remote_index_builds
+            .set(self.shared.remote_index_builds.get() + 1);
+        Ok(index)
+    }
+    fn merge_remote_sessions(
+        &self,
+        stored: &BTreeMap<i64, RemoteSession>,
+    ) -> Result<BTreeMap<i64, RemoteSession>, String> {
         let hidden = self.hidden_legacy_remote_sessions()?;
         let mut sessions = self.legacy_remote_sessions()?;
         sessions.retain(|id, _| !hidden.contains(id));
-        for (id, mut saved) in self.stored_remote_sessions()? {
+        for (id, saved) in stored {
+            let mut saved = saved.clone();
             let canonical = saved
                 .session_id
                 .as_ref()
@@ -176,15 +266,64 @@ impl Store {
                     })
                 })
                 .map(|legacy| legacy.summary.id)
-                .unwrap_or(id);
+                .unwrap_or(*id);
             saved.summary.id = canonical;
             sessions.insert(canonical, saved);
         }
         Ok(sessions)
     }
+    /// Runs `change` on the bindings as they stand inside one sidecar
+    /// transaction, and saves them if it changed them, so a binding another
+    /// process saved meanwhile is never overwritten.
+    fn update_remote_sessions<T>(
+        &self,
+        change: impl FnOnce(&mut BTreeMap<i64, RemoteSession>) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let mut result = None;
+        self.update_setting(SESSIONS, |raw| {
+            let stored = Self::decode_remote_sessions(raw.clone())?;
+            let mut sessions = self.merge_remote_sessions(&stored)?;
+            let before = sessions.clone();
+            result = Some(change(&mut sessions)?);
+            if sessions == before {
+                return Ok(raw.unwrap_or_else(|| "{}".into()));
+            }
+            serde_json::to_string(&sessions).map_err(|e| e.to_string())
+        })?;
+        result.ok_or_else(|| "Remote sessions were not updated".into())
+    }
+    /// Whether `id` names a remote conversation, without reading it.
+    pub(super) fn is_remote_id(&self, id: i64) -> Result<bool, String> {
+        Ok(self.remote_index()?.ids.contains(&id))
+    }
+    /// Every remote conversation's summary.
+    pub(super) fn remote_summaries(&self) -> Result<Vec<(i64, Session)>, String> {
+        Ok(self
+            .remote_index()?
+            .all
+            .iter()
+            .map(|(id, remote)| (*id, remote.summary.clone()))
+            .collect())
+    }
+    /// The ids of the conversations of one remote project.
+    pub fn remote_session_ids(&self, project_key: &str) -> Result<HashSet<i64>, String> {
+        Ok(self
+            .remote_index()?
+            .all
+            .iter()
+            .filter(|(_, remote)| remote.summary.cwd == project_key)
+            .map(|(id, _)| *id)
+            .collect())
+    }
+    pub(super) fn remote_sessions(&self) -> Result<BTreeMap<i64, RemoteSession>, String> {
+        Ok(self.remote_index()?.all.clone())
+    }
     pub fn remote_session(&self, id: i64) -> Result<Option<RemoteSession>, String> {
-        let mut stored = self.stored_remote_sessions()?;
-        if let Some(remote) = stored.remove(&id) {
+        let index = self.remote_index()?;
+        if !index.ids.contains(&id) {
+            return Ok(None);
+        }
+        if let Some(remote) = index.stored.get(&id) {
             if remote
                 .rejected
                 .as_ref()
@@ -196,105 +335,47 @@ impl Store {
                     return Ok(Some(legacy));
                 }
             }
-            return Ok(Some(remote));
+            return Ok(Some(remote.clone()));
         }
-        if id >= 0 && !self.hidden_legacy_remote_sessions()?.contains(&id) {
-            if let Some(legacy) = self.legacy_remote_session(id)? {
-                if let Some(mut saved) = legacy
-                    .session_id
-                    .as_ref()
-                    .and_then(|host| {
-                        stored.values().find(|saved| {
-                            saved.project.environment_id == legacy.project.environment_id
-                                && saved.session_id.as_ref() == Some(host)
-                        })
+        if let Some(legacy) = self.legacy_remote_session(id)?.filter(|_| id >= 0) {
+            if let Some(mut saved) = legacy
+                .session_id
+                .as_ref()
+                .and_then(|host| {
+                    index.stored.values().find(|saved| {
+                        saved.project.environment_id == legacy.project.environment_id
+                            && saved.session_id.as_ref() == Some(host)
                     })
-                    .cloned()
-                {
-                    saved.summary.id = id;
-                    return Ok(Some(saved));
-                }
-                return Ok(Some(legacy));
+                })
+                .cloned()
+            {
+                saved.summary.id = id;
+                return Ok(Some(saved));
             }
+            return Ok(Some(legacy));
         }
         Ok(None)
     }
     pub fn save_remote_session(&self, session: &RemoteSession) -> Result<(), String> {
         self.claim_legacy_remote_commands(session)?;
-        let mut sessions = self.stored_remote_sessions()?;
-        if session.summary.id >= 0 && session.session_id.is_some() {
-            sessions.retain(|id, existing| {
-                *id == session.summary.id
-                    || existing.project.environment_id != session.project.environment_id
-                    || existing.session_id != session.session_id
-            });
-        }
-        sessions.insert(session.summary.id, session.clone());
-        self.save_setting(
-            SESSIONS,
-            &serde_json::to_string(&sessions).map_err(|e| e.to_string())?,
-        )
-    }
-    pub fn sessions(&self) -> Result<Vec<Session>, String> {
-        let hidden = self.hidden_legacy_remote_sessions()?;
-        let mut sessions: BTreeMap<_, _> = self
-            .local_sessions()?
-            .into_iter()
-            .filter(|summary| !hidden.contains(&summary.id))
-            .map(|summary| (summary.id, summary))
-            .collect();
-        sessions.extend(
-            self.remote_sessions()?
-                .into_iter()
-                .map(|(id, remote)| (id, remote.summary)),
-        );
-        let mut sessions: Vec<_> = sessions.into_values().collect();
-        sessions.sort_by_key(|s| (std::cmp::Reverse(s.updated_at), std::cmp::Reverse(s.id)));
-        Ok(sessions)
-    }
-    pub fn create(&self, provider: &str, cwd: &str) -> Result<Session, String> {
-        if !cwd.starts_with("remote://") {
-            return self.local_create(provider, cwd);
-        }
-        let kind = crate::provider::Kind::parse(provider).ok_or("Unknown remote provider")?;
-        let project = self
-            .remote_projects()?
-            .into_values()
-            .find(|project| {
-                project.key.trim_end_matches('/') == cwd.trim_end_matches('/')
-                    || crate::remote::remote_path(
-                        &project.environment_id,
-                        project.cwd.replace('\\', "/").trim_end_matches('/'),
-                    )
-                    .trim_end_matches('/')
-                        == cwd.trim_end_matches('/')
-            })
-            .ok_or("Open this folder on its machine again to restore its project identity")?;
-        let id = -shared::handle(&format!("remote:blank:{}", uuid::Uuid::new_v4()));
-        let summary = Session {
-            id,
-            title: format!("New {} session", kind.label()),
-            provider: provider.into(),
-            cwd: project.key.clone(),
-            provider_id: None,
-            has_messages: false,
-            updated_at: crate::time::now_ms(),
-            archived: false,
-            pinned: false,
-            work_item: None,
-        };
-        self.save_remote_session(&RemoteSession {
-            summary: summary.clone(),
-            project,
-            session_id: None,
-            outbox: vec![],
-            uploads: vec![],
-            rejected: None,
-            configuration: None,
-            running: false,
-            needs_input: false,
+        self.update_setting(SESSIONS, |raw| {
+            let mut sessions = Self::decode_remote_sessions(raw)?;
+            if session.summary.id >= 0 && session.session_id.is_some() {
+                sessions.retain(|id, existing| {
+                    *id == session.summary.id
+                        || existing.project.environment_id != session.project.environment_id
+                        || existing.session_id != session.session_id
+                });
+            }
+            sessions.insert(session.summary.id, session.clone());
+            serde_json::to_string(&sessions).map_err(|e| e.to_string())
         })?;
-        Ok(summary)
+        if session.summary.id < 0 {
+            self.shared
+                .read_cache
+                .add_remote_persisted([remote_persisted(session.summary.id, session)]);
+        }
+        Ok(())
     }
     /// Reconcile only after a complete, successful host session listing. Draft
     /// desktop handles and commands awaiting receipts survive external deletion.
@@ -303,25 +384,32 @@ impl Store {
         project: &RemoteProject,
         live_host_ids: &std::collections::HashSet<String>,
     ) -> Result<(), String> {
-        let mut sessions = self.remote_sessions()?;
-        let before: std::collections::HashSet<_> = sessions.keys().copied().collect();
-        sessions.retain(|_, remote| {
-            remote.project.environment_id != project.environment_id
-                || remote.project.project_id != project.project_id
-                || remote
-                    .session_id
-                    .as_ref()
-                    .is_none_or(|id| live_host_ids.contains(id))
-                || !remote.outbox.is_empty()
-                || !remote.uploads.is_empty()
-        });
-        self.hide_legacy_remote_sessions(
-            before.into_iter().filter(|id| !sessions.contains_key(id)),
-        )?;
-        self.save_setting(
-            SESSIONS,
-            &serde_json::to_string(&sessions).map_err(|e| e.to_string())?,
-        )
+        let deleted = |sessions: &BTreeMap<i64, RemoteSession>| -> Vec<i64> {
+            sessions
+                .iter()
+                .filter(|(_, remote)| {
+                    remote.project.environment_id == project.environment_id
+                        && remote.project.project_id == project.project_id
+                        && remote
+                            .session_id
+                            .as_ref()
+                            .is_some_and(|id| !live_host_ids.contains(id))
+                        && remote.outbox.is_empty()
+                        && remote.uploads.is_empty()
+                })
+                .map(|(id, _)| *id)
+                .collect()
+        };
+        if deleted(&self.remote_index()?.all).is_empty() {
+            return Ok(());
+        }
+        self.update_remote_sessions(|sessions| {
+            let deleted = deleted(sessions);
+            for id in &deleted {
+                sessions.remove(id);
+            }
+            self.hide_legacy_remote_sessions(deleted)
+        })
     }
 
     pub fn register_remote_summary(
@@ -329,26 +417,87 @@ impl Store {
         project: &RemoteProject,
         value: &Value,
     ) -> Result<Session, String> {
+        let mut registered =
+            self.register_remote_summaries(project, std::slice::from_ref(value))?;
+        registered
+            .pop()
+            .map(|registered| registered.summary)
+            .ok_or_else(|| "Remote session identity is missing".into())
+    }
+    /// Registers what a host listed for `project`. The index is read once and
+    /// written once, and only when something in it changed.
+    pub fn register_remote_summaries(
+        &self,
+        project: &RemoteProject,
+        values: &[Value],
+    ) -> Result<Vec<Registered>, String> {
+        let register = |sessions: &mut BTreeMap<i64, RemoteSession>| {
+            let mut known = HashMap::new();
+            for remote in sessions.values() {
+                if let Some(host) = &remote.session_id {
+                    known
+                        .entry((remote.project.environment_id.clone(), host.clone()))
+                        .or_insert(remote.summary.id);
+                }
+            }
+            let mut adopted = Vec::new();
+            let registered = values
+                .iter()
+                .map(|value| self.register_in(sessions, &mut known, &mut adopted, project, value))
+                .collect::<Result<Vec<_>, String>>()?;
+            Ok::<_, String>((registered, adopted))
+        };
+        let mut sessions = self.remote_sessions()?;
+        let before = sessions.clone();
+        let (registered, adopted) = register(&mut sessions)?;
+        if sessions == before && adopted.is_empty() {
+            return Ok(registered);
+        }
+        let mut names = Vec::new();
+        let registered = self.update_remote_sessions(|sessions| {
+            let (registered, adopted) = register(sessions)?;
+            for (id, settings) in &adopted {
+                self.save_agent_settings(*id, settings)?;
+            }
+            names = registered
+                .iter()
+                .filter_map(|entry| {
+                    let id = entry.summary.id;
+                    Some(remote_persisted(id, sessions.get(&id)?))
+                })
+                .collect();
+            Ok(registered)
+        })?;
+        self.shared.read_cache.add_remote_persisted(names);
+        Ok(registered)
+    }
+    /// Puts what the host listed in `value` into `sessions`, and the settings
+    /// it brings that are the desktop's to take into `adopted`.
+    fn register_in(
+        &self,
+        sessions: &mut BTreeMap<i64, RemoteSession>,
+        known: &mut HashMap<(String, String), i64>,
+        adopted: &mut Vec<(i64, Settings)>,
+        project: &RemoteProject,
+        value: &Value,
+    ) -> Result<Registered, String> {
         let host = value.get("session").unwrap_or(value);
         let host_id = host["id"]
             .as_str()
             .ok_or("Host session identity is missing")?;
-        let mut sessions = self.remote_sessions()?;
-        let id = sessions
-            .values()
-            .find(|r| {
-                r.project.environment_id == project.environment_id
-                    && r.session_id.as_deref() == Some(host_id)
-            })
-            .map_or_else(
-                || -shared::handle(&format!("remote:{}:{host_id}", project.environment_id)),
-                |r| r.summary.id,
-            );
+        let key = (project.environment_id.clone(), host_id.to_owned());
+        let id = known.get(&key).copied().unwrap_or_else(|| {
+            -shared::handle(&format!("remote:{}:{host_id}", project.environment_id))
+        });
+        known.insert(key, id);
         let prior = sessions.remove(&id);
         let summary = Session {
             id,
             title: host["title"].as_str().unwrap_or("Remote session").into(),
-            provider: host["harness"].as_str().unwrap_or("codex").into(),
+            provider: host["harness"]
+                .as_str()
+                .unwrap_or(Kind::Unknown.id())
+                .into(),
             cwd: project.key.clone(),
             provider_id: host["providerSessionId"].as_str().map(str::to_owned),
             has_messages: host
@@ -400,9 +549,7 @@ impl Store {
             }
             _ => {}
         }
-        if let Some(settings) = settings_to_save {
-            self.save_agent_settings(id, &settings)?;
-        }
+        adopted.extend(settings_to_save.map(|settings| (id, settings)));
         let remote = RemoteSession {
             summary: summary.clone(),
             project: project.clone(),
@@ -424,12 +571,27 @@ impl Store {
                     })
                 }),
         };
+        let (running, needs_input) = (remote.running, remote.needs_input);
         sessions.insert(id, remote);
-        self.save_setting(
-            SESSIONS,
-            &serde_json::to_string(&sessions).map_err(|e| e.to_string())?,
-        )?;
-        Ok(summary)
+        Ok(Registered {
+            summary,
+            running,
+            needs_input,
+        })
+    }
+    /// A host snapshot as the desktop shows it: attachments named by the
+    /// machine they live on, blocks as transcript rows. The snapshot itself
+    /// is left as the host sent it.
+    pub fn project_remote_snapshot(
+        snapshot: &Value,
+        environment: &str,
+        session_id: Option<&str>,
+    ) -> Result<(Transcript, HashMap<usize, TurnInfo>), String> {
+        let mut projected = snapshot.clone();
+        if let Some(session_id) = session_id {
+            crate::remote::attachments::qualify_snapshot(&mut projected, environment, session_id);
+        }
+        Self::project_remote_history(&projected)
     }
     pub fn project_remote_history(
         snapshot: &Value,
@@ -454,18 +616,19 @@ impl Store {
             shared::project_turns(&blocks)?,
         ))
     }
-    pub fn patch_remote_session(&self, id: i64, patch: Value) -> Result<(), String> {
+    /// The binding of a conversation that lives on a host, or `None` for a
+    /// local one and for a remote draft the host has not heard of yet.
+    pub fn host_binding(&self, id: i64) -> Result<Option<RemoteSession>, String> {
+        Ok(self
+            .remote_session(id)?
+            .filter(|remote| remote.session_id.is_some()))
+    }
+    /// What the desktop keeps of a change to a host conversation. The host is
+    /// told first, by `RemoteSessions`, so that no round trip holds the store.
+    pub fn apply_remote_patch(&self, id: i64, patch: &Value) -> Result<(), String> {
         let mut remote = self
             .remote_session(id)?
             .ok_or("Remote session no longer exists")?;
-        if let Some(session_id) = &remote.session_id {
-            let client = crate::remote::default_connections()?;
-            let machine = remote.machine(&client)?;
-            let mut params = patch.clone();
-            params["sessionId"] = json!(session_id);
-            params["projectId"] = json!(remote.project.project_id);
-            client.request(&machine.id, "sessions.update", params)?;
-        }
         if let Some(title) = patch["title"].as_str() {
             remote.summary.title = title.into();
         }
@@ -480,32 +643,29 @@ impl Store {
         }
         self.save_remote_session(&remote)
     }
-    pub fn delete_remote_session(&self, id: i64) -> Result<(), String> {
-        let remote = self
-            .remote_session(id)?
-            .ok_or("Remote session no longer exists")?;
-        if let Some(session_id) = &remote.session_id {
-            let client = crate::remote::default_connections()?;
-            let machine = remote.machine(&client)?;
-            client.request(
-                &machine.id,
-                "sessions.delete",
-                json!({"sessionId": session_id,"projectId": remote.project.project_id}),
-            )?;
+    /// The store's side of a change to a remote conversation. Only one the host
+    /// has not heard of is the store's to change; the rest go through
+    /// `RemoteSessions`.
+    pub(super) fn patch_unbound(&self, id: i64, patch: &Value) -> Result<(), String> {
+        if self.host_binding(id)?.is_some() {
+            return Err(HOST_OWNED.into());
         }
-        let mut sessions = self.remote_sessions()?;
-        sessions.remove(&id);
-        self.hide_legacy_remote_sessions([id])?;
-        self.save_setting(
-            SESSIONS,
-            &serde_json::to_string(&sessions).map_err(|e| e.to_string())?,
-        )
+        self.apply_remote_patch(id, patch)
+    }
+    /// Forgets the desktop's side of a host conversation, once the host has
+    /// deleted its own.
+    pub(super) fn drop_remote_session(&self, id: i64) -> Result<(), String> {
+        self.update_remote_sessions(|sessions| {
+            sessions.remove(&id);
+            self.hide_legacy_remote_sessions([id])
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use std::path::Path;
 
     fn project(store: &Store, environment: &str) -> RemoteProject {
@@ -518,6 +678,25 @@ mod tests {
             "session":{"id":id,"harness":"codex","title":"Host conversation","model":"codex:live-model",
                 "runtimeMode":"auto","modelSettings":{"reasoningEffort":"high"},"cwd":"/host/repo/worktree",
                 "blocks":[{"id":"prompt","role":"user","text":"hello"}]}})
+    }
+
+    #[test]
+    fn a_host_session_without_a_harness_is_an_unknown_provider_not_codex() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let project = project(&store, "env");
+        let both = json!({"effort":"low","reasoningEffort":"xhigh"});
+        let unnamed = host_settings(&project, &json!({"modelSettings":both}));
+        assert_eq!(unnamed.effort.as_deref(), Some("low"));
+        let codex = host_settings(&project, &json!({"harness":"codex","modelSettings":both}));
+        assert_eq!(codex.effort.as_deref(), Some("xhigh"));
+        let summary = store
+            .register_remote_summary(&project, &json!({"id":"a","title":"A","updatedAt":1}))
+            .unwrap();
+        assert_eq!(Kind::from_id(&summary.provider), Kind::Unknown);
+        assert_eq!(
+            Kind::from_id(&store.sessions().unwrap()[0].provider),
+            Kind::Unknown
+        );
     }
 
     #[test]
@@ -546,15 +725,193 @@ mod tests {
         assert_eq!(restored.outbox, binding.outbox);
         assert_eq!(restored.uploads[0].id, binding.uploads[0].id);
         assert_eq!(store.sessions().unwrap()[0].id, summary.id);
-        for table in ["native_sessions", "native_rows"] {
-            let count: i64 = store
-                .conn
-                .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
-                    row.get(0)
-                })
-                .unwrap();
-            assert_eq!(count, 0);
+        let count: i64 = store
+            .conn
+            .query_row("SELECT count(*) FROM sessions", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+    }
+
+    fn listed(id: &str, title: &str) -> Value {
+        json!({"id":id,"harness":"codex","title":title,"updatedAt":20})
+    }
+
+    #[test]
+    fn the_remote_index_is_rebuilt_only_after_a_write() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let project = project(&store, "env");
+        let summary = store
+            .register_remote_summary(&project, &listed("a", "A"))
+            .unwrap();
+        let builds = |store: &Store| store.shared.remote_index_builds.get();
+        store.remote_session(summary.id).unwrap().unwrap();
+        let after_first = builds(&store);
+        for _ in 0..5 {
+            store.remote_session(summary.id).unwrap().unwrap();
+            assert!(store.is_remote_id(summary.id).unwrap());
+            store.sessions().unwrap();
         }
+        assert_eq!(builds(&store), after_first);
+        store
+            .register_remote_summary(&project, &listed("b", "B"))
+            .unwrap();
+        store.sessions().unwrap();
+        assert_eq!(builds(&store), after_first + 1);
+    }
+
+    #[test]
+    fn a_registered_remote_session_resolves_from_the_read_cache_at_once() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let project = project(&store, "env");
+        let cache = store.read_cache().clone();
+        let [a, b] = ["a", "b"].map(|id| {
+            store
+                .register_remote_summary(&project, &listed(id, id))
+                .unwrap()
+                .id
+        });
+        assert_eq!(cache.persisted_session_id(a).unwrap(), "remote:env:a");
+        assert_eq!(cache.persisted_session_id(b).unwrap(), "remote:env:b");
+        assert_eq!(
+            cache.persisted_session_id(a),
+            Some(store.persisted_session_id(a).unwrap())
+        );
+
+        let draft = RemoteSession {
+            summary: Session {
+                id: -42,
+                ..store.remote_session(a).unwrap().unwrap().summary
+            },
+            session_id: None,
+            ..store.remote_session(a).unwrap().unwrap()
+        };
+        store.save_remote_session(&draft).unwrap();
+        assert_eq!(cache.persisted_session_id(-42).unwrap(), "remote:env:-42");
+    }
+
+    #[test]
+    fn an_unknown_session_is_refused_without_reading_anything_else() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        assert!(store.remote_session(-77).unwrap().is_none());
+        assert!(!store.is_remote_id(-77).unwrap());
+    }
+
+    #[test]
+    fn registering_what_the_store_already_holds_writes_nothing() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let project = project(&store, "env");
+        let values = [listed("a", "A"), listed("b", "B")];
+        let first = store.register_remote_summaries(&project, &values).unwrap();
+        assert_eq!(first.len(), 2);
+        let stamp = store.remote_stamp().unwrap();
+        let again = store.register_remote_summaries(&project, &values).unwrap();
+        assert_eq!(store.remote_stamp().unwrap(), stamp, "no write");
+        assert_eq!(
+            again.iter().map(|r| r.summary.id).collect::<Vec<_>>(),
+            first.iter().map(|r| r.summary.id).collect::<Vec<_>>()
+        );
+        let renamed = [listed("a", "Renamed"), listed("b", "B")];
+        let changed = store.register_remote_summaries(&project, &renamed).unwrap();
+        assert_eq!(changed[0].summary.title, "Renamed");
+        assert_ne!(store.remote_stamp().unwrap(), stamp);
+    }
+
+    #[test]
+    fn pruning_with_nothing_to_remove_writes_nothing() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let project = project(&store, "env");
+        store
+            .register_remote_summary(&project, &listed("a", "A"))
+            .unwrap();
+        let stamp = store.remote_stamp().unwrap();
+        store
+            .prune_remote_sessions(&project, &["a".to_string()].into_iter().collect())
+            .unwrap();
+        assert_eq!(store.remote_stamp().unwrap(), stamp);
+        store
+            .prune_remote_sessions(&project, &std::collections::HashSet::new())
+            .unwrap();
+        assert!(store.remote_session_ids(&project.key).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_projects_session_ids_leave_out_other_projects() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let project = project(&store, "env");
+        let other = store
+            .remember_remote_project("env", &json!({"id":"other","cwd":"/host/else"}))
+            .unwrap();
+        let a = store
+            .register_remote_summary(&project, &listed("a", "A"))
+            .unwrap();
+        store
+            .register_remote_summary(&other, &listed("z", "Z"))
+            .unwrap();
+        let ids = store.remote_session_ids(&project.key).unwrap();
+        assert_eq!(ids.into_iter().collect::<Vec<_>>(), vec![a.id]);
+    }
+
+    #[test]
+    fn two_processes_binding_remote_sessions_keep_each_others_bindings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("native.db");
+        let one = Store::open(&path).unwrap();
+        let two = Store::open(&path).unwrap();
+        let project = project(&one, "env");
+        let first = one.create("codex", &project.key).unwrap();
+        let second = two.create("codex", &project.key).unwrap();
+        assert_ne!(first.id, second.id);
+        let mut binding = one.remote_session(first.id).unwrap().unwrap();
+        binding.session_id = Some("host-one".into());
+        one.save_remote_session(&binding).unwrap();
+        for store in [&one, &two] {
+            assert!(store.remote_session(first.id).unwrap().is_some());
+            assert!(store.remote_session(second.id).unwrap().is_some());
+        }
+    }
+
+    #[test]
+    fn two_processes_registering_and_pruning_at_once_keep_each_others_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("native.db");
+        let start = Arc::new(std::sync::Barrier::new(2));
+        let writers: Vec<_> = ["a", "b"]
+            .into_iter()
+            .map(|name| {
+                let store = Store::open(&path).unwrap();
+                let start = start.clone();
+                std::thread::spawn(move || {
+                    start.wait();
+                    let project = store
+                        .remember_remote_project(
+                            "env",
+                            &json!({"id":name,"cwd":format!("/{name}")}),
+                        )
+                        .unwrap();
+                    for i in 0..30 {
+                        let host = format!("{name}{i}");
+                        store
+                            .register_remote_summary(&project, &listed(&host, &host))
+                            .unwrap();
+                        store
+                            .prune_remote_sessions(&project, &HashSet::from([host]))
+                            .unwrap();
+                    }
+                })
+            })
+            .collect();
+        for writer in writers {
+            writer.join().unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        let hosts: HashSet<_> = store
+            .remote_sessions()
+            .unwrap()
+            .into_values()
+            .filter_map(|remote| remote.session_id)
+            .collect();
+        assert_eq!(hosts, HashSet::from(["a29".into(), "b29".into()]));
+        assert_eq!(store.remote_projects().unwrap().len(), 2);
     }
 
     #[test]
@@ -696,6 +1053,7 @@ mod tests {
 #[cfg(test)]
 mod configuration_tests {
     use super::*;
+    use serde_json::json;
     use std::path::Path;
     fn host(model: &str, settings: Value) -> Value {
         json!({"projectId":"project","revision":3,"status":"idle","updatedAt":1,"session":{

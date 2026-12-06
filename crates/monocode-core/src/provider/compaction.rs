@@ -8,9 +8,6 @@ impl Protocol {
         state: ToolState,
         events: &mut Vec<Event>,
     ) {
-        // Any subsequent prose starts after the activity row, even when the
-        // provider reuses the previous assistant message id.
-        self.text_key = None;
         static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let id = id
             .map(str::to_owned)
@@ -30,7 +27,7 @@ impl Protocol {
         let tool = self
             .tools
             .entry(id.clone())
-            .or_insert_with(|| ToolCall::new(&id, "contextCompaction"));
+            .or_insert_with(|| ToolCall::new(&id, crate::tool::COMPACTION));
         tool.state = state;
         tool.output = match tool.state {
             ToolState::Running => {
@@ -41,6 +38,7 @@ impl Protocol {
             ToolState::Cancelled => "Context compaction was cancelled.",
         }
         .into();
-        events.push(Event::Tool(tool.clone()));
+        let tool = Event::Tool(tool.clone());
+        events.push(self.between_answers(tool));
     }
 }

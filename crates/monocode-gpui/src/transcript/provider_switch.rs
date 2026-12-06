@@ -1,14 +1,14 @@
-//! AgentTranscript's HandoffDivider: a rule with the new provider's mark above
-//! the first prompt another provider answers.
+//! The handoff divider: a rule with the new provider's mark above the first
+//! prompt another provider answers.
 use super::*;
+use crate::ui::provider_icon;
+use monocode_core::transcript::{Role as RowRole, turn_after};
 
 impl TranscriptView {
     /// The provider that answered, or is answering, the prompt at `start`.
     fn prompt_provider(&self, start: usize) -> Option<&str> {
         // Receipts are keyed by the first row after the prompt block.
-        let turn = (start..self.source.len())
-            .find(|&at| !self.source[at].is_prompt())
-            .unwrap_or(self.source.len());
+        let turn = turn_after(&self.source, start);
         self.turns
             .get(&turn)
             .map(|info| info.provider.as_str())
@@ -19,12 +19,12 @@ impl TranscriptView {
     }
 
     pub(super) fn provider_separator(&self, start: usize) -> Option<gpui::AnyElement> {
-        if self.mono || self.document || self.source.get(start)?.role != "user" {
+        if !matches!(self.mode, Mode::Chat(_)) || self.source.get(start)?.role != RowRole::User {
             return None;
         }
         let previous = self.source[..start]
             .iter()
-            .rposition(|row| row.first && row.role == "user")?;
+            .rposition(|row| row.first && row.role == RowRole::User)?;
         let provider = self.prompt_provider(start)?;
         if self.prompt_provider(previous)? == provider {
             return None;
@@ -70,6 +70,7 @@ mod tests {
             text: text.into(),
             first: true,
             sent_at: None,
+            action: None,
         }
     }
     fn answered_by(provider: &str) -> monocode_core::agent::TurnInfo {

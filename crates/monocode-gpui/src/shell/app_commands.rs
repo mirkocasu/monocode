@@ -1,11 +1,22 @@
 //! Operator's project actions. Monos share the launch/request helpers but keep
 //! their own project grants, visibility preference and completion bookkeeping.
-use super::*;
+use super::Shell;
+use crate::app_calls;
+use crate::{
+    pane_layout::Edge,
+    store::{Database, locked},
+};
+use gpui::{App, Context, Window};
+use monocode_core::util::paths::is_remote_path;
 use monocode_core::{
     agent::Settings,
     app_access as app,
-    mono::bridge::{Call, Server},
+    mono::{
+        api::{self, Action},
+        bridge::{Call, Server},
+    },
 };
+use monocode_core::{provider::Kind, store::Session};
 use serde_json::{Value, json};
 
 #[cfg(test)]
@@ -15,12 +26,16 @@ type Placement = Option<(i64, Edge)>;
 enum Effect {
     None,
     Start(Box<(Session, Settings, bool, bool, Placement)>),
-    Groups(String, monocode_core::session_groups::Groups),
     Archive(i64),
 }
+/// Whether two spellings of a project path name the same project.
+pub(super) fn same_project(a: &str, b: &str) -> bool {
+    monocode_core::files::path_key(a) == monocode_core::files::path_key(b)
+}
+
 impl Shell {
     pub(super) fn init_app_bridge(&mut self, cx: &mut Context<Self>) {
-        if cx.is_test() {
+        if !crate::outside::live(cx) {
             return;
         }
         match Server::start() {
@@ -49,38 +64,7 @@ impl Shell {
         result: Result<Value, String>,
         cx: &mut Context<Self>,
     ) {
-        if !mutating(&call.action) {
-            self.app_pending
-                .remove(&(call.session, call.request_id.clone()));
-            let _ = call.reply.send(result);
-            return;
-        }
-        let fingerprint = app::fingerprint(&call.action, &call.input);
-        if self.app_results.len() >= 256
-            && let Some(key) = self.app_results.keys().next().cloned()
-        {
-            self.app_results.remove(&key);
-        }
-        self.app_results.insert(
-            (call.session, call.request_id.clone()),
-            (fingerprint.clone(), result.clone()),
-        );
-        let store = self.store.clone();
-        let key = app::receipt_key(call.session, &call.request_id);
-        let receipt = json!([fingerprint, result]).to_string();
-        // A successful reply is sent only after its receipt reaches durable storage.
-        let saved = cx
-            .background_executor()
-            .spawn(async move { locked(&store)?.save_setting(&key, &receipt) });
-        cx.spawn(async move |this, cx| {
-            let saved = saved.await;
-            let _ = this.update(cx, |this, _| {
-                this.app_pending
-                    .remove(&(call.session, call.request_id.clone()));
-            });
-            let _ = call.reply.send(saved.and(result));
-        })
-        .detach();
+        app_calls::finish(&mut self.app_ledger, call, result, &self.store, cx);
     }
     fn app_background<F>(&mut self, call: Call, work: F, cx: &mut Context<Self>)
     where
@@ -97,26 +81,23 @@ impl Shell {
                         Effect::Start(start) => {
                             let (summary, settings, draft, reveal, placement) = *start;
                             let id = summary.id;
-                            this.draft_sessions.insert(id);
-                            this.sidebar_hidden_sessions.remove(&id);
-                            this.session_worktrees
-                                .insert(id, settings.worktree_cwd.clone());
+                            this.sessions.set_draft(id, true);
+                            this.sessions.set_sidebar_hidden(id, false);
+                            this.sessions
+                                .set_worktree(id, settings.worktree_cwd.clone());
                             this.add(summary, cx);
-                            this.started_by.insert(id, call.session);
-                            if let Some(view) = this.sessions.get(&id) {
+                            this.sessions.set_started_by(id, call.session);
+                            if let Some(view) = this.sessions.view(id).cloned() {
                                 view.update(cx, |v, cx| v.install_app_launch(settings, !draft, cx));
                             }
                             this.app_place_launch(id, placement, reveal, window, cx);
                         }
-                        Effect::Groups(project, groups) => {
-                            this.groups.insert(project, groups);
-                        }
                         Effect::Archive(id) => {
-                            if let Some(summary) = this.session_summaries.get_mut(&id) {
+                            if let Some(summary) = this.sessions.summary_mut(id) {
                                 summary.archived = true;
                             }
-                            if let Some(view) = this.sessions.get(&id) {
-                                view.update(cx, |v, _| v.summary.archived = true);
+                            if let Some(view) = this.sessions.view(id).cloned() {
+                                view.update(cx, |v, _| v.set_archived(true));
                             }
                             this.refresh_session_mark(id, cx);
                             if this.workspace.tab_of(id).is_some() {
@@ -146,96 +127,44 @@ impl Shell {
         }
         let caller = self
             .sessions
-            .get(&call.session)
+            .view(call.session)
             .map(|v| v.read(cx))
-            .filter(|v| v.settings.operator_enabled)
+            .filter(|v| v.settings().operator_enabled)
             .ok_or("Operator is not enabled for this thread.")?;
-        if caller.summary.cwd.starts_with("remote://") {
+        if is_remote_path(&caller.summary().cwd) {
             return Err("Operator is not available on remote projects".into());
         }
         if call
             .input
             .get("project")
             .and_then(Value::as_str)
-            .is_some_and(|p| {
-                monocode_core::files::path_key(p)
-                    != monocode_core::files::path_key(&caller.summary.cwd)
-            })
+            .is_some_and(|p| !same_project(p, &caller.summary().cwd))
         {
             return Err("Operator can only access this thread's project.".into());
         }
-        if (caller.app_read_only
-            || caller.settings.plan
-            || caller.settings.access == monocode_core::agent::AccessMode::ReadOnly)
-            && !matches!(
-                call.action.as_str(),
-                "models.list"
-                    | "sessions.list"
-                    | "sessions.read"
-                    | "folders.list"
-                    | "notes.list"
-                    | "notes.read"
-                    | "worktrees.list"
-            )
+        if (caller.app_read_only()
+            || caller.settings().plan
+            || caller.settings().access == monocode_core::agent::AccessMode::ReadOnly)
+            && !api::read_only(&call.action)
         {
             return Err("This thread's access policy allows read-only app actions.".into());
         }
         Ok(())
     }
-    fn handle_app_call(&mut self, call: Call, window: &mut Window, cx: &mut Context<Self>) {
+    fn handle_app_call(&mut self, call: Call, _: &mut Window, cx: &mut Context<Self>) {
         if let Err(error) = self.authorize_app_call(&call, cx) {
             let _ = call.reply.send(Err(error));
             return;
         }
-        let key = (call.session, call.request_id.clone());
-        let fingerprint = app::fingerprint(&call.action, &call.input);
-        if let Some((hash, result)) = self.app_results.get(&key) {
-            let _ = call.reply.send(if *hash == fingerprint {
-                result.clone()
-            } else {
-                Err("Request ID was already used with different input".into())
-            });
-            return;
-        }
-        if !self.app_pending.insert(key) {
-            let _ = call.reply.send(Err(
-                "Request is still running; retry with the same request ID.".into(),
-            ));
-            return;
-        }
-        if !mutating(&call.action) {
-            self.dispatch_app_call(call, window, cx);
-            return;
-        }
-        let receipt_key = app::receipt_key(call.session, &call.request_id);
         let store = self.store.clone();
-        let work = cx.background_executor().spawn(async move {
-            locked(&store)?
-                .setting(&receipt_key)?
-                .map(|raw| {
-                    serde_json::from_str::<(String, Result<Value, String>)>(&raw)
-                        .map_err(|e| e.to_string())
-                })
-                .transpose()
-        });
-        cx.spawn(async move |this, cx| {
-            let saved = work.await;
-            let _ = this.update_in(cx, |this, window, cx| match saved {
-                Ok(Some((hash, result))) => {
-                    this.app_pending
-                        .remove(&(call.session, call.request_id.clone()));
-                    let _ = call.reply.send(if hash == fingerprint {
-                        result
-                    } else {
-                        Err("Request ID was already used with different input".into())
-                    });
-                }
-                Ok(None) => this.dispatch_app_call(call, window, cx),
-                Err(error) => this.finish_app_call(call, Err(error), cx),
-            });
-        })
-        .detach();
-        let _ = window;
+        app_calls::begin(
+            self,
+            |this| &mut this.app_ledger,
+            call,
+            store,
+            cx,
+            |this, call, window, cx| this.dispatch_app_call(call, window, cx),
+        );
     }
     fn app_target(
         &self,
@@ -247,10 +176,10 @@ impl Shell {
     ) -> Result<i64, String> {
         let id = session_id(input, "sessionId", &self.store)?;
         let summary = self
-            .session_summaries
-            .get(&id)
+            .sessions
+            .summary(id)
             .ok_or("Session was not found in this project")?;
-        if monocode_core::files::path_key(&summary.cwd) != monocode_core::files::path_key(project) {
+        if !same_project(&summary.cwd, project) {
             return Err("Session is outside this project.".into());
         }
         if manage
@@ -284,7 +213,9 @@ impl Shell {
             caller
         };
         if self.workspace.tab_of(id).is_none()
-            || self.session_metadata(id, cx).summary.cwd != project
+            || !self
+                .session_metadata(id, cx)
+                .is_some_and(|m| same_project(&m.summary.cwd, project))
         {
             return Err("besideSessionId must be an open session pane in this project".into());
         }
@@ -310,42 +241,69 @@ impl Shell {
         } else if reveal {
             self.open(id, window, cx);
         }
-        self.persist(cx);
+        self.reconcile_navigation(cx);
+    }
+    fn app_sessions_list(&self, project: &str, cx: &App) -> Value {
+        let sessions = self
+            .order
+            .iter()
+            .filter_map(|id| {
+                let metadata = self.session_metadata(*id, cx)?;
+                if !same_project(&metadata.summary.cwd, project)
+                    || self
+                        .monos
+                        .as_ref()
+                        .is_some_and(|m| m.read(cx).hidden_session(*id))
+                    || self.orchestration_worker(*id)
+                {
+                    return None;
+                }
+                let live = self.sessions.view(*id).map(|v| v.read(cx));
+                let model = live
+                    .and_then(|v| v.settings().model.clone())
+                    .or_else(|| self.sessions.details(*id).and_then(|m| m.model.clone()));
+                let has_draft = live.is_some_and(|v| v.has_saved_draft() || !v.draft_is_empty(cx))
+                    || self.sessions.is_draft(*id);
+                Some(json!({
+                    "id": id,
+                    "sessionId": id,
+                    "title": metadata.summary.title,
+                    "harness": metadata.summary.provider,
+                    "model": model,
+                    "busy": metadata.busy,
+                    "hasDraft": has_draft,
+                    "archived": metadata.summary.archived,
+                }))
+            })
+            .collect::<Vec<_>>();
+        json!({"cwd": project, "sessions": sessions})
     }
     fn dispatch_app_call(&mut self, call: Call, window: &mut Window, cx: &mut Context<Self>) {
         if let Err(error) = self.authorize_app_call(&call, cx) {
             self.finish_app_call(call, Err(error), cx);
             return;
         }
-        let caller = self.sessions[&call.session].read(cx);
-        let project = caller.summary.cwd.clone();
-        let provider = caller.summary.provider.clone();
-        let inherited = caller.settings.clone();
+        let Some(act) = Action::parse(&call.action) else {
+            self.finish_app_call(call, Err("Unknown Operator action".into()), cx);
+            return;
+        };
+        let Some(caller) = self.sessions.view(call.session).map(|v| v.read(cx)) else {
+            self.finish_app_call(call, Err("Caller session is no longer active".into()), cx);
+            return;
+        };
+        let project = caller.summary().cwd.clone();
+        let provider = caller.summary().provider.clone();
+        let inherited = caller.settings().clone();
         let input = call.input.clone();
-        let action = call.action.clone();
-        let result: Result<Value, String> = match action.as_str() {
-            "sessions.list" => Ok(
-                json!({"cwd":project,"sessions":self.order.iter().filter_map(|id|{
-                let metadata=self.session_metadata(*id,cx);
-                if metadata.summary.cwd!=project || self.monos.as_ref().is_some_and(|m|m.read(cx).hidden_session(*id)) || self.orchestration_worker(*id){return None;}
-                let live=self.sessions.get(id).map(|v|v.read(cx));
-                Some(json!({"id":id,"sessionId":id,"title":metadata.summary.title,"harness":metadata.summary.provider,"model":live.and_then(|v|v.settings.model.clone()).or_else(||self.session_details.get(id).and_then(|m|m.model.clone())),"busy":metadata.busy,"hasDraft":live.is_some_and(|v|v.has_saved_draft() || !v.input.read(cx).content.is_empty()) || self.draft_sessions.contains(id),"archived":metadata.summary.archived}))
-            }).collect::<Vec<_>>()}),
-            ),
-            "models.list" => {
-                let profiles: Vec<_> = Kind::ALL
-                    .into_iter()
-                    .map(|kind| {
-                        let profile = if kind.id() == provider {
-                            inherited.account.clone()
-                        } else {
-                            crate::accounts::get(cx)
-                                .map(|center| center.read(cx).selected(kind, &project))
-                                .unwrap_or_default()
-                        };
-                        (kind, profile)
-                    })
-                    .collect();
+        let name = call.action.clone();
+        let result: Result<Value, String> = match act {
+            Action::SessionsList => Ok(self.app_sessions_list(&project, cx)),
+            Action::ModelsList => {
+                let profiles = app_calls::catalog_profiles(
+                    Some((&provider, &inherited.account)),
+                    &project,
+                    cx,
+                );
                 self.app_background(
                     call,
                     move |_| Ok((app::models_catalog(profiles)?, Effect::None)),
@@ -353,7 +311,7 @@ impl Shell {
                 );
                 return;
             }
-            "sessions.start" => {
+            Action::SessionsStart => {
                 let parsed = (|| {
                     let prompt = app::prompt(&input)?;
                     let kind = Kind::parse(input["harness"].as_str().unwrap_or(&provider))
@@ -376,54 +334,78 @@ impl Shell {
                 };
                 let caller = call.session;
                 let request = call.request_id.clone();
-                let fingerprint = app::fingerprint(&action, &input);
-                self.app_background(call,move|store| {
-                    let models=if input.get("model").is_some() || input.get("modelSettings").is_some() || input.get("effort").is_some() {
-                        monocode_core::catalog::models_for(kind,&settings.account)?
-                    }else{monocode_core::catalog::cached_models_for(kind,&settings.account).unwrap_or_default()};
-                    let mut settings=app::launch_settings(&input,&provider,settings,kind,&models)?;
-                    settings.revision=0;
-                    let title=app::optional_text(&input,"title",160)?.unwrap_or_else(||prompt.chars().take(160).collect());
-                    let mut store=locked(&store)?;
-                    let (mut summary,fresh)=store.create_app_session(caller,&request,&fingerprint,kind.id(),&project)?;
-                    if fresh {
-                        if let Err(error)=app::launch_checkout(&input,&project,summary.id,&mut settings) {let _=store.delete(summary.id);return Err(error);}
-                        store.title(summary.id,&title)?;summary.title=title;
-                        store.configure_agent(summary.id,kind.id(),&settings)?;
-                        store.save_started_link(summary.id,caller)?;
-                        store.prepare_app_prompt(summary.id,&request,&prompt)?;
-                        summary.has_messages=true;
-                    }
-                    let draft=input["draft"].as_bool().unwrap_or(false);let reveal=input["reveal"].as_bool().unwrap_or(false);
-                    let value=json!({"id":summary.id,"sessionId":summary.id,"cwd":project,"harness":kind.id(),"model":settings.model,"submitted":!draft,"draft":draft,"accepted":true});
-                    Ok((value,if fresh {Effect::Start(Box::new((summary,settings,draft,reveal,placement)))}else{Effect::None}))
-                },cx);
+                let fingerprint = app::ledger::fingerprint(&name, &input);
+                self.app_background(
+                    call,
+                    move |store| {
+                        let app::Started {
+                            summary,
+                            settings,
+                            fresh,
+                        } = store.app_start_session(app::Start {
+                            input: &input,
+                            prompt: &prompt,
+                            project: &project,
+                            kind,
+                            source_provider: &provider,
+                            settings,
+                            caller,
+                            request: &request,
+                            fingerprint: &fingerprint,
+                            link_caller: true,
+                        })?;
+                        let draft = input["draft"].as_bool().unwrap_or(false);
+                        let reveal = input["reveal"].as_bool().unwrap_or(false);
+                        let value = json!({
+                            "id": summary.id,
+                            "sessionId": summary.id,
+                            "cwd": project,
+                            "harness": kind.id(),
+                            "model": settings.model,
+                            "submitted": !draft,
+                            "draft": draft,
+                            "accepted": true,
+                        });
+                        let effect = if fresh {
+                            Effect::Start(Box::new((summary, settings, draft, reveal, placement)))
+                        } else {
+                            Effect::None
+                        };
+                        Ok((value, effect))
+                    },
+                    cx,
+                );
                 return;
             }
-            "sessions.read" => match self.app_target(&input, call.session, &project, false, cx) {
-                Ok(id) => {
-                    let busy = self.session_metadata(id, cx).busy;
-                    let draft = self
-                        .sessions
-                        .get(&id)
-                        .is_some_and(|v| v.read(cx).has_saved_draft())
-                        || self.draft_sessions.contains(&id);
-                    self.app_background(
-                        call,
-                        move |store| {
-                            Ok((
-                                locked(&store)?.app_conversation(id, &input, busy, draft)?,
-                                Effect::None,
-                            ))
-                        },
-                        cx,
-                    );
-                    return;
+            Action::SessionsRead => {
+                match self.app_target(&input, call.session, &project, false, cx) {
+                    Ok(id) => {
+                        let busy = self.session_metadata(id, cx).is_some_and(|m| m.busy);
+                        let draft = self
+                            .sessions
+                            .view(id)
+                            .is_some_and(|v| v.read(cx).has_saved_draft())
+                            || self.sessions.is_draft(id);
+                        self.app_background(
+                            call,
+                            move |store| {
+                                Ok((
+                                    locked(&store)?.app_conversation(id, &input, busy, draft)?,
+                                    Effect::None,
+                                ))
+                            },
+                            cx,
+                        );
+                        return;
+                    }
+                    Err(e) => Err(e),
                 }
-                Err(e) => Err(e),
-            },
-            "sessions.send" | "sessions.draft" | "sessions.stop" | "sessions.archive"
-            | "sessions.delete" => {
+            }
+            Action::SessionsSend
+            | Action::SessionsDraft
+            | Action::SessionsStop
+            | Action::SessionsArchive
+            | Action::SessionsDelete => {
                 match self
                     .app_target(&input, call.session, &project, true, cx)
                     .and_then(|id| {
@@ -433,7 +415,7 @@ impl Shell {
                     }) {
                     Err(e) => Err(e),
                     Ok((id, view)) => {
-                        if action == "sessions.delete" {
+                        if act == Action::SessionsDelete {
                             self.delete_session(id, window, cx);
                             if !self.deleting.contains(&id) {
                                 self.finish_app_call(
@@ -446,16 +428,13 @@ impl Shell {
                                 );
                                 return;
                             }
-                            let deleting = self.group_writes.take();
                             let store = self.store.clone();
-                            self.group_writes = Some(cx.spawn(async move |this, cx| {
-                                if let Some(deleting) = deleting {
-                                    deleting.await;
-                                }
+                            cx.spawn(async move |this, cx| {
+                                store.flush_writes().await;
                                 let result = cx
                                     .background_executor()
                                     .spawn(async move {
-                                        if locked(&store)?.sessions()?.iter().any(|s| s.id == id) {
+                                        if locked(&store)?.session(id)?.is_some() {
                                             Err("Could not delete session; its data was preserved"
                                                 .into())
                                         } else {
@@ -465,14 +444,15 @@ impl Shell {
                                     .await;
                                 let _ = this
                                     .update(cx, |this, cx| this.finish_app_call(call, result, cx));
-                            }));
+                            })
+                            .detach();
                             return;
-                        } else if action == "sessions.archive" {
+                        } else if act == Action::SessionsArchive {
                             view.update(cx, |v, cx| v.stop_app_session(cx));
                             self.app_background(
                                 call,
                                 move |store| {
-                                    locked(&store)?.set_archived(id, true)?;
+                                    store.remote().set_archived(id, true)?;
                                     Ok((
                                         json!({"sessionId":id,"archived":true}),
                                         Effect::Archive(id),
@@ -481,7 +461,7 @@ impl Shell {
                                 cx,
                             );
                             return;
-                        } else if action == "sessions.stop" {
+                        } else if act == Action::SessionsStop {
                             view.update(cx, |v, cx| v.stop_app_session(cx));
                             Ok(json!({"sessionId":id,"stopped":true}))
                         } else {
@@ -495,19 +475,21 @@ impl Shell {
                                     Err(e) => Err(e),
                                     Ok(prompt) => {
                                         view.update(cx, |v, cx| {
-                                            if action == "sessions.draft" {
+                                            if act == Action::SessionsDraft {
                                                 v.save_app_draft(prompt, cx)
                                             } else {
                                                 v.install_transfer(
-                                                    v.settings.clone(),
+                                                    v.settings().clone(),
                                                     Some(prompt),
                                                     cx,
                                                 )
                                             }
                                         });
-                                        Ok(
-                                            json!({"sessionId":id,"submitted":action=="sessions.send","saved":action=="sessions.draft"}),
-                                        )
+                                        Ok(json!({
+                                            "sessionId": id,
+                                            "submitted": act == Action::SessionsSend,
+                                            "saved": act == Action::SessionsDraft,
+                                        }))
                                     }
                                 }
                             }
@@ -515,7 +497,7 @@ impl Shell {
                     }
                 }
             }
-            "notes.list" | "notes.read" | "notes.write" => {
+            Action::NotesList | Action::NotesRead | Action::NotesWrite => {
                 let caller = call.session;
                 let request = call.request_id.clone();
                 self.app_background(
@@ -526,7 +508,7 @@ impl Shell {
                                 &*locked(&store)?,
                                 caller,
                                 &request,
-                                &action,
+                                &name,
                                 &input,
                                 &[project],
                             )?,
@@ -537,13 +519,24 @@ impl Shell {
                 );
                 return;
             }
-            "folders.list" => Ok(
-                json!({"cwd":project,"folders":self.groups.get(&project).cloned().unwrap_or_default().folders.iter().map(|f|json!({"id":f.id,"name":f.name,"sessionIds":f.session_ids})).collect::<Vec<_>>()}),
-            ),
-            "folders.move" => match self.app_target(&input, call.session, &project, false, cx) {
+            Action::FoldersList => {
+                let folders = self
+                    .groups
+                    .get(&project)
+                    .map(|groups| {
+                        groups
+                            .folders
+                            .iter()
+                            .map(|f| json!({"id": f.id, "name": f.name, "sessionIds": f.session_ids}))
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                Ok(json!({"cwd": project, "folders": folders}))
+            }
+            Action::FoldersMove => match self.app_target(&input, call.session, &project, false, cx)
+            {
                 Err(e) => Err(e),
                 Ok(id) => {
-                    let mut groups = self.groups.get(&project).cloned().unwrap_or_default();
                     let folder = app::optional_text(&input, "folderId", 256);
                     let name = app::optional_text(&input, "newFolderName", 100);
                     match folder.and_then(|f| name.map(|n| (f, n))) {
@@ -551,37 +544,70 @@ impl Shell {
                         Ok((folder, name)) => {
                             if folder.is_some() == name.is_some() {
                                 Err("Supply exactly one of folderId or newFolderName".into())
+                            } else if folder.as_ref().is_some_and(|folder| {
+                                self.groups
+                                    .get(&project)
+                                    .is_none_or(|groups| groups.folder(folder).is_none())
+                            }) {
+                                Err("Folder not found".into())
                             } else {
-                                let folder = if let Some(name) = name {
-                                    let folder = groups
-                                        .create_folder(&[id], monocode_core::mono::new_id())
-                                        .unwrap();
-                                    groups.rename_folder(&folder, &name);
-                                    folder
-                                } else {
-                                    folder.unwrap()
-                                };
-                                if groups.folder(&folder).is_none() {
-                                    Err("Folder not found".into())
-                                } else {
+                                let mut placed = None;
+                                let write = self.change_project_groups(&project, cx, |groups| {
+                                    let folder = match name {
+                                        Some(name) => {
+                                            let folder = groups
+                                                .create_folder(
+                                                    &[id],
+                                                    monocode_core::util::ids::new_id(),
+                                                )
+                                                .unwrap();
+                                            groups.rename_folder(&folder, &name);
+                                            folder
+                                        }
+                                        None => folder.unwrap(),
+                                    };
                                     groups.add_to_folder(&folder, id);
                                     let name = groups.folder(&folder).unwrap().name.clone();
-                                    self.app_background(call,move|store|{locked(&store)?.save_groups(&project,&groups)?;Ok((json!({"sessionId":id,"folderId":folder,"folderName":name}),Effect::Groups(project,groups)))},cx);
-                                    return;
-                                }
+                                    placed = Some(json!({
+                                        "sessionId": id,
+                                        "folderId": folder,
+                                        "folderName": name,
+                                    }));
+                                });
+                                self.invalidate_chrome(cx);
+                                cx.notify();
+                                cx.spawn(async move |this, cx| {
+                                    let result = write.await.map(|()| placed.unwrap());
+                                    let _ = this.update(cx, |this, cx| {
+                                        this.finish_app_call(call, result, cx)
+                                    });
+                                })
+                                .detach();
+                                return;
                             }
                         }
                     }
                 }
             },
-            "worktrees.list" | "worktrees.create" => {
+            Action::WorktreesList | Action::WorktreesCreate => {
                 self.app_background(
                     call,
                     move |_| {
                         let root = std::path::Path::new(&project);
-                        let value = if action == "worktrees.list" {
+                        let value = if act == Action::WorktreesList {
                             let snapshot = monocode_core::git::snapshot(root)?;
-                            json!({"worktrees":snapshot.worktrees.iter().map(worktree_json).collect::<Vec<_>>(),"branches":snapshot.branches.iter().map(|b|json!({"name":b.name,"remote":b.remote})).collect::<Vec<_>>()})
+                            json!({
+                                "worktrees": snapshot
+                                    .worktrees
+                                    .iter()
+                                    .map(worktree_json)
+                                    .collect::<Vec<_>>(),
+                                "branches": snapshot
+                                    .branches
+                                    .iter()
+                                    .map(|b| json!({"name": b.name, "remote": b.remote}))
+                                    .collect::<Vec<_>>(),
+                            })
                         } else {
                             let branch = app::text(&input, "branch", 400)?;
                             let base = app::optional_text(&input, "base", 400)?;
@@ -593,7 +619,7 @@ impl Shell {
                                 root,
                                 &branch,
                                 base.as_deref(),
-                                existing
+                                existing,
                             )?)
                         };
                         Ok((value, Effect::None))
@@ -607,24 +633,18 @@ impl Shell {
         self.finish_app_call(call, result, cx);
     }
 }
-fn mutating(action: &str) -> bool {
-    !matches!(
-        action,
-        "models.list"
-            | "sessions.list"
-            | "sessions.read"
-            | "folders.list"
-            | "notes.list"
-            | "notes.read"
-            | "worktrees.list"
-    )
-}
 fn worktree_json(tree: &monocode_core::git::Worktree) -> Value {
-    json!({"path":tree.path,"branch":tree.branch,"head":tree.head,"main":tree.main,"missing":tree.missing})
+    json!({
+        "path": tree.path,
+        "branch": tree.branch,
+        "head": tree.head,
+        "main": tree.main,
+        "missing": tree.missing,
+    })
 }
 fn session_id(input: &Value, key: &str, store: &Database) -> Result<i64, String> {
     match input.get(key) {
-        Some(Value::String(id)) => locked(store)?.resolve_session_id(id),
+        Some(Value::String(id)) => store.resolve_session_id_cached(id),
         Some(value) => value.as_i64().ok_or_else(|| format!("Provide {key}")),
         None => Err(format!("Provide {key}")),
     }

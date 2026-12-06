@@ -13,6 +13,7 @@ import {
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { promisify } from "node:util";
 import type { FileMtime, FsEntry, GitPr, ProjectFile } from "../src/platform/tauri/fs";
 import { hostWorktrees } from "./git-worktrees";
@@ -53,6 +54,7 @@ export const WORKSPACE_COMMANDS = [
   "git_diff_files",
   "git_diff_stats",
   "git_file_diff",
+  "git_diff_fingerprints",
   "git_stage_contents",
   "git_stage_file",
   "git_unstage_file",
@@ -87,6 +89,9 @@ export type WorkspaceCommand = (typeof WORKSPACE_COMMANDS)[number];
 const MAX_TEXT_FILE = 1024 * 1024;
 const MAX_PREVIEW_FILE = 10 * 1024 * 1024;
 const MAX_STAT_FILES = 64;
+// The desktop sends at most this many sides per request (FINGERPRINTS_PER_CALL
+// in crates/monocode-core/src/scm/review.rs).
+const MAX_FINGERPRINTS = 500;
 const ROOTS_TTL_MS = 5_000;
 
 const slashed = (path: string) => path.replace(/\\/g, "/");
@@ -154,6 +159,8 @@ export class WorkspaceCommands {
         }));
       case "git_file_diff":
         return this.gitFileDiff(input.cwd, input.relative, input.staged);
+      case "git_diff_fingerprints":
+        return this.gitDiffFingerprints(input.cwd, input.files);
       case "git_stage_contents":
         return this.gitAction(input.cwd, "stageContents", input.relative, undefined, input.contents);
       case "git_stage_file":
@@ -472,6 +479,24 @@ export class WorkspaceCommands {
 
   private async gitFileDiff(cwd: unknown, relative: unknown, staged: unknown) {
     return hostFileDiff(await this.gitRoot(cwd), relative, staged === true);
+  }
+
+  /** One fingerprint per requested side, of the same bounded diff
+   * `git_file_diff` returns for it, from one status read. */
+  private async gitDiffFingerprints(cwd: unknown, files: unknown): Promise<string[]> {
+    if (!Array.isArray(files) || files.length > MAX_FINGERPRINTS)
+      throw new Error("Too many files");
+    const root = await this.gitRoot(cwd);
+    const index = await hostGitIndex(root);
+    const fingerprints: string[] = [];
+    // One side at a time bounds memory to one file's contents.
+    for (const file of files) {
+      if (!file || typeof file !== "object") throw new Error("Invalid file");
+      const { relative, staged } = file as Record<string, unknown>;
+      const diff = await hostFileDiff(root, relative, staged === true, index);
+      fingerprints.push(createHash("sha256").update(JSON.stringify(diff)).digest("hex"));
+    }
+    return fingerprints;
   }
 
   private async gitAction(

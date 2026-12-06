@@ -1,8 +1,26 @@
-//! FloatingMonoChat.tsx: the menu bar's chat panel. It floats over other
-//! apps without activating MonoCode, and its rail moves between Monos without
-//! touching the workspace window's selection.
-use super::*;
-use gpui::{Bounds, WindowBounds, WindowKind, WindowOptions, point, size};
+//! The menu bar's Mono chat panel. It floats over other apps without activating
+//! MonoCode, and its rail moves between Monos without touching the workspace
+//! window's selection.
+use super::{MonoStatus, Monos, avatar};
+use crate::{
+    theme::*,
+    ui::{icon, icon_button_hover},
+};
+use gpui::{
+    AnyElement, App, Bounds, Context, Entity, Focusable, MouseButton, Role, SharedString,
+    Subscription, Window, WindowBounds, WindowKind, WindowOptions, div, point, prelude::*, px,
+    size,
+};
+use monocode_core::mono::Mono;
+use std::collections::HashMap;
+
+#[derive(Default)]
+pub(super) struct State {
+    pub(super) windows: Vec<gpui::AnyWindowHandle>,
+    /// Times a panel told the shell which chats it keeps visible.
+    #[cfg(test)]
+    pub(super) shell_syncs: usize,
+}
 /// A 384pt conversation plus the 56pt Mono rail beside it.
 const WIDTH: f32 = 440.;
 const HEIGHT: f32 = 560.;
@@ -14,15 +32,20 @@ struct Floating {
     shown: bool,
     /// The Mono whose composer last received focus here.
     focused: Option<String>,
+    /// The panel, Mono and chat session the shell was last told about.
+    synced: Option<(bool, String, Option<i64>)>,
     _observe: Subscription,
 }
 fn hide(window: &mut Window) {
-    #[cfg(all(target_os = "macos", not(test)))]
-    crate::traffic_lights::hide(window);
-    #[cfg(any(not(target_os = "macos"), test))]
-    window.remove_window();
+    #[cfg(target_os = "macos")]
+    let hidden = crate::appkit::hide(window);
+    #[cfg(not(target_os = "macos"))]
+    let hidden = false;
+    if !hidden {
+        window.remove_window();
+    }
 }
-/// Blank chrome moves the panel, as `data-tauri-drag-region` does.
+/// Blank chrome moves the panel.
 fn drag(window: &mut Window) {
     #[cfg(target_os = "macos")]
     window.start_window_move();
@@ -39,23 +62,34 @@ fn header_button(
         .size(px(28.))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
 }
-fn status_label(state: &str) -> &'static str {
-    match state {
-        "working" => "Working",
-        "needs-you" => "Needs you",
-        _ => "Idle",
-    }
-}
-/// MonoStatusDot and MonoStatus's dot: accent when it needs you, the Mono's
-/// color while it works, grey at rest.
-fn status_fill(state: &str, color: u32) -> gpui::Hsla {
-    match state {
-        "working" => rgb(color).into(),
-        "needs-you" => accent_color(),
-        _ => content(0.3),
-    }
-}
 impl Floating {
+    /// The shell snapshots all floating selections together with its own
+    /// visible panes, so it hears when this panel's selection changes.
+    fn sync_shell(&mut self, cx: &mut Context<Self>) {
+        let owner = self.owner.read(cx);
+        let now = (
+            self.shown,
+            self.selected.clone(),
+            owner
+                .roster
+                .chats
+                .get(&self.selected)
+                .map(|chat| chat.read(cx).summary().id),
+        );
+        if self.synced.as_ref() == Some(&now) {
+            return;
+        }
+        self.synced = Some(now);
+        let manager = self.owner.clone();
+        // Defer until this root releases its render lease.
+        let app: &mut App = cx;
+        app.defer(move |cx| {
+            #[cfg(test)]
+            manager.update(cx, |manager, _| manager.floating.shell_syncs += 1);
+            let shell = manager.read(cx).owner.clone();
+            let _ = shell.update(cx, |shell, cx| shell.keep_visible_idle_agents(cx));
+        });
+    }
     fn select(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         self.selected = id.clone();
         self.focused = None;
@@ -71,8 +105,8 @@ impl Floating {
         if self.focused.as_deref() == Some(&self.selected) {
             return;
         }
-        if let Some(chat) = self.owner.read(cx).chats.get(&self.selected) {
-            window.focus(&chat.read(cx).input.focus_handle(cx), cx);
+        if let Some(chat) = self.owner.read(cx).roster.chats.get(&self.selected) {
+            window.focus(&chat.read(cx).input().focus_handle(cx), cx);
             self.focused = Some(self.selected.clone());
         }
     }
@@ -82,17 +116,15 @@ impl Floating {
         hide(window);
         self.owner.update(cx, |_, cx| cx.notify());
     }
-    fn rail(&self, roster: Vec<Mono>, cx: &mut Context<Self>) -> impl IntoElement {
+    fn rail(&self, roster: &[Mono], cx: &Context<Self>) -> impl IntoElement {
         let owner = self.owner.read(cx);
-        let states: HashMap<String, String> = roster
+        let states: HashMap<&str, MonoStatus> = roster
             .iter()
             .map(|m| {
-                let state = owner
-                    .chats
-                    .get(&m.id)
-                    .map(|c| c.read(cx).mono_status().to_owned())
-                    .unwrap_or_else(|| "idle".into());
-                (m.id.clone(), state)
+                (
+                    m.id.as_str(),
+                    MonoStatus::of(owner.roster.chats.get(&m.id), cx),
+                )
             })
             .collect();
         div()
@@ -111,10 +143,10 @@ impl Floating {
             .items_center()
             .gap(px(6.))
             .on_mouse_down(MouseButton::Left, |_, window, _| drag(window))
-            .children(roster.into_iter().map(|mono| {
+            .children(roster.iter().map(|mono| {
                 let id = mono.id.clone();
                 let selected = id == self.selected;
-                let state = states[&id].clone();
+                let state = states[id.as_str()];
                 div()
                     .id(SharedString::from(format!("floating-mono-{id}")))
                     .group("floating-mono-row")
@@ -171,7 +203,7 @@ impl Floating {
                             .rounded_full()
                             .border_1()
                             .border_color(shell_fill())
-                            .bg(status_fill(&state, mono.color)),
+                            .bg(state.fill(mono.color)),
                     )
             }))
             .child(
@@ -198,8 +230,8 @@ impl Floating {
                             .group_hover("floating-new-mono", |s| s.text_color(content(1.))),
                     )
                     .on_click(cx.listener(|this, _, window, cx| {
-                        // Shown here in place of the chat that asked, as in
-                        // Tauri; the workspace keeps its own selection.
+                        // Shown here in place of the chat that asked; the
+                        // workspace keeps its own selection.
                         let id = this.owner.update(cx, |owner, cx| {
                             let projects = owner
                                 .roster
@@ -215,9 +247,9 @@ impl Floating {
     fn header(
         &self,
         mono: &Mono,
-        state: &str,
+        state: MonoStatus,
         busy: bool,
-        cx: &mut Context<Self>,
+        cx: &Context<Self>,
     ) -> impl IntoElement {
         div()
             .flex_shrink_0()
@@ -232,9 +264,9 @@ impl Floating {
             .child(avatar::avatar(
                 &mono.mascot,
                 mono.color,
-                state,
+                state.id(),
                 28.,
-                state == "idle",
+                state == MonoStatus::Idle,
             ))
             .child(
                 div()
@@ -265,9 +297,9 @@ impl Floating {
                                     .size(px(8.))
                                     .flex_shrink_0()
                                     .rounded_full()
-                                    .bg(status_fill(state, mono.color)),
+                                    .bg(state.fill(mono.color)),
                             )
-                            .child(status_label(state)),
+                            .child(state.label()),
                     ),
             )
             .when(busy, |d| {
@@ -282,8 +314,8 @@ impl Floating {
                         let id = this.selected.clone();
                         let owner = this.owner.clone();
                         let parent = owner.read(cx).parent_window;
-                        // As Tauri's reveal: the workspace takes the chat over,
-                        // so this panel steps aside.
+                        // The workspace takes the chat over, so this panel
+                        // steps aside.
                         this.close(window, cx);
                         let app: &mut App = cx;
                         app.defer(move |cx| {
@@ -304,34 +336,36 @@ impl Floating {
             )
     }
     fn stop(&mut self, cx: &mut Context<Self>) {
-        if let Some(chat) = self.owner.read(cx).chats.get(&self.selected).cloned() {
+        if let Some(chat) = self
+            .owner
+            .read(cx)
+            .roster
+            .chats
+            .get(&self.selected)
+            .cloned()
+        {
             chat.update(cx, |v, cx| v.stop_if_busy(cx));
         }
     }
 }
 impl gpui::Render for Floating {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let shell = self.owner.read(cx).owner.clone();
-        // Defer until this root releases its render lease; the shell snapshots
-        // all floating selections together with its own visible panes.
-        let app: &mut App = cx;
-        app.defer(move |cx| {
-            let _ = shell.update(cx, |shell, cx| shell.keep_visible_idle_agents(cx));
-        });
         if self.focused.as_deref() != Some(&self.selected)
-            && self.owner.read(cx).chats.contains_key(&self.selected)
+            && self
+                .owner
+                .read(cx)
+                .roster
+                .chats
+                .contains_key(&self.selected)
         {
             cx.defer_in(window, |this, window, cx| this.focus_chat(window, cx));
         }
         let owner = self.owner.read(cx);
-        let chat = owner.chats.get(&self.selected).cloned();
-        let roster = owner.roster.monos.clone();
-        let mono = owner.roster.get(&self.selected).cloned();
+        let chat = owner.roster.chats.get(&self.selected).cloned();
+        let mono = owner.roster.get(&self.selected);
         let failure = owner.error.clone();
-        let (state, busy) = chat.as_ref().map_or(("idle".to_owned(), false), |c| {
-            let c = c.read(cx);
-            (c.mono_status().to_owned(), c.busy)
-        });
+        let state = MonoStatus::of(chat.as_ref(), cx);
+        let busy = chat.as_ref().is_some_and(|c| c.read(cx).is_busy());
         let light = is_light();
         div()
             .id("floating-mono")
@@ -351,7 +385,7 @@ impl gpui::Render for Floating {
                     .size_full()
                     .bg(black(if light { 0.05 } else { 0.28 }))
                     .flex()
-                    .child(self.rail(roster, cx))
+                    .child(self.rail(&owner.roster.data.monos, cx))
                     .child(
                         div()
                             .flex_1()
@@ -363,9 +397,7 @@ impl gpui::Render for Floating {
                             .rounded(px(10.))
                             .overflow_hidden()
                             .bg(floating_fill())
-                            .when_some(mono.clone(), |d, mono| {
-                                d.child(self.header(&mono, &state, busy, cx))
-                            })
+                            .when_some(mono, |d, mono| d.child(self.header(mono, state, busy, cx)))
                             .map(|d| match (chat, mono) {
                                 (Some(chat), Some(_)) => {
                                     d.child(div().flex_1().min_h_0().child(chat))
@@ -409,15 +441,15 @@ impl Monos {
         let mut ids = self
             .chat()
             .into_iter()
-            .map(|chat| chat.read(cx).summary.id)
+            .map(|chat| chat.read(cx).summary().id)
             .collect::<Vec<_>>();
-        for window in &self.floating {
+        for window in &self.floating.windows {
             if let Some(window) = window.downcast::<Floating>()
                 && let Ok(view) = window.read(cx)
                 && view.shown
-                && let Some(chat) = self.chats.get(&view.selected)
+                && let Some(chat) = self.roster.chats.get(&view.selected)
             {
-                ids.push(chat.read(cx).summary.id);
+                ids.push(chat.read(cx).summary().id);
             }
         }
         ids
@@ -426,7 +458,7 @@ impl Monos {
     /// one viewport, so drawing it in two windows at once makes both relayout
     /// against each other every frame.
     pub(super) fn floating_shows(&self, id: &str, cx: &App) -> bool {
-        self.floating.iter().any(|window| {
+        self.floating.windows.iter().any(|window| {
             window
                 .downcast::<Floating>()
                 .and_then(|w| w.read(cx).ok())
@@ -454,23 +486,18 @@ impl Monos {
                     .child(format!("{} is open in a floating chat.", mono.label())),
             )
             .child(
-                crate::settings::widgets::secondary_button(
-                    "floating-show-here",
-                    "Show here",
-                    false,
-                    false,
-                )
-                .child("Show here")
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.hide_floating(&id, cx);
-                    this.focus_active(window, cx);
-                })),
+                crate::ui::secondary_button("floating-show-here", "Show here", false, false)
+                    .child("Show here")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.hide_floating(&id, cx);
+                        this.focus_active(window, cx);
+                    })),
             )
             .into_any_element()
     }
     /// Hide every panel showing this Mono, so the workspace can draw it.
     pub(super) fn hide_floating(&mut self, id: &str, cx: &mut Context<Self>) {
-        for window in self.floating.clone() {
+        for window in self.floating.windows.clone() {
             if let Some(window) = window.downcast::<Floating>() {
                 let _ = window.update(cx, |view, window, _| {
                     if view.shown && view.selected == id {
@@ -483,14 +510,14 @@ impl Monos {
         }
         cx.notify();
     }
-    /// Tauri's floating `create`: add a Mono without opening it in the
-    /// workspace, so the panel that asked can show it.
+    /// Adds a Mono without opening it in the workspace, so the panel that asked
+    /// can show it.
     pub(super) fn create_floating(
         &mut self,
         projects: Vec<String>,
         cx: &mut Context<Self>,
     ) -> String {
-        let id = self.roster.create(projects).id.clone();
+        let id = self.roster.data.create(projects).id.clone();
         self.save(cx);
         self.ensure_chat(&id, cx);
         self.changed(cx);
@@ -504,7 +531,7 @@ impl Monos {
         // Bring back the panel already on this Mono, else reuse a hidden one.
         let mut hidden = None;
         let mut shown = 0;
-        for existing in &self.floating {
+        for existing in &self.floating.windows {
             let Some(existing) = existing.downcast::<Floating>() else {
                 continue;
             };
@@ -531,6 +558,7 @@ impl Monos {
                         view.select(id, window, cx);
                     }
                     view.focused = None;
+                    view.sync_shell(cx);
                     view.focus_chat(window, cx);
                     // Key without activating: a panel never raises the app.
                     window.activate_window();
@@ -546,7 +574,7 @@ impl Monos {
             Some(display) => {
                 let area = display.visible_bounds();
                 let height = px(HEIGHT).min(area.size.height - px(2. * MARGIN));
-                // Each further panel steps down and left, as Tauri's do.
+                // Each further panel steps down and left.
                 let offset = px((shown % 8) as f32 * 28.);
                 Bounds {
                     origin: point(
@@ -575,24 +603,28 @@ impl Monos {
         app.defer(move |cx| {
             let window_owner = owner.clone();
             let result = cx.open_window(options, |window, cx| {
-                #[cfg(all(target_os = "macos", not(test)))]
-                crate::traffic_lights::floating_panel(window, true);
-                #[cfg(any(not(target_os = "macos"), test))]
+                #[cfg(target_os = "macos")]
+                crate::appkit::floating_panel(window, true);
+                #[cfg(not(target_os = "macos"))]
                 let _ = window;
                 cx.new(|cx| {
-                    let observation = cx.observe(&window_owner, |_, _, cx| cx.notify());
+                    let observation = cx.observe(&window_owner, |this: &mut Floating, _, cx| {
+                        this.sync_shell(cx);
+                        cx.notify();
+                    });
                     Floating {
                         owner: window_owner,
                         selected: id,
                         shown: true,
                         focused: None,
+                        synced: None,
                         _observe: observation,
                     }
                 })
             });
             owner.update(cx, |owner, cx| {
                 match result {
-                    Ok(handle) => owner.floating.push(handle.into()),
+                    Ok(handle) => owner.floating.windows.push(handle.into()),
                     Err(e) => owner.error = Some(e.to_string()),
                 }
                 cx.notify();
@@ -610,14 +642,14 @@ impl Monos {
         });
     }
     pub(crate) fn move_rail_drag(&mut self, event: &gpui::MouseMoveEvent, cx: &mut Context<Self>) {
-        if let Some((_, start, over)) = &mut self.drag {
+        if let Some((_, start, over)) = &mut self.surfaces.rail.drag {
             if event.pressed_button != Some(MouseButton::Left) {
                 self.finish_reorder(cx);
                 return;
             }
             if (event.position - *start).magnitude() > 5. {
-                self.skip_click = true;
-                *over = self.rail_bounds.iter().find_map(|(id, s)| {
+                self.surfaces.rail.skip_click = true;
+                *over = self.surfaces.rail.bounds.iter().find_map(|(id, s)| {
                     s.get()
                         .filter(|b| b.contains(&event.position))
                         .map(|_| id.clone())

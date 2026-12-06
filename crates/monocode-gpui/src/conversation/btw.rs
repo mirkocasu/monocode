@@ -1,23 +1,45 @@
-//! BtwSheet.tsx's isolated side threads. Their transcript and cancellation never
-//! share the parent provider session, turn queue, or main transcript rows.
-use super::*;
-use crate::transcript::burst::{self as fx, Bubble, Halo};
+//! Isolated /btw side threads. Their transcript and cancellation never share
+//! the parent provider session, turn queue, or main transcript rows.
+use super::{Conversation, ResponseRequest, composer_surface, pill_label, save_note, tool_pill};
+use crate::{
+    input,
+    motion::{
+        burst::{self as fx, Bubble, Halo},
+        lerp,
+    },
+    pickers::effort_name,
+    popover::{Anchor, Menu, MenuAction, MenuEvent, MenuItem, MenuStyle, Side, menu_popover},
+    store::{Database, locked},
+    theme::{composer_border, composer_fill, composer_shadow, content},
+    transcript::TranscriptView,
+    ui::{AnchorSlot, icon, provider_icon},
+};
 use gpui::{
-    AnyElement, App, Bounds, Corners, Hsla, Pixels, Point, Render, Window, point, rgb, size,
+    AnyElement, App, Bounds, Context, Corners, Entity, Focusable, Hsla, MouseButton, Pixels, Point,
+    Render, Role, SharedString, StyleRefinement, Subscription, Window, canvas, div, point,
+    prelude::*, px, rgb, size,
 };
 use monocode_core::{
-    provider::{self, Event, Request},
-    transcript::{Row, Transcript},
+    agent::{AccessMode, Settings, TurnRequest},
+    catalog::{self, Model},
+    provider::{self, Event, Kind, Request},
+    transcript::{Role as RowRole, Row, Transcript},
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Instant,
+};
 
 const SNAPSHOT_CHARS: usize = 64_000;
-/// BtwSheet's `max-w-4xl`.
 const SHEET_WIDTH: f32 = 896.;
 /// The composer box radius the morph starts and ends on.
 const BOX_RADIUS: f32 = 12.;
-/// `--radius-lg`, the sheet's resting top corners.
+/// The sheet's resting top corners.
 const SHEET_RADIUS: f32 = 8.;
 const OPEN_MS: f32 = 360.;
 const CLOSE_MS: f32 = 260.;
@@ -26,9 +48,11 @@ const CLOSE_EASE: fx::Ease = (0.4, 0., 0.2, 1.);
 const BURST_MS: f32 = 1900.;
 const MODEL_NOTE: &str = "Answer side questions with another model.";
 const BLOCK_CHARS: usize = 8_000;
+const ANSWER_BYTES: usize = 256 * 1024;
+const TRUNCATED_NOTE: &str = "\n\n*Answer truncated at 256 KB.*";
 
-fn supported(kind: Kind) -> bool {
-    !matches!(kind, Kind::Fx | Kind::Hermes | Kind::Antigravity)
+pub(crate) fn supported(kind: Kind) -> bool {
+    kind.facts().side_threads
 }
 fn bounded(text: &str, chars: usize) -> String {
     text.chars().take(chars).collect()
@@ -40,10 +64,7 @@ fn snapshot(rows: &[Row]) -> String {
     while end > 0 && remaining > 0 {
         let start = rows[..end].iter().rposition(|row| row.first).unwrap_or(0);
         let role = &rows[start].role;
-        if matches!(
-            role.as_str(),
-            "user" | "assistant" | "tool" | "tasks" | "plan" | "image"
-        ) {
+        if matches!(role, RowRole::User | RowRole::Assistant | RowRole::Tool) {
             let prefix = format!("{role}: ");
             let limit = BLOCK_CHARS.min(remaining);
             let text: String = prefix
@@ -60,6 +81,58 @@ fn snapshot(rows: &[Row]) -> String {
     result.join("\n\n")
 }
 
+pub(super) struct Slot {
+    sheet: Option<Entity<Btw>>,
+    /// The composer box the /btw sheet morphs out of, and how visible the
+    /// composer is under the sheet.
+    home: (AnchorSlot, f32),
+    _observer: Option<Subscription>,
+}
+impl Default for Slot {
+    fn default() -> Self {
+        Self {
+            sheet: None,
+            home: (AnchorSlot::default(), 1.),
+            _observer: None,
+        }
+    }
+}
+impl Slot {
+    pub(super) fn sheet(&self) -> Option<&Entity<Btw>> {
+        self.sheet.as_ref()
+    }
+    pub(super) fn home_probe(&self) -> impl IntoElement {
+        self.home.0.probe()
+    }
+    pub(super) fn home_opacity(&self) -> f32 {
+        self.home.1
+    }
+    pub(super) fn is_active(&self, cx: &gpui::App) -> bool {
+        self.sheet
+            .as_ref()
+            .is_some_and(|sheet| sheet.read(cx).is_open() || sheet.read(cx).is_running())
+    }
+    pub(super) fn dismiss(&self, window: &mut Window, cx: &mut App) -> bool {
+        self.sheet
+            .as_ref()
+            .cloned()
+            .is_some_and(|btw| btw.update(cx, |btw, cx| btw.dismiss(window, cx)))
+    }
+    pub(super) fn release(&mut self) {
+        self.sheet = None;
+        self._observer = None;
+        self.home.1 = 1.;
+    }
+    #[cfg(test)]
+    pub(super) fn is_loaded_for_test(&self) -> bool {
+        self.sheet.is_some()
+    }
+    #[cfg(test)]
+    pub(super) fn set_sheet_for_test(&mut self, sheet: Entity<Btw>) {
+        self.sheet = Some(sheet);
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Target {
     source_turn: usize,
@@ -68,6 +141,7 @@ pub(super) struct Target {
     model: Option<String>,
     cwd: String,
     settings: Settings,
+    environment: std::collections::HashMap<String, String>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Thread {
@@ -96,11 +170,16 @@ struct Thread {
 #[derive(Default, Serialize, Deserialize)]
 struct Saved {
     revision: u64,
-    threads: Vec<Thread>,
+    threads: Vec<Arc<Thread>>,
 }
 enum Stream {
     Text(String),
     Finished(Result<(), String>),
+}
+/// One answer's stream: the thread's size so far and whether it was cut.
+struct Progress {
+    bytes: usize,
+    truncated: bool,
 }
 pub(super) struct Btw {
     session: i64,
@@ -109,8 +188,11 @@ pub(super) struct Btw {
     input: Entity<input::Input>,
     transcript: Entity<TranscriptView>,
     target: Target,
-    threads: Vec<Thread>,
+    /// Shared with the save in flight, so a save keeps no copy of a thread
+    /// that has not changed since.
+    threads: Vec<Arc<Thread>>,
     active: Option<String>,
+    displayed: Option<String>,
     open: bool,
     /// Still on screen: open, or folding back into the composer.
     rendered: bool,
@@ -154,13 +236,19 @@ impl Btw {
         target: Target,
         cx: &mut Context<Self>,
     ) -> Self {
-        let input = cx.new(input::Input::side_question);
+        // `rows={1}`: the side composer has no workspace bar under it.
+        let input = cx.new(|cx| {
+            input::Input::new(cx)
+                .label("By-the-way question")
+                .placeholder("Ask a side question…")
+                .rows(input::LINE_HEIGHT, input::MAX_HEIGHT)
+        });
         let submit = cx.subscribe(&input, |this, _, _: &input::Submitted, cx| {
             this.submit(cx);
         });
         let changed = cx.observe(&input, |this, input, cx| {
             if let Some(thread) = this.active_mut() {
-                thread.draft = input.read(cx).content.to_string();
+                thread.draft = input.read(cx).text().to_string();
             }
         });
         let transcript = cx.new(|_| {
@@ -171,7 +259,9 @@ impl Btw {
         let load_store = store.clone();
         let work = cx.background_executor().spawn(async move {
             let store = locked(&load_store)?;
-            if let Some(value) = store.setting(&format!("btw:{session}"))? {
+            if let Some(value) =
+                store.setting(&monocode_core::store::keys::side_questions(session))?
+            {
                 return serde_json::from_str::<Saved>(&value)
                     .map(Some)
                     .map_err(|error| format!("Could not restore side questions: {error}"));
@@ -183,20 +273,14 @@ impl Btw {
                 .into_iter()
                 .map(|thread| {
                     let kind = Kind::from_id(&thread.provider);
-                    let account = monocode_core::accounts::Profile {
-                        id: accounts.selected(kind, &thread.cwd),
-                        root: root.clone(),
-                    };
-                    let effort = [
-                        "effort",
-                        "reasoning",
-                        "reasoningEffort",
-                        "reasoning_effort",
-                        "variant",
-                    ]
-                    .into_iter()
-                    .find_map(|key| thread.model_settings.get(key).cloned());
-                    Thread {
+                    let account = monocode_core::accounts::Profile::at(
+                        &accounts.selected(kind, &thread.cwd),
+                        root.as_deref(),
+                    );
+                    let effort = monocode_core::agent::control::EFFORT_KEYS
+                        .into_iter()
+                        .find_map(|key| thread.model_settings.get(key).cloned());
+                    Arc::new(Thread {
                         id: thread.id,
                         source_turn: thread.source_turn,
                         snapshot: thread.snapshot,
@@ -217,7 +301,7 @@ impl Btw {
                         .into(),
                         error: thread.error,
                         desktop: Some(thread.original),
-                    }
+                    })
                 })
                 .collect();
             Ok(Some(Saved {
@@ -233,10 +317,11 @@ impl Btw {
                     Ok(Some(mut saved)) => {
                         this.revision = this.revision.max(saved.revision);
                         for thread in &mut saved.threads {
+                            let thread = Arc::make_mut(thread);
                             if thread.cwd.is_empty() {
                                 thread.cwd = this.target.cwd.clone();
                             }
-                            thread.environment = this.target.settings.environment.clone();
+                            thread.environment = this.target.environment.clone();
                             if thread.status == "running" {
                                 thread.status = "stopped".into();
                             }
@@ -248,7 +333,7 @@ impl Btw {
                     Err(error) => this.error = Some(error),
                 }
                 if let Some(text) = this.pending_submit.take()
-                    && this.input.read(cx).content == text
+                    && *this.input.read(cx).text() == text
                 {
                     this.submit(cx);
                 }
@@ -265,6 +350,7 @@ impl Btw {
             target,
             threads: Vec::new(),
             active: None,
+            displayed: None,
             open: false,
             rendered: false,
             morph: None,
@@ -398,10 +484,7 @@ impl Btw {
             || self.body_moving(now)
             || before != (self.rendered, self.morph.is_some())
         {
-            let view = cx.entity().downgrade();
-            window.on_next_frame(move |_, cx| {
-                let _ = view.update(cx, |_, cx| cx.notify());
-            });
+            crate::frame::after_paint(&cx.entity().downgrade(), window, |_, cx| cx.notify());
         }
     }
     fn body_moving(&self, now: Instant) -> bool {
@@ -430,11 +513,13 @@ impl Btw {
         self.threads
             .iter()
             .find(|thread| Some(&thread.id) == self.active.as_ref())
+            .map(|thread| &**thread)
     }
     fn active_mut(&mut self) -> Option<&mut Thread> {
         self.threads
             .iter_mut()
             .find(|thread| Some(&thread.id) == self.active.as_ref())
+            .map(Arc::make_mut)
     }
     pub(super) fn open_with(
         &mut self,
@@ -468,7 +553,7 @@ impl Btw {
                 }
                 self.parent_input.update(cx, |input, cx| {
                     input.set_text(
-                        monocode_core::composer::append_selection_quote(&input.content, text),
+                        monocode_core::composer::append_selection_quote(input.text(), text),
                         cx,
                     )
                 });
@@ -479,37 +564,24 @@ impl Btw {
                 text,
                 selection,
             } => {
-                let turn = *turn;
-                let note = monocode_core::response::Note {
-                    id: std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_nanos() as u64,
-                    title: if *selection {
-                        monocode_core::notes::title(text)
-                    } else {
-                        "Side question".into()
-                    },
-                    body: text.clone(),
-                    tags: Vec::new(),
-                    source_session: self.session,
-                    source_cwd: self
-                        .active()
-                        .map(|thread| thread.cwd.clone())
-                        .unwrap_or_else(|| self.target.cwd.clone()),
+                let title = if *selection {
+                    monocode_core::notes::title(text)
+                } else {
+                    "Side question".into()
                 };
-                let store = self.store.clone();
-                let work = cx
-                    .background_executor()
-                    .spawn(async move { locked(&store)?.save_note(&note) });
-                cx.spawn(async move |this, cx| {
-                    let result = work.await;
-                    let _ = this.update(cx, |this, cx| {
-                        this.transcript
-                            .update(cx, |view, cx| view.note_result(turn, result, cx))
-                    });
-                })
-                .detach();
+                let cwd = self
+                    .active()
+                    .map(|thread| thread.cwd.clone())
+                    .unwrap_or_else(|| self.target.cwd.clone());
+                save_note(
+                    &self.store,
+                    &self.transcript,
+                    *turn,
+                    title,
+                    text,
+                    (self.session, cwd),
+                    cx,
+                );
             }
             _ => {}
         }
@@ -520,6 +592,7 @@ impl Btw {
         self.threads.retain(|thread| !thread.rows.is_empty());
         if self.active().is_none() {
             self.active = self.threads.last().map(|thread| thread.id.clone());
+            self.refresh(cx);
         }
         self.save(cx);
         window.focus(&self.parent_input.focus_handle(cx), cx);
@@ -533,7 +606,7 @@ impl Btw {
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         );
-        self.threads.push(Thread {
+        self.threads.push(Arc::new(Thread {
             id: id.clone(),
             source_turn: self.target.source_turn,
             snapshot: self.target.snapshot.clone(),
@@ -543,13 +616,13 @@ impl Btw {
             account: self.target.settings.account.clone(),
             effort: self.target.settings.effort.clone(),
             model_settings: self.target.settings.model_settings.clone(),
-            environment: self.target.settings.environment.clone(),
+            environment: self.target.environment.clone(),
             rows: Vec::new(),
             draft: String::new(),
             status: "draft".into(),
             error: None,
             desktop: None,
-        });
+        }));
         self.select(&id, cx);
     }
     fn select(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -565,6 +638,13 @@ impl Btw {
     }
     fn refresh(&mut self, cx: &mut Context<Self>) {
         let Some(thread) = self.active() else {
+            self.displayed = None;
+            self.transcript.update(cx, |view, cx| {
+                if !view.source_rows().is_empty() {
+                    view.replace_history(Vec::new(), cx);
+                }
+                view.streaming(false, cx);
+            });
             cx.notify();
             return;
         };
@@ -572,11 +652,36 @@ impl Btw {
         let streaming = thread.status == "running";
         let provider = thread.provider.clone();
         let model = crate::pickers::model_name(Kind::from_id(&provider), thread.model.as_deref());
+        let switched = self.displayed.as_deref() != Some(thread.id.as_str());
+        self.displayed = Some(thread.id.clone());
         self.transcript.update(cx, |view, cx| {
             view.identity(&provider, &model);
-            view.patch(0, rows, cx);
+            if switched || rows.is_empty() || rows.len() < view.source_rows().len() {
+                view.replace_history(rows, cx);
+            } else {
+                view.patch(0, rows, cx);
+            }
             view.streaming(streaming, cx);
         });
+        cx.notify();
+    }
+    /// A streamed chunk only grows the answer's tail, so only the rows from
+    /// `start` on are laid out again.
+    fn refresh_from(&mut self, id: &str, start: usize, cx: &mut Context<Self>) {
+        if self.active.as_deref() != Some(id) {
+            return;
+        }
+        if self.displayed.as_deref() != Some(id)
+            || start > self.transcript.read(cx).source_rows().len()
+        {
+            self.refresh(cx);
+            return;
+        }
+        if let Some(thread) = self.active() {
+            let rows = thread.rows[start..].to_vec();
+            self.transcript
+                .update(cx, |view, cx| view.patch(start, rows, cx));
+        }
         cx.notify();
     }
     fn save(&mut self, cx: &mut Context<Self>) {
@@ -588,20 +693,14 @@ impl Btw {
             .saturating_add(1)
             .max(monocode_core::time::now_ms());
         let revision = self.revision;
-        let value = match serde_json::to_string(&Saved {
+        let saved = Saved {
             revision,
             threads: self.threads.clone(),
-        }) {
-            Ok(value) => value,
-            Err(error) => {
-                self.error = Some(error.to_string());
-                cx.notify();
-                return;
-            }
         };
         let store = self.store.clone();
-        let key = format!("btw:{}", self.session);
+        let key = monocode_core::store::keys::side_questions(self.session);
         let work = cx.background_executor().spawn(async move {
+            let value = serde_json::to_string(&saved).map_err(|error| error.to_string())?;
             let store = locked(&store)?;
             let existing = store
                 .setting(&key)?
@@ -626,7 +725,7 @@ impl Btw {
         let messages = thread
             .rows
             .iter()
-            .filter(|row| matches!(row.role.as_str(), "user" | "assistant"))
+            .filter(|row| matches!(row.role, RowRole::User | RowRole::Assistant))
             .map(|row| format!("{}: {}", row.role, row.text))
             .collect::<Vec<_>>()
             .join("\n\n");
@@ -652,7 +751,7 @@ impl Btw {
         {
             return false;
         }
-        let text = self.input.read(cx).content.trim().to_owned();
+        let text = self.input.read(cx).text().trim().to_owned();
         if text.is_empty() {
             return false;
         }
@@ -662,7 +761,7 @@ impl Btw {
         let mut transcript = Transcript {
             rows: std::mem::take(&mut thread.rows),
         };
-        transcript.begin("user");
+        transcript.begin(RowRole::User);
         transcript.append(&text);
         thread.rows = transcript.rows;
         thread.draft.clear();
@@ -683,12 +782,15 @@ impl Btw {
         let cwd = thread.cwd.clone();
         let mut settings = Settings {
             account: thread.account.clone(),
-            environment: thread.environment.clone(),
             effort: thread.effort.clone(),
             model_settings: thread.model_settings.clone(),
+            access: AccessMode::ReadOnly,
+            ..Default::default()
+        };
+        let turn = TurnRequest {
+            environment: thread.environment.clone(),
             text_only: true,
             disable_claude_hooks: true,
-            access: AccessMode::ReadOnly,
             ..Default::default()
         };
         thread.status = "running".into();
@@ -696,11 +798,12 @@ impl Btw {
         let mut transcript = Transcript {
             rows: std::mem::take(&mut thread.rows),
         };
-        transcript.begin("assistant");
+        transcript.begin(RowRole::Assistant);
         thread.rows = transcript.rows;
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel.insert(id.clone(), cancel.clone());
         let store = self.store.clone();
+        let outside = crate::outside::get(cx);
         let (tx, rx) = async_channel::bounded(16);
         cx.background_executor().spawn(async move {
             let result = (|| {
@@ -709,10 +812,11 @@ impl Btw {
                     if !store.provider_accounts()?.exists(provider, &settings.account.id) {
                         return Err("This provider account was removed. Choose another account before retrying the side question.".into());
                     }
-                    settings.account.root = store.data_dir().map(std::path::Path::to_path_buf);
+                    let data_dir = store.data_dir().map(std::path::Path::to_path_buf);
+                    settings.account.attach_root(data_dir.as_deref());
                 }
-                let binary = provider::resolve(provider).ok_or_else(|| provider.unavailable_hint())?;
-                provider::run(Request { kind:provider, binary, cwd:cwd.into(), prompt, provider_id:None, model, settings }, cancel.clone(), |events| {
+                let binary = outside.and_then(|outside| outside.binary(provider)).ok_or_else(|| provider.unavailable_hint())?;
+                provider::run(Request { kind:provider, binary, cwd:cwd.into(), prompt, provider_id:None, model, settings, turn, owner:None }, cancel.clone(), |events| {
                     for event in events {
                         match event {
                             Event::Text(text) => tx.send_blocking(Stream::Text(text)).map_err(|_| "Side question closed".to_owned())?,
@@ -727,58 +831,111 @@ impl Btw {
         }).detach();
         self.save(cx);
         self.refresh(cx);
+        self.stream(id, rx, cx);
+    }
+    /// Applies an answer as it arrives. Chunks that queue up between two
+    /// beats land together, as the main turn's updates do.
+    fn stream(&mut self, id: String, rx: async_channel::Receiver<Stream>, cx: &mut Context<Self>) {
+        let mut progress = Progress {
+            bytes: self
+                .threads
+                .iter()
+                .find(|thread| thread.id == id)
+                .map_or(0, |thread| {
+                    thread.rows.iter().map(|row| row.text.len()).sum()
+                }),
+            truncated: false,
+        };
         cx.spawn(async move |this, cx| {
             while let Ok(event) = rx.recv().await {
-                let finished = matches!(&event, Stream::Finished(_));
-                if this
-                    .update(cx, |this, cx| {
-                        let Some(thread) = this.threads.iter_mut().find(|thread| thread.id == id)
-                        else {
-                            return;
-                        };
+                let (mut text, mut result) = match event {
+                    Stream::Text(text) => (text, None),
+                    Stream::Finished(result) => (String::new(), Some(result)),
+                };
+                if result.is_none() {
+                    crate::pulse::beat(cx).await;
+                    while let Ok(event) = rx.try_recv() {
                         match event {
-                            Stream::Text(text) => {
-                                let size: usize =
-                                    thread.rows.iter().map(|row| row.text.len()).sum();
-                                if size > 256 * 1024 {
-                                    if let Some(cancel) = this.cancel.get(&id) {
-                                        cancel.store(true, Ordering::Relaxed);
-                                    }
-                                    return;
-                                }
-                                let mut transcript = Transcript {
-                                    rows: std::mem::take(&mut thread.rows),
-                                };
-                                transcript.append(&text);
-                                thread.rows = transcript.rows;
-                            }
-                            Stream::Finished(result) => {
-                                this.cancel.remove(&id);
-                                match result {
-                                    Ok(()) => thread.status = "completed".into(),
-                                    Err(error) if error == "Stopped" => {
-                                        thread.status = "stopped".into()
-                                    }
-                                    Err(error) => {
-                                        thread.status = "error".into();
-                                        thread.error = Some(error);
-                                    }
-                                }
-                                this.save(cx);
+                            Stream::Text(more) => text.push_str(&more),
+                            Stream::Finished(finished) => {
+                                result = Some(finished);
+                                break;
                             }
                         }
-                        this.refresh(cx);
+                    }
+                }
+                let finished = result.is_some();
+                if this
+                    .update(cx, |this, cx| {
+                        this.apply_stream(&id, &text, result, &mut progress, cx)
                     })
                     .is_err()
+                    || finished
                 {
-                    break;
-                }
-                if finished {
                     break;
                 }
             }
         })
         .detach();
+    }
+    fn apply_stream(
+        &mut self,
+        id: &str,
+        text: &str,
+        result: Option<Result<(), String>>,
+        progress: &mut Progress,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(thread) = self
+            .threads
+            .iter_mut()
+            .find(|thread| thread.id == id)
+            .map(Arc::make_mut)
+        else {
+            return;
+        };
+        let tail = thread.rows.len().saturating_sub(1);
+        let grew = !text.is_empty() && !progress.truncated;
+        if grew {
+            let mut transcript = Transcript {
+                rows: std::mem::take(&mut thread.rows),
+            };
+            if progress.bytes > ANSWER_BYTES {
+                progress.truncated = true;
+                transcript.append(TRUNCATED_NOTE);
+                if let Some(cancel) = self.cancel.get(id) {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+            } else {
+                transcript.append(text);
+                progress.bytes += text.len();
+            }
+            thread.rows = transcript.rows;
+        }
+        let Some(result) = result else {
+            if grew {
+                self.refresh_from(id, tail, cx);
+            }
+            return;
+        };
+        self.cancel.remove(id);
+        match result {
+            Ok(()) => thread.status = "completed".into(),
+            // Cutting a long answer stops the provider; the note already says
+            // so, and the user did not stop it.
+            Err(error) if monocode_core::provider::is_stopped(&error) && progress.truncated => {
+                thread.status = "completed".into()
+            }
+            Err(error) if monocode_core::provider::is_stopped(&error) => {
+                thread.status = "stopped".into()
+            }
+            Err(error) => {
+                thread.status = "error".into();
+                thread.error = Some(error);
+            }
+        }
+        self.save(cx);
+        self.refresh(cx);
     }
     fn stop(&mut self, cx: &mut Context<Self>) {
         if let Some(id) = &self.active
@@ -799,11 +956,11 @@ impl Btw {
             && let Some(last_question) = thread
                 .rows
                 .iter()
-                .rposition(|row| row.first && row.role == "user")
+                .rposition(|row| row.first && row.role == RowRole::User)
         {
             let end = thread.rows[last_question + 1..]
                 .iter()
-                .position(|row| row.first && row.role != "user")
+                .position(|row| row.first && row.role != RowRole::User)
                 .map_or(thread.rows.len(), |relative| last_question + 1 + relative);
             thread.rows.truncate(end);
         }
@@ -821,6 +978,7 @@ impl Btw {
             } else {
                 self.active = None;
                 self.set_open(false, cx);
+                self.refresh(cx);
             }
         }
         self.save(cx);
@@ -846,10 +1004,11 @@ impl Btw {
         let current = thread.model.as_deref();
         for model in models {
             let selected = current.is_some_and(|id| {
-                super::response_menu::model_ids_match(provider, id, &model.id)
-                    || model.alias_target.as_deref().is_some_and(|alias| {
-                        super::response_menu::model_ids_match(provider, id, alias)
-                    })
+                catalog::same_model(provider.id(), id, &model.id)
+                    || model
+                        .alias_target
+                        .as_deref()
+                        .is_some_and(|alias| catalog::same_model(provider.id(), id, alias))
             });
             let target = |effort: Option<String>| {
                 serde_json::to_string(&monocode_core::response::Target {
@@ -901,13 +1060,15 @@ impl Btw {
         }
         let provider = Kind::from_id(&thread.provider);
         let mut account = thread.account.clone();
-        if account.id != monocode_core::accounts::DEFAULT {
-            account.root = crate::accounts::get(cx).map(|center| center.read(cx).root.clone());
+        if let Some(center) = crate::accounts::get(cx) {
+            center.read(cx).attach_root(&mut account);
+        } else {
+            account.attach_root(None);
         }
         // Cached rows show at once; the fresh catalog replaces them.
         let cached = catalog::cached_models_for(provider, &account);
         let items = match cached {
-            Some(models) => self.model_items(Ok(models)),
+            Some(models) => self.model_items(Ok(models.to_vec())),
             None => vec![
                 MenuItem::Note(MODEL_NOTE.into()),
                 MenuItem::Note("Loading models…".into()),
@@ -938,10 +1099,10 @@ impl Btw {
                 cx.notify();
             },
         ));
-        if !cfg!(test) {
+        if let Some(outside) = crate::outside::get(cx) {
             let work = cx
                 .background_executor()
-                .spawn(async move { catalog::models_for(provider, &account) });
+                .spawn(async move { outside.models(provider, &account) });
             let weak_menu = menu.downgrade();
             cx.spawn(async move |this, cx| {
                 let result = work.await;
@@ -965,7 +1126,7 @@ impl Btw {
     fn effort_label(&self) -> Option<String> {
         self.active()
             .and_then(|thread| thread.effort.as_deref())
-            .map(effort_name)
+            .map(crate::pickers::effort_name)
     }
 }
 
@@ -1005,9 +1166,6 @@ fn invert(ease: fx::Ease, value: f32) -> f32 {
     }
     (low + high) * 0.5
 }
-fn lerp(from: f32, to: f32, t: f32) -> f32 {
-    from + (to - from) * t
-}
 fn lerp_rect(from: Bounds<Pixels>, to: Bounds<Pixels>, t: f32) -> Bounds<Pixels> {
     let at = |a: Pixels, b: Pixels| px(lerp(f32::from(a), f32::from(b), t));
     Bounds::new(
@@ -1031,7 +1189,7 @@ fn outline_opacity(e: f32) -> f32 {
         (1. - e) / 0.2
     }
 }
-/// BtwSheet's `compactQuestion`.
+/// A question on one line, shortened with an ellipsis past 48 characters.
 fn compact_question(text: Option<&str>) -> String {
     let compact = text
         .map(|text| text.split_whitespace().collect::<Vec<_>>().join(" "))
@@ -1046,15 +1204,10 @@ fn compact_question(text: Option<&str>) -> String {
 fn status_color(status: &str) -> Option<Hsla> {
     match status {
         "draft" => None,
-        "running" => Some(rgb(0xfcd34d).into()),
-        "error" => Some(rgb(0xfca5a5).into()),
-        _ => Some(rgb(0x6ee7b7).into()),
+        "running" => Some(rgb(crate::ui::WARNING_TEXT).into()),
+        "error" => Some(rgb(crate::ui::DANGER_TEXT).into()),
+        _ => Some(rgb(crate::ui::SUCCESS_TEXT).into()),
     }
-}
-fn red(hex: u32, alpha: f32) -> Hsla {
-    let mut color: Hsla = rgb(hex).into();
-    color.a = alpha;
-    color
 }
 fn header_button(
     id: &'static str,
@@ -1161,7 +1314,7 @@ impl Btw {
                 let question = thread
                     .rows
                     .iter()
-                    .find(|row| row.role == "user")
+                    .find(|row| row.role == RowRole::User)
                     .map(|row| row.text.as_str());
                 let label = compact_question(question);
                 let persisted = !thread.rows.is_empty();
@@ -1303,9 +1456,9 @@ impl Btw {
                     .px(px(11.))
                     .py(px(10.))
                     .border_1()
-                    .border_color(red(0xf87171, 0.24))
+                    .border_color(crate::ui::danger(0.24))
                     .rounded(px(10.))
-                    .bg(red(0xf87171, 0.07))
+                    .bg(crate::ui::danger(0.07))
                     .child(
                         div()
                             .min_w_0()
@@ -1313,7 +1466,7 @@ impl Btw {
                                 div()
                                     .text_size(px(10.))
                                     .font_weight(gpui::FontWeight::MEDIUM)
-                                    .text_color(red(0xfecaca, 0.7))
+                                    .text_color(crate::ui::tinted(0xfecaca, 0.7))
                                     .child("COULDN’T FINISH"),
                             )
                             .child(
@@ -1321,7 +1474,7 @@ impl Btw {
                                     .mt_1()
                                     .text_size(px(12.))
                                     .line_height(px(18.))
-                                    .text_color(red(0xfee2e2, 0.75))
+                                    .text_color(crate::ui::tinted(0xfee2e2, 0.75))
                                     .child(message),
                             ),
                     )
@@ -1341,8 +1494,11 @@ impl Btw {
                                 .rounded_md()
                                 .text_size(px(11.))
                                 .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(red(0xfee2e2, 0.8))
-                                .hover(|s| s.bg(red(0xfecaca, 0.1)).text_color(red(0xfef2f2, 1.)))
+                                .text_color(crate::ui::tinted(0xfee2e2, 0.8))
+                                .hover(|s| {
+                                    s.bg(crate::ui::tinted(0xfecaca, 0.1))
+                                        .text_color(crate::ui::tinted(0xfef2f2, 1.))
+                                })
                                 .when(running, |d| d.opacity(0.5))
                                 .child(icon("refresh-cw", 12.))
                                 .child("Retry")
@@ -1353,11 +1509,10 @@ impl Btw {
         )
     }
 
-    /// The side composer: the session composer's box with only its model
-    /// picker and send button (Composer `compact` and `hideTopBar`).
+    /// The side composer: the session composer's box with only its model picker
+    /// and send button.
     fn composer_box(&self, running: bool, window: &Window, cx: &mut Context<Self>) -> gpui::Div {
-        let can_submit =
-            !self.loading && !running && !self.input.read(cx).content.trim().is_empty();
+        let can_submit = !self.loading && !running && !self.input.read(cx).text().trim().is_empty();
         let (provider, model) = self
             .active()
             .map(|thread| {
@@ -1436,7 +1591,7 @@ impl Btw {
                         )
                         .child(div().flex_1())
                         .child(
-                            send_button(
+                            crate::ui::send_button(
                                 "btw-send",
                                 if running { "Stop" } else { "Send" },
                                 running,
@@ -1486,7 +1641,8 @@ impl Render for Btw {
         let (body, rise) = self.body_motion(now);
         let body_in = |d: gpui::Div| d.relative().top(px(rise)).opacity(body);
         let overlay = self.overlay.get();
-        // `top: clamp(2.5rem, 18%, 12rem)` under BtwSheet's max width.
+        // The sheet sits 18% down, between 40 and 192px, up to its maximum
+        // width.
         let sheet = overlay.map(|o| {
             let (w, h) = (f32::from(o.size.width), f32::from(o.size.height));
             let width = w.min(SHEET_WIDTH);
@@ -1547,12 +1703,12 @@ impl Render for Btw {
                                     window.paint_drop_shadows(
                                         clip,
                                         corners,
-                                        &crate::popover::shadow(),
+                                        &crate::ui::card_shadow(),
                                     );
-                                    crate::popover::paint_glass(
+                                    crate::ui::paint_glass(
                                         clip,
                                         corners,
-                                        crate::popover::glass_tint(),
+                                        crate::ui::glass_tint(),
                                         window,
                                     );
                                     // `.btw-sheet-glass`: no bottom border.
@@ -1663,8 +1819,8 @@ fn paint_outline(bounds: Bounds<Pixels>, opacity: f32, window: &mut Window) {
     );
 }
 
-/// BtwQuestionBurst: question marks drift up out of the side composer while
-/// its box glows and a sheen crosses it, in the picked accent.
+/// Question marks drift up out of the side composer while its box glows and a
+/// sheen crosses it, in the picked accent.
 fn paint_question_burst(
     away: Bounds<Pixels>,
     born: Instant,
@@ -1796,8 +1952,10 @@ fn paint_question_burst(
 
 impl Conversation {
     fn btw_target(&self, cx: &App) -> Option<Target> {
+        #[cfg(test)]
+        tests::TARGETS.with(|count| count.set(count.get() + 1));
         if !self.history_ready()
-            || self.settings.mono.is_some()
+            || self.mono.is_active()
             || self.settings.worktree_removed
             || self.editing_last_turn.pending()
         {
@@ -1805,8 +1963,8 @@ impl Conversation {
         }
         let rows = self.transcript.read(cx).source_rows();
         let (turn, info) = self
-            .settings
-            .turns
+            .turn
+            .receipts()
             .iter()
             .filter(|(_, info)| {
                 info.completed_at.is_some()
@@ -1818,10 +1976,10 @@ impl Conversation {
             .max_by_key(|(turn, _)| **turn)?;
         let user = rows[..(*turn).min(rows.len())]
             .iter()
-            .rposition(|row| row.first && row.role == "user")?;
+            .rposition(|row| row.first && row.role == RowRole::User)?;
         let end = rows[user + 1..]
             .iter()
-            .position(|row| row.first && row.role == "user")
+            .position(|row| row.first && row.role == RowRole::User)
             .map_or(rows.len(), |offset| user + 1 + offset);
         let provider =
             Kind::parse(&info.provider).unwrap_or_else(|| Kind::from_id(&self.summary.provider));
@@ -1829,7 +1987,7 @@ impl Conversation {
             return None;
         }
         let mut settings = self.settings.clone();
-        settings.environment.extend(self.app_environment.clone());
+        let environment = self.bridged_request().environment;
         if provider != Kind::from_id(&self.summary.provider) {
             settings.account = crate::accounts::get(cx)
                 .map(|center| center.read(cx).selected(provider, self.execution_cwd()))
@@ -1839,81 +1997,542 @@ impl Conversation {
             source_turn: user,
             snapshot: snapshot(&rows[..end]),
             provider,
-            model: info.model_id.clone().or_else(|| self.model.clone()),
+            model: info
+                .model_id
+                .clone()
+                .or_else(|| self.composer.model_cloned()),
             cwd: self.execution_cwd().into(),
             settings,
+            environment,
         })
     }
     pub(super) fn open_btw(&mut self, text: String, draft: bool, cx: &mut Context<Self>) -> bool {
-        if self.attaching || !self.attachments.is_empty() || self.input.read(cx).is_composing() {
+        if self.composer.attachments().reading
+            || !self.composer.attachments().is_empty()
+            || self.composer.input().read(cx).is_composing()
+        {
             return false;
         }
         self.attach_account(cx);
         let Some(target) = self.btw_target(cx) else {
-            self.status =
-                "Finish a supported conversation turn before asking a side question.".into();
+            self.turn
+                .set_status("Finish a supported conversation turn before asking a side question.");
             cx.notify();
             return false;
         };
-        if self.btw.is_none() {
+        if self.btw.sheet.is_none() {
             let btw = cx.new(|cx| {
                 Btw::new(
                     self.summary.id,
                     self.store.clone(),
-                    self.input.clone(),
-                    self.btw_home.0.clone(),
+                    self.composer.input().clone(),
+                    self.btw.home.0.clone(),
                     target.clone(),
                     cx,
                 )
             });
             // Only the composer's fade needs this view to redraw with the sheet.
-            self._btw_observer = Some(cx.observe(&btw, |this, btw, cx| {
+            self.btw._observer = Some(cx.observe(&btw, |this, btw, cx| {
                 let home = btw.read(cx).home_opacity(Instant::now());
-                if home != this.btw_home.1 {
-                    this.btw_home.1 = home;
+                if home != this.btw.home.1 {
+                    this.btw.home.1 = home;
                     cx.notify();
                 }
             }));
-            self.btw = Some(btw);
+            self.btw.sheet = Some(btw);
         }
-        if let Some(btw) = &self.btw {
+        if let Some(btw) = &self.btw.sheet {
             btw.update(cx, |btw, cx| btw.open_with(target, text, draft, cx));
         }
-        self.completion
+        self.composer
+            .completion()
             .update(cx, |completion, cx| completion.dismiss(cx));
-        self.input.update(cx, |input, cx| {
+        self.composer.input().update(cx, |input, cx| {
             input.take(cx);
         });
         cx.notify();
         true
     }
     pub(super) fn open_typed_btw(&mut self, cx: &mut Context<Self>) {
-        if self.input.read(cx).is_composing()
-            || !self.attachments.is_empty()
+        let Some(question) =
+            typed_question(self.composer.input().read(cx).text()).map(str::to_owned)
+        else {
+            return;
+        };
+        if self.composer.input().read(cx).is_composing()
+            || !self.composer.attachments().is_empty()
             || self.btw_target(cx).is_none()
         {
             return;
         }
-        let content = self.input.read(cx).content.to_string();
-        let text = content.trim_start();
-        let Some(prefix) = text.get(..4) else {
-            return;
-        };
-        if prefix.eq_ignore_ascii_case("/btw") && text[4..].starts_with(char::is_whitespace) {
-            self.open_btw(text[4..].trim_start().into(), true, cx);
-        }
+        self.open_btw(question, true, cx);
     }
+}
+
+/// The side question typed after `/btw` and a space, as far as it goes.
+fn typed_question(content: &str) -> Option<&str> {
+    let text = content.trim_start();
+    let rest = text.get(4..)?;
+    (text[..4].eq_ignore_ascii_case("/btw") && rest.starts_with(char::is_whitespace))
+        .then(|| rest.trim_start())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    thread_local! {
+        /// How often a conversation worked out its side-question target.
+        pub(super) static TARGETS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+    use super::{
+        ANSWER_BYTES, Btw, Conversation, OPEN_EASE, SNAPSHOT_CHARS, Stream, TRUNCATED_NOTE, Target,
+        Thread, compact_question, fx, invert, outline_opacity, snapshot, status_color,
+        typed_question,
+    };
+    use crate::{input, store::Database, ui::AnchorSlot};
+    use gpui::{Entity, TestAppContext, prelude::*};
+    use monocode_core::{
+        agent::Settings,
+        provider::Kind,
+        store::Store,
+        transcript::{Role as RowRole, Row, Transcript},
+    };
+    use std::{
+        cell::Cell,
+        collections::HashMap,
+        path::Path,
+        rc::Rc,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+    };
+
+    fn target() -> Target {
+        Target {
+            source_turn: 0,
+            snapshot: "user: main".into(),
+            provider: Kind::Codex,
+            model: None,
+            cwd: "/repo".into(),
+            settings: Settings::default(),
+            environment: Default::default(),
+        }
+    }
+    fn sheet(session: i64, store: &Database, cx: &mut TestAppContext) -> Entity<Btw> {
+        let btw = cx.new(|cx| {
+            let parent =
+                cx.new(|cx| input::Input::new(cx).rows(input::LINE_HEIGHT, input::MAX_HEIGHT));
+            Btw::new(
+                session,
+                store.clone(),
+                parent,
+                AnchorSlot::default(),
+                target(),
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        btw
+    }
+    fn new_sheet(cx: &mut TestAppContext) -> Entity<Btw> {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let session = store.create("codex", "/repo").unwrap().id;
+        sheet(session, &Database::new(store), cx)
+    }
+    /// A thread as `run` leaves it, with a test channel in the provider's place.
+    fn ask(btw: &Entity<Btw>, cx: &mut TestAppContext) -> (String, async_channel::Sender<Stream>) {
+        btw.update(cx, |btw, cx| {
+            btw.new_thread(cx);
+            let thread = btw.active_mut().unwrap();
+            let mut transcript = Transcript::default();
+            transcript.begin(RowRole::User);
+            transcript.append("Why?");
+            transcript.begin(RowRole::Assistant);
+            thread.rows = transcript.rows;
+            thread.status = "running".into();
+            let id = thread.id.clone();
+            btw.cancel
+                .insert(id.clone(), Arc::new(AtomicBool::new(false)));
+            let (tx, rx) = async_channel::unbounded();
+            btw.refresh(cx);
+            btw.stream(id.clone(), rx, cx);
+            (id, tx)
+        })
+    }
+    fn answer(thread: &Thread) -> String {
+        thread
+            .rows
+            .iter()
+            .filter(|row| row.role == RowRole::Assistant)
+            .map(|row| row.text.as_str())
+            .collect()
+    }
+
+    #[gpui::test]
+    fn a_side_question_asks_the_seam_for_its_provider(cx: &mut TestAppContext) {
+        let fake = Arc::new(crate::outside::fake::Fake {
+            missing: vec![Kind::Codex],
+            ..Default::default()
+        });
+        cx.update(|cx| crate::outside::install(fake.clone(), cx));
+        let btw = new_sheet(cx);
+        btw.update(cx, |btw, cx| {
+            btw.new_thread(cx);
+            btw.run(cx);
+        });
+        cx.run_until_parked();
+        btw.read_with(cx, |btw, _| {
+            let thread = btw.active().unwrap();
+            assert_eq!(
+                thread.error.as_deref(),
+                Some(Kind::Codex.unavailable_hint().as_str())
+            );
+        });
+        assert_eq!(fake.asked("binary"), 1);
+    }
+
+    #[gpui::test]
+    fn a_side_question_without_a_seam_finds_no_provider(cx: &mut TestAppContext) {
+        let btw = new_sheet(cx);
+        btw.update(cx, |btw, cx| {
+            btw.new_thread(cx);
+            btw.run(cx);
+        });
+        cx.run_until_parked();
+        btw.read_with(cx, |btw, _| {
+            let thread = btw.active().unwrap();
+            assert_eq!(
+                thread.error.as_deref(),
+                Some(Kind::Codex.unavailable_hint().as_str())
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn an_answer_cut_at_the_size_limit_says_so_and_is_not_a_stop(cx: &mut TestAppContext) {
+        let btw = new_sheet(cx);
+        let (id, tx) = ask(&btw, cx);
+        let chunk = "x".repeat(64 * 1024);
+        for _ in 0..6 {
+            tx.try_send(Stream::Text(chunk.clone())).unwrap();
+            cx.run_until_parked();
+        }
+        btw.read_with(cx, |btw, _| {
+            assert!(
+                btw.cancel[&id].load(Ordering::Relaxed),
+                "the provider is told to stop"
+            );
+        });
+        tx.try_send(Stream::Finished(Err("Stopped".into())))
+            .unwrap();
+        cx.run_until_parked();
+        btw.read_with(cx, |btw, cx| {
+            let thread = btw.active().unwrap();
+            let answer = answer(thread);
+            assert!(answer.ends_with("*Answer truncated at 256 KB.*"));
+            assert_eq!(answer.matches("truncated").count(), 1);
+            assert!(answer.len() < ANSWER_BYTES + chunk.len() + TRUNCATED_NOTE.len());
+            assert_eq!(thread.status, "completed", "the user did not stop it");
+            assert_eq!(btw.transcript.read(cx).source_rows(), thread.rows);
+        });
+    }
+
+    #[gpui::test]
+    fn a_save_in_flight_shares_the_threads_a_later_edit_does_not_touch(cx: &mut TestAppContext) {
+        let btw = new_sheet(cx);
+        ask(&btw, cx);
+        ask(&btw, cx);
+        btw.update(cx, |btw, cx| {
+            let saving = btw.threads.clone();
+            btw.save(cx);
+            btw.active_mut().unwrap().draft = "Edited".into();
+            assert!(Arc::ptr_eq(&saving[0], &btw.threads[0]), "unchanged");
+            assert!(!Arc::ptr_eq(&saving[1], &btw.threads[1]), "edited");
+            assert_eq!(saving[1].draft, "", "what is being saved does not move");
+        });
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn a_user_stop_still_ends_the_thread_as_stopped(cx: &mut TestAppContext) {
+        let btw = new_sheet(cx);
+        let (_, tx) = ask(&btw, cx);
+        tx.try_send(Stream::Text("Partial".into())).unwrap();
+        tx.try_send(Stream::Finished(Err("Stopped".into())))
+            .unwrap();
+        cx.run_until_parked();
+        btw.read_with(cx, |btw, _| {
+            let thread = btw.active().unwrap();
+            assert_eq!(answer(thread), "Partial");
+            assert_eq!(thread.status, "stopped");
+        });
+    }
+
+    #[gpui::test]
+    fn queued_answer_chunks_land_in_one_update(cx: &mut TestAppContext) {
+        let btw = new_sheet(cx);
+        let (_, tx) = ask(&btw, cx);
+        cx.run_until_parked();
+        let updates = Rc::new(Cell::new(0));
+        let _observed = cx.update(|cx| {
+            let updates = updates.clone();
+            cx.observe(&btw, move |_, _| updates.set(updates.get() + 1))
+        });
+        let text = "A line of the answer.\n".repeat(400);
+        let mut sent = String::new();
+        for batch in [&text[..text.len() / 2], &text[text.len() / 2..]] {
+            for chunk in batch.as_bytes().chunks(40) {
+                tx.try_send(Stream::Text(String::from_utf8(chunk.to_vec()).unwrap()))
+                    .unwrap();
+            }
+            sent.push_str(batch);
+            let before = updates.get();
+            cx.run_until_parked();
+            assert_eq!(updates.get() - before, 1, "one redraw for the whole batch");
+            btw.read_with(cx, |btw, cx| {
+                let thread = btw.active().unwrap();
+                assert_eq!(answer(thread), sent);
+                assert!(thread.rows.len() > 2, "the answer spans several rows");
+                assert_eq!(
+                    btw.transcript.read(cx).source_rows(),
+                    thread.rows,
+                    "patching from the tail keeps the view whole"
+                );
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn refresh_replaces_transcript_for_new_shorter_and_retried_threads(cx: &mut TestAppContext) {
+        let fake = Arc::new(crate::outside::fake::Fake {
+            missing: vec![Kind::Codex],
+            ..Default::default()
+        });
+        cx.update(|cx| crate::outside::install(fake, cx));
+        let btw = new_sheet(cx);
+
+        let (long_id, long_rows, short_id, short_rows) = btw.update(cx, |btw, cx| {
+            // Tab 1: failed multi-row answer (>12 lines splits across continuation rows).
+            btw.new_thread(cx);
+            let long_id = btw.active.clone().unwrap();
+            let mut long = Transcript::default();
+            long.begin(RowRole::User);
+            long.append("Long question?");
+            long.begin(RowRole::Assistant);
+            long.append(&"Line of failed answer.\n".repeat(40));
+            let long_rows = long.rows;
+            assert!(long_rows.len() > 2, "answer must span multiple rows");
+            let thread = btw.active_mut().unwrap();
+            thread.rows = long_rows.clone();
+            thread.status = "error".into();
+            thread.error = Some("Provider failed".into());
+            btw.refresh(cx);
+            assert_eq!(btw.transcript.read(cx).source_rows(), long_rows);
+
+            // (a) Creating a new empty tab clears the shared transcript view.
+            btw.new_thread(cx);
+            assert!(
+                btw.transcript.read(cx).source_rows().is_empty(),
+                "a new empty /btw tab must not show the previous tab's transcript"
+            );
+
+            // Populate Tab 2 with a shorter 2-row transcript.
+            let short_id = btw.active.clone().unwrap();
+            let mut short = Transcript::default();
+            short.begin(RowRole::User);
+            short.append("Short question?");
+            short.begin(RowRole::Assistant);
+            short.append("Short answer.");
+            let short_rows = short.rows;
+            assert_eq!(short_rows.len(), 2);
+            let thread = btw.active_mut().unwrap();
+            thread.rows = short_rows.clone();
+            thread.status = "completed".into();
+            btw.refresh(cx);
+
+            // (b) Switching from the longer tab to the shorter tab drops trailing rows.
+            btw.select(&long_id, cx);
+            assert_eq!(btw.transcript.read(cx).source_rows(), long_rows);
+            btw.select(&short_id, cx);
+            assert_eq!(
+                btw.transcript.read(cx).source_rows(),
+                short_rows,
+                "switching to a shorter /btw tab must not keep trailing rows from the longer tab"
+            );
+
+            // (c) Retrying the failed multi-row tab drops old continuation rows.
+            btw.select(&long_id, cx);
+            assert_eq!(btw.transcript.read(cx).source_rows(), long_rows);
+            btw.retry(cx);
+            let retried_rows = btw.active().unwrap().rows.clone();
+            assert_eq!(retried_rows.len(), 2);
+            assert_eq!(
+                btw.transcript.read(cx).source_rows(),
+                retried_rows,
+                "retrying a failed multi-row answer must remove stale trailing rows"
+            );
+            (long_id, long_rows, short_id, short_rows)
+        });
+        cx.run_until_parked();
+        btw.read_with(cx, |btw, cx| {
+            let thread = btw.active().unwrap();
+            assert_eq!(thread.id, long_id);
+            assert!(long_rows.len() > thread.rows.len());
+            assert_eq!(short_rows.len(), 2);
+            assert_ne!(short_id, long_id);
+            assert_eq!(btw.transcript.read(cx).source_rows(), thread.rows);
+        });
+    }
+
+    #[gpui::test]
+    fn streaming_chunk_after_closing_empty_tab_syncs_transcript(cx: &mut TestAppContext) {
+        let btw = new_sheet(cx);
+        let window = cx.add_window(|_, _| gpui::Empty);
+        let (id, tx) = ask(&btw, cx);
+        tx.try_send(Stream::Text("First ".into())).unwrap();
+        cx.run_until_parked();
+
+        btw.update(cx, |btw, cx| {
+            btw.new_thread(cx);
+            assert!(btw.transcript.read(cx).source_rows().is_empty());
+        });
+
+        window
+            .update(cx, |_, window, cx| {
+                btw.update(cx, |btw, cx| btw.close(window, cx));
+            })
+            .unwrap();
+        btw.read_with(cx, |btw, cx| {
+            let thread = btw.active().unwrap();
+            assert_eq!(thread.id, id);
+            assert_eq!(btw.displayed.as_deref(), Some(id.as_str()));
+            assert_eq!(btw.transcript.read(cx).source_rows(), thread.rows);
+        });
+
+        tx.try_send(Stream::Text("second".into())).unwrap();
+        cx.run_until_parked();
+        btw.read_with(cx, |btw, cx| {
+            let thread = btw.active().unwrap();
+            assert_eq!(thread.id, id);
+            assert_eq!(btw.displayed.as_deref(), Some(id.as_str()));
+            assert_eq!(answer(thread), "First second");
+            assert_eq!(btw.transcript.read(cx).source_rows(), thread.rows);
+        });
+
+        // Also guard refresh_from directly if displayed/transcript ever lags active.
+        btw.update(cx, |btw, cx| {
+            btw.displayed = None;
+            btw.transcript
+                .update(cx, |view, cx| view.replace_history(Vec::new(), cx));
+        });
+        tx.try_send(Stream::Text(" third".into())).unwrap();
+        cx.run_until_parked();
+        btw.read_with(cx, |btw, cx| {
+            let thread = btw.active().unwrap();
+            assert_eq!(btw.displayed.as_deref(), Some(id.as_str()));
+            assert_eq!(answer(thread), "First second third");
+            assert_eq!(btw.transcript.read(cx).source_rows(), thread.rows);
+        });
+
+        tx.try_send(Stream::Finished(Ok(()))).unwrap();
+        cx.run_until_parked();
+
+        // Removing the last thread clears both displayed and the transcript view.
+        btw.update(cx, |btw, cx| btw.remove(&id, cx));
+        btw.read_with(cx, |btw, cx| {
+            assert!(btw.active.is_none());
+            assert!(btw.displayed.is_none());
+            assert!(btw.transcript.read(cx).source_rows().is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn only_a_typed_btw_command_works_out_a_side_question_target(cx: &mut TestAppContext) {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let session = store.create("codex", "/repo").unwrap();
+        let chat = cx.new(|cx| Conversation::new(session, Database::new(store), cx));
+        chat.update(cx, |chat, _| {
+            chat.turn.set_loaded(true);
+            chat.turn.set_status("Ready");
+        });
+        cx.run_until_parked();
+        TARGETS.with(|count| count.set(0));
+        for text in ["Explain the /btw command", "/b", "/btw", "/btwo fish"] {
+            chat.update(cx, |chat, cx| {
+                chat.composer
+                    .input()
+                    .update(cx, |input, cx| input.set_text(text.into(), cx));
+            });
+            cx.run_until_parked();
+        }
+        assert_eq!(TARGETS.with(Cell::get), 0);
+        chat.update(cx, |chat, cx| {
+            chat.composer
+                .input()
+                .update(cx, |input, cx| input.set_text("/btw why".into(), cx));
+        });
+        cx.run_until_parked();
+        assert!(TARGETS.with(Cell::get) > 0);
+    }
+
+    #[test]
+    fn typed_side_questions_need_the_command_and_a_space() {
+        assert_eq!(typed_question("  /BTW  why not"), Some("why not"));
+        assert_eq!(typed_question("/btw "), Some(""));
+        for text in ["", "/bt", "/btw", "/btwo fish", "see /btw x", "é/btw x"] {
+            assert_eq!(typed_question(text), None, "{text:?}");
+        }
+    }
+
+    #[gpui::test]
+    fn unloading_history_drops_the_sheet_and_its_threads_come_back(cx: &mut TestAppContext) {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let session = store.create("codex", "/repo").unwrap();
+        let id = session.id;
+        let store = Database::new(store);
+        let chat = cx.new(|cx| Conversation::new(session, store.clone(), cx));
+        let btw = sheet(id, &store, cx);
+        chat.update(cx, |chat, cx| {
+            chat.turn.set_loaded(true);
+            chat.turn.set_status("Ready");
+            chat.transcript.update(cx, |view, cx| {
+                view.visible(false, cx);
+                view.patch(0, vec![row("assistant", "Saved answer", true)], cx);
+            });
+            chat.btw.set_sheet_for_test(btw.clone());
+            chat.composer
+                .set_arcade_for_test(cx.new(crate::arcade::Arcade::new));
+            chat.composer
+                .set_ink_for_test(cx.new(crate::ink_field::InkField::new));
+        });
+        let (_, tx) = ask(&btw, cx);
+        tx.try_send(Stream::Text("A side answer".into())).unwrap();
+        tx.try_send(Stream::Finished(Ok(()))).unwrap();
+        cx.run_until_parked();
+        let sheet_was = btw.downgrade();
+        drop(btw);
+        chat.update(cx, |chat, cx| {
+            assert!(chat.unload_history(cx));
+            assert!(!chat.btw.is_loaded_for_test() && !chat.composer.empty_canvas_active());
+        });
+        cx.run_until_parked();
+        assert!(sheet_was.upgrade().is_none(), "the threads leave memory");
+
+        let reopened = sheet(id, &store, cx);
+        reopened.read_with(cx, |btw, _| {
+            assert_eq!(btw.threads.len(), 1);
+            assert_eq!(answer(&btw.threads[0]), "A side answer");
+            assert_eq!(btw.threads[0].status, "completed");
+        });
+    }
+
     fn row(role: &str, text: &str, first: bool) -> Row {
         Row {
             role: role.into(),
             text: text.into(),
             first,
             sent_at: None,
+            action: None,
         }
     }
     #[test]

@@ -1,15 +1,19 @@
 //! Inactivity heartbeats: an app-owned wake-up that lets a Mono look for
 //! useful follow-ups and propose them. The app gathers short headlines of what
 //! changed; the Mono opens details itself only when something looks worth it.
-use super::files;
-use crate::{store::Session, transcript::Row};
+use super::{
+    files,
+    recap::{self, clip, tail},
+};
+use crate::{
+    store::Session,
+    transcript::{Role, Row},
+};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 pub const DEFAULT_MINUTES: u32 = 30;
 pub const INTERVALS: [u32; 4] = [15, 30, 60, 120];
-/// Running habits use the same runner; this id never names a stored habit.
-pub const RUN_ID: &str = "heartbeat";
 /// A session is worth raising once it has been left alone this long.
 pub const IDLE_MS: u64 = 60 * 60 * 1000;
 /// Older sessions, notes and inbox items are history, not follow-ups.
@@ -18,6 +22,8 @@ const MAX_SESSIONS: usize = 5;
 const MAX_NOTES: usize = 3;
 const MAX_INBOX: usize = 5;
 const MAX_RECENT: usize = 5;
+/// Exchanges of the Mono's own chat that [`brief`] reads.
+pub const BRIEF_TURNS: usize = 2;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -28,7 +34,17 @@ pub struct State {
     pub recent: Vec<String>,
     /// Model runs in a row that found nothing; the interval backs off.
     pub quiet_streak: u32,
+    /// How far the last heartbeat's inbox lines reached when that was short of
+    /// `last_run_at`: it read the Inbox's last fetch, or its own fetch ran out
+    /// of time. Zero when they reached the cursor.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub inbox_through: u64,
 }
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+/// The state is a cursor and a list of recent proposals: one that cannot be
+/// read starts over, as on a first launch, rather than stopping heartbeats.
 pub fn load(root: &Path, id: &str) -> Result<State, String> {
     let file = files::read(root, id, None, "heartbeat.json")?;
     Ok(file
@@ -49,13 +65,25 @@ pub fn update<T>(root: &Path, id: &str, change: impl Fn(&mut State) -> T) -> Res
         let text = serde_json::to_string_pretty(&state).map_err(|e| e.to_string())? + "\n";
         match files::save(root, id, None, "heartbeat.json", &text, Some(&file.hash)) {
             Ok(_) => return Ok(result),
-            Err(e) if e == files::CONFLICT => continue,
-            Err(e) => return Err(e),
+            Err(files::SaveError::Conflict) => continue,
+            Err(e) => return Err(e.into()),
         }
     }
     Err("Heartbeat state kept changing; try again".into())
 }
 impl State {
+    /// Where the next heartbeat's inbox lines start.
+    pub fn inbox_since(&self) -> u64 {
+        match self.inbox_through {
+            0 => self.last_run_at,
+            through => through.min(self.last_run_at),
+        }
+    }
+    /// Moves the cursor to `now`, with the inbox read up to `inbox`.
+    pub fn advance(&mut self, now: u64, inbox: u64) {
+        self.last_run_at = now;
+        self.inbox_through = if inbox >= now { 0 } else { inbox };
+    }
     pub fn remember(&mut self, report: &str) {
         self.recent.insert(0, clip(report, 300));
         self.recent.truncate(MAX_RECENT);
@@ -93,19 +121,9 @@ pub fn model(
     current: Option<&str>,
     available: &[crate::catalog::Model],
 ) -> Option<(String, Option<String>)> {
-    let candidates: &[&str] = match provider {
-        "claude" => &["haiku", "claude-haiku-5-5"],
-        "codex" => &["gpt-6-luna", "gpt-5.6-luna"],
-        "pi" | "omp" => &["openai-codex/gpt-6-luna", "openai-codex/gpt-5.6-luna"],
-        "cursor" => &["composer-2.5", "default"],
-        "fx" => &["anthropic/claude-haiku-5.5", "openai/gpt-5.4-mini"],
-        // Stay on the route (and account) the Mono already uses.
-        "hermes" => &[
-            "anthropic:claude-haiku-5-5",
-            "openrouter:anthropic/claude-haiku-5.5",
-        ],
-        _ => &[],
-    };
+    let candidates = crate::provider::Kind::from_id(provider)
+        .facts()
+        .triage_models;
     let route = current.and_then(|m| m.split_once(':')).map(|(r, _)| r);
     candidates
         .iter()
@@ -125,33 +143,13 @@ pub fn model(
 /// The last two exchanges, shortened: enough to know what the user and the
 /// Mono were in the middle of, without resending the chat.
 pub fn brief(rows: &[Row]) -> String {
-    let mut exchanges: Vec<(String, String)> = Vec::new();
-    for row in rows {
-        if row.role == "user" {
-            if row.first || exchanges.is_empty() {
-                exchanges.push((row.text.clone(), String::new()));
-            } else if let Some(last) = exchanges.last_mut() {
-                last.0.push_str(&row.text);
-            }
-        } else if row.role == "assistant" {
-            if let Some(last) = exchanges.last_mut() {
-                if row.first {
-                    last.1 = row.text.clone();
-                } else {
-                    last.1.push_str(&row.text);
-                }
-            }
-        }
-    }
-    exchanges
+    let exchanges = recap::exchanges(rows, |row| row.role == Role::User);
+    exchanges[exchanges.len().saturating_sub(BRIEF_TURNS)..]
         .iter()
-        .rev()
-        .take(2)
-        .rev()
-        .map(|(user, agent)| {
-            let mut text = format!("User: {}", clip(user, 400));
-            if !agent.trim().is_empty() {
-                text.push_str(&format!("\nYou: {}", clip(agent, 800)));
+        .map(|exchange| {
+            let mut text = format!("User: {}", clip(&exchange.prompt, 400));
+            if !exchange.reply.trim().is_empty() {
+                text.push_str(&format!("\nYou: {}", clip(&exchange.reply, 800)));
             }
             text
         })
@@ -210,9 +208,9 @@ impl Digest {
 }
 
 fn in_projects(cwd: &str, projects: &[String]) -> bool {
-    let cwd = crate::files::path_key(cwd);
+    let cwd = crate::util::paths::path_key(cwd);
     projects.iter().any(|p| {
-        let p = crate::files::path_key(p);
+        let p = crate::util::paths::path_key(p);
         cwd == p || cwd.starts_with(&format!("{}/", p.trim_end_matches('/')))
     })
 }
@@ -247,28 +245,10 @@ pub fn idle_sessions<'a>(
 /// The final user message and the end of the agent's reply: enough to notice
 /// an unanswered plan or question without loading the conversation.
 pub fn last_exchange(rows: &[Row]) -> (String, String) {
-    let Some(prompt) = rows.iter().rposition(|r| r.role == "user" && r.first) else {
-        return (String::new(), String::new());
-    };
-    let user = rows[prompt..]
-        .iter()
-        .take_while(|r| r.role == "user")
-        .map(|r| r.text.as_str())
-        .collect::<String>();
-    let reply_start = rows[prompt..]
-        .iter()
-        .rposition(|r| r.role == "assistant" && r.first)
-        .map(|i| prompt + i);
-    let agent = reply_start
-        .map(|at| {
-            rows[at..]
-                .iter()
-                .take_while(|r| r.role == "assistant")
-                .map(|r| r.text.as_str())
-                .collect::<String>()
-        })
+    let last = recap::exchanges(rows, |row| row.role == Role::User)
+        .pop()
         .unwrap_or_default();
-    (clip(&user, 200), tail(&agent, 300))
+    (clip(&last.prompt, 200), tail(&last.reply, 300))
 }
 
 /// Notes saved from the Mono's projects. Notes with no project are the user's
@@ -306,6 +286,35 @@ pub fn changed_notes(
     found
 }
 
+/// Unfiltered open-item view used by heartbeat digests so Inbox UI filters
+/// ("assigned to me", hidden teams/projects, status toggles) never hide work.
+pub fn digest_view_state() -> crate::inbox::ViewState {
+    let mut state = crate::inbox::ViewState::default();
+    state.filters.status.open = true;
+    state.filters.status.draft = true;
+    state
+}
+
+/// Fetches open non-tracker Inbox items for a Mono's assigned projects without
+/// reading the Inbox UI's persisted `ViewState`.
+pub fn fetch_inbox(data_dir: &Path, projects: &[String]) -> Vec<crate::inbox::Item> {
+    let Some(cwd) = projects.first() else {
+        return Vec::new();
+    };
+    let providers: Vec<_> = crate::inbox::Provider::ALL
+        .into_iter()
+        .filter(|provider| !provider.is_tracker())
+        .collect();
+    let service = crate::inbox::Service {
+        data_dir: data_dir.to_path_buf(),
+        cwd: cwd.into(),
+    };
+    let paths: Vec<std::path::PathBuf> = projects.iter().map(Into::into).collect();
+    service
+        .list_providers(&providers, &paths, &digest_view_state())
+        .items
+}
+
 /// One line per changed inbox item; a large PR still costs one line. Only items
 /// tied to an assigned checkout: tracker issues (Linear, Jira) have none.
 pub fn changed_inbox(
@@ -319,8 +328,7 @@ pub fn changed_inbox(
         .iter()
         .filter(|i| {
             i.updated_ms() > floor
-                && i.status() != "Closed"
-                && i.status() != "Merged"
+                && !i.status().is_done()
                 && in_projects(&i.project_path, projects)
         })
         .collect();
@@ -330,11 +338,11 @@ pub fn changed_inbox(
         .map(|i| {
             let mut line = format!(
                 "{} {} {} \"{}\" · {}",
-                crate::inbox::provider_label(&i.provider),
+                i.provider.label(),
                 if i.kind.is_empty() { "item" } else { &i.kind },
                 i.reference(),
                 clip(&i.title, 120),
-                i.status()
+                i.status().label()
             );
             if !i.repo.is_empty() {
                 line.push_str(&format!(" · {}", i.repo));
@@ -459,18 +467,6 @@ fn more(out: &mut String, n: usize) {
     }
 }
 
-fn clip(text: &str, n: usize) -> String {
-    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if text.chars().count() <= n {
-        return text;
-    }
-    text.chars().take(n).collect::<String>() + "…"
-}
-fn tail(text: &str, n: usize) -> String {
-    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let count = text.chars().count();
-    text.chars().skip(count.saturating_sub(n)).collect()
-}
 fn age(ms: u64) -> String {
     let minutes = ms / 60_000;
     if minutes < 60 {
@@ -506,6 +502,7 @@ mod tests {
             text: text.into(),
             first,
             sent_at: None,
+            action: None,
         }
     }
 
@@ -680,7 +677,7 @@ mod tests {
         assert_eq!(ids, vec!["mine"]);
 
         let item = |provider: &str, path: &str| crate::inbox::Item {
-            provider: provider.into(),
+            provider: crate::inbox::Provider::parse(provider).unwrap(),
             title: format!("{provider} item"),
             project_path: path.into(),
             updated_at: "2026-10-29T10:00:00Z".into(),
@@ -695,6 +692,38 @@ mod tests {
         let lines = changed_inbox(&items, &["/repo".into()], 0, now);
         assert_eq!(lines.len(), 1);
         assert!(lines[0].contains("github item"));
+    }
+
+    #[test]
+    fn an_item_newer_than_the_inbox_a_heartbeat_read_is_raised_by_the_next_one() {
+        let at = |time: &str| crate::inbox::timestamp_ms(&format!("2026-10-29T{time}Z")) as u64;
+        let pr = crate::inbox::Item {
+            provider: crate::inbox::Provider::GitHub,
+            title: "Fix the build".into(),
+            project_path: "/repo".into(),
+            updated_at: "2026-10-29T10:02:00Z".into(),
+            ..Default::default()
+        };
+        let projects = ["/repo".to_string()];
+        let mut state = State {
+            last_run_at: at("09:00:00"),
+            ..State::default()
+        };
+        // The first heartbeat read the Inbox's fetch of 10:00, before the PR moved.
+        assert_eq!(state.inbox_since(), at("09:00:00"));
+        state.advance(at("10:05:00"), at("10:00:00"));
+        assert_eq!(state.last_run_at, at("10:05:00"));
+        let next = changed_inbox(
+            std::slice::from_ref(&pr),
+            &projects,
+            state.inbox_since(),
+            at("10:40:00"),
+        );
+        assert_eq!(next.len(), 1, "the PR moved after the fetch it read");
+        state.advance(at("10:40:00"), at("10:40:00"));
+        assert_eq!(state.inbox_since(), at("10:40:00"));
+        let text = serde_json::to_string(&state).unwrap();
+        assert!(!text.contains("inboxThrough"), "{text}");
     }
 
     #[test]
@@ -719,10 +748,20 @@ mod tests {
             30 * 60_000,
         );
         assert!(text.contains("NOTHING_TO_REPORT"));
-        assert!(text.contains("ignore PRs entirely"));
         assert!(text.contains("- Keep CI green"));
         assert!(text.contains("(sessionId 7) · idle 3h"));
         assert!(text.contains("+2 more"));
         assert!(text.contains("Proposed fixing clippy"));
+    }
+
+    #[test]
+    fn digest_view_state_is_unfiltered_and_open_only() {
+        let state = digest_view_state();
+        assert!(!state.filters.assigned_to_me);
+        assert!(state.filters.hidden_projects.is_empty());
+        assert!(state.hidden_linear_teams.is_empty());
+        assert!(state.hidden_jira_projects.is_empty());
+        assert_eq!(state.filters.fetch_state(), "open");
+        assert!(fetch_inbox(Path::new("/nonexistent"), &[]).is_empty());
     }
 }

@@ -1,7 +1,7 @@
 //! Desktop identities live in the workspace webview, while their conversations
 //! and provider configuration remain in the shared desktop database.
 use super::*;
-use crate::desktop_preferences::DesktopPreferences;
+use crate::desktop_preferences::{keys, DesktopPreferences};
 use serde_json::Value;
 
 const IDENTITY_FIELDS: &[&str] = &[
@@ -22,7 +22,7 @@ impl Roster {
         store: &Store,
         preferences: &DesktopPreferences,
     ) -> Result<(), String> {
-        let Some(raw) = preferences.get("monocode:mono-roster") else {
+        let Some(raw) = preferences.get(keys::MONO_ROSTER) else {
             return Ok(());
         };
         let roster: Value = serde_json::from_str(raw)
@@ -30,10 +30,10 @@ impl Roster {
         let entries = roster
             .as_array()
             .ok_or("Desktop Mono roster is not an array")?;
-        let backgrounds = preferences.json("monocode:project-chat-backgrounds");
+        let backgrounds = preferences.json(keys::PROJECT_CHAT_BACKGROUNDS);
         let source = entries
             .iter()
-            .filter_map(|value| desktop_mono(store, value, backgrounds.as_ref()))
+            .filter_map(|value| desktop_mono(store, value, backgrounds))
             .collect();
         self.merge_desktop(source)
     }
@@ -181,8 +181,8 @@ fn desktop_mono(store: &Store, value: &Value, backgrounds: Option<&Value>) -> Op
 /// The desktop palette/custom picker persists CSS HSL or six-digit hex.
 fn css_color(raw: &str) -> Option<u32> {
     let raw = raw.trim();
-    if let Some(hex) = raw.strip_prefix('#').filter(|s| s.len() == 6) {
-        return u32::from_str_radix(hex, 16).ok();
+    if raw.starts_with('#') {
+        return crate::util::color::parse_hash_hex(raw);
     }
     let hsl = raw.strip_prefix("hsl(")?.strip_suffix(')')?;
     let values: Vec<_> = hsl
@@ -234,7 +234,7 @@ mod tests {
 
     #[test]
     fn desktop_identity_retains_uuid_session_configuration_and_appearance() {
-        let store = Store::open_monocode(Path::new(":memory:")).unwrap();
+        let store = Store::open(Path::new(":memory:")).unwrap();
         let session = store.create("codex", "/project").unwrap();
         let original = store.persisted_session_id(session.id).unwrap();
         let mono = desktop_mono(
@@ -263,7 +263,7 @@ mod tests {
 
     #[test]
     fn missing_desktop_session_never_becomes_an_unclaimed_new_mono() {
-        let store = Store::open_monocode(Path::new(":memory:")).unwrap();
+        let store = Store::open(Path::new(":memory:")).unwrap();
         let mono = desktop_mono(
             &store,
             &json!({"id":"saved-mono", "sessionId":"missing-uuid"}),

@@ -1402,6 +1402,13 @@ pub trait StatefulInteractiveElement: InteractiveElement {
         self
     }
 
+    /// Mark this element as disabled, so assistive technology announces it as
+    /// unavailable.
+    fn aria_disabled(mut self, disabled: bool) -> Self {
+        self.interactivity().aria.disabled = Some(disabled);
+        self
+    }
+
     /// Set the toggled state for this element.
     fn aria_toggled(mut self, toggled: accesskit::Toggled) -> Self {
         self.interactivity().aria.toggled = Some(toggled);
@@ -2111,6 +2118,7 @@ pub(crate) struct AriaProperties {
     pub(crate) selected: Option<bool>,
     pub(crate) expanded: Option<bool>,
     pub(crate) toggled: Option<accesskit::Toggled>,
+    pub(crate) disabled: Option<bool>,
     pub(crate) numeric_value: Option<f64>,
     pub(crate) min_numeric_value: Option<f64>,
     pub(crate) max_numeric_value: Option<f64>,
@@ -3572,6 +3580,9 @@ impl Interactivity {
         }
         if let Some(toggled) = self.aria.toggled {
             node.set_toggled(toggled);
+        }
+        if self.aria.disabled == Some(true) {
+            node.set_disabled();
         }
         if let Some(value) = self.aria.numeric_value {
             node.set_numeric_value(value);
@@ -5309,6 +5320,29 @@ mod tests {
         assert_eq!(node.min_numeric_value(), Some(6.0));
         assert_eq!(node.max_numeric_value(), Some(72.0));
         assert_eq!(node.numeric_value_step(), Some(1.0));
+    }
+
+    #[test]
+    fn test_aria_disabled_sets_the_nodes_disabled_flag() {
+        let mut node = accesskit::Node::new(accesskit::Role::Switch);
+        div()
+            .id("switch")
+            .aria_disabled(true)
+            .interactivity()
+            .write_a11y_info(&mut node);
+        assert!(node.is_disabled());
+
+        let mut node = accesskit::Node::new(accesskit::Role::Switch);
+        div()
+            .id("switch")
+            .aria_disabled(false)
+            .interactivity()
+            .write_a11y_info(&mut node);
+        assert!(!node.is_disabled());
+
+        let mut node = accesskit::Node::new(accesskit::Role::Switch);
+        div().id("switch").interactivity().write_a11y_info(&mut node);
+        assert!(!node.is_disabled());
     }
 
     /// Two focusable, clickable elements ("a" and "b") used to exercise the

@@ -1,4 +1,4 @@
-//! CSS filter blur for account identities. Each paint stage needs its own layer:
+//! A blur for account identities. Each paint stage needs its own layer:
 //! GPUI batches a layer's quads before its glyphs regardless of insertion order.
 use crate::theme::*;
 use gpui::{
@@ -62,11 +62,7 @@ impl Element for Masked {
         cx: &mut App,
     ) {
         window.paint_layer(bounds, |window| self.child.paint(window, cx));
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
-        let quad = gpui::fill(bounds, content(0.02))
-            .border_color(gpui::backdrop_blur_marker(5. * window.scale_factor()));
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-        let quad = gpui::fill(bounds, pane_fill());
+        let quad = crate::ui::blurred(bounds, content(0.02), 5., pane_fill(), window);
         window.paint_layer(bounds, |window| window.paint_quad(quad));
     }
 }

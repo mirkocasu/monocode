@@ -1,7 +1,15 @@
-//! LinkedWorkItemUpdateNotice: shell-local card on the active session surface.
-use super::github_activity::Card;
-use crate::theme::*;
-use gpui::{Context, EventEmitter, Render, Role, Window, div, prelude::*, px};
+//! The linked work item update notice: shell-local card on the active session
+//! surface.
+use super::github_activity::GithubActivity;
+use crate::{
+    schedule::{self, Next, Rule},
+    theme::*,
+    ui::icon,
+};
+use gpui::{
+    Context, Entity, EventEmitter, Render, Role, Subscription, Window, div, prelude::*, px,
+};
+use std::time::Duration;
 #[derive(Clone)]
 pub(crate) enum LinkedActivityEvent {
     Acknowledge(i64),
@@ -18,64 +26,94 @@ pub(crate) enum Cleanup {
     Delete,
 }
 pub(crate) struct LinkedActivity {
-    card: Option<Card>,
+    session: i64,
+    github: Entity<GithubActivity>,
     cleanup: Option<Cleanup>,
     can_archive: bool,
     can_delete: bool,
+    _github: Subscription,
+    _clock: schedule::JobId,
 }
 impl EventEmitter<LinkedActivityEvent> for LinkedActivity {}
 impl LinkedActivity {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(
+        session: i64,
+        github: Entity<GithubActivity>,
+        can_archive: bool,
+        can_delete: bool,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let clock = schedule::every(
+            cx,
+            Duration::from_secs(60),
+            Rule::Visible,
+            move |this, _, cx| {
+                if this
+                    .github
+                    .read(cx)
+                    .card(this.session)
+                    .is_some_and(|card| !card.entries.is_empty())
+                {
+                    cx.notify();
+                    Next::Every
+                } else {
+                    Next::Idle
+                }
+            },
+        );
+        let github_sub = cx.observe(&github, move |this, github, cx| {
+            if github
+                .read(cx)
+                .card(this.session)
+                .is_some_and(|card| !card.entries.is_empty())
+            {
+                schedule::wake(clock, cx);
+            }
+            cx.notify();
+        });
         Self {
-            card: None,
+            session,
+            github,
             cleanup: None,
-            can_archive: false,
-            can_delete: false,
+            can_archive,
+            can_delete,
+            _github: github_sub,
+            _clock: clock,
         }
     }
-    pub(crate) fn set_snapshot(
+    pub(crate) fn set_cleanup_allowed(
         &mut self,
-        card: Option<Card>,
         can_archive: bool,
         can_delete: bool,
         cx: &mut Context<Self>,
     ) {
-        if self.card == card && self.can_archive == can_archive && self.can_delete == can_delete {
-            return;
+        if self.can_archive != can_archive || self.can_delete != can_delete {
+            self.can_archive = can_archive;
+            self.can_delete = can_delete;
+            cx.notify();
         }
-        if self.card.as_ref().map(|c| c.session) != card.as_ref().map(|c| c.session) {
-            self.cleanup = None;
-        }
-        self.card = card;
-        self.can_archive = can_archive;
-        self.can_delete = can_delete;
-        cx.notify();
     }
     /// Archive/delete callbacks acknowledge only after successful completion.
     pub(crate) fn finish_cleanup(&mut self, succeeded: bool, cx: &mut Context<Self>) {
         self.cleanup = None;
-        if succeeded && let Some(card) = &self.card {
-            cx.emit(LinkedActivityEvent::Acknowledge(card.session));
+        if succeeded {
+            cx.emit(LinkedActivityEvent::Acknowledge(self.session));
         }
         cx.notify();
     }
 }
 impl Render for LinkedActivity {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(card) = self.card.clone() else {
+        let Some(card) = self.github.read(cx).card(self.session) else {
             return div().into_any_element();
         };
         let session = card.session;
         let number = card.item.number;
-        let kind = if card.item.kind == "pr" {
-            "Pull request"
-        } else {
-            "Issue"
-        };
+        let item_kind = card.item_kind();
+        let kind = item_kind.label();
         let latest = card.entries.first();
-        let discussion = latest
-            .is_some_and(|e| matches!(e.kind.as_str(), "comment" | "review" | "review_comment"));
-        let commit = latest.is_some_and(|e| e.kind == "commit");
+        let discussion = latest.is_some_and(|e| e.kind.is_discussion());
+        let commit = latest.is_some_and(|e| e.kind.is_commit());
         let agent_label = if discussion {
             "Address with agent"
         } else if commit {
@@ -85,17 +123,14 @@ impl Render for LinkedActivity {
         };
         let open_label = if commit {
             "Open commit"
-        } else if card.item.kind == "pr" {
-            "Open PR"
         } else {
-            "Open issue"
+            item_kind.open_label()
         };
         let item_url = card.item.url.clone();
         let open_url = latest
             .filter(|e| !e.url.is_empty())
             .map(|e| e.url.clone())
             .unwrap_or_else(|| item_url.clone());
-        let prompt = card.prompt();
         let header = div()
             .flex()
             .items_center()
@@ -105,14 +140,7 @@ impl Render for LinkedActivity {
             .border_b_1()
             .border_color(content(0.1))
             .child(div().size(px(8.)).rounded_full().bg(accent_color()))
-            .child(icon(
-                if card.item.kind == "pr" {
-                    "git-pull-request"
-                } else {
-                    "circle-dashed"
-                },
-                14.,
-            ))
+            .child(icon(item_kind.icon(), 14.))
             .child(
                 div()
                     .flex_1()
@@ -171,18 +199,14 @@ impl Render for LinkedActivity {
                         .child(card.summary()),
                 ),
         );
+        let now = chrono::Utc::now().timestamp();
         for (ix, entry) in card.entries.iter().take(3).enumerate() {
             let url = entry.url.clone();
-            let label = match entry.kind.as_str() {
-                "commit" => format!("Commit {}", entry.id.chars().take(7).collect::<String>()),
-                "review" => "Review".into(),
-                "review_comment" => "Review comment".into(),
-                _ => "Comment".into(),
-            };
+            let label = entry.kind.label(&entry.id);
             let relative = chrono::DateTime::parse_from_rfc3339(&entry.created_at)
                 .ok()
                 .map(|at| {
-                    let minutes = (chrono::Utc::now().timestamp() - at.timestamp()).max(0) / 60;
+                    let minutes = (now - at.timestamp()).max(0) / 60;
                     if minutes < 1 {
                         "just now".into()
                     } else if minutes < 60 {
@@ -291,7 +315,7 @@ impl Render for LinkedActivity {
                                     .px(px(8.))
                                     .py(px(4.))
                                     .text_size(px(11.))
-                                    .text_color(gpui::rgb(0xfca5a5))
+                                    .text_color(gpui::rgb(crate::ui::DANGER_TEXT))
                                     .opacity(if busy || !self.can_delete { 0.4 } else { 1. })
                                     .when(!busy && self.can_delete, |d| {
                                         d.cursor_pointer().on_click(cx.listener(
@@ -327,6 +351,7 @@ impl Render for LinkedActivity {
                 .child(
                     div()
                         .id("linked-activity-agent")
+                        .debug_selector(|| "linked-activity-agent".into())
                         .role(Role::Button)
                         .cursor_pointer()
                         .flex_1()
@@ -339,9 +364,13 @@ impl Render for LinkedActivity {
                         .bg(content(1.))
                         .text_color(ink)
                         .hover(move |s| s.bg(content(0.85)).text_color(ink))
-                        .on_click(cx.listener(move |_, _, _, cx| {
-                            cx.emit(LinkedActivityEvent::Acknowledge(session));
-                            cx.emit(LinkedActivityEvent::AddToChat(session, prompt.clone()));
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(prompt) =
+                                this.github.read(cx).card(session).map(|card| card.prompt())
+                            {
+                                cx.emit(LinkedActivityEvent::Acknowledge(session));
+                                cx.emit(LinkedActivityEvent::AddToChat(session, prompt));
+                            }
                         }))
                         .child(agent_label),
                 )
@@ -377,5 +406,68 @@ impl Render for LinkedActivity {
             .w(px(320.))
             .child(body)
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::github_activity::{Card, Entry, EntryKind};
+    use super::*;
+    use gpui::{Modifiers, TestAppContext};
+    use monocode_core::session_groups::WorkItem;
+    use std::collections::HashMap;
+
+    #[gpui::test]
+    fn linked_activity_reads_model_directly_and_builds_prompt_on_click(cx: &mut TestAppContext) {
+        let github = cx.new(|_| GithubActivity::new(HashMap::new()));
+        let card = Card {
+            session: 9,
+            item: WorkItem {
+                kind: "pr".into(),
+                repo: "org/repo".into(),
+                number: 42,
+                url: "https://github.com/org/repo/pull/42".into(),
+            },
+            title: "Ship feature".into(),
+            state: "open".into(),
+            updated_at: 200,
+            entries: vec![Entry {
+                id: "1".into(),
+                kind: EntryKind::Comment,
+                author: "bob".into(),
+                text: "Looks good".into(),
+                created_at: "2026-01-01T00:00:00Z".into(),
+                url: "https://github.com/org/repo/pull/42#issuecomment-1".into(),
+            }],
+            details_error: false,
+            truncated: false,
+        };
+        let expected_prompt = card.prompt();
+        let (view, cx) =
+            cx.add_window_view(|_, cx| LinkedActivity::new(9, github.clone(), true, true, cx));
+        let got = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let sink = got.clone();
+        view.update(cx, |_, cx| {
+            cx.subscribe(&view, move |_, _, event: &LinkedActivityEvent, _| {
+                sink.borrow_mut().push(event.clone());
+            })
+            .detach();
+        });
+        github.update(cx, |feed, cx| feed.insert_card_for_test(card, cx));
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+
+        let button = cx.debug_bounds("linked-activity-agent").unwrap();
+        cx.simulate_click(button.center(), Modifiers::none());
+        cx.run_until_parked();
+
+        let events = got.borrow();
+        assert!(matches!(
+            events.as_slice(),
+            [
+                LinkedActivityEvent::Acknowledge(9),
+                LinkedActivityEvent::AddToChat(9, prompt)
+            ] if prompt == &expected_prompt
+        ));
     }
 }

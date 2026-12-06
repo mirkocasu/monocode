@@ -1,30 +1,49 @@
-//! The same mid-turn wire messages used by the React provider adapters.
+//! The mid-turn wire messages each provider accepts.
 use super::*;
 use crate::follow_up::Message;
 
 static STEER_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+/// How a running turn takes a follow-up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SteerWire {
+    Codex,
+    Claude,
+    Pi,
+    /// A `session/steer` notification, which has no reply.
+    AcpNotify,
+    /// A second `session/prompt`, acknowledged when the agent takes it.
+    AcpPrompt,
+    /// OpenCode's own turn loop queues follow-ups on its server.
+    OpenCode,
+}
+
 impl Kind {
+    pub(super) fn steer_wire(self) -> Option<SteerWire> {
+        match self.wire() {
+            Wire::Codex => Some(SteerWire::Codex),
+            Wire::Claude => Some(SteerWire::Claude),
+            Wire::Pi => Some(SteerWire::Pi),
+            Wire::OpenCode => Some(SteerWire::OpenCode),
+            Wire::Acp => match self {
+                Self::Cursor => Some(SteerWire::AcpNotify),
+                Self::Hermes => Some(SteerWire::AcpPrompt),
+                _ => None,
+            },
+            Wire::None => None,
+        }
+    }
     pub fn can_steer(self) -> bool {
-        matches!(
-            self,
-            Self::Codex
-                | Self::Claude
-                | Self::Cursor
-                | Self::Pi
-                | Self::Omp
-                | Self::Hermes
-                | Self::OpenCode
-        )
+        self.steer_wire().is_some()
     }
 }
 
 impl Protocol {
     pub(super) fn ready(&self) -> bool {
-        match self.request.kind {
-            Kind::Codex => self.active_turn.is_some(),
-            Kind::Claude | Kind::Pi | Kind::Omp => self.follow_up_ready,
-            _ => self.acp_active_session().is_some(),
+        match self.request.kind.wire() {
+            Wire::Codex => self.codex.active_turn.is_some(),
+            Wire::Claude | Wire::Pi => self.follow_up_ready,
+            Wire::Acp | Wire::OpenCode | Wire::None => self.acp_active_session().is_some(),
         }
     }
     pub(super) fn steer(
@@ -32,52 +51,40 @@ impl Protocol {
         message: Message,
         stdin: &mut impl Write,
     ) -> Result<Vec<Event>, String> {
-        if !self.request.kind.can_steer() || !self.ready() || self.done {
-            return Ok(vec![Event::FollowUpFailed {
-                id: message.id,
-                error: "The provider is not ready for a follow-up. Resume the queue to retry."
-                    .into(),
-            }]);
-        }
+        let Some(wire) = (self.request.kind.steer_wire()).filter(|_| self.ready() && !self.done)
+        else {
+            return Ok(vec![not_ready(message)]);
+        };
         let mut request = self.request.clone();
-        request.settings.attachments = message.attachments.clone();
+        request.turn.attachments = message.attachments.clone();
         request.prompt = super::commands::prepare_prompt(
             request.kind,
             message.prepared_prompt.as_deref().unwrap_or(&message.text),
             &request.cwd.to_string_lossy(),
             &message.attachments,
+            &request.turn.disabled_skill_paths,
         )?;
         // A retained message can be retried after its acknowledgement deadline.
         // Never let a late reply from that attempt acknowledge the retry.
-        let wire = format!(
+        let id = format!(
             "native-steer-{}-{}",
             message.id,
             STEER_SEQUENCE.fetch_add(1, Ordering::Relaxed)
         );
-        match request.kind {
-            Kind::Codex => write_json(
+        match wire {
+            SteerWire::Codex => write_json(
                 stdin,
-                json!({"id":wire,"method":"turn/steer","params":{"threadId":self.request.provider_id,"expectedTurnId":self.active_turn,"input":request.codex_input()}}),
+                json!({"id":id,"method":"turn/steer","params":{"threadId":self.request.provider_id,"expectedTurnId":self.codex.active_turn,"input":request.codex_input()}}),
             )?,
-            Kind::Claude => {
-                let prompt = if request.settings.effort.as_deref() == Some("ultrathink") {
-                    if request.prompt.is_empty() {
-                        "Ultrathink:".into()
-                    } else {
-                        format!("Ultrathink:\n{}", request.prompt)
-                    }
-                } else {
-                    request.prompt.clone()
-                };
+            SteerWire::Claude => {
                 write_json(
                     stdin,
-                    json!({"type":"user","session_id":"","parent_tool_use_id":null,"message":{"role":"user","content":request.claude_content(&prompt)?}}),
+                    json!({"type":"user","session_id":"","parent_tool_use_id":null,"message":{"role":"user","content":request.claude_content()?}}),
                 )?;
-                self.text_key = None;
-                return Ok(vec![Event::FollowUp(message)]);
+                return Ok(vec![self.between_answers(Event::FollowUp(message))]);
             }
-            Kind::Pi | Kind::Omp => {
-                let mut command = json!({"id":wire,"type":"steer","message":request.prompt.trim()});
+            SteerWire::Pi => {
+                let mut command = json!({"id":id,"type":"steer","message":request.prompt.trim()});
                 let images = request.pi_images()?;
                 if images.as_array().is_some_and(|images| !images.is_empty()) {
                     command["images"] = images;
@@ -90,32 +97,23 @@ impl Protocol {
                 }
                 write_json(stdin, command)?;
             }
-            Kind::Cursor => {
+            SteerWire::AcpNotify => {
                 let params =
                     json!({"sessionId":self.acp_active_session(),"prompt":request.acp_content()?});
-                // Match Cursor's adapter: retry the older notification name
-                // only when writing the current one fails.
-                if write_json(
+                write_json(
                     stdin,
                     json!({"jsonrpc":"2.0","method":"session/steer","params":params}),
-                )
-                .is_err()
-                {
-                    write_json(
-                        stdin,
-                        json!({"jsonrpc":"2.0","method":"_session/steer","params":params}),
-                    )?;
-                }
-                self.text_key = None;
-                return Ok(vec![Event::FollowUp(message)]);
+                )?;
+                return Ok(vec![self.between_answers(Event::FollowUp(message))]);
             }
-            Kind::Hermes | Kind::OpenCode => write_json(
+            SteerWire::AcpPrompt => write_json(
                 stdin,
-                json!({"jsonrpc":"2.0","id":wire,"method":"session/prompt","params":{"sessionId":self.acp_active_session(),"prompt":request.acp_content()?}}),
+                json!({"jsonrpc":"2.0","id":id,"method":"session/prompt","params":{"sessionId":self.acp_active_session(),"prompt":request.acp_content()?}}),
             )?,
-            _ => unreachable!(),
+            // OpenCode turns run in their own loop, never through a Protocol.
+            SteerWire::OpenCode => return Ok(vec![not_ready(message)]),
         }
-        self.steering.insert(wire, (message, Instant::now()));
+        self.steering.insert(id, (message, Instant::now()));
         Ok(Vec::new())
     }
     pub(super) fn steer_response(&mut self, value: &Value) -> Option<Vec<Event>> {
@@ -145,18 +143,12 @@ impl Protocol {
                 error: error.into(),
             }])
         } else {
-            self.text_key = None;
-            Some(vec![Event::FollowUp(message)])
+            Some(vec![self.between_answers(Event::FollowUp(message))])
         }
     }
     pub(super) fn expire_steering(&mut self) -> Vec<Event> {
-        // These are acknowledgement deadlines, not turn deadlines. Codex's
-        // JSON-RPC steer request deliberately waits without a response timer.
-        let timeout = match self.request.kind {
-            Kind::Pi | Kind::Omp => Duration::from_secs(15),
-            Kind::Hermes => Duration::from_secs(20),
-            Kind::OpenCode => Duration::from_secs(30),
-            _ => return Vec::new(),
+        let Some(timeout) = deadlines::steer_acknowledgement(self.request.kind) else {
+            return Vec::new();
         };
         let expired: Vec<_> = self
             .steering
@@ -175,11 +167,19 @@ impl Protocol {
     }
 }
 
+fn not_ready(message: Message) -> Event {
+    Event::FollowUpFailed {
+        id: message.id,
+        error: "The provider is not ready for a follow-up. Resume the queue to retry.".into(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     fn protocol(kind: Kind) -> Protocol {
         let mut p = Protocol::new(Request {
+            owner: None,
             kind,
             binary: "unused".into(),
             cwd: "/tmp".into(),
@@ -187,8 +187,9 @@ mod tests {
             provider_id: Some("thread".into()),
             model: None,
             settings: Default::default(),
+            turn: Default::default(),
         });
-        p.active_turn = Some("turn".into());
+        p.codex.active_turn = Some("turn".into());
         p.follow_up_ready = true;
         p
     }
@@ -229,6 +230,57 @@ mod tests {
                 .unwrap(),
             vec![Event::FollowUp(message)]
         );
+    }
+    #[test]
+    fn every_kind_that_says_it_steers_takes_a_follow_up_and_no_other_does() {
+        for kind in Kind::ALL {
+            let mut p = protocol(kind);
+            p.acp_prompting("session");
+            let mut out = Vec::new();
+            let message = Message {
+                id: "any".into(),
+                text: "follow up".into(),
+                ..Default::default()
+            };
+            let events = p.steer(message, &mut out).unwrap();
+            let refused = matches!(events.as_slice(), [Event::FollowUpFailed { .. }]);
+            let steers = kind.can_steer() && kind != Kind::OpenCode;
+            assert_eq!(refused, !steers, "{kind:?}");
+            assert_eq!(out.is_empty(), !steers, "{kind:?}");
+        }
+    }
+    #[test]
+    fn a_cursor_steer_that_cannot_be_written_is_reported_and_not_resent_under_another_name() {
+        struct FailsOnce {
+            failed: bool,
+            written: Vec<u8>,
+        }
+        impl Write for FailsOnce {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                if !self.failed {
+                    self.failed = true;
+                    return Err(std::io::ErrorKind::BrokenPipe.into());
+                }
+                self.written.extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut p = protocol(Kind::Cursor);
+        p.acp_prompting("session");
+        let mut stdin = FailsOnce {
+            failed: false,
+            written: Vec::new(),
+        };
+        let message = Message {
+            id: "three".into(),
+            text: "follow up".into(),
+            ..Default::default()
+        };
+        assert!(p.steer(message, &mut stdin).is_err());
+        assert!(stdin.written.is_empty());
     }
     #[test]
     fn claude_and_pi_use_their_existing_stream_protocols() {
@@ -293,6 +345,7 @@ for line in sys.stdin:
         let mut output = String::new();
         run_with_controls(
             Request {
+                owner: None,
                 kind: Kind::Codex,
                 binary,
                 cwd: temp.path().into(),
@@ -300,6 +353,7 @@ for line in sys.stdin:
                 provider_id: None,
                 model: None,
                 settings: Default::default(),
+                turn: Default::default(),
             },
             Arc::new(AtomicBool::new(false)),
             Some(receive),

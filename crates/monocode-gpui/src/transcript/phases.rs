@@ -1,9 +1,13 @@
 //! Reasoning and calls share a phase until assistant prose starts the next one.
+use super::Presented;
 use monocode_core::{
-    tool::{ToolCall, ToolState, tasks::Panel},
-    transcript::Row,
+    tool::{ToolState, tasks::PanelKind},
+    transcript::{Role as RowRole, Row, message_end, turn_key},
 };
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 #[derive(Default)]
 pub(crate) struct Phases {
@@ -19,7 +23,7 @@ pub(crate) struct Group {
     pub end: usize,
     pub last: usize,
     pub steps: usize,
-    pub calls: Vec<ToolCall>,
+    pub calls: Vec<Arc<Presented>>,
 }
 impl Phases {
     pub fn at(&self, message: usize) -> Option<&Group> {
@@ -27,58 +31,69 @@ impl Phases {
     }
 }
 
-pub(crate) fn collect(rows: &[Row], from: usize, streaming: bool) -> Phases {
+/// The key of the turn a stream is writing, while one is.
+pub(crate) fn live_turn(rows: &[Row], streaming: bool) -> Option<usize> {
+    streaming.then(|| turn_key(rows))
+}
+
+/// Whether the delegated run `call` at `at` stays outside the work fold: it is
+/// live in the streaming turn, or it failed and its report must stay visible.
+pub(crate) fn pins(call: &Presented, at: usize, live_turn: Option<usize>) -> bool {
+    call.panel_kind() == Some(PanelKind::Agent)
+        && (live_turn.is_some_and(|turn| at >= turn)
+            || matches!(call.state, ToolState::Failed | ToolState::Cancelled))
+}
+
+/// `tool` reads the tool message starting at a source row. A tool call is one
+/// row holding the whole call as JSON, so its message never spans rows.
+pub(crate) fn collect(
+    rows: &[Row],
+    from: usize,
+    streaming: bool,
+    mut tool: impl FnMut(usize) -> Option<Arc<Presented>>,
+) -> Phases {
     let mut result = Phases::default();
     let mut members = Vec::new();
     let mut calls = Vec::new();
-    let live_turn = streaming.then(|| rows.iter().rposition(Row::is_prompt).map_or(0, |i| i + 1));
-    let turn = rows[..from]
-        .iter()
-        .rposition(Row::is_prompt)
-        .map_or(0, |i| i + 1);
-    let mut leading = !rows[turn..from]
-        .iter()
-        .any(|r| r.role == "tool" || (r.role == "assistant" && !r.text.trim().is_empty()));
-    let flush = |end, members: &mut Vec<usize>, calls: &mut Vec<ToolCall>, result: &mut Phases| {
-        if let (Some(&start), Some(&last)) = (members.first(), members.last()) {
-            for &at in members.iter() {
-                result.messages.insert(at, result.groups.len());
+    let live_turn = live_turn(rows, streaming);
+    let turn = turn_key(&rows[..from]);
+    let mut leading = !rows[turn..from].iter().any(|r| {
+        r.role == RowRole::Tool || (r.role == RowRole::Assistant && !r.text.trim().is_empty())
+    });
+    let flush =
+        |end, members: &mut Vec<usize>, calls: &mut Vec<Arc<Presented>>, result: &mut Phases| {
+            if let (Some(&start), Some(&last)) = (members.first(), members.last()) {
+                for &at in members.iter() {
+                    result.messages.insert(at, result.groups.len());
+                }
+                result.groups.push(Group {
+                    start,
+                    end,
+                    last,
+                    steps: members.len(),
+                    calls: std::mem::take(calls),
+                });
+                members.clear();
             }
-            result.groups.push(Group {
-                start,
-                end,
-                last,
-                steps: members.len(),
-                calls: std::mem::take(calls),
-            });
-            members.clear();
-        }
-    };
+        };
     // Only rebuild the changed suffix; older tool payloads stay virtualized.
     let mut at = from;
     while at < rows.len() {
-        let end = (at + 1..rows.len())
-            .find(|&i| rows[i].first)
-            .unwrap_or(rows.len());
-        let role = rows[at].role.as_str();
+        let end = message_end(rows, at);
+        let role = &rows[at].role;
         let readable = rows[at..end].iter().any(|r| !r.text.trim().is_empty());
-        if matches!(role, "reasoning" | "assistant") && !readable {
+        if matches!(role, RowRole::Reasoning | RowRole::Assistant) && !readable {
             result.hidden.insert(at);
-        } else if role == "reasoning" {
+        } else if *role == RowRole::Reasoning {
             members.push(at);
-        } else if role == "tool"
-            && let Ok(mut call) = serde_json::from_str::<ToolCall>(&rows[at].text)
+        } else if *role == RowRole::Tool
+            && let Some(call) = tool(at)
         {
-            let standalone = match call.panel() {
-                Some(Panel::Agent(_))
-                    if live_turn.is_some_and(|turn| at >= turn)
-                        || matches!(call.state, ToolState::Failed | ToolState::Cancelled) =>
-                {
-                    result.pinned.insert(at);
-                    true
-                }
-                Some(Panel::Tasks(_)) => true,
-                _ => false,
+            let standalone = if pins(&call, at, live_turn) {
+                result.pinned.insert(at);
+                true
+            } else {
+                call.panel_kind() == Some(PanelKind::Tasks)
             };
             if standalone {
                 flush(at, &mut members, &mut calls, &mut result);
@@ -93,28 +108,23 @@ pub(crate) fn collect(rows: &[Row], from: usize, streaming: bool) -> Phases {
                 flush(at, &mut members, &mut calls, &mut result);
             }
             members.push(at);
-            // Summaries never need command output; do not retain another copy.
-            call.output = String::new();
-            if let Some(Panel::Agent(run)) = &mut call.panel {
-                run.steps.clear();
-            }
             calls.push(call);
             leading = false;
             if compaction {
                 flush(end, &mut members, &mut calls, &mut result);
             }
-        } else if role == "visual" {
+        } else if *role == RowRole::Visual {
             // A visual published mid-work belongs to that work; it must not
             // split the group around the call that published it.
         } else {
-            // React's first assistant message replaces the initial private think.
-            if role == "assistant" && leading && calls.is_empty() {
+            // The first assistant message replaces the initial private think.
+            if *role == RowRole::Assistant && leading && calls.is_empty() {
                 result.hidden.extend(members.drain(..));
             }
             flush(at, &mut members, &mut calls, &mut result);
             if rows[at].is_prompt() {
                 leading = true;
-            } else if role != "system" {
+            } else if *role != RowRole::System {
                 leading = false;
             }
         }
@@ -127,8 +137,9 @@ pub(crate) fn collect(rows: &[Row], from: usize, streaming: bool) -> Phases {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use monocode_core::tool::ToolCall;
     fn build(rows: &[Row]) -> Phases {
-        collect(rows, 0, false)
+        collect(rows, 0, false, |at| super::super::presented::read(rows, at))
     }
     fn row(role: &str, text: &str) -> Row {
         Row {
@@ -136,6 +147,7 @@ mod tests {
             text: text.into(),
             first: true,
             sent_at: None,
+            action: None,
         }
     }
     fn tool() -> Row {
@@ -184,6 +196,36 @@ mod tests {
         assert_eq!(phases.at(5).unwrap().start, 5);
     }
     #[test]
+    fn a_delegated_run_is_pinned_by_one_rule_for_the_fold_and_the_rebuild() {
+        let agent = |state| {
+            let mut call = ToolCall::new("run", "Task");
+            call.state = state;
+            row("tool", &serde_json::to_string(&call).unwrap())
+        };
+        let rows = [
+            row("user", "Delegate"),
+            agent(ToolState::Running),
+            agent(ToolState::Completed),
+            agent(ToolState::Failed),
+        ];
+        for streaming in [false, true] {
+            let live = live_turn(&rows, streaming);
+            let phases = collect(&rows, 0, streaming, |at| {
+                super::super::presented::read(&rows, at)
+            });
+            for at in 1..rows.len() {
+                let call = super::super::presented::read(&rows, at).unwrap();
+                assert_eq!(
+                    pins(&call, at, live),
+                    phases.pinned.contains(&at),
+                    "row {at} while streaming={streaming}"
+                );
+            }
+            assert_eq!(phases.pinned.len(), if streaming { 3 } else { 1 });
+        }
+    }
+
+    #[test]
     fn initial_placeholder_is_replaced_by_prose_but_not_by_tools() {
         let phases = build(&[
             row("user", "Check"),
@@ -199,19 +241,21 @@ mod tests {
 
     #[test]
     fn incremental_groups_preserve_source_ids_and_ignore_older_payloads() {
-        let phases = collect(
-            &[
-                row("user", "Earlier"),
-                tool(),
-                row("assistant", "Done"),
-                row("user", "Current"),
-                row("assistant", "Checking"),
-                row("reasoning", "Compare paths"),
-                tool(),
-            ],
-            5,
-            false,
-        );
+        let rows = [
+            row("user", "Earlier"),
+            tool(),
+            row("assistant", "Done"),
+            row("user", "Current"),
+            row("assistant", "Checking"),
+            row("reasoning", "Compare paths"),
+            tool(),
+        ];
+        let mut read = Vec::new();
+        let phases = collect(&rows, 5, false, |at| {
+            read.push(at);
+            super::super::presented::read(&rows, at)
+        });
+        assert_eq!(read, [6]);
         assert!(phases.at(1).is_none());
         let group = phases.at(5).unwrap();
         assert_eq!((group.start, group.last, group.steps), (5, 6, 2));

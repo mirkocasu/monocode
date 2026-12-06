@@ -1,8 +1,31 @@
 //! Background session names never join or rewrite the user's provider history.
-use super::*;
-use monocode_core::session_title::{TextModel, display_title};
+use super::{Conversation, SessionChanged};
+use gpui::Context;
+use monocode_core::{
+    provider::Kind,
+    session_title::{TextModel, display_title},
+};
+use std::{
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+/// The title a session is created with and keeps until it is named.
+pub(super) fn placeholder(kind: Kind) -> String {
+    format!("New {} session", kind.label())
+}
 
 impl Conversation {
+    /// Every form `display_title` shows as "New session": older stores named
+    /// a new session after its provider alone.
+    pub(super) fn untitled(&self) -> bool {
+        let kind = Kind::from_id(&self.summary.provider);
+        let title = &self.summary.title;
+        *title == self.summary.provider || title == kind.label() || *title == placeholder(kind)
+    }
     /// The background model picked in Settings, else this session's harness.
     /// Only the session's own provider reuses the session's account.
     pub(super) fn background_text_model(&self, cx: &gpui::App) -> TextModel {
@@ -26,31 +49,22 @@ impl Conversation {
             None => TextModel::automatic(kind, account),
         }
     }
-    /// Tauri's sessionDisplayTitle: the harness prefix belongs to persistence,
-    /// while every conversation headline shows only the user's title.
+    /// The harness prefix belongs to persistence, while every conversation
+    /// headline shows only the user's title.
     pub(crate) fn display_title(&self) -> String {
         display_title(&self.summary.title, &self.summary.provider).replace('\n', " ")
     }
     pub(crate) fn rename(&mut self, title: String, cx: &mut Context<Self>) {
         self.cancel_title_generation();
         self.summary.title = title;
-        cx.emit(SessionChanged);
+        cx.emit(SessionChanged::Title);
         cx.notify();
     }
     pub(super) fn cancel_title_generation(&mut self) {
-        if let Some(cancel) = self.title_cancel.take() {
-            cancel.store(true, Ordering::Relaxed);
-        }
+        self.turn.cancel_title();
     }
     pub(super) fn generate_title(&mut self, message: &str, cx: &mut Context<Self>) {
-        if self.summary.has_messages
-            || self.settings.mono.is_some()
-            || self.summary.title
-                != format!(
-                    "New {} session",
-                    Kind::from_id(&self.summary.provider).label()
-                )
-        {
+        if self.summary.has_messages || self.mono.is_active() || !self.untitled() {
             return;
         }
         self.cancel_title_generation();
@@ -67,42 +81,35 @@ impl Conversation {
         }
         self.summary.title = seed.clone();
         let cancel = Arc::new(AtomicBool::new(false));
-        self.title_cancel = Some(cancel.clone());
+        self.turn.set_title_cancel(cancel.clone());
         let text = self.background_text_model(cx);
-        let cwd = self
-            .settings
-            .worktree_cwd
-            .clone()
-            .unwrap_or_else(|| self.summary.cwd.clone());
+        let cwd = self.execution_cwd().to_owned();
         let message = message.to_owned();
         let id = self.summary.id;
         let store = self.store.clone();
+        let outside = crate::outside::get(cx);
         let expected = seed.clone();
         let flag = cancel.clone();
         let work = cx.background_executor().spawn(async move {
             // Persist the fallback before generation so a fast response cannot
             // race its initial write, and never overwrite a saved manual name.
-            let titled = locked(&store)
-                .and_then(|s| s.replace_title(id, &placeholder, &expected))
+            let titled = store
+                .remote()
+                .replace_title(id, &placeholder, &expected)
                 .unwrap_or(false);
-            // GPUI unit tests use synthetic conversations. Live-provider checks
-            // are opt-in; the core runner is tested with isolated CLI fixtures.
-            let generated = if !titled || cfg!(test) {
-                None
-            } else {
-                monocode_core::session_title::generate_for(text, Path::new(&cwd), &message, flag)
-            };
-            // Tauri's resolveLinkedWorkItem: a pasted issue or PR links the
-            // session even when a manual name kept the title. Tests never shell
-            // out to `gh`, so they only see pasted URLs.
-            let linked = if cfg!(test) {
-                monocode_core::session_groups::parse_github_work_item(&message)
-            } else {
-                monocode_core::session_groups::resolve_work_item(
+            let generated = outside
+                .as_ref()
+                .filter(|_| titled)
+                .and_then(|outside| outside.title(text, Path::new(&cwd), &message, flag));
+            // A pasted issue or PR links the session even when a manual name
+            // kept the title.
+            let linked = match &outside {
+                Some(outside) => outside.work_item(
                     &message,
                     Path::new(&cwd),
                     generated.as_ref().and_then(|g| g.work_item.as_ref()),
-                )
+                ),
+                None => monocode_core::session_groups::parse_github_work_item(&message),
             };
             (generated, linked)
         });
@@ -135,10 +142,10 @@ impl Conversation {
         let id = self.summary.id;
         cx.background_executor()
             .spawn(async move {
-                let _ = locked(&store).and_then(|s| s.set_work_item(id, Some(&item)));
+                let _ = store.remote().set_work_item(id, Some(&item));
             })
             .detach();
-        cx.emit(SessionChanged);
+        cx.emit(SessionChanged::Summary);
         cx.notify();
     }
     pub(super) fn apply_generated_title(
@@ -156,17 +163,27 @@ impl Conversation {
         let seed = seed.to_owned();
         cx.background_executor()
             .spawn(async move {
-                let _ = locked(&store).and_then(|s| s.replace_title(id, &seed, &title));
+                let _ = store.remote().replace_title(id, &seed, &title);
             })
             .detach();
-        cx.emit(SessionChanged);
+        cx.emit(SessionChanged::Title);
         cx.notify();
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::Conversation;
+    use crate::store::{Database, locked};
+    use gpui::prelude::*;
+    use monocode_core::session_title::display_title;
+    use std::{
+        path::Path,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+    };
     #[test]
     fn presentation_removes_only_the_sessions_own_canonical_provider_prefix() {
         assert_eq!(display_title("codex · Fix sidebar", "codex"), "Fix sidebar");
@@ -191,12 +208,58 @@ mod tests {
         }
     }
     #[gpui::test]
+    fn a_named_title_and_linked_issue_come_from_the_outside_services(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let store =
+            Database::new(monocode_core::store::Store::open(Path::new(":memory:")).unwrap());
+        let summary = locked(&store).unwrap().create("codex", "/tmp").unwrap();
+        cx.update(|cx| {
+            crate::outside::install(
+                Arc::new(crate::outside::fake::Fake {
+                    title: Some("Fix the login redirect".into()),
+                    ..Default::default()
+                }),
+                cx,
+            )
+        });
+        let view = cx.new(|cx| Conversation::new(summary, store.clone(), cx));
+        view.update(cx, |v, cx| {
+            v.generate_title("login sends me home https://github.com/a/b/issues/7", cx);
+            assert_eq!(
+                v.summary.title,
+                "login sends me home https://github.com/a/b"
+            );
+        });
+        cx.run_until_parked();
+        view.update(cx, |v, _| {
+            assert_eq!(v.summary.title, "Fix the login redirect");
+            assert_eq!(v.summary.work_item.as_ref().map(|i| i.number), Some(7));
+        });
+    }
+    #[gpui::test]
+    fn without_the_outside_services_the_seed_stays_and_only_pasted_links_attach(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let store =
+            Database::new(monocode_core::store::Store::open(Path::new(":memory:")).unwrap());
+        let summary = locked(&store).unwrap().create("codex", "/tmp").unwrap();
+        let view = cx.new(|cx| Conversation::new(summary, store.clone(), cx));
+        view.update(cx, |v, cx| {
+            v.generate_title("see https://github.com/a/b/pull/9", cx)
+        });
+        cx.run_until_parked();
+        view.update(cx, |v, _| {
+            assert_eq!(v.summary.title, "see https://github.com/a/b/pull/9");
+            assert_eq!(v.summary.work_item.as_ref().map(|i| i.number), Some(9));
+        });
+    }
+    #[gpui::test]
     fn late_generated_titles_preserve_manual_names_and_conversation_history(
         cx: &mut gpui::TestAppContext,
     ) {
-        let store = Arc::new(std::sync::Mutex::new(
-            monocode_core::store::Store::open(Path::new(":memory:")).unwrap(),
-        ));
+        let store =
+            Database::new(monocode_core::store::Store::open(Path::new(":memory:")).unwrap());
         let summary = locked(&store).unwrap().create("codex", "/tmp").unwrap();
         let id = summary.id;
         let view = cx.new(|cx| Conversation::new(summary, store.clone(), cx));
@@ -208,7 +271,7 @@ mod tests {
         view.update(cx, |v, cx| {
             assert_eq!(v.summary.title, "Improve session filtering");
             let cancelled = Arc::new(AtomicBool::new(false));
-            v.title_cancel = Some(cancelled.clone());
+            v.turn.set_title_cancel(cancelled.clone());
             v.rename("My session name".into(), cx);
             assert!(cancelled.load(Ordering::Relaxed));
             v.apply_generated_title(
@@ -224,9 +287,8 @@ mod tests {
     fn first_prompts_link_a_pasted_pull_request_without_replacing_a_link(
         cx: &mut gpui::TestAppContext,
     ) {
-        let store = Arc::new(std::sync::Mutex::new(
-            monocode_core::store::Store::open(Path::new(":memory:")).unwrap(),
-        ));
+        let store =
+            Database::new(monocode_core::store::Store::open(Path::new(":memory:")).unwrap());
         let prompt = "hey lets review this pr\n\nhttps://github.com/acme/app/pull/1142 its for the native one";
         let fresh = |cx: &mut gpui::TestAppContext| {
             let mut summary = locked(&store).unwrap().create("codex", "/tmp").unwrap();

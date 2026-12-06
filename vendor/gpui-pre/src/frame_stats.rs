@@ -1,17 +1,19 @@
 //! Opt-in frame counters for finding out what drives redraws.
 //!
 //! Collection is off until [`enable`] is called, so a normal run pays one
-//! relaxed atomic load per draw. All counting happens on the main thread.
+//! relaxed atomic load per draw. All counting happens on the main thread,
+//! except for [`wakeup`], which any thread may record.
 
 use crate::EntityId;
 use collections::{FxHashMap, FxHashSet};
 use std::{
     cell::RefCell,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, Ordering},
     time::Duration,
 };
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
+static WAKEUPS: AtomicU32 = AtomicU32::new(0);
 
 /// Start counting frames. There is no way to stop; it is meant for a whole run.
 pub fn enable() {
@@ -32,6 +34,8 @@ pub struct FrameStats {
     pub layout_frames: u32,
     /// Frames where only `notify_paint` (animation steps) changed views.
     pub paint_frames: u32,
+    /// Frames that only ran live paint again, rendering no view.
+    pub live_frames: u32,
     /// Frames that redrew the whole window, such as a resize or `refresh`.
     pub refresh_frames: u32,
     /// Time spent inside `Window::draw`.
@@ -47,6 +51,8 @@ pub struct FrameStats {
     pub origins: Vec<(&'static str, u32)>,
     /// Named counts the app added with [`count`], largest first.
     pub counters: Vec<(&'static str, u32)>,
+    /// Times work was queued for the main thread, drawing or not.
+    pub wakeups: u32,
 }
 
 #[derive(Default)]
@@ -75,8 +81,18 @@ pub fn take() -> FrameStats {
         stats
             .counters
             .sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+        stats.wakeups = WAKEUPS.swap(0, Ordering::Relaxed);
         stats
     })
+}
+
+/// Records that work was queued for the main thread. A no-op until
+/// [`enable`]; safe to call from any thread.
+#[inline]
+pub(crate) fn wakeup() {
+    if enabled() {
+        WAKEUPS.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// Adds one to a named count shown with the frame stats, for app code that
@@ -103,7 +119,7 @@ pub(crate) fn begin_frame(origins: impl IntoIterator<Item = EntityId>) {
     });
 }
 
-pub(crate) fn end_frame(elapsed: Duration, layout: bool, refresh: bool) {
+pub(crate) fn end_frame(elapsed: Duration, layout: bool, refresh: bool, live: bool) {
     STATS.with_borrow_mut(|acc| {
         let stats = &mut acc.stats;
         stats.frames += 1;
@@ -111,6 +127,8 @@ pub(crate) fn end_frame(elapsed: Duration, layout: bool, refresh: bool) {
             stats.refresh_frames += 1;
         } else if layout {
             stats.layout_frames += 1;
+        } else if live {
+            stats.live_frames += 1;
         } else {
             stats.paint_frames += 1;
         }

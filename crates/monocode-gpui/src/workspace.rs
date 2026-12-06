@@ -2,9 +2,18 @@
 //! A title tab is keyed by one of its sessions; a tab holding more than one
 //! pane keeps its split tree in `layouts` and its last focused pane in
 //! `focused`. `active` is always the focused session.
-use crate::pane_layout::{Edge, PaneNode, SplitDir, leaf};
+use crate::pane_layout::{Edge, LayoutLeaf, LeafIds, PaneNode, SplitDir, leaf};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+pub(crate) const PROJECT_RAIL_WIDTH_MIN: f32 = 176.;
+pub(crate) const PROJECT_RAIL_WIDTH_MAX: f32 = 360.;
+pub(crate) const PROJECT_RAIL_WIDTH_DEFAULT: f32 = 220.;
+pub(crate) const SIDEBAR_WIDTH_MIN: f32 = 200.;
+pub(crate) const SIDEBAR_WIDTH_MAX: f32 = 560.;
+pub(crate) const SIDEBAR_WIDTH_DEFAULT: f32 = 260.;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(crate) enum AppView {
@@ -52,27 +61,18 @@ impl TitleTab {
 }
 
 /// A named section of projects in the original project navigation.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub(crate) struct ProjectRailGroup {
-    pub id: String,
-    pub name: String,
-    pub collapsed: bool,
-    pub color_index: Option<usize>,
-    pub custom_color: Option<String>,
-    pub mascot: Option<String>,
-}
+pub(crate) use monocode_core::prefs_schema::ProjectRailGroup;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct Workspace {
     pub window: crate::window_state::WindowState,
-    pub tabs: Vec<i64>,
-    pub title_order: Vec<TitleTab>,
+    tabs: Vec<i64>,
+    title_order: Vec<TitleTab>,
     /// Tabs pinned to the strip's left edge as icon cards, in pin order.
     /// Each stays in `title_order` too; this only marks and orders them.
-    pub pinned_tabs: Vec<TitleTab>,
-    pub scope_focus: HashMap<String, TitleTab>,
+    pinned_tabs: Vec<TitleTab>,
+    scope_focus: HashMap<String, TitleTab>,
     /// Sidebar narrowing belongs to this run. Reopen on the full project,
     /// while saved conversations retain their own execution directories.
     #[serde(skip)]
@@ -81,19 +81,19 @@ pub(crate) struct Workspace {
     /// their execution directory. Like workspace selection, these pins are local
     /// to the current run and disappear when their tabs close.
     #[serde(skip)]
-    pub tab_workspaces: HashMap<i64, String>,
+    tab_workspaces: HashMap<i64, String>,
     pub active: Option<i64>,
-    pub projects: Vec<String>,
+    projects: Vec<String>,
     /// Projects archived from the rail, newest first. Their chats stay in
     /// history; adding the project again takes it out of this list.
-    pub archived_projects: Vec<String>,
+    archived_projects: Vec<String>,
     pub project: String,
     /// Last focused open session in each project, independent of tab order.
     pub project_focus: HashMap<String, i64>,
     pub recent_files: HashMap<String, Vec<String>>,
     pub collapsed: HashSet<String>,
     pub sidebar_visible: bool,
-    pub sidebar_width: f32,
+    sidebar_width: f32,
     pub compact_session_cards: bool,
     /// The Search field heading the sidebar; ⌘K opens search either way.
     pub sidebar_search_visible: bool,
@@ -104,46 +104,56 @@ pub(crate) struct Workspace {
     /// The inset right panel: open state, tab, width and tab order.
     pub right_panel_open: bool,
     pub right_panel_tab: crate::right_panel::RightTab,
-    pub right_panel_width: f32,
-    pub right_panel_tabs: Vec<crate::right_panel::RightTab>,
+    right_panel_width: f32,
+    right_panel_tabs: Vec<crate::right_panel::RightTab>,
     pub changes_view: crate::changes::ChangesView,
     /// Each tab's file/review pane beside its chat.
-    pub reviews: std::collections::HashMap<i64, crate::review::ReviewState>,
+    reviews: HashMap<i64, crate::review::ReviewState>,
     /// Independent file panes use negative IDs in the layout tree. Their
     /// originating session supplies project/worktree scope and Add to Chat.
-    pub review_owners: HashMap<i64, i64>,
+    review_owners: HashMap<i64, i64>,
     /// Monos dragged into a split, by their negative pane IDs. Each keeps the
     /// Mono tab it came from, which it becomes again once it stands alone.
-    pub mono_panes: HashMap<i64, TitleTab>,
+    mono_panes: HashMap<i64, TitleTab>,
     /// Terminals pulled out of a dock into a split or onto the title strip,
     /// by their negative pane IDs. Like file panes, each borrows its owner
     /// session's project and worktree scope.
-    pub terminal_panes: HashMap<i64, TerminalPane>,
+    terminal_panes: HashMap<i64, TerminalPane>,
     /// Split trees of tabs with more than one pane, by tab key.
-    pub layouts: HashMap<i64, PaneNode>,
+    layouts: HashMap<i64, PaneNode>,
     /// The pane each split tab returns to when it is activated.
-    pub focused: HashMap<i64, i64>,
-    /// Each project's terminal dock (ProjectTerminalDock), by project path.
-    pub docks: HashMap<String, TerminalDock>,
+    focused: HashMap<i64, i64>,
+    /// Each project's terminal dock, by project path.
+    docks: HashMap<String, TerminalDock>,
     /// Each project's saved commands, run from the footer's Actions button.
     pub actions: HashMap<String, Vec<ProjectAction>>,
     /// The id of the action each project last ran; the footer shows it.
     pub last_actions: HashMap<String, String>,
-    /// Original layout: separate project and session sidebars.
-    pub classic_layout: bool,
-    /// The new single-sidebar layout can keep its full-height, square frame.
-    pub new_layout_boxy: bool,
+    /// Saved as two flags; read through `layout_mode`. The Focused frame
+    /// choice is kept while the classic layout is on, so leaving it
+    /// restores it.
+    classic_layout: bool,
+    new_layout_boxy: bool,
     pub project_rail_open: bool,
-    pub project_rail_monos_pinned: bool,
-    pub project_rail_width: f32,
-    pub project_rail_pinned: HashSet<String>,
-    pub project_rail_groups: Vec<ProjectRailGroup>,
-    pub project_rail_assignments: HashMap<String, String>,
+    /// Read from snapshots saved before the pin lived in the preferences;
+    /// `restore` moves it there and it is never written back.
+    #[serde(rename = "project_rail_monos_pinned", skip_serializing)]
+    legacy_rail_monos_pinned: bool,
+    project_rail_width: f32,
+    project_rail_pinned: HashSet<String>,
+    project_rail_groups: Vec<ProjectRailGroup>,
+    project_rail_assignments: HashMap<String, String>,
+    /// Changes whenever the projects, pins, groups or assignments do, so the
+    /// rail rebuilds its rows only then.
+    #[serde(skip)]
+    rail_revision: u64,
     pub classic_sidebar_tabs: HashMap<String, String>,
     pub classic_sidebar_tab_order: Vec<String>,
     pub new_layout_prompt_dismissed: bool,
     /// The rail stops asking for a GitHub star once dismissed.
     pub github_star_prompt_dismissed: bool,
+    /// Skills whose Settings preview is shown as raw source rather than rendered markdown.
+    pub skill_source_paths: HashSet<String>,
     pub preferences: crate::settings::Preferences,
     pub session_filters: monocode_core::session_filters::Filters,
     pub project_appearance: HashMap<String, monocode_core::project_appearance::ProjectAppearance>,
@@ -153,8 +163,6 @@ pub(crate) struct Workspace {
     /// Unmodified desktop viewport metadata, including pane types and explicit
     /// tab-group assignments that do not yet have a native representation.
     pub desktop_workspace_snapshot: Option<serde_json::Value>,
-    /// Exact source strings retained for preferences with no native equivalent.
-    pub desktop_preferences_metadata: Option<serde_json::Value>,
 }
 
 /// A saved command the footer runs in a terminal with one click.
@@ -180,7 +188,7 @@ impl ProjectAction {
     }
 }
 
-/// Port of src/features/projects/model/projectTerminal.ts.
+/// The edge of the workspace the terminal dock sits on.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum DockSide {
@@ -194,11 +202,10 @@ impl DockSide {
     pub fn vertical(self) -> bool {
         matches!(self, DockSide::Top | DockSide::Bottom)
     }
-    /// DOCK_SIZE_DEFAULT.
     pub fn default_size(self) -> f32 {
         if self.vertical() { 220. } else { 360. }
     }
-    /// clampDockSize: at least a usable strip, at most 70% of the window.
+    /// At least a usable strip, at most 70% of the window.
     pub fn clamp(self, value: f32, viewport: (f32, f32)) -> f32 {
         if !value.is_finite() {
             return self.default_size();
@@ -223,19 +230,59 @@ pub(crate) struct TerminalPane {
     pub cwd: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) struct DockTerminalId(u64);
+
+impl DockTerminalId {
+    fn next() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DockTerminal {
+    pub id: DockTerminalId,
+    pub cwd: String,
+}
+
 /// A project's dock: its place, size and the terminals it holds. Shells are
 /// not restored; the dock reopens the same tabs in their directories.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Clone, Debug)]
 pub(crate) struct TerminalDock {
     pub side: DockSide,
-    pub size: f32,
+    size: f32,
     pub open: bool,
-    /// Each terminal's working directory, in tab order.
-    pub terminals: Vec<String>,
-    pub active: usize,
+    entries: Vec<DockTerminal>,
+    active_id: Option<DockTerminalId>,
 }
-impl Default for TerminalDock {
+
+impl PartialEq for TerminalDock {
+    fn eq(&self, other: &Self) -> bool {
+        self.side == other.side
+            && self.size == other.size
+            && self.open == other.open
+            && self.active_index() == other.active_index()
+            && self.entries.len() == other.entries.len()
+            && self
+                .entries
+                .iter()
+                .zip(&other.entries)
+                .all(|(a, b)| a.cwd == b.cwd)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(default)]
+struct TerminalDockWire {
+    side: DockSide,
+    size: f32,
+    open: bool,
+    terminals: Vec<String>,
+    active: usize,
+}
+
+impl Default for TerminalDockWire {
     fn default() -> Self {
         Self {
             side: DockSide::Bottom,
@@ -246,55 +293,152 @@ impl Default for TerminalDock {
         }
     }
 }
-impl TerminalDock {
-    /// addTerminalToDock: the new terminal is active and the dock opens.
-    pub fn add(&mut self, cwd: String) -> usize {
-        self.terminals.push(cwd);
-        self.active = self.terminals.len() - 1;
-        self.open = true;
-        self.active
-    }
-    /// closeTerminalInDock: the next tab takes over a closed active one.
-    /// False once the last terminal is gone.
-    pub fn close(&mut self, ix: usize) -> bool {
-        if ix >= self.terminals.len() {
-            return true;
+
+impl Serialize for TerminalDock {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct TerminalDockRef<'a> {
+            side: DockSide,
+            size: f32,
+            open: bool,
+            terminals: Vec<&'a str>,
+            active: usize,
         }
-        self.terminals.remove(ix);
-        if self.terminals.is_empty() {
-            self.active = 0;
+        TerminalDockRef {
+            side: self.side,
+            size: self.size,
+            open: self.open,
+            terminals: self.entries.iter().map(|e| e.cwd.as_str()).collect(),
+            active: self.active_index(),
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for TerminalDock {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let wire = TerminalDockWire::deserialize(deserializer)?;
+        let entries: Vec<DockTerminal> = wire
+            .terminals
+            .into_iter()
+            .map(|cwd| DockTerminal {
+                id: DockTerminalId::next(),
+                cwd,
+            })
+            .collect();
+        let active_id = entries
+            .get(wire.active)
+            .or_else(|| entries.first())
+            .map(|e| e.id);
+        Ok(Self {
+            side: wire.side,
+            size: wire.size,
+            open: wire.open,
+            entries,
+            active_id,
+        })
+    }
+}
+
+impl Default for TerminalDock {
+    fn default() -> Self {
+        Self {
+            side: DockSide::Bottom,
+            size: DockSide::Bottom.default_size(),
+            open: true,
+            entries: Vec::new(),
+            active_id: None,
+        }
+    }
+}
+impl TerminalDock {
+    pub fn size(&self) -> f32 {
+        self.size
+    }
+    pub fn entries(&self) -> &[DockTerminal] {
+        &self.entries
+    }
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+    pub fn active_id(&self) -> Option<DockTerminalId> {
+        self.active_id
+            .filter(|id| self.entries.iter().any(|e| e.id == *id))
+            .or_else(|| self.entries.first().map(|e| e.id))
+    }
+    pub fn active_index(&self) -> usize {
+        self.active_id
+            .and_then(|id| self.entries.iter().position(|e| e.id == id))
+            .unwrap_or(0)
+    }
+    #[cfg(test)]
+    pub fn set_active_id(&mut self, id: DockTerminalId) -> bool {
+        if self.entries.iter().any(|e| e.id == id) {
+            self.active_id = Some(id);
+            true
+        } else {
+            false
+        }
+    }
+    pub fn set_active_index(&mut self, ix: usize) -> Option<usize> {
+        if self.entries.is_empty() {
+            self.active_id = None;
+            return None;
+        }
+        let ix = ix.min(self.entries.len() - 1);
+        self.active_id = Some(self.entries[ix].id);
+        Some(ix)
+    }
+    #[cfg(test)]
+    pub fn cwds(&self) -> Vec<&str> {
+        self.entries.iter().map(|e| e.cwd.as_str()).collect()
+    }
+    /// The new terminal is active and the dock opens.
+    pub fn add(&mut self, cwd: String) -> DockTerminalId {
+        let id = DockTerminalId::next();
+        self.entries.push(DockTerminal { id, cwd });
+        self.active_id = Some(id);
+        self.open = true;
+        id
+    }
+    /// The next tab takes over a closed active one.
+    /// False once the last terminal is gone.
+    pub fn close_id(&mut self, id: DockTerminalId) -> bool {
+        let Some(ix) = self.entries.iter().position(|e| e.id == id) else {
+            return !self.entries.is_empty();
+        };
+        let was_active = self.active_id == Some(id);
+        self.entries.remove(ix);
+        if self.entries.is_empty() {
+            self.active_id = None;
             return false;
         }
-        if self.active > ix || self.active >= self.terminals.len() {
-            self.active = self.active.saturating_sub(1).min(self.terminals.len() - 1);
+        if was_active {
+            let target = ix.min(self.entries.len() - 1);
+            self.active_id = Some(self.entries[target].id);
         }
         true
     }
-    /// onReorderTerminals: the active terminal stays active wherever it lands.
+    /// The active terminal stays active wherever it lands.
     pub fn reorder(&mut self, from: usize, to: usize) {
-        let len = self.terminals.len();
+        let len = self.entries.len();
         if from >= len || to >= len || from == to {
             return;
         }
-        let active = self.active;
-        let cwd = self.terminals.remove(from);
-        self.terminals.insert(to, cwd);
-        self.active = if active == from {
-            to
-        } else if from < active && active <= to {
-            active - 1
-        } else if to <= active && active < from {
-            active + 1
-        } else {
-            active
-        };
+        let entry = self.entries.remove(from);
+        self.entries.insert(to, entry);
     }
-    /// onCloseOtherProjectTerminals: `keep` is left, and active.
-    pub fn keep_only(&mut self, keep: usize) {
-        if keep < self.terminals.len() {
-            self.terminals = vec![self.terminals.swap_remove(keep)];
-            self.active = 0;
-        }
+    /// `keep` is left, and active.
+    pub fn keep_only(&mut self, keep: DockTerminalId) -> Vec<DockTerminalId> {
+        let mut removed = Vec::new();
+        let Some(ix) = self.entries.iter().position(|e| e.id == keep) else {
+            return removed;
+        };
+        let kept = self.entries.swap_remove(ix);
+        removed.extend(self.entries.drain(..).map(|e| e.id));
+        self.entries.push(kept);
+        self.active_id = Some(keep);
+        removed
     }
     pub fn set_side(&mut self, side: DockSide) {
         if side != self.side {
@@ -304,6 +448,15 @@ impl TerminalDock {
             }
             self.side = side;
         }
+    }
+    pub fn clamp_size(&mut self, viewport: (f32, f32)) {
+        self.size = self.side.clamp(self.size, viewport);
+    }
+    pub fn set_size(&mut self, size: f32) {
+        self.size = size;
+    }
+    pub fn reset_size(&mut self) {
+        self.size = self.side.default_size();
     }
 }
 impl Default for Workspace {
@@ -324,7 +477,7 @@ impl Default for Workspace {
             recent_files: HashMap::new(),
             collapsed: HashSet::new(),
             sidebar_visible: true,
-            sidebar_width: 260.,
+            sidebar_width: SIDEBAR_WIDTH_DEFAULT,
             compact_session_cards: true,
             sidebar_search_visible: true,
             sidebar_notes_visible: true,
@@ -349,152 +502,408 @@ impl Default for Workspace {
             // Fresh installs start on the boxy frame; saved choices are kept.
             new_layout_boxy: true,
             project_rail_open: true,
-            project_rail_monos_pinned: false,
-            project_rail_width: 220.,
+            legacy_rail_monos_pinned: false,
+            project_rail_width: PROJECT_RAIL_WIDTH_DEFAULT,
             project_rail_pinned: HashSet::new(),
             project_rail_groups: Vec::new(),
             project_rail_assignments: HashMap::new(),
+            rail_revision: 0,
             classic_sidebar_tabs: HashMap::new(),
             classic_sidebar_tab_order: Vec::new(),
             new_layout_prompt_dismissed: false,
             github_star_prompt_dismissed: false,
+            skill_source_paths: HashSet::new(),
             preferences: crate::settings::Preferences::default(),
             session_filters: Default::default(),
             project_appearance: Default::default(),
             desktop_project_preferences: None,
             desktop_workspace_snapshot: None,
-            desktop_preferences_metadata: None,
         }
     }
 }
+pub(crate) enum TabLeafIds<'a> {
+    Single(std::iter::Once<i64>),
+    Tree(LeafIds<'a>),
+}
+
+impl Iterator for TabLeafIds<'_> {
+    type Item = i64;
+    fn next(&mut self) -> Option<i64> {
+        match self {
+            Self::Single(iter) => iter.next(),
+            Self::Tree(iter) => iter.next(),
+        }
+    }
+}
+
+/// What a pane shows. A session's pane takes the session's id; the others
+/// get ids of their own from the same space.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PaneKind {
+    Session,
+    /// A session's review, split off beside its chat.
+    Review,
+    Mono,
+    /// A terminal pulled out of its dock.
+    Terminal,
+}
+
+/// How the shell arranges its navigation around the session workspace.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum LayoutMode {
+    /// The original layout: a project rail beside the session sidebar.
+    Classic,
+    /// The Focused layout's single sidebar beside a rounded workspace card.
+    #[default]
+    Rounded,
+    /// The Focused layout with a full-height, square workspace frame.
+    Boxy,
+}
+impl LayoutMode {
+    pub fn is_classic(self) -> bool {
+        self == Self::Classic
+    }
+    /// Classic and Boxy draw square, full-height frames; Rounded floats
+    /// the workspace as a card.
+    pub fn squared(self) -> bool {
+        self != Self::Rounded
+    }
+}
+
 impl Workspace {
-    /// Seed original-rail concepts from the exact desktop preference strings.
-    /// Native edits then live in their own persisted fields.
-    pub(crate) fn restore_project_rail_metadata(&mut self) {
-        let Some(metadata) = self.desktop_preferences_metadata.as_ref() else {
-            return;
+    pub fn layout_mode(&self) -> LayoutMode {
+        match (self.classic_layout, self.new_layout_boxy) {
+            (true, _) => LayoutMode::Classic,
+            (false, true) => LayoutMode::Boxy,
+            (false, false) => LayoutMode::Rounded,
+        }
+    }
+    /// Switches between the classic and Focused layouts; the Focused frame
+    /// choice stays as it was.
+    #[cfg(test)]
+    pub fn set_classic_layout(&mut self, classic: bool) {
+        self.classic_layout = classic;
+    }
+    /// Someone leaving the classic layout before answering the new-layout
+    /// notice has never picked a frame, so they land on the boxy default.
+    /// Those who already went through it keep the frame they had.
+    pub fn toggle_classic_layout(&mut self) {
+        if self.classic_layout && !self.new_layout_prompt_dismissed {
+            self.new_layout_boxy = true;
+            self.new_layout_prompt_dismissed = true;
+        }
+        self.classic_layout = !self.classic_layout;
+    }
+    /// The Focused layout's frame: boxy or rounded. Classic keeps it for
+    /// when the Focused layout returns.
+    pub fn boxy_frame(&self) -> bool {
+        self.new_layout_boxy
+    }
+    pub fn set_boxy_frame(&mut self, boxy: bool) {
+        self.new_layout_boxy = boxy;
+    }
+
+    pub fn sidebar_width(&self) -> f32 {
+        self.sidebar_width
+    }
+    pub fn set_sidebar_width(&mut self, width: f32) {
+        if width.is_finite() {
+            self.sidebar_width = width.clamp(SIDEBAR_WIDTH_MIN, SIDEBAR_WIDTH_MAX);
+        }
+    }
+    pub fn project_rail_width(&self) -> f32 {
+        self.project_rail_width
+    }
+    pub fn set_project_rail_width(&mut self, width: f32) {
+        self.project_rail_width = if width.is_finite() {
+            width.clamp(PROJECT_RAIL_WIDTH_MIN, PROJECT_RAIL_WIDTH_MAX)
+        } else {
+            PROJECT_RAIL_WIDTH_DEFAULT
         };
-        let read = |key: &str| -> Option<serde_json::Value> {
-            metadata
-                .get(key)?
-                .as_str()
-                .and_then(|s| serde_json::from_str(s).ok())
-        };
-        if let Some(value) = read("monocode.railMonosPinned") {
-            self.project_rail_monos_pinned = value.as_bool().unwrap_or(false);
+    }
+    pub fn reset_project_rail_width(&mut self) {
+        self.project_rail_width = PROJECT_RAIL_WIDTH_DEFAULT;
+    }
+    pub fn right_panel_width(&self) -> f32 {
+        self.right_panel_width
+    }
+    #[cfg(test)]
+    pub fn set_right_panel_width(&mut self, width: f32) {
+        if width.is_finite() {
+            self.right_panel_width = width
+                .clamp(crate::right_panel::WIDTH_MIN, crate::right_panel::WIDTH_MAX)
+                .round();
         }
-        if self.classic_sidebar_tab_order.is_empty()
-            && let Some(value) = read("monocode.sidebarTabOrder")
-        {
-            self.classic_sidebar_tab_order = serde_json::from_value::<Vec<String>>(value)
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|tab| ["sessions", "files", "changes"].contains(&tab.as_str()))
-                .collect();
-        }
-        if self.classic_sidebar_tabs.is_empty()
-            && let Some(value) = read("monocode.projectSidebarTabs.v1")
-        {
-            self.classic_sidebar_tabs = serde_json::from_value::<HashMap<String, String>>(value)
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|(_, tab)| ["sessions", "files", "changes"].contains(&tab.as_str()))
-                .collect();
-        }
-        if let Some(value) = read("monocode.projectRailPinned") {
-            self.project_rail_pinned = serde_json::from_value(value).unwrap_or_default();
-        }
-        if let Some(value) = read("monocode.projectGroups") {
-            self.project_rail_groups = serde_json::from_value(value).unwrap_or_default();
-        }
-        if let Some(value) = read("monocode.projectGroupAssignments") {
-            self.project_rail_assignments = serde_json::from_value(value).unwrap_or_default();
-        }
-        if let Some(value) = read("monocode.projectRailOrder")
-            && let Ok(order) = serde_json::from_value::<Vec<String>>(value)
-        {
-            let mut projects: Vec<_> = order
-                .into_iter()
-                .filter(|p| self.projects.contains(p))
-                .collect();
-            projects.extend(
-                self.projects
-                    .iter()
-                    .filter(|p| !projects.contains(p))
-                    .cloned()
-                    .collect::<Vec<_>>(),
-            );
-            self.projects = projects;
+    }
+    pub fn set_right_panel_width_raw(&mut self, width: f32) {
+        self.right_panel_width = width;
+    }
+    pub fn reset_right_panel_width(&mut self) {
+        self.right_panel_width = crate::right_panel::WIDTH_DEFAULT;
+    }
+    pub fn right_panel_tabs(&self) -> &[crate::right_panel::RightTab] {
+        &self.right_panel_tabs
+    }
+    pub fn set_right_panel_tabs(&mut self, tabs: &[crate::right_panel::RightTab]) {
+        self.right_panel_tabs = crate::right_panel::RightTab::normalize(tabs);
+    }
+
+    pub fn projects(&self) -> &[String] {
+        &self.projects
+    }
+    pub fn archived_projects(&self) -> &[String] {
+        &self.archived_projects
+    }
+    pub fn project_rail_pinned(&self) -> &HashSet<String> {
+        &self.project_rail_pinned
+    }
+    pub fn project_rail_groups(&self) -> &[ProjectRailGroup] {
+        &self.project_rail_groups
+    }
+    pub fn project_rail_assignments(&self) -> &HashMap<String, String> {
+        &self.project_rail_assignments
+    }
+    pub fn rail_revision(&self) -> u64 {
+        self.rail_revision
+    }
+    pub fn tabs(&self) -> &[i64] {
+        &self.tabs
+    }
+    pub fn title_order(&self) -> &[TitleTab] {
+        &self.title_order
+    }
+    pub fn pinned_tabs(&self) -> &[TitleTab] {
+        &self.pinned_tabs
+    }
+    pub fn is_pinned(&self, tab: &TitleTab) -> bool {
+        self.pinned_tabs.contains(tab)
+    }
+    pub fn scope_focus(&self, scope: &str) -> Option<&TitleTab> {
+        self.scope_focus.get(scope)
+    }
+    #[cfg(test)]
+    pub fn scope_focus_map(&self) -> &HashMap<String, TitleTab> {
+        &self.scope_focus
+    }
+    pub fn tab_workspace(&self, tab: i64) -> Option<&str> {
+        self.tab_workspaces.get(&tab).map(String::as_str)
+    }
+    pub fn set_tab_workspace(&mut self, tab: i64, path: String) {
+        if self.tabs.contains(&tab) {
+            self.tab_workspaces.insert(tab, path);
         }
     }
 
-    pub fn boxy_layout(&self) -> bool {
-        self.classic_layout || self.new_layout_boxy
+    pub fn review_state(&self, id: i64) -> Option<&crate::review::ReviewState> {
+        self.reviews.get(&id)
+    }
+    pub fn set_review(&mut self, id: i64, state: crate::review::ReviewState) {
+        self.reviews.insert(id, state);
+    }
+    #[cfg(test)]
+    pub fn review_mut(&mut self, id: i64) -> Option<&mut crate::review::ReviewState> {
+        self.reviews.get_mut(&id)
+    }
+    pub fn remove_review(&mut self, id: i64) -> Option<crate::review::ReviewState> {
+        self.reviews.remove(&id)
+    }
+    pub fn pane_kind(&self, id: i64) -> PaneKind {
+        if self.review_owners.contains_key(&id) {
+            PaneKind::Review
+        } else if self.mono_panes.contains_key(&id) {
+            PaneKind::Mono
+        } else if self.terminal_panes.contains_key(&id) {
+            PaneKind::Terminal
+        } else {
+            PaneKind::Session
+        }
+    }
+    pub fn is_review_pane(&self, id: i64) -> bool {
+        self.review_owners.contains_key(&id)
+    }
+    pub fn review_panes(&self) -> impl Iterator<Item = (i64, i64)> + '_ {
+        self.review_owners
+            .iter()
+            .map(|(&pane, &owner)| (pane, owner))
+    }
+    pub fn allocate_review_pane(&mut self, owner: i64, state: crate::review::ReviewState) -> i64 {
+        let pane = self.next_pane_id();
+        self.review_owners.insert(pane, owner);
+        self.reviews.remove(&owner);
+        self.reviews.insert(pane, state);
+        pane
+    }
+
+    pub fn mono_pane_tab(&self, pane: i64) -> Option<&TitleTab> {
+        self.mono_panes.get(&pane)
+    }
+    pub fn is_mono_pane(&self, id: i64) -> bool {
+        self.mono_panes.contains_key(&id)
+    }
+    pub fn has_mono_panes(&self) -> bool {
+        !self.mono_panes.is_empty()
+    }
+    pub fn mono_pane_ids(&self) -> impl Iterator<Item = i64> + '_ {
+        self.mono_panes.keys().copied()
+    }
+    pub fn remove_mono_pane(&mut self, pane: i64) {
+        self.mono_panes.remove(&pane);
+    }
+
+    pub fn terminal_pane(&self, pane: i64) -> Option<&TerminalPane> {
+        self.terminal_panes.get(&pane)
+    }
+    pub fn is_terminal_pane(&self, id: i64) -> bool {
+        self.terminal_panes.contains_key(&id)
+    }
+    pub fn terminal_panes(&self) -> impl Iterator<Item = (&i64, &TerminalPane)> + '_ {
+        self.terminal_panes.iter()
+    }
+    pub fn add_terminal_pane(&mut self, owner: i64, cwd: String) -> i64 {
+        let pane = self.next_pane_id();
+        self.terminal_panes
+            .insert(pane, TerminalPane { owner, cwd });
+        pane
+    }
+    #[cfg(test)]
+    pub fn insert_terminal_pane_for_test(&mut self, id: i64, pane: TerminalPane) {
+        self.terminal_panes.insert(id, pane);
+    }
+    #[cfg(test)]
+    pub fn remove_terminal_pane(&mut self, id: i64) -> Option<TerminalPane> {
+        self.terminal_panes.remove(&id)
+    }
+
+    pub fn dock(&self, project: &str) -> Option<&TerminalDock> {
+        self.docks.get(project)
+    }
+    pub fn docks_iter(&self) -> impl Iterator<Item = (&str, &TerminalDock)> + '_ {
+        self.docks.iter().map(|(k, v)| (k.as_str(), v))
+    }
+    pub fn dock_add_terminal(
+        &mut self,
+        project: &str,
+        cwd: String,
+        viewport: (f32, f32),
+        open: bool,
+    ) -> DockTerminalId {
+        let dock = self.docks.entry(project.to_owned()).or_default();
+        dock.clamp_size(viewport);
+        let id = dock.add(cwd);
+        dock.open = open;
+        id
+    }
+    pub fn dock_close_terminal(&mut self, project: &str, id: DockTerminalId) -> Option<bool> {
+        let dock = self.docks.get_mut(project)?;
+        let has_more = dock.close_id(id);
+        if !has_more {
+            dock.open = false;
+        }
+        Some(has_more)
+    }
+    pub fn dock_reorder(&mut self, project: &str, from: usize, to: usize) {
+        if let Some(dock) = self.docks.get_mut(project) {
+            dock.reorder(from, to);
+        }
+    }
+    pub fn dock_keep_only(&mut self, project: &str, keep: DockTerminalId) -> Vec<DockTerminalId> {
+        self.docks
+            .get_mut(project)
+            .map_or_else(Vec::new, |dock| dock.keep_only(keep))
+    }
+    pub fn dock_set_open(&mut self, project: &str, open: bool) {
+        if let Some(dock) = self.docks.get_mut(project) {
+            dock.open = open;
+        }
+    }
+    pub fn dock_set_active_index(&mut self, project: &str, ix: usize) -> Option<usize> {
+        self.docks.get_mut(project)?.set_active_index(ix)
+    }
+    pub fn dock_set_side(&mut self, project: &str, side: DockSide, viewport: (f32, f32)) {
+        if let Some(dock) = self.docks.get_mut(project) {
+            dock.set_side(side);
+            dock.clamp_size(viewport);
+        }
+    }
+    pub fn dock_set_size(&mut self, project: &str, size: f32) {
+        if let Some(dock) = self.docks.get_mut(project) {
+            dock.set_size(size);
+        }
+    }
+    pub fn dock_reset_size(&mut self, project: &str) {
+        if let Some(dock) = self.docks.get_mut(project) {
+            dock.reset_size();
+        }
     }
 
     pub fn restore(saved: Option<&str>, sessions: &[(i64, String)], cwd: &str) -> Self {
         let mut state = saved
             .and_then(|s| serde_json::from_str::<Self>(s).ok())
             .unwrap_or_default();
-        // Before the project rail returned, "classic" meant the boxy version
-        // of the single-sidebar layout. Keep that appearance for existing users.
-        if let Some(saved) = saved.and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok()) {
-            if saved.get("new_layout_boxy").is_none() {
-                state.new_layout_boxy = state.classic_layout;
-                state.classic_layout = false;
-            }
-            // Keep the native empty-session choice when upgrading from the
-            // old games toggle. An explicitly saved new choice always wins.
-            let preferences = &saved["preferences"];
-            if preferences.get("empty_session").is_none()
-                && let Some(games) = preferences["empty_session_games"].as_bool()
-            {
-                state.preferences.empty_session = if games { "games" } else { "none" }.into();
-            }
-        }
-        let has_rail_state = saved
-            .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
-            .is_some_and(|value| value.get("project_rail_pinned").is_some());
-        if !has_rail_state {
-            state.restore_project_rail_metadata();
-        }
-        // Hidden project navigation is retired; collapsed always means icons.
-        state.preferences.collapsed_project_rail = "compact".into();
-        state.project_rail_width = if state.project_rail_width.is_finite() {
-            state.project_rail_width.clamp(176., 360.)
-        } else {
-            220.
-        };
         if state.project.is_empty() {
             state.project = cwd.into();
         }
         for appearance in state.project_appearance.values_mut() {
             appearance.normalize();
         }
+        let known = state.prune_detached_panes(sessions);
+        state.restore_tabs(&known);
+        state.settle_mono_panes();
+        state.prune_terminal_panes();
+        state.normalize_title_order();
+        state.migrate_legacy_sidecar(sessions);
+        state.restore_active_and_focus(saved.is_none(), sessions, cwd);
+        state.clamp_widths();
+        state
+            .reviews
+            .retain(|id, review| known.contains(id) && !review.tabs.is_empty());
+        state.restore_docks();
+        state.add_project(cwd);
+        state.add_project(&state.project.clone());
+        if std::mem::take(&mut state.legacy_rail_monos_pinned) {
+            state.preferences.rail_monos_pinned = true;
+        }
+        state
+    }
+    fn clamp_widths(&mut self) {
+        self.set_project_rail_width(self.project_rail_width);
+        self.sidebar_width = self
+            .sidebar_width
+            .clamp(SIDEBAR_WIDTH_MIN, SIDEBAR_WIDTH_MAX);
+        self.right_panel_width = self
+            .right_panel_width
+            .clamp(crate::right_panel::WIDTH_MIN, crate::right_panel::WIDTH_MAX)
+            .round();
+        self.right_panel_tabs = crate::right_panel::RightTab::normalize(&self.right_panel_tabs);
+    }
+    fn prune_detached_panes(&mut self, sessions: &[(i64, String)]) -> HashSet<i64> {
         let mut known: HashSet<_> = sessions.iter().map(|s| s.0).collect();
-        state.review_owners.retain(|id, owner| {
+        self.review_owners.retain(|id, owner| {
             *id < 0
                 && known.contains(owner)
-                && state.reviews.get(id).is_some_and(|r| !r.tabs.is_empty())
+                && self.reviews.get(id).is_some_and(|r| !r.tabs.is_empty())
         });
-        known.extend(state.review_owners.keys().copied());
-        let owners = &state.review_owners;
-        state.mono_panes.retain(|id, mono| {
+        known.extend(self.review_owners.keys().copied());
+        let owners = &self.review_owners;
+        self.mono_panes.retain(|id, mono| {
             *id < 0 && !owners.contains_key(id) && matches!(mono, TitleTab::Mono { .. })
         });
-        known.extend(state.mono_panes.keys().copied());
-        let (owners, monos) = (&state.review_owners, &state.mono_panes);
-        state.terminal_panes.retain(|id, pane| {
+        known.extend(self.mono_panes.keys().copied());
+        let (owners, monos) = (&self.review_owners, &self.mono_panes);
+        self.terminal_panes.retain(|id, pane| {
             *id < 0
                 && !owners.contains_key(id)
                 && !monos.contains_key(id)
                 && sessions.iter().any(|(known, _)| *known == pane.owner)
         });
-        known.extend(state.terminal_panes.keys().copied());
+        known.extend(self.terminal_panes.keys().copied());
+        known
+    }
+    fn restore_tabs(&mut self, known: &HashSet<i64>) {
         let mut seen = HashSet::new();
-        let mut layouts = std::mem::take(&mut state.layouts);
-        let mut focused = std::mem::take(&mut state.focused);
-        for tab in std::mem::take(&mut state.tabs) {
+        let mut layouts = std::mem::take(&mut self.layouts);
+        let mut focused = std::mem::take(&mut self.focused);
+        for tab in std::mem::take(&mut self.tabs) {
             let layout = layouts.remove(&tab).unwrap_or_else(|| leaf(tab));
             let Some(layout) = layout.retain(&mut |id| known.contains(&id) && seen.insert(id))
             else {
@@ -505,90 +914,72 @@ impl Workspace {
             } else {
                 layout.first_leaf()
             };
-            state.tabs.push(key);
-            for entry in state
-                .title_order
-                .iter_mut()
-                .chain(state.scope_focus.values_mut())
-                .chain(state.pinned_tabs.iter_mut())
-            {
-                if *entry == TitleTab::Session(tab) {
-                    *entry = TitleTab::Session(key);
-                }
-            }
+            self.tabs.push(key);
+            self.rekey_title_tab(&TitleTab::Session(tab), TitleTab::Session(key));
             if layout.is_split() {
                 if let Some(pane) = focused.remove(&tab).filter(|id| layout.contains(*id)) {
-                    state.focused.insert(key, pane);
+                    self.focused.insert(key, pane);
                 }
-                state.layouts.insert(key, layout);
+                self.layouts.insert(key, layout);
             }
         }
-        state.settle_mono_panes();
-        state.prune_terminal_panes();
-        state.normalize_title_order();
-        if state
+    }
+    fn restore_docks(&mut self) {
+        self.docks.retain(|_, dock| !dock.is_empty());
+        for dock in self.docks.values_mut() {
+            let active = dock.active_index().min(dock.entries().len() - 1);
+            dock.set_active_index(active);
+            dock.clamp_size((4000., 4000.));
+        }
+    }
+    /// An old native sidecar could focus an internal session folder. It must
+    /// not restore that folder as a remembered user project.
+    fn migrate_legacy_sidecar(&mut self, sessions: &[(i64, String)]) {
+        if self
             .desktop_project_preferences
             .as_ref()
             .and_then(|source| source.get("projects"))
             .is_some()
-            && state.active.is_some_and(|id| {
+            && self.active.is_some_and(|id| {
                 sessions.iter().any(|(known, path)| {
-                    *known == state.session_for_pane(id) && !state.projects.contains(path)
+                    *known == self.session_for_pane(id) && !self.projects.contains(path)
                 })
             })
         {
-            // An old native sidecar could focus an internal session folder.
-            // It must not restore that folder as a remembered user project.
-            state.active = None;
+            self.active = None;
         }
-        if state.active.is_none_or(|id| state.tab_of(id).is_none()) {
-            state.active = state
+    }
+    fn restore_active_and_focus(&mut self, fresh: bool, sessions: &[(i64, String)], cwd: &str) {
+        if self.active.is_none_or(|id| self.tab_of(id).is_none()) {
+            self.active = self
                 .project_focus
-                .get(&state.project)
+                .get(&self.project)
                 .copied()
                 .filter(|id| {
-                    state.tab_of(*id).is_some()
+                    self.tab_of(*id).is_some()
                         && sessions.iter().any(|(known, path)| {
-                            *known == state.session_for_pane(*id) && *path == state.project
+                            *known == self.session_for_pane(*id) && *path == self.project
                         })
                 })
                 .or_else(|| {
-                    state
-                        .tabs
+                    self.tabs
                         .iter()
                         .rev()
-                        .map(|tab| state.tab_focus(*tab))
+                        .map(|tab| self.tab_focus(*tab))
                         .find(|id| {
                             sessions.iter().any(|(known, path)| {
-                                *known == state.session_for_pane(*id) && *path == state.project
+                                *known == self.session_for_pane(*id) && *path == self.project
                             })
                         })
                 });
         }
-        if saved.is_none()
-            && let Some((id, _)) = sessions.iter().find(|(_, path)| path == cwd)
-        {
-            state.open(*id);
+        if fresh && let Some((id, _)) = sessions.iter().find(|(_, path)| path == cwd) {
+            self.open(*id);
         }
-        state.sidebar_width = state.sidebar_width.clamp(200., 560.);
-        state.right_panel_width = state
-            .right_panel_width
-            .clamp(crate::right_panel::WIDTH_MIN, crate::right_panel::WIDTH_MAX)
-            .round();
-        state.right_panel_tabs = crate::right_panel::RightTab::normalize(&state.right_panel_tabs);
-        state
-            .reviews
-            .retain(|id, review| known.contains(id) && !review.tabs.is_empty());
-        state.docks.retain(|_, dock| !dock.terminals.is_empty());
-        for dock in state.docks.values_mut() {
-            dock.active = dock.active.min(dock.terminals.len() - 1);
-            dock.size = dock.side.clamp(dock.size, (4000., 4000.));
-        }
-        state.add_project(cwd);
-        let open: HashSet<_> = state.open_sessions().into_iter().collect();
-        let focus = std::mem::take(&mut state.project_focus);
-        let owner = |id: i64| state.session_for_pane(id);
-        let focus: HashMap<_, _> = focus
+        let open: HashSet<_> = self.iter_open_sessions().collect();
+        let focus = std::mem::take(&mut self.project_focus);
+        let owner = |id: i64| self.session_for_pane(id);
+        self.project_focus = focus
             .into_iter()
             .filter(|(project, id)| {
                 open.contains(id)
@@ -597,25 +988,134 @@ impl Workspace {
                         .any(|(known, path)| *known == owner(*id) && path == project)
             })
             .collect();
-        state.project_focus = focus;
         if let Some((_, project)) = sessions.iter().find(|(id, _)| {
-            state
-                .active
-                .is_some_and(|pane| state.session_for_pane(pane) == *id)
+            self.active
+                .is_some_and(|pane| self.session_for_pane(pane) == *id)
         }) {
-            state.project = project.clone();
-            state
-                .project_focus
-                .insert(project.clone(), state.active.unwrap());
+            self.project = project.clone();
+            self.project_focus
+                .insert(project.clone(), self.active.unwrap());
         }
-        state.add_project(&state.project.clone());
-        state
     }
     pub fn add_project(&mut self, path: &str) {
         self.archived_projects.retain(|p| p != path);
         if !self.projects.iter().any(|p| p == path) {
             self.projects.push(path.into());
+            self.rail_revision += 1;
         }
+    }
+    pub fn archive_project(&mut self, path: &str) {
+        self.archived_projects.retain(|p| p != path);
+        self.archived_projects.insert(0, path.to_owned());
+    }
+    pub fn remove_from_rail(&mut self, path: &str) {
+        self.rail_revision += 1;
+        self.projects.retain(|p| p != path);
+        self.project_rail_pinned.remove(path);
+    }
+    pub fn remove_project_data(&mut self, path: &str) {
+        self.remove_from_rail(path);
+        self.archived_projects.retain(|p| p != path);
+        self.project_rail_assignments.remove(path);
+        self.rail_revision += 1;
+        self.project_appearance.remove(path);
+        self.project_focus.remove(path);
+        self.collapsed.remove(path);
+    }
+    #[cfg(test)]
+    pub fn set_projects(&mut self, projects: Vec<String>) {
+        self.projects = projects;
+        self.rail_revision += 1;
+    }
+    #[cfg(test)]
+    pub fn retain_projects(&mut self, f: impl FnMut(&String) -> bool) {
+        self.projects.retain(f);
+        self.rail_revision += 1;
+    }
+    pub fn toggle_project_rail_pin(&mut self, path: &str) {
+        self.rail_revision += 1;
+        if !self.project_rail_pinned.remove(path) {
+            self.project_rail_pinned.insert(path.into());
+        }
+    }
+    pub fn assign_project_rail_group(&mut self, path: &str, group: Option<&str>) {
+        self.rail_revision += 1;
+        match group {
+            None => {
+                self.project_rail_assignments.remove(path);
+            }
+            Some(group) => {
+                self.project_rail_assignments
+                    .insert(path.into(), group.into());
+            }
+        }
+    }
+    pub fn create_project_rail_group(&mut self, path: Option<&str>, group: ProjectRailGroup) {
+        let id = group.id.clone();
+        self.rail_revision += 1;
+        self.project_rail_groups.push(group);
+        if let Some(path) = path {
+            self.project_rail_assignments.insert(path.into(), id);
+        }
+    }
+    pub fn delete_project_rail_group(&mut self, id: &str) {
+        self.rail_revision += 1;
+        self.project_rail_groups.retain(|g| g.id != id);
+        self.project_rail_assignments.retain(|_, group| group != id);
+    }
+    pub fn toggle_project_rail_group_collapsed(&mut self, id: &str) {
+        self.rail_revision += 1;
+        if let Some(group) = self.project_rail_groups.iter_mut().find(|g| g.id == id) {
+            group.collapsed = !group.collapsed;
+        }
+    }
+    pub fn update_project_rail_group(&mut self, id: &str, f: impl FnOnce(&mut ProjectRailGroup)) {
+        self.rail_revision += 1;
+        if let Some(group) = self.project_rail_groups.iter_mut().find(|g| g.id == id) {
+            f(group);
+        }
+    }
+    pub fn reorder_project_rail_group_subset(
+        &mut self,
+        subset: &HashSet<String>,
+        reordered: Vec<String>,
+    ) {
+        self.rail_revision += 1;
+        let groups: HashMap<_, _> = self
+            .project_rail_groups
+            .iter()
+            .map(|g| (g.id.clone(), g.clone()))
+            .collect();
+        let mut order = reordered.into_iter();
+        for group in &mut self.project_rail_groups {
+            if subset.contains(&group.id)
+                && let Some(id) = order.next()
+                && let Some(next) = groups.get(&id)
+            {
+                *group = next.clone();
+            }
+        }
+    }
+    pub fn reorder_project_subset(&mut self, subset: &HashSet<String>, reordered: Vec<String>) {
+        self.rail_revision += 1;
+        let mut order = reordered.into_iter();
+        for path in &mut self.projects {
+            if subset.contains(path.as_str())
+                && let Some(id) = order.next()
+            {
+                *path = id;
+            }
+        }
+    }
+    #[cfg(test)]
+    pub fn set_project_rail_groups(&mut self, groups: Vec<ProjectRailGroup>) {
+        self.project_rail_groups = groups;
+        self.rail_revision += 1;
+    }
+    #[cfg(test)]
+    pub fn set_project_rail_assignments(&mut self, assignments: HashMap<String, String>) {
+        self.project_rail_assignments = assignments;
+        self.rail_revision += 1;
     }
     /// The rail group a project is listed under. Assignments to deleted
     /// groups leave the project in the ungrouped list.
@@ -635,7 +1135,7 @@ impl Workspace {
     /// Projects in the order the current layout shows them. The rail lists
     /// pinned projects, then each group's members, then the rest.
     pub fn visible_project_order(&self) -> Vec<String> {
-        if !self.classic_layout {
+        if !self.layout_mode().is_classic() {
             return self.projects.clone();
         }
         let unpinned = |p: &&String| !self.project_rail_pinned.contains(*p);
@@ -668,7 +1168,7 @@ impl Workspace {
     pub fn project_peers(&self, path: &str) -> Vec<String> {
         self.visible_project_order()
             .into_iter()
-            .filter(|p| !self.classic_layout || self.project_rail_peers(p, path))
+            .filter(|p| !self.layout_mode().is_classic() || self.project_rail_peers(p, path))
             .collect()
     }
     /// Moves a project to `to` in the saved order. Returns whether it moved.
@@ -682,6 +1182,7 @@ impl Workspace {
         }
         let project = self.projects.remove(from);
         self.projects.insert(to, project);
+        self.rail_revision += 1;
         true
     }
     /// Moves a project one place along what the layout shows, staying inside
@@ -749,11 +1250,92 @@ impl Workspace {
         if !self.mono_panes.contains_key(&focus) {
             return focus;
         }
-        self.layout(tab)
-            .leaf_ids()
-            .into_iter()
+        self.iter_tab_leaf_ids(tab)
             .find(|id| !self.mono_panes.contains_key(id))
             .unwrap_or(focus)
+    }
+    fn rekey_title_tab(&mut self, from: &TitleTab, to: TitleTab) {
+        if *from == to {
+            return;
+        }
+        if self.title_order.contains(&to) {
+            self.title_order.retain(|entry| entry != from);
+        }
+        for entry in self
+            .title_order
+            .iter_mut()
+            .chain(self.scope_focus.values_mut())
+            .chain(self.pinned_tabs.iter_mut())
+        {
+            if entry == from {
+                *entry = to.clone();
+            }
+        }
+        self.prune_pinned_tabs();
+    }
+    fn remove_title_tab(&mut self, target: &TitleTab) {
+        self.title_order.retain(|entry| entry != target);
+        self.scope_focus.retain(|_, entry| entry != target);
+        self.pinned_tabs.retain(|entry| entry != target);
+    }
+    pub fn remember_title_tab(&mut self, scope: String, tab: TitleTab) {
+        if self.layout_mode().is_classic() && matches!(tab, TitleTab::Mono { .. }) {
+            return;
+        }
+        if !self.title_order.contains(&tab) {
+            self.title_order.push(tab.clone());
+        }
+        self.scope_focus.insert(scope, tab);
+    }
+    pub fn toggle_pin_tab(&mut self, tab: TitleTab) -> Option<bool> {
+        if !self.title_order.contains(&tab) {
+            return None;
+        }
+        if self.pinned_tabs.contains(&tab) {
+            self.pinned_tabs.retain(|t| *t != tab);
+            Some(false)
+        } else {
+            self.pinned_tabs.push(tab);
+            Some(true)
+        }
+    }
+    pub fn ensure_tab(&mut self, id: i64) {
+        if self.tab_of(id).is_none() {
+            self.tabs.push(id);
+            let entry = TitleTab::Session(id);
+            if !self.title_order.contains(&entry) {
+                self.title_order.push(entry);
+            }
+        }
+    }
+    pub fn close_title_tabs(&mut self, closing: &HashSet<TitleTab>) {
+        for tab in closing {
+            if let TitleTab::Session(id) = tab {
+                self.close(*id);
+            } else {
+                self.remove_title_tab(tab);
+            }
+        }
+    }
+    pub fn reorder_title_subset(&mut self, visible_before: &[TitleTab], tab: &TitleTab, to: usize) {
+        let mut visible = visible_before.to_vec();
+        let Some(from) = visible.iter().position(|entry| entry == tab) else {
+            return;
+        };
+        let entry = visible.remove(from);
+        visible.insert(to.min(visible.len()), entry);
+        let set: HashSet<_> = visible.iter().cloned().collect();
+        let mut ordered = visible.into_iter();
+        for entry in &mut self.title_order {
+            if set.contains(entry) {
+                *entry = ordered.next().unwrap();
+            }
+        }
+        self.tabs = self
+            .title_order
+            .iter()
+            .filter_map(TitleTab::session)
+            .collect();
     }
     /// Focus a session, opening it as its own tab unless a tab holds it.
     pub fn open(&mut self, id: i64) {
@@ -765,7 +1347,10 @@ impl Workspace {
             }
             None => {
                 self.tabs.push(id);
-                self.title_order.push(TitleTab::Session(id));
+                let entry = TitleTab::Session(id);
+                if !self.title_order.contains(&entry) {
+                    self.title_order.push(entry);
+                }
             }
         }
         self.active = Some(id);
@@ -776,16 +1361,16 @@ impl Workspace {
             return;
         };
         let ix = self.tabs.iter().position(|t| *t == tab).unwrap_or(0);
-        let layout = self.layout(tab);
         self.tabs.remove(ix);
         self.tab_workspaces.remove(&tab);
-        self.title_order
-            .retain(|entry| *entry != TitleTab::Session(tab));
-        self.scope_focus
-            .retain(|_, entry| *entry != TitleTab::Session(tab));
-        self.layouts.remove(&tab);
+        self.remove_title_tab(&TitleTab::Session(tab));
+        let layout = self.layouts.remove(&tab);
         self.focused.remove(&tab);
-        self.project_focus.retain(|_, id| !layout.contains(*id));
+        self.project_focus.retain(|_, focus| {
+            layout
+                .as_ref()
+                .map_or(*focus != tab, |node| !node.contains(*focus))
+        });
         if self
             .active
             .is_some_and(|active| self.tab_of(active).is_none())
@@ -810,15 +1395,39 @@ impl Workspace {
     pub fn active_tab(&self) -> Option<i64> {
         self.active.and_then(|id| self.tab_of(id))
     }
-    pub fn layout(&self, tab: i64) -> PaneNode {
-        self.layouts.get(&tab).cloned().unwrap_or_else(|| leaf(tab))
+    pub fn layout(&self, tab: i64) -> Cow<'_, PaneNode> {
+        match self.layouts.get(&tab) {
+            Some(node) => Cow::Borrowed(node),
+            None => Cow::Owned(leaf(tab)),
+        }
+    }
+    pub fn is_split(&self, tab: i64) -> bool {
+        self.layouts.get(&tab).is_some_and(PaneNode::is_split)
+    }
+    pub fn iter_tab_leaf_ids(&self, tab: i64) -> TabLeafIds<'_> {
+        match self.layouts.get(&tab) {
+            Some(node) => TabLeafIds::Tree(node.iter_leaf_ids()),
+            None => TabLeafIds::Single(std::iter::once(tab)),
+        }
+    }
+    pub fn visit_layout_leaves(&self, tab: i64, f: &mut impl FnMut(LayoutLeaf)) {
+        match self.layouts.get(&tab) {
+            Some(node) => node.visit_leaves(f),
+            None => f(LayoutLeaf {
+                id: tab,
+                rect: crate::pane_layout::Rect::FULL,
+                axis: SplitDir::Right,
+            }),
+        }
+    }
+    pub fn iter_open_sessions(&self) -> impl Iterator<Item = i64> + '_ {
+        self.tabs
+            .iter()
+            .flat_map(|tab| self.iter_tab_leaf_ids(*tab))
     }
     /// Every session shown in some tab.
     pub fn open_sessions(&self) -> Vec<i64> {
-        self.tabs
-            .iter()
-            .flat_map(|tab| self.layout(*tab).leaf_ids())
-            .collect()
+        self.iter_open_sessions().collect()
     }
     /// The pane a tab activates.
     pub fn tab_focus(&self, tab: i64) -> i64 {
@@ -840,12 +1449,10 @@ impl Workspace {
         let key = if layout.contains(tab) && !self.mono_panes.contains_key(&tab) {
             tab
         } else {
-            let leaves = layout.leaf_ids();
-            leaves
-                .iter()
-                .copied()
+            layout
+                .iter_leaf_ids()
                 .find(|id| !self.mono_panes.contains_key(id))
-                .unwrap_or(leaves[0])
+                .unwrap_or_else(|| layout.first_leaf())
         };
         self.tabs[ix] = key;
         if key != tab
@@ -853,16 +1460,7 @@ impl Workspace {
         {
             self.tab_workspaces.insert(key, scope);
         }
-        for entry in self
-            .title_order
-            .iter_mut()
-            .chain(self.scope_focus.values_mut())
-            .chain(self.pinned_tabs.iter_mut())
-        {
-            if *entry == TitleTab::Session(tab) {
-                *entry = TitleTab::Session(key);
-            }
-        }
+        self.rekey_title_tab(&TitleTab::Session(tab), TitleTab::Session(key));
         if layout.is_split() {
             if let Some(focus) = focus.filter(|id| layout.contains(*id)) {
                 self.focused.insert(key, focus);
@@ -877,11 +1475,14 @@ impl Workspace {
         let Some(tab) = self.tab_of(id) else {
             return;
         };
-        let layout = self.layout(tab);
+        let removed = self.layouts.get(&tab).map_or_else(
+            || (None, None),
+            |layout| (layout.remove(id), layout.sibling(id)),
+        );
         self.project_focus.retain(|_, focus| *focus != id);
-        match layout.remove(id) {
+        match removed.0 {
             Some(rest) => {
-                let next = layout.sibling(id).unwrap_or_else(|| rest.first_leaf());
+                let next = removed.1.unwrap_or_else(|| rest.first_leaf());
                 let key = self.set_layout(tab, rest);
                 if self.active == Some(id) {
                     self.active = Some(next);
@@ -898,7 +1499,7 @@ impl Workspace {
         let Some(tab) = self.tab_of(id) else {
             return false;
         };
-        if !self.layout(tab).is_split() {
+        if !self.is_split(tab) {
             return false;
         }
         self.take_out(id);
@@ -922,7 +1523,8 @@ impl Workspace {
         };
         self.take_out(new);
         let tab = self.tab_of(focused).unwrap_or(tab);
-        let key = self.set_layout(tab, self.layout(tab).split_pane(focused, dir, new));
+        let next = self.layout(tab).split_pane(focused, dir, new);
+        let key = self.set_layout(tab, next);
         self.focused.insert(key, new);
         self.active = Some(new);
     }
@@ -938,7 +1540,8 @@ impl Workspace {
         let Some(tab) = self.tab_of(target) else {
             return;
         };
-        let key = self.set_layout(tab, self.layout(tab).place_pane(id, target, edge));
+        let next = self.layout(tab).place_pane(id, target, edge);
+        let key = self.set_layout(tab, next);
         self.focused.insert(key, id);
         self.active = Some(id);
     }
@@ -950,18 +1553,14 @@ impl Workspace {
         if source == target_tab || !self.tabs.contains(&source) {
             return;
         }
-        let incoming = self.layout(source);
         let focus = self.tab_focus(source);
         self.tabs.retain(|t| *t != source);
         self.tab_workspaces.remove(&source);
-        self.title_order
-            .retain(|entry| *entry != TitleTab::Session(source));
-        self.layouts.remove(&source);
+        self.remove_title_tab(&TitleTab::Session(source));
+        let incoming = self.layouts.remove(&source).unwrap_or_else(|| leaf(source));
         self.focused.remove(&source);
-        let key = self.set_layout(
-            target_tab,
-            self.layout(target_tab).place_layout(incoming, target, edge),
-        );
+        let next = self.layout(target_tab).place_layout(incoming, target, edge);
+        let key = self.set_layout(target_tab, next);
         self.focused.insert(key, focus);
         self.active = Some(focus);
     }
@@ -971,8 +1570,7 @@ impl Workspace {
             return None;
         }
         let pane = self.next_pane_id();
-        self.title_order.retain(|entry| *entry != mono);
-        self.scope_focus.retain(|_, entry| *entry != mono);
+        self.remove_title_tab(&mono);
         self.mono_panes.insert(pane, mono);
         self.place(pane, target, edge);
         Some(pane)
@@ -982,16 +1580,7 @@ impl Workspace {
     pub fn mono_tab_pane(&mut self, mono: TitleTab) -> i64 {
         let pane = self.next_pane_id();
         self.tabs.push(pane);
-        for entry in self
-            .title_order
-            .iter_mut()
-            .chain(self.scope_focus.values_mut())
-            .chain(self.pinned_tabs.iter_mut())
-        {
-            if *entry == mono {
-                *entry = TitleTab::Session(pane);
-            }
-        }
+        self.rekey_title_tab(&mono, TitleTab::Session(pane));
         if !self.title_order.contains(&TitleTab::Session(pane)) {
             self.title_order.push(TitleTab::Session(pane));
         }
@@ -1007,26 +1596,14 @@ impl Workspace {
         let panes: Vec<_> = self.mono_panes.keys().copied().collect();
         for pane in panes {
             match self.tab_of(pane) {
-                Some(tab) if self.layout(tab).is_split() => continue,
+                Some(tab) if self.is_split(tab) => continue,
                 Some(tab) => {
                     let mono = self.mono_panes[&pane].clone();
                     self.tabs.retain(|t| *t != tab);
                     self.tab_workspaces.remove(&tab);
                     self.layouts.remove(&tab);
                     self.focused.remove(&tab);
-                    let present = self.title_order.contains(&mono);
-                    self.title_order
-                        .retain(|entry| !(present && *entry == TitleTab::Session(tab)));
-                    for entry in self
-                        .title_order
-                        .iter_mut()
-                        .chain(self.scope_focus.values_mut())
-                        .chain(self.pinned_tabs.iter_mut())
-                    {
-                        if *entry == TitleTab::Session(tab) {
-                            *entry = mono.clone();
-                        }
-                    }
+                    self.rekey_title_tab(&TitleTab::Session(tab), mono.clone());
                     if self.active == Some(pane) {
                         self.active = None;
                         focused = Some(mono);
@@ -1041,7 +1618,7 @@ impl Workspace {
     /// Terminal panes no tab holds any more, forgotten. Their shells stop
     /// with them, so the caller drops their views.
     pub fn prune_terminal_panes(&mut self) -> Vec<i64> {
-        let open: HashSet<_> = self.open_sessions().into_iter().collect();
+        let open: HashSet<_> = self.iter_open_sessions().collect();
         let gone: Vec<_> = self
             .terminal_panes
             .keys()
@@ -1055,10 +1632,7 @@ impl Workspace {
     }
     /// A pane dragged onto the tab strip becomes its own tab at `to`.
     pub fn detach(&mut self, id: i64, to: usize) {
-        if !self
-            .tab_of(id)
-            .is_some_and(|tab| self.layout(tab).is_split())
-        {
+        if !self.tab_of(id).is_some_and(|tab| self.is_split(tab)) {
             return;
         }
         let scope = self
@@ -1091,7 +1665,8 @@ impl Workspace {
         let Some(tab) = self.tab_of(from) else {
             return;
         };
-        let key = self.set_layout(tab, self.layout(tab).replace_leaf(from, to));
+        let next = self.layout(tab).replace_leaf(from, to);
+        let key = self.set_layout(tab, next);
         if self.layouts.contains_key(&key) {
             self.focused.insert(key, to);
         }
@@ -1109,8 +1684,10 @@ impl Workspace {
     pub fn sash_range(&self, tab: i64, path: &[usize], index: usize) -> Option<(f32, f32, f32)> {
         self.layouts.get(&tab)?.sash_range(path, index)
     }
-    pub fn normalize_title_order(&mut self) {
+    pub(crate) fn normalize_title_order(&mut self) {
         self.tab_workspaces.retain(|tab, _| self.tabs.contains(tab));
+        self.scope_focus
+            .retain(|_, tab| tab.session().is_none_or(|id| self.tabs.contains(&id)));
         let mut seen = HashSet::new();
         self.title_order.retain(|tab| {
             tab.session().is_none_or(|id| self.tabs.contains(&id)) && seen.insert(tab.clone())
@@ -1132,8 +1709,8 @@ impl Workspace {
     }
 }
 
-/// Port of src/features/workspace/model/tabVisitHistory.ts. Closed tabs are
-/// pruned rather than reopened by Back, and a new visit discards Forward.
+/// Closed tabs are pruned rather than reopened by Back, and a new visit
+/// discards Forward.
 #[derive(Default)]
 pub(crate) struct VisitHistory {
     pub back: Vec<i64>,
@@ -1203,16 +1780,15 @@ impl VisitHistory {
         }
     }
 }
-pub(crate) fn project_name(path: &str) -> String {
-    std::path::Path::new(path)
-        .file_name()
-        .filter(|n| !n.is_empty())
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| path.into())
-}
 
 #[cfg(test)]
 mod tests {
+    /// A saved workspace as the store hands it to `restore`.
+    fn migrated(mut saved: serde_json::Value) -> String {
+        monocode_core::prefs_schema::migrate_workspace(&mut saved);
+        saved.to_string()
+    }
+
     #[test]
     fn legacy_empty_session_choices_survive_upgrade_and_new_choices_take_precedence() {
         for (preferences, expected) in [
@@ -1229,7 +1805,7 @@ mod tests {
             ),
         ] {
             let saved =
-                serde_json::json!({"preferences": preferences, "sidebar_width": 280.}).to_string();
+                migrated(serde_json::json!({"preferences": preferences, "sidebar_width": 280.}));
             let state = super::Workspace::restore(Some(&saved), &[], "/project");
             assert_eq!(state.preferences.empty_session, expected);
             assert_eq!(state.sidebar_width, 280.);
@@ -1279,16 +1855,36 @@ mod tests {
     }
 
     #[test]
+    fn the_classic_layout_keeps_the_focused_frame_for_its_return() {
+        let mut state = super::Workspace {
+            new_layout_prompt_dismissed: true,
+            ..Default::default()
+        };
+        state.set_boxy_frame(false);
+        state.toggle_classic_layout();
+        assert_eq!(state.layout_mode(), super::LayoutMode::Classic);
+        state.toggle_classic_layout();
+        assert_eq!(state.layout_mode(), super::LayoutMode::Rounded);
+        // Leaving classic before the new-layout notice lands on boxy.
+        state.toggle_classic_layout();
+        state.new_layout_prompt_dismissed = false;
+        state.toggle_classic_layout();
+        assert_eq!(state.layout_mode(), super::LayoutMode::Boxy);
+        assert!(state.new_layout_prompt_dismissed);
+    }
+
+    #[test]
     fn legacy_boxy_layout_and_hidden_rail_migrate_without_changing_appearance() {
-        let state = super::Workspace::restore(
-            Some(r#"{"classic_layout":true,"preferences":{"collapsed_project_rail":"hidden"}}"#),
-            &[],
-            "/work",
+        let saved = migrated(
+            serde_json::json!({"classic_layout":true,"preferences":{"collapsed_project_rail":"hidden"}}),
         );
-        assert!(!state.classic_layout);
-        assert!(state.new_layout_boxy);
-        assert!(state.boxy_layout());
-        assert_eq!(state.preferences.collapsed_project_rail, "compact");
+        let state = super::Workspace::restore(Some(&saved), &[], "/work");
+        assert_eq!(state.layout_mode(), super::LayoutMode::Boxy);
+        assert!(
+            !serde_json::to_string(&state)
+                .unwrap()
+                .contains("collapsed_project_rail")
+        );
         let saved = serde_json::to_string(&state).unwrap();
         let mut state = super::Workspace::restore(Some(&saved), &[], "/work");
         state.classic_layout = true;
@@ -1296,7 +1892,8 @@ mod tests {
         state.project_rail_width = 248.;
         let saved = serde_json::to_string(&state).unwrap();
         let state = super::Workspace::restore(Some(&saved), &[], "/work");
-        assert!(state.classic_layout && state.new_layout_boxy);
+        assert_eq!(state.layout_mode(), super::LayoutMode::Classic);
+        assert!(state.boxy_frame());
         assert!(!state.project_rail_open);
         assert_eq!(state.project_rail_width, 248.);
     }
@@ -1480,22 +2077,22 @@ mod tests {
     #[test]
     fn terminal_docks_add_close_move_and_clamp_like_project_terminal() {
         let mut dock = TerminalDock::default();
-        assert_eq!((dock.side, dock.size), (DockSide::Bottom, 220.));
-        dock.add("/w/a".into());
-        dock.add("/w/b".into());
-        dock.add("/w/c".into());
-        assert_eq!(dock.active, 2);
-        dock.active = 1;
-        assert!(dock.close(1));
-        assert_eq!((dock.terminals.len(), dock.active), (2, 1));
-        assert!(dock.close(0));
-        assert_eq!(dock.active, 0);
-        assert!(!dock.close(0));
+        assert_eq!((dock.side, dock.size()), (DockSide::Bottom, 220.));
+        let a = dock.add("/w/a".into());
+        let b = dock.add("/w/b".into());
+        let c = dock.add("/w/c".into());
+        assert_eq!(dock.active_index(), 2);
+        assert!(dock.set_active_id(b));
+        assert!(dock.close_id(b));
+        assert_eq!((dock.entries().len(), dock.active_index()), (2, 1));
+        assert!(dock.close_id(a));
+        assert_eq!(dock.active_index(), 0);
+        assert!(!dock.close_id(c));
         dock.set_side(DockSide::Right);
-        assert_eq!(dock.size, 360.);
-        dock.size = 500.;
+        assert_eq!(dock.size(), 360.);
+        dock.set_size(500.);
         dock.set_side(DockSide::Left);
-        assert_eq!(dock.size, 500.);
+        assert_eq!(dock.size(), 500.);
         assert_eq!(DockSide::Bottom.clamp(10., (1280., 800.)), 88.);
         assert_eq!(DockSide::Bottom.clamp(900., (1280., 800.)), 560.);
         assert_eq!(DockSide::Left.clamp(f32::NAN, (1280., 800.)), 360.);
@@ -1507,33 +2104,31 @@ mod tests {
         let json = serde_json::to_string(&s).unwrap();
         let s = Workspace::restore(Some(&json), &[], "/w");
         assert!(!s.docks.contains_key("/w"));
-        assert_eq!(s.docks["/k"].terminals, ["/w"]);
+        assert_eq!(s.docks["/k"].cwds(), ["/w"]);
     }
     #[test]
     fn terminal_docks_reorder_keeping_the_active_terminal_and_close_others() {
         let mut dock = TerminalDock::default();
-        for cwd in ["/a", "/b", "/c", "/d"] {
-            dock.add(cwd.into());
-        }
-        dock.active = 1;
+        let ids: Vec<_> = ["/a", "/b", "/c", "/d"]
+            .into_iter()
+            .map(|cwd| dock.add(cwd.into()))
+            .collect();
+        dock.set_active_index(1);
         dock.reorder(1, 3);
-        assert_eq!(dock.terminals, ["/a", "/c", "/d", "/b"]);
-        assert_eq!(dock.active, 3);
+        assert_eq!(dock.cwds(), ["/a", "/c", "/d", "/b"]);
+        assert_eq!(dock.active_index(), 3);
         dock.reorder(0, 2);
-        assert_eq!(dock.terminals, ["/c", "/d", "/a", "/b"]);
-        assert_eq!(dock.active, 3);
+        assert_eq!(dock.cwds(), ["/c", "/d", "/a", "/b"]);
+        assert_eq!(dock.active_index(), 3);
         dock.reorder(3, 0);
-        assert_eq!(dock.terminals, ["/b", "/c", "/d", "/a"]);
-        assert_eq!(dock.active, 0);
-        dock.active = 2;
+        assert_eq!(dock.cwds(), ["/b", "/c", "/d", "/a"]);
+        assert_eq!(dock.active_index(), 0);
+        dock.set_active_index(2);
         dock.reorder(3, 1);
-        assert_eq!(dock.terminals, ["/b", "/a", "/c", "/d"]);
-        assert_eq!(dock.active, 3);
-        dock.keep_only(2);
-        assert_eq!(
-            (dock.terminals.clone(), dock.active),
-            (vec!["/c".to_string()], 0)
-        );
+        assert_eq!(dock.cwds(), ["/b", "/a", "/c", "/d"]);
+        assert_eq!(dock.active_index(), 3);
+        dock.keep_only(ids[2]);
+        assert_eq!((dock.cwds(), dock.active_index()), (vec!["/c"], 0));
     }
     #[test]
     fn restore_keeps_project_selection_and_prunes_stale_project_focus() {
@@ -1576,9 +2171,9 @@ mod tests {
         let fresh = Workspace::restore(None, &sessions, "/a");
         assert_eq!(fresh.active, Some(2));
         assert_eq!(fresh.project, "/a");
-        assert!(fresh.new_layout_boxy);
+        assert_eq!(fresh.layout_mode(), LayoutMode::Boxy);
         let rounded = Workspace::restore(Some(r#"{"new_layout_boxy":false}"#), &sessions, "/a");
-        assert!(!rounded.new_layout_boxy);
+        assert_eq!(rounded.layout_mode(), LayoutMode::Rounded);
     }
     #[test]
     fn restoring_history_keeps_only_remembered_or_selected_projects() {
@@ -1634,17 +2229,27 @@ mod tests {
     fn desktop_snapshot_translation_deserializes_and_retains_unported_metadata() {
         let source = serde_json::json!({
             "projectCwd":"/work", "activeTabId":"tab",
-            "tabs":[{"id":"tab", "focusedId":"b", "groupId":"assigned", "editorPanes":[], "layout":{"type":"split", "dir":"down", "children":[{"type":"leaf","id":"a"},{"type":"leaf","id":"b"}], "sizes":[0.4,0.6]}}],
-            "projectTerminals":[{"projectPath":"/work", "side":"bottom", "size":240, "open":false, "pane":{"activeFileId":"term", "files":[{"id":"term", "terminal":true, "cwd":"/work/sub"}]}}]
+            "tabs":[{
+                "id":"tab", "focusedId":"b", "groupId":"assigned", "editorPanes":[],
+                "layout":{
+                    "type":"split", "dir":"down", "sizes":[0.4,0.6],
+                    "children":[{"type":"leaf","id":"a"},{"type":"leaf","id":"b"}]
+                }
+            }],
+            "projectTerminals":[{
+                "projectPath":"/work", "side":"bottom", "size":240, "open":false,
+                "pane":{
+                    "activeFileId":"term",
+                    "files":[{"id":"term", "terminal":true, "cwd":"/work/sub"}]
+                }
+            }]
         });
-        let mapped = monocode_core::desktop_preferences::DesktopPreferences::workspace_snapshot(
-            &source,
-            |id| match id {
+        let mapped =
+            monocode_core::desktop_preferences::workspace_from_snapshot(&source, |id| match id {
                 "a" => Some(1),
                 "b" => Some(2),
                 _ => None,
-            },
-        );
+            });
         let saved = mapped.to_string();
         let restored = Workspace::restore(
             Some(&saved),
@@ -1655,8 +2260,369 @@ mod tests {
         assert_eq!(restored.active, Some(2));
         assert!(restored.layouts[&1].is_split());
         assert_eq!(restored.focused[&1], 2);
-        assert_eq!(restored.docks["/work"].terminals, ["/work/sub"]);
+        assert_eq!(restored.docks["/work"].cwds(), ["/work/sub"]);
         assert!(!restored.docks["/work"].open);
         assert_eq!(restored.desktop_workspace_snapshot.as_ref(), Some(&source));
+    }
+
+    /// Every field the import writes must come back unchanged from a restore
+    /// and a save, or the two crates have drifted apart on a name, a unit or
+    /// a serde shape.
+    fn assert_survives_restore(imported: &serde_json::Value, sessions: &[(i64, String)]) {
+        let restored = Workspace::restore(Some(&imported.to_string()), sessions, "/work");
+        let saved = serde_json::to_value(&restored).unwrap();
+        for (field, value) in imported.as_object().unwrap() {
+            if field.starts_with("desktop_") {
+                continue;
+            }
+            if field == "preferences" {
+                for (name, value) in value.as_object().unwrap() {
+                    assert_eq!(&saved["preferences"][name], value, "preferences.{name}");
+                }
+                continue;
+            }
+            assert_eq!(&saved[field], value, "{field}");
+        }
+    }
+
+    #[test]
+    fn the_desktop_import_comes_back_unchanged_from_a_restore() {
+        use monocode_core::desktop_preferences::DesktopPreferences;
+        let entries = [
+            ("sounds", "0"),
+            ("colorScheme", "light"),
+            ("workspaceTheme", "tidepool"),
+            ("sidebarOpacity", "0.42"),
+            ("uiScale", "1.4"),
+            ("chatBackgroundPath", "/images/background.png"),
+            ("chatBackgroundSessionOpacity", "0.31"),
+            ("newThreadBackgroundEffect", "ascii"),
+            ("idleAgentLimit", "5"),
+            ("modelControls", "beside"),
+            ("railMonosPinned", "true"),
+            ("insetLayout", "1"),
+            ("sessionSidebarOpen", "0"),
+            ("projectRailWidth", "248"),
+            ("rightPanelOpen", "1"),
+            ("rightPanelWidth", "300"),
+            ("rightPanelTabOrder", r#"["graph","files"]"#),
+            ("changesView", "tree"),
+            ("recentProjects", r#"[{"path":"/work"},{"path":"/other"}]"#),
+            ("projectRailPinned", r#"["/other"]"#),
+            ("projectRailOrder", r#"["/other","/work"]"#),
+            ("sidebarTabOrder", r#"["files","sessions"]"#),
+            ("projectSidebarTabs.v1", r#"{"/work":"files"}"#),
+            (
+                "projectGroups",
+                r##"[{"id":"g","name":"Group","colorIndex":2,"customColor":"#aabbcc"}]"##,
+            ),
+            ("projectGroupAssignments", r#"{"/work":"g"}"#),
+            ("defaultModels", r#"{"codex":"codex:gpt-6.1-sol"}"#),
+            ("favoriteModels", r#"["claude:opus-4.8"]"#),
+            ("hiddenPickerProviders", r#"["claude"]"#),
+            ("providerBinaryPaths.v1", r#"{"codex":"/bin/codex"}"#),
+            (
+                "keybindingOverrides",
+                r#"{"App: Search":{"shortcut":"Command+KeyJ"}}"#,
+            ),
+            (
+                "sessionSidebarFilters",
+                r#"{"showArchived":true,"hiddenHarnesses":["codex"],"time":"7d","status":{"working":true}}"#,
+            ),
+            ("lastModel", r#"{"harness":"claude"}"#),
+        ];
+        let desktop = DesktopPreferences::from_entries(
+            entries.map(|(key, value)| (format!("monocode.{key}"), value.to_owned())),
+        );
+        let mut imported = serde_json::json!({});
+        desktop.apply_workspace(&mut imported);
+        assert_eq!(imported["preferences"]["ui_scale"], 140);
+        assert_eq!(imported["project_rail_groups"][0]["name"], "Group");
+        assert_survives_restore(&imported, &[]);
+        let restored = Workspace::restore(Some(&imported.to_string()), &[], "/work");
+        assert!(!restored.preferences.sounds);
+        assert_eq!(restored.preferences.ui_scale, 140);
+        assert_eq!(
+            restored.preferences.default_provider.as_deref(),
+            Some("claude")
+        );
+        assert!(restored.preferences.rail_monos_pinned);
+        assert_eq!(restored.projects, ["/other", "/work"]);
+        assert_eq!(restored.right_panel_width, 300.);
+        assert_eq!(
+            restored.project_rail_groups[0].custom_color.as_deref(),
+            Some("#aabbcc")
+        );
+        assert_eq!(restored.classic_sidebar_tabs["/work"], "files");
+    }
+
+    #[test]
+    fn an_old_snapshot_with_the_workspace_rail_pin_moves_it_into_the_preferences() {
+        let saved = serde_json::json!({"project_rail_monos_pinned": true}).to_string();
+        let restored = Workspace::restore(Some(&saved), &[], "/work");
+        assert!(restored.preferences.rail_monos_pinned);
+        let resaved = serde_json::to_string(&restored).unwrap();
+        assert!(!resaved.contains("project_rail_monos_pinned"));
+        let mut again = serde_json::from_str::<serde_json::Value>(&resaved).unwrap();
+        again["preferences"]["rail_monos_pinned"] = false.into();
+        let restored = Workspace::restore(Some(&again.to_string()), &[], "/work");
+        assert!(!restored.preferences.rail_monos_pinned);
+    }
+
+    #[test]
+    fn the_desktop_snapshot_comes_back_unchanged_from_a_restore() {
+        let source = serde_json::json!({
+            "projectCwd":"/work", "activeTabId":"tab",
+            "tabs":[{
+                "id":"tab", "focusedId":"b",
+                "layout":{
+                    "type":"split", "dir":"right", "sizes":[0.25,0.75],
+                    "children":[{"type":"leaf","id":"a"},{"type":"leaf","id":"b"}]
+                }
+            }],
+            "projectReturnTargets":[{"projectPath":"/work", "tabId":"tab"}],
+            "projectTerminals":[{
+                "projectPath":"/work", "side":"left", "size":360, "open":true,
+                "pane":{
+                    "activeFileId":"term",
+                    "files":[{"id":"term", "terminal":true, "cwd":"/work/sub"}]
+                }
+            }]
+        });
+        let mapped =
+            monocode_core::desktop_preferences::workspace_from_snapshot(&source, |id| match id {
+                "a" => Some(1),
+                "b" => Some(2),
+                _ => None,
+            });
+        assert_survives_restore(&mapped, &[(1, "/work".into()), (2, "/work".into())]);
+    }
+
+    fn assert_workspace_invariants(ws: &Workspace) {
+        let mut seen_sessions = HashSet::new();
+        for &tab in ws.tabs() {
+            assert!(seen_sessions.insert(tab), "duplicate tab {tab}");
+        }
+        let mut seen_order = HashSet::new();
+        for tab in ws.title_order() {
+            assert!(
+                seen_order.insert(tab.clone()),
+                "duplicate title tab {tab:?}"
+            );
+            if let TitleTab::Session(id) = tab {
+                assert!(ws.tabs().contains(id), "stale session {id} in title_order");
+            }
+        }
+        for &tab in ws.tabs() {
+            assert!(
+                seen_order.contains(&TitleTab::Session(tab)),
+                "tab {tab} missing from title_order"
+            );
+        }
+        let mut seen_pins = HashSet::new();
+        for pin in ws.pinned_tabs() {
+            assert!(seen_pins.insert(pin.clone()), "duplicate pin {pin:?}");
+            assert!(seen_order.contains(pin), "dangling pin {pin:?}");
+        }
+        for (scope, focused) in ws.scope_focus_map() {
+            if let Some(id) = focused.session() {
+                assert!(
+                    ws.tabs().contains(&id),
+                    "dangling scope_focus {scope}->{id}"
+                );
+            }
+        }
+        for &tab in ws.tab_workspaces.keys() {
+            assert!(ws.tabs().contains(&tab), "dangling tab_workspace {tab}");
+        }
+        for (&tab, layout) in &ws.layouts {
+            assert!(ws.tabs().contains(&tab), "dangling layout {tab}");
+            assert!(layout.is_split(), "unsplit layout stored for {tab}");
+            if let Some(focus) = ws.focused.get(&tab) {
+                assert!(layout.contains(*focus), "focused {focus} not in {tab}");
+            }
+        }
+        for &tab in ws.focused.keys() {
+            assert!(
+                ws.layouts.contains_key(&tab),
+                "focused without split layout {tab}"
+            );
+        }
+        if let Some(active) = ws.active {
+            assert!(ws.tab_of(active).is_some(), "active {active} has no tab");
+        }
+    }
+
+    #[test]
+    fn workspace_tab_invariants_hold_across_mutations() {
+        let mut ws = Workspace::default();
+        ws.add_project("/work/p");
+        assert_workspace_invariants(&ws);
+
+        ws.open(1);
+        ws.remember_title_tab("/work/p".into(), TitleTab::Session(1));
+        ws.set_tab_workspace(1, "/work/p".into());
+        assert_workspace_invariants(&ws);
+
+        ws.open(2);
+        ws.remember_title_tab("/work/p".into(), TitleTab::Session(2));
+        ws.toggle_pin_tab(TitleTab::Session(2));
+        assert_workspace_invariants(&ws);
+
+        ws.split(3, SplitDir::Right);
+        assert_workspace_invariants(&ws);
+
+        ws.open(4);
+        ws.place(4, 3, Edge::Bottom);
+        assert_workspace_invariants(&ws);
+
+        ws.swap_session(3, 5);
+        assert_workspace_invariants(&ws);
+
+        let review = ws.allocate_review_pane(1, Default::default());
+        ws.place(review, 5, Edge::Right);
+        assert_workspace_invariants(&ws);
+
+        let mono = TitleTab::Mono {
+            id: "m1".into(),
+            project: "/work/p".into(),
+            worktree: "/work/p".into(),
+        };
+        ws.remember_title_tab("/work/p".into(), mono.clone());
+        let mono_pane = ws.place_mono(mono.clone(), 4, Edge::Left).unwrap();
+        assert_workspace_invariants(&ws);
+        assert!(ws.settle_mono_panes().is_none());
+
+        ws.close_pane(mono_pane);
+        let _ = ws.settle_mono_panes();
+        assert_workspace_invariants(&ws);
+
+        ws.detach(5, 0);
+        assert_workspace_invariants(&ws);
+
+        let subset = vec![TitleTab::Session(5), TitleTab::Session(1)];
+        ws.reorder_title_subset(&subset, &TitleTab::Session(1), 0);
+        assert_workspace_invariants(&ws);
+
+        ws.toggle_pin_tab(TitleTab::Session(2));
+        assert_workspace_invariants(&ws);
+
+        let closing: HashSet<_> = [TitleTab::Session(5), mono].into_iter().collect();
+        ws.close_title_tabs(&closing);
+        assert_workspace_invariants(&ws);
+
+        ws.close(review);
+        assert_workspace_invariants(&ws);
+    }
+
+    #[test]
+    fn workspace_invariants_hold_across_random_operation_sequences() {
+        let monos: Vec<_> = (0..2)
+            .map(|n| TitleTab::Mono {
+                id: format!("m{n}"),
+                project: "/work/p".into(),
+                worktree: "/work/p".into(),
+            })
+            .collect();
+        let edges = [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom];
+        for seed in 1..=300u64 {
+            let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            let mut next = move |bound: usize| {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                (rng % bound as u64) as usize
+            };
+            let mut ws = Workspace::default();
+            let mut log = Vec::new();
+            for _ in 0..80 {
+                let id = next(7) as i64 + 1;
+                let target = next(7) as i64 + 1;
+                let edge = edges[next(4)];
+                let mono = monos[next(2)].clone();
+                let step = next(15);
+                log.push((step, id, target));
+                match step {
+                    0 => ws.open(id),
+                    1 => ws.close(id),
+                    2 => {
+                        if ws.active != Some(id) {
+                            ws.split(id, SplitDir::Right)
+                        }
+                    }
+                    3 => ws.place(id, target, edge),
+                    4 => ws.place_tab(id, target, edge),
+                    5 => {
+                        let to = target + 10;
+                        if ws.tab_of(id).is_some() && ws.tab_of(to).is_none() {
+                            ws.swap_session(id, to);
+                            ws.open(to);
+                        }
+                    }
+                    6 => ws.detach(id, next(4)),
+                    7 => {
+                        ws.close_pane(id);
+                    }
+                    8 => {
+                        if let Some(tab) = ws.tab_of(id) {
+                            ws.remember_title_tab("/work/p".into(), TitleTab::Session(tab));
+                        }
+                    }
+                    9 => {
+                        ws.toggle_pin_tab(TitleTab::Session(id));
+                    }
+                    10 => {
+                        let visible: Vec<_> = ws.title_order().to_vec();
+                        ws.reorder_title_subset(&visible, &TitleTab::Session(id), next(5));
+                    }
+                    11 => {
+                        let closing = [TitleTab::Session(id), TitleTab::Session(target)]
+                            .into_iter()
+                            .collect();
+                        ws.close_title_tabs(&closing);
+                    }
+                    12 => {
+                        ws.place_mono(mono, target, edge);
+                    }
+                    13 => {
+                        ws.settle_mono_panes();
+                    }
+                    _ => {
+                        ws.remember_title_tab("/work/p".into(), mono);
+                    }
+                }
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    assert_workspace_invariants(&ws)
+                }))
+                .is_err()
+                {
+                    panic!("seed {seed} broke an invariant after (op, id, target) {log:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn layout_borrows_split_trees_and_open_sessions_matches_iter_open_sessions() {
+        let mut ws = Workspace::default();
+        ws.open(10);
+        assert!(matches!(ws.layout(10), Cow::Owned(_)));
+        ws.open(20);
+        ws.split(30, SplitDir::Right);
+        let split_tab = ws.tab_of(30).unwrap();
+        let borrowed = ws.layout(split_tab);
+        assert!(matches!(borrowed, Cow::Borrowed(_)));
+        assert!(std::ptr::eq(
+            borrowed.as_ref(),
+            ws.layouts.get(&split_tab).unwrap()
+        ));
+        assert_eq!(
+            ws.iter_tab_leaf_ids(split_tab).collect::<Vec<_>>(),
+            borrowed.leaf_ids()
+        );
+        assert_eq!(
+            ws.iter_open_sessions().collect::<Vec<_>>(),
+            ws.open_sessions()
+        );
     }
 }

@@ -1,4 +1,4 @@
-//! Child policy extracted from src-tauri/src/background_work.rs.
+//! Child process policy.
 use std::process::Command;
 
 /// Apply scheduling hints before exec so descendants inherit them.
@@ -34,7 +34,6 @@ pub fn configure_child(command: &mut Command) {
         use std::os::windows::process::CommandExt;
         command.creation_flags(CREATE_NO_WINDOW);
     }
-    let _ = command;
 }
 
 #[cfg(windows)]
@@ -87,7 +86,7 @@ const EXIT_GRACE: std::time::Duration = std::time::Duration::from_millis(1500);
 const TERM_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Stop a provider child without cutting off a credential write, on a
-/// background thread. Close its stdin before calling this.
+/// background thread.
 ///
 /// Claude Code rotates its OAuth refresh token on every refresh and saves the
 /// new one through a `security -i` child. Killing the whole group in that
@@ -139,7 +138,6 @@ pub(crate) fn retire_pid(pid: u32, after: impl FnOnce()) {
     after();
 }
 
-use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 /// A provider child that belongs to a session, for the running-work list.
@@ -154,19 +152,12 @@ fn active() -> &'static Mutex<HashMap<u32, Option<Agent>>> {
     static ACTIVE: OnceLock<Mutex<HashMap<u32, Option<Agent>>>> = OnceLock::new();
     ACTIVE.get_or_init(|| Mutex::new(HashMap::new()))
 }
-thread_local! {
-    static OWNER: Cell<Option<i64>> = const { Cell::new(None) };
-}
-/// Children spawned by `run` on this thread are attributed to `session`.
-pub fn owned_by<T>(session: i64, run: impl FnOnce() -> T) -> T {
-    struct Restore(Option<i64>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            OWNER.set(self.0);
-        }
-    }
-    let _restore = Restore(OWNER.replace(Some(session)));
-    run()
+fn agent(pid: u32, owner: Option<i64>) -> Option<Agent> {
+    owner.map(|session| Agent {
+        session,
+        pid,
+        identity: crate::resources::identity(pid),
+    })
 }
 /// Live provider children that belong to a session.
 pub fn agents() -> Vec<Agent> {
@@ -178,30 +169,19 @@ pub fn agents() -> Vec<Agent> {
         .cloned()
         .collect()
 }
-pub(crate) fn owner() -> Option<i64> {
-    OWNER.get()
-}
-pub(crate) fn mark_idle(pid: u32, idle: bool) {
+/// Attribute a registered child to the session it now works for, or to none
+/// while it waits idle for reuse.
+pub(crate) fn attribute(pid: u32, owner: Option<i64>) {
     let mut processes = active().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(slot) = processes.get_mut(&pid) {
-        *slot = if idle {
-            None
-        } else {
-            OWNER.get().map(|session| Agent {
-                session,
-                pid,
-                identity: crate::resources::identity(pid),
-            })
-        };
+        *slot = agent(pid, owner);
     }
 }
 pub(crate) struct Registration(u32);
-pub(crate) fn register(pid: u32) -> Registration {
-    let agent = OWNER.get().map(|session| Agent {
-        session,
-        pid,
-        identity: crate::resources::identity(pid),
-    });
+/// Keep `pid` on the quit list until the registration drops, listed under
+/// `owner`'s session in the running-work list when there is one.
+pub(crate) fn register(pid: u32, owner: Option<i64>) -> Registration {
+    let agent = agent(pid, owner);
     active()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -281,20 +261,20 @@ mod tests {
     // `retire_pid` reaps the child with waitpid.
     #[allow(clippy::zombie_processes)]
     fn retire_lets_a_child_finish_on_stdin_eof_before_any_signal() {
-        let dir = std::env::temp_dir().join(format!("monocode-retire-{}", std::process::id()));
-        let _ = std::fs::remove_file(&dir);
-        // Exits 0 on EOF after a short write; a signal would skip the write.
+        let scratch = tempfile::tempdir().unwrap();
+        let saved = scratch.path().join("saved");
+        let signalled = scratch.path().join("signalled");
+        // Exits 0 on EOF after a short write; a signal would be recorded.
         let mut child = spawn(&format!(
-            "trap '' TERM; cat >/dev/null; sleep 0.2; echo saved > '{}'",
-            dir.display()
+            "trap 'echo term > {}' TERM; cat >/dev/null; sleep 0.2; echo saved > '{}'",
+            signalled.display(),
+            saved.display()
         ));
         let pid = child.id();
         drop(child.stdin.take());
-        let started = Instant::now();
         retire_pid(pid, || {});
-        assert!(started.elapsed() < EXIT_GRACE);
-        assert_eq!(std::fs::read_to_string(&dir).unwrap().trim(), "saved");
-        let _ = std::fs::remove_file(&dir);
+        assert_eq!(std::fs::read_to_string(&saved).unwrap().trim(), "saved");
+        assert!(!signalled.exists());
     }
     #[test]
     // `retire_pid` reaps the child with waitpid.

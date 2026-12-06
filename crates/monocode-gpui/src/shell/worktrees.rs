@@ -1,7 +1,10 @@
 //! Project workspace selection, independent of the project's identity. Existing
 //! conversations keep their execution directory and running provider process.
-use super::*;
+use super::Shell;
+use crate::popover::Flyout;
 use crate::worktree_switcher::{Event, TabSession, WorktreeFocus, WorktreeSwitcher};
+use gpui::prelude::*;
+use gpui::{App, Context, Subscription, Window};
 use monocode_core::files::path_key;
 
 impl Shell {
@@ -12,14 +15,16 @@ impl Shell {
     }
     pub(super) fn session_working_copy<'a>(&'a self, id: i64, cx: &'a App) -> &'a str {
         let id = self.workspace.session_for_pane(id);
-        let session = self.session_metadata(id, cx);
-        self.session_worktrees
-            .get(&id)
-            .and_then(|p| p.as_deref())
+        let Some(session) = self.session_metadata(id, cx) else {
+            return "";
+        };
+        self.sessions
+            .worktree(id)
+            .flatten()
             .or_else(|| {
                 self.sessions
-                    .get(&id)
-                    .and_then(|v| v.read(cx).settings.worktree_cwd.as_deref())
+                    .view(id)
+                    .and_then(|v| v.read(cx).settings().worktree_cwd.as_deref())
             })
             .unwrap_or(&session.summary.cwd)
     }
@@ -27,8 +32,8 @@ impl Shell {
         let scope = self
             .workspace
             .tab_of(id)
-            .and_then(|tab| self.workspace.tab_workspaces.get(&tab))
-            .map_or_else(|| self.session_working_copy(id, cx), String::as_str);
+            .and_then(|tab| self.workspace.tab_workspace(tab))
+            .unwrap_or_else(|| self.session_working_copy(id, cx));
         path_key(scope) == path_key(self.working_copy())
     }
     pub(super) fn in_sidebar_worktree_scope(&self, id: i64, cx: &App) -> bool {
@@ -44,7 +49,7 @@ impl Shell {
         // Opening a saved chat must not silently narrow the sidebar. Only an
         // explicit workspace selection changes that project-wide filter.
         if let Some(tab) = self.workspace.tab_of(id) {
-            self.workspace.tab_workspaces.insert(tab, path.clone());
+            self.workspace.set_tab_workspace(tab, path.clone());
         }
         self.worktree_returns.insert((project, path), id);
     }
@@ -59,11 +64,14 @@ impl Shell {
             .order
             .iter()
             .copied()
-            .filter(|id| self.session_metadata(*id, cx).summary.cwd == project)
+            .filter(|id| {
+                self.session_metadata(*id, cx)
+                    .is_some_and(|session| session.summary.cwd == project)
+            })
             .collect();
         let sessions = self
             .workspace
-            .tabs
+            .tabs()
             .iter()
             .flat_map(|tab| {
                 self.workspace
@@ -71,15 +79,12 @@ impl Shell {
                     .leaf_ids()
                     .into_iter()
                     .filter_map(|id| {
-                        if !self.session_summaries.contains_key(&id) {
-                            return None;
-                        }
-                        let session = self.session_metadata(id, cx);
+                        let session = self.session_metadata(id, cx)?;
                         (session.summary.cwd == project).then(|| TabSession {
                             id,
                             tab: *tab,
                             cwd: self.session_working_copy(id, cx).to_owned(),
-                            workspace: self.workspace.tab_workspaces.get(tab).cloned(),
+                            workspace: self.workspace.tab_workspace(*tab).map(str::to_owned),
                             busy: session.busy,
                         })
                     })
@@ -101,12 +106,12 @@ impl Shell {
                 match event {
                     Event::Metadata(paths) => {
                         for (id, path) in paths {
-                            this.session_worktrees.insert(*id, path.clone());
-                            if let Some(session) = this.sessions.get(id) {
+                            this.sessions.set_worktree(*id, path.clone());
+                            if let Some(session) = this.sessions.view(*id).cloned() {
                                 let path = session.update(cx, |session, cx| {
                                     session.restore_worktree(path.clone(), None, cx)
                                 });
-                                this.session_worktrees.insert(*id, path);
+                                this.sessions.set_worktree(*id, path);
                             }
                         }
                         this.sync_git(cx);
@@ -164,12 +169,8 @@ impl Shell {
             return;
         }
         let matches = |id: &i64| {
-            self.session_summaries
-                .contains_key(&self.workspace.session_for_pane(*id))
-                && {
-                    let s = self.session_metadata(self.workspace.session_for_pane(*id), cx);
-                    s.summary.cwd == project && !s.summary.archived
-                }
+            self.session_metadata(self.workspace.session_for_pane(*id), cx)
+                .is_some_and(|s| s.summary.cwd == project && !s.summary.archived)
                 && self.in_worktree_scope(*id, cx)
                 && self.workspace.tab_of(*id).is_some()
         };
@@ -181,7 +182,7 @@ impl Shell {
             .or_else(|| self.workspace.active.filter(matches))
             .or_else(|| {
                 self.workspace
-                    .tabs
+                    .tabs()
                     .iter()
                     .rev()
                     .flat_map(|tab| self.workspace.layout(*tab).leaf_ids())
@@ -194,7 +195,7 @@ impl Shell {
             self.ensure_project_session(window, cx);
         }
         self.focus_active(window, cx);
-        self.persist(cx);
+        self.reconcile_navigation(cx);
         cx.notify();
     }
     pub(super) fn seed_worktree(
@@ -204,8 +205,8 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let path = focus.map(|f| f.path.clone());
-        self.session_worktrees.insert(id, path.clone());
-        if let Some(session) = self.sessions.get(&id) {
+        self.sessions.set_worktree(id, path.clone());
+        if let Some(session) = self.sessions.view(id).cloned() {
             session.update(cx, |session, cx| {
                 session.restore_worktree(path, focus.and_then(|f| f.branch.clone()), cx);
             });
@@ -217,7 +218,15 @@ impl Shell {
 mod tests {
     use super::*;
     use crate::shell::tests::window;
+    use crate::{
+        input, pane_layout::SplitDir, popover::Anchor, shell::MenuTarget, store::locked,
+        workspace::TitleTab,
+    };
+    use gpui::Focusable;
     use gpui::TestAppContext;
+    use gpui::px;
+    use monocode_core::provider::Kind;
+    use std::collections::HashSet;
 
     #[gpui::test]
     fn header_settings_and_worktree_actions_open_focused_native_surfaces(cx: &mut TestAppContext) {
@@ -287,9 +296,9 @@ mod tests {
                 assert!(
                     shell.sessions[&active]
                         .read(cx)
-                        .input
+                        .input()
                         .read(cx)
-                        .content
+                        .text()
                         .is_empty(),
                     "typing belongs to the flyout"
                 );
@@ -312,7 +321,7 @@ mod tests {
             crate::shell::bind_keys(cx);
         });
         let project = "/work/monocode";
-        crate::git_cache::remember(
+        crate::git_status::remember(
             project,
             &monocode_core::git::Snapshot {
                 worktrees: vec![monocode_core::git::Worktree {
@@ -328,7 +337,7 @@ mod tests {
         window
             .update(cx, |shell, w, cx| {
                 shell.sessions[&existing]
-                    .update(cx, |session, _| session.summary.has_messages = true);
+                    .update(cx, |session, _| session.summary_mut().has_messages = true);
                 shell.open_menu(
                     MenuTarget::Header,
                     Anchor::Slot(shell.project_anchor.clone()),
@@ -357,13 +366,13 @@ mod tests {
                 let id = shell.workspace.active.unwrap();
                 assert_ne!(id, existing);
                 let session = shell.sessions[&id].read(cx);
-                assert_eq!(session.summary.cwd, project);
+                assert_eq!(session.summary().cwd, project);
                 assert_eq!(
                     session
-                        .settings
+                        .settings()
                         .worktree_cwd
                         .as_deref()
-                        .unwrap_or(&session.summary.cwd),
+                        .unwrap_or(&session.summary().cwd),
                     project
                 );
             })
@@ -389,22 +398,21 @@ mod tests {
         window
             .update(cx, |shell, w, cx| {
                 shell.sessions[&feature_session].update(cx, |session, cx| {
-                    session.summary.cwd = project.into();
-                    session.settings.worktree_cwd = Some(feature.path.clone());
-                    session.busy = true;
+                    session.summary_mut().cwd = project.into();
+                    session.settings_mut().worktree_cwd = Some(feature.path.clone());
+                    session.set_busy_for_test(true);
                     session
-                        .input
+                        .input()
                         .update(cx, |input, cx| input.set_text("keep this draft".into(), cx));
                 });
                 shell
-                    .session_worktrees
-                    .insert(feature_session, Some(feature.path.clone()));
+                    .sessions
+                    .set_worktree(feature_session, Some(feature.path.clone()));
                 shell
                     .workspace
-                    .tab_workspaces
-                    .insert(feature_session, feature.path.clone());
+                    .set_tab_workspace(feature_session, feature.path.clone());
                 shell.sessions[&main_session]
-                    .update(cx, |session, _| session.summary.has_messages = true);
+                    .update(cx, |session, _| session.summary_mut().has_messages = true);
                 shell.open(main_session, w, cx);
                 shell
                     .groups
@@ -451,18 +459,18 @@ mod tests {
         window
             .update(cx, |shell, w, cx| {
                 assert_eq!(shell.workspace.active, Some(main_session));
-                assert_eq!(shell.sessions.len(), 3);
+                assert_eq!(shell.sessions.live_count(), 3);
                 shell.select_worktree(Some(other.clone()), w, cx);
                 let id = shell
                     .workspace
                     .active
                     .expect("reuse the completed blank for this copy");
-                assert_eq!(shell.sessions.len(), 3);
-                assert_eq!(shell.sessions[&id].read(cx).summary.cwd, project);
+                assert_eq!(shell.sessions.live_count(), 3);
+                assert_eq!(shell.sessions[&id].read(cx).summary().cwd, project);
                 assert_eq!(
                     shell.sessions[&id]
                         .read(cx)
-                        .settings
+                        .settings()
                         .worktree_cwd
                         .as_deref(),
                     Some(other.path.as_str())
@@ -483,7 +491,7 @@ mod tests {
         cx.run_until_parked();
         window
             .update(cx, |shell, _, cx| {
-                assert_eq!(shell.sessions.len(), 4);
+                assert_eq!(shell.sessions.live_count(), 4);
                 assert_eq!(shell.terminal_cwd(cx), other.path);
                 shell.split_session(SplitDir::Right, cx);
             })
@@ -491,12 +499,12 @@ mod tests {
         cx.run_until_parked();
         window
             .update(cx, |shell, w, cx| {
-                assert_eq!(shell.sessions.len(), 5);
+                assert_eq!(shell.sessions.live_count(), 5);
                 assert_eq!(shell.workspace.project, project);
                 assert_eq!(shell.terminal_cwd(cx), other.path);
                 let running = shell.sessions[&feature_session].read(cx);
-                assert!(running.busy);
-                assert_eq!(running.input.read(cx).content.as_ref(), "keep this draft");
+                assert!(running.is_busy());
+                assert_eq!(running.input().read(cx).text().as_ref(), "keep this draft");
                 assert!(shell.worktree_focus.contains_key(project));
                 // A directly opened chat joins the selected workspace without
                 // changing either its checkout or the explicit sidebar filter.

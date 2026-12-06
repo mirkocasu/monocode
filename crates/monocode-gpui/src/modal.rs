@@ -12,16 +12,10 @@ use gpui::{
 use std::time::Duration;
 
 pub(crate) const RADIUS: f32 = 16.;
-/// Backdrop blur behind the card, in points.
-const BLUR: f32 = 24.;
-const ENTER: Duration = Duration::from_millis(200);
+const ENTER: Duration = crate::motion::MOTION;
 const RISE: f32 = 6.;
 /// The card's rule, the same 10% hairline as popovers.
 pub(crate) const BORDER: f32 = 0.1;
-
-fn ease_out(t: f32) -> f32 {
-    1. - (1. - t).powi(3)
-}
 
 /// Dims the window just enough to separate the card while the content
 /// behind keeps its colour through the blur.
@@ -35,11 +29,15 @@ pub(crate) fn backdrop<E: Styled + IntoElement + 'static>(
     id: impl Into<ElementId>,
     scrim: E,
 ) -> AnimationElement<E> {
-    scrim.with_animation(id, Animation::new(ENTER).with_easing(ease_out), |el, t| {
-        let mut color = scrim_color();
-        color.a *= t;
-        el.bg(color)
-    })
+    scrim.with_animation(
+        id,
+        Animation::new(ENTER).with_easing(crate::motion::cubic_out),
+        |el, t| {
+            let mut color = scrim_color();
+            color.a *= t;
+            el.bg(color)
+        },
+    )
 }
 
 /// A full-window scrim layer, for a modal parent that is already
@@ -66,34 +64,22 @@ pub(crate) fn enter<E: Styled + IntoElement + 'static>(
     id: impl Into<ElementId>,
     card: E,
 ) -> AnimationElement<E> {
-    card.with_animation(id, Animation::new(ENTER).with_easing(ease_out), |el, t| {
-        el.relative().opacity(t).top(px(RISE * (1. - t)))
-    })
+    card.with_animation(
+        id,
+        Animation::new(ENTER).with_easing(crate::motion::cubic_out),
+        |el, t| el.relative().opacity(t).top(px(RISE * (1. - t))),
+    )
 }
 
 /// The frosted (or, in light themes, opaque) fill painted behind a card's
 /// content. Place it first inside a `relative()` card with matching corners.
 pub(crate) fn surface(radius: f32) -> impl IntoElement {
-    let light = is_light();
     let mut tint = pane_fill();
     tint.a = 0.55;
-    let opaque = floating_fill();
     canvas(
         |_, _, _| {},
         move |bounds, _, window, _| {
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
-            let quad = if light {
-                gpui::fill(bounds, opaque)
-            } else {
-                gpui::fill(bounds, tint)
-                    .border_color(gpui::backdrop_blur_marker(BLUR * window.scale_factor()))
-            };
-            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-            let quad = {
-                let _ = (light, tint);
-                gpui::fill(bounds, opaque)
-            };
-            window.paint_quad(quad.corner_radii(px(radius)));
+            crate::ui::paint_glass(bounds, gpui::Corners::all(px(radius)), tint, window)
         },
     )
     .absolute()
@@ -248,7 +234,8 @@ pub(crate) fn overlay(
 }
 
 /// `cx.set_prompt_builder` target: renders `window.prompt` as a standard
-/// modal rather than a native sheet.
+/// modal rather than a native sheet. [`PromptLevel::Critical`] marks a
+/// destructive confirmation, whose default button is red.
 pub(crate) fn prompt_builder(
     level: PromptLevel,
     message: &str,
@@ -293,13 +280,9 @@ impl Prompt {
     fn default(&self) -> Option<usize> {
         self.actions.iter().position(|a| !a.is_cancel())
     }
-    fn destructive(&self, label: &str) -> bool {
-        self.level != PromptLevel::Info
-            && [
-                "delete", "remove", "discard", "revoke", "reset", "stop", "quit", "close",
-            ]
-            .iter()
-            .any(|word| label.to_lowercase().starts_with(word))
+    /// Only the default answer of a [`PromptLevel::Critical`] prompt is red.
+    fn destructive(&self, ix: usize) -> bool {
+        self.level == PromptLevel::Critical && Some(ix) == self.default()
     }
     fn key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         let choice = match event.keystroke.key.as_str() {
@@ -325,7 +308,7 @@ impl Render for Prompt {
             let id = ("prompt-action", ix);
             let button = if action.is_cancel() || Some(ix) != default {
                 ghost_button(id, label)
-            } else if self.destructive(&label) {
+            } else if self.destructive(ix) {
                 danger_button(id, label)
             } else {
                 primary_button(id, label)
@@ -369,7 +352,7 @@ mod tests {
         let mut answer = window
             .update(cx, |_, window, cx| {
                 window.prompt(
-                    PromptLevel::Warning,
+                    PromptLevel::Critical,
                     "Delete?",
                     None,
                     &["Delete", "Cancel"],
@@ -397,5 +380,42 @@ mod tests {
         visual.simulate_keystrokes("enter");
         visual.run_until_parked();
         assert_eq!(answer.try_recv(), Ok(Some(0)));
+    }
+
+    #[gpui::test]
+    fn only_the_callers_critical_level_turns_the_default_answer_red(cx: &mut TestAppContext) {
+        let button = |label: &str| PromptButton::ok(label.to_owned());
+        let prompt = |level, labels: &[&str], cx: &mut TestAppContext| {
+            cx.update(|cx| {
+                cx.new(|cx| Prompt {
+                    level,
+                    message: "Sure?".into(),
+                    detail: None,
+                    actions: labels
+                        .iter()
+                        .map(|label| {
+                            if *label == "Cancel" {
+                                PromptButton::cancel(*label)
+                            } else {
+                                button(label)
+                            }
+                        })
+                        .collect(),
+                    focus: cx.focus_handle(),
+                })
+            })
+        };
+        let warning = prompt(PromptLevel::Warning, &["Discard", "Cancel"], cx);
+        let critical = prompt(PromptLevel::Critical, &["Wipe it", "Cancel"], cx);
+        let info = prompt(PromptLevel::Info, &["Delete", "Cancel"], cx);
+        cx.update(|cx| {
+            assert!(
+                !warning.read(cx).destructive(0),
+                "wording alone is not enough"
+            );
+            assert!(critical.read(cx).destructive(0));
+            assert!(!critical.read(cx).destructive(1), "Cancel stays quiet");
+            assert!(!info.read(cx).destructive(0));
+        });
     }
 }

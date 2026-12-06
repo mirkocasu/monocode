@@ -2,17 +2,21 @@
 //! A click opens the latest turn's review card on the composer's ledge, where
 //! background tasks and queued messages sit, so it can be read without
 //! scrolling back to the reply.
-use super::*;
-use crate::pane_motion::PaneSlide;
-use crate::right_panel::{DIFF_ADD, DIFF_DEL, format_integer, tabular};
-use gpui::rgb;
+use super::{Conversation, composer_shelf};
+use crate::{
+    motion::slide::PaneSlide,
+    theme::content,
+    ui::{format_integer, icon, tabular},
+};
+use gpui::{AnyElement, Context, MouseButton, Role, SharedString, Window, div, prelude::*, px};
+
 use std::{cell::RefCell, time::Instant};
 
 const SQUARES: usize = 5;
 
 #[derive(Default)]
 pub(super) struct ChangesShelf {
-    pub open: bool,
+    open: bool,
     /// The card growing up from the composer or folding back down into it.
     slide: RefCell<Option<PaneSlide>>,
 }
@@ -26,11 +30,13 @@ impl ChangesShelf {
             return;
         }
         let to = if open { 1. } else { 0. };
-        let now = Instant::now();
-        *slide = Some(match slide.as_ref() {
-            Some(current) => current.retarget(to, now),
-            None => PaneSlide::new(1. - to, to, 40.),
-        });
+        *slide = Some(PaneSlide::toward(
+            slide.take(),
+            1. - to,
+            to,
+            40.,
+            Instant::now(),
+        ));
     }
 
     /// How far open the card is while a slide runs (`Some`), or whether it
@@ -53,7 +59,7 @@ impl ChangesShelf {
 impl Conversation {
     /// The turn's totals while the pill has something to show.
     fn change_totals(&self, cx: &gpui::App) -> Option<(usize, i64, i64)> {
-        if self.busy || self.is_remote() || self.settings.worktree_removed {
+        if self.turn.busy() || self.is_remote() || self.settings.worktree_removed {
             return None;
         }
         self.review.read(cx).totals()
@@ -119,20 +125,20 @@ impl Conversation {
                                 .font_features(tabular())
                                 .child(
                                     div()
-                                        .text_color(rgb(DIFF_ADD))
+                                        .text_color(crate::theme::diff_foreground(true))
                                         .child(format!("+{}", format_integer(additions))),
                                 )
                                 .child(
                                     div()
-                                        .text_color(rgb(DIFF_DEL))
+                                        .text_color(crate::theme::diff_foreground(false))
                                         .child(format!("-{}", format_integer(deletions))),
                                 ),
                         )
                         .child(div().flex().items_center().gap(px(1.5)).children(
                             squares.into_iter().map(|square| {
                                 div().size(px(6.)).rounded(px(1.5)).bg(match square {
-                                    Square::Add => rgb(DIFF_ADD).into(),
-                                    Square::Del => rgb(DIFF_DEL).into(),
+                                    Square::Add => crate::theme::diff_foreground(true),
+                                    Square::Del => crate::theme::diff_foreground(false),
                                     Square::Empty => content(0.12),
                                 })
                             }),
@@ -153,16 +159,15 @@ impl Conversation {
         let Some(progress) = self.changes.progress() else {
             return div().into_any_element();
         };
-        let width = self.composer_anchor.get().map(|bounds| bounds.size.width);
+        let width = self.composer.anchor().get().map(|bounds| bounds.size.width);
         // Over a queued message or background tasks it tucks in behind them.
-        let inset = if self.follow_ups.state.messages.is_empty() && self.background.tasks.is_empty()
-        {
+        let inset = if self.follow_ups.is_empty() && self.background.is_empty() {
             px(8.)
         } else {
             px(20.)
         };
         let card_width = (width.unwrap_or_default() - inset * 2.).max(px(0.));
-        let frame = composer_shelf::frame(self.classic_layout).overflow_hidden();
+        let frame = composer_shelf::frame(self.composer.classic_layout()).overflow_hidden();
         let card = self
             .review
             .update(cx, |review, cx| review.contents(frame, cx));

@@ -8,7 +8,8 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let dir = std::env::temp_dir().join(format!("monocode-turn-test-{}", unique_id()));
+        let dir =
+            std::env::temp_dir().join(format!("monocode-turn-test-{}", crate::util::ids::new_id()));
         let repo = dir.join("repo");
         std::fs::create_dir_all(&repo).unwrap();
         run_git(&repo, &["init"]).unwrap();
@@ -77,8 +78,8 @@ fn records_shell_changes_and_preserves_the_index_head_and_saved_result() {
     // later contents as though they were this turn's result.
     let reopened = Store::new(f.dir.join("checkpoints"));
     let diff = reopened.file_diff("session", f.cwd(), "a.txt").unwrap();
-    assert_eq!(diff.original, "user change\n");
-    assert_eq!(diff.current, "user change\nagent change\n");
+    assert_eq!(diff.original.as_ref(), "user change\n");
+    assert_eq!(diff.current.as_ref(), "user change\nagent change\n");
     let status = reopened.status("session", f.cwd()).unwrap();
     assert!(status.files[0].exact);
     assert!(!status.files[0].undoable);
@@ -110,8 +111,8 @@ fn pending_work_carries_into_later_turns_until_kept_undone_or_committed() {
         [("a.txt", 2, 1), ("new.txt", 1, 0)]
     );
     let diff = f.store.file_diff("session", f.cwd(), "a.txt").unwrap();
-    assert_eq!(diff.original, "original\n");
-    assert_eq!(diff.current, "first turn\nsecond turn\n");
+    assert_eq!(diff.original.as_ref(), "original\n");
+    assert_eq!(diff.current.as_ref(), "first turn\nsecond turn\n");
     assert!(status.files.iter().all(|file| file.undoable));
 
     // Undo reverts the whole session, including files from earlier turns.
@@ -211,51 +212,8 @@ fn continuing_an_unfinished_turn_preserves_its_baseline_and_edit_evidence() {
     assert_eq!(status.files[0].relative, "a.txt");
     assert!(!status.files[0].undoable);
     let diff = reopened.file_diff("session", f.cwd(), "a.txt").unwrap();
-    assert_eq!(diff.original, "original\n");
-    assert_eq!(diff.current, "session edit\n");
-}
-
-#[test]
-fn recovers_edits_when_an_older_version_replaced_an_unfinished_baseline() {
-    for committed in [false, true] {
-        let f = Fixture::new();
-        f.store.begin_turn("session", f.cwd(), "first").unwrap();
-        f.write("a.txt", "session edit\n");
-        f.write("foreign.txt", "other session\n");
-        // Simulate the old Continue path losing the active metadata, but
-        // leaving its original Git-backed baseline reference intact.
-        let mut review = read_review(&f.store.session_dir("session"))
-            .unwrap()
-            .unwrap();
-        review.active = None;
-        write_review(&f.store.session_dir("session"), &review).unwrap();
-        if committed {
-            run_git(&f.repo, &["add", "a.txt"]).unwrap();
-            run_git(&f.repo, &["commit", "-m", "accept edit"]).unwrap();
-        }
-        f.store.begin_turn("session", f.cwd(), "continue").unwrap();
-        f.store.finish_turn("session", f.cwd(), "continue").unwrap();
-        assert!(f.store.status("session", f.cwd()).unwrap().files.is_empty());
-        f.store
-            .recover_orphaned_turn("session", f.cwd(), &["removed-fixture.txt".into()])
-            .unwrap();
-        assert!(f.store.status("session", f.cwd()).unwrap().files.is_empty());
-        f.store
-            .recover_orphaned_turn("session", f.cwd(), &["a.txt".into()])
-            .unwrap();
-        let reopened = Store::new(f.dir.join("checkpoints"));
-        let status = reopened.status("session", f.cwd()).unwrap();
-        if committed {
-            assert!(status.files.is_empty());
-        } else {
-            assert_eq!(status.files.len(), 1);
-            assert_eq!(status.files[0].relative, "a.txt");
-            assert!(!status.files[0].undoable);
-            let diff = reopened.file_diff("session", f.cwd(), "a.txt").unwrap();
-            assert_eq!(diff.original, "original\n");
-            assert_eq!(diff.current, "session edit\n");
-        }
-    }
+    assert_eq!(diff.original.as_ref(), "original\n");
+    assert_eq!(diff.current.as_ref(), "session edit\n");
 }
 
 #[test]
@@ -280,7 +238,11 @@ fn overlapping_turns_keep_exact_diffs_but_cannot_restore_shared_work() {
         assert!(!status.files[0].undoable);
         assert!(f.store.undo(id, f.cwd(), None).is_err());
         assert_eq!(
-            f.store.file_diff(id, f.cwd(), "a.txt").unwrap().current,
+            f.store
+                .file_diff(id, f.cwd(), "a.txt")
+                .unwrap()
+                .current
+                .as_ref(),
             "top edited by a\n\nbottom edited by b\n"
         );
     }
@@ -316,6 +278,44 @@ fn abandoned_turns_from_exited_processes_do_not_share_later_turns() {
     assert!(status.files[0].undoable);
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn a_turn_owner_whose_pid_was_reused_is_not_running() {
+    let f = Fixture::new();
+    let mut other = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let stamp = crate::resources::identity(other.id()).unwrap();
+    let owned_by = |started: &str| {
+        f.store.begin_turn("other", f.cwd(), "first").unwrap();
+        let dir = f.store.session_dir("other");
+        let mut review = read_review(&dir).unwrap().unwrap();
+        review.active.as_mut().unwrap().owner = Some(TurnOwner {
+            pid: other.id(),
+            launch: "another launch".into(),
+            started: Some(started.into()),
+        });
+        write_review(&dir, &review).unwrap();
+        f.store.begin_turn("live", f.cwd(), "second").unwrap();
+        let shared = read_review(&f.store.session_dir("live"))
+            .unwrap()
+            .unwrap()
+            .active
+            .unwrap()
+            .shared;
+        f.store.forget("other").unwrap();
+        f.store.forget("live").unwrap();
+        shared
+    };
+    let alive = owned_by(&stamp);
+    let reused = owned_by("1:0:0");
+    let _ = other.kill();
+    let _ = other.wait();
+    assert!(alive);
+    assert!(!reused);
+}
+
 #[test]
 fn shared_turns_only_review_files_with_their_own_successful_edit_events() {
     let f = Fixture::new();
@@ -345,7 +345,8 @@ fn shared_turns_only_review_files_with_their_own_successful_edit_events() {
         reopened
             .file_diff("reader", f.cwd(), "a.txt")
             .unwrap()
-            .current,
+            .current
+            .as_ref(),
         "edited by the writer\n"
     );
 }
@@ -536,7 +537,11 @@ fn records_empty_binary_and_unusual_paths_without_the_old_file_limit() {
             .binary
     );
     assert_eq!(
-        f.store.file_diff("session", f.cwd(), path).unwrap().current,
+        f.store
+            .file_diff("session", f.cwd(), path)
+            .unwrap()
+            .current
+            .as_ref(),
         "new\n"
     );
 }
@@ -554,8 +559,8 @@ fn commits_during_the_turn_clear_review_but_preserve_the_recorded_diff() {
         .is_empty());
     assert!(f.store.status("session", f.cwd()).unwrap().files.is_empty());
     let diff = f.store.file_diff("session", f.cwd(), "a.txt").unwrap();
-    assert_eq!(diff.original, "original\n");
-    assert_eq!(diff.current, "committed during the turn\n");
+    assert_eq!(diff.original.as_ref(), "original\n");
+    assert_eq!(diff.current.as_ref(), "committed during the turn\n");
 }
 
 #[test]
@@ -577,7 +582,8 @@ fn commits_after_the_turn_clear_modified_created_and_deleted_files() {
         f.store
             .file_diff("session", f.cwd(), "a.txt")
             .unwrap()
-            .current,
+            .current
+            .as_ref(),
         "agent change\n"
     );
     assert!(f.dir.join("checkpoints/session/turns/first.json").exists());
@@ -653,7 +659,8 @@ fn committed_results_do_not_reappear_after_later_edits_or_restarts() {
         reopened
             .file_diff("session", f.cwd(), "a.txt")
             .unwrap()
-            .current,
+            .current
+            .as_ref(),
         "agent change\n"
     );
 }
@@ -842,8 +849,8 @@ fn preserves_literal_paths_and_records_modes_and_symlinks_safely() {
     assert!(link.exact);
     assert!(!link.undoable);
     let diff = f.store.file_diff("session", f.cwd(), path).unwrap();
-    assert_eq!(diff.original, "baseline\n");
-    assert_eq!(diff.current, "changed\n");
+    assert_eq!(diff.original.as_ref(), "baseline\n");
+    assert_eq!(diff.current.as_ref(), "changed\n");
     f.store.undo("session", f.cwd(), Some(path)).unwrap();
     assert_eq!(
         std::fs::read_to_string(f.repo.join(path)).unwrap(),
@@ -870,7 +877,11 @@ fn checkpoints_scope_nested_workspaces_and_repositories_without_head() {
     assert_eq!(status.files.len(), 1);
     assert_eq!(status.files[0].relative, "a.txt");
     assert_eq!(
-        f.store.file_diff("nested", cwd, "a.txt").unwrap().current,
+        f.store
+            .file_diff("nested", cwd, "a.txt")
+            .unwrap()
+            .current
+            .as_ref(),
         "nested\nchanged\n"
     );
     f.store.undo("nested", cwd, None).unwrap();
@@ -889,4 +900,331 @@ fn checkpoints_scope_nested_workspaces_and_repositories_without_head() {
     assert_eq!(f.store.status("unborn", cwd).unwrap().files[0].additions, 1);
     f.store.undo("unborn", cwd, None).unwrap();
     assert!(!unborn.join("new.txt").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_folder_without_git_records_nothing_whatever_the_language() {
+    const CHILD: &str = "MONOCODE_CHECKPOINT_LOCALE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        // Gettext builds of git (Homebrew's) answer in the inherited locale.
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "checkpoint::tests::a_folder_without_git_records_nothing_whatever_the_language",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("LC_ALL", "it_IT.UTF-8")
+            .env("LANG", "it_IT.UTF-8")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let plain = dir.path().join("plain");
+    std::fs::create_dir(&plain).unwrap();
+    let store = Store::new(dir.path().join("checkpoints"));
+    store
+        .begin_turn("session", plain.to_str().unwrap(), "first")
+        .unwrap();
+    assert!(read_review(&store.session_dir("session"))
+        .unwrap()
+        .is_none());
+}
+
+fn refs_of(f: &Fixture, session: &str) -> Vec<String> {
+    let listing = run_git(
+        &f.repo,
+        &[
+            "for-each-ref",
+            "--format=%(refname)",
+            &format!("refs/monocode/checkpoints/{session}/"),
+        ],
+    )
+    .unwrap();
+    String::from_utf8(listing)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn repositories_checkpoint_in_parallel_but_one_repository_takes_turns() {
+    let a = Fixture::new();
+    let b = Fixture::new();
+    let store = Store::new(a.dir.join("shared-checkpoints"));
+    let waits = |cwd: String, session: &'static str| {
+        let store = store.clone();
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            store.begin_turn(session, &cwd, "first").unwrap();
+            done.send(()).unwrap();
+        });
+        finished
+    };
+    let nested = a.repo.join("nested");
+    std::fs::create_dir(&nested).unwrap();
+    let submodule = a.repo.join("vendor").join("sub");
+    std::fs::create_dir_all(&submodule).unwrap();
+    run_git(&submodule, &["init"]).unwrap();
+    run_git(&submodule, &["config", "user.name", "Test"]).unwrap();
+    run_git(
+        &submodule,
+        &["config", "user.email", "test@example.invalid"],
+    )
+    .unwrap();
+    let waiting = store
+        .exclusive(a.cwd(), || {
+            let other_repository = waits(b.cwd().to_owned(), "other");
+            other_repository
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .expect("a capture in another repository waits for this one");
+            let same_repository = waits(nested.to_str().unwrap().to_owned(), "same");
+            let inner_repository = waits(submodule.to_str().unwrap().to_owned(), "inner");
+            assert!(
+                same_repository
+                    .recv_timeout(std::time::Duration::from_millis(300))
+                    .is_err(),
+                "a folder of the locked repository must wait"
+            );
+            assert!(
+                inner_repository
+                    .recv_timeout(std::time::Duration::from_millis(300))
+                    .is_err(),
+                "a repository inside the locked one must wait: their turns mark each other shared"
+            );
+            Ok([same_repository, inner_repository])
+        })
+        .unwrap();
+    for capture in waiting {
+        capture
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("the waiting capture runs once the lock is released");
+    }
+}
+
+#[test]
+fn the_private_index_starts_from_the_checkouts_index_with_its_stat_data() {
+    let f = Fixture::new();
+    let stat_sizes = |index: &PrivateIndex| {
+        let listing = index.run(&["ls-files", "--debug"]).unwrap();
+        String::from_utf8(listing)
+            .unwrap()
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("size: "))
+            .filter_map(|line| line.split_whitespace().next()?.parse::<u64>().ok())
+            .collect::<Vec<_>>()
+    };
+    let fresh = PrivateIndex::new(&f.repo);
+    fresh.run(&["read-tree", "HEAD"]).unwrap();
+    assert!(stat_sizes(&fresh).iter().all(|size| *size == 0));
+
+    let seeded = PrivateIndex::new(&f.repo);
+    assert!(seeded.seed());
+    let sizes = stat_sizes(&seeded);
+    assert_eq!(sizes.len(), 2);
+    assert!(sizes.iter().all(|size| *size > 0), "{sizes:?}");
+}
+
+#[test]
+fn a_seeded_snapshot_still_sees_edits_to_files_git_was_told_to_ignore() {
+    let f = Fixture::new();
+    run_git(&f.repo, &["update-index", "--assume-unchanged", "a.txt"]).unwrap();
+    assert!(!PrivateIndex::new(&f.repo).seed());
+    f.store.begin_turn("session", f.cwd(), "first").unwrap();
+    f.write("a.txt", "edited behind the flag\n");
+    f.write("new.txt", "created\n");
+    f.store.finish_turn("session", f.cwd(), "first").unwrap();
+    let status = f.store.status("session", f.cwd()).unwrap();
+    assert_eq!(
+        status
+            .files
+            .iter()
+            .map(|file| file.relative.as_str())
+            .collect::<Vec<_>>(),
+        ["a.txt", "new.txt"]
+    );
+}
+
+#[test]
+fn a_snapshot_from_the_seeded_index_matches_the_working_tree_and_leaves_the_index_alone() {
+    let f = Fixture::new();
+    f.write("staged.txt", "staged only\n");
+    run_git(&f.repo, &["add", "staged.txt"]).unwrap();
+    let index = std::fs::read(f.repo.join(".git/index")).unwrap();
+    f.store.begin_turn("session", f.cwd(), "first").unwrap();
+    std::fs::remove_file(f.repo.join("staged.txt")).unwrap();
+    f.write("a.txt", "changed\n");
+    f.store.finish_turn("session", f.cwd(), "first").unwrap();
+    let status = f.store.status("session", f.cwd()).unwrap();
+    assert_eq!(
+        status
+            .files
+            .iter()
+            .map(|file| (file.relative.as_str(), file.status.as_str()))
+            .collect::<Vec<_>>(),
+        [("a.txt", "modified"), ("staged.txt", "deleted")]
+    );
+    assert_eq!(std::fs::read(f.repo.join(".git/index")).unwrap(), index);
+}
+
+#[test]
+fn only_the_newest_turns_keep_their_refs_and_the_review_still_works() {
+    let f = Fixture::new();
+    for turn in 0..(KEPT_TURNS + 1) {
+        let id = format!("turn{turn}");
+        f.store.begin_turn("session", f.cwd(), &id).unwrap();
+        f.write("a.txt", &format!("edit {turn}\n"));
+        f.store.finish_turn("session", f.cwd(), &id).unwrap();
+        // Commit dates have one-second resolution; keep turns apart.
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+    }
+    let refs = refs_of(&f, "session");
+    assert_eq!(refs.len(), KEPT_TURNS * 2, "{refs:?}");
+    let last = format!("turn{KEPT_TURNS}");
+    assert!(refs.iter().any(|name| name.contains(&last)));
+    assert!(refs.iter().all(|name| !name.contains("/turn0/")));
+    let status = f.store.status("session", f.cwd()).unwrap();
+    assert_eq!(status.files.len(), 1);
+    assert!(status.files[0].undoable);
+    f.store.undo("session", f.cwd(), None).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(f.repo.join("a.txt")).unwrap(),
+        "original\n"
+    );
+}
+
+#[test]
+fn a_failed_forget_keeps_the_recordings_for_a_retry() {
+    let f = Fixture::new();
+    f.store.begin_turn("session", f.cwd(), "first").unwrap();
+    f.write("a.txt", "changed\n");
+    f.store.finish_turn("session", f.cwd(), "first").unwrap();
+    let hidden = f.dir.join("hidden-git");
+    std::fs::rename(f.repo.join(".git"), &hidden).unwrap();
+    assert!(f.store.forget("session").is_err());
+    assert!(f.store.session_dir("session").exists());
+    std::fs::rename(&hidden, f.repo.join(".git")).unwrap();
+    f.store.forget("session").unwrap();
+    assert!(!f.store.session_dir("session").exists());
+    assert!(refs_of(&f, "session").is_empty());
+}
+
+#[test]
+fn one_hash_run_covers_many_files_and_one_unreadable_file_spares_the_rest() {
+    let f = Fixture::new();
+    let names: Vec<String> = (0..HASH_BATCH + 10).map(|n| format!("f{n}.txt")).collect();
+    for name in &names {
+        f.write(name, &format!("content of {name}\n"));
+    }
+    let change = |relative: &str| Change {
+        relative: relative.into(),
+        before: None,
+        after: None,
+        status: "added".into(),
+        additions: 0,
+        deletions: 0,
+    };
+    let changes: Vec<_> = names.iter().map(|name| change(name)).collect();
+    let hashes = Hashes::of(&f.repo, changes.iter());
+    for name in &names {
+        let expected = run_git(&f.repo, &["hash-object", "--", name]).unwrap();
+        assert_eq!(
+            hashes.oid(name),
+            Some(String::from_utf8(expected).unwrap().trim())
+        );
+    }
+    assert_eq!(hashes.oid("missing.txt"), None);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let locked = f.repo.join(&names[3]);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&locked).is_err() {
+            let hashes = Hashes::of(&f.repo, changes.iter());
+            assert_eq!(hashes.oid(&names[3]), None);
+            assert!(hashes.oid(&names[4]).is_some());
+        }
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+}
+
+#[test]
+fn sessions_with_unchanged_reviews_are_not_parsed_again_when_looking_for_running_turns() {
+    let f = Fixture::new();
+    f.store.begin_turn("other", f.cwd(), "first").unwrap();
+    let root = std::fs::canonicalize(&f.repo).unwrap();
+    let review = f.store.session_dir("other").join("turn-review.json");
+    let backdate = |at: SystemTime| {
+        std::fs::File::options()
+            .write(true)
+            .open(&review)
+            .unwrap()
+            .set_modified(at)
+            .unwrap();
+    };
+    let old = SystemTime::now() - std::time::Duration::from_secs(60);
+    backdate(old);
+    let dirs = f.store.active_turns(&root, "session").unwrap();
+    assert_eq!(dirs, [f.store.session_dir("other")]);
+
+    // Same size and time, unreadable content: only a cache can still answer.
+    let length = std::fs::metadata(&review).unwrap().len() as usize;
+    std::fs::write(&review, vec![b'x'; length]).unwrap();
+    backdate(old);
+    assert_eq!(f.store.active_turns(&root, "session").unwrap(), dirs);
+
+    backdate(old + std::time::Duration::from_secs(1));
+    assert!(f.store.active_turns(&root, "session").is_err());
+}
+
+#[test]
+fn sweeping_forgets_the_recordings_of_sessions_that_no_longer_exist() {
+    let f = Fixture::new();
+    for session in ["live", "orphan"] {
+        f.store.begin_turn(session, f.cwd(), "first").unwrap();
+        f.write("a.txt", &format!("{session}\n"));
+        f.store.finish_turn(session, f.cwd(), "first").unwrap();
+    }
+    let remote = f.dir.join("checkpoints/-12");
+    std::fs::create_dir_all(&remote).unwrap();
+    let refs = |session: &str| {
+        run_git(
+            &f.repo,
+            &[
+                "for-each-ref",
+                &format!("refs/monocode/checkpoints/{session}/"),
+            ],
+        )
+        .unwrap()
+    };
+    assert!(!refs("orphan").is_empty());
+
+    let failed = f.store.sweep(|| Err("database closed".into()));
+    assert_eq!(failed, 0);
+    assert!(f.dir.join("checkpoints/orphan").exists());
+
+    let forgotten = f.store.sweep(|| Ok(HashSet::from(["live".to_string()])));
+
+    assert_eq!(forgotten, 1);
+    assert!(!f.dir.join("checkpoints/orphan").exists());
+    assert!(refs("orphan").is_empty());
+    assert!(f.dir.join("checkpoints/live").exists());
+    assert!(!refs("live").is_empty());
+    assert!(remote.exists());
+}
+
+#[test]
+fn sweeping_a_store_with_nothing_recorded_does_not_ask_for_the_sessions() {
+    let f = Fixture::new();
+    let forgotten = f.store.sweep(|| panic!("no folder to check"));
+    assert_eq!(forgotten, 0);
 }

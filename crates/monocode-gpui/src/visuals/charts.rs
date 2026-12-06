@@ -3,11 +3,13 @@
 use super::{
     color,
     dither::{
-        Align, CELL, Curve, Grid, Label, Motion, Scale, compact, crosshair, glow, glowing_line,
-        hoverable, inked, marker, pointer, readout, swatch,
+        Align, Curve, Label, Motion, Scale, crosshair, glowing_line, hoverable, marker, pointer,
+        readout, swatch,
     },
+    halftone::{self, CELL, Grid, glow, inked},
 };
 use crate::theme::content;
+use crate::ui::{compact, format_integer};
 use gpui::{
     AnyElement, App, Bounds, FontWeight, Hsla, IntoElement, Pixels, SharedString, Window, canvas,
     div, point, prelude::*, px,
@@ -87,17 +89,13 @@ pub(super) fn chart(
         .flex_col()
         .gap_3()
         .child(
-            hoverable(id).w_full().h(px(height)).child(
-                canvas(
-                    |_, _, _| {},
-                    move |bounds, _, window, cx| {
-                        window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
-                            cartesian(kind, &series, &labels, bounds, motion, window, cx)
-                        })
-                    },
-                )
-                .size_full(),
-            ),
+            hoverable(id, move |bounds, window, cx| {
+                window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
+                    cartesian(kind, &series, &labels, bounds, &motion, window, cx)
+                })
+            })
+            .w_full()
+            .h(px(height)),
         )
         .children(legend)
         .into_any_element()
@@ -108,7 +106,7 @@ fn cartesian(
     series: &[Series],
     labels: &[String],
     bounds: Bounds<Pixels>,
-    motion: Motion,
+    motion: &Motion,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -229,7 +227,15 @@ fn cartesian(
             ));
         }
         bar_marks(
-            series, count, &scale, &grid, band, hovered, motion, window, cx,
+            series,
+            count,
+            &scale,
+            &grid,
+            band,
+            hovered,
+            motion.clone(),
+            window,
+            cx,
         );
         if let Some(i) = hovered {
             let peak = series
@@ -278,22 +284,22 @@ fn cartesian(
             if let (Some(first), Some(last)) = (area.first().copied(), area.last().copied()) {
                 area.push([last[0], baseline]);
                 area.push([first[0], baseline]);
-                let wash = faint(*color, if super::dither::light() { 0.04 } else { 0.07 });
+                let wash = faint(*color, if halftone::light() { 0.04 } else { 0.07 });
                 super::paint_path(&area, origin, 1., 0., true, wash, window);
             }
         }
+        let tops: Vec<Vec<f32>> = curves.iter().map(|c| c.columns(grid.cols)).collect();
         grid.paint(window, |col, row| {
             let (x, y) = Grid::center(col, row);
             if y > baseline || x > reach {
                 return None;
             }
             // Later series sit in front, as stacked paper would.
-            let (index, curve) = curves
-                .iter()
-                .enumerate()
-                .rev()
-                .find(|(_, c)| x >= c.first_x() && x <= c.last_x() && y >= c.at(x))?;
-            let depth = (y - curve.at(x)) / plot_h.max(1.);
+            let (index, top) = curves.iter().enumerate().rev().find_map(|(i, c)| {
+                let top = tops[i][col as usize];
+                (x >= c.first_x() && x <= c.last_x() && y >= top).then_some((i, top))
+            })?;
+            let depth = (y - top) / plot_h.max(1.);
             let lead = (2. * CELL / plot_h.max(1.)).max(AREA_BANDS[0].0);
             let share = if depth < lead {
                 1.
@@ -466,9 +472,10 @@ pub(super) fn trend(values: Vec<f64>, tint: Hsla, motion: Motion) -> AnyElement 
                 .collect();
             let curve = Curve::new(&points);
             let reach = motion.at(150., 900., window, cx) * width;
+            let tops = curve.columns(grid.cols);
             grid.paint(window, |col, row| {
                 let (x, y) = Grid::center(col, row);
-                let depth = y - curve.at(x);
+                let depth = y - tops[col as usize];
                 if depth < 0. || x > reach {
                     return None;
                 }
@@ -646,18 +653,9 @@ pub(super) fn donut(
     const FLOOR: f32 = 3. / 16.;
     let total: f64 = slices.iter().map(|s| s.value.max(0.)).sum();
     let total_reading = value.unwrap_or_else(|| {
-        let s = format!("{total:.0}");
         if total.abs() >= 1e4 {
             // 106000 → 106,000: the hole has room for the full figure.
-            let digits: Vec<char> = s.chars().collect();
-            let mut out = String::new();
-            for (i, c) in digits.iter().enumerate() {
-                if i > 0 && (digits.len() - i).is_multiple_of(3) && c.is_ascii_digit() {
-                    out.push(',');
-                }
-                out.push(*c);
-            }
-            out
+            format_integer(total.round() as i64)
         } else {
             compact(total, 0.1)
         }
@@ -696,131 +694,127 @@ pub(super) fn donut(
                         .child(format!("{} · {share:.0}%", compact(s.value, 0.1))),
                 )
         }));
-    let ring = canvas(
-        |_, _, _| {},
-        move |bounds, _, window, cx| {
-            let grid = Grid::new(bounds.origin, SIZE, SIZE);
-            let half = (grid.cols as f32 * CELL) / 2.;
-            let outer = half - 2. * CELL;
-            let inner = outer - ((SIZE * 0.17) / CELL).round() * CELL;
-            // The ring sweeps round from twelve o'clock.
-            let sweep = motion.at(0., 900., window, cx) * std::f32::consts::TAU;
-            let angle_of = |dx: f32, dy: f32| {
-                let a = dx.atan2(-dy);
-                if a < 0. { a + std::f32::consts::TAU } else { a }
-            };
-            let mut edges = Vec::new();
-            let mut running = 0.;
-            for s in &slices {
-                edges.push((running / total.max(1e-9)) as f32 * std::f32::consts::TAU);
-                running += s.value.max(0.);
+    let ring = move |bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App| {
+        let grid = Grid::new(bounds.origin, SIZE, SIZE);
+        let half = (grid.cols as f32 * CELL) / 2.;
+        let outer = half - 2. * CELL;
+        let inner = outer - ((SIZE * 0.17) / CELL).round() * CELL;
+        // The ring sweeps round from twelve o'clock.
+        let sweep = motion.at(0., 900., window, cx) * std::f32::consts::TAU;
+        let angle_of = |dx: f32, dy: f32| {
+            let a = dx.atan2(-dy);
+            if a < 0. { a + std::f32::consts::TAU } else { a }
+        };
+        let mut edges = Vec::new();
+        let mut running = 0.;
+        for s in &slices {
+            edges.push((running / total.max(1e-9)) as f32 * std::f32::consts::TAU);
+            running += s.value.max(0.);
+        }
+        let shown = slices.iter().filter(|s| s.value > 0.).count();
+        // The hovered slice stays bright and the others dim.
+        let hovered = pointer(bounds, window).and_then(|(x, y)| {
+            let (dx, dy) = (x - half, y - half);
+            let r = (dx * dx + dy * dy).sqrt();
+            (r >= inner - CELL && r <= outer + CELL)
+                .then(|| edges.iter().rposition(|e| angle_of(dx, dy) >= *e))
+                .flatten()
+        });
+        let colors: Vec<Hsla> = slices
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let c = color(&s.color);
+                if hovered.is_some_and(|h| h != i) {
+                    faint(c, 0.25)
+                } else {
+                    c
+                }
+            })
+            .collect();
+        grid.paint(window, |col, row| {
+            let (x, y) = Grid::center(col, row);
+            let (dx, dy) = (x - half, y - half);
+            let r = (dx * dx + dy * dy).sqrt();
+            if r < inner || r > outer {
+                return None;
             }
-            let shown = slices.iter().filter(|s| s.value > 0.).count();
-            // The hovered slice stays bright and the others dim.
-            let hovered = pointer(bounds, window).and_then(|(x, y)| {
-                let (dx, dy) = (x - half, y - half);
-                let r = (dx * dx + dy * dy).sqrt();
-                (r >= inner - CELL && r <= outer + CELL)
-                    .then(|| edges.iter().rposition(|e| angle_of(dx, dy) >= *e))
-                    .flatten()
-            });
-            let colors: Vec<Hsla> = slices
-                .iter()
-                .enumerate()
-                .map(|(i, s)| {
-                    let c = color(&s.color);
-                    if hovered.is_some_and(|h| h != i) {
-                        faint(c, 0.25)
-                    } else {
-                        c
-                    }
-                })
-                .collect();
-            grid.paint(window, |col, row| {
-                let (x, y) = Grid::center(col, row);
-                let (dx, dy) = (x - half, y - half);
-                let r = (dx * dx + dy * dy).sqrt();
-                if r < inner || r > outer {
+            let angle = angle_of(dx, dy);
+            if angle > sweep {
+                return None;
+            }
+            let index = edges.iter().rposition(|e| angle >= *e)?;
+            let mut outline = r > outer - CELL || r < inner + CELL;
+            if shown > 1 {
+                // Distance in cells from the nearest slice edge.
+                let near = edges
+                    .iter()
+                    .zip(&slices)
+                    .filter(|(_, s)| s.value > 0.)
+                    .map(|(e, _)| {
+                        let d = (angle - e).abs();
+                        let d = d.min(std::f32::consts::TAU - d);
+                        if d > std::f32::consts::FRAC_PI_2 {
+                            f32::MAX
+                        } else {
+                            r * d.sin() / CELL
+                        }
+                    })
+                    .fold(f32::MAX, f32::min);
+                if near < 0.75 {
                     return None;
                 }
-                let angle = angle_of(dx, dy);
-                if angle > sweep {
-                    return None;
-                }
-                let index = edges.iter().rposition(|e| angle >= *e)?;
-                let mut outline = r > outer - CELL || r < inner + CELL;
-                if shown > 1 {
-                    // Distance in cells from the nearest slice edge.
-                    let near = edges
-                        .iter()
-                        .zip(&slices)
-                        .filter(|(_, s)| s.value > 0.)
-                        .map(|(e, _)| {
-                            let d = (angle - e).abs();
-                            let d = d.min(std::f32::consts::TAU - d);
-                            if d > std::f32::consts::FRAC_PI_2 {
-                                f32::MAX
-                            } else {
-                                r * d.sin() / CELL
-                            }
-                        })
-                        .fold(f32::MAX, f32::min);
-                    if near < 0.75 {
-                        return None;
-                    }
-                    outline |= near < 1.75;
-                }
-                let depth = (outer - r) / (outer - inner);
-                let tone = FLOOR + (1. - FLOOR) * (1. - depth).powf(1.4);
-                (outline || inked(col, row, tone)).then_some(colors[index])
-            });
-            let center = grid.origin + point(px(half), px(half));
-            // The middle names the hovered slice, else the whole.
-            let (caption, figure, share) = match hovered.and_then(|h| slices.get(h)) {
-                Some(s) => (
-                    Some(s.label.clone()),
-                    reading(s.value),
-                    Some(format!("{:.0}%", s.value / total.max(1e-9) * 100.)),
-                ),
-                None => (label.clone(), total_reading.clone(), None),
-            };
-            if let Some(caption) = &caption {
-                let caption: String = caption.to_uppercase().chars().take(18).collect();
-                axis().paint(
-                    &caption,
-                    center - point(px(0.), px(16.)),
-                    Align::Center,
-                    window,
-                    cx,
-                );
+                outline |= near < 1.75;
             }
-            let fit = ((inner * 2. - 16.) / (figure.chars().count().max(1) as f32 * 0.62)).min(26.);
-            Label::sans(fit.floor(), content(1.), FontWeight::SEMIBOLD).paint(
-                &figure,
-                center + point(px(0.), px(if caption.is_some() { 4. } else { 0. })),
+            let depth = (outer - r) / (outer - inner);
+            let tone = FLOOR + (1. - FLOOR) * (1. - depth).powf(1.4);
+            (outline || inked(col, row, tone)).then_some(colors[index])
+        });
+        let center = grid.origin + point(px(half), px(half));
+        // The middle names the hovered slice, else the whole.
+        let (caption, figure, share) = match hovered.and_then(|h| slices.get(h)) {
+            Some(s) => (
+                Some(s.label.clone()),
+                reading(s.value),
+                Some(format!("{:.0}%", s.value / total.max(1e-9) * 100.)),
+            ),
+            None => (label.clone(), total_reading.clone(), None),
+        };
+        if let Some(caption) = &caption {
+            let caption: String = caption.to_uppercase().chars().take(18).collect();
+            axis().paint(
+                &caption,
+                center - point(px(0.), px(16.)),
                 Align::Center,
                 window,
                 cx,
             );
-            if let Some(share) = share {
-                axis().paint(
-                    &share,
-                    center + point(px(0.), px(24.)),
-                    Align::Center,
-                    window,
-                    cx,
-                );
-            }
-        },
-    )
-    .size_full();
+        }
+        let fit = ((inner * 2. - 16.) / (figure.chars().count().max(1) as f32 * 0.62)).min(26.);
+        Label::sans(fit.floor(), content(1.), FontWeight::SEMIBOLD).paint(
+            &figure,
+            center + point(px(0.), px(if caption.is_some() { 4. } else { 0. })),
+            Align::Center,
+            window,
+            cx,
+        );
+        if let Some(share) = share {
+            axis().paint(
+                &share,
+                center + point(px(0.), px(24.)),
+                Align::Center,
+                window,
+                cx,
+            );
+        }
+    };
     div()
         .w_full()
         .flex()
         .flex_wrap()
         .items_center()
         .gap_6()
-        .child(hoverable(id).size(px(SIZE)).flex_shrink_0().child(ring))
+        .child(hoverable(id, ring).size(px(SIZE)).flex_shrink_0())
         .child(legend)
         .into_any_element()
 }
@@ -846,120 +840,112 @@ pub(super) fn heatmap(
         .copied()
         .fold(0f64, f64::max)
         .max(1e-9);
-    let map = canvas(
-        |_, _, _| {},
-        move |bounds, _, window, cx| {
-            let tint = color(&token);
-            let track = content(0.07);
-            let grid = Grid::new(
-                bounds.origin + point(px(gutter), px(top)),
-                bounds.size.width.as_f32() - gutter,
-                height - top,
+    let map = move |bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App| {
+        let tint = color(&token);
+        let track = content(0.07);
+        let grid = Grid::new(
+            bounds.origin + point(px(gutter), px(top)),
+            bounds.size.width.as_f32() - gutter,
+            height - top,
+        );
+        let pitch = PITCH as f32 * CELL;
+        // A narrow heatmap keeps its latest columns, as calendars do.
+        let fits = ((grid.cols + PITCH - SQUARE) / PITCH).max(1);
+        let skip = (width - fits).max(0);
+        // Each column's dither thickens in, left to right.
+        let levels: Vec<f32> = (0..fits)
+            .map(|c| motion.at(c as f32 * 14., 420., window, cx))
+            .collect();
+        let hovered = pointer(bounds, window).and_then(|(x, y)| {
+            let (x, y) = (x - gutter, y - top);
+            if x < 0. || y < 0. {
+                return None;
+            }
+            let (c, r) = ((x / pitch) as i32, (y / pitch) as i32);
+            (c < fits && (r as usize) < values.len()).then_some((c, r))
+        });
+        grid.paint(window, |col, row| {
+            let (x, y) = (col % PITCH, row % PITCH);
+            if x >= SQUARE || y >= SQUARE || col / PITCH >= fits {
+                return None;
+            }
+            let v = *values
+                .get((row / PITCH) as usize)?
+                .get((col / PITCH + skip) as usize)?;
+            if v <= 0. {
+                return Some(track);
+            }
+            let mut tone = (0.25 + 0.75 * (v / high) as f32) * levels[(col / PITCH) as usize];
+            // The hovered square lights up, still dithered.
+            if hovered == Some((col / PITCH, row / PITCH)) {
+                tone = (tone + 0.3).min(14. / 16.);
+            }
+            let tone = (tone * 16.).round() / 16.;
+            Some(if inked(x, y, tone) { tint } else { track })
+        });
+        for (i, label) in rows.iter().enumerate() {
+            // Every other row, as calendars label Mon, Wed, Fri.
+            if rows.len() > 4 && i % 2 == 1 {
+                continue;
+            }
+            axis().paint(
+                label,
+                grid.origin
+                    + point(
+                        px(-gutter),
+                        px(i as f32 * pitch + SQUARE as f32 * CELL / 2.),
+                    ),
+                Align::Left,
+                window,
+                cx,
             );
-            let pitch = PITCH as f32 * CELL;
-            // A narrow heatmap keeps its latest columns, as calendars do.
-            let fits = ((grid.cols + PITCH - SQUARE) / PITCH).max(1);
-            let skip = (width - fits).max(0);
-            // Each column's dither thickens in, left to right.
-            let levels: Vec<f32> = (0..fits)
-                .map(|c| motion.at(c as f32 * 14., 420., window, cx))
-                .collect();
-            let hovered = pointer(bounds, window).and_then(|(x, y)| {
-                let (x, y) = (x - gutter, y - top);
-                if x < 0. || y < 0. {
-                    return None;
-                }
-                let (c, r) = ((x / pitch) as i32, (y / pitch) as i32);
-                (c < fits && (r as usize) < values.len()).then_some((c, r))
-            });
-            grid.paint(window, |col, row| {
-                let (x, y) = (col % PITCH, row % PITCH);
-                if x >= SQUARE || y >= SQUARE || col / PITCH >= fits {
-                    return None;
-                }
-                let v = *values
-                    .get((row / PITCH) as usize)?
-                    .get((col / PITCH + skip) as usize)?;
-                if v <= 0. {
-                    return Some(track);
-                }
-                let mut tone = (0.25 + 0.75 * (v / high) as f32) * levels[(col / PITCH) as usize];
-                // The hovered square lights up, still dithered.
-                if hovered == Some((col / PITCH, row / PITCH)) {
-                    tone = (tone + 0.3).min(14. / 16.);
-                }
-                let tone = (tone * 16.).round() / 16.;
-                Some(if inked(x, y, tone) { tint } else { track })
-            });
-            for (i, label) in rows.iter().enumerate() {
-                // Every other row, as calendars label Mon, Wed, Fri.
-                if rows.len() > 4 && i % 2 == 1 {
-                    continue;
-                }
-                axis().paint(
-                    label,
-                    grid.origin
-                        + point(
-                            px(-gutter),
-                            px(i as f32 * pitch + SQUARE as f32 * CELL / 2.),
-                        ),
-                    Align::Left,
-                    window,
-                    cx,
-                );
+        }
+        // Each new label (a month over its weeks) is written where it
+        // starts, when it clears the one before.
+        let mut previous: Option<(&String, f32)> = None;
+        for (i, label) in columns.iter().enumerate().skip(skip as usize) {
+            let x = (i - skip as usize) as f32 * pitch;
+            if previous.is_some_and(|(p, at)| p == label || x - at < 36.) {
+                continue;
             }
-            // Each new label (a month over its weeks) is written where it
-            // starts, when it clears the one before.
-            let mut previous: Option<(&String, f32)> = None;
-            for (i, label) in columns.iter().enumerate().skip(skip as usize) {
-                let x = (i - skip as usize) as f32 * pitch;
-                if previous.is_some_and(|(p, at)| p == label || x - at < 36.) {
-                    continue;
-                }
-                previous = Some((label, x));
-                axis().paint(
-                    label,
-                    grid.origin + point(px(x), px(-top / 2.)),
-                    Align::Left,
-                    window,
-                    cx,
-                );
-            }
-            if let Some((c, r)) = hovered
-                && let Some(v) = values
-                    .get(r as usize)
-                    .and_then(|row| row.get((c + skip) as usize))
-            {
-                let name = [
-                    rows.get(r as usize).cloned(),
-                    columns.get((c + skip) as usize).cloned(),
-                ]
-                .into_iter()
-                .flatten()
-                .collect::<Vec<_>>()
-                .join(" · ");
-                let square = SQUARE as f32 * CELL;
-                readout(
-                    &name,
-                    &[(tint, "Value".into(), reading(*v))],
-                    grid.origin
-                        + point(
-                            px(c as f32 * pitch + square),
-                            px(r as f32 * pitch + square / 2.),
-                        ),
-                    bounds,
-                    window,
-                    cx,
-                );
-            }
-        },
-    )
-    .size_full();
-    hoverable(id)
-        .w_full()
-        .h(px(height))
-        .child(map)
-        .into_any_element()
+            previous = Some((label, x));
+            axis().paint(
+                label,
+                grid.origin + point(px(x), px(-top / 2.)),
+                Align::Left,
+                window,
+                cx,
+            );
+        }
+        if let Some((c, r)) = hovered
+            && let Some(v) = values
+                .get(r as usize)
+                .and_then(|row| row.get((c + skip) as usize))
+        {
+            let name = [
+                rows.get(r as usize).cloned(),
+                columns.get((c + skip) as usize).cloned(),
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" · ");
+            let square = SQUARE as f32 * CELL;
+            readout(
+                &name,
+                &[(tint, "Value".into(), reading(*v))],
+                grid.origin
+                    + point(
+                        px(c as f32 * pitch + square),
+                        px(r as f32 * pitch + square / 2.),
+                    ),
+                bounds,
+                window,
+                cx,
+            );
+        }
+    };
+    hoverable(id, map).w_full().h(px(height)).into_any_element()
 }
 
 /// A dithered progress bar with a solid head.

@@ -1,19 +1,15 @@
 //! Dismissible app errors use the same glass card as pending approvals.
 use crate::theme::*;
-use gpui::{Div, FontWeight, Hsla, Role, Stateful, div, prelude::*, px, rgb};
+use crate::ui::icon;
+use gpui::{Div, FontWeight, Role, Stateful, div, prelude::*, px};
 
 pub(crate) fn card(id: &'static str, message: String, dismiss: impl IntoElement) -> Stateful<Div> {
-    let rose: Hsla = rgb(0xf43f5e).into();
-    let mut border = rose;
-    border.a = 0.3;
-    let mut tint = rose;
-    tint.a = 0.1;
     super::surface::toast_frame()
         .id(id)
         .debug_selector(move || id.into())
         .role(Role::Alert)
-        .border_color(border)
-        .bg(tint)
+        .border_color(crate::ui::danger(0.3))
+        .bg(crate::ui::danger(0.1))
         .child(
             div()
                 .px(px(14.))
@@ -26,7 +22,7 @@ pub(crate) fn card(id: &'static str, message: String, dismiss: impl IntoElement)
                         .flex()
                         .items_center()
                         .gap_2()
-                        .child(icon("circle-alert", 16.).text_color(rose))
+                        .child(icon("circle-alert", 16.).text_color(crate::ui::danger(1.)))
                         .child(
                             div()
                                 .flex_1()

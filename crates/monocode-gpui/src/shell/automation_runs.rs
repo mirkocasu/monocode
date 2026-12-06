@@ -1,8 +1,17 @@
 //! Runs use the same conversation lifecycle as an ordinary native submission.
-use super::*;
-use monocode_core::automations::{self, DueAutomationRun, Service};
-
-pub(super) type ServiceHandle = Arc<Mutex<Service>>;
+use super::Shell;
+use crate::{store::locked, workspace::TitleTab};
+use gpui::Context;
+use monocode_core::agent::control;
+use monocode_core::automations::{self, DueAutomationRun, RunStatus};
+use monocode_core::provider::Kind;
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 
 pub(super) struct Running {
     run_id: String,
@@ -11,9 +20,9 @@ pub(super) struct Running {
 }
 
 pub(super) struct State {
-    pub service: Option<ServiceHandle>,
-    pub open_requested: Option<u64>,
-    opening: bool,
+    initialized: bool,
+    initializing: bool,
+    init_error: Option<String>,
     polling: bool,
     recovered: bool,
     started_before: i64,
@@ -24,18 +33,29 @@ pub(super) struct State {
     event_retries: HashMap<String, monocode_core::inbox::Item>,
     events_polling: bool,
     retry_revision: Arc<AtomicU64>,
+    tracker: monocode_core::inbox::NotificationTracker,
+    last_event_poll: Option<std::time::Instant>,
+    last_event_scope: Option<String>,
+    event_fetch_in_flight: bool,
+    event_projects: Vec<String>,
     pub session_automations: HashMap<i64, String>,
+}
+
+impl State {
+    pub(super) fn has_active_session(&self, id: i64) -> bool {
+        self.reserved.contains(&id) || self.running.contains_key(&id)
+    }
 }
 
 impl Default for State {
     fn default() -> Self {
         Self {
-            service: None,
-            open_requested: None,
-            opening: false,
+            initialized: false,
+            initializing: false,
+            init_error: None,
             polling: false,
             recovered: false,
-            started_before: now(),
+            started_before: monocode_core::time::now_ms() as i64,
             pending: HashSet::new(),
             running: HashMap::new(),
             reserved: HashSet::new(),
@@ -43,73 +63,84 @@ impl Default for State {
             event_retries: HashMap::new(),
             events_polling: false,
             retry_revision: Arc::new(AtomicU64::new(0)),
+            tracker: monocode_core::inbox::NotificationTracker::default(),
+            last_event_poll: None,
+            last_event_scope: None,
+            event_fetch_in_flight: false,
+            event_projects: Vec::new(),
             session_automations: HashMap::new(),
         }
     }
 }
 
-fn now() -> i64 {
-    monocode_core::time::now_ms().min(i64::MAX as u64) as i64
+impl State {
+    /// Whether this failure to initialize is new. A failure that persists is
+    /// retried on every poll but reported once.
+    fn is_new_init_failure(&mut self, error: &str) -> bool {
+        self.init_error.replace(error.to_owned()).as_deref() != Some(error)
+    }
 }
 
-fn service_lock(service: &ServiceHandle) -> Result<std::sync::MutexGuard<'_, Service>, String> {
-    service
-        .lock()
-        .map_err(|_| "Automations are unavailable".into())
+fn event_fetch_view_state() -> monocode_core::inbox::ViewState {
+    monocode_core::inbox::ViewState::default()
+}
+
+/// Scope for the automation event tracker: only the sorted automation project
+/// keys, never the Inbox UI's filters or the active workspace project.
+fn event_fetch_scope(projects: &[std::path::PathBuf]) -> String {
+    let mut keys: Vec<_> = projects
+        .iter()
+        .map(|path| monocode_core::util::paths::path_key(&path.to_string_lossy()))
+        .collect();
+    keys.sort();
+    keys.dedup();
+    keys.join("|")
 }
 
 impl Shell {
     pub(super) fn initialize_automations(&mut self, cx: &mut Context<Self>) {
-        if self.automation_state.opening || self.automation_state.service.is_some() {
+        if self.automation_state.initializing || self.automation_state.initialized {
             return;
         }
-        self.automation_state.opening = true;
+        self.automation_state.initializing = true;
         let store = self.store.clone();
         let work = cx.background_executor().spawn(async move {
-            let path = locked(&store)?.database_path().to_path_buf();
-            let service = Service::open(&path).map(|service| Arc::new(Mutex::new(service)))?;
-            let retries = locked(&store)?
+            let db = locked(&store)?;
+            let retries = db
                 .setting("native-automation-inbox-retries")?
                 .and_then(|raw| serde_json::from_str::<Vec<monocode_core::inbox::Item>>(&raw).ok())
                 .unwrap_or_default();
-            let sessions = locked(&store)?.automation_session_ids()?;
-            Ok::<_, String>((service, retries, sessions))
+            let sessions = db.automation_session_ids()?;
+            Ok::<_, String>((retries, sessions))
         });
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update_in(cx, |this, window, cx| {
-                this.automation_state.opening = false;
+                this.automation_state.initializing = false;
                 match result {
-                    Ok((service, retries, sessions)) => {
+                    Ok((retries, sessions)) => {
+                        this.automation_state.init_error = None;
                         this.automation_state.session_automations = sessions;
-                        this.automation_state.service = Some(service);
+                        this.automation_state.initialized = true;
                         for item in retries {
                             this.automation_state.event_retries.insert(item.key(), item);
                         }
-                        if !cfg!(test) {
-                            this.ensure_background_inbox(window, cx);
-                        }
                         this.poll_automations(cx);
-                        if this
-                            .automation_state
-                            .open_requested
-                            .take()
-                            .is_some_and(|revision| revision == this.navigation_revision)
-                        {
-                            this.open_automations(window, cx);
-                        } else if this.navigation_revision == 0
+                        if this.navigation_revision == 0
                             && this.active_app_view.is_none()
                             && this.settings.is_none()
                         {
-                            let saved = this.workspace.scope_focus.get(&this.tab_scope()).cloned();
+                            let saved = this.workspace.scope_focus(&this.tab_scope()).cloned();
                             if let Some(tab @ TitleTab::App(_)) = saved {
                                 this.open_title_tab(&tab, window, cx);
                             }
                         }
                     }
                     Err(error) => {
-                        this.error = Some(format!("Could not open automations: {error}"));
-                        cx.notify();
+                        if this.automation_state.is_new_init_failure(&error) {
+                            this.error = Some(format!("Could not open automations: {error}"));
+                            cx.notify();
+                        }
                     }
                 }
             });
@@ -123,45 +154,39 @@ impl Shell {
         for id in sessions {
             self.automation_session_changed(id, cx);
         }
-        let Some(service) = self.automation_state.service.clone() else {
+        if !self.automation_state.initialized {
             self.initialize_automations(cx);
             return;
-        };
+        }
         if self.automation_state.polling {
             return;
         }
         self.automation_state.polling = true;
         let recover = !self.automation_state.recovered;
         let cutoff = self.automation_state.started_before;
+        let store = self.store.clone();
         let work = cx.background_executor().spawn(async move {
-            let mut service = service_lock(&service)?;
-            let mut runs = if recover {
-                service.recover(cutoff, now())?
-            } else {
-                Vec::new()
-            };
-            runs.extend(service.claim_due(now())?);
-            let has_events = service.list()?.iter().any(|automation| {
-                automation.enabled
-                    && automation.triggers.as_ref().is_some_and(|triggers| {
-                        triggers.iter().any(|trigger| trigger.kind != "time")
-                    })
-            });
-            Ok::<_, String>((runs, has_events))
+            locked(&store)?.automations()?.poll(
+                recover.then_some(cutoff),
+                monocode_core::time::now_ms() as i64,
+            )
         });
         cx.spawn(async move |this, cx| {
             let result = work.await;
-            let _ = this.update_in(cx, |this, window, cx| {
+            let _ = this.update(cx, |this, cx| {
                 this.automation_state.polling = false;
                 match result {
-                    Ok((runs, has_events)) => {
+                    Ok(poll) => {
                         this.automation_state.recovered = true;
-                        for run in runs {
+                        this.automation_state.event_projects = poll.event_projects;
+                        for run in poll.runs {
                             this.launch_automation(run, false, cx);
                         }
-                        if has_events {
-                            this.ensure_background_inbox(window, cx);
+                        if let Some(error) = poll.failure {
+                            this.error = Some(format!("Could not evaluate automations: {error}"));
+                            cx.notify();
                         }
+                        this.poll_event_automations(cx);
                     }
                     Err(error) => {
                         this.error = Some(format!("Could not evaluate automations: {error}"));
@@ -171,6 +196,67 @@ impl Shell {
             });
         })
         .detach();
+    }
+
+    fn poll_event_automations(&mut self, cx: &mut Context<Self>) {
+        if !crate::outside::live(cx)
+            || self.automation_state.event_projects.is_empty()
+            || self.automation_state.event_fetch_in_flight
+        {
+            return;
+        }
+        let projects: Vec<std::path::PathBuf> = self
+            .automation_state
+            .event_projects
+            .iter()
+            .map(Into::into)
+            .collect();
+        let scope = event_fetch_scope(&projects);
+        if self.automation_state.last_event_scope.as_deref() == Some(scope.as_str())
+            && self
+                .automation_state
+                .last_event_poll
+                .is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(300))
+        {
+            return;
+        }
+        self.automation_state.event_fetch_in_flight = true;
+        self.automation_state.last_event_poll = Some(std::time::Instant::now());
+        self.automation_state.last_event_scope = Some(scope.clone());
+        let store = self.store.clone();
+        let work = cx.background_executor().spawn(async move {
+            let data_dir = locked(&store)
+                .ok()
+                .and_then(|db| db.data_dir().map(std::path::Path::to_path_buf))?;
+            let service = monocode_core::inbox::Service {
+                data_dir,
+                cwd: projects[0].clone(),
+            };
+            Some(service.list(&projects, &event_fetch_view_state()))
+        });
+        cx.spawn(async move |this, cx| {
+            let snapshot = work.await;
+            let _ = this.update(cx, |this, cx| {
+                this.automation_state.event_fetch_in_flight = false;
+                if let Some(snapshot) = snapshot {
+                    this.observe_automation_snapshot(&snapshot, scope, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn observe_automation_snapshot(
+        &mut self,
+        snapshot: &monocode_core::inbox::Snapshot,
+        scope: String,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(connections) = &self.inbox_connections {
+            connections.update(cx, |connections, cx| connections.record(snapshot, cx));
+        }
+        let appeared = self.automation_state.tracker.observe(snapshot, scope);
+        self.inbox_automation_events(appeared, cx);
     }
 
     pub(super) fn inbox_automation_events(
@@ -188,7 +274,7 @@ impl Shell {
                 .values()
                 .cloned()
                 .collect::<Vec<_>>();
-            items.sort_by_key(|item| std::cmp::Reverse(item.updated_ms()));
+            monocode_core::inbox::sort_newest_first(&mut items);
             self.automation_state.event_retries = items
                 .into_iter()
                 .take(500)
@@ -198,9 +284,9 @@ impl Shell {
         if self.automation_state.events_polling || self.automation_state.event_retries.is_empty() {
             return;
         }
-        let Some(service) = self.automation_state.service.clone() else {
+        if !self.automation_state.initialized {
             return;
-        };
+        }
         self.automation_state.events_polling = true;
         let items = self
             .automation_state
@@ -219,14 +305,16 @@ impl Shell {
         let work = cx.background_executor().spawn(async move {
             // Persist before claiming so a transient failure can retry after a restart.
             let saved = serde_json::to_string(&items).map_err(|error| error.to_string())?;
-            {
-                let store = locked(&store)?;
-                if generation.load(Ordering::SeqCst) == revision {
-                    store.save_setting("native-automation-inbox-retries", &saved)?;
-                }
+            let mut db = locked(&store)?;
+            if generation.load(Ordering::SeqCst) == revision {
+                db.save_setting("native-automation-inbox-retries", &saved)?;
             }
-            let mut service = service_lock(&service)?;
-            automations::claim_inbox_events_retry(&mut service, &items, now())
+            let mut service = db.automations()?;
+            automations::claim_inbox_events_retry(
+                &mut service,
+                &items,
+                monocode_core::time::now_ms() as i64,
+            )
         });
         cx.spawn(async move |this, cx| {
             let result = work.await;
@@ -305,37 +393,32 @@ impl Shell {
             .reuse_session
             .then_some(automation.last_session_id.as_deref())
             .flatten()
-            .and_then(|id| locked(&self.store).ok()?.resolve_existing_session_id(id))
+            .and_then(|id| self.store.resolve_existing_session_id_cached(id))
             .filter(|id| {
                 !self.automation_state.running.contains_key(id)
                     && !self.automation_state.reserved.contains(id)
             })
             .filter(|id| {
-                self.session_summaries.get(id).is_some_and(|summary| {
+                self.sessions.summary(*id).is_some_and(|summary| {
                     summary.provider == automation.harness
                         && !summary.archived
-                        && !self.draft_sessions.contains(id)
+                        && !self.sessions.is_draft(*id)
                         && self
                             .sessions
-                            .get(id)
+                            .view(*id)
                             .is_none_or(|view| view.read(cx).available_for_managed_run(cx))
                         && match automation.workspace_mode.as_str() {
                             "current" => {
-                                self.session_worktrees
-                                    .get(id)
-                                    .and_then(Option::as_deref)
-                                    .is_none()
+                                self.sessions.worktree(*id).flatten().is_none()
                                     && monocode_core::files::path_key(&summary.cwd)
                                         == monocode_core::files::path_key(&automation.cwd)
                             }
-                            "existing" => self
-                                .session_worktrees
-                                .get(id)
-                                .and_then(Option::as_deref)
-                                .is_some_and(|cwd| {
+                            "existing" => {
+                                self.sessions.worktree(*id).flatten().is_some_and(|cwd| {
                                     monocode_core::files::path_key(cwd)
                                         == monocode_core::files::path_key(&automation.worktree_cwd)
-                                }),
+                                })
+                            }
                             _ => false,
                         }
                 })
@@ -349,47 +432,49 @@ impl Shell {
         if let Some(id) = reuse {
             self.automation_state.reserved.insert(id);
         }
-        let mut settings = reuse
-            .and_then(|id| {
-                self.sessions
-                    .get(&id)
-                    .map(|view| view.read(cx).settings.clone())
-            })
-            .unwrap_or_default();
-        settings.account = account;
-        settings.model = monocode_core::store::native_model(&automation.model, kind.id());
-        settings.model_settings = automation.model_settings.clone();
-        settings.effort = [
-            "effort",
-            "reasoning",
-            "reasoningEffort",
-            "reasoning_effort",
-            "variant",
-        ]
-        .into_iter()
-        .find_map(|key| automation.model_settings.get(key).cloned());
-        settings.fast = automation
+        let model = monocode_core::store::native_model(&automation.model, kind.id());
+        let defaults = super::session_loading::NewSessionDefaults::read(
+            super::new_chat_choice::NewChatChoice {
+                kind,
+                model: model.clone(),
+            },
+            &automation.cwd,
+            cx,
+        );
+        let effort = control::stored_effort(&automation.model_settings).map(str::to_owned);
+        let fast = automation
             .model_settings
             .get("fast")
             .is_some_and(|value| value == "true");
-        settings.service_tier = automation
-            .model_settings
-            .get("serviceTier")
-            .or_else(|| automation.model_settings.get("service_tier"))
-            .cloned();
-        settings.thinking = automation
+        let service_tier =
+            control::stored_service_tier(&automation.model_settings).map(str::to_owned);
+        let thinking = automation
             .model_settings
             .get("thinking")
             .and_then(|value| value.parse().ok());
-        settings.access = monocode_core::agent::AccessMode::from_id(&automation.runtime_mode);
-        settings.new_worktree = automation.workspace_mode == "worktree";
-        settings.worktree_base = (automation.workspace_mode == "worktree").then(|| "HEAD".into());
-        settings.worktree_cwd =
+        let access = monocode_core::agent::AccessMode::from_id(&automation.runtime_mode);
+        let new_worktree = automation.workspace_mode == "worktree";
+        let worktree_base = new_worktree.then(|| "HEAD".into());
+        let worktree_cwd =
             (automation.workspace_mode == "existing").then(|| automation.worktree_cwd.clone());
-        settings.plan = false;
-        settings.operator = false;
-        settings.orchestrator = false;
-        settings.prepared_prompt = None;
+        let reuse_settings = reuse.and_then(|id| self.sessions.view(id)).map(|view| {
+            let mut settings = view.read(cx).settings().clone();
+            settings.account = account.clone();
+            settings.model = model;
+            settings.model_settings = automation.model_settings.clone();
+            settings.effort = effort.clone();
+            settings.fast = fast;
+            settings.service_tier = service_tier.clone();
+            settings.thinking = thinking;
+            settings.access = access;
+            settings.new_worktree = new_worktree;
+            settings.worktree_base = worktree_base.clone();
+            settings.worktree_cwd = worktree_cwd.clone();
+            settings.plan = false;
+            settings.operator = false;
+            settings.orchestrator = false;
+            settings
+        });
         let store = self.store.clone();
         let launch = due.clone();
         let revision = self.navigation_revision;
@@ -406,36 +491,50 @@ impl Shell {
                 return Err("The automation's worktree is unavailable".into());
             }
             let store = locked(&store)?;
-            let mut settings = settings;
-            let mut summary = if let Some(id) = reuse {
+            let item = automation_work_item(&launch.run);
+            let ((summary, settings), previous_item) = if let Some(id) = reuse {
+                let mut settings = reuse_settings.unwrap_or_default();
                 if let Some(previous) = store.agent_settings(id)? {
-                    settings.turns = previous.turns;
                     settings.revision = previous.revision;
                 }
-                store
-                    .sessions()?
-                    .into_iter()
-                    .find(|session| session.id == id)
-                    .ok_or("The reusable session no longer exists")?
-            } else {
-                let mut summary =
-                    store.create(&launch.automation.harness, &launch.automation.cwd)?;
-                if launch.run.trigger != "event" {
-                    summary.title = launch.automation.name.clone();
-                    store.title(summary.id, &summary.title)?;
+                let mut summary = store
+                    .session(id)?
+                    .ok_or("The reusable session no longer exists")?;
+                let previous_item = summary.work_item.clone();
+                store.set_automation_id(summary.id, &launch.automation.id)?;
+                if let Some(item) = item {
+                    store.set_work_item(summary.id, Some(&item))?;
+                    summary.work_item = Some(item);
                 }
-                summary
+                ((summary, settings), previous_item)
+            } else {
+                let created = defaults.create_with(
+                    &store,
+                    &launch.automation.cwd,
+                    super::session_loading::NewSessionOverrides {
+                        title: (launch.run.trigger != "event")
+                            .then(|| launch.automation.name.clone()),
+                        work_item: item,
+                        automation_id: Some(launch.automation.id.clone()),
+                        access: Some(access),
+                        account: Some(account),
+                        effort: Some(effort),
+                        fast: Some(fast),
+                        service_tier: Some(service_tier),
+                        thinking: Some(thinking),
+                        model_settings: Some(launch.automation.model_settings.clone()),
+                        merge_model_settings: false,
+                        new_worktree,
+                        worktree_base,
+                        worktree_cwd,
+                        clear_modes: true,
+                        ..Default::default()
+                    },
+                )?;
+                (created, None)
             };
-            store.set_automation_id(summary.id, &launch.automation.id)?;
-            if let Some(item) = automation_work_item(&launch.run) {
-                store.set_work_item(summary.id, Some(&item))?;
-                summary.work_item = Some(item);
-            }
-            if reuse.is_none() {
-                store.save_agent_settings(summary.id, &settings)?;
-            }
             let persisted = store.persisted_session_id(summary.id)?;
-            Ok::<_, String>((summary, settings, persisted))
+            Ok::<_, String>((summary, settings, persisted, previous_item))
         });
         cx.spawn(async move |this, cx| {
             let result = work.await;
@@ -445,14 +544,21 @@ impl Shell {
                     this.automation_state.reserved.remove(&id);
                 }
                 match result {
-                    Ok((summary, settings, persisted)) => {
+                    Ok((summary, settings, persisted, previous_item)) => {
                         let id = summary.id;
                         if reuse.is_some()
                             && this
                                 .sessions
-                                .get(&id)
+                                .view(id)
                                 .is_none_or(|view| !view.read(cx).available_for_managed_run(cx))
                         {
+                            // The abandoned session keeps the work item it had before.
+                            let store = this.store.clone();
+                            cx.background_executor()
+                                .spawn(async move {
+                                    locked(&store)?.set_work_item(id, previous_item.as_ref())
+                                })
+                                .detach();
                             let mut retry = due.clone();
                             retry.automation.reuse_session = false;
                             this.launch_automation(retry, reveal, cx);
@@ -460,9 +566,11 @@ impl Shell {
                         }
                         let linked = summary.work_item.clone();
                         this.add(summary, cx);
+                        let Some(view) = this.sessions.view(id).cloned() else {
+                            return;
+                        };
                         if let Some(linked) = linked {
-                            this.sessions[&id]
-                                .update(cx, |view, _| view.summary.work_item = Some(linked));
+                            view.update(cx, |view, _| view.set_work_item(Some(linked)));
                         }
                         this.automation_state
                             .session_automations
@@ -472,37 +580,29 @@ impl Shell {
                             Running {
                                 run_id: due.run.id.clone(),
                                 submitting: true,
-                                generation_before: this.sessions[&id]
-                                    .read(cx)
-                                    .submission_generation,
+                                generation_before: view.read(cx).submission_generation(),
                             },
                         );
                         this.update_automation_run(
                             due.run.id.clone(),
-                            "running",
+                            RunStatus::Running,
                             Some(persisted),
                             None,
                             cx,
                         );
                         if !due.automation.session_folder_id.is_empty() {
-                            this.groups
-                                .entry(due.automation.cwd.clone())
-                                .or_default()
-                                .add_to_folder(&due.automation.session_folder_id, id);
-                            this.persist_automation_folder(&due.automation.cwd, cx);
+                            this.update_project_groups(&due.automation.cwd, cx, |groups| {
+                                groups.add_to_folder(&due.automation.session_folder_id, id)
+                            });
                         }
                         // Background runs append a tab without changing the focused project.
-                        if !this.workspace.tabs.contains(&id) {
-                            this.workspace.tabs.push(id);
-                            this.workspace.title_order.push(TitleTab::Session(id));
-                        }
+                        this.workspace.ensure_tab(id);
                         let prompt = due
                             .run
                             .prompt
                             .clone()
                             .unwrap_or_else(|| due.automation.prompt.clone());
-                        this.sessions[&id]
-                            .update(cx, |view, cx| view.quick_submit(prompt, settings, cx));
+                        view.update(cx, |view, cx| view.quick_submit(prompt, settings, cx));
                         if let Some(run) = this.automation_state.running.get_mut(&id) {
                             run.submitting = false;
                         }
@@ -510,12 +610,12 @@ impl Shell {
                         if reveal && this.navigation_revision == revision {
                             this.activate_session(id, window, cx);
                         }
-                        this.persist(cx);
+                        this.reconcile_navigation(cx);
                     }
                     Err(error) => {
                         this.update_automation_run(
                             due.run.id.clone(),
-                            "failed",
+                            RunStatus::Failed,
                             None,
                             Some(error.clone()),
                             cx,
@@ -538,25 +638,25 @@ impl Shell {
         if run.submitting {
             return;
         }
-        let Some(view) = self.sessions.get(&id) else {
+        let Some(view) = self.sessions.view(id) else {
             return;
         };
         let view = view.read(cx);
-        if view.external_submission_pending() {
+        if view.external_submission_pending(cx) {
             return;
         }
         let cancelled = view.notification_was_cancelled();
         let (mut ok, mut message) = view.external_outcome(cx);
-        if view.submission_generation == run.generation_before {
+        if view.submission_generation() == run.generation_before {
             ok = false;
             message = "The selected agent session could not start this run.".into();
         }
         let status = if cancelled {
-            "cancelled"
+            RunStatus::Cancelled
         } else if ok {
-            "succeeded"
+            RunStatus::Succeeded
         } else {
-            "failed"
+            RunStatus::Failed
         };
         let run = self.automation_state.running.remove(&id).unwrap();
         self.update_automation_run(
@@ -571,22 +671,25 @@ impl Shell {
     fn update_automation_run(
         &mut self,
         run_id: String,
-        status: &str,
+        status: RunStatus,
         session: Option<String>,
         error: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        let Some(service) = self.automation_state.service.clone() else {
-            return;
-        };
+        let store = self.store.clone();
         let previous = self.automation_state.writes.take();
-        let status = status.to_string();
         self.automation_state.writes = Some(cx.spawn(async move |this, cx| {
             if let Some(previous) = previous {
                 previous.await;
             }
             let work = cx.background_executor().spawn(async move {
-                service_lock(&service)?.update_run(&run_id, &status, session, error, now())
+                locked(&store)?.automations()?.update_run(
+                    &run_id,
+                    status,
+                    session,
+                    error,
+                    monocode_core::time::now_ms() as i64,
+                )
             });
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
@@ -598,27 +701,6 @@ impl Shell {
                 }
                 cx.notify();
             });
-        }));
-    }
-
-    fn persist_automation_folder(&mut self, cwd: &str, cx: &mut Context<Self>) {
-        let cwd = cwd.to_string();
-        let groups = self.groups.get(&cwd).cloned().unwrap_or_default();
-        let store = self.store.clone();
-        let previous = self.group_writes.take();
-        self.group_writes = Some(cx.spawn(async move |this, cx| {
-            if let Some(previous) = previous {
-                previous.await;
-            }
-            let work = cx
-                .background_executor()
-                .spawn(async move { locked(&store)?.save_groups(&cwd, &groups) });
-            if let Err(error) = work.await {
-                let _ = this.update(cx, |this, cx| {
-                    this.error = Some(error);
-                    cx.notify();
-                });
-            }
         }));
     }
 }
@@ -646,4 +728,275 @@ fn automation_work_item(
     monocode_core::session_groups::parse_github_work_item(&format!(
         "https://github.com/{repo}/{kind}/{number}"
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shell::tests::window;
+    use crate::store::locked;
+
+    #[test]
+    fn a_persistent_init_failure_is_reported_once() {
+        let mut state = State::default();
+        assert!(state.is_new_init_failure("locked"));
+        assert!(!state.is_new_init_failure("locked"));
+        assert!(state.is_new_init_failure("disk full"));
+        assert!(!state.is_new_init_failure("disk full"));
+    }
+
+    #[gpui::test]
+    fn initialization_that_fails_reports_once_and_is_retried_by_the_next_poll(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (window, _, _) = window(cx);
+        cx.run_until_parked();
+        let attempt = |cx: &mut gpui::TestAppContext| {
+            window
+                .update(cx, |shell, _, cx| shell.poll_automations(cx))
+                .unwrap();
+            cx.run_until_parked();
+        };
+        window
+            .update(cx, |shell, _, _| {
+                assert!(shell.automation_state.initialized);
+                shell.automation_state.initialized = false;
+                shell.error = None;
+                shell.store.poison();
+            })
+            .unwrap();
+
+        attempt(cx);
+        let banner = window
+            .update(cx, |shell, _, _| {
+                let banner = shell.error.take();
+                assert!(!shell.automation_state.initialized);
+                assert!(!shell.automation_state.initializing);
+                banner
+            })
+            .unwrap();
+        assert!(
+            banner.is_some_and(|banner| banner.starts_with("Could not open automations: ")),
+            "the failure is shown"
+        );
+
+        attempt(cx);
+        window
+            .update(cx, |shell, _, _| {
+                assert!(shell.error.is_none(), "the same failure is not shown again");
+                assert!(!shell.automation_state.initialized);
+                shell.store.mend();
+            })
+            .unwrap();
+
+        attempt(cx);
+        window
+            .update(cx, |shell, _, _| {
+                assert!(shell.automation_state.initialized, "the poll retried");
+                assert!(shell.error.is_none());
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn event_automations_see_items_hidden_by_inbox_filters_and_active_project_changes(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use monocode_core::inbox::{Item, Provider, Snapshot, Status, ViewState};
+        use std::path::PathBuf;
+
+        let (window, _, _) = window(cx);
+        cx.run_until_parked();
+        let project = crate::shell::scratch_dir::ScratchDir::new("automation-event");
+        let other = crate::shell::scratch_dir::ScratchDir::new("automation-other");
+        let cwd = project.to_string_lossy().into_owned();
+        let other_cwd = other.to_string_lossy().into_owned();
+
+        let store = window
+            .update(cx, |shell, _, cx| {
+                // Save restrictive Inbox UI filters and switch active project away from `project`.
+                let mut ui_state = ViewState::default();
+                ui_state.filters.assigned_to_me = true;
+                ui_state.hidden_linear_teams.push("T1".into());
+                ui_state.filters.hidden_projects.push(cwd.clone());
+                ui_state.save(&locked(&shell.store).unwrap()).unwrap();
+                shell.workspace.project = other_cwd.clone();
+
+                let mut automation =
+                    automations::Automation::new(cwd.clone(), "codex".into(), "gpt-5".into());
+                automation.name = "PR reviewer".into();
+                automation.prompt = "Review new PRs".into();
+                automation.triggers = vec![automations::AutomationTrigger::new(
+                    "github",
+                    "pull_request_opened",
+                )];
+                automation.sync_triggers(monocode_core::time::now_ms() as i64);
+                locked(&shell.store)
+                    .unwrap()
+                    .automations()
+                    .unwrap()
+                    .upsert(automation)
+                    .unwrap();
+
+                let fetch_state = event_fetch_view_state();
+                assert!(!fetch_state.filters.assigned_to_me);
+                assert!(fetch_state.hidden_linear_teams.is_empty());
+                assert!(fetch_state.filters.hidden_projects.is_empty());
+
+                let scope = event_fetch_scope(&[PathBuf::from(&cwd)]);
+                let mut baseline = Snapshot::default();
+                baseline.connections.insert(
+                    Provider::GitHub,
+                    Status {
+                        connected: true,
+                        ..Default::default()
+                    },
+                );
+                shell.observe_automation_snapshot(&baseline, scope.clone(), cx);
+
+                // Switching the active project again must not alter the automation fetch scope.
+                shell.workspace.project = "/unrelated".into();
+                let scope_after_switch = event_fetch_scope(&[PathBuf::from(&cwd)]);
+                assert_eq!(scope, scope_after_switch);
+
+                // An unassigned PR in `cwd` (hidden by Inbox UI filters and not in active project)
+                // still fires the automation on the next poll.
+                let mut fresh = baseline;
+                fresh.items.push(Item {
+                    provider: Provider::GitHub,
+                    kind: "pr".into(),
+                    repo: "acme/app".into(),
+                    project_path: cwd.clone(),
+                    number: 42,
+                    title: "Fix bug".into(),
+                    url: "https://github.com/acme/app/pull/42".into(),
+                    created_at: "2026-09-19T10:00:00Z".into(),
+                    updated_at: "2026-09-19T10:00:00Z".into(),
+                    assignees: vec![],
+                    ..Default::default()
+                });
+                shell.observe_automation_snapshot(&fresh, scope_after_switch, cx);
+                shell.store.clone()
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        let automations = locked(&store)
+            .unwrap()
+            .automations()
+            .unwrap()
+            .list()
+            .unwrap();
+        assert_eq!(automations.len(), 1);
+        let runs = locked(&store)
+            .unwrap()
+            .automations()
+            .unwrap()
+            .runs(&automations[0].id)
+            .unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].event_key.as_deref(), Some("github:pr:acme/app:42"));
+    }
+
+    #[gpui::test]
+    fn event_automations_do_not_fetch_without_live_outside(cx: &mut gpui::TestAppContext) {
+        let (window, _, _) = window(cx);
+        cx.run_until_parked();
+        let project = crate::shell::scratch_dir::ScratchDir::new("automation-no-live");
+        let cwd = project.to_string_lossy().into_owned();
+        window
+            .update(cx, |shell, _, cx| {
+                let mut automation =
+                    automations::Automation::new(cwd.clone(), "codex".into(), "gpt-5".into());
+                automation.name = "PR reviewer".into();
+                automation.prompt = "Review new PRs".into();
+                automation.triggers = vec![automations::AutomationTrigger::new(
+                    "github",
+                    "pull_request_opened",
+                )];
+                automation.sync_triggers(monocode_core::time::now_ms() as i64);
+                locked(&shell.store)
+                    .unwrap()
+                    .automations()
+                    .unwrap()
+                    .upsert(automation)
+                    .unwrap();
+                shell.poll_automations(cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, _, _| {
+                assert_eq!(shell.automation_state.event_projects, vec![cwd]);
+                assert!(
+                    shell.automation_state.last_event_poll.is_none(),
+                    "event automations must not fetch provider CLIs or network outside live mode"
+                );
+                assert!(!shell.automation_state.event_fetch_in_flight);
+            })
+            .unwrap();
+    }
+
+    fn due_run(cwd: &str, session: i64) -> DueAutomationRun {
+        let parts = serde_json::json!({
+            "automation": {
+                "id": "auto-1", "name": "Triage", "prompt": "Triage", "harness": "codex",
+                "model": "gpt-5", "cwd": cwd, "workspaceMode": "current",
+                "reuseSession": true, "runtimeMode": "workspace-write",
+                "scheduleKind": "hourly", "minute": 0, "time": "09:00", "dayOfWeek": 1,
+                "missedRunGraceMinutes": 5, "enabled": true, "nextRunAt": 0,
+                "lastSessionId": session.to_string(), "createdAt": 0, "updatedAt": 0
+            },
+            "run": {
+                "id": "run-1", "automationId": "auto-1", "trigger": "event",
+                "scheduledFor": 0, "createdAt": 0, "status": "pending",
+                "eventKey": "github:pr:acme/app:7", "eventKind": "github"
+            }
+        });
+        DueAutomationRun {
+            automation: serde_json::from_value(parts["automation"].clone()).unwrap(),
+            run: serde_json::from_value(parts["run"].clone()).unwrap(),
+        }
+    }
+
+    #[gpui::test]
+    fn a_reused_session_that_turns_unavailable_keeps_its_work_item(cx: &mut gpui::TestAppContext) {
+        let (window, _, _) = window(cx);
+        cx.run_until_parked();
+        let project = crate::shell::scratch_dir::ScratchDir::new("automation-reuse");
+        let cwd = project.to_string_lossy().into_owned();
+        let previous = monocode_core::session_groups::parse_github_work_item(
+            "https://github.com/acme/app/issues/3",
+        )
+        .unwrap();
+        let (id, store) = window
+            .update(cx, |shell, _, cx| {
+                let store = shell.store.clone();
+                let mut summary = locked(&store).unwrap().create("codex", &cwd).unwrap();
+                locked(&store)
+                    .unwrap()
+                    .set_work_item(summary.id, Some(&previous))
+                    .unwrap();
+                summary.work_item = Some(previous.clone());
+                shell.add(summary.clone(), cx);
+                shell.launch_automation(due_run(&cwd, summary.id), false, cx);
+                // The session is edited before the launch comes back.
+                let view = shell.sessions[&summary.id].clone();
+                view.update(cx, |view, cx| {
+                    view.input()
+                        .update(cx, |input, cx| input.set_text("draft".into(), cx))
+                });
+                (summary.id, store)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let item = locked(&store)
+            .unwrap()
+            .sessions()
+            .unwrap()
+            .into_iter()
+            .find(|s| s.id == id)
+            .and_then(|s| s.work_item);
+        assert_eq!(item, Some(previous));
+    }
 }

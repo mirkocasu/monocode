@@ -1,11 +1,11 @@
-//! The same session cards and model IDs as mobileWorkspace.ts, independent of
-//! whether a conversation has been materialized on the native desktop.
+//! The phone's session cards and model IDs, independent of whether a
+//! conversation has been materialized on the desktop.
 use crate::pickers;
 use monocode_core::{
+    mobile::CatalogSession,
     provider::Kind,
     store::{MobileSessionMetadata, Session},
 };
-use serde_json::{Value, json};
 use std::collections::HashMap;
 
 /// Read each checkout once per publication. Mobile republishes every few
@@ -17,36 +17,12 @@ pub(crate) fn checkout_branch(cwd: &str, branches: &mut HashMap<String, String>)
     if let Some(branch) = branches.get(&key) {
         return branch.clone();
     }
-    let branch = head_branch(std::path::Path::new(cwd))
-        .or_else(|| crate::git_cache::get(cwd).and_then(|state| state.current))
+    let branch = monocode_core::git::Checkout::find(std::path::Path::new(cwd))
+        .and_then(|checkout| checkout.branch())
+        .or_else(|| crate::git_status::get(cwd).and_then(|state| state.current))
         .unwrap_or_default();
     branches.insert(key, branch.clone());
     branch
-}
-
-/// The branch HEAD names, or a detached HEAD's short hash, found from any
-/// folder inside the checkout. A linked worktree's `.git` file points at its
-/// own Git directory.
-fn head_branch(cwd: &std::path::Path) -> Option<String> {
-    let (checkout, dot_git) = cwd
-        .ancestors()
-        .map(|dir| (dir, dir.join(".git")))
-        .find(|(_, dot_git)| dot_git.exists())?;
-    let git_dir = if dot_git.is_file() {
-        let text = std::fs::read_to_string(&dot_git).ok()?;
-        checkout.join(text.strip_prefix("gitdir:")?.trim())
-    } else {
-        dot_git
-    };
-    let head = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
-    let head = head.trim();
-    Some(match head.strip_prefix("ref: ") {
-        Some(reference) => reference
-            .strip_prefix("refs/heads/")
-            .unwrap_or(reference)
-            .to_owned(),
-        None => head.chars().take(7).collect(),
-    })
 }
 
 pub(crate) struct LiveSession {
@@ -56,24 +32,15 @@ pub(crate) struct LiveSession {
     pub waiting: Option<&'static str>,
 }
 
-/// The phone keeps model choices across desktop versions. Keep Tauri's
+/// The phone keeps model choices across desktop versions. Keep the
 /// provider-qualified keys on the wire and native CLI IDs inside the desktop.
 pub(crate) fn model_id(kind: Kind, model: Option<&str>) -> String {
     let native = model.and_then(|id| monocode_core::store::native_model(id, kind.id()));
-    let id = match (kind, native.as_deref()) {
-        (Kind::Claude, Some("claude-opus-4-6")) => "opus-4.6",
-        (Kind::Claude, Some("claude-sonnet-4-6")) => "sonnet-4.6",
-        (Kind::Claude, Some("claude-opus-4-5")) => "opus-4.5",
-        (Kind::Claude, Some("claude-haiku-4-5")) => "haiku-4.5",
-        (Kind::Claude, Some(id)) => id.strip_prefix("claude-").unwrap_or(id),
-        (_, Some(id)) => id,
-        (_, None) => "default",
-    };
-    format!("{}:{id}", kind.id())
+    monocode_core::catalog::phone_model(native.as_deref(), kind.id())
 }
 
 /// An implicit provider default selects its actual row in the phone's sheet,
-/// just as Tauri's resolveModel does. Explicit IDs and moving aliases survive.
+/// Explicit IDs and moving aliases survive.
 pub(crate) fn current_model_id(
     kind: Kind,
     model: Option<&str>,
@@ -119,30 +86,36 @@ pub(crate) fn session(
     metadata: &MobileSessionMetadata,
     live: Option<&LiveSession>,
     fallback_branch: &str,
-) -> Value {
+) -> CatalogSession {
     let kind = Kind::from_id(&summary.provider);
-    let mut value = json!({
-        "id": id,
-        "projectId": project,
-        "title": monocode_core::session_title::display_title(&summary.title, &summary.provider),
-        "harness": summary.provider,
-        "model": model_id(kind, metadata.model.as_deref()),
-        "modelName": pickers::cached_model_name(kind, metadata.model.as_deref()).to_string(),
-        "branch": if metadata.worktree_removed { "" } else { metadata.branch.as_deref().filter(|branch| !branch.is_empty()).unwrap_or(fallback_branch) },
-        "runtimeMode": metadata.access.id(),
-        "updatedAt": summary.updated_at,
-        "busy": live.is_some_and(|live| live.busy),
-        "live": live.is_some(),
-    });
-    if !metadata.worktree_removed
-        && let Some(path) = &metadata.worktree_cwd
-    {
-        value["worktreePath"] = json!(path);
+    CatalogSession {
+        id: id.to_owned(),
+        project_id: project.to_owned(),
+        title: monocode_core::session_title::display_title(&summary.title, &summary.provider)
+            .to_owned(),
+        harness: summary.provider.clone(),
+        model: model_id(kind, metadata.model.as_deref()),
+        model_name: pickers::cached_model_name(kind, metadata.model.as_deref()).to_string(),
+        branch: if metadata.worktree_removed {
+            String::new()
+        } else {
+            metadata
+                .branch
+                .as_deref()
+                .filter(|branch| !branch.is_empty())
+                .unwrap_or(fallback_branch)
+                .to_owned()
+        },
+        runtime_mode: metadata.access.id().to_owned(),
+        updated_at: summary.updated_at,
+        busy: live.is_some_and(|live| live.busy),
+        live: live.is_some(),
+        mono_id: None,
+        worktree_path: (!metadata.worktree_removed)
+            .then(|| metadata.worktree_cwd.clone())
+            .flatten(),
+        waiting: live.and_then(|live| live.waiting).map(str::to_owned),
     }
-    if let Some(waiting) = live.and_then(|live| live.waiting) {
-        value["waiting"] = json!(waiting);
-    }
-    value
 }
 
 #[cfg(test)]
@@ -152,7 +125,7 @@ mod tests {
     use std::path::Path;
 
     #[test]
-    fn mobile_model_ids_match_tauri_and_accept_both_desktop_id_formats() {
+    fn mobile_model_ids_accept_both_desktop_id_formats() {
         for (kind, wire, native) in [
             (Kind::Claude, "claude:opus", "opus"),
             (Kind::Claude, "claude:opus-5-5", "claude-opus-5-5"),
@@ -198,12 +171,15 @@ mod tests {
             None,
             "main",
         );
-        assert_eq!(cold["title"], "Fix mobile parity");
-        assert_eq!(cold["model"], "claude:opus-5-5");
-        assert_eq!(cold["modelName"], "Claude Opus 5.5");
-        assert_eq!(cold["branch"], "feature/mobile");
-        assert_eq!(cold["worktreePath"], "/project-worktrees/mobile");
-        assert_eq!(cold["runtimeMode"], "auto");
+        assert_eq!(cold.title, "Fix mobile parity");
+        assert_eq!(cold.model, "claude:opus-5-5");
+        assert_eq!(cold.model_name, "Claude Opus 5.5");
+        assert_eq!(cold.branch, "feature/mobile");
+        assert_eq!(
+            cold.worktree_path.as_deref(),
+            Some("/project-worktrees/mobile")
+        );
+        assert_eq!(cold.runtime_mode, "auto");
         let mut live = LiveSession {
             loaded: false,
             metadata: Default::default(),
@@ -218,7 +194,7 @@ mod tests {
             Some(&live),
             "main",
         );
-        opening["live"] = json!(false);
+        opening.live = false;
         assert_eq!(
             opening, cold,
             "an opening or evicted view must not replace saved fields with defaults"
@@ -233,7 +209,7 @@ mod tests {
             Some(&live),
             "main",
         );
-        loaded["live"] = json!(false);
+        loaded.live = false;
         assert_eq!(loaded, cold);
         live.metadata.model = Some("sonnet".into());
         live.metadata.branch = Some("new-branch".into());
@@ -249,12 +225,12 @@ mod tests {
             Some(&live),
             "main",
         );
-        assert_eq!(changed["model"], "claude:sonnet");
-        assert_eq!(changed["branch"], "new-branch");
-        assert_eq!(changed["worktreePath"], "/new-copy");
-        assert_eq!(changed["runtimeMode"], "full-access");
-        assert_eq!(changed["waiting"], "approval");
-        assert_eq!(changed["busy"], true);
+        assert_eq!(changed.model, "claude:sonnet");
+        assert_eq!(changed.branch, "new-branch");
+        assert_eq!(changed.worktree_path.as_deref(), Some("/new-copy"));
+        assert_eq!(changed.runtime_mode, "full-access");
+        assert_eq!(changed.waiting.as_deref(), Some("approval"));
+        assert!(changed.busy);
     }
 
     #[test]
@@ -275,8 +251,8 @@ mod tests {
             None,
             "main",
         );
-        assert_eq!(value["branch"], "");
-        assert!(value.get("worktreePath").is_none());
+        assert_eq!(value.branch, "");
+        assert!(value.worktree_path.is_none());
         let alias = MobileSessionMetadata {
             model: Some("opus".into()),
             ..Default::default()
@@ -285,9 +261,9 @@ mod tests {
         summary.provider = "claude".into();
         let value = session(&summary, "id", "project", &alias, None, "main");
         assert_eq!(
-            value["modelName"], "Opus",
+            value.model_name, "Opus",
             "a moving alias must not invent a concrete version"
         );
-        assert_eq!(value["branch"], "main");
+        assert_eq!(value.branch, "main");
     }
 }

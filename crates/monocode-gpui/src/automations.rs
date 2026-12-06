@@ -1,29 +1,26 @@
-//! Native counterpart of AutomationsView: persisted list, example gallery,
-//! trigger editor and run history. All scheduling lives in monocode-core.
+//! Automations: persisted list, example gallery, trigger editor and run
+//! history. All scheduling lives in monocode-core.
+use crate::ui::AnchorSlot;
+use crate::ui::{icon, icon_button, provider_icon};
 use crate::{
     input::{self, Input},
     pickers::{ModelList, ModelPicked, ProjectPicked, ProjectPicker, cached_model_name},
-    popover::{Anchor, AnchorSlot, popover},
-    runtime::{Database, locked},
+    popover::{Anchor, popover},
+    store::{Database, locked},
     theme::*,
 };
 use gpui::{
-    AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, Role, SharedString,
-    Subscription, Window, div, prelude::*, px, rgb,
+    AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, KeyBinding, Role,
+    SharedString, Subscription, Window, actions, div, prelude::*, px, rgb,
 };
 use monocode_core::{
-    automations::{
-        self, Automation, AutomationRun, AutomationTrigger, AutomationUpsert, DueAutomationRun,
-        Service,
-    },
+    agent::control,
+    automations::{self, Automation, AutomationRun, AutomationTrigger, DueAutomationRun},
     provider::Kind,
     session_groups::Folder,
 };
 use serde::Deserialize;
-use std::{
-    collections::HashMap,
-    sync::{Arc, Mutex},
-};
+use std::collections::HashMap;
 
 mod editor;
 mod gallery;
@@ -31,22 +28,27 @@ mod trigger_menu;
 
 /// Event providers and schedules are separate from agent harness branding.
 fn trigger_mark(kind: &str, side: f32) -> AnyElement {
-    if kind == "gitlab" {
-        return gpui::img("inbox-gitlab-color.svg")
+    let Some(provider) = monocode_core::inbox::Provider::parse(kind) else {
+        let path = if kind == "time" { "clock" } else { "zap" };
+        return icon(path, side)
+            .text_color(content(0.45))
+            .into_any_element();
+    };
+    if let Some(artwork) = provider.color_artwork() {
+        return gpui::img(artwork)
             .size(px(side))
             .flex_shrink_0()
             .object_fit(gpui::ObjectFit::Contain)
             .into_any_element();
     }
-    let (path, color) = match kind {
-        "time" => ("clock", content(0.45)),
-        "github" => ("inbox-github", content(0.65)),
-        "linear" => ("inbox-linear", content(0.65)),
-        "jira" => ("inbox-jira", rgb(0x2684ff).into()),
-        "azuredevops" => ("inbox-azuredevops", content(0.65)),
-        _ => ("zap", content(0.45)),
-    };
-    icon(path, side).text_color(color).into_any_element()
+    crate::inbox::provider_icon(provider, side, 0.65).into_any_element()
+}
+
+actions!(automations, [Dismiss]);
+
+/// Escape steps back one level: open pickers, then the editor, then the view.
+pub(crate) fn bind(cx: &mut App) {
+    cx.bind_keys([KeyBinding::new("escape", Dismiss, Some("Automations"))]);
 }
 
 pub(crate) enum Event {
@@ -66,24 +68,38 @@ struct Template {
     name: String,
     description: String,
     prompt: String,
-    trigger: serde_json::Value,
-    trigger_label: String,
+    trigger: AutomationTrigger,
 }
 struct TriggerFields {
     id: String,
-    time: Entity<Input>,
     repos: Entity<Input>,
-    actor: Entity<Input>,
+}
+struct RefreshData {
+    list: Vec<Automation>,
+    runs: Vec<AutomationRun>,
+    warning: Option<String>,
 }
 struct Editor {
-    draft: AutomationUpsert,
+    draft: Automation,
     name: Entity<Input>,
     prompt: Entity<Input>,
     completion: Entity<crate::composer_completion::Completion>,
     fields: Vec<TriggerFields>,
     saved: bool,
+    /// The draft differs from the saved automation, or was never saved.
     dirty: bool,
+    /// The user changed something since the editor opened or last saved.
+    edited: bool,
+    /// Counts the changes, so a save can tell whether more came in meanwhile.
+    revision: u64,
     _subscriptions: Vec<Subscription>,
+}
+impl Editor {
+    fn edit(&mut self) {
+        self.dirty = true;
+        self.edited = true;
+        self.revision += 1;
+    }
 }
 #[derive(Clone)]
 enum Choice {
@@ -94,7 +110,6 @@ enum Choice {
     Grace,
     AddTrigger,
     TriggerEvent(String),
-    Schedule(String),
     Time(String),
     Minute(String),
     Weekday(String),
@@ -107,17 +122,18 @@ struct ChoiceMenu {
 }
 
 pub(crate) struct Automations {
-    service: Arc<Mutex<Service>>,
-    database: Option<Database>,
+    database: Database,
     cwd: String,
     projects: Vec<String>,
-    appearances: HashMap<String, monocode_core::project_appearance::ProjectAppearance>,
+    appearances: Entity<crate::appearances::Appearances>,
     automations: Vec<Automation>,
     runs: Vec<AutomationRun>,
     selected: Option<String>,
     editor: Option<Editor>,
     loading: bool,
     error: Option<String>,
+    /// The banner shows a failed refresh, which the next good one clears.
+    refresh_failed: bool,
     saving: bool,
     running: bool,
     gallery: bool,
@@ -126,9 +142,12 @@ pub(crate) struct Automations {
     filter: Entity<Input>,
     focus: FocusHandle,
     _filter_subscription: Subscription,
+    _preferences: Subscription,
+    _appearances: Subscription,
+    #[cfg(test)]
+    pub(crate) renders: usize,
     history: bool,
     advanced: bool,
-    confirm_delete: bool,
     folders: Vec<Folder>,
     choice: Option<ChoiceMenu>,
     models: Option<Entity<ModelList>>,
@@ -140,8 +159,9 @@ pub(crate) struct Automations {
     trigger_anchor: AnchorSlot,
     trigger_menu: Option<Entity<trigger_menu::TriggerMenu>>,
     trigger_subscription: Option<Subscription>,
-    trigger_connections: HashMap<String, bool>,
+    trigger_connections: HashMap<monocode_core::inbox::Provider, bool>,
     request_generation: u64,
+    editor_generation: u64,
 }
 impl EventEmitter<Event> for Automations {}
 impl Focusable for Automations {
@@ -151,7 +171,7 @@ impl Focusable for Automations {
 }
 impl Automations {
     pub(crate) fn new(
-        service: Arc<Mutex<Service>>,
+        database: Database,
         cwd: String,
         projects: Vec<String>,
         cx: &mut Context<Self>,
@@ -159,30 +179,36 @@ impl Automations {
         let filter =
             cx.new(|cx| Input::field("Filter automations", "Filter automations", content(0.4), cx));
         let subscription = cx.subscribe(&filter, |_, _, _: &input::Changed, cx| cx.notify());
+        // The model settings follow where Preferences place the model controls.
+        let preferences = cx.observe_global::<crate::settings::Preferences>(|_, cx| cx.notify());
+        let appearances = crate::appearances::Appearances::global(cx);
+        let appearance_changes = cx.observe(&appearances, |_, _, cx| cx.notify());
         let mut this = Self {
-            service,
-            database: None,
+            database,
             cwd,
             projects,
-            appearances: HashMap::new(),
+            appearances,
             automations: Vec::new(),
             runs: Vec::new(),
             selected: None,
             editor: None,
             loading: true,
             error: None,
+            refresh_failed: false,
             saving: false,
             running: false,
             gallery: true,
             category: "popular".into(),
-            templates: serde_json::from_str(include_str!("automations/templates.json"))
-                .unwrap_or_default(),
+            templates: Vec::new(),
             filter,
             focus: cx.focus_handle(),
             _filter_subscription: subscription,
+            _preferences: preferences,
+            _appearances: appearance_changes,
+            #[cfg(test)]
+            renders: 0,
             history: false,
             advanced: false,
-            confirm_delete: false,
             folders: Vec::new(),
             choice: None,
             models: None,
@@ -196,33 +222,26 @@ impl Automations {
             trigger_subscription: None,
             trigger_connections: HashMap::new(),
             request_generation: 0,
+            editor_generation: 0,
         };
+        match serde_json::from_str(include_str!("automations/templates.json")) {
+            Ok(templates) => this.templates = templates,
+            Err(error) => this.report(format!(
+                "The example automations could not be read: {error}"
+            )),
+        }
         this.refresh(cx);
         this
     }
-    pub(crate) fn set_database(&mut self, database: Database, cx: &mut Context<Self>) {
-        self.database = Some(database);
-        self.load_folders(cx);
+    fn report(&mut self, error: String) {
+        self.error = Some(error);
+        self.refresh_failed = false;
     }
-    pub(crate) fn set_appearances(
-        &mut self,
-        appearances: HashMap<String, monocode_core::project_appearance::ProjectAppearance>,
-        cx: &mut Context<Self>,
-    ) {
-        self.appearances = appearances;
-        cx.notify();
+    fn project_label(&self, path: &str, cx: &App) -> String {
+        self.appearances.read(cx).label(path)
     }
-    fn project_label(&self, path: &str) -> String {
-        self.appearances
-            .get(path)
-            .map_or_else(|| project_name(path), |appearance| appearance.label(path))
-    }
-    fn project_mark(&self, path: &str, side: f32) -> AnyElement {
-        crate::project_settings::project_icon(
-            &self.appearances.get(path).cloned().unwrap_or_default(),
-            path,
-            side,
-        )
+    fn project_mark(&self, path: &str, side: f32, cx: &App) -> AnyElement {
+        self.appearances.read(cx).mark(path, side)
     }
     pub(crate) fn set_context(
         &mut self,
@@ -235,70 +254,117 @@ impl Automations {
         self.load_folders(cx);
         cx.notify();
     }
+    /// Runs `proceed` right away, or after the user agrees to drop the open
+    /// editor's unsaved edits.
+    fn confirm_discard(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        proceed: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
+    ) {
+        if !self.editor.as_ref().is_some_and(|editor| editor.edited) {
+            proceed(self, cx);
+            return;
+        }
+        let prompt = window.prompt(
+            gpui::PromptLevel::Warning,
+            "Discard your changes?",
+            Some("This automation has edits that are not saved."),
+            &["Discard", "Keep editing"],
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            if prompt.await == Ok(0) {
+                let _ = this.update(cx, |this, cx| proceed(this, cx));
+            }
+        })
+        .detach();
+    }
+    fn leave_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.confirm_discard(window, cx, |this, cx| this.show_gallery(cx));
+    }
     fn show_gallery(&mut self, cx: &mut Context<Self>) {
         self.editor = None;
         self.selected = None;
         self.runs.clear();
         self.gallery = true;
         self.history = false;
-        self.confirm_delete = false;
         self.choice = None;
         self.trigger_menu = None;
         self.models = None;
         self.project_picker = None;
         self.error = None;
         self.request_generation += 1;
+        self.editor_generation += 1;
         cx.notify();
     }
     pub(crate) fn refresh(&mut self, cx: &mut Context<Self>) {
-        let service = self.service.clone();
+        let database = self.database.clone();
         let selected = self.selected.clone();
         let selected_for_work = selected.clone();
         let work = cx.background_executor().spawn(async move {
-            let mut service = service
-                .lock()
-                .map_err(|_| "Automations unavailable".to_string())?;
-            let list = service.list()?;
+            let mut db = locked(&database)?;
+            let mut service = db.automations()?;
+            let (list, warning) = service.list_report()?;
             let runs = selected_for_work
                 .as_deref()
                 .map(|id| service.runs(id))
                 .transpose()?
                 .unwrap_or_default();
-            Ok::<_, String>((list, runs))
+            Ok::<_, String>(RefreshData {
+                list,
+                runs,
+                warning,
+            })
         });
         cx.spawn(async move |this, cx| {
             let result = work.await;
-            let _ = this.update(cx, |this, cx| {
-                this.loading = false;
-                match result {
-                    Ok((list, runs)) => {
-                        this.automations = list;
-                        if this.selected == selected {
-                            this.runs = runs;
-                        }
-                        if this
-                            .selected
-                            .as_ref()
-                            .is_some_and(|id| !this.automations.iter().any(|a| &a.id == id))
-                        {
-                            this.selected = None;
-                            if !this.editor.as_ref().is_some_and(|e| e.dirty) {
-                                this.editor = None;
-                                this.gallery = true;
-                            }
-                        }
-                    }
-                    Err(error) => this.error = Some(error),
-                }
-                cx.notify();
-            });
+            let _ = this.update(cx, |this, cx| this.refreshed(selected, result, cx));
         })
         .detach();
     }
+    fn refreshed(
+        &mut self,
+        selected: Option<String>,
+        result: Result<RefreshData, String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.loading = false;
+        match result {
+            Ok(data) => {
+                if let Some(warning) = data.warning {
+                    self.report(warning);
+                    self.refresh_failed = true;
+                } else if self.refresh_failed {
+                    self.error = None;
+                    self.refresh_failed = false;
+                }
+                self.automations = data.list;
+                if self.selected == selected {
+                    self.runs = data.runs;
+                }
+                if self
+                    .selected
+                    .as_ref()
+                    .is_some_and(|id| !self.automations.iter().any(|a| &a.id == id))
+                {
+                    self.selected = None;
+                    if !self.editor.as_ref().is_some_and(|e| e.dirty) {
+                        self.editor = None;
+                        self.gallery = true;
+                        self.editor_generation += 1;
+                    }
+                }
+            }
+            Err(error) => {
+                self.report(error);
+                self.refresh_failed = true;
+            }
+        }
+        cx.notify();
+    }
     fn load_folders(&mut self, cx: &mut Context<Self>) {
-        let Some(database) = self.database.clone() else {
-            return;
-        };
+        let database = self.database.clone();
         let cwd = self
             .editor
             .as_ref()
@@ -318,7 +384,13 @@ impl Automations {
                     .unwrap_or(&this.cwd)
                     == expected
                 {
-                    this.folders = result.map(|g| g.folders).unwrap_or_default();
+                    match result {
+                        Ok(groups) => this.folders = groups.folders,
+                        Err(error) => {
+                            this.folders.clear();
+                            this.report(format!("Session folders could not be read: {error}"));
+                        }
+                    }
                     cx.notify();
                 }
             });
@@ -326,36 +398,28 @@ impl Automations {
         .detach();
     }
     fn begin(&mut self, template: Option<Template>, cx: &mut Context<Self>) {
-        let preferences = cx.try_global::<crate::settings::Preferences>();
-        let kind = preferences
-            .and_then(|p| p.project_providers.get(&self.cwd))
-            .and_then(|p| p.provider.as_deref())
-            .or_else(|| preferences.and_then(|p| p.default_provider.as_deref()))
-            .map(Kind::from_id)
-            .unwrap_or(Kind::Codex);
-        let model = preferences
-            .and_then(|p| p.project_providers.get(&self.cwd))
-            .and_then(|p| p.models.get(kind.id()))
-            .or_else(|| preferences.and_then(|p| p.default_models.get(kind.id())))
-            .cloned()
-            .unwrap_or_default();
-        let mut draft = AutomationUpsert::new(self.cwd.clone(), kind.id().into(), model);
+        let choice = cx
+            .try_global::<crate::settings::Preferences>()
+            .map(|prefs| crate::shell::new_chat_choice::resolve(prefs, &self.cwd))
+            .unwrap_or_else(|| {
+                crate::shell::new_chat_choice::resolve(
+                    &crate::settings::Preferences::default(),
+                    &self.cwd,
+                )
+            });
+        let mut draft = Automation::new(
+            self.cwd.clone(),
+            choice.kind.id().into(),
+            choice.model.unwrap_or_default(),
+        );
         if let Some(template) = template {
             draft.name = template.name;
             draft.prompt = template.prompt;
-            let kind = template.trigger["kind"].as_str().unwrap_or("time");
-            let event = template.trigger["event"].as_str().unwrap_or("weekdays");
-            let mut trigger = AutomationTrigger::new(kind, event);
-            if let Some(value) = template.trigger["time"].as_str() {
-                trigger.time = value.into();
+            let mut trigger = template.trigger;
+            if trigger.id.is_empty() {
+                trigger.id = monocode_core::util::ids::new_id();
             }
-            if let Some(value) = template.trigger["dayOfWeek"].as_i64() {
-                trigger.day_of_week = value;
-            }
-            if let Some(value) = template.trigger["minute"].as_i64() {
-                trigger.minute = value;
-            }
-            draft.triggers = Some(vec![trigger]);
+            draft.triggers = vec![trigger];
         }
         self.selected = None;
         self.runs.clear();
@@ -365,32 +429,39 @@ impl Automations {
         let Some(automation) = self.automations.iter().find(|a| a.id == id) else {
             return;
         };
-        let draft = AutomationUpsert::from_automation(automation);
+        let draft = automation.clone();
         self.selected = Some(id);
         self.runs.clear();
         self.set_editor(draft, true, cx);
         self.refresh(cx);
     }
-    fn set_editor(&mut self, draft: AutomationUpsert, saved: bool, cx: &mut Context<Self>) {
+    fn set_editor(&mut self, draft: Automation, saved: bool, cx: &mut Context<Self>) {
+        self.editor_generation += 1;
         let name = cx.new(|cx| {
-            let mut input = Input::automation_name(cx);
-            input.set_text(draft.name.clone(), cx);
+            let mut input = Input::new(cx)
+                .single_line(25.)
+                .label("Automation name")
+                .placeholder("Untitled")
+                .font_size(20.)
+                .line_height(25.);
+            input.set_text_silently(draft.name.clone(), cx);
             input
         });
         let prompt = cx.new(|cx| {
-            let mut input = Input::automation_instructions(cx);
-            input.set_text(draft.prompt.clone(), cx);
+            let mut input = Input::textarea(cx)
+                .label("Instructions")
+                .placeholder("Tell the agent what to do when this automation runs…")
+                .font_size(14.)
+                .line_height(22.)
+                .rows(88., f32::MAX)
+                .reveal_in_parent();
+            input.set_text_silently(draft.prompt.clone(), cx);
             input
         });
         let completion = cx.new(|cx| {
-            let completion =
-                crate::composer_completion::Completion::new(prompt.clone(), draft.cwd.clone(), cx)
-                    .inline_field();
-            if let Some(store) = &self.database {
-                completion.with_store(store.clone())
-            } else {
-                completion
-            }
+            crate::composer_completion::Completion::new(prompt.clone(), draft.cwd.clone(), cx)
+                .inline_field()
+                .with_store(self.database.clone())
         });
         completion.update(cx, |completion, cx| {
             completion.set_provider(&draft.harness, cx)
@@ -399,7 +470,7 @@ impl Automations {
         for field in [&name, &prompt] {
             subscriptions.push(cx.subscribe(field, |this, _, _: &input::Changed, cx| {
                 if let Some(editor) = &mut this.editor {
-                    editor.dirty = true;
+                    editor.edit();
                 }
                 cx.notify();
             }));
@@ -412,12 +483,13 @@ impl Automations {
             fields: Vec::new(),
             saved,
             dirty: !saved,
+            edited: false,
+            revision: 0,
             _subscriptions: subscriptions,
         });
         self.rebuild_trigger_fields(cx);
         self.gallery = false;
         self.history = false;
-        self.confirm_delete = false;
         self.choice = None;
         self.trigger_menu = None;
         self.models = None;
@@ -431,7 +503,7 @@ impl Automations {
         let Some(editor) = &mut self.editor else {
             return;
         };
-        let triggers = editor.draft.triggers.clone().unwrap_or_default();
+        let triggers = editor.draft.triggers.clone();
         editor
             .fields
             .retain(|fields| triggers.iter().any(|t| t.id == fields.id));
@@ -439,75 +511,57 @@ impl Automations {
             if editor.fields.iter().any(|f| f.id == trigger.id) {
                 continue;
             }
-            let field = |label: &str, placeholder: &str, text: String, cx: &mut Context<Self>| {
-                cx.new(|cx| {
-                    let mut input = Input::field(
-                        label.to_string(),
-                        placeholder.to_string(),
-                        content(0.35),
-                        cx,
-                    );
-                    input.set_text(text, cx);
-                    input
-                })
-            };
-            let time = field("Trigger time", "09:00", trigger.time, cx);
-            let repos = field(
-                "Trigger repositories",
-                "Any repository",
-                trigger
-                    .repos
-                    .iter()
-                    .chain(std::iter::once(&trigger.repo))
-                    .filter(|s| !s.is_empty())
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join(", "),
-                cx,
-            );
-            let actor = field("Trigger actor", "Anyone", trigger.actor, cx);
-            for input in [&time, &repos, &actor] {
-                editor._subscriptions.push(cx.subscribe(
-                    input,
-                    |this, _, _: &input::Changed, cx| {
-                        if let Some(e) = &mut this.editor {
-                            e.dirty = true;
-                        }
-                        cx.notify();
-                    },
-                ));
-            }
+            let repos_text = trigger
+                .repos
+                .iter()
+                .chain(std::iter::once(&trigger.repo))
+                .filter(|s| !s.is_empty())
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ");
+            let repos = cx.new(|cx| {
+                let mut input =
+                    Input::field("Trigger repositories", "Any repository", content(0.35), cx);
+                input.set_text_silently(repos_text, cx);
+                input
+            });
+            editor
+                ._subscriptions
+                .push(cx.subscribe(&repos, |this, _, _: &input::Changed, cx| {
+                    if let Some(e) = &mut this.editor {
+                        e.edit();
+                    }
+                    cx.notify();
+                }));
             editor.fields.push(TriggerFields {
                 id: trigger.id,
-                time,
                 repos,
-                actor,
             });
         }
     }
-    fn collected(&self, cx: &App) -> Option<AutomationUpsert> {
+    fn collected(&self, cx: &App) -> Option<Automation> {
         let editor = self.editor.as_ref()?;
         let mut draft = editor.draft.clone();
-        draft.name = editor.name.read(cx).content.trim().to_string();
+        draft.name = editor.name.read(cx).text().trim().to_string();
         // Runs later without the picker's index, so save full mention paths.
         draft.prompt = editor
             .completion
             .read(cx)
-            .expand_mentions(&editor.prompt.read(cx).content);
-        for trigger in draft.triggers.get_or_insert_with(Vec::new) {
+            .expand_mentions(editor.prompt.read(cx).text());
+        for trigger in &mut draft.triggers {
+            trigger.time = trigger.time.trim().to_string();
+            trigger.actor = "anyone".into();
             if let Some(fields) = editor.fields.iter().find(|f| f.id == trigger.id) {
-                trigger.time = fields.time.read(cx).content.trim().to_string();
                 trigger.repo.clear();
                 trigger.repos = fields
                     .repos
                     .read(cx)
-                    .content
+                    .text()
                     .split(',')
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_string)
                     .collect();
-                trigger.actor = fields.actor.read(cx).content.trim().to_string();
             }
         }
         draft.sync_triggers(monocode_core::time::now_ms() as i64);
@@ -520,59 +574,77 @@ impl Automations {
         let Some(draft) = self.collected(cx) else {
             return;
         };
+        let generation = self.editor_generation;
+        let revision = self.editor.as_ref().map_or(0, |editor| editor.revision);
         self.saving = true;
         self.error = None;
-        let service = self.service.clone();
-        let work = cx.background_executor().spawn(async move {
-            service
-                .lock()
-                .map_err(|_| "Automations unavailable".to_string())?
-                .upsert(draft)
-        });
+        let database = self.database.clone();
+        let work = cx
+            .background_executor()
+            .spawn(async move { locked(&database)?.automations()?.upsert(draft) });
         cx.spawn(async move |this, cx| {
             let result = work.await;
-            let _ = this.update(cx, |this, cx| {
-                this.saving = false;
-                match result {
-                    Ok(saved) => {
-                        this.selected = Some(saved.id.clone());
-                        this.set_editor(AutomationUpsert::from_automation(&saved), true, cx);
-                        this.refresh(cx);
-                    }
-                    Err(error) => this.error = Some(error),
-                }
-                cx.notify();
-            });
+            let _ = this.update(cx, |this, cx| this.saved(generation, revision, result, cx));
         })
         .detach();
         cx.notify();
     }
-    fn toggle(&mut self, id: String, enabled: bool, cx: &mut Context<Self>) {
-        let service = self.service.clone();
-        let work = cx.background_executor().spawn(async move {
-            service
-                .lock()
-                .map_err(|_| "Automations unavailable".to_string())?
-                .set_enabled(&id, enabled)
-        });
-        cx.spawn(async move |this, cx| {
-            let result = work.await;
-            let _ = this.update(cx, |this, cx| {
-                match result {
-                    Ok(saved) => {
-                        if let Some(editor) = &mut this.editor
-                            && editor.draft.id == saved.id
-                            && !editor.dirty
-                        {
-                            editor.draft.enabled = saved.enabled;
+    /// Keeps the editor, its inputs and its focus through a save, and leaves
+    /// it dirty when the user changed something while the save ran.
+    fn saved(
+        &mut self,
+        generation: u64,
+        revision: u64,
+        result: Result<Automation, String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.saving = false;
+        match result {
+            Ok(saved) => {
+                if self.editor_generation == generation {
+                    self.selected = Some(saved.id.clone());
+                    if let Some(editor) = &mut self.editor {
+                        editor.saved = true;
+                        if editor.revision == revision {
+                            editor.draft = saved;
+                            editor.dirty = false;
+                            editor.edited = false;
+                        } else {
+                            editor.draft.id = saved.id;
                         }
                     }
-                    Err(error) => this.error = Some(error),
+                    self.rebuild_trigger_fields(cx);
                 }
-                this.refresh(cx);
-            });
+                self.refresh(cx);
+            }
+            Err(error) => self.report(error),
+        }
+        cx.notify();
+    }
+    fn toggle(&mut self, id: String, enabled: bool, cx: &mut Context<Self>) {
+        let database = self.database.clone();
+        let work = cx
+            .background_executor()
+            .spawn(async move { locked(&database)?.automations()?.set_enabled(&id, enabled) });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| this.toggled(result, cx));
         })
         .detach();
+    }
+    fn toggled(&mut self, result: Result<Automation, String>, cx: &mut Context<Self>) {
+        match result {
+            Ok(saved) => {
+                self.error = None;
+                if let Some(editor) = &mut self.editor
+                    && editor.draft.id == saved.id
+                {
+                    editor.draft.enabled = saved.enabled;
+                }
+            }
+            Err(error) => self.report(error),
+        }
+        self.refresh(cx);
     }
     fn run(&mut self, cx: &mut Context<Self>) {
         if self.running {
@@ -587,11 +659,10 @@ impl Automations {
             return;
         };
         self.running = true;
-        let service = self.service.clone();
+        let database = self.database.clone();
         let work = cx.background_executor().spawn(async move {
-            let run = service
-                .lock()
-                .map_err(|_| "Automations unavailable".to_string())?
+            let run = locked(&database)?
+                .automations()?
                 .run_now(&automation.id, monocode_core::time::now_ms() as i64)?;
             Ok::<_, String>(DueAutomationRun { automation, run })
         });
@@ -600,8 +671,11 @@ impl Automations {
             let _ = this.update(cx, |this, cx| {
                 this.running = false;
                 match result {
-                    Ok(run) => cx.emit(Event::Launch(Box::new(run))),
-                    Err(error) => this.error = Some(error),
+                    Ok(run) => {
+                        this.error = None;
+                        cx.emit(Event::Launch(Box::new(run)));
+                    }
+                    Err(error) => this.report(error),
                 }
                 this.refresh(cx);
             });
@@ -612,7 +686,7 @@ impl Automations {
     /// Asks with the standard confirmation before deleting the open automation.
     fn ask_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let prompt = window.prompt(
-            gpui::PromptLevel::Warning,
+            gpui::PromptLevel::Critical,
             "Delete this automation?",
             Some("Its run history will be deleted too."),
             &["Delete", "Cancel"],
@@ -629,25 +703,26 @@ impl Automations {
         let Some(id) = self.selected.clone() else {
             return;
         };
-        let service = self.service.clone();
-        let work = cx.background_executor().spawn(async move {
-            service
-                .lock()
-                .map_err(|_| "Automations unavailable".to_string())?
-                .delete(&id)
-        });
+        let database = self.database.clone();
+        let deleted = id.clone();
+        let work = cx
+            .background_executor()
+            .spawn(async move { locked(&database)?.automations()?.delete(&id) });
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
-                this.confirm_delete = false;
                 match result {
                     Ok(()) => {
-                        this.editor = None;
-                        this.selected = None;
-                        this.gallery = true;
-                        this.runs.clear();
+                        this.error = None;
+                        if this.selected.as_deref() == Some(deleted.as_str()) {
+                            this.editor = None;
+                            this.selected = None;
+                            this.gallery = true;
+                            this.runs.clear();
+                            this.editor_generation += 1;
+                        }
                     }
-                    Err(error) => this.error = Some(error),
+                    Err(error) => this.report(error),
                 }
                 this.refresh(cx);
             });
@@ -667,9 +742,12 @@ impl Automations {
         let profile = crate::accounts::get(cx)
             .map(|a| a.read(cx).selected(kind, &editor.draft.cwd))
             .unwrap_or_default();
-        let work = cx
-            .background_executor()
-            .spawn(async move { monocode_core::catalog::models_for(kind, &profile) });
+        let outside = crate::outside::get(cx);
+        let work = cx.background_executor().spawn(async move {
+            outside
+                .ok_or_else(|| "Models are unavailable".to_owned())?
+                .models(kind, &profile)
+        });
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
@@ -684,17 +762,15 @@ impl Automations {
                 {
                     this.model_controls = model.controls.clone();
                     if !model.efforts.is_empty()
-                        && !this.model_controls.iter().any(|c| {
-                            matches!(
-                                c.id.as_str(),
-                                "reasoningEffort" | "reasoning_effort" | "effort" | "reasoning"
-                            )
-                        })
+                        && !this
+                            .model_controls
+                            .iter()
+                            .any(|c| control::is_effort(&c.id))
                     {
                         this.model_controls
                             .push(monocode_core::catalog::ModelControl {
                                 id: "reasoningEffort".into(),
-                                name: "Reasoning".into(),
+                                name: kind.facts().effort_noun.into(),
                                 current: model
                                     .default_effort
                                     .clone()
@@ -710,13 +786,13 @@ impl Automations {
                         && !this
                             .model_controls
                             .iter()
-                            .any(|c| c.id == "serviceTier" || c.id == "service_tier")
+                            .any(|c| control::is_service_tier(&c.id))
                     {
                         let mut choices = vec![("default".into(), "Standard".into())];
                         choices.extend(model.tiers.clone());
                         this.model_controls
                             .push(monocode_core::catalog::ModelControl {
-                                id: "serviceTier".into(),
+                                id: control::SERVICE_TIER.into(),
                                 name: "Speed".into(),
                                 current: "default".into(),
                                 choices,
@@ -764,7 +840,7 @@ impl Automations {
                         editor.completion.update(cx, |completion, cx| {
                             completion.set_provider(picked.0.id(), cx)
                         });
-                        editor.dirty = true;
+                        editor.edit();
                     }
                 }
                 this.models = None;
@@ -785,7 +861,7 @@ impl Automations {
         };
         let picker = cx.new(|cx| {
             ProjectPicker::new(&self.projects, &editor.draft.cwd, cx)
-                .appearance(self.appearances.clone())
+                .appearance(self.appearances.read(cx).all().clone())
         });
         self.picker_subscription = Some(cx.subscribe_in(
             &picker,
@@ -800,7 +876,7 @@ impl Automations {
                             editor
                                 .completion
                                 .update(cx, |completion, cx| completion.set_cwd(path, cx));
-                            editor.dirty = true;
+                            editor.edit();
                         }
                         this.load_folders(cx);
                         this.load_controls(cx);
@@ -840,7 +916,7 @@ impl Automations {
                         e.completion
                             .update(cx, |completion, cx| completion.set_cwd(&e.draft.cwd, cx));
                         e.draft.session_folder_id.clear();
-                        e.dirty = true;
+                        e.edit();
                     }
                     this.load_folders(cx);
                     this.load_controls(cx);
@@ -852,12 +928,6 @@ impl Automations {
     }
 }
 
-fn project_name(path: &str) -> String {
-    std::path::Path::new(path)
-        .file_name()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| path.into())
-}
 fn button(
     id: impl Into<gpui::ElementId>,
     label: impl Into<SharedString>,
@@ -882,16 +952,20 @@ fn button(
 }
 impl Render for Automations {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let query = self.filter.read(cx).content.to_lowercase();
-        let visible: Vec<_> = self
+        #[cfg(test)]
+        {
+            self.renders += 1;
+        }
+        let query = self.filter.read(cx).text().to_lowercase();
+        let visible: Vec<&Automation> = self
             .automations
             .iter()
             .filter(|a| {
-                format!("{} {} {}", a.name, a.prompt, a.cwd)
-                    .to_lowercase()
-                    .contains(query.trim())
+                query.trim().is_empty()
+                    || format!("{} {} {}", a.name, a.prompt, a.cwd)
+                        .to_lowercase()
+                        .contains(query.trim())
             })
-            .cloned()
             .collect();
         let mut list = div()
             .id("automations-list")
@@ -957,7 +1031,7 @@ impl Render for Automations {
                                     .truncate()
                                     .text_size(px(13.))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .child(automation.name),
+                                    .child(automation.name.clone()),
                             )
                             .child(
                                 div()
@@ -966,12 +1040,12 @@ impl Render for Automations {
                                     .gap(px(5.))
                                     .text_size(px(11.))
                                     .text_color(content(0.45))
-                                    .child(self.project_mark(&automation.cwd, 12.))
+                                    .child(self.project_mark(&automation.cwd, 12., cx))
                                     .child(
                                         div()
                                             .flex_1()
                                             .truncate()
-                                            .child(self.project_label(&automation.cwd)),
+                                            .child(self.project_label(&automation.cwd, cx)),
                                     )
                                     .child(provider_icon(kind.id(), 13.))
                                     .child(
@@ -981,9 +1055,12 @@ impl Render for Automations {
                                             .child(cached_model_name(kind, model.as_deref())),
                                     ),
                             )
-                            .on_click(
-                                cx.listener(move |this, _, _, cx| this.select(id.clone(), cx)),
-                            ),
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.confirm_discard(window, cx, {
+                                    let id = id.clone();
+                                    move |this, cx| this.select(id, cx)
+                                })
+                            })),
                     )
                     .child(
                         div().absolute().right(px(10.)).top(px(8.)).child(
@@ -1007,7 +1084,7 @@ impl Render for Automations {
             .flex_col()
             .child(
                 div()
-                    .h(px(36.))
+                    .h(px(PANE_HEADER_HEIGHT))
                     .px(px(8.))
                     .border_b_1()
                     .border_color(content(0.07))
@@ -1018,9 +1095,7 @@ impl Render for Automations {
                     .child(div().flex_1().min_w_0().child(self.filter.clone()))
                     .child(
                         icon_button("new-automation", "New automation", "plus").on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.show_gallery(cx);
-                            }),
+                            cx.listener(|this, _, window, cx| this.leave_editor(window, cx)),
                         ),
                     ),
             )
@@ -1040,32 +1115,23 @@ impl Render for Automations {
             .flex()
             .flex_col()
             .text_color(content(1.))
-            .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
-                if event.keystroke.key == "escape" {
-                    // Let the trigger menu close its active submenu first.
-                    if this.trigger_menu.is_some() {
-                        cx.propagate();
-                        return;
-                    }
-                    if this.confirm_delete {
-                        this.confirm_delete = false;
-                    } else if this.choice.is_some()
-                        || this.trigger_menu.is_some()
-                        || this.models.is_some()
-                        || this.project_picker.is_some()
-                    {
-                        this.choice = None;
-                        this.trigger_menu = None;
-                        this.models = None;
-                        this.project_picker = None;
-                    } else if this.editor.is_some() && !this.gallery {
-                        this.show_gallery(cx);
-                    } else {
-                        cx.emit(Event::Close);
-                    }
-                    cx.stop_propagation();
-                    cx.notify();
+            .key_context("Automations")
+            .on_action(cx.listener(|this, _: &Dismiss, window, cx| {
+                // The trigger menu closes its active submenu first.
+                if this.trigger_menu.is_some() {
+                    cx.propagate();
+                    return;
                 }
+                if this.choice.is_some() || this.models.is_some() || this.project_picker.is_some() {
+                    this.choice = None;
+                    this.models = None;
+                    this.project_picker = None;
+                } else if this.editor.is_some() && !this.gallery {
+                    this.leave_editor(window, cx);
+                } else {
+                    cx.emit(Event::Close);
+                }
+                cx.notify();
             }))
             .child(
                 div().flex_1().min_h_0().flex().child(aside).child(
@@ -1081,9 +1147,9 @@ impl Render for Automations {
                                     .m(px(16.))
                                     .p(px(10.))
                                     .rounded(px(8.))
-                                    .bg(gpui::rgba(0xf8717114))
+                                    .bg(crate::ui::danger(0.08))
                                     .text_size(px(12.))
-                                    .text_color(rgb(0xfca5a5))
+                                    .text_color(rgb(crate::ui::DANGER_TEXT))
                                     .child(error),
                             )
                         })
@@ -1172,5 +1238,510 @@ impl Render for Automations {
             );
         }
         root
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{TestAppContext, WindowHandle};
+
+    #[gpui::test]
+    fn escape_leaves_the_editor_before_closing_automations(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            crate::input::bind(cx);
+            bind(cx);
+        });
+        let (database, saved) = seeded();
+        let (window, view) = crate::ui::testing::open_under_workspace(cx, |_, cx| {
+            cx.new(|cx| Automations::new(database, "/work/app".into(), vec![], cx))
+        });
+        let closed = std::rc::Rc::new(std::cell::Cell::new(false));
+        let seen = closed.clone();
+        let subscription = cx.update(|cx| {
+            cx.subscribe(&view, move |_, event: &Event, _| {
+                if matches!(event, Event::Close) {
+                    seen.set(true);
+                }
+            })
+        });
+        window
+            .update(cx, |_, window, cx| {
+                view.update(cx, |view, cx| {
+                    view.select(saved[0].id.clone(), cx);
+                    window.focus(&view.focus, cx);
+                })
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let state = |cx: &mut TestAppContext| {
+            view.read_with(cx, |view, _| (view.editor.is_some(), view.gallery))
+        };
+        assert_eq!(state(cx), (true, false));
+        cx.simulate_keystrokes(window.into(), "escape");
+        cx.run_until_parked();
+        assert_eq!(state(cx), (false, true));
+        assert!(!closed.get());
+        cx.simulate_keystrokes(window.into(), "escape");
+        assert!(closed.get());
+        let dismissed = window.read_with(cx, |host, _| host.dismissed).unwrap();
+        assert!(!dismissed, "the shell's Escape never ran");
+        drop(subscription);
+    }
+
+    fn seeded() -> (Database, Vec<Automation>) {
+        let database = Database::new(
+            monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap(),
+        );
+        let saved = ["Nightly review", "Weekly digest"]
+            .into_iter()
+            .map(|name| {
+                let mut draft = Automation::new("/work/app".into(), "codex".into(), "".into());
+                draft.name = name.into();
+                draft.prompt = format!("{name} prompt");
+                draft.triggers = vec![AutomationTrigger::new("time", "weekdays")];
+                draft.sync_triggers(monocode_core::time::now_ms() as i64);
+                locked(&database)
+                    .unwrap()
+                    .automations()
+                    .unwrap()
+                    .upsert(draft)
+                    .unwrap()
+            })
+            .collect();
+        (database, saved)
+    }
+
+    fn open(cx: &mut TestAppContext) -> (WindowHandle<Automations>, Vec<Automation>) {
+        let (database, saved) = seeded();
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|cx| Automations::new(database, "/work/app".into(), vec![], cx))
+            })
+            .unwrap()
+        });
+        cx.run_until_parked();
+        (window, saved)
+    }
+
+    #[gpui::test]
+    fn each_open_reads_the_folders_and_says_when_it_cannot(cx: &mut TestAppContext) {
+        let (window, _) = open(cx);
+        let database = window
+            .read_with(cx, |view, _| view.database.clone())
+            .unwrap();
+        let reopen = |cx: &mut TestAppContext| {
+            window
+                .update(cx, |view, _, cx| {
+                    view.set_context("/work/app".into(), vec![], cx)
+                })
+                .unwrap();
+            cx.run_until_parked();
+        };
+        reopen(cx);
+        window
+            .update(cx, |view, _, _| assert!(view.folders.is_empty()))
+            .unwrap();
+
+        // A folder made in the sidebar while Automations was closed.
+        let mut groups = monocode_core::session_groups::Groups::default();
+        groups.create_folder(&[1], "folder".into());
+        locked(&database)
+            .unwrap()
+            .save_groups("/work/app", &groups)
+            .unwrap();
+        reopen(cx);
+        window
+            .update(cx, |view, _, _| assert_eq!(view.folders.len(), 1))
+            .unwrap();
+
+        let poisoned = database.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoned.lock().unwrap();
+            panic!("leave the store lock poisoned");
+        })
+        .join();
+        reopen(cx);
+        window
+            .update(cx, |view, _, _| {
+                assert!(view.folders.is_empty());
+                assert!(
+                    view.error
+                        .as_deref()
+                        .is_some_and(|error| error.starts_with("Session folders could not be read"))
+                );
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn the_editor_takes_a_models_controls_from_the_seam(cx: &mut TestAppContext) {
+        let fake = std::sync::Arc::new(crate::outside::fake::Fake {
+            models: vec![monocode_core::catalog::Model {
+                alias_target: None,
+                id: "fake-model".into(),
+                name: "Fake".into(),
+                efforts: vec!["low".into(), "high".into()],
+                default_effort: Some("high".into()),
+                fast: false,
+                thinking: false,
+                default: true,
+                tiers: vec![],
+                controls: vec![],
+            }],
+            ..Default::default()
+        });
+        cx.update(|cx| crate::outside::install(fake.clone(), cx));
+        let (window, saved) = open(cx);
+        window
+            .update(cx, |view, _, cx| view.select(saved[0].id.clone(), cx))
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, _| {
+                assert_eq!(view.model_controls.len(), 1);
+                assert_eq!(view.model_controls[0].current, "high");
+            })
+            .unwrap();
+        assert_eq!(fake.asked("models"), 1);
+    }
+
+    #[gpui::test]
+    fn the_editor_has_no_model_controls_without_a_seam(cx: &mut TestAppContext) {
+        let (window, saved) = open(cx);
+        window
+            .update(cx, |view, _, cx| view.select(saved[0].id.clone(), cx))
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, _| assert!(view.model_controls.is_empty()))
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn the_example_gallery_loads(cx: &mut TestAppContext) {
+        let (window, _) = open(cx);
+        window
+            .update(cx, |view, _, _| {
+                assert!(!view.templates.is_empty());
+                assert!(view.error.is_none());
+                for template in &view.templates {
+                    assert!(
+                        automations::TriggerKind::parse(&template.trigger.kind).is_some(),
+                        "unknown trigger kind in {}",
+                        template.id
+                    );
+                    let choices = automations::trigger_choices(&template.trigger.kind);
+                    assert!(
+                        choices.iter().any(|(id, _)| id == &template.trigger.event),
+                        "unknown trigger event {} in {}",
+                        template.trigger.event,
+                        template.id
+                    );
+                    assert!(!template.trigger.label().is_empty());
+                }
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn a_list_toggle_reaches_the_open_draft_even_when_it_has_edits(cx: &mut TestAppContext) {
+        let (window, saved) = open(cx);
+        window
+            .update(cx, |view, _, cx| {
+                view.select(saved[0].id.clone(), cx);
+                view.editor.as_mut().unwrap().edit();
+                let mut paused = saved[0].clone();
+                paused.enabled = false;
+                view.toggled(Ok(paused), cx);
+                let editor = view.editor.as_ref().unwrap();
+                assert!(!editor.draft.enabled, "Save must not enable it again");
+                assert!(editor.dirty && editor.edited, "the edits stay");
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn leaving_an_edited_editor_asks_first(cx: &mut TestAppContext) {
+        let (window, saved) = open(cx);
+        window
+            .update(cx, |view, window, cx| {
+                view.select(saved[0].id.clone(), cx);
+                let id = saved[1].id.clone();
+                view.confirm_discard(window, cx, move |view, cx| view.select(id, cx));
+                assert_eq!(
+                    view.selected.as_ref(),
+                    Some(&saved[1].id),
+                    "an untouched editor is replaced without asking"
+                );
+                view.editor.as_mut().unwrap().edit();
+                view.leave_editor(window, cx);
+            })
+            .unwrap();
+        assert!(cx.has_pending_prompt());
+        cx.simulate_prompt_answer("Keep editing");
+        cx.run_until_parked();
+        window
+            .update(cx, |view, window, cx| {
+                assert!(
+                    view.editor.is_some() && !view.gallery,
+                    "nothing was dropped"
+                );
+                view.leave_editor(window, cx);
+            })
+            .unwrap();
+        cx.simulate_prompt_answer("Discard");
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, _| {
+                assert!(view.editor.is_none() && view.gallery);
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn a_failure_stays_until_something_succeeds(cx: &mut TestAppContext) {
+        let (window, saved) = open(cx);
+        window
+            .update(cx, |view, _, cx| {
+                view.toggled(Err("database busy".into()), cx);
+                view.refreshed(
+                    None,
+                    Ok(RefreshData {
+                        list: saved.clone(),
+                        runs: vec![],
+                        warning: None,
+                    }),
+                    cx,
+                );
+                assert_eq!(
+                    view.error.as_deref(),
+                    Some("database busy"),
+                    "the refresh that follows a failed toggle must not hide it"
+                );
+                view.toggled(Ok(saved[0].clone()), cx);
+                assert!(view.error.is_none(), "a good toggle clears it");
+
+                view.refreshed(None, Err("busy".into()), cx);
+                assert_eq!(view.error.as_deref(), Some("busy"));
+                view.refreshed(
+                    None,
+                    Ok(RefreshData {
+                        list: saved.clone(),
+                        runs: vec![],
+                        warning: None,
+                    }),
+                    cx,
+                );
+                assert!(view.error.is_none(), "so does the next good refresh");
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn saving_keeps_the_inputs_and_what_was_typed_meanwhile(cx: &mut TestAppContext) {
+        let (window, saved) = open(cx);
+        let (name, prompt) = window
+            .update(cx, |view, _, cx| {
+                view.select(saved[0].id.clone(), cx);
+                let editor = view.editor.as_mut().unwrap();
+                editor.edit();
+                (editor.name.clone(), editor.prompt.clone())
+            })
+            .unwrap();
+        window
+            .update(cx, |view, _, cx| {
+                let generation = view.editor_generation;
+                let revision = view.editor.as_ref().unwrap().revision;
+                view.saving = true;
+                view.editor.as_mut().unwrap().edit();
+                view.saved(generation, revision, Ok(saved[0].clone()), cx);
+                let editor = view.editor.as_ref().unwrap();
+                assert_eq!(editor.name, name);
+                assert_eq!(editor.prompt, prompt);
+                assert!(editor.dirty, "the later edit is not saved yet");
+
+                let revision = editor.revision;
+                view.saved(generation, revision, Ok(saved[0].clone()), cx);
+                let editor = view.editor.as_ref().unwrap();
+                assert_eq!(editor.name, name);
+                assert!(!editor.dirty && !editor.edited);
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn saving_legacy_automation_with_hidden_actor_normalizes_it_to_anyone(cx: &mut TestAppContext) {
+        let (window, _) = open(cx);
+        let legacy_id = window
+            .update(cx, |view, _, cx| {
+                let mut legacy = Automation::new("/work/app".into(), "codex".into(), "".into());
+                legacy.name = "Legacy actor".into();
+                legacy.prompt = "Review PR".into();
+                let mut trigger = AutomationTrigger::new("github", "pull_request_opened");
+                trigger.actor = "alice".into();
+                legacy.triggers = vec![trigger];
+                legacy.sync_triggers(monocode_core::time::now_ms() as i64);
+                let id = legacy.id.clone();
+                view.automations.push(legacy);
+                view.select(id.clone(), cx);
+                let collected = view.collected(cx).unwrap();
+                assert_eq!(collected.triggers[0].actor, "anyone");
+                id
+            })
+            .unwrap();
+        let saved = window
+            .update(cx, |view, _, cx| {
+                let draft = view.collected(cx).unwrap();
+                locked(&view.database)
+                    .unwrap()
+                    .automations()
+                    .unwrap()
+                    .upsert(draft)
+                    .unwrap()
+            })
+            .unwrap();
+        assert_eq!(saved.id, legacy_id);
+        assert_eq!(saved.triggers[0].actor, "anyone");
+    }
+
+    #[gpui::test]
+    fn begin_uses_new_chat_choice_and_skips_hidden_providers(cx: &mut TestAppContext) {
+        let (window, _) = open(cx);
+        cx.update(|cx| {
+            let mut prefs = crate::settings::Preferences::default();
+            prefs.hidden_providers = vec!["codex".into()];
+            cx.set_global(prefs);
+        });
+        window
+            .update(cx, |view, _, cx| {
+                view.begin(None, cx);
+                let editor = view.editor.as_ref().expect("draft editor opened");
+                assert_ne!(editor.draft.harness, "codex");
+                assert_eq!(editor.draft.harness, "claude");
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn switching_editors_during_save_or_delete_keeps_the_open_editor_intact(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, saved) = open(cx);
+        let a_id = saved[0].id.clone();
+        let b_id = saved[1].id.clone();
+        let database = window
+            .read_with(cx, |view, _| view.database.clone())
+            .unwrap();
+
+        // 1) Save A, then immediately switch to B before A's background upsert completes.
+        window
+            .update(cx, |view, _, cx| {
+                view.select(a_id.clone(), cx);
+                let name = view.editor.as_ref().unwrap().name.clone();
+                name.update(cx, |input, cx| {
+                    input.set_text("Nightly review updated".into(), cx)
+                });
+                view.save(cx);
+                view.select(b_id.clone(), cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        window
+            .update(cx, |view, _, cx| {
+                assert_eq!(
+                    view.selected.as_deref(),
+                    Some(b_id.as_str()),
+                    "A's save completion must not hijack selection back from B"
+                );
+                let editor = view.editor.as_ref().expect("B editor stays open");
+                assert_eq!(
+                    editor.draft.id, b_id,
+                    "A's save completion must not graft A's id onto B's draft"
+                );
+                assert_eq!(editor.name.read(cx).text(), "Weekly digest");
+                // Saving B now must update B without overwriting A in SQLite.
+                let name = editor.name.clone();
+                name.update(cx, |input, cx| {
+                    input.set_text("Weekly digest updated".into(), cx)
+                });
+                view.save(cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        let rows = locked(&database)
+            .unwrap()
+            .automations()
+            .unwrap()
+            .list()
+            .unwrap();
+        assert_eq!(
+            rows.iter().find(|a| a.id == a_id).map(|a| a.name.as_str()),
+            Some("Nightly review updated"),
+            "saving B must not overwrite A"
+        );
+        assert_eq!(
+            rows.iter().find(|a| a.id == b_id).map(|a| a.name.as_str()),
+            Some("Weekly digest updated")
+        );
+
+        // 2) Save a template, then return to gallery before the async save finishes.
+        window
+            .update(cx, |view, _, cx| {
+                view.begin(
+                    Some(Template {
+                        id: "tpl".into(),
+                        category: "Code".into(),
+                        popular: false,
+                        icon: "sparkles".into(),
+                        name: "Template job".into(),
+                        description: "desc".into(),
+                        prompt: "Run checks".into(),
+                        trigger: AutomationTrigger::new("time", "weekdays"),
+                    }),
+                    cx,
+                );
+                view.save(cx);
+                view.show_gallery(cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        window
+            .read_with(cx, |view, _| {
+                assert!(view.gallery, "stale template save must not leave gallery");
+                assert!(view.selected.is_none());
+                assert!(view.editor.is_none());
+                assert_eq!(view.automations.len(), 3);
+            })
+            .unwrap();
+
+        // 3) Delete A, then immediately switch to B before A's background delete finishes.
+        window
+            .update(cx, |view, _, cx| {
+                view.select(a_id.clone(), cx);
+                view.delete(cx);
+                view.select(b_id.clone(), cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        window
+            .read_with(cx, |view, _| {
+                assert_eq!(
+                    view.selected.as_deref(),
+                    Some(b_id.as_str()),
+                    "deleting A must not clear B's open editor"
+                );
+                assert!(!view.gallery);
+                assert_eq!(
+                    view.editor.as_ref().map(|e| e.draft.id.as_str()),
+                    Some(b_id.as_str())
+                );
+                assert!(!view.automations.iter().any(|a| a.id == a_id));
+            })
+            .unwrap();
     }
 }

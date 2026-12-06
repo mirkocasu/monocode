@@ -1,9 +1,12 @@
-//! Explorer filesystem operations, ported from src-tauri/src/fs.rs, plus the
-//! pure name and path helpers from the files feature model.
+//! Explorer filesystem operations, plus the pure name and path helpers.
 pub mod document;
 mod index;
+pub use index::{
+    cached_project_index, invalidate_project_index, is_index_current, list_project_files,
+    list_project_files_sync_cancellable, project_index, IndexedFile, ProjectFile, ProjectIndex,
+    IGNORED_BUILD_DIRS,
+};
 pub(crate) use index::{git_output_capped, is_indexable_root};
-pub use index::{list_project_files, list_project_files_sync_cancellable, ProjectFile};
 mod locate;
 pub use locate::{locate_link, mentioned_paths};
 mod name;
@@ -14,19 +17,19 @@ pub use remote::run_remote_command;
 use std::collections::HashSet;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::scm::{expand_home, path_to_js};
+pub use crate::util::paths::{
+    display_path, is_equal_or_inside, join_path, parent_path, path_key, rebase_path,
+};
+use crate::util::{env::expand_home, paths::path_to_js};
 pub use name::{
     leaf_name, validate_file_name, well_formed_file_name, NameIssue, NameIssueKind, Severity,
 };
-pub use paths::{
-    create_parent_of, dirs_touched_by_create, dirs_touched_by_move, display_path,
-    is_equal_or_inside, join_path, parent_path, path_key, rebase_path,
-};
+pub use paths::{create_parent_of, dirs_touched_by_create, dirs_touched_by_move, resolve_path};
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -40,7 +43,7 @@ pub struct DirEntry {
 /// Immediate children of `path` (project tree). Folders first, then natural name order.
 pub fn list_dir(path: &Path) -> Result<Vec<DirEntry>, String> {
     if remote::is_remote(path) {
-        return remote::command("list_dir", serde_json::json!({"path":path}));
+        return remote::command(remote::Command::ListDir, serde_json::json!({"path":path}));
     }
     let dir = expand_home(path);
     let reader = std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -139,28 +142,19 @@ fn git_ignored_names(dir: &Path, names: &[&str]) -> Option<HashSet<String>> {
     if names.is_empty() {
         return Some(HashSet::new());
     }
-    let mut child = crate::scm::git_cmd()
-        .arg("-C")
-        .arg(dir)
-        .args(["check-ignore", "--stdin", "-z"])
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-
     let mut input = Vec::with_capacity(names.iter().map(|n| n.len() + 1).sum());
     for name in names {
         input.extend_from_slice(name.as_bytes());
         input.push(0);
     }
-    let mut stdin = child.stdin.take()?;
-    // Write on a separate thread: a large listing can fill the stdout pipe
-    // while git still waits for stdin, which would deadlock a serial writer.
-    let writer = std::thread::spawn(move || stdin.write_all(&input));
-    let output = child.wait_with_output().ok()?;
-    writer.join().ok()?.ok()?;
+    // check-ignore takes names, not pathspecs, and refuses the literal setting.
+    let output = crate::util::git::git(dir)
+        .default_pathspecs()
+        .args(["check-ignore", "--stdin", "-z"])
+        .input(input)
+        .stderr(crate::util::run::Keep::Nothing)
+        .output()
+        .ok()?;
 
     if !matches!(
         output.status.code(),
@@ -276,12 +270,17 @@ fn missing(path: &Path) -> String {
     format!("{}: No such file or directory", path.display())
 }
 
+/// Whether anything is at `path`, a symlink whose target is gone included.
+fn entry_exists(path: &Path) -> bool {
+    path.symlink_metadata().is_ok()
+}
+
 /// Create a file or folder under `parent`. `name` may contain `/` or `\` to
 /// nest. Returns the created path.
 pub fn create_path(parent: &Path, name: &str, is_dir: bool) -> Result<String, String> {
     if remote::is_remote(parent) {
         return remote::command(
-            "create_path",
+            remote::Command::CreatePath,
             serde_json::json!({"parent":parent,"name":name,"isDir":is_dir}),
         );
     }
@@ -314,10 +313,13 @@ pub fn create_path(parent: &Path, name: &str, is_dir: bool) -> Result<String, St
 /// Rename `path` to `name` (relative to the current parent; `/` nests).
 pub fn rename_path(path: &Path, name: &str) -> Result<String, String> {
     if remote::is_remote(path) {
-        return remote::command("rename_path", serde_json::json!({"path":path,"name":name}));
+        return remote::command(
+            remote::Command::RenamePath,
+            serde_json::json!({"path":path,"name":name}),
+        );
     }
     let from = expand_home(path);
-    if !from.exists() {
+    if !entry_exists(&from) {
         return Err(missing(&from));
     }
     let parent = from
@@ -344,7 +346,7 @@ pub fn rename_path(path: &Path, name: &str) -> Result<String, String> {
         }
         return Ok(dest.to_string_lossy().into_owned());
     }
-    if dest.exists() {
+    if entry_exists(&dest) {
         return Err(already_exists(&file_label(&dest, name)));
     }
     if dest.starts_with(&from) {
@@ -360,13 +362,16 @@ pub fn rename_path(path: &Path, name: &str) -> Result<String, String> {
 /// Permanently delete a file or folder (not the trash).
 pub fn delete_path(path: &Path) -> Result<(), String> {
     if remote::is_remote(path) {
-        return remote::command("delete_path", serde_json::json!({"path":path}));
+        return remote::command(
+            remote::Command::DeletePath,
+            serde_json::json!({"path":path}),
+        );
     }
     let path = expand_home(path);
-    if !path.exists() {
+    let Ok(meta) = path.symlink_metadata() else {
         return Err(missing(&path));
-    }
-    if path.is_dir() {
+    };
+    if meta.is_dir() {
         std::fs::remove_dir_all(&path).map_err(|e| format!("{}: {e}", path.display()))
     } else {
         std::fs::remove_file(&path).map_err(|e| format!("{}: {e}", path.display()))
@@ -378,12 +383,12 @@ pub fn delete_path(path: &Path) -> Result<(), String> {
 pub fn copy_path(from: &Path, dest_parent: &Path) -> Result<String, String> {
     if remote::is_remote(from) || remote::is_remote(dest_parent) {
         return remote::command(
-            "copy_path",
+            remote::Command::CopyPath,
             serde_json::json!({"from":from,"destParent":dest_parent}),
         );
     }
     let from = expand_home(from);
-    if !from.exists() {
+    if !entry_exists(&from) {
         return Err(missing(&from));
     }
     let dest_parent = expand_home(dest_parent);
@@ -406,12 +411,12 @@ pub fn copy_path(from: &Path, dest_parent: &Path) -> Result<String, String> {
 pub fn move_path(from: &Path, dest_parent: &Path) -> Result<String, String> {
     if remote::is_remote(from) || remote::is_remote(dest_parent) {
         return remote::command(
-            "move_path",
+            remote::Command::MovePath,
             serde_json::json!({"from":from,"destParent":dest_parent}),
         );
     }
     let from = expand_home(from);
-    if !from.exists() {
+    if !entry_exists(&from) {
         return Err(missing(&from));
     }
     let dest_parent = expand_home(dest_parent);
@@ -426,7 +431,7 @@ pub fn move_path(from: &Path, dest_parent: &Path) -> Result<String, String> {
     if same_entry(&from, &dest) {
         return Ok(from.to_string_lossy().into_owned());
     }
-    if dest.exists() {
+    if entry_exists(&dest) {
         return Err(already_exists(&name));
     }
     std::fs::rename(&from, &dest).map_err(|e| e.to_string())?;
@@ -560,7 +565,7 @@ fn unique_name_in(dir: &Path, name: &str) -> String {
             1 => format!("{stem} copy{ext}"),
             _ => format!("{stem} copy {n}{ext}"),
         };
-        if !dir.join(&candidate).exists() {
+        if !entry_exists(&dir.join(&candidate)) {
             return candidate;
         }
         n += 1;
@@ -574,9 +579,16 @@ fn unique_name_in(dir: &Path, name: &str) -> String {
     }
 }
 
+/// Copies a folder's contents, and a symlink as a link: following one could
+/// copy a whole other tree, or loop through a link to a parent.
 fn copy_recursive(from: &Path, to: &Path) -> Result<(), String> {
-    let meta = std::fs::metadata(from).map_err(|e| format!("{}: {e}", from.display()))?;
-    if meta.is_dir() {
+    let meta = from
+        .symlink_metadata()
+        .map_err(|e| format!("{}: {e}", from.display()))?;
+    if meta.is_symlink() {
+        let target = std::fs::read_link(from).map_err(|e| format!("{}: {e}", from.display()))?;
+        copy_link(&target, to).map_err(|e| format!("{}: {e}", to.display()))
+    } else if meta.is_dir() {
         std::fs::create_dir(to).map_err(|e| format!("{}: {e}", to.display()))?;
         for ent in std::fs::read_dir(from).map_err(|e| format!("{}: {e}", from.display()))? {
             let ent = ent.map_err(|e| e.to_string())?;
@@ -587,6 +599,23 @@ fn copy_recursive(from: &Path, to: &Path) -> Result<(), String> {
         std::fs::copy(from, to)
             .map(|_| ())
             .map_err(|e| format!("{}: {e}", to.display()))
+    }
+}
+
+#[cfg(unix)]
+fn copy_link(target: &Path, to: &Path) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(target, to)
+}
+
+#[cfg(windows)]
+fn copy_link(target: &Path, to: &Path) -> std::io::Result<()> {
+    let resolved = to
+        .parent()
+        .map_or_else(|| target.to_path_buf(), |dir| dir.join(target));
+    if resolved.is_dir() {
+        std::os::windows::fs::symlink_dir(target, to)
+    } else {
+        std::os::windows::fs::symlink_file(target, to)
     }
 }
 
@@ -617,6 +646,19 @@ mod tests {
         ignored_names(&list_dir(dir).unwrap())
             .iter()
             .any(|n| n == name)
+    }
+
+    fn init_repo(root: &Path) {
+        let git = |args: &[&str]| {
+            assert!(crate::util::git::git(root).isolated().args(args).succeeds());
+        };
+        git(&["init", "-q"]);
+        git(&["config", "core.excludesFile", ""]);
+        git(&[
+            "config",
+            "core.hooksPath",
+            root.join(".git/hooks").to_str().unwrap(),
+        ]);
     }
 
     #[test]
@@ -720,6 +762,54 @@ mod tests {
         assert!(move_path(&src, &alias).unwrap_err().contains("itself"));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn copying_a_folder_keeps_its_symlinks_as_links() {
+        let dir = tmp();
+        let src = dir.path().join("src");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("big.bin"), "x").unwrap();
+        std::fs::create_dir(&src).unwrap();
+        std::fs::write(src.join("a.rs"), "fn a() {}\n").unwrap();
+        std::os::unix::fs::symlink("..", src.join("loop")).unwrap();
+        std::os::unix::fs::symlink(&outside, src.join("data")).unwrap();
+        std::os::unix::fs::symlink("gone", src.join("dangling")).unwrap();
+        let copied = PathBuf::from(copy_path(&src, dir.path()).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(copied.join("a.rs")).unwrap(),
+            "fn a() {}\n"
+        );
+        for (name, target) in [
+            ("loop", PathBuf::from("..")),
+            ("data", outside),
+            ("dangling", "gone".into()),
+        ] {
+            let link = copied.join(name);
+            assert!(link.symlink_metadata().unwrap().is_symlink(), "{name}");
+            assert_eq!(std::fs::read_link(link).unwrap(), target);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_symlink_can_be_renamed_and_deleted() {
+        let dir = tmp();
+        let link = dir.path().join("broken");
+        std::os::unix::fs::symlink(dir.path().join("gone"), &link).unwrap();
+        let renamed = PathBuf::from(rename_path(&link, "still-broken").unwrap());
+        assert!(renamed.symlink_metadata().unwrap().is_symlink());
+        delete_path(&renamed).unwrap();
+        assert!(renamed.symlink_metadata().is_err());
+        let target = dir.path().join("kept");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("file"), "x").unwrap();
+        let alias = dir.path().join("alias");
+        std::os::unix::fs::symlink(&target, &alias).unwrap();
+        delete_path(&alias).unwrap();
+        assert!(target.join("file").exists());
+    }
+
     #[test]
     fn list_dir_sorts_numbered_names_naturally_with_folders_first() {
         let dir = tmp();
@@ -778,11 +868,7 @@ mod tests {
     fn list_dir_marks_ignored_with_git_semantics() {
         let dir = tmp();
         let dir = dir.path();
-        let init = Command::new("git").args(["init"]).current_dir(dir).output();
-        let Ok(init) = init else { return };
-        if !init.status.success() {
-            return;
-        }
+        init_repo(dir);
         std::fs::write(
             dir.join(".gitignore"),
             "*.zzlog\n!keep.zzlog\n/zz-dist\nzz-build/\nnested/*.zztmp\n",
@@ -805,6 +891,51 @@ mod tests {
         assert!(!is_ignored(dir, "zz-build"));
         assert!(is_ignored(&dir.join("nested"), "x.zztmp"));
         assert!(!is_ignored(&dir.join("nested"), "x.txt"));
+    }
+
+    #[test]
+    fn test_repo_ignores_global_excludes_and_hooks() {
+        let temp = tmp();
+        let ignore = temp.path().join("global-ignore");
+        let bad_hooks = temp.path().join("bad-hooks");
+        let global_config = temp.path().join("global-gitconfig");
+        std::fs::write(&ignore, "*.txt\n").unwrap();
+        std::fs::create_dir(&bad_hooks).unwrap();
+        let git_path = |p: &Path| p.to_string_lossy().replace('\\', "/");
+        std::fs::write(
+            &global_config,
+            format!(
+                "[core]\n\texcludesFile = {}\n\thooksPath = {}\n",
+                git_path(&ignore),
+                git_path(&bad_hooks),
+            ),
+        )
+        .unwrap();
+        let root = temp.path().join("repo");
+        std::fs::create_dir(&root).unwrap();
+        init_repo(&root);
+        std::fs::create_dir_all(root.join("nested")).unwrap();
+        std::fs::write(root.join("nested").join("x.txt"), "x\n").unwrap();
+
+        let output = crate::util::git::git(&root.join("nested"))
+            .env("GIT_CONFIG_GLOBAL", &global_config)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .default_pathspecs()
+            .args(["check-ignore", "--stdin", "-z"])
+            .input(b"x.txt\0".to_vec())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(CHECK_IGNORE_NONE_MATCHED));
+        assert!(output.stdout.is_empty());
+        assert_eq!(
+            crate::util::git::git(&root)
+                .env("GIT_CONFIG_GLOBAL", &global_config)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(["config", "core.hooksPath"])
+                .value()
+                .as_deref(),
+            Some(root.join(".git/hooks").to_str().unwrap())
+        );
     }
 
     #[test]

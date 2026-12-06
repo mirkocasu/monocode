@@ -1,5 +1,5 @@
 use super::*;
-use std::path::PathBuf;
+use std::process::Command;
 
 fn tmp() -> tempfile::TempDir {
     tempfile::tempdir().unwrap()
@@ -54,6 +54,14 @@ fn init_bare(dir: &Path) -> bool {
     git(dir, &["init", "--bare"])
 }
 
+fn git_stdout(dir: &Path, args: &[&str]) -> Option<String> {
+    crate::util::git::git(dir).args(args).value()
+}
+
+fn git_run(dir: &Path, args: &[&str]) -> Option<String> {
+    crate::util::git::git(dir).args(args).text()
+}
+
 fn index(dir: &Path) -> DiffIndex {
     diff_index(dir).unwrap()
 }
@@ -95,6 +103,49 @@ fn review_versions_invalidate_only_changed_file_sides() {
     assert_ne!(edited["staged:a.txt"], staged["staged:a.txt"]);
     assert_ne!(edited["unstaged:a.txt"], staged["unstaged:a.txt"]);
     assert_eq!(edited["unstaged:b.txt"], staged["unstaged:b.txt"]);
+}
+
+#[test]
+fn versions_come_from_the_changed_paths_not_the_whole_index() {
+    use super::review::{index_listing, MAX_LISTED_PATHS};
+    let dir = tmp();
+    let root = dir.path();
+    let tracked: Vec<(String, String)> = (0..30)
+        .map(|n| (format!("f{n}.txt"), format!("base {n}\n")))
+        .collect();
+    let files: Vec<(&str, &str)> = tracked
+        .iter()
+        .map(|(name, text)| (name.as_str(), text.as_str()))
+        .collect();
+    assert!(init_git_commit(root, &files));
+    std::fs::write(root.join("f3.txt"), "edit\n").unwrap();
+    std::fs::write(root.join("new[1].txt"), "new\n").unwrap();
+    let snapshot = diff_files(root).unwrap();
+    assert_eq!(snapshot.files.len(), 2);
+
+    let whole = {
+        let mut padded = snapshot.clone();
+        padded.files = (0..=MAX_LISTED_PATHS)
+            .map(|_| snapshot.files[0].clone())
+            .collect();
+        index_listing(root, &padded).unwrap()
+    };
+    assert_eq!(whole.len(), 1);
+    assert!(
+        whole[0].contains("f29.txt"),
+        "a crowded index is listed whole"
+    );
+
+    let listed = index_listing(root, &snapshot).unwrap();
+    let text = listed.concat();
+    assert!(text.contains("f3.txt"));
+    assert!(
+        !text.contains("f4.txt"),
+        "files that did not change are not listed: {text:?}"
+    );
+    let versions = file_diff_versions(root, &snapshot).unwrap();
+    assert!(versions.contains_key("unstaged:f3.txt"));
+    assert!(versions.contains_key("unstaged:new[1].txt"));
 }
 
 #[test]
@@ -885,53 +936,302 @@ fn pr_create_rejects_empty_title() {
     );
 }
 
-fn git_cmd_path(cmd: &Command) -> Vec<PathBuf> {
-    let path = cmd
-        .get_envs()
-        .find(|(key, _)| *key == std::ffi::OsStr::new("PATH"))
-        .and_then(|(_, value)| value)
-        .expect("git should get an explicit PATH");
-    std::env::split_paths(path).collect()
+fn statuses(files: &[ChangedFile]) -> Vec<(String, String)> {
+    files
+        .iter()
+        .map(|file| (file.relative.clone(), file.status.clone()))
+        .collect()
 }
 
 #[test]
-fn read_only_git_cmd_path_adds_fixed_dirs_to_inherited_path() {
-    let path = git_cmd_path(&git_cmd());
-    assert!(path.contains(&PathBuf::from("/opt/homebrew/bin")));
-    assert!(path.contains(&PathBuf::from("/usr/local/bin")));
-    if let Some(inherited) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&inherited) {
-            assert!(path.contains(&dir), "missing inherited {dir:?}");
+fn changes_review_and_commits_read_status_the_same_way() {
+    let dir = tmp();
+    let dir = dir.path();
+    assert!(init_git_commit(
+        dir,
+        &[("keep.txt", "one\n"), ("gone.txt", "bye\n")]
+    ));
+    std::fs::write(dir.join("keep.txt"), "two\n").unwrap();
+    std::fs::remove_file(dir.join("gone.txt")).unwrap();
+    std::fs::write(dir.join("new.txt"), "new\n").unwrap();
+    stage_file(dir, "new.txt").unwrap();
+    std::fs::write(dir.join("intent.txt"), "later\n").unwrap();
+    assert!(git(dir, &["add", "-N", "intent.txt"]));
+    let changes = statuses(&index(dir).files);
+    assert_eq!(
+        changes,
+        [
+            ("gone.txt".to_owned(), "deleted".to_owned()),
+            ("intent.txt".into(), "added".into()),
+            ("keep.txt".into(), "modified".into()),
+            ("new.txt".into(), "added".into()),
+        ]
+    );
+    assert_eq!(statuses(&review_index(dir, None).unwrap().files), changes);
+    stage_all(dir).unwrap();
+    commit(dir, "second", false).unwrap();
+    let head = git_stdout(dir, &["rev-parse", "HEAD"]).unwrap();
+    assert_eq!(statuses(&commit_files(dir, &head).unwrap()), changes);
+}
+
+#[test]
+fn listing_changes_costs_two_git_runs_and_sync_reads_each_base_once() {
+    let (repo, origin) = (tmp(), tmp());
+    let repo = repo.path();
+    assert!(init_git_commit(
+        repo,
+        &[("a.txt", "alpha\n"), ("b.txt", "beta\n")]
+    ));
+    with_origin(repo, origin.path());
+    std::fs::write(repo.join("a.txt"), "changed\n").unwrap();
+    std::fs::write(repo.join("b.txt"), "staged\n").unwrap();
+    stage_file(repo, "b.txt").unwrap();
+    std::fs::write(repo.join("c.txt"), "new\n").unwrap();
+
+    let before = crate::util::run::spawned();
+    let listed = diff_files(repo).unwrap();
+    assert_eq!(crate::util::run::spawned() - before, 2);
+    assert_eq!(listed.files.len(), 3);
+
+    let before = crate::util::run::spawned();
+    let index = index(repo);
+    let used = crate::util::run::spawned() - before;
+    assert!(used <= 8, "{used} git runs");
+    assert_eq!(index.files, listed.files);
+    assert_eq!(index.upstream.as_deref(), Some("origin/main"));
+}
+
+#[test]
+fn a_refresh_reads_the_upstream_again_only_when_refs_or_head_moved() {
+    let (repo, origin) = (tmp(), tmp());
+    let repo = repo.path();
+    assert!(init_git_commit(repo, &[("a.txt", "alpha\n")]));
+    with_origin(repo, origin.path());
+    let first = refresh_index(repo, None, false).unwrap();
+    assert_eq!(first.upstream.as_deref(), Some("origin/main"));
+    assert!(first.head_pushed);
+
+    std::fs::write(repo.join("a.txt"), "edited\n").unwrap();
+    let before = crate::util::run::spawned();
+    let edited = refresh_index(repo, Some(&first), false).unwrap();
+    assert_eq!(
+        crate::util::run::spawned() - before,
+        2,
+        "a worktree edit runs no remote, upstream or ahead/behind read"
+    );
+    assert_eq!(edited.files.len(), 1);
+    assert_eq!(
+        (edited.upstream.as_deref(), edited.head_pushed),
+        (Some("origin/main"), true),
+        "the last upstream reading is kept"
+    );
+
+    let before = crate::util::run::spawned();
+    let moved = refresh_index(repo, Some(&edited), true).unwrap();
+    assert!(
+        crate::util::run::spawned() - before > 2,
+        "a ref change reads them"
+    );
+    assert_eq!(moved.upstream.as_deref(), Some("origin/main"));
+
+    stage_file(repo, "a.txt").unwrap();
+    commit(repo, "second", false).unwrap();
+    let committed = refresh_index(repo, Some(&moved), false).unwrap();
+    assert_eq!(
+        (
+            committed.ahead,
+            committed.ahead_of_default,
+            committed.head_pushed
+        ),
+        (1, 1, false),
+        "a new HEAD reads where it stands, whatever the caller saw"
+    );
+    push(repo).unwrap();
+    let pushed = refresh_index(repo, Some(&committed), true).unwrap();
+    assert_eq!((pushed.ahead, pushed.head_pushed), (0, true));
+}
+
+#[test]
+fn discard_all_restores_every_tracked_file_in_one_git_run() {
+    let dir = tmp();
+    let dir = dir.path();
+    let names: Vec<String> = (0..20).map(|n| format!("f{n}.txt")).collect();
+    let files: Vec<(&str, &str)> = names.iter().map(|name| (name.as_str(), "base\n")).collect();
+    assert!(init_git_commit(dir, &files));
+    for name in &names {
+        std::fs::write(dir.join(name), "edited\n").unwrap();
+    }
+    std::fs::write(dir.join("untracked.txt"), "new\n").unwrap();
+    let before = crate::util::run::spawned();
+    discard_all(dir).unwrap();
+    let used = crate::util::run::spawned() - before;
+    assert!(used <= 2, "{used} git runs");
+    for name in &names {
+        assert_eq!(std::fs::read_to_string(dir.join(name)).unwrap(), "base\n");
+    }
+    assert!(!dir.join("untracked.txt").exists());
+    assert!(index(dir).files.is_empty());
+}
+
+#[test]
+fn discard_takes_file_names_literally() {
+    let dir = tmp();
+    let dir = dir.path();
+    let names = [
+        "app/[id]/page.tsx",
+        "app/i/page.tsx",
+        "app/d/page.tsx",
+        "notes?.md",
+        "notes1.md",
+        ":name",
+        "name",
+        "-x",
+    ];
+    std::fs::create_dir_all(dir.join("app/[id]")).unwrap();
+    std::fs::create_dir_all(dir.join("app/i")).unwrap();
+    std::fs::create_dir_all(dir.join("app/d")).unwrap();
+    let files: Vec<(&str, &str)> = names.iter().map(|name| (*name, "base\n")).collect();
+    assert!(init_git_commit(dir, &files));
+    for name in names {
+        std::fs::write(dir.join(name), "edited\n").unwrap();
+    }
+    for name in ["app/[id]/page.tsx", "notes?.md", ":name", "-x"] {
+        discard_file(dir, name).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join(name)).unwrap(), "base\n");
+    }
+    for name in ["app/i/page.tsx", "app/d/page.tsx", "notes1.md", "name"] {
+        assert_eq!(
+            std::fs::read_to_string(dir.join(name)).unwrap(),
+            "edited\n",
+            "{name} was not selected"
+        );
+    }
+}
+
+#[test]
+fn paths_keep_their_spaces_and_arrows() {
+    let dir = tmp();
+    let dir = dir.path();
+    let names = ["notes.md ", " lead.txt", "a => b.txt", "notes.md", "b.txt"];
+    let files: Vec<(&str, &str)> = names.iter().map(|name| (*name, "base\n")).collect();
+    assert!(init_git_commit(dir, &files));
+    for name in ["notes.md ", " lead.txt", "a => b.txt"] {
+        std::fs::write(dir.join(name), "edited\n").unwrap();
+    }
+    assert_eq!(
+        statuses(&index(dir).files),
+        [
+            (" lead.txt".to_owned(), "modified".to_owned()),
+            ("a => b.txt".into(), "modified".into()),
+            ("notes.md ".into(), "modified".into()),
+        ]
+    );
+    stage_file(dir, "a => b.txt").unwrap();
+    stage_file(dir, "notes.md ").unwrap();
+    let staged: Vec<String> = index(dir)
+        .files
+        .into_iter()
+        .filter(|file| file.staged)
+        .map(|file| file.relative)
+        .collect();
+    assert_eq!(staged, ["a => b.txt", "notes.md "]);
+    let diff = file_diff(dir, " lead.txt", false).unwrap();
+    assert_eq!(
+        (diff.original.as_ref(), diff.current.as_ref()),
+        ("base\n", "edited\n")
+    );
+}
+
+#[test]
+fn a_staged_rename_counts_as_the_deletion_and_addition_it_lists() {
+    let dir = tmp();
+    let dir = dir.path();
+    assert!(init_git_commit(dir, &[("old.txt", "one\ntwo\nthree\n")]));
+    assert!(git(dir, &["mv", "old.txt", "new.txt"]));
+    let listed: Vec<_> = index(dir)
+        .files
+        .into_iter()
+        .map(|file| (file.relative, file.status, file.additions, file.deletions))
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            ("new.txt".to_owned(), "added".to_owned(), 3, 0),
+            ("old.txt".into(), "deleted".into(), 0, 3),
+        ]
+    );
+    assert_eq!(
+        diff_stats(dir).unwrap(),
+        DiffStats {
+            files: 2,
+            additions: 3,
+            deletions: 3,
         }
-    }
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn untracked_line_counts_are_read_once_per_file_version() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tmp();
+    let dir = dir.path();
+    assert!(init_git(dir, "main"));
+    let notes = dir.join("notes.txt");
+    std::fs::write(&notes, "a\nb\n").unwrap();
+    assert_eq!(file(dir, "notes.txt").additions, 2);
+    std::fs::set_permissions(&notes, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let unread = file(dir, "notes.txt").additions;
+    std::fs::set_permissions(&notes, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(unread, 2, "counted without reading the file again");
+    std::fs::write(&notes, "a\nb\nc\n").unwrap();
+    assert_eq!(file(dir, "notes.txt").additions, 3);
 }
 
 #[test]
-fn local_git_never_resolves_login_shell_path() {
-    for action in ["status", "diff", "add", "restore", "cat-file"] {
-        let cmd = git_cmd_for_args_with_path(&[action], || {
-            panic!("local git must not resolve the login-shell PATH")
-        });
-        assert!(git_cmd_path(&cmd).contains(&PathBuf::from("/opt/homebrew/bin")));
-    }
+fn one_listing_reads_a_bounded_amount_of_untracked_text() {
+    let dir = tmp();
+    let (a, b) = (dir.path().join("a.txt"), dir.path().join("b.txt"));
+    std::fs::write(&a, "1234\n6789\n").unwrap();
+    std::fs::write(&b, "1234\n6789\n").unwrap();
+    let mut listing = LineCounter {
+        budget: 15,
+        files: 10,
+    };
+    assert_eq!(listing.count(&a), 2);
+    assert_eq!(listing.count(&b), 0, "past this listing's budget");
+    let mut next = LineCounter {
+        budget: 15,
+        files: 10,
+    };
+    assert_eq!(next.count(&b), 2);
+    let mut spent = LineCounter {
+        budget: 0,
+        files: 0,
+    };
+    assert_eq!(spent.count(&a), 2, "already counted");
 }
 
 #[test]
-fn git_actions_that_need_helpers_use_login_shell_path() {
-    for args in [
-        &["commit"][..],
-        &["push"],
-        &["pull"],
-        &["fetch"],
-        &["clone"],
-        &["--literal-pathspecs", "commit"],
-    ] {
-        let cmd = git_cmd_for_args_with_path(args, || "gui-git-path".into());
-        assert!(cmd.get_envs().any(|(key, value)| {
-            key == std::ffi::OsStr::new("PATH")
-                && value == Some(std::ffi::OsStr::new("gui-git-path"))
-        }));
+fn one_listing_opens_a_bounded_number_of_untracked_files() {
+    let dir = tmp();
+    let names: Vec<PathBuf> = (0..3)
+        .map(|n| dir.path().join(format!("{n}.txt")))
+        .collect();
+    for name in &names {
+        std::fs::write(name, "x\n").unwrap();
     }
+    let mut listing = LineCounter {
+        budget: u64::MAX,
+        files: 2,
+    };
+    let counted: Vec<i64> = names.iter().map(|name| listing.count(name)).collect();
+    assert_eq!(counted, [1, 1, 0], "past this listing's file budget");
+    let mut next = LineCounter {
+        budget: u64::MAX,
+        files: 2,
+    };
+    assert_eq!(next.count(&names[2]), 1);
 }
 
 #[test]
@@ -947,7 +1247,7 @@ fn file_diff_reads_each_side_and_flags_binary() {
     std::fs::write(dir.path().join("bin.dat"), [0u8, 1, 2]).unwrap();
     let unstaged = file_diff(dir.path(), "a.txt", false).unwrap();
     assert_eq!(
-        (unstaged.original.as_str(), unstaged.current.as_str()),
+        (unstaged.original.as_ref(), unstaged.current.as_ref()),
         ("one\ntwo\n", "one\nTWO\n")
     );
     assert_eq!(unstaged.status, "modified");
@@ -957,7 +1257,7 @@ fn file_diff_reads_each_side_and_flags_binary() {
     );
     let fresh = file_diff(dir.path(), "new.txt", false).unwrap();
     assert_eq!(
-        (fresh.status.as_str(), fresh.original.as_str()),
+        (fresh.status.as_str(), fresh.original.as_ref()),
         ("untracked", "")
     );
     assert!(file_diff(dir.path(), "bin.dat", false).unwrap().binary);
@@ -967,13 +1267,31 @@ fn file_diff_reads_each_side_and_flags_binary() {
     std::fs::write(dir.path().join("a.txt"), "one\nTWO\nthree\n").unwrap();
     let staged = file_diff(dir.path(), "a.txt", true).unwrap();
     assert_eq!(
-        (staged.original.as_str(), staged.current.as_str()),
+        (staged.original.as_ref(), staged.current.as_ref()),
         ("one\ntwo\n", "one\nTWO\n")
     );
     assert_eq!(
-        file_diff(dir.path(), "a.txt", false).unwrap().original,
+        file_diff(dir.path(), "a.txt", false)
+            .unwrap()
+            .original
+            .as_ref(),
         "one\nTWO\n"
     );
+}
+
+#[test]
+fn a_file_diff_keeps_its_wire_format() {
+    let wire = r#"{"path":"/r/a.txt","relative":"a.txt","status":"modified","original":"one\r\n","current":"","binary":false,"tooLarge":true}"#;
+    let diff: FileDiff = serde_json::from_str(wire).unwrap();
+    assert_eq!(
+        (
+            diff.original.as_ref(),
+            diff.current.as_ref(),
+            diff.too_large
+        ),
+        ("one\r\n", "", true)
+    );
+    assert_eq!(serde_json::to_string(&diff).unwrap(), wire);
 }
 
 #[test]
@@ -983,7 +1301,10 @@ fn stage_contents_stages_a_partial_file_only() {
     std::fs::write(dir.path().join("a.txt"), "ONE\nTWO\n").unwrap();
     stage_contents(dir.path(), "a.txt", b"ONE\ntwo\n").unwrap();
     assert_eq!(
-        file_diff(dir.path(), "a.txt", true).unwrap().current,
+        file_diff(dir.path(), "a.txt", true)
+            .unwrap()
+            .current
+            .as_ref(),
         "ONE\ntwo\n"
     );
     assert_eq!(
@@ -1021,14 +1342,148 @@ fn commit_files_and_diffs_include_the_root_commit() {
     );
     let diff = commit_file_diff(dir.path(), &head, "a.txt").unwrap();
     assert_eq!(
-        (diff.original.as_str(), diff.current.as_str()),
+        (diff.original.as_ref(), diff.current.as_ref()),
         ("one\n", "one\ntwo\n")
     );
     let first = commit_file_diff(dir.path(), &root, "a.txt").unwrap();
     assert_eq!(
-        (first.status.as_str(), first.original.as_str()),
+        (first.status.as_str(), first.original.as_ref()),
         ("added", "")
     );
     assert_eq!(commit_files(dir.path(), &root).unwrap().len(), 1);
     assert!(commit_files(dir.path(), "not-a-sha").is_err());
+}
+
+#[test]
+fn commit_files_in_a_nested_workspace_stay_inside_it() {
+    let dir = tmp();
+    let dir = dir.path();
+    std::fs::create_dir_all(dir.join("app/src")).unwrap();
+    assert!(init_git_commit(
+        dir,
+        &[("app/src/a.rs", "one\n"), ("other.rs", "x\n")]
+    ));
+    std::fs::write(dir.join("app/src/a.rs"), "one\ntwo\n").unwrap();
+    std::fs::write(dir.join("other.rs"), "y\n").unwrap();
+    assert!(git(dir, &["commit", "-am", "both"]));
+    let head = git_stdout(dir, &["rev-parse", "HEAD"]).unwrap();
+    let workspace = dir.join("app");
+    let files = commit_files(&workspace, &head).unwrap();
+    let listed: Vec<_> = files
+        .iter()
+        .map(|file| (file.relative.as_str(), file.path.clone()))
+        .collect();
+    assert_eq!(
+        listed,
+        [("src/a.rs", path_to_js(&workspace.join("src/a.rs")))]
+    );
+    let diff = commit_file_diff(&workspace, &head, "src/a.rs").unwrap();
+    assert_eq!(
+        (diff.original.as_ref(), diff.current.as_ref()),
+        ("one\n", "one\ntwo\n")
+    );
+}
+
+#[test]
+fn commit_file_status_comes_from_the_trees_not_from_emptiness() {
+    let dir = tmp();
+    let dir = dir.path();
+    assert!(init_git_commit(dir, &[("full.txt", "text\n")]));
+    std::fs::write(dir.join("__init__.py"), "").unwrap();
+    std::fs::write(dir.join("full.txt"), "").unwrap();
+    assert!(git(dir, &["add", "."]) && git(dir, &["commit", "-m", "empty"]));
+    let head = git_stdout(dir, &["rev-parse", "HEAD"]).unwrap();
+    assert_eq!(
+        commit_file_diff(dir, &head, "__init__.py").unwrap().status,
+        "added"
+    );
+    assert_eq!(
+        commit_file_diff(dir, &head, "full.txt").unwrap().status,
+        "modified"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_tracked_symlink_diffs_as_its_target_path() {
+    let dir = tmp();
+    let dir = dir.path();
+    assert!(init_git(dir, "main"));
+    std::fs::create_dir(dir.join("shared")).unwrap();
+    std::fs::write(dir.join("shared/config"), "contents\n").unwrap();
+    std::os::unix::fs::symlink("shared/config", dir.join("config")).unwrap();
+    std::os::unix::fs::symlink("shared", dir.join("folder")).unwrap();
+    assert!(git(dir, &["add", "."]) && git(dir, &["commit", "-m", "links"]));
+    let link = file_diff(dir, "config", false).unwrap();
+    assert_eq!(
+        (
+            link.original.as_ref(),
+            link.current.as_ref(),
+            link.status.as_str()
+        ),
+        ("shared/config", "shared/config", "modified")
+    );
+    let folder = file_diff(dir, "folder", false).unwrap();
+    assert_eq!(
+        (folder.current.as_ref(), folder.status.as_str()),
+        ("shared", "modified")
+    );
+    std::fs::remove_file(dir.join("config")).unwrap();
+    std::os::unix::fs::symlink("shared/other", dir.join("config")).unwrap();
+    assert_eq!(
+        file_diff(dir, "config", false).unwrap().current.as_ref(),
+        "shared/other"
+    );
+}
+
+#[test]
+fn a_file_past_the_diff_limit_is_not_read() {
+    let dir = tmp();
+    let dir = dir.path();
+    assert!(init_git_commit(dir, &[("a.txt", "one\n")]));
+    let limit = crate::util::limits::MAX_TEXT_FILE_BYTES as usize;
+    let large = vec![b'x'; 2 * limit];
+    std::fs::write(dir.join("big.log"), &large).unwrap();
+    let before = review::read();
+    let untracked = file_diff(dir, "big.log", false).unwrap();
+    assert!(untracked.too_large && !untracked.binary);
+    assert_eq!(untracked.status, "untracked");
+    assert!(review::read() - before <= 8000);
+    assert!(git(dir, &["add", "big.log"]));
+    let before = review::read();
+    let staged = file_diff(dir, "big.log", true).unwrap();
+    assert!(staged.too_large);
+    assert_eq!(staged.status, "added");
+    assert!(review::read() - before <= limit);
+    let mut binary = large;
+    binary[10] = 0;
+    std::fs::write(dir.join("big.log"), &binary).unwrap();
+    let unstaged = file_diff(dir, "big.log", false).unwrap();
+    assert!(unstaged.too_large && unstaged.binary);
+}
+
+#[test]
+fn commit_prompts_read_no_more_of_a_patch_than_they_keep() {
+    let dir = tmp();
+    let dir = dir.path();
+    assert!(init_git_commit(dir, &[("a.txt", "one\n")]));
+    let lock: String = (0..200_000).map(|i| format!("package-{i}\n")).collect();
+    std::fs::write(dir.join("lock.txt"), &lock).unwrap();
+    stage_file(dir, "lock.txt").unwrap();
+    let context = staged_context(dir).unwrap();
+    assert!(context.patch.len() <= text::bytes_for_units(text::PATCH_UNITS));
+    let prompt = commit_message_prompt(context.branch.as_deref(), &context.summary, &context.patch);
+    assert!(prompt.ends_with("\n\n[truncated]"));
+    assert!(prompt.contains("+package-0\n"));
+}
+
+#[test]
+fn a_diff_id_names_its_side_and_path() {
+    assert_eq!(diff_id(true, "src/a.rs"), "staged:src/a.rs");
+    assert_eq!(diff_id(false, "src/a.rs"), "unstaged:src/a.rs");
+    for (staged, relative) in [(true, "a:b.rs"), (false, "dir/staged:x")] {
+        let id = diff_id(staged, relative);
+        assert_eq!(parse_diff_id(&id), Some((staged, relative)));
+    }
+    assert_eq!(parse_diff_id("a.rs"), None);
 }

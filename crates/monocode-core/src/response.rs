@@ -1,6 +1,9 @@
-//! Response actions use the same prose and recap rules as transcriptActivity.ts,
-//! secondOpinion.ts and handoff.ts. Tool chrome and private reasoning aren't copied.
-use crate::{tool::ToolCall, transcript::Row};
+//! Response actions (copy, recap, second opinion, handoff) work from the prose
+//! of a turn. Tool chrome and private reasoning aren't copied.
+use crate::{
+    transcript::{tool_calls, Role, Row},
+    util::text::limit,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,38 +29,31 @@ pub struct Note {
     pub source_session: i64,
     pub source_cwd: String,
 }
-pub use crate::time::now_ms;
-pub fn local_clock(epoch_ms: u64) -> String {
-    #[cfg(unix)]
-    {
-        let time = (epoch_ms / 1000) as libc::time_t;
-        let mut local = std::mem::MaybeUninit::<libc::tm>::uninit();
-        // localtime_r writes the caller-owned buffer and doesn't share tm storage.
-        if !unsafe { libc::localtime_r(&time, local.as_mut_ptr()) }.is_null() {
-            let local = unsafe { local.assume_init() };
-            return format!("{:02}:{:02}", local.tm_hour, local.tm_min);
-        }
+const NOTE_ID_PREFIX: &str = "gpui-note-";
+
+impl Note {
+    /// The desktop id a note created here is stored under.
+    pub(crate) fn desktop_id(number: impl std::fmt::Display) -> String {
+        format!("{NOTE_ID_PREFIX}{number}")
     }
-    let minutes = epoch_ms / 60_000;
-    format!("{:02}:{:02}", (minutes / 60) % 24, minutes % 60)
-}
-pub fn limit(text: &str, count: usize) -> String {
-    if text.chars().count() <= count {
-        text.into()
-    } else {
-        format!(
-            "{}\n\n[truncated]",
-            text.chars()
-                .take(count.saturating_sub(13))
-                .collect::<String>()
-        )
+    /// The number this facade shows for a desktop note.
+    pub(crate) fn number_of(desktop_id: &str) -> u64 {
+        desktop_id
+            .strip_prefix(NOTE_ID_PREFIX)
+            .and_then(|number| number.parse().ok())
+            .unwrap_or_else(|| crate::store::desktop_session_handle(desktop_id) as u64)
+    }
+    /// Whether `number` names the desktop note, by either of its aliases.
+    pub(crate) fn names(desktop_id: &str, number: u64) -> bool {
+        desktop_id == Self::desktop_id(number)
+            || crate::store::desktop_session_handle(desktop_id) as u64 == number
     }
 }
 pub fn prose(rows: &[Row]) -> String {
     let mut messages: Vec<String> = Vec::new();
     let mut previous = false;
     for row in rows {
-        if row.role == "assistant" {
+        if row.role == Role::Assistant {
             if !previous || row.first {
                 messages.push(String::new());
             }
@@ -78,13 +74,13 @@ pub fn prose(rows: &[Row]) -> String {
 pub fn final_prose(rows: &[Row]) -> String {
     let start = rows
         .iter()
-        .rposition(|row| row.first && row.role == "assistant")
+        .rposition(|row| row.first && row.role == Role::Assistant)
         .unwrap_or(rows.len());
     prose(&rows[start..])
 }
 pub fn request(rows: &[Row]) -> String {
     rows.iter()
-        .take_while(|r| r.role == "user")
+        .take_while(|r| r.role == Role::User)
         .map(|r| r.text.as_str())
         .collect::<String>()
         .trim()
@@ -92,15 +88,10 @@ pub fn request(rows: &[Row]) -> String {
 }
 pub fn edited_files(rows: &[Row]) -> Vec<String> {
     let mut files = Vec::new();
-    for row in rows.iter().filter(|r| r.role == "tool") {
-        if let Ok(tool) = serde_json::from_str::<ToolCall>(&row.text) {
-            let (action, path) = tool.summary();
-            if matches!(action.as_str(), "Edit" | "Write")
-                && !path.is_empty()
-                && !files.contains(&path)
-            {
-                files.push(path);
-            }
+    for (_, tool) in tool_calls(rows) {
+        let (action, path) = tool.summary();
+        if action.is_edit() && !path.is_empty() && !files.contains(&path) {
+            files.push(path);
         }
     }
     files.truncate(40);
@@ -124,7 +115,7 @@ pub fn handoff(rows: &[Row]) -> String {
     let mut users = Vec::new();
     let mut user = String::new();
     for row in rows {
-        if row.role == "user" {
+        if row.role == Role::User {
             if row.first && !user.is_empty() {
                 users.push(std::mem::take(&mut user));
             }
@@ -136,7 +127,7 @@ pub fn handoff(rows: &[Row]) -> String {
     }
     let last = rows
         .iter()
-        .rposition(|r| r.role == "assistant" && r.first)
+        .rposition(|r| r.role == Role::Assistant && r.first)
         .unwrap_or(rows.len());
     let report = prose(&rows[last..]);
     let files = edited_files(rows);
@@ -246,71 +237,93 @@ mod tests {
     #[test]
     fn final_prose_keeps_the_whole_last_message_without_opening_commentary() {
         let mut transcript = crate::transcript::Transcript::default();
-        transcript.begin("mono-system");
+        transcript.begin(Role::MonoSystem);
         transcript.append("Run the scheduled check");
         assert_eq!(final_prose(&transcript.rows), "");
-        transcript.begin("assistant");
+        transcript.begin(Role::Assistant);
         transcript.append("I'll check for updates.");
-        transcript.begin("tool");
+        transcript.begin(Role::Tool);
         transcript.append("{}");
         let report = format!("**Results**\r\n\r\n{}", "A useful finding.\n".repeat(200));
-        transcript.begin("assistant");
+        transcript.begin(Role::Assistant);
         transcript.append(&report);
-        transcript.begin("mono-document");
+        transcript.begin(Role::MonoDocument);
         transcript.append("{}");
         assert_eq!(
             final_prose(&transcript.rows),
             report.replace("\r\n", "\n").trim()
         );
 
-        transcript.begin("assistant");
+        transcript.begin(Role::Assistant);
         transcript.append("`NOTHING_TO_REPORT`");
         assert!(
             crate::mono::habits::report(&final_prose(&transcript.rows)).is_none(),
             "a quiet final message must not post the opening commentary"
         );
-        transcript.begin("assistant");
+        transcript.begin(Role::Assistant);
         assert_eq!(final_prose(&transcript.rows), "");
+    }
+
+    #[test]
+    fn edits_saved_across_rows_are_listed() {
+        let mut edit = crate::tool::ToolCall::new("edit", "Edit");
+        edit.input = serde_json::json!({
+            "file_path": "/repo/src/lib.rs",
+            "old_string": "a\n".repeat(2000),
+            "new_string": "b",
+        })
+        .to_string();
+        let mut transcript = crate::transcript::Transcript::default();
+        transcript.begin(Role::Tool);
+        transcript.append(&serde_json::to_string(&edit).unwrap());
+        assert!(transcript.rows.len() > 1);
+        assert_eq!(edited_files(&transcript.rows), ["/repo/src/lib.rs"]);
     }
 
     #[test]
     fn copied_prose_and_transfer_recaps_keep_message_boundaries() {
         let rows = vec![
             Row {
-                role: "user".into(),
+                role: Role::User,
                 text: "Check the footer".into(),
                 first: true,
                 sent_at: None,
+                action: None,
             },
             Row {
-                role: "assistant".into(),
+                role: Role::Assistant,
                 text: "I’ll inspect ".into(),
                 first: true,
                 sent_at: None,
+                action: None,
             },
             Row {
-                role: "assistant".into(),
+                role: Role::Assistant,
                 text: "the footer.".into(),
                 first: false,
                 sent_at: None,
+                action: None,
             },
             Row {
-                role: "reasoning".into(),
+                role: Role::Reasoning,
                 text: "Private reasoning".into(),
                 first: true,
                 sent_at: None,
+                action: None,
             },
             Row {
-                role: "tool".into(),
+                role: Role::Tool,
                 text: "Tool output".into(),
                 first: true,
                 sent_at: None,
+                action: None,
             },
             Row {
-                role: "assistant".into(),
+                role: Role::Assistant,
                 text: "**The footer is ready.**\n\n```rust\nlet ready = true;\n```".into(),
                 first: true,
                 sent_at: None,
+                action: None,
             },
         ];
         assert_eq!(
@@ -325,5 +338,22 @@ mod tests {
         assert!(review.contains("## User request\nCheck the footer"));
         assert!(review.contains("## What Codex reported"));
         assert!(!review.contains("Tool output"));
+    }
+}
+
+#[cfg(test)]
+mod note_alias_tests {
+    use super::Note;
+
+    #[test]
+    fn a_note_is_named_by_its_facade_number_or_its_desktop_id() {
+        assert_eq!(Note::desktop_id(7), "gpui-note-7");
+        assert_eq!(Note::number_of("gpui-note-7"), 7);
+        let desktop = "note-1700000000000-00ff";
+        let number = Note::number_of(desktop);
+        assert_eq!(number, crate::store::desktop_session_handle(desktop) as u64);
+        assert!(Note::names(desktop, number));
+        assert!(Note::names("gpui-note-7", 7));
+        assert!(!Note::names("gpui-note-8", 7));
     }
 }

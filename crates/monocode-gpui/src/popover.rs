@@ -1,15 +1,16 @@
-// Anchored popovers and menus, ported from src/shared/ui/Popover.tsx, its
-// placement math in src/shared/lib/popover.ts, and the row/keyboard model of
-// src/features/files/ui/ExplorerMenu.tsx.
+// Anchored popovers and menus: placement against an anchor with viewport
+// flipping, and the row and keyboard model the menus share.
 use crate::theme::*;
+use crate::ui::AnchorSlot;
+use crate::ui::{icon, provider_icon};
 use gpui::{
-    AnyElement, AnyView, App, Bounds, BoxShadow, Context, Corners, DispatchPhase, Display, Element,
-    ElementId, Entity, EventEmitter, FocusHandle, Focusable, GlobalElementId, Hsla,
-    InspectorElementId, KeyBinding, LayoutId, MouseDownEvent, Pixels, Point,
-    Position as CssPosition, Role, SharedString, Style, Toggled, Window, actions, canvas, deferred,
-    div, point, prelude::*, px, rgb, rgba, size,
+    AnyElement, AnyView, App, Bounds, Context, Corners, DispatchPhase, Display, Element, ElementId,
+    Entity, EventEmitter, FocusHandle, Focusable, GlobalElementId, Hsla, InspectorElementId,
+    KeyBinding, LayoutId, MouseDownEvent, Pixels, Point, Position as CssPosition, Role,
+    SharedString, Style, Toggled, Window, actions, canvas, deferred, div, point, prelude::*, px,
+    rgb, size,
 };
-use std::{cell::Cell, rc::Rc, time::Instant};
+use std::{rc::Rc, time::Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Side {
@@ -198,49 +199,6 @@ pub(crate) fn place(
     }
 }
 
-/// Window bounds of a trigger, written while it is laid out so a popover can
-/// open against it. Put [`AnchorSlot::probe`] inside the trigger.
-#[derive(Clone, Default)]
-pub(crate) struct AnchorSlot(Rc<Cell<Option<Bounds<Pixels>>>>);
-impl AnchorSlot {
-    pub(crate) fn get(&self) -> Option<Bounds<Pixels>> {
-        self.0.get()
-    }
-    pub(crate) fn set(&self, bounds: Option<Bounds<Pixels>>) {
-        self.0.set(bounds)
-    }
-    pub(crate) fn probe(&self) -> impl IntoElement {
-        let slot = self.clone();
-        // Pinned to the corner: an absolute child left at its static
-        // position starts inside the trigger's padding, which would shift
-        // every popover by it.
-        canvas(move |bounds, _, _| slot.set(Some(bounds)), |_, _, _, _| {})
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-    }
-    /// A probe for sizes the next render lays out from: a change of size
-    /// asks for another frame, so nothing waits on unrelated input to catch up.
-    pub(crate) fn layout_probe(&self) -> impl IntoElement {
-        let slot = self.clone();
-        canvas(
-            move |bounds, window, _| {
-                let changed = slot.get().is_none_or(|old| old.size != bounds.size);
-                slot.set(Some(bounds));
-                if changed {
-                    window.refresh();
-                }
-            },
-            |_, _, _, _| {},
-        )
-        .absolute()
-        .top_0()
-        .left_0()
-        .size_full()
-    }
-}
-
 /// A trigger, or a bare point for context menus.
 #[derive(Clone)]
 pub(crate) enum Anchor {
@@ -275,22 +233,18 @@ impl Anchor {
 
 type Dismiss = Rc<dyn Fn(&mut Window, &mut App)>;
 
-// Popover.tsx / .popover-open: 170ms, cubic-bezier(.16, 1, .3, 1),
+// The entrance is 170ms on cubic-bezier(.16, 1, .3, 1),
 // fading and travelling 8px from the resolved anchor side. The whole card
 // moves together so content cannot slide inside its frame. Dismissal is immediate.
 const MENU_IN: f32 = 0.17;
 const MENU_TRAVEL: f32 = 8.;
 const SUBMENU_GAP: f32 = 4.;
-const RADIUS: f32 = 12.;
-// GlassBackdrop's backdrop-blur-xl.
-#[cfg(any(target_os = "macos", target_os = "windows"))]
-const BLUR: f32 = 24.;
 
 fn entrance(elapsed: f32, reduced: bool) -> f32 {
     if reduced {
         1.
     } else {
-        crate::reveal::bezier((elapsed / MENU_IN).clamp(0., 1.), 0.16, 1., 0.3, 1.)
+        crate::motion::bezier((elapsed / MENU_IN).clamp(0., 1.), 0.16, 1., 0.3, 1.)
     }
 }
 fn entrance_offset(side: Side, progress: f32) -> Point<Pixels> {
@@ -304,11 +258,9 @@ fn entrance_offset(side: Side, progress: f32) -> Point<Pixels> {
 }
 
 /// A menu, dropdown or flyout drawn above everything else in the window,
-/// placed against its anchor with viewport flipping (Popover.tsx's
-/// placement). The glass frame, 10% border and shadow follow the React
-/// component; the whole card fades and slides from the anchored edge.
-/// Pressing outside it (and outside its anchor)
-/// dismisses it, and that press reaches nothing else.
+/// placed against its anchor with viewport flipping. The whole card fades
+/// and slides from the anchored edge. Pressing outside it (and outside its
+/// anchor) dismisses it, and that press reaches nothing else.
 #[derive(IntoElement)]
 pub(crate) struct Popover {
     id: ElementId,
@@ -397,7 +349,6 @@ impl Popover {
         self.options.max_height = Some(height);
         self
     }
-    /// The content's own padding, the caller's `className="p-…"`.
     pub(crate) fn padding(mut self, padding: f32) -> Self {
         self.padding = padding;
         self
@@ -448,7 +399,7 @@ impl Popover {
         let radius = if self.modal_classic.is_some() {
             16.
         } else {
-            RADIUS
+            crate::ui::CARD_RADIUS
         };
         let border = if self.modal_classic.is_some() {
             crate::modal::BORDER
@@ -460,7 +411,7 @@ impl Popover {
             fill.a = 0.55;
             fill
         } else {
-            tint()
+            crate::ui::glass_tint()
         };
         let viewport = f32::from(viewport_height) - self.options.padding * 2.;
         let max_height = self
@@ -486,7 +437,7 @@ impl Popover {
             })
             .rounded(px(radius))
             .opacity(enter)
-            .shadow(shadow())
+            .shadow(crate::ui::card_shadow())
             .child(glass(tint, radius))
             .child(
                 div()
@@ -520,70 +471,17 @@ impl Popover {
         .with_priority(self.priority)
     }
 }
-fn tint() -> Hsla {
-    content(0.02)
-}
 // On macOS the renderer blurs what is already drawn behind this quad.
 // Light themes, and platforms without the blur, paint an opaque card.
 fn glass(tint: Hsla, radius: f32) -> impl IntoElement {
     canvas(
         |_, _, _| {},
-        move |bounds, _, window, _| paint_glass(bounds, Corners::all(px(radius)), tint, window),
+        move |bounds, _, window, _| {
+            crate::ui::paint_glass(bounds, Corners::all(px(radius)), tint, window)
+        },
     )
     .absolute()
     .size_full()
-}
-/// The popover surface: `tint` over a backdrop blur, or the opaque card.
-pub(crate) fn paint_glass(
-    bounds: Bounds<Pixels>,
-    corners: Corners<Pixels>,
-    tint: Hsla,
-    window: &mut Window,
-) {
-    let opaque = crate::theme::floating_fill();
-    let light = crate::theme::is_light();
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
-    let quad = if light {
-        gpui::fill(bounds, opaque)
-    } else {
-        gpui::fill(bounds, tint)
-            .border_color(gpui::backdrop_blur_marker(BLUR * window.scale_factor()))
-    };
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    let quad = {
-        let _ = (light, tint);
-        gpui::fill(bounds, opaque)
-    };
-    window.paint_quad(quad.corner_radii(corners));
-}
-/// A whole popover surface painted directly, for cards drawn inside a
-/// canvas such as chart readouts: shadow, glass (or the light theme's opaque
-/// card) and the 10% border, at the popover's radius.
-pub(crate) fn paint_surface(bounds: Bounds<Pixels>, window: &mut Window) {
-    let corners = Corners::all(px(RADIUS));
-    window.paint_drop_shadows(bounds, corners, &shadow());
-    paint_glass(bounds, corners, tint(), window);
-    window.paint_quad(
-        gpui::fill(bounds, gpui::transparent_black())
-            .corner_radii(corners)
-            .border_widths(px(1.))
-            .border_color(content(0.1)),
-    );
-}
-/// The default popover glass tint.
-pub(crate) fn glass_tint() -> Hsla {
-    tint()
-}
-/// The popover's two-layer drop shadow.
-pub(crate) fn shadow() -> Vec<BoxShadow> {
-    vec![
-        BoxShadow::new(px(0.), px(20.), rgba(0x0000001a).into())
-            .blur_radius(px(25.))
-            .spread_radius(px(-5.)),
-        BoxShadow::new(px(0.), px(8.), rgba(0x0000001a).into())
-            .blur_radius(px(10.))
-            .spread_radius(px(-6.)),
-    ]
 }
 
 struct Placed {
@@ -733,29 +631,29 @@ pub(crate) fn bind(cx: &mut App) {
     ]);
 }
 
-/// Which React menu a [`Menu`] draws like. Each has its own row metrics.
+/// Which kind of menu a [`Menu`] draws. Each has its own row metrics.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum MenuStyle {
-    /// ExplorerMenu: tab and session context menus, and every submenu.
+    /// Tab and session context menus, and every submenu.
     Explorer,
-    /// TabGroupMenu: the project context menu. Icons at 55%, hover only.
+    /// The project context menu. Icons at 55%, hover only.
     Group,
-    /// SidebarWorktreeSwitcher: the sidebar project header's menu.
+    /// The sidebar project header's menu.
     Switcher,
     /// The composer's plus menu: an icon, title and one-line hint per row.
     Composer,
-    /// AccessPicker: like Composer, with a medium title, wrapping hint and
-    /// the selected row filled instead of checked.
+    /// Like Composer, with a medium title, wrapping hint and the selected
+    /// row filled instead of checked.
     Access,
-    /// ModelPicker's main menu: a setting per row, its value on the right.
+    /// The model picker's main menu: a setting per row, its value on the right.
     Settings,
-    /// GitChangesPanel's branch and commit popovers: `text-[12px]` rows at
-    /// a 10% hover, disabled rows at 40%.
+    /// The Changes panel's branch and commit popovers: 12px rows at a 10%
+    /// hover, disabled rows at 40%.
     Git,
-    /// SessionFiltersMenu's 228px card and compact checkbox rows.
+    /// The session filters' 228px card and compact checkbox rows.
     Filter,
-    /// ModelPicker's recent models: 40px rows of harness icon, model name
-    /// over its harness, and a muted check on the current one.
+    /// The picker's recent models: 40px rows of harness icon, model name over
+    /// its harness, and a muted check on the current one.
     Recent,
 }
 impl MenuStyle {
@@ -902,7 +800,7 @@ pub(crate) enum MenuItem {
     Header(SharedString),
     Separator,
     Action(Box<MenuAction>),
-    /// A footnote paragraph, like AccessPicker's busy note.
+    /// A footnote paragraph, like the access picker's busy note.
     Note(SharedString),
 }
 impl From<MenuAction> for MenuItem {
@@ -922,11 +820,8 @@ pub(crate) struct MenuOpened(pub SharedString);
 const MENU_WIDTH: f32 = 228.;
 /// Content-sized menus never shrink below this.
 const MENU_MIN_WIDTH: f32 = 160.;
-// Tailwind v4 reds.
-const RED_300: u32 = 0xffa2a2;
-const RED_500: u32 = 0xfb2c36;
 
-/// ExplorerMenu and its siblings: takes focus on open, highlights under the
+/// A menu: takes focus on open, highlights under the
 /// pointer and with the arrow keys, and opens one level of submenu or flyout.
 /// Picking or dismissing returns focus to wherever it was before.
 pub(crate) struct Menu {
@@ -980,7 +875,7 @@ impl Menu {
         let focus = cx.focus_handle();
         let active = items
             .iter()
-            .position(|item| matches!(item, MenuItem::Action(_)));
+            .position(|item| matches!(item, MenuItem::Action(action) if !action.disabled));
         Self {
             label: label.into(),
             rows: items.iter().map(|_| AnchorSlot::default()).collect(),
@@ -1094,6 +989,12 @@ impl Menu {
             cx.notify();
         }
     }
+    /// Whether picking `id` leaves the menu open, as checkbox rows do.
+    pub(crate) fn keeps_open(&self, id: &str) -> bool {
+        self.items.iter().any(|item| {
+            matches!(item, MenuItem::Action(action) if action.id.as_ref() == id && action.keep_open)
+        })
+    }
     pub(crate) fn toggle_state(&self, id: &str) -> Option<bool> {
         self.items.iter().find_map(|item| match item {
             MenuItem::Action(action) if action.id.as_ref() == id && action.switch => {
@@ -1173,17 +1074,25 @@ impl Menu {
         }
     }
     fn step(&mut self, direction: isize, cx: &mut Context<Self>) {
-        let count = self.submenu_items().len();
-        if count > 0 {
-            let next = match self.sub_active {
-                None if direction > 0 => 0,
-                None => count - 1,
-                Some(at) => (at as isize + direction).rem_euclid(count as isize) as usize,
-            };
-            self.sub_active = Some(next);
+        let sub = self.submenu_items();
+        if !sub.is_empty() {
+            let enabled: Vec<_> = (0..sub.len()).filter(|ix| !sub[*ix].disabled).collect();
+            let next = match self
+                .sub_active
+                .and_then(|at| enabled.iter().position(|ix| *ix == at))
+            {
+                None if direction > 0 => enabled.first(),
+                None => enabled.last(),
+                Some(at) => enabled
+                    .get((at as isize + direction).rem_euclid(enabled.len() as isize) as usize),
+            }
+            .copied();
+            if next.is_some() {
+                self.sub_active = next;
+            }
         } else {
             let ids: Vec<_> = (0..self.items.len())
-                .filter(|ix| self.action(*ix).is_some())
+                .filter(|ix| self.action(*ix).is_some_and(|a| !a.disabled))
                 .collect();
             if ids.is_empty() {
                 return;
@@ -1206,7 +1115,7 @@ impl Menu {
         in_submenu: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let red: Hsla = rgb(RED_300).into();
+        let red: Hsla = rgb(crate::ui::DANGER_TEXT).into();
         let rich = matches!(style, MenuStyle::Composer | MenuStyle::Access);
         // The plus menu dims a disabled row whole; the others grey its ink.
         let dim = action.disabled && (rich || style == MenuStyle::Git);
@@ -1223,7 +1132,7 @@ impl Menu {
             || (style == MenuStyle::Switcher && open);
         let fill = match style {
             MenuStyle::Switcher => content(0.08),
-            _ if action.danger => rgb(RED_500).into(),
+            _ if action.danger => rgb(crate::ui::DANGER).into(),
             _ => content(0.1),
         };
         let fill = if action.danger && style != MenuStyle::Switcher {
@@ -1233,7 +1142,7 @@ impl Menu {
         };
         let hover = match style {
             _ if action.danger => {
-                let mut c: Hsla = rgb(RED_500).into();
+                let mut c: Hsla = rgb(crate::ui::DANGER).into();
                 c.a = 0.15;
                 c
             }
@@ -1790,11 +1699,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn entrance_uses_react_timing_and_the_resolved_side() {
+    fn entrance_follows_the_menu_timing_and_the_resolved_side() {
         assert_eq!(entrance(0., false), 0.);
         assert_eq!(entrance(MENU_IN, false), 1.);
         assert_eq!(entrance(0., true), 1.);
-        // CSS cubic-bezier(.16, 1, .3, 1) is already about 97% done halfway.
+        // cubic-bezier(.16, 1, .3, 1) is already about 97% done halfway.
         assert!((entrance(MENU_IN / 2., false) - 0.972).abs() < 0.002);
         for (side, from) in [
             (Side::Bottom, point(px(0.), px(-8.))),
@@ -1805,6 +1714,62 @@ mod tests {
             assert_eq!(entrance_offset(side, 0.), from);
             assert_eq!(entrance_offset(side, 1.), Point::default());
         }
+    }
+
+    #[gpui::test]
+    fn keyboard_steps_skip_disabled_menu_rows(cx: &mut gpui::TestAppContext) {
+        let action = |id: &'static str, disabled: bool| {
+            MenuItem::Action(Box::new(MenuAction::new(id, id).disabled(disabled)))
+        };
+        let menu = cx.update(|cx| {
+            cx.new(|cx| {
+                Menu::embedded(
+                    "Test",
+                    vec![
+                        action("off", true),
+                        action("a", false),
+                        action("dead", true),
+                        action("b", false),
+                    ],
+                    cx,
+                )
+            })
+        });
+        let active = |cx: &mut gpui::TestAppContext| menu.read_with(cx, |menu, _| menu.active);
+        assert_eq!(active(cx), Some(1), "the first row that can be picked");
+        for expected in [3, 1, 3] {
+            menu.update(cx, |menu, cx| menu.step(1, cx));
+            assert_eq!(active(cx), Some(expected));
+        }
+        menu.update(cx, |menu, cx| menu.step(-1, cx));
+        assert_eq!(active(cx), Some(1));
+
+        let submenu = cx.update(|cx| {
+            cx.new(|cx| {
+                let mut menu = Menu::embedded(
+                    "Test",
+                    vec![MenuItem::Action(Box::new(
+                        MenuAction::new("parent", "Parent").submenu(vec![
+                            MenuAction::new("x", "x").disabled(true),
+                            MenuAction::new("y", "y"),
+                            MenuAction::new("z", "z").disabled(true),
+                            MenuAction::new("w", "w"),
+                        ]),
+                    ))],
+                    cx,
+                );
+                menu.submenu = Some(0);
+                menu
+            })
+        });
+        let sub_active =
+            |cx: &mut gpui::TestAppContext| submenu.read_with(cx, |menu, _| menu.sub_active);
+        for expected in [1, 3, 1] {
+            submenu.update(cx, |menu, cx| menu.step(1, cx));
+            assert_eq!(sub_active(cx), Some(expected));
+        }
+        submenu.update(cx, |menu, cx| menu.step(-1, cx));
+        assert_eq!(sub_active(cx), Some(3));
     }
 
     struct MotionHost {
@@ -1843,6 +1808,119 @@ mod tests {
                     .render_at(1., window.viewport_size()),
             )
         }
+    }
+
+    /// Lays a bar out at the width its probe measured.
+    struct ProbedHost {
+        slot: AnchorSlot,
+        laid_out: Option<Pixels>,
+    }
+    impl Render for ProbedHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.laid_out = self.slot.get().map(|bounds| bounds.size.width);
+            div()
+                .relative()
+                .size_full()
+                .child(self.slot.layout_probe())
+                .child(div().h(px(10.)).w(self.laid_out.unwrap_or_default()))
+        }
+    }
+
+    #[gpui::test]
+    fn a_layout_probe_lays_its_view_out_again_at_a_new_size(cx: &mut gpui::TestAppContext) {
+        let window = cx.update(|cx| {
+            cx.open_window(
+                gpui::WindowOptions {
+                    window_bounds: Some(gpui::WindowBounds::Windowed(Bounds::new(
+                        point(px(0.), px(0.)),
+                        size(px(400.), px(300.)),
+                    ))),
+                    ..Default::default()
+                },
+                |_, cx| {
+                    cx.new(|_| ProbedHost {
+                        slot: AnchorSlot::default(),
+                        laid_out: None,
+                    })
+                },
+            )
+            .unwrap()
+        });
+        let next_frame = |cx: &mut gpui::TestAppContext| {
+            let ran = cx
+                .update_window(window.into(), |_, window, cx| {
+                    window.simulate_next_frame(cx)
+                })
+                .unwrap();
+            cx.run_until_parked();
+            ran
+        };
+        let laid_out =
+            |cx: &mut gpui::TestAppContext| window.read_with(cx, |host, _| host.laid_out).unwrap();
+        cx.run_until_parked();
+        next_frame(cx);
+        assert_eq!(laid_out(cx), Some(px(400.)));
+        cx.simulate_window_resize(window.into(), size(px(250.), px(300.)));
+        cx.run_until_parked();
+        next_frame(cx);
+        assert_eq!(
+            laid_out(cx),
+            Some(px(250.)),
+            "the frame after a resize lays out at the measured size"
+        );
+        assert_eq!(next_frame(cx), 0, "an unchanged size asks for no frame");
+    }
+
+    /// Shows a probing view behind a cache, as Shell shows a conversation.
+    struct CachedProbe(Entity<ProbedHost>);
+    impl Render for CachedProbe {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(
+                self.0
+                    .clone()
+                    .cached(gpui::StyleRefinement::default().size_full()),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn a_layout_probe_lays_a_cached_view_out_again_at_a_new_size(cx: &mut gpui::TestAppContext) {
+        let window = cx.update(|cx| {
+            cx.open_window(
+                gpui::WindowOptions {
+                    window_bounds: Some(gpui::WindowBounds::Windowed(Bounds::new(
+                        point(px(0.), px(0.)),
+                        size(px(400.), px(300.)),
+                    ))),
+                    ..Default::default()
+                },
+                |_, cx| {
+                    let probed = cx.new(|_| ProbedHost {
+                        slot: AnchorSlot::default(),
+                        laid_out: None,
+                    });
+                    cx.new(|_| CachedProbe(probed))
+                },
+            )
+            .unwrap()
+        });
+        let probed = window.read_with(cx, |host, _| host.0.clone()).unwrap();
+        let settle = |cx: &mut gpui::TestAppContext| {
+            cx.run_until_parked();
+            cx.update_window(window.into(), |_, window, cx| {
+                window.simulate_next_frame(cx)
+            })
+            .unwrap();
+            cx.run_until_parked();
+            probed.read_with(cx, |host, _| host.laid_out)
+        };
+        assert_eq!(settle(cx), Some(px(400.)));
+        cx.simulate_window_resize(window.into(), size(px(250.), px(300.)));
+        assert_eq!(
+            settle(cx),
+            Some(px(250.)),
+            "the cached view holding the probe renders again, not only the window root"
+        );
     }
 
     #[gpui::test]

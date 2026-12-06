@@ -1,66 +1,31 @@
 //! The project menu's Theme colors dialog: Appearance's color settings, kept
 //! for one project and shown live while it is open.
+use crate::ui::AnchorSlot;
+use crate::ui::icon_button;
 use crate::{
-    popover::AnchorSlot,
     project_settings::{Event, button},
-    settings::{ACCENTS, PALETTES, swatch},
+    settings::{ACCENTS, PALETTES, SliderKind, preset_tint, slider, swatch},
     theme::*,
 };
 use gpui::{
     AnyElement, App, Context, EventEmitter, FocusHandle, Focusable, MouseButton, MouseDownEvent,
-    MouseMoveEvent, Role, Window, div, prelude::*, px, rgb,
+    Role, Window, div, prelude::*, px, rgb,
 };
 use monocode_core::project_appearance::{ProjectAppearance, ProjectTheme};
 
-#[derive(Clone, Copy, PartialEq)]
-enum Slider {
-    Hue,
-    Saturation,
-    DarkLightness,
+const SLIDERS: [(SliderKind, &str); 3] = [
+    (SliderKind::Hue, "project-theme-hue"),
+    (SliderKind::Saturation, "project-theme-saturation"),
+    (SliderKind::DarkLightness, "project-theme-dark-lightness"),
+];
+/// The values `SLIDERS` set, in their order.
+fn channels(theme: &ProjectTheme) -> [u32; 3] {
+    [theme.hue, theme.saturation, theme.dark_lightness]
 }
-impl Slider {
-    const ALL: [Self; 3] = [Self::Hue, Self::Saturation, Self::DarkLightness];
-    fn label(self) -> &'static str {
-        match self {
-            Self::Hue => "Hue",
-            Self::Saturation => "Saturation",
-            Self::DarkLightness => "Dark-mode lightness",
-        }
-    }
-    fn id(self) -> &'static str {
-        match self {
-            Self::Hue => "project-theme-hue",
-            Self::Saturation => "project-theme-saturation",
-            Self::DarkLightness => "project-theme-dark-lightness",
-        }
-    }
-    fn max(self) -> u32 {
-        match self {
-            Self::Hue => 360,
-            Self::Saturation => 100,
-            Self::DarkLightness => 30,
-        }
-    }
-    fn get(self, theme: &ProjectTheme) -> u32 {
-        match self {
-            Self::Hue => theme.hue,
-            Self::Saturation => theme.saturation,
-            Self::DarkLightness => theme.dark_lightness,
-        }
-    }
-    fn set(self, theme: &mut ProjectTheme, value: u32) {
-        match self {
-            Self::Hue => theme.hue = value,
-            Self::Saturation => theme.saturation = value,
-            Self::DarkLightness => theme.dark_lightness = value,
-        }
-    }
-    fn display(self, value: u32) -> String {
-        match self {
-            Self::Hue => format!("{value}°"),
-            _ => format!("{value}%"),
-        }
-    }
+fn set_channel(theme: &mut ProjectTheme, ix: usize, value: u32) {
+    let mut channels = channels(theme);
+    channels[ix] = value;
+    [theme.hue, theme.saturation, theme.dark_lightness] = channels;
 }
 
 pub(crate) struct ThemeDialog {
@@ -68,10 +33,10 @@ pub(crate) struct ThemeDialog {
     appearance: ProjectAppearance,
     /// The app-wide colors, where a project without its own starts.
     app: ProjectTheme,
-    light: bool,
     focus: FocusHandle,
     sliders: [FocusHandle; 3],
-    dragging: Option<Slider>,
+    /// The held slider, by its place in `SLIDERS`.
+    dragging: Option<usize>,
     tracks: [AnchorSlot; 3],
     bounds: AnchorSlot,
 }
@@ -86,14 +51,12 @@ impl ThemeDialog {
         project: String,
         appearance: ProjectAppearance,
         app: ProjectTheme,
-        light: bool,
         cx: &mut Context<Self>,
     ) -> Self {
         Self {
             project,
             appearance,
             app,
-            light,
             focus: cx.focus_handle(),
             sliders: [cx.focus_handle(), cx.focus_handle(), cx.focus_handle()],
             dragging: None,
@@ -145,7 +108,7 @@ impl ThemeDialog {
             .border_color(content(0.07))
     }
     fn palettes(&self, theme: &ProjectTheme, cx: &mut Context<Self>) -> AnyElement {
-        let light = self.light;
+        let light = is_light();
         div()
             .debug_selector(|| "project-theme-palettes".into())
             .flex_shrink_0()
@@ -195,16 +158,12 @@ impl ThemeDialog {
                                     ))
                                     .child(label)
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        // As Appearance's preset picker: the preset's
-                                        // dark surface sets the window tint too.
-                                        let surface: gpui::Hsla =
-                                            rgb(crate::settings::palette(id, false).surface).into();
+                                        let (hue, saturation, lightness) = preset_tint(id);
                                         this.change(cx, |theme| {
                                             theme.workspace_theme = id.into();
-                                            theme.hue = (surface.h * 360.).round() as u32;
-                                            theme.saturation = (surface.s * 100.).round() as u32;
-                                            theme.dark_lightness =
-                                                ((surface.l * 100.).round() as u32).min(30);
+                                            theme.hue = hue;
+                                            theme.saturation = saturation;
+                                            theme.dark_lightness = lightness;
                                         });
                                     }))
                             }),
@@ -213,10 +172,7 @@ impl ThemeDialog {
             .into_any_element()
     }
     fn accents(&self, theme: &ProjectTheme, cx: &mut Context<Self>) -> AnyElement {
-        let current = theme
-            .accent_color
-            .as_deref()
-            .and_then(|hex| u32::from_str_radix(hex.trim_start_matches('#'), 16).ok());
+        let current = theme.accent_color.as_deref().and_then(parse_hex);
         let choices = std::iter::once((None, "Default"))
             .chain(ACCENTS.iter().map(|&(c, label)| (Some(c), label)));
         Self::section()
@@ -271,29 +227,30 @@ impl ThemeDialog {
             )
             .into_any_element()
     }
-    fn slide(&mut self, slider: Slider, x: gpui::Pixels, cx: &mut Context<Self>) {
-        let ix = Slider::ALL.iter().position(|s| *s == slider).unwrap_or(0);
+    fn slide(&mut self, ix: usize, x: gpui::Pixels, cx: &mut Context<Self>) {
         let Some(bounds) = self.tracks[ix].get() else {
             return;
         };
-        let travel = (bounds.size.width.as_f32() - 12.).max(1.);
-        let fraction = ((x - bounds.left()).as_f32() - 6.).clamp(0., travel) / travel;
-        let value = (slider.max() as f32 * fraction).round() as u32;
-        self.change(cx, |theme| slider.set(theme, value));
+        let value = SLIDERS[ix].0.value_at(bounds, x);
+        self.change(cx, |theme| set_channel(theme, ix, value));
     }
-    fn slider(&self, slider: Slider, theme: &ProjectTheme, cx: &mut Context<Self>) -> AnyElement {
-        let ix = Slider::ALL.iter().position(|s| *s == slider).unwrap_or(0);
-        let value = slider.get(theme);
-        let disabled = slider == Slider::DarkLightness && self.light;
-        let fraction = value as f32 / slider.max() as f32;
-        let track = self.tracks[ix].clone();
+    fn drag(&mut self, x: Option<gpui::Pixels>, cx: &mut Context<Self>) {
+        match (self.dragging, x) {
+            (Some(ix), Some(x)) => self.slide(ix, x, cx),
+            _ => self.dragging = None,
+        }
+    }
+    fn slider(&self, ix: usize, theme: &ProjectTheme, cx: &mut Context<Self>) -> AnyElement {
+        let (kind, id) = SLIDERS[ix];
+        let value = channels(theme)[ix];
+        let disabled = kind == SliderKind::DarkLightness && is_light();
         div()
             .flex_shrink_0()
             .flex()
             .items_center()
             .justify_between()
             .gap_4()
-            .child(Self::heading(slider.label()))
+            .child(Self::heading(kind.label()))
             .child(
                 div()
                     .w(px(224.))
@@ -303,63 +260,34 @@ impl ThemeDialog {
                     .gap_3()
                     .when(disabled, |d| d.opacity(0.4))
                     .child(
-                        div()
-                            .id(slider.id())
-                            .debug_selector(move || slider.id().into())
+                        slider::track(&self.tracks[ix], kind.fraction(value))
+                            .id(id)
+                            .debug_selector(move || id.into())
                             .role(Role::Slider)
-                            .aria_label(slider.label())
-                            .aria_value(slider.display(value))
+                            .aria_label(kind.label())
+                            .aria_value(kind.display(value))
                             .track_focus(&self.sliders[ix])
                             .tab_index(0)
-                            .relative()
                             .w(px(172.))
-                            .h(px(12.))
                             .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .child(track.probe())
-                            .child(div().w_full().h(px(4.)).rounded_full().bg(content(0.15)))
-                            .child(
-                                div()
-                                    .absolute()
-                                    .top_0()
-                                    .left(px(fraction * 160.))
-                                    .size(px(12.))
-                                    .rounded_full()
-                                    .bg(content(1.)),
-                            )
                             .when(!disabled, |d| {
                                 d.on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                                         window.focus(&this.sliders[ix], cx);
-                                        this.dragging = Some(slider);
-                                        this.slide(slider, event.position.x, cx);
+                                        this.dragging = Some(ix);
+                                        this.slide(ix, event.position.x, cx);
                                         cx.stop_propagation();
                                     }),
                                 )
-                                .on_mouse_move(cx.listener(
-                                    move |this, event: &MouseMoveEvent, _, cx| {
-                                        if this.dragging == Some(slider)
-                                            && event.pressed_button == Some(MouseButton::Left)
-                                        {
-                                            this.slide(slider, event.position.x, cx);
-                                        }
-                                    },
-                                ))
                                 .on_key_down(cx.listener(
                                     move |this, event: &gpui::KeyDownEvent, _, cx| {
-                                        let old = slider.get(&this.shown());
-                                        let next = match event.keystroke.key.as_str() {
-                                            "left" | "down" => old.saturating_sub(1),
-                                            "right" | "up" => old + 1,
-                                            "home" => 0,
-                                            "end" => slider.max(),
-                                            _ => return,
+                                        let old = channels(&this.shown())[ix];
+                                        let Some(next) = kind.step(old, &event.keystroke.key)
+                                        else {
+                                            return;
                                         };
-                                        this.change(cx, |theme| {
-                                            slider.set(theme, next.min(slider.max()))
-                                        });
+                                        this.change(cx, |theme| set_channel(theme, ix, next));
                                         cx.stop_propagation();
                                     },
                                 ))
@@ -371,8 +299,8 @@ impl ThemeDialog {
                             .text_right()
                             .text_size(px(12.))
                             .line_height(px(18.))
-                            .font_features(crate::right_panel::tabular())
-                            .child(slider.display(value)),
+                            .font_features(crate::ui::tabular())
+                            .child(kind.display(value)),
                     ),
             )
             .into_any_element()
@@ -403,10 +331,7 @@ impl Render for ThemeDialog {
                     cx.stop_propagation();
                 }
             }))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _, _, _| this.dragging = None),
-            )
+            .child(slider::drag_watch(cx.weak_entity(), Self::drag))
             .child(
                 div()
                     .flex_shrink_0()
@@ -464,7 +389,7 @@ impl Render for ThemeDialog {
                     .child(
                         Self::section()
                             .gap_3()
-                            .children(Slider::ALL.map(|slider| self.slider(slider, &theme, cx))),
+                            .children((0..SLIDERS.len()).map(|ix| self.slider(ix, &theme, cx))),
                     )
                     .child(
                         Self::section()
@@ -489,5 +414,67 @@ impl Render for ThemeDialog {
                             ),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext, point};
+
+    fn open(cx: &mut TestAppContext) -> (Entity<ThemeDialog>, &mut VisualTestContext) {
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            ThemeDialog::new(
+                "/work/monocode".into(),
+                ProjectAppearance::default(),
+                ProjectTheme::default(),
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        (view, cx)
+    }
+
+    #[gpui::test]
+    fn a_held_thumb_follows_the_pointer_off_its_track(cx: &mut TestAppContext) {
+        let (view, cx) = open(cx);
+        let hue = |cx: &mut VisualTestContext| view.read_with(cx, |d, _| d.shown().hue);
+        let track = cx.debug_bounds("project-theme-hue").unwrap();
+        cx.simulate_mouse_down(track.center(), MouseButton::Left, Modifiers::none());
+        assert_eq!(hue(cx), 180);
+        let below = point(track.right() + px(40.), track.bottom() + px(30.));
+        cx.simulate_mouse_move(below, MouseButton::Left, Modifiers::none());
+        assert_eq!(hue(cx), 360);
+        cx.simulate_mouse_up(below, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(track.center(), None, Modifiers::none());
+        assert_eq!(hue(cx), 360, "a released thumb stays put");
+    }
+
+    #[gpui::test]
+    fn dark_lightness_follows_the_theme_on_screen(cx: &mut TestAppContext) {
+        let light = crate::settings::Preferences::from(monocode_core::prefs_schema::Preferences {
+            theme: "light".into(),
+            ..Default::default()
+        });
+        crate::theme::configure(&light.theme_input(), false);
+        let (view, cx) = open(cx);
+        let lightness =
+            |cx: &mut VisualTestContext| view.read_with(cx, |d, _| d.shown().dark_lightness);
+        let track = cx.debug_bounds("project-theme-dark-lightness").unwrap();
+        let end = point(track.right() - px(1.), track.center().y);
+        cx.simulate_click(end, Modifiers::none());
+        assert_eq!(
+            lightness(cx),
+            9,
+            "light mode leaves dark-mode lightness alone"
+        );
+        crate::theme::configure(
+            &crate::settings::Preferences::default().theme_input(),
+            false,
+        );
+        view.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        cx.simulate_click(end, Modifiers::none());
+        assert_eq!(lightness(cx), 30);
     }
 }

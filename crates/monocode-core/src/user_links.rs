@@ -1,4 +1,4 @@
-//! The first web link in a user message, following sessions/model/linkPreview.ts.
+//! The first web link in a user message.
 use std::{ops::Range, sync::LazyLock};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -19,7 +19,7 @@ pub struct GithubWorkItemLink {
     pub number: u64,
 }
 
-/// parseUserMessageLink: the link, and the bytes of `text` it replaces.
+/// The link, and the bytes of `text` it replaces.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UserMessageLink {
     pub link: UserLink,
@@ -37,6 +37,38 @@ pub fn parse_user_message_link(text: &str) -> Option<UserMessageLink> {
         link,
         range: found.start()..found.start() + value.len(),
     })
+}
+
+/// The first link of a message stored as `chunks`, and the chunk that holds
+/// it. A link that crosses a chunk boundary moves to the start of its own
+/// chunk, so it is found whole; the chunks still join to the same text.
+pub fn link_in_chunks(chunks: &mut Vec<String>) -> Option<(usize, UserMessageLink)> {
+    let mut found = parse_user_message_link(&chunks.concat())?;
+    let (mut chunk, mut start) = (0, 0);
+    while start + chunks[chunk].len() <= found.range.start {
+        start += chunks[chunk].len();
+        chunk += 1;
+    }
+    let mut covered = start + chunks[chunk].len();
+    if found.range.end > covered {
+        let offset = found.range.start - start;
+        let mut link = chunks[chunk].split_off(offset);
+        let mut next = chunk + 1;
+        while covered < found.range.end {
+            covered += chunks[next].len();
+            link.push_str(&chunks[next]);
+            next += 1;
+        }
+        chunks.splice(chunk + 1..next, [link]);
+        if chunks[chunk].is_empty() {
+            chunks.remove(chunk);
+        } else {
+            chunk += 1;
+        }
+        start = found.range.start;
+    }
+    found.range = found.range.start - start..found.range.end - start;
+    Some((chunk, found))
 }
 
 fn parse_http_url(value: &str) -> Option<UserLink> {
@@ -75,28 +107,35 @@ fn github_work_item(url: &url::Url, display_host: &str) -> Option<GithubWorkItem
     if display_host != "github.com" {
         return None;
     }
-    let parts: Vec<&str> = url.path().split('/').filter(|p| !p.is_empty()).collect();
-    if parts.len() < 4 {
-        return None;
-    }
-    let kind = match parts[2].to_ascii_lowercase().as_str() {
+    github_work_item_path(url.path().trim_start_matches('/'))
+}
+
+/// The one rule for a GitHub issue or pull request path, `owner/repo/pull/12`,
+/// wherever a link names one: a number without leading zeros that JavaScript
+/// can hold, ending at a word boundary, in a repository GitHub could name.
+pub(crate) fn github_work_item_path(path: &str) -> Option<GithubWorkItemLink> {
+    let mut parts = path.splitn(4, '/');
+    let (owner, name, kind, rest) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+    let kind = match kind.to_ascii_lowercase().as_str() {
         "pull" => "pr",
         "issues" => "issue",
         _ => return None,
     };
-    let digits = parts[3];
-    if digits.starts_with('0') || !digits.bytes().all(|b| b.is_ascii_digit()) {
+    let digits = &rest[..rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len())];
+    if digits.starts_with('0')
+        || rest[digits.len()..]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_alphanumeric() || c == '_')
+        || !is_github_name(owner)
+        || !is_github_name(name)
+    {
         return None;
     }
-    // Number.isSafeInteger.
+    // The largest integer a JavaScript number holds exactly.
     let number = digits.parse::<u64>().ok().filter(|&n| n < 1 << 53)?;
-    let owner = decode_path_part(parts[0])?;
-    let name = decode_path_part(parts[1])?;
-    let valid =
-        |part: &str| !part.is_empty() && !part.chars().any(|c| c.is_whitespace() || c == '/');
-    if !valid(&owner) || !valid(&name) {
-        return None;
-    }
     Some(GithubWorkItemLink {
         kind,
         repo: format!("{owner}/{name}"),
@@ -104,22 +143,12 @@ fn github_work_item(url: &url::Url, display_host: &str) -> Option<GithubWorkItem
     })
 }
 
-/// decodeURIComponent, which rejects malformed escapes and invalid UTF-8.
-fn decode_path_part(value: &str) -> Option<String> {
-    let bytes = value.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            let hex = value.get(i + 1..i + 3)?;
-            out.push(u8::from_str_radix(hex, 16).ok()?);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).ok()
+/// An owner or repository name as GitHub allows it.
+pub(crate) fn is_github_name(part: &str) -> bool {
+    !part.is_empty()
+        && part
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
 }
 
 fn trim_url_punctuation(value: &str) -> &str {
@@ -134,7 +163,7 @@ fn trim_url_punctuation(value: &str) -> &str {
     value
 }
 
-/// UserLinkPreview's plainTextSummary: a GitHub body as one run of prose.
+/// A GitHub body as one run of prose.
 pub fn plain_text_summary(value: &str) -> String {
     static STEPS: LazyLock<[(regex::Regex, &str); 5]> = LazyLock::new(|| {
         [
@@ -156,6 +185,53 @@ pub fn plain_text_summary(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn chunks(text: &str) -> Vec<String> {
+        let mut transcript = crate::transcript::Transcript::default();
+        transcript.begin(crate::transcript::Role::User);
+        transcript.append(text);
+        transcript.rows.into_iter().map(|row| row.text).collect()
+    }
+
+    #[test]
+    fn a_link_across_a_chunk_boundary_is_found_whole() {
+        let url = "https://github.com/acme/app/pull/1142";
+        for cut in [
+            "https://github.com/acme/app/pull/11",
+            "https://github.com/acme/app/pull/",
+        ] {
+            let text = format!(
+                "{}{url} please review\nthe rest",
+                "x".repeat(crate::transcript::ROW_BYTES - cut.len())
+            );
+            let mut stored = chunks(&text);
+            assert!(stored[0].ends_with(cut), "the fixture splits the link");
+            assert_ne!(
+                parse_user_message_link(&stored[0]).and_then(|f| f.link.github_work_item),
+                Some(GithubWorkItemLink {
+                    kind: "pr",
+                    repo: "acme/app".into(),
+                    number: 1142
+                })
+            );
+            let (chunk, found) = link_in_chunks(&mut stored).unwrap();
+            assert_eq!(stored.concat(), text);
+            assert_eq!(&stored[chunk][found.range.clone()], url);
+            assert_eq!(found.link.github_work_item.unwrap().number, 1142);
+            assert!(stored.iter().all(|chunk| chunk.matches('\n').count() <= 12));
+        }
+    }
+
+    #[test]
+    fn a_link_inside_one_chunk_keeps_the_chunks() {
+        let text = format!("{}\nsee https://example.com/a.", "line\n".repeat(30));
+        let mut stored = chunks(&text);
+        let before = stored.clone();
+        let (chunk, found) = link_in_chunks(&mut stored).unwrap();
+        assert_eq!(stored, before);
+        assert_eq!(&stored[chunk][found.range], "https://example.com/a");
+        assert_eq!(link_in_chunks(&mut vec!["no links".into()]), None);
+    }
 
     #[test]
     fn the_first_link_keeps_the_text_around_it() {

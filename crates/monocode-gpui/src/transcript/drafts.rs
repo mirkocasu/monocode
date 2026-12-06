@@ -1,4 +1,5 @@
 use super::*;
+use crate::ui::icon;
 use gpui::{PathBuilder, point};
 use monocode_core::follow_up::Message as Draft;
 
@@ -6,15 +7,19 @@ impl TranscriptView {
     /// Saving a new draft is a user submission, even though no provider starts.
     /// Cold restores and persistence updates use set_saved_draft without replay.
     pub(crate) fn introduce_saved_draft(&mut self, draft: Draft, cx: &mut Context<Self>) {
-        if !self.mono {
+        if !self.mode.is_mono() {
             self.follow = Follow::default();
         }
-        if self.anchor_prompts && !self.mono {
-            self.anchor_turn = Some(SAVED_DRAFT_START);
+        let visible = self.visible;
+        let reduce_motion = cx.reduce_motion();
+        if let Some(chat) = self.mode.chat_mut()
+            && chat.anchor_prompts
+        {
+            chat.anchor_turn = Some(PromptAnchor::Draft);
             self.show_jump = false;
-            if self.visible && self.chat_layout && !cx.reduce_motion() {
-                self.prompt_rise = Some((SAVED_DRAFT_START, Instant::now()));
-                self.prompt_rise_pending = true;
+            if visible && chat.chat_layout && !reduce_motion {
+                chat.prompt_rise = Some((PromptAnchor::Draft, Instant::now()));
+                chat.prompt_rise_pending = true;
             }
         }
         self.list.set_follow_mode(FollowMode::Tail);
@@ -27,10 +32,17 @@ impl TranscriptView {
             return;
         }
         self.saved_draft = draft;
-        if self.saved_draft.is_none() && self.anchor_turn == Some(SAVED_DRAFT_START) {
-            self.anchor_turn = self.source.iter().rposition(|row| row.is_prompt());
-            self.prompt_rise = None;
-            self.prompt_rise_pending = false;
+        if self.saved_draft.is_none()
+            && let Some(chat) = self.mode.chat_mut()
+            && chat.anchor_turn == Some(PromptAnchor::Draft)
+        {
+            chat.anchor_turn = self
+                .source
+                .iter()
+                .rposition(|row| row.is_prompt())
+                .map(PromptAnchor::Prompt);
+            chat.prompt_rise = None;
+            chat.prompt_rise_pending = false;
         }
         if self.source.is_empty() {
             self.rows.clear();
@@ -54,21 +66,10 @@ impl TranscriptView {
             let index = self
                 .rows
                 .iter()
-                .position(|row| row.key.0 >= self.base + draft.at)
+                .position(|row| row.key.at >= self.base + draft.at)
                 .unwrap_or(self.rows.len());
-            self.rows.insert(
-                index,
-                UiRow {
-                    key: (SAVED_DRAFT_START, 0),
-                    body: Body::SavedDraft,
-                    message: usize::MAX,
-                    first: false,
-                    last: false,
-                    work: false,
-                    work_tail: false,
-                    thought_phase: None,
-                },
-            );
+            self.rows
+                .insert(index, UiRow::new(RowKey::DRAFT, Body::SavedDraft, None));
         }
     }
     pub(super) fn saved_draft_row(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
@@ -76,14 +77,15 @@ impl TranscriptView {
             return div().into_any_element();
         };
         let (mut rise, mut opacity) = (0., 1.);
-        if let Some((SAVED_DRAFT_START, born)) = self.prompt_rise
+        if let Some((PromptAnchor::Draft, born)) =
+            self.mode.chat().and_then(|chat| chat.prompt_rise)
             && !cx.reduce_motion()
         {
             let elapsed = born.elapsed().as_secs_f32();
-            let progress = crate::reveal::bezier((elapsed / 0.56).min(1.), 0.22, 1., 0.36, 1.);
+            let progress = crate::motion::ease_out((elapsed / 0.56).min(1.));
             rise =
                 (f32::from(self.viewport.size.height) * 0.3 - TOP_INSET).max(0.) * (1. - progress);
-            opacity = crate::reveal::bezier((elapsed / 0.48).min(1.), 0., 0., 0.58, 1.);
+            opacity = crate::motion::bezier((elapsed / 0.48).min(1.), 0., 0., 0.58, 1.);
         }
         div()
             .id("saved-message-draft")
@@ -106,7 +108,7 @@ impl TranscriptView {
                         div()
                             .relative()
                             .min_w_0()
-                            .max_w(px(576.))
+                            .max_w(PROMPT_BUBBLE_MAX)
                             .rounded(px(12.))
                             .border_1()
                             .border_color(content(0.))
@@ -260,6 +262,7 @@ fn draft_button(id: &'static str, label: &'static str) -> gpui::Stateful<gpui::D
 mod tests {
     use super::*;
     use gpui::TestAppContext;
+    use monocode_core::transcript::Role as RowRole;
 
     #[gpui::test]
     fn new_drafts_anchor_like_sent_prompts_and_keep_the_anchor_through_updates_and_resize(
@@ -281,9 +284,9 @@ mod tests {
                             if history {
                                 let mut transcript =
                                     monocode_core::transcript::Transcript::default();
-                                transcript.begin("user");
+                                transcript.begin(RowRole::User);
                                 transcript.append("An earlier question");
-                                transcript.begin("assistant");
+                                transcript.begin(RowRole::Assistant);
                                 transcript.append("An earlier answer");
                                 view.patch(0, transcript.rows, cx);
                             }
@@ -310,9 +313,12 @@ mod tests {
                         !view.streaming,
                         "saving a draft must not start a provider turn"
                     );
-                    assert_eq!(view.prompt_rise.map(|(at, _)| at), Some(SAVED_DRAFT_START));
+                    assert_eq!(
+                        view.mode.chat().unwrap().prompt_rise.map(|(at, _)| at),
+                        Some(PromptAnchor::Draft)
+                    );
                     // Measure the final position independently of animation timing.
-                    view.prompt_rise = None;
+                    view.mode.chat_mut().unwrap().prompt_rise = None;
                 })
                 .unwrap();
             cx.refresh().unwrap();
@@ -348,9 +354,15 @@ mod tests {
                     assert_anchor(view);
                     view.visible(false, cx);
                     view.visible(true, cx);
-                    assert_eq!(view.anchor_turn, Some(SAVED_DRAFT_START));
+                    assert_eq!(
+                        view.mode.chat().unwrap().anchor_turn,
+                        Some(PromptAnchor::Draft)
+                    );
                     view.set_saved_draft(None, cx);
-                    assert_ne!(view.anchor_turn, Some(SAVED_DRAFT_START));
+                    assert_ne!(
+                        view.mode.chat().unwrap().anchor_turn,
+                        Some(PromptAnchor::Draft)
+                    );
                     assert_eq!(view.source.len(), if history { 2 } else { 0 });
                 })
                 .unwrap();
@@ -371,14 +383,14 @@ mod tests {
                 }),
                 cx,
             );
-            assert!(view.anchor_turn.is_none());
-            assert!(view.prompt_rise.is_none());
+            assert!(view.mode.chat().unwrap().anchor_turn.is_none());
+            assert!(view.mode.chat().unwrap().prompt_rise.is_none());
             view.set_saved_draft(None, cx);
             view.apply_preferences(
-                &crate::settings::Preferences {
+                &crate::settings::Preferences::from(monocode_core::prefs_schema::Preferences {
                     anchor_prompts: false,
                     ..Default::default()
-                },
+                }),
                 cx,
             );
             view.introduce_saved_draft(
@@ -389,8 +401,8 @@ mod tests {
                 },
                 cx,
             );
-            assert!(view.anchor_turn.is_none());
-            assert!(view.prompt_rise.is_none());
+            assert!(view.mode.chat().unwrap().anchor_turn.is_none());
+            assert!(view.mode.chat().unwrap().prompt_rise.is_none());
         });
     }
 
@@ -404,6 +416,7 @@ mod tests {
             text: text.into(),
             first: true,
             sent_at: None,
+            action: None,
         };
         view.update(cx, |view, cx| {
             view.patch(
@@ -433,7 +446,7 @@ mod tests {
                 .iter()
                 .position(|r| matches!(r.body, Body::SavedDraft))
                 .unwrap();
-            let next = view.rows.iter().position(|r| r.key.0 == 2).unwrap();
+            let next = view.rows.iter().position(|r| r.key.at == 2).unwrap();
             assert!(draft < next);
             assert_eq!(
                 view.rows

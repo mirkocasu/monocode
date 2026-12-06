@@ -1,7 +1,8 @@
 use super::*;
 use crate::{
+    files::ProjectFile,
     store::Store,
-    transcript::{Row, Transcript},
+    transcript::{Role, Row, Transcript},
 };
 use std::sync::Arc;
 
@@ -11,12 +12,13 @@ fn row(role: &str, text: &str, first: bool) -> Row {
         text: text.into(),
         first,
         sent_at: None,
+        action: None,
     }
 }
 
 #[test]
 fn desktop_title_prefixes_are_hidden_before_search_highlighting() {
-    let store = Store::open_monocode(std::path::Path::new(":memory:")).unwrap();
+    let store = Store::open(std::path::Path::new(":memory:")).unwrap();
     let mut session = store.create("codex", "/project").unwrap();
     session.title = "codex · Café repair".into();
     let hits = titles(&[session.clone()], "café");
@@ -27,7 +29,15 @@ fn desktop_title_prefixes_are_hidden_before_search_highlighting() {
         .iter()
         .all(|range| hits[0].title.get(range.clone()).is_some()));
     assert_eq!(hits[0].highlights[0].start, 0);
-    let hit = message_hit(&session, 0, "user", "needle", "needle", false).unwrap();
+    let hit = message_hit(
+        &session,
+        0,
+        &Role::User,
+        "needle",
+        &LiteralMatcher::new("needle"),
+        false,
+    )
+    .unwrap();
     assert_eq!(hit.meta, "Café repair");
     assert_eq!(session.title, "codex · Café repair");
 }
@@ -36,7 +46,7 @@ fn desktop_title_prefixes_are_hidden_before_search_highlighting() {
 fn saved_search_rejoins_messages_is_literal_and_survives_reopening() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("sessions.db");
-    let mut store = Store::open(&path).unwrap();
+    let store = Store::open(&path).unwrap();
     let session = store.create("codex", "/other/project").unwrap();
     store
         .write_rows(
@@ -81,7 +91,7 @@ fn saved_search_rejoins_messages_is_literal_and_survives_reopening() {
 
 #[test]
 fn cancelled_session_search_does_not_interrupt_later_store_operations() {
-    let mut store = Store::open(std::path::Path::new(":memory:")).unwrap();
+    let store = Store::open(std::path::Path::new(":memory:")).unwrap();
     let s = store.create("claude", "/a").unwrap();
     store
         .write_rows(s.id, 0, &[row("user", "needle", true)])
@@ -107,14 +117,14 @@ fn live_search_finds_split_phrases_tools_and_skips_reasoning() {
     let store = Store::open(std::path::Path::new(":memory:")).unwrap();
     let s = store.create("codex", "/a").unwrap();
     let mut transcript = Transcript::default();
-    transcript.begin("assistant");
+    transcript.begin(Role::Assistant);
     transcript.append(&format!(
         "{}café needle",
         "a".repeat(crate::transcript::ROW_BYTES - 3)
     ));
-    transcript.begin("reasoning");
+    transcript.begin(Role::Reasoning);
     transcript.append("café needle hidden");
-    transcript.begin("tool");
+    transcript.begin(Role::Tool);
     transcript.append(
         &serde_json::to_string(&crate::tool::ToolCall {
             id: "x".into(),
@@ -139,9 +149,10 @@ fn grouping_matches_react_limits_order_and_live_deduplication() {
     let mut s = store.create("codex", "/a").unwrap();
     s.title = "Search parity".into();
     let mut hits = titles(&[s.clone()], "search");
+    let matcher = LiteralMatcher::new("search");
     for i in 0..30 {
-        hits.push(message_hit(&s, i, "assistant", "search here", "search", false).unwrap());
-        hits.push(message_hit(&s, i, "assistant", "search live", "search", true).unwrap());
+        hits.push(message_hit(&s, i, &Role::Assistant, "search here", &matcher, false).unwrap());
+        hits.push(message_hit(&s, i, &Role::Assistant, "search live", &matcher, true).unwrap());
     }
     let all = grouped(hits.clone(), Scope::All);
     assert_eq!(all.len(), 9);
@@ -169,10 +180,14 @@ fn fuzzy_tokens_filename_priority_and_utf8_ranges_match_react() {
             relative: "search.rs".into(),
         },
     ];
-    assert_eq!(filenames(&files, "search", &[])[0].title, "search.rs");
+    let index = ProjectIndex::from_project_files("/a", files);
+    assert_eq!(
+        file_hits(&index, "search", &[], 40, None)[0].title,
+        "search.rs"
+    );
     let preview = snippet(
         &format!("{}café needle{}", "🙂 ".repeat(90), " end".repeat(90)),
-        "CAFÉ needle",
+        &LiteralMatcher::new("CAFÉ needle"),
     );
     assert!(preview.starts_with('…') && preview.ends_with('…'));
     assert!(preview.contains("café needle"));
@@ -181,7 +196,7 @@ fn fuzzy_tokens_filename_priority_and_utf8_ranges_match_react() {
 #[test]
 fn unopened_titles_are_searchable_and_the_reader_sees_new_writes() {
     let dir = tempfile::tempdir().unwrap();
-    let mut store = Store::open(&dir.path().join("search.db")).unwrap();
+    let store = Store::open(&dir.path().join("search.db")).unwrap();
     let session = store.create("codex", "/another-project").unwrap();
     store
         .title(session.id, "Unopened needle conversation")
@@ -207,4 +222,108 @@ fn unopened_titles_are_searchable_and_the_reader_sees_new_writes() {
             session: session.id,
             row: 1
         }));
+}
+
+#[test]
+fn saved_search_builds_its_matcher_once_for_every_message() {
+    let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+    for _ in 0..3 {
+        let s = store.create("codex", "/a").unwrap();
+        let rows: Vec<_> = (0..20)
+            .map(|i| row("user", &format!("message {i} with a Needle"), true))
+            .collect();
+        store.write_rows(s.id, 0, &rows).unwrap();
+    }
+    let before = compiled();
+    let (hits, _) = store
+        .search_sessions("needle", Arc::new(AtomicBool::new(false)))
+        .unwrap();
+    assert_eq!(hits.len(), 60);
+    assert!(hits.iter().all(|hit| hit.highlights.len() == 1));
+    assert_eq!(compiled() - before, 1);
+}
+
+#[test]
+fn quick_open_search_and_completion_rank_identically_and_respect_limit_and_cancel() {
+    let raw: Vec<ProjectFile> = [
+        "src/nested/deep/search_panel.rs",
+        "src/search.rs",
+        "search.rs",
+        "crates/app/src/SearchView.tsx",
+        "docs/search-notes.md",
+        "a/b/c/search_extra.rs",
+        "İstanbul/CaféSearch.rs",
+        "src/fooΣ.rs",
+    ]
+    .into_iter()
+    .chain((0..60).map(|i| match i % 3 {
+        0 => "z/search_0.rs",
+        1 => "z/search_1.rs",
+        _ => "z/other.rs",
+    }))
+    .enumerate()
+    .map(|(ix, rel)| {
+        let relative = if ix >= 8 {
+            format!(
+                "z/item_{ix:03}_{}.rs",
+                if ix % 3 == 2 { "other" } else { "search" }
+            )
+        } else {
+            rel.to_owned()
+        };
+        let name = relative.rsplit('/').next().unwrap().to_owned();
+        ProjectFile {
+            name,
+            path: format!("/repo/{relative}"),
+            relative,
+        }
+    })
+    .collect();
+    let index = ProjectIndex::from_project_files("/repo", raw);
+
+    for query in ["search", "sv", "srch rs", "café", "İ", "Σ"] {
+        let ranked: Vec<&str> = rank_files(&index, query, 40, None)
+            .into_iter()
+            .map(IndexedFile::relative)
+            .collect();
+        let hits: Vec<String> = file_hits(&index, query, &[], 40, None)
+            .into_iter()
+            .map(|h| h.meta)
+            .collect();
+        assert_eq!(ranked.len(), hits.len(), "query={query}");
+        for (a, b) in ranked.iter().zip(hits.iter()) {
+            assert_eq!(*a, b.as_str(), "query={query}");
+        }
+    }
+
+    assert_eq!(rank_files(&index, "search", 5, None).len(), 5);
+    assert_eq!(
+        rank_files(&index, "search", 10, Some(&AtomicBool::new(true))).len(),
+        0
+    );
+    assert_eq!(
+        FuzzyQuery::new("café").score_prelowercased("CaféSearch.rs", "cafésearch.rs"),
+        fuzzy("café", "CaféSearch.rs").map(|(s, _)| s)
+    );
+    assert_eq!(
+        FuzzyQuery::new("İ").score_prelowercased("İstanbul", "i\u{307}stanbul"),
+        fuzzy("İ", "İstanbul").map(|(s, _)| s)
+    );
+}
+
+#[test]
+fn an_empty_file_query_lists_alphabetically_not_by_path_length() {
+    let files = ["zeta.rs", "src/deep/alpha.rs", "src/beta.rs", "a/b/c/d.rs"]
+        .map(|relative| ProjectFile {
+            name: relative.rsplit('/').next().unwrap().into(),
+            path: format!("/repo/{relative}"),
+            relative: relative.into(),
+        })
+        .to_vec();
+    let index = ProjectIndex::from_project_files("/repo", files);
+    let listed: Vec<&str> = rank_files(&index, "  ", 3, None)
+        .into_iter()
+        .map(IndexedFile::relative)
+        .collect();
+    assert_eq!(listed, ["a/b/c/d.rs", "src/beta.rs", "src/deep/alpha.rs"]);
 }

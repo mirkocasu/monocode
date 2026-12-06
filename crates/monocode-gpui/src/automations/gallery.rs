@@ -1,4 +1,5 @@
 use super::*;
+use crate::ui::icon;
 
 impl Automations {
     pub(super) fn render_gallery(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -140,11 +141,8 @@ impl Automations {
                             .gap(px(6.))
                             .text_size(px(11.))
                             .text_color(content(0.45))
-                            .child(trigger_mark(
-                                template.trigger["kind"].as_str().unwrap_or("time"),
-                                12.,
-                            ))
-                            .child(template.trigger_label.clone()),
+                            .child(trigger_mark(&template.trigger.kind, 12.))
+                            .child(template.trigger.label()),
                     )
                     .on_click(
                         cx.listener(move |this, _, _, cx| this.begin(Some(selected.clone()), cx)),
@@ -152,7 +150,7 @@ impl Automations {
                     .into_any_element(),
             );
         }
-        // CSS's two-column card grid, with the same 1024px content cap.
+        // Two columns of cards, under a 1024px content cap.
         let mut grid = div().flex().flex_col().gap(px(12.));
         let mut iter = cards.into_iter();
         while let Some(left) = iter.next() {

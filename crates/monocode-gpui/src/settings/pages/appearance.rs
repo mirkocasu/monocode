@@ -1,14 +1,24 @@
-//! AppearancePage, ChatBackgroundCard, workspace themes and AccentColorPicker.
+//! The Appearance page: chat background, workspace themes and accent color.
+use crate::input::Input;
 use crate::popover::{Align, Anchor, Side, popover};
 use crate::settings::{
-    SettingsEvent, SettingsView, SliderKind, preferences::UI_SCALE_PERCENTS,
-    widgets::secondary_button,
+    SettingsEvent, SettingsView, SliderKind, preferences::UI_SCALE_PERCENTS, widgets::OptionIcon,
 };
 use crate::theme::*;
+use crate::ui::{AnchorSlot, icon, secondary_button};
+use crate::workspace::LayoutMode;
 use gpui::{
-    AnyElement, Context, Focusable, Role, SharedString, Window, div, linear_color_stop,
+    AnyElement, Context, Entity, Focusable, Role, SharedString, Window, div, linear_color_stop,
     linear_gradient, prelude::*, px, rgb,
 };
+use std::cell::RefCell;
+
+pub(in crate::settings) struct AppearanceState {
+    pub(in crate::settings) accent_custom: Entity<Input>,
+    pub(in crate::settings) accent_custom_open: bool,
+    pub(in crate::settings) accent_anchor: AnchorSlot,
+    pub(in crate::settings) chat_background_file: RefCell<Option<(String, bool)>>,
+}
 
 /// ACCENT_COLOR_PRESETS, after the Default swatch.
 pub(crate) const ACCENTS: [(u32, &str); 6] = [
@@ -37,13 +47,6 @@ fn effect_description(effect: &str) -> &'static str {
         "gradient-blur" => "Blurs and fades the artwork into the background below.",
         _ => "Shows the original artwork.",
     }
-}
-
-pub(crate) fn parse_hex(text: &str) -> Option<u32> {
-    let hex = text.strip_prefix('#')?;
-    (hex.len() == 6)
-        .then(|| u32::from_str_radix(hex, 16).ok())
-        .flatten()
 }
 
 /// Preview the palette's neutral tones and accent at a menu icon's 16px.
@@ -86,14 +89,9 @@ impl SettingsView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        let p = self.prefs.clone();
-        let inset = !self.ctx.classic;
-        let light = p.theme == "light"
-            || (p.theme == "system"
-                && matches!(
-                    cx.window_appearance(),
-                    gpui::WindowAppearance::Light | gpui::WindowAppearance::VibrantLight
-                ));
+        let p = &self.prefs;
+        let inset = !self.ctx.layout.is_classic();
+        let light = is_light();
         let mut theme = vec![self.row(
             Some("theme"),
             true,
@@ -102,25 +100,31 @@ impl SettingsView {
             vec![self.segmented(
                 "theme",
                 "Theme",
-                &p.theme,
-                &[("system", "System"), ("dark", "Dark"), ("light", "Light")],
+                p.theme_mode().id(),
+                &[
+                    (crate::settings::ThemeMode::System.id(), "System"),
+                    (crate::settings::ThemeMode::Dark.id(), "Dark"),
+                    (crate::settings::ThemeMode::Light.id(), "Light"),
+                ],
                 cx,
                 |this, v, cx| this.update(cx, |p| p.theme = v.into()),
             )],
         )];
-        let options = crate::settings::palettes::PALETTES
+        let options = crate::settings::PALETTES
             .iter()
             .map(|&(id, label, dark, pale)| {
                 let palette = if light { pale } else { dark };
                 (
                     id.to_owned(),
                     SharedString::from(label),
-                    Some(swatch(
-                        palette.surface,
-                        palette.panel,
-                        palette.solid,
-                        palette.accent,
-                    )),
+                    Some(Box::new(move || {
+                        swatch(
+                            palette.surface,
+                            palette.panel,
+                            palette.solid,
+                            palette.accent,
+                        )
+                    }) as OptionIcon),
                 )
             })
             .collect();
@@ -146,14 +150,14 @@ impl SettingsView {
                 false,
                 "Wayland window decorations",
                 Some("Show compositor decorations. Monocode's title bar stays visible.".into()),
-                vec![self.toggle(
+                self.toggle(
                     "wayland-window-decorations",
                     "Wayland window decorations",
                     p.wayland_window_decorations,
                     false,
                     cx,
                     |this, on, cx| this.update(cx, |p| p.wayland_window_decorations = on),
-                )],
+                ),
             ));
         }
         let accent_picker = self.accent_picker(cx);
@@ -172,11 +176,14 @@ impl SettingsView {
             vec![self.segmented(
                 "diff-colors",
                 "Diff colors",
-                &p.diff_palette,
+                p.diff_palette_mode().id(),
                 &[
-                    ("default", "Default"),
-                    ("colorblind", "Colorblind"),
-                    ("high-contrast", "High contrast"),
+                    (crate::settings::DiffPalette::Default.id(), "Default"),
+                    (crate::settings::DiffPalette::Colorblind.id(), "Colorblind"),
+                    (
+                        crate::settings::DiffPalette::HighContrast.id(),
+                        "High contrast",
+                    ),
                 ],
                 cx,
                 |this, v, cx| this.update(cx, |p| p.diff_palette = v.into()),
@@ -239,14 +246,14 @@ impl SettingsView {
                     false,
                     "Main pane glass",
                     Some("Extend the translucent treatment to the main pane behind sessions and editors.".into()),
-                    vec![self.toggle(
+                    self.toggle(
                         "main-pane-glass",
                         "Main pane glass",
                         p.body_glass,
                         light,
                         cx,
                         |this, on, cx| this.update(cx, |p| p.body_glass = on),
-                    )],
+                    ),
                 ),
             ];
         page.push(self.group(
@@ -311,14 +318,14 @@ impl SettingsView {
                 false,
                 "Show excluded files",
                 Some("Show files and folders Git excludes, such as build output and dependencies, in the explorer.".into()),
-                vec![self.toggle(
+                self.toggle(
                     "show-excluded-files",
                     "Show excluded files",
                     p.show_excluded_files,
                     false,
                     cx,
                     |this, on, cx| this.update(cx, |p| p.show_excluded_files = on),
-                )],
+                ),
             ),
         ];
         if inset {
@@ -336,7 +343,7 @@ impl SettingsView {
                     vec![self.segmented(
                         "new-layout-style",
                         "Workspace style",
-                        if self.ctx.new_layout_boxy {
+                        if self.ctx.layout == LayoutMode::Boxy {
                             "boxy"
                         } else {
                             "rounded"
@@ -352,19 +359,19 @@ impl SettingsView {
         page
     }
 
-    /// AccentColorPicker: Default plus six presets and a custom color.
-    fn accent_picker(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    /// Default plus six presets and a custom color.
+    fn accent_picker(&self, cx: &mut Context<Self>) -> AnyElement {
         let value = self.prefs.accent_color.clone();
         let preset = match &value {
             None => Some(0),
             Some(hex) => ACCENTS
                 .iter()
-                .position(|(c, _)| Some(*c) == parse_hex(hex))
+                .position(|(c, _)| Some(*c) == crate::theme::parse_hex(hex))
                 .map(|ix| ix + 1),
         };
         let custom = preset
             .is_none()
-            .then(|| value.as_deref().and_then(parse_hex))
+            .then(|| value.as_deref().and_then(crate::theme::parse_hex))
             .flatten();
         let weak = cx.weak_entity();
         let dot = |selected: bool, color: gpui::Hsla| {
@@ -385,7 +392,7 @@ impl SettingsView {
         div()
             .w(px(192.))
             .relative()
-            .child(self.accent_anchor.probe())
+            .child(self.appearance.accent_anchor.probe())
             .child(
                 div()
                     .flex()
@@ -412,7 +419,7 @@ impl SettingsView {
                                     .cursor_pointer()
                                     .child(dot(preset == Some(ix), color))
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.accent_custom_open = false;
+                                        this.appearance.accent_custom_open = false;
                                         let hex = hex.clone();
                                         this.update(cx, |p| p.accent_color = hex);
                                     }))
@@ -423,7 +430,7 @@ impl SettingsView {
                             .id("accent-custom")
                             .role(Role::Button)
                             .aria_label("Custom color")
-                            .aria_expanded(self.accent_custom_open)
+                            .aria_expanded(self.appearance.accent_custom_open)
                             .size(px(20.))
                             .flex()
                             .items_center()
@@ -435,9 +442,10 @@ impl SettingsView {
                                     .size(px(14.))
                                     .rounded_full()
                                     .overflow_hidden()
-                                    .when(custom.is_some() || self.accent_custom_open, |d| {
-                                        d.border_2().border_color(content(0.8))
-                                    })
+                                    .when(
+                                        custom.is_some() || self.appearance.accent_custom_open,
+                                        |d| d.border_2().border_color(content(0.8)),
+                                    )
                                     .map(|d| match custom {
                                         Some(c) => d.bg(rgb(c)),
                                         None => d.bg(linear_gradient(
@@ -448,28 +456,30 @@ impl SettingsView {
                                     }),
                             )
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.accent_custom_open = !this.accent_custom_open;
-                                if this.accent_custom_open {
+                                this.appearance.accent_custom_open =
+                                    !this.appearance.accent_custom_open;
+                                if this.appearance.accent_custom_open {
                                     let text = this
                                         .prefs
                                         .accent_color
                                         .clone()
                                         .unwrap_or_else(|| "#4da3f5".into());
-                                    this.accent_custom.update(cx, |i, cx| {
+                                    this.appearance.accent_custom.update(cx, |i, cx| {
                                         i.set_text(text, cx);
-                                        i.select_range(0..i.content.len(), cx);
+                                        i.select_range(0..i.text().len(), cx);
                                     });
-                                    window.focus(&this.accent_custom.focus_handle(cx), cx);
+                                    window
+                                        .focus(&this.appearance.accent_custom.focus_handle(cx), cx);
                                 }
                                 cx.notify();
                             })),
                     ),
             )
-            .when(self.accent_custom_open, |d| {
+            .when(self.appearance.accent_custom_open, |d| {
                 d.child(
                     popover(
                         "accent-custom-popover",
-                        Anchor::Slot(self.accent_anchor.clone()),
+                        Anchor::Slot(self.appearance.accent_anchor.clone()),
                     )
                     .side(Side::Bottom)
                     .align(Align::End)
@@ -477,7 +487,7 @@ impl SettingsView {
                     .padding(8.)
                     .on_dismiss(move |_, cx| {
                         let _ = weak.update(cx, |this, cx| {
-                            this.accent_custom_open = false;
+                            this.appearance.accent_custom_open = false;
                             cx.notify();
                         });
                     })
@@ -498,20 +508,34 @@ impl SettingsView {
                                     .rounded_full()
                                     .bg(rgb(custom.unwrap_or(0x4da3f5))),
                             )
-                            .child(div().flex_1().min_w_0().child(self.accent_custom.clone())),
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(self.appearance.accent_custom.clone()),
+                            ),
                     ),
                 )
             })
             .into_any_element()
     }
 
-    /// ChatBackgroundCard: the global image behind every chat pane.
-    fn chat_background_card(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let p = self.prefs.clone();
-        let image = p
-            .chat_background
-            .clone()
-            .filter(|path| std::path::Path::new(path).is_file());
+    /// The chosen chat background, if its file is there: looked up once per
+    /// path, and again after a Refresh.
+    pub(in crate::settings) fn chat_background_image(&self) -> Option<String> {
+        let path = self.prefs.chat_background.as_ref()?;
+        let mut checked = self.appearance.chat_background_file.borrow_mut();
+        if checked.as_ref().is_none_or(|(seen, _)| seen != path) {
+            *checked = Some((path.clone(), std::path::Path::new(path).is_file()));
+        }
+        let exists = checked.as_ref().is_some_and(|(_, exists)| *exists);
+        exists.then(|| path.clone())
+    }
+
+    /// The global image behind every chat pane.
+    fn chat_background_card(&self, cx: &mut Context<Self>) -> AnyElement {
+        let p = &self.prefs;
+        let image = self.chat_background_image();
         let empty = p.chat_background_empty;
         let session = p.chat_background_session;
         let preview = div()

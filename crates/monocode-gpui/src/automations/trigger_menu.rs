@@ -1,17 +1,10 @@
-//! The searchable, two-level trigger picker from AutomationsView.
+//! The searchable, two-level trigger picker of the automations editor.
 //! Connection state comes from the retained Inbox snapshot; opening this menu
 //! never authenticates a provider or performs a network request.
 use super::*;
 use crate::popover::{Menu, MenuAction, MenuEvent, MenuItem, Popover, menu_popover};
-
-const CATEGORIES: [(&str, &str, &str); 6] = [
-    ("time", "Scheduled", "clock"),
-    ("github", "GitHub", "inbox-github"),
-    ("linear", "Linear", "inbox-linear"),
-    ("jira", "Jira", "inbox-jira"),
-    ("gitlab", "GitLab", "inbox-gitlab"),
-    ("azuredevops", "Azure DevOps", "inbox-azuredevops"),
-];
+use crate::ui::icon;
+use monocode_core::{automations::TriggerKind, inbox::Provider};
 
 struct SearchHeader {
     input: Entity<Input>,
@@ -37,37 +30,44 @@ impl Render for SearchHeader {
 pub(super) struct TriggerMenu {
     search: Entity<SearchHeader>,
     menu: Entity<Menu>,
-    connected: HashMap<String, bool>,
+    connected: HashMap<Provider, bool>,
     _subscriptions: Vec<Subscription>,
 }
 impl EventEmitter<MenuEvent> for TriggerMenu {}
 impl TriggerMenu {
     fn items(
         search: &Entity<SearchHeader>,
-        connected: &HashMap<String, bool>,
+        connected: &HashMap<Provider, bool>,
         cx: &App,
     ) -> Vec<MenuItem> {
         let header = search.read(cx);
-        let query = header.input.read(cx).content.to_lowercase();
+        let query = header.input.read(cx).text().to_lowercase();
         let mut items = vec![MenuItem::Custom(
             search.clone().into(),
             header.input.read(cx).focus_handle(cx),
         )];
-        for (kind, label, mark) in CATEGORIES {
+        for trigger_kind in TriggerKind::all() {
+            let kind = trigger_kind.id();
+            let label = trigger_kind.label();
+            let provider = match trigger_kind {
+                TriggerKind::Time => None,
+                TriggerKind::Provider(provider) => Some(provider),
+            };
             if !label.to_lowercase().contains(&query) {
                 continue;
             }
-            let ready = kind == "time" || connected.get(kind).copied().unwrap_or(false);
-            let color = match kind {
-                "jira" => rgb(0x2684ff).into(),
-                "gitlab" => rgb(0xfc6d26).into(),
-                _ => content(if ready { 0.8 } else { 0.35 }),
-            };
-            let action = MenuAction::new(kind, label).icon(mark).icon_color(color);
-            let action = if kind == "gitlab" {
-                action.icon_artwork("inbox-gitlab-color.svg")
-            } else {
-                action
+            let ready =
+                provider.is_none_or(|provider| connected.get(&provider).copied().unwrap_or(false));
+            let color = provider.and_then(Provider::brand_color).map_or_else(
+                || content(if ready { 0.8 } else { 0.35 }),
+                |color| rgb(color).into(),
+            );
+            let action = MenuAction::new(kind, label)
+                .icon(provider.map_or("clock", Provider::mark))
+                .icon_color(color);
+            let action = match provider.and_then(Provider::color_artwork) {
+                Some(artwork) => action.icon_artwork(artwork),
+                None => action,
             };
             let action = if ready {
                 action.submenu(
@@ -87,7 +87,7 @@ impl TriggerMenu {
         items
     }
     pub(super) fn new(
-        connected: HashMap<String, bool>,
+        connected: HashMap<Provider, bool>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -126,7 +126,7 @@ impl TriggerMenu {
     }
     pub(super) fn set_connections(
         &mut self,
-        connected: HashMap<String, bool>,
+        connected: HashMap<Provider, bool>,
         cx: &mut Context<Self>,
     ) {
         if self.connected != connected {
@@ -142,7 +142,7 @@ impl TriggerMenu {
 impl Automations {
     pub(crate) fn set_trigger_connections(
         &mut self,
-        connected: HashMap<String, bool>,
+        connected: HashMap<Provider, bool>,
         cx: &mut Context<Self>,
     ) {
         if let Some(menu) = &self.trigger_menu {
@@ -151,12 +151,10 @@ impl Automations {
         self.trigger_connections = connected;
     }
     pub(super) fn open_trigger_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.editor.is_none()
-            || self
-                .editor
-                .as_ref()
-                .and_then(|editor| editor.draft.triggers.as_ref())
-                .is_some_and(|triggers| triggers.len() >= 20)
+        if self
+            .editor
+            .as_ref()
+            .is_none_or(|editor| editor.draft.triggers.len() >= automations::MAX_TRIGGERS)
         {
             return;
         }

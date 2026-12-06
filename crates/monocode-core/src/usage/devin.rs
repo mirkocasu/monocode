@@ -1,20 +1,15 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use serde::Serialize;
+use super::{FetchError, Snapshot, Window};
 use serde_json::{json, Value};
-
-fn dirs_home() -> Option<String> {
-    crate::accounts::home().map(|p| p.to_string_lossy().into_owned())
-}
 
 const DEFAULT_API_SERVER: &str = "https://server.codeium.com";
 const USER_STATUS_PATH: &str = "/exa.seat_management_pb.SeatManagementService/GetUserStatus";
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 
-#[derive(Serialize, Debug, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct DevinUsage {
+#[derive(Debug, PartialEq)]
+struct DevinUsage {
     pub name: Option<String>,
     pub email: Option<String>,
     pub plan: Option<String>,
@@ -28,50 +23,17 @@ pub struct DevinUsage {
     pub extra_usage_balance_micros: Option<i64>,
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DevinUsageFetch {
-    pub status: String,
-    pub http_status: Option<u16>,
-    pub usage: Option<DevinUsage>,
-    pub error: Option<String>,
-}
-
 /// Read the plan, identity and daily/weekly quota of the `devin auth login`
 /// account from Devin's own API server. The key never leaves this process.
 /// `cli_version` is the installed Devin CLI's version, which the server
 /// requires alongside the client's own name and version.
-fn result(
-    status: &str,
-    http_status: Option<u16>,
-    usage: Option<DevinUsage>,
-    error: Option<&str>,
-) -> DevinUsageFetch {
-    DevinUsageFetch {
-        status: status.into(),
-        http_status,
-        usage,
-        error: error.map(String::from),
-    }
-}
-
-pub(super) fn fetch_sync(app_version: &str, cli_version: &str) -> Result<DevinUsageFetch, String> {
+pub(super) fn fetch(app_version: &str, cli_version: &str) -> Result<Snapshot, FetchError> {
     let cli_version = cli_version.trim();
     if !valid_version(cli_version) {
-        return Ok(result(
-            "error",
-            None,
-            None,
-            Some("Devin CLI version unknown"),
-        ));
+        return Err(FetchError::failed("Devin CLI version unknown"));
     }
     let Some(credentials) = read_credentials() else {
-        return Ok(result(
-            "unavailable",
-            None,
-            None,
-            Some("Devin not signed in"),
-        ));
+        return Err(FetchError::not_signed_in("Devin not signed in"));
     };
     let body = json!({
         "metadata": {
@@ -94,36 +56,58 @@ pub(super) fn fetch_sync(app_version: &str, cli_version: &str) -> Result<DevinUs
         .send_string(&body.to_string());
     match response {
         Ok(response) => {
-            let http_status = response.status();
             let text = response.into_string().unwrap_or_default();
-            match serde_json::from_str::<Value>(&text)
+            serde_json::from_str::<Value>(&text)
                 .ok()
                 .and_then(|v| parse_user_status(&v))
-            {
-                Some(usage) => Ok(result("ok", Some(http_status), Some(usage), None)),
-                None => Ok(result(
-                    "error",
-                    Some(http_status),
-                    None,
-                    Some("Devin usage response was unexpected"),
-                )),
-            }
+                .map(snapshot)
+                .ok_or_else(|| FetchError::failed("Devin usage response was unexpected"))
         }
         Err(ureq::Error::Status(status, response)) => {
             let _ = response.into_string();
-            let message = if status == 401 || status == 403 {
+            Err(FetchError::failed(if status == 401 || status == 403 {
                 "Devin sign-in expired".to_string()
             } else {
                 format!("Devin usage request failed ({status})")
-            };
-            Ok(result("error", Some(status), None, Some(&message)))
+            }))
         }
-        Err(error) => Ok(result(
-            "error",
-            None,
-            None,
-            Some(&format!("Devin usage request failed: {error}")),
-        )),
+        Err(error) => Err(FetchError::failed(format!(
+            "Devin usage request failed: {error}"
+        ))),
+    }
+}
+
+fn snapshot(usage: DevinUsage) -> Snapshot {
+    let mut windows = Vec::new();
+    for (remaining, resets_at, minutes) in [
+        (usage.daily_remaining_percent, usage.daily_resets_at, 1440),
+        (
+            usage.weekly_remaining_percent,
+            usage.weekly_resets_at,
+            10080,
+        ),
+    ] {
+        if let Some(remaining) = remaining.filter(|n| n.is_finite()) {
+            windows.push(Window {
+                used_percent: (100. - remaining).clamp(0., 100.),
+                minutes,
+                resets_at,
+            });
+        }
+    }
+    Snapshot {
+        windows,
+        updated_at: crate::time::now_ms() as i64,
+        extra_usage_balance: usage
+            .extra_usage_balance_micros
+            .map(|n| n as f64 / 1_000_000.),
+        identity: Some(crate::accounts::Identity {
+            name: usage.name,
+            email: usage.email,
+            plan: usage.plan,
+            organization: None,
+        }),
+        ..Default::default()
     }
 }
 
@@ -151,7 +135,7 @@ fn credentials_candidates() -> Vec<PathBuf> {
         env("APPDATA"),
         env("XDG_DATA_HOME"),
         env("XDG_CONFIG_HOME"),
-        dirs_home().map(PathBuf::from),
+        crate::util::env::home(),
     )
 }
 

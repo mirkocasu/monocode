@@ -1,205 +1,173 @@
-//! Native adapter of the original Tauri Inbox provider. Network parsing and secret-file formats remain identical.
+//! Network parsing and secret-file formats are the desktop app's.
 use std::collections::{HashMap, HashSet};
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::path::Path;
+use std::sync::OnceLock;
 
-use serde::Serialize;
+use super::adapter::{shared_agent, Adapter, ConfigFile, Credentials, ListRequest, Listing};
+use super::{Comment, Details, Item, Label, OptionRow, Person, Provider, Status, Thread};
+use crate::util::json::trimmed_field;
 use serde_json::{json, Value};
 
 const LINEAR_API: &str = "https://api.linear.app/graphql";
-const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
-const DEFAULT_LIMIT: u32 = 40;
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LinearStatus {
-    pub connected: bool,
+const TOKEN_FILE: &str = "linear-token";
+static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+
+pub(super) struct Linear<'a> {
+    pub data_dir: &'a Path,
 }
 
-#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct LinearTeam {
-    pub id: String,
-    pub key: String,
-    pub name: String,
-}
-
-#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct LinearLabel {
-    pub name: String,
-    pub color: String,
-}
-
-#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct LinearAssignee {
-    pub login: String,
-    pub avatar_url: String,
-}
-
-#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct LinearIssue {
-    pub provider: String,
-    pub kind: String,
-    pub id: String,
-    pub identifier: String,
-    pub number: i64,
-    pub title: String,
-    pub url: String,
-    pub state: String,
-    pub state_type: String,
-    pub updated_at: String,
-    pub labels: Vec<LinearLabel>,
-    pub assignees: Vec<LinearAssignee>,
-    pub draft: bool,
-    pub repo: String,
-    pub team_id: String,
-    pub team_name: String,
-    pub project_id: String,
-    pub project_name: String,
-    pub project_path: String,
-}
-
-#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct LinearIssueDetails {
-    pub body: String,
-    pub author: String,
-    pub author_avatar_url: String,
-}
-
-#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct LinearIssueComment {
-    pub id: String,
-    pub kind: String,
-    pub author: String,
-    pub author_avatar_url: String,
-    pub body: String,
-    pub created_at: String,
-    pub url: String,
-    pub state: String,
-    pub path: String,
-    pub line: Option<i64>,
-    pub resolved: bool,
-    pub thread_id: String,
-    pub replies: Vec<LinearIssueComment>,
-}
-
-#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct LinearIssueThread {
-    pub comments: Vec<LinearIssueComment>,
-    pub truncated: bool,
-    pub review_decision: String,
-    pub base_ref_name: String,
-    pub head_ref_name: String,
-}
-
-pub fn linear_status(app: PathBuf) -> Result<LinearStatus, String> {
-    Ok(LinearStatus {
-        connected: read_token(&app)?.is_some(),
-    })
-}
-
-pub fn linear_set_token(app: PathBuf, token: String) -> Result<LinearStatus, String> {
-    let trimmed = token.trim().to_string();
-    if trimmed.is_empty() {
-        delete_token(&app)?;
-        return Ok(LinearStatus { connected: false });
+impl Linear<'_> {
+    fn token_file(&self) -> ConfigFile {
+        ConfigFile::new(self.data_dir, TOKEN_FILE)
     }
-    graphql_with_token(&trimmed, VIEWER_QUERY, json!({}))?;
-    write_token(&app, &trimmed)?;
-    Ok(LinearStatus { connected: true })
+    fn token(&self) -> Result<String, String> {
+        read_token(self.data_dir)?.ok_or_else(|| "Connect Linear in Settings".to_string())
+    }
 }
 
-pub fn linear_list_teams(app: PathBuf) -> Result<Vec<LinearTeam>, String> {
-    let token = require_token(&app)?;
-    let data = graphql_with_token(&token, TEAMS_QUERY, json!({}))?;
-    parse_linear_teams(&data)
+impl Adapter for Linear<'_> {
+    fn status(&self) -> Result<Status, String> {
+        Ok(Status {
+            connected: read_token(self.data_dir)?.is_some(),
+            ..Default::default()
+        })
+    }
+
+    fn connect(&self, credentials: Credentials) -> Result<Status, String> {
+        let token = credentials.token.trim();
+        if token.is_empty() {
+            return Err("Enter an API token".into());
+        }
+        graphql_with_token(token, VIEWER_QUERY, json!({}))?;
+        self.token_file().write_text(token)?;
+        self.status()
+    }
+
+    fn disconnect(&self, _url: &str) -> Result<Status, String> {
+        self.token_file().delete()?;
+        self.status()
+    }
+
+    fn list(&self, request: &ListRequest) -> Result<Listing, String> {
+        let token = self.token()?;
+        let state = request.state;
+        let teams = fetch_linear_teams(|after| {
+            graphql_with_token(&token, TEAMS_QUERY, json!({ "after": after }))
+        })?;
+        let visible = teams
+            .iter()
+            .filter(|team| !state.hidden_linear_teams.contains(&team.id))
+            .map(|team| team.id.clone())
+            .collect::<Vec<_>>();
+        let options = teams;
+        if !state.hidden_linear_teams.is_empty() && visible.is_empty() {
+            return Ok(Listing {
+                items: vec![],
+                options,
+            });
+        }
+        let filter = issue_filter(
+            state.filters.assigned_to_me,
+            state.filters.fetch_state(),
+            if state.hidden_linear_teams.is_empty() {
+                &[]
+            } else {
+                &visible
+            },
+        );
+        let data = graphql_with_token(
+            &token,
+            ISSUES_QUERY,
+            json!({ "first": request.limit.clamp(1, 100), "filter": filter }),
+        )?;
+        Ok(Listing {
+            items: parse_linear_issues(&data)?,
+            options,
+        })
+    }
+
+    fn details(&self, item: &Item) -> Result<Details, String> {
+        let token = self.token()?;
+        let id = item.id.trim();
+        if id.is_empty() {
+            return Err("Missing Linear issue".into());
+        }
+        let data = graphql_with_token(&token, ISSUE_QUERY, json!({ "id": id }))?;
+        parse_linear_issue_details(&data)
+    }
+
+    fn thread(&self, item: &Item) -> Result<Thread, String> {
+        let token = self.token()?;
+        let id = item.id.trim();
+        if !valid_linear_id(id) {
+            return Err("Missing Linear issue".into());
+        }
+        let data = graphql_with_token(&token, ISSUE_COMMENTS_QUERY, json!({ "id": id }))?;
+        parse_linear_issue_thread(&data)
+    }
+
+    fn comment(&self, item: &Item, body: &str, reply_to: &str) -> Result<String, String> {
+        let token = self.token()?;
+        let id = item.id.trim();
+        if !valid_linear_id(id) {
+            return Err("Missing Linear issue".into());
+        }
+        let body = body.trim();
+        if body.is_empty() {
+            return Err("Comment cannot be empty".into());
+        }
+        let parent = reply_to.trim();
+        if !parent.is_empty() && !valid_linear_id(parent) {
+            return Err("Invalid Linear comment".into());
+        }
+        let mut input = serde_json::Map::new();
+        input.insert("issueId".into(), json!(id));
+        input.insert("body".into(), json!(body));
+        if !parent.is_empty() {
+            input.insert("parentId".into(), json!(parent));
+        }
+        let data = graphql_with_token(
+            &token,
+            COMMENT_CREATE_MUTATION,
+            json!({ "input": Value::Object(input) }),
+        )?;
+        parse_linear_comment_create(&data)
+    }
 }
 
-pub fn linear_list_issues(
-    app: PathBuf,
-    assigned_to_me: bool,
-    state: String,
-    team_ids: Vec<String>,
-    limit: Option<u32>,
-) -> Result<Vec<LinearIssue>, String> {
-    let Some(token) = read_token(&app)? else {
-        return Ok(Vec::new());
-    };
-    let limit = limit.unwrap_or(DEFAULT_LIMIT).clamp(1, 100);
-    let filter = issue_filter(assigned_to_me, &state, &team_ids);
-    let data = graphql_with_token(
-        &token,
-        ISSUES_QUERY,
-        json!({ "first": limit, "filter": filter }),
-    )?;
-    parse_linear_issues(&data)
-}
-
-pub fn linear_issue_details(app: PathBuf, id: String) -> Result<LinearIssueDetails, String> {
-    let token = require_token(&app)?;
-    let id = id.trim();
-    if id.is_empty() {
-        return Err("Missing Linear issue".into());
+/// Every team, a page at a time: with any team hidden, the visible ones become
+/// the issue filter, so a team missing here would lose its issues.
+fn fetch_linear_teams(
+    mut fetch: impl FnMut(Option<&str>) -> Result<Value, String>,
+) -> Result<Vec<OptionRow>, String> {
+    let mut teams = Vec::new();
+    let mut after: Option<String> = None;
+    loop {
+        let data = fetch(after.as_deref())?;
+        teams.extend(parse_linear_teams(&data)?);
+        let next = data
+            .pointer("/teams/pageInfo")
+            .filter(|page| page["hasNextPage"] == true)
+            .and_then(|page| page["endCursor"].as_str())
+            .map(str::to_owned);
+        match next {
+            Some(cursor) if after.as_deref() != Some(cursor.as_str()) => after = Some(cursor),
+            Some(_) => return Err("Linear team pagination did not advance".into()),
+            None => break,
+        }
     }
-    let data = graphql_with_token(&token, ISSUE_QUERY, json!({ "id": id }))?;
-    parse_linear_issue_details(&data)
-}
-
-pub fn linear_issue_thread(app: PathBuf, id: String) -> Result<LinearIssueThread, String> {
-    let token = require_token(&app)?;
-    let id = id.trim();
-    if !valid_linear_id(id) {
-        return Err("Missing Linear issue".into());
-    }
-    let data = graphql_with_token(&token, ISSUE_COMMENTS_QUERY, json!({ "id": id }))?;
-    parse_linear_issue_thread(&data)
-}
-
-pub fn linear_issue_comment(
-    app: PathBuf,
-    id: String,
-    body: String,
-    parent_id: String,
-) -> Result<String, String> {
-    let token = require_token(&app)?;
-    let id = id.trim();
-    if !valid_linear_id(id) {
-        return Err("Missing Linear issue".into());
-    }
-    let body = body.trim();
-    if body.is_empty() {
-        return Err("Comment cannot be empty".into());
-    }
-    let parent = parent_id.trim();
-    if !parent.is_empty() && !valid_linear_id(parent) {
-        return Err("Invalid Linear comment".into());
-    }
-    let mut input = serde_json::Map::new();
-    input.insert("issueId".into(), json!(id));
-    input.insert("body".into(), json!(body));
-    if !parent.is_empty() {
-        input.insert("parentId".into(), json!(parent));
-    }
-    let data = graphql_with_token(
-        &token,
-        COMMENT_CREATE_MUTATION,
-        json!({ "input": Value::Object(input) }),
-    )?;
-    parse_linear_comment_create(&data)
+    let mut seen = std::collections::HashSet::new();
+    teams.retain(|team| seen.insert(team.id.clone()));
+    Ok(teams)
 }
 
 const VIEWER_QUERY: &str = "query { viewer { id } }";
 const TEAMS_QUERY: &str = r#"
-query {
-  teams(first: 50) {
+query InboxTeams($after: String) {
+  teams(first: 50, after: $after) {
     nodes { id key name }
+    pageInfo { hasNextPage endCursor }
   }
 }
 "#;
@@ -279,6 +247,14 @@ fn issue_filter(assigned_to_me: bool, state: &str, team_ids: &[String]) -> Value
     Value::Object(filter)
 }
 
+/// The Authorization header for the stored key, if there is one.
+pub(super) fn authorization(app: &Path) -> Option<String> {
+    read_token(app)
+        .ok()
+        .flatten()
+        .map(|token| linear_authorization(&token))
+}
+
 fn linear_authorization(token: &str) -> String {
     let trimmed = token.trim();
     trimmed
@@ -291,7 +267,7 @@ fn linear_authorization(token: &str) -> String {
 
 fn graphql_with_token(token: &str, query: &str, variables: Value) -> Result<Value, String> {
     let authorization = linear_authorization(token);
-    let agent = ureq::AgentBuilder::new().timeout(HTTP_TIMEOUT).build();
+    let agent = shared_agent(&AGENT, true);
     let payload = serde_json::to_string(&json!({ "query": query, "variables": variables }))
         .map_err(|error| error.to_string())?;
     let result = agent
@@ -360,7 +336,7 @@ fn graphql_error_message_from_value(parsed: &Value) -> Option<String> {
         .filter(|message| !message.is_empty())
 }
 
-fn parse_linear_teams(data: &Value) -> Result<Vec<LinearTeam>, String> {
+fn parse_linear_teams(data: &Value) -> Result<Vec<OptionRow>, String> {
     let nodes = data
         .pointer("/teams/nodes")
         .and_then(Value::as_array)
@@ -368,18 +344,18 @@ fn parse_linear_teams(data: &Value) -> Result<Vec<LinearTeam>, String> {
     Ok(nodes
         .iter()
         .filter_map(|node| {
-            let id = string_field(node, "id")?;
-            let key = string_field(node, "key").unwrap_or_default();
-            let name = string_field(node, "name").unwrap_or_else(|| key.clone());
+            let id = trimmed_field(node, "id")?;
+            let key = trimmed_field(node, "key").unwrap_or_default();
+            let name = trimmed_field(node, "name").unwrap_or_else(|| key.clone());
             if id.is_empty() {
                 return None;
             }
-            Some(LinearTeam { id, key, name })
+            Some(OptionRow { id, key, name })
         })
         .collect())
 }
 
-fn parse_linear_issues(data: &Value) -> Result<Vec<LinearIssue>, String> {
+fn parse_linear_issues(data: &Value) -> Result<Vec<Item>, String> {
     let nodes = data
         .pointer("/issues/nodes")
         .and_then(Value::as_array)
@@ -387,46 +363,46 @@ fn parse_linear_issues(data: &Value) -> Result<Vec<LinearIssue>, String> {
     Ok(nodes.iter().filter_map(parse_linear_issue).collect())
 }
 
-fn parse_linear_issue(node: &Value) -> Option<LinearIssue> {
-    let id = string_field(node, "id")?;
+fn parse_linear_issue(node: &Value) -> Option<Item> {
+    let id = trimmed_field(node, "id")?;
     if id.is_empty() {
         return None;
     }
-    let identifier = string_field(node, "identifier").unwrap_or_default();
+    let identifier = trimmed_field(node, "identifier").unwrap_or_default();
     let number = node.get("number").and_then(Value::as_i64).unwrap_or(0);
     let team = node.get("team");
     let team_id = team
-        .and_then(|value| string_field(value, "id"))
+        .and_then(|value| trimmed_field(value, "id"))
         .unwrap_or_default();
     let team_key = team
-        .and_then(|value| string_field(value, "key"))
+        .and_then(|value| trimmed_field(value, "key"))
         .unwrap_or_default();
     let team_name = team
-        .and_then(|value| string_field(value, "name"))
+        .and_then(|value| trimmed_field(value, "name"))
         .unwrap_or_else(|| team_key.clone());
     let project = node.get("project");
     let project_id = project
-        .and_then(|value| string_field(value, "id"))
+        .and_then(|value| trimmed_field(value, "id"))
         .unwrap_or_default();
     let project_name = project
-        .and_then(|value| string_field(value, "name"))
+        .and_then(|value| trimmed_field(value, "name"))
         .unwrap_or_default();
     let state = node.get("state");
-    Some(LinearIssue {
-        provider: "linear".into(),
+    Some(Item {
+        provider: Provider::Linear,
         kind: "linear".into(),
         id,
         identifier,
         number,
-        title: string_field(node, "title").unwrap_or_default(),
-        url: string_field(node, "url").unwrap_or_default(),
+        title: trimmed_field(node, "title").unwrap_or_default(),
+        url: trimmed_field(node, "url").unwrap_or_default(),
         state: state
-            .and_then(|value| string_field(value, "name"))
+            .and_then(|value| trimmed_field(value, "name"))
             .unwrap_or_else(|| "Open".into()),
         state_type: state
-            .and_then(|value| string_field(value, "type"))
+            .and_then(|value| trimmed_field(value, "type"))
             .unwrap_or_default(),
-        updated_at: string_field(node, "updatedAt").unwrap_or_default(),
+        updated_at: trimmed_field(node, "updatedAt").unwrap_or_default(),
         labels: parse_labels(node),
         assignees: parse_assignees(node),
         draft: false,
@@ -435,11 +411,11 @@ fn parse_linear_issue(node: &Value) -> Option<LinearIssue> {
         team_name,
         project_id,
         project_name,
-        project_path: String::new(),
+        ..Item::default()
     })
 }
 
-fn parse_linear_issue_details(data: &Value) -> Result<LinearIssueDetails, String> {
+fn parse_linear_issue_details(data: &Value) -> Result<Details, String> {
     let issue = data
         .get("issue")
         .ok_or_else(|| "Linear did not return that issue".to_string())?;
@@ -450,14 +426,15 @@ fn parse_linear_issue_details(data: &Value) -> Result<LinearIssueDetails, String
     } else {
         assignee
     };
-    Ok(LinearIssueDetails {
-        body: string_field(issue, "description").unwrap_or_default(),
+    Ok(Details {
+        body: trimmed_field(issue, "description").unwrap_or_default(),
         author: author.unwrap_or_default(),
         author_avatar_url,
+        ..Details::default()
     })
 }
 
-fn parse_linear_issue_thread(data: &Value) -> Result<LinearIssueThread, String> {
+fn parse_linear_issue_thread(data: &Value) -> Result<Thread, String> {
     let issue = data
         .get("issue")
         .ok_or_else(|| "Linear did not return that issue".to_string())?;
@@ -473,50 +450,43 @@ fn parse_linear_issue_thread(data: &Value) -> Result<LinearIssueThread, String> 
         .and_then(Value::as_array)
         .ok_or_else(|| "Linear did not return comments".to_string())?;
     let rows: Vec<ParsedLinearComment> = nodes.iter().filter_map(parse_linear_comment).collect();
-    Ok(LinearIssueThread {
+    Ok(Thread {
         comments: nest_linear_comments(rows),
         truncated,
-        review_decision: String::new(),
-        base_ref_name: String::new(),
-        head_ref_name: String::new(),
+        ..Thread::default()
     })
 }
 
 struct ParsedLinearComment {
     id: String,
     parent_id: String,
-    comment: LinearIssueComment,
+    comment: Comment,
 }
 
 fn parse_linear_comment(node: &Value) -> Option<ParsedLinearComment> {
-    let id = string_field(node, "id").filter(|value| !value.is_empty())?;
+    let id = trimmed_field(node, "id").filter(|value| !value.is_empty())?;
     let (author, author_avatar_url) = person_fields(node.get("user"));
     let parent_id = node
         .get("parent")
-        .and_then(|parent| string_field(parent, "id"))
+        .and_then(|parent| trimmed_field(parent, "id"))
         .unwrap_or_default();
     Some(ParsedLinearComment {
         id: id.clone(),
         parent_id,
-        comment: LinearIssueComment {
+        comment: Comment {
             id,
             kind: "comment".into(),
             author: author.unwrap_or_default(),
             author_avatar_url,
-            body: string_field(node, "body").unwrap_or_default(),
-            created_at: string_field(node, "createdAt").unwrap_or_default(),
-            url: string_field(node, "url").unwrap_or_default(),
-            state: String::new(),
-            path: String::new(),
-            line: None,
-            resolved: false,
-            thread_id: String::new(),
-            replies: Vec::new(),
+            body: trimmed_field(node, "body").unwrap_or_default(),
+            created_at: trimmed_field(node, "createdAt").unwrap_or_default(),
+            url: trimmed_field(node, "url").unwrap_or_default(),
+            ..Comment::default()
         },
     })
 }
 
-fn nest_linear_comments(mut rows: Vec<ParsedLinearComment>) -> Vec<LinearIssueComment> {
+fn nest_linear_comments(mut rows: Vec<ParsedLinearComment>) -> Vec<Comment> {
     rows.sort_by(|left, right| left.comment.created_at.cmp(&right.comment.created_at));
     let ids: HashSet<String> = rows.iter().map(|row| row.id.clone()).collect();
     let mut parent_of = HashMap::new();
@@ -526,7 +496,7 @@ fn nest_linear_comments(mut rows: Vec<ParsedLinearComment>) -> Vec<LinearIssueCo
         }
     }
     let mut top = Vec::new();
-    let mut replies: HashMap<String, Vec<LinearIssueComment>> = HashMap::new();
+    let mut replies: HashMap<String, Vec<Comment>> = HashMap::new();
     for row in rows {
         let root = linear_comment_root(&row.id, &parent_of);
         if root == row.id {
@@ -568,7 +538,7 @@ fn parse_linear_comment_create(data: &Value) -> Result<String, String> {
     }
     Ok(payload
         .get("comment")
-        .and_then(|comment| string_field(comment, "url"))
+        .and_then(|comment| trimmed_field(comment, "url"))
         .unwrap_or_default())
 }
 
@@ -581,28 +551,28 @@ fn valid_linear_id(id: &str) -> bool {
             .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
 }
 
-fn parse_labels(node: &Value) -> Vec<LinearLabel> {
+fn parse_labels(node: &Value) -> Vec<Label> {
     node.pointer("/labels/nodes")
         .and_then(Value::as_array)
         .map(|nodes| {
             nodes
                 .iter()
                 .filter_map(|label| {
-                    let name = string_field(label, "name")?;
-                    let color = string_field(label, "color")
+                    let name = trimmed_field(label, "name")?;
+                    let color = trimmed_field(label, "color")
                         .unwrap_or_default()
                         .trim_start_matches('#')
                         .to_string();
-                    Some(LinearLabel { name, color })
+                    Some(Label { name, color })
                 })
                 .collect()
         })
         .unwrap_or_default()
 }
 
-fn parse_assignees(node: &Value) -> Vec<LinearAssignee> {
+fn parse_assignees(node: &Value) -> Vec<Person> {
     let (name, avatar_url) = person_fields(node.get("assignee"));
-    name.map(|login| vec![LinearAssignee { login, avatar_url }])
+    name.map(|login| vec![Person { login, avatar_url }])
         .unwrap_or_default()
 }
 
@@ -612,84 +582,141 @@ fn person_fields(node: Option<&Value>) -> (Option<String>, String) {
     };
     (
         display_name(Some(node)),
-        string_field(node, "avatarUrl").unwrap_or_default(),
+        trimmed_field(node, "avatarUrl").unwrap_or_default(),
     )
 }
 
 fn display_name(node: Option<&Value>) -> Option<String> {
     let node = node?;
-    string_field(node, "displayName")
+    trimmed_field(node, "displayName")
         .filter(|value| !value.is_empty())
-        .or_else(|| string_field(node, "name"))
+        .or_else(|| trimmed_field(node, "name"))
         .filter(|value| !value.is_empty())
 }
 
-fn string_field(value: &Value, key: &str) -> Option<String> {
-    value
-        .get(key)
-        .and_then(Value::as_str)
-        .map(|text| text.trim().to_string())
+fn read_token(data_dir: &Path) -> Result<Option<String>, String> {
+    Ok(ConfigFile::new(data_dir, TOKEN_FILE)
+        .read_text()?
+        .map(|raw| raw.trim().to_string())
+        .filter(|token| !token.is_empty()))
 }
 
-fn token_path(app: &Path) -> Result<PathBuf, String> {
-    Ok(app.join("linear-token"))
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-fn read_token(app: &Path) -> Result<Option<String>, String> {
-    let path = token_path(app)?;
-    match fs::read_to_string(&path) {
-        Ok(raw) => {
-            let token = raw.trim().to_string();
-            if token.is_empty() {
-                Ok(None)
-            } else {
-                Ok(Some(token))
-            }
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error.to_string()),
+    #[test]
+    fn teams_are_read_past_the_first_page() {
+        let page = |from: usize, to: usize, next: Option<&str>| {
+            let nodes: Vec<_> = (from..to)
+                .map(|n| json!({"id": format!("t{n}"), "key": format!("T{n}"), "name": "Team"}))
+                .collect();
+            json!({"teams": {"nodes": nodes,
+                "pageInfo": {"hasNextPage": next.is_some(), "endCursor": next}}})
+        };
+        let mut cursors = Vec::new();
+        let teams = fetch_linear_teams(|after| {
+            cursors.push(after.map(str::to_owned));
+            Ok(match after {
+                None => page(0, 50, Some("c50")),
+                Some(_) => page(50, 60, None),
+            })
+        })
+        .unwrap();
+        assert_eq!(teams.len(), 60);
+        assert_eq!(teams[59].id, "t59");
+        assert_eq!(cursors, [None, Some("c50".into())]);
+        assert!(fetch_linear_teams(|_| Ok(page(0, 1, Some("same")))).is_err());
     }
-}
 
-fn require_token(app: &Path) -> Result<String, String> {
-    read_token(app)?.ok_or_else(|| "Connect Linear in Settings".to_string())
-}
-
-fn write_token(app: &Path, token: &str) -> Result<(), String> {
-    let path = token_path(app)?;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-    }
-    write_secret_file(&path, token)
-}
-
-fn delete_token(app: &Path) -> Result<(), String> {
-    let path = token_path(app)?;
-    match fs::remove_file(&path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error.to_string()),
-    }
-}
-
-fn write_secret_file(path: &std::path::Path, token: &str) -> Result<(), String> {
     #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut file = fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)
-            .map_err(|error| error.to_string())?;
-        file.write_all(token.as_bytes())
-            .map_err(|error| error.to_string())?;
-        Ok(())
+    #[test]
+    fn reconnecting_makes_an_old_readable_token_file_private() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        let app = tempfile::tempdir().unwrap();
+        let path = app.path().join(TOKEN_FILE);
+        fs::write(&path, "old-token").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        ConfigFile::new(app.path(), TOKEN_FILE)
+            .write_text("new-token")
+            .unwrap();
+        assert_eq!(
+            read_token(app.path()).unwrap().as_deref(),
+            Some("new-token")
+        );
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
-    #[cfg(not(unix))]
-    {
-        fs::write(path, token).map_err(|error| error.to_string())
+
+    #[test]
+    fn a_recorded_issue_list_fills_the_shared_item() {
+        let data = json!({"issues":{"nodes":[{"id":"uuid-1","identifier":"MON-7","number":7,
+            "title":"Fix sync","url":"https://linear.app/acme/issue/MON-7","updatedAt":"2026-10-02T09:30:00.000Z",
+            "state":{"name":"In Progress","type":"started"},"team":{"id":"t1","key":"MON","name":"Monocode"},
+            "project":{"id":"p1","name":"Native"},"labels":{"nodes":[{"name":"bug","color":"#ff0000"}]},
+            "assignee":{"name":"ada","displayName":"Ada","avatarUrl":"https://x/a.png"}}]}});
+        let items = parse_linear_issues(&data).unwrap();
+        assert_eq!(
+            items,
+            [Item {
+                provider: Provider::Linear,
+                kind: "linear".into(),
+                id: "uuid-1".into(),
+                identifier: "MON-7".into(),
+                number: 7,
+                title: "Fix sync".into(),
+                url: "https://linear.app/acme/issue/MON-7".into(),
+                state: "In Progress".into(),
+                state_type: "started".into(),
+                updated_at: "2026-10-02T09:30:00.000Z".into(),
+                labels: vec![Label {
+                    name: "bug".into(),
+                    color: "ff0000".into()
+                }],
+                assignees: vec![Person {
+                    login: "Ada".into(),
+                    avatar_url: "https://x/a.png".into()
+                }],
+                repo: "MON".into(),
+                team_id: "t1".into(),
+                team_name: "Monocode".into(),
+                project_id: "p1".into(),
+                project_name: "Native".into(),
+                ..Item::default()
+            }]
+        );
+    }
+
+    #[test]
+    fn recorded_details_and_comments_fill_the_shared_types() {
+        let details = parse_linear_issue_details(&json!({"issue":{"description":"Body",
+            "creator":{"displayName":"Bob","avatarUrl":"https://x/b.png"}}}))
+        .unwrap();
+        assert_eq!(details.body, "Body");
+        assert_eq!(details.author, "Bob");
+        assert_eq!(details.author_avatar_url, "https://x/b.png");
+
+        let thread = parse_linear_issue_thread(&json!({"issue":{"comments":{
+            "pageInfo":{"hasNextPage":false},"nodes":[
+            {"id":"c1","body":"First","createdAt":"2026-10-02T10:00:00Z","url":"https://l/c1",
+             "user":{"displayName":"Bob","avatarUrl":"https://x/b.png"},"parent":null},
+            {"id":"c2","body":"Reply","createdAt":"2026-10-02T11:00:00Z","url":"https://l/c2",
+             "user":{"name":"ada"},"parent":{"id":"c1"}}]}}}))
+        .unwrap();
+        assert_eq!(thread.comments.len(), 1);
+        let first = &thread.comments[0];
+        assert_eq!(
+            (
+                first.id.as_str(),
+                first.author.as_str(),
+                first.kind.as_str()
+            ),
+            ("c1", "Bob", "comment")
+        );
+        assert_eq!(first.replies.len(), 1);
+        assert_eq!(first.replies[0].author, "ada");
     }
 }

@@ -1,16 +1,22 @@
-//! Native adapter of the original Tauri Inbox provider. Network parsing and secret-file formats remain identical.
+//! Network parsing and secret-file formats are the desktop app's.
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::time::Duration;
+use std::sync::OnceLock;
 
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-const DEFAULT_LIMIT: u32 = 40;
-const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
+use super::adapter::{
+    cached_repos, encode_path_component as encode_segment, list_by_repo, repo_from_remotes,
+    shared_agent, validate_item, validate_kind, Adapter, ConfigFile, Credentials, ListRequest,
+    Listing,
+};
+use super::{Comment, Details, Diff, DiffFile, Item, Label, Person, Provider, Status, Thread};
+use crate::util::json::trimmed_field;
+
+const CONFIG_FILE: &str = "azure-devops-config.json";
 const MAX_DIFF_BYTES: usize = 2 * 1024 * 1024;
 /// Per-file content cap for hunk generation; larger files stay listed.
 const MAX_DIFF_FILE_BYTES: usize = 512 * 1024;
@@ -20,14 +26,7 @@ const USER_AGENT: &str = "MonoCode";
 const API_VERSION: &str = "7.1";
 const CONNECTION_DATA_API_VERSION: &str = "7.1-preview.1";
 const WIT_COMMENTS_API_VERSION: &str = "7.1-preview.4";
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AzureDevOpsStatus {
-    pub connected: bool,
-    pub url: String,
-    pub organization: String,
-}
+static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
 
 #[derive(Serialize, Deserialize, Clone)]
 struct AzureDevOpsConfig {
@@ -35,243 +34,136 @@ struct AzureDevOpsConfig {
     token: String,
 }
 
-#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct AzureDevOpsLabel {
-    pub name: String,
-    pub color: String,
+pub(super) struct AzureDevOps<'a> {
+    pub data_dir: &'a Path,
 }
 
-#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct AzureDevOpsAssignee {
-    pub login: String,
-    pub avatar_url: String,
+impl AzureDevOps<'_> {
+    fn config_file(&self) -> ConfigFile {
+        ConfigFile::new(self.data_dir, CONFIG_FILE)
+    }
+    fn config(&self) -> Result<Option<AzureDevOpsConfig>, String> {
+        read_config(&self.config_file())
+    }
+    fn require_config(&self) -> Result<AzureDevOpsConfig, String> {
+        self.config()?
+            .ok_or_else(|| "Connect Azure DevOps in Settings".to_string())
+    }
 }
 
-#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct AzureDevOpsWorkItem {
-    pub kind: String,
-    pub number: i64,
-    pub title: String,
-    pub url: String,
-    pub state: String,
-    pub updated_at: String,
-    pub labels: Vec<AzureDevOpsLabel>,
-    pub assignees: Vec<AzureDevOpsAssignee>,
-    pub draft: bool,
-    pub repo: String,
-    pub attention_reason: String,
-}
+impl Adapter for AzureDevOps<'_> {
+    fn status(&self) -> Result<Status, String> {
+        Ok(match self.config()? {
+            Some(config) => Status {
+                connected: true,
+                organization: organization_from_url(&config.url),
+                url: config.url,
+                ..Default::default()
+            },
+            None => Status::default(),
+        })
+    }
 
-#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct AzureDevOpsWorkItemDetails {
-    pub body: String,
-    pub author: String,
-    pub author_avatar_url: String,
-    pub base_ref_name: String,
-    pub head_ref_name: String,
-    pub review_decision: String,
-}
+    fn connect(&self, credentials: Credentials) -> Result<Status, String> {
+        let url = normalize_azure_devops_url(&credentials.url)?;
+        let token = credentials.token.trim().to_string();
+        if token.is_empty() {
+            return Err("Enter an API token".into());
+        }
+        let config = AzureDevOpsConfig { url, token };
+        // Validates the PAT and fails fast on 401/203 (non-visualstudio passthrough).
+        let user_id = azure_current_user_id(&config)?;
+        if user_id.trim().is_empty() {
+            return Err("Azure DevOps did not return the current user".into());
+        }
+        self.config_file().write(&config)?;
+        Ok(Status {
+            connected: true,
+            organization: organization_from_url(&config.url),
+            url: config.url,
+            ..Default::default()
+        })
+    }
 
-#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct AzureDevOpsWorkItemComment {
-    pub id: String,
-    pub kind: String,
-    pub author: String,
-    pub author_avatar_url: String,
-    pub body: String,
-    pub created_at: String,
-    pub url: String,
-    pub state: String,
-    pub path: String,
-    pub line: Option<i64>,
-    pub resolved: bool,
-    pub thread_id: String,
-    pub replies: Vec<AzureDevOpsWorkItemComment>,
-}
-
-#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct AzureDevOpsWorkItemThread {
-    pub comments: Vec<AzureDevOpsWorkItemComment>,
-    pub truncated: bool,
-    pub review_decision: String,
-    pub base_ref_name: String,
-    pub head_ref_name: String,
-}
-
-#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct AzureDevOpsMrFile {
-    pub path: String,
-    pub additions: i64,
-    pub deletions: i64,
-}
-
-#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct AzureDevOpsMrDiff {
-    pub additions: i64,
-    pub deletions: i64,
-    pub files: Vec<AzureDevOpsMrFile>,
-    pub patch: String,
-    pub truncated: bool,
-}
-
-pub fn azure_devops_status(app: PathBuf) -> Result<AzureDevOpsStatus, String> {
-    let config = read_config(&app)?;
-    Ok(AzureDevOpsStatus {
-        connected: config.is_some(),
-        url: config
-            .as_ref()
-            .map(|config| config.url.clone())
-            .unwrap_or_default(),
-        organization: config
-            .as_ref()
-            .map(|config| organization_from_url(&config.url))
-            .unwrap_or_default(),
-    })
-}
-
-pub fn azure_devops_set_config(
-    app: PathBuf,
-    url: String,
-    token: String,
-) -> Result<AzureDevOpsStatus, String> {
-    let url = normalize_azure_devops_url(&url)?;
-    let token = token.trim().to_string();
-    if token.is_empty() {
-        delete_config(&app)?;
-        let organization = organization_from_url(&url);
-        return Ok(AzureDevOpsStatus {
+    fn disconnect(&self, url: &str) -> Result<Status, String> {
+        self.config_file().delete()?;
+        let url = normalize_azure_devops_url(url).unwrap_or_default();
+        Ok(Status {
             connected: false,
+            organization: organization_from_url(&url),
             url,
-            organization,
-        });
+            ..Default::default()
+        })
     }
-    let config = AzureDevOpsConfig { url, token };
-    // Validates the PAT and fails fast on 401/203 (non-visualstudio passthrough).
-    let user_id = azure_current_user_id(&config)?;
-    if user_id.trim().is_empty() {
-        return Err("Azure DevOps did not return the current user".into());
+
+    fn list(&self, request: &ListRequest) -> Result<Listing, String> {
+        let config = self.require_config()?;
+        let state = request.state.filters.fetch_state();
+        list_by_repo(
+            Provider::AzureDevOps,
+            request,
+            |project| {
+                cached_repos(
+                    Provider::AzureDevOps,
+                    Path::new(&config.url),
+                    project,
+                    || azure_devops_repo_for(project, &config.url).map(|repo| vec![repo]),
+                )
+                .ok()
+            },
+            |_, repo, kind| {
+                azure_devops_list_work_items_for(&config, repo, kind, state, request.limit)
+            },
+            |kind| azure_devops_list_todos_for(&config, kind, request.limit),
+        )
     }
-    write_config(&app, &config)?;
-    Ok(AzureDevOpsStatus {
-        connected: true,
-        organization: organization_from_url(&config.url),
-        url: config.url,
-    })
-}
 
-pub fn azure_devops_repo(app: PathBuf, cwd: String) -> Result<String, String> {
-    let config = require_config(&app)?;
-    azure_devops_repo_for(&expand_home(&cwd), &config.url)
-}
+    fn details(&self, item: &Item) -> Result<Details, String> {
+        let config = self.require_config()?;
+        // Boards work items carry only the project name in `repo`, so per-kind
+        // validation happens inside the helper instead of here.
+        azure_devops_work_item_details_for(&config, &item.repo, &item.kind, item.number)
+    }
 
-pub fn azure_devops_list_work_items(
-    app: PathBuf,
-    cwd: String,
-    kind: String,
-    assigned_to_me: bool,
-    state: String,
-    limit: Option<u32>,
-) -> Result<Vec<AzureDevOpsWorkItem>, String> {
-    let config = require_config(&app)?;
-    let repo = azure_devops_repo_for(&expand_home(&cwd), &config.url)?;
-    azure_devops_list_work_items_for(
-        &config,
-        &repo,
-        &kind,
-        assigned_to_me,
-        &state,
-        limit.unwrap_or(DEFAULT_LIMIT),
-    )
-}
+    fn thread(&self, item: &Item) -> Result<Thread, String> {
+        let config = self.require_config()?;
+        azure_devops_work_item_thread_for(&config, &item.repo, &item.kind, item.number)
+    }
 
-pub fn azure_devops_list_todos(
-    app: PathBuf,
-    kind: String,
-    limit: Option<u32>,
-) -> Result<Vec<AzureDevOpsWorkItem>, String> {
-    let config = require_config(&app)?;
-    azure_devops_list_todos_for(&config, &kind, limit.unwrap_or(DEFAULT_LIMIT))
-}
+    fn comment(&self, item: &Item, body: &str, _reply_to: &str) -> Result<String, String> {
+        let config = self.require_config()?;
+        azure_devops_work_item_comment_for(&config, &item.repo, &item.kind, item.number, body)
+    }
 
-pub fn azure_devops_work_item_details(
-    app: PathBuf,
-    repo: String,
-    kind: String,
-    number: i64,
-) -> Result<AzureDevOpsWorkItemDetails, String> {
-    let config = require_config(&app)?;
-    // Boards work items carry only the project name in `repo`, so per-kind
-    // validation happens inside the helper instead of here.
-    azure_devops_work_item_details_for(&config, &repo, &kind, number)
-}
-
-pub fn azure_devops_work_item_thread(
-    app: PathBuf,
-    repo: String,
-    kind: String,
-    number: i64,
-) -> Result<AzureDevOpsWorkItemThread, String> {
-    let config = require_config(&app)?;
-    azure_devops_work_item_thread_for(&config, &repo, &kind, number)
-}
-
-pub fn azure_devops_work_item_comment(
-    app: PathBuf,
-    repo: String,
-    kind: String,
-    number: i64,
-    body: String,
-) -> Result<String, String> {
-    let config = require_config(&app)?;
-    azure_devops_work_item_comment_for(&config, &repo, &kind, number, &body)
-}
-
-pub fn azure_devops_mr_diff(
-    app: PathBuf,
-    repo: String,
-    number: i64,
-) -> Result<AzureDevOpsMrDiff, String> {
-    let config = require_config(&app)?;
-    let repo = validate_repo(&repo)?;
-    azure_devops_mr_diff_for(&config, &repo, number)
+    fn diff(&self, item: &Item) -> Result<Diff, String> {
+        let config = self.require_config()?;
+        let repo = validate_repo(&item.repo)?;
+        azure_devops_mr_diff_for(&config, &repo, item.number)
+    }
 }
 
 fn azure_devops_list_work_items_for(
     config: &AzureDevOpsConfig,
     repo: &str,
     kind: &str,
-    assigned_to_me: bool,
     state: &str,
     limit: u32,
-) -> Result<Vec<AzureDevOpsWorkItem>, String> {
-    validate_kind(kind)?;
+) -> Result<Vec<Item>, String> {
+    validate_kind(kind, Provider::AzureDevOps)?;
     let (project, repo_name) = split_repo(repo)?;
     let limit = limit.clamp(1, 100);
     if kind == "pr" {
-        let me = if assigned_to_me {
-            Some(azure_current_user_id(config)?)
-        } else {
-            None
-        };
-        return azure_list_prs_for(config, &project, &repo_name, me.as_deref(), state, limit);
+        return azure_list_prs_for(config, &project, &repo_name, state, limit);
     }
-    azure_list_wit_for(config, Some(&project), assigned_to_me, state, limit)
+    azure_list_wit_for(config, Some(&project), false, state, limit)
 }
 
 fn azure_devops_list_todos_for(
     config: &AzureDevOpsConfig,
     kind: &str,
     limit: u32,
-) -> Result<Vec<AzureDevOpsWorkItem>, String> {
-    validate_kind(kind)?;
+) -> Result<Vec<Item>, String> {
+    validate_kind(kind, Provider::AzureDevOps)?;
     let limit = limit.clamp(1, 100);
     if kind == "pr" {
         return azure_list_pr_reviews_for(config, limit);
@@ -290,8 +182,8 @@ fn azure_devops_work_item_details_for(
     repo: &str,
     kind: &str,
     number: i64,
-) -> Result<AzureDevOpsWorkItemDetails, String> {
-    validate_item(kind, number)?;
+) -> Result<Details, String> {
+    validate_item(kind, number, Provider::AzureDevOps)?;
     if kind == "pr" {
         let (project, repo_name) = split_repo(repo)?;
         let path = format!(
@@ -317,8 +209,8 @@ fn azure_devops_work_item_thread_for(
     repo: &str,
     kind: &str,
     number: i64,
-) -> Result<AzureDevOpsWorkItemThread, String> {
-    validate_item(kind, number)?;
+) -> Result<Thread, String> {
+    validate_item(kind, number, Provider::AzureDevOps)?;
     if kind == "pr" {
         let (project, repo_name) = split_repo(repo)?;
         let path = format!(
@@ -350,7 +242,7 @@ fn azure_devops_work_item_comment_for(
     number: i64,
     body: &str,
 ) -> Result<String, String> {
-    validate_item(kind, number)?;
+    validate_item(kind, number, Provider::AzureDevOps)?;
     let body = body.trim();
     if body.is_empty() {
         return Err("Comment cannot be empty".into());
@@ -379,15 +271,15 @@ fn azure_devops_work_item_comment_for(
         WIT_COMMENTS_API_VERSION
     );
     let response = azure_post_json(config, &path, json!({ "text": body }))?;
-    Ok(string_field(&response.value, "url").unwrap_or_default())
+    Ok(trimmed_field(&response.value, "url").unwrap_or_default())
 }
 
 fn azure_devops_mr_diff_for(
     config: &AzureDevOpsConfig,
     repo: &str,
     number: i64,
-) -> Result<AzureDevOpsMrDiff, String> {
-    validate_item("pr", number)?;
+) -> Result<Diff, String> {
+    validate_item("pr", number, Provider::AzureDevOps)?;
     let (project, repo_name) = split_repo(repo)?;
     let iterations_path = format!(
         "/{}/_apis/git/repositories/{}/pullrequests/{}/iterations?api-version={}",
@@ -399,13 +291,7 @@ fn azure_devops_mr_diff_for(
     let iterations = azure_get(config, &iterations_path)?;
     let Some((iteration_id, source_sha, base_sha)) = latest_iteration_commits(&iterations.value)
     else {
-        return Ok(AzureDevOpsMrDiff {
-            additions: 0,
-            deletions: 0,
-            files: Vec::new(),
-            patch: String::new(),
-            truncated: false,
-        });
+        return Ok(Diff::default());
     };
     let changes_path = format!(
         "/{}/_apis/git/repositories/{}/pullrequests/{}/iterations/{}/changes?$top=100&api-version={}",
@@ -417,9 +303,19 @@ fn azure_devops_mr_diff_for(
     );
     let response = azure_get(config, &changes_path)?;
     let changes = parse_iteration_change_list(&response.value);
-    let mut files: Vec<AzureDevOpsMrFile> = changes
+    assemble_diff(&changes, response.truncated, |change| {
+        diff_iteration_file(config, &project, &repo_name, change, &source_sha, &base_sha)
+    })
+}
+
+fn assemble_diff(
+    changes: &[IterationChange],
+    mut truncated: bool,
+    mut diff_file: impl FnMut(&IterationChange) -> Result<FileDiff, String>,
+) -> Result<Diff, String> {
+    let mut files: Vec<DiffFile> = changes
         .iter()
-        .map(|change| AzureDevOpsMrFile {
+        .map(|change| DiffFile {
             path: change.path.clone(),
             additions: 0,
             deletions: 0,
@@ -428,14 +324,17 @@ fn azure_devops_mr_diff_for(
     let mut patch = String::new();
     let mut additions = 0_i64;
     let mut deletions = 0_i64;
-    let mut truncated = response.truncated;
     let mut hunked = 0_usize;
+    let mut read_any = false;
+    let mut failure = None;
     for (index, change) in changes.iter().enumerate() {
         if hunked >= MAX_DIFF_HUNK_FILES {
             truncated = true;
             break;
         }
-        match diff_iteration_file(config, &project, &repo_name, change, &source_sha, &base_sha) {
+        let diff = diff_file(change);
+        read_any |= diff.is_ok();
+        match diff {
             Ok(FileDiff::Ready {
                 additions: file_adds,
                 deletions: file_dels,
@@ -460,13 +359,18 @@ fn azure_devops_mr_diff_for(
             Ok(FileDiff::Skipped { too_large }) => {
                 truncated = truncated || too_large;
             }
-            Err(_) => {
-                // A single unreadable file must not fail the whole diff; the
-                // file stays listed without hunks.
+            // A single unreadable file must not fail the whole diff; the file
+            // stays listed without hunks and the diff says it is incomplete.
+            Err(error) => {
+                failure.get_or_insert(error);
+                truncated = true;
             }
         }
     }
-    Ok(AzureDevOpsMrDiff {
+    if let Some(error) = failure.filter(|_| !read_any) {
+        return Err(error);
+    }
+    Ok(Diff {
         additions,
         deletions,
         files,
@@ -481,41 +385,17 @@ fn azure_list_prs_for(
     config: &AzureDevOpsConfig,
     project: &str,
     repo_name: &str,
-    assigned_user_id: Option<&str>,
     state: &str,
     limit: u32,
-) -> Result<Vec<AzureDevOpsWorkItem>, String> {
+) -> Result<Vec<Item>, String> {
     let repo = format!("{project}/{repo_name}");
-    let reviewer = assigned_user_id.map(str::trim).filter(|id| !id.is_empty());
     if state.trim().eq_ignore_ascii_case("all") {
-        let mut active = azure_fetch_prs(
-            config,
-            project,
-            repo_name,
-            &repo,
-            "active",
-            limit * 2,
-            reviewer,
-        )?;
-        let mut completed = azure_fetch_prs(
-            config,
-            project,
-            repo_name,
-            &repo,
-            "completed",
-            limit * 2,
-            reviewer,
-        )?;
+        let mut active = azure_fetch_prs(config, project, repo_name, &repo, "active", limit * 2)?;
+        let mut completed =
+            azure_fetch_prs(config, project, repo_name, &repo, "completed", limit * 2)?;
         // Abandoned PRs surface through the "all" view too, like closed GitHub PRs.
-        let mut abandoned = azure_fetch_prs(
-            config,
-            project,
-            repo_name,
-            &repo,
-            "abandoned",
-            limit * 2,
-            reviewer,
-        )?;
+        let mut abandoned =
+            azure_fetch_prs(config, project, repo_name, &repo, "abandoned", limit * 2)?;
         let mut items = Vec::new();
         items.append(&mut active);
         items.append(&mut completed);
@@ -524,7 +404,7 @@ fn azure_list_prs_for(
         items.truncate(limit as usize);
         return Ok(items);
     }
-    azure_fetch_prs(config, project, repo_name, &repo, "active", limit, reviewer)
+    azure_fetch_prs(config, project, repo_name, &repo, "active", limit)
 }
 
 fn azure_fetch_prs(
@@ -534,17 +414,12 @@ fn azure_fetch_prs(
     repo: &str,
     status: &str,
     limit: u32,
-    reviewer_id: Option<&str>,
-) -> Result<Vec<AzureDevOpsWorkItem>, String> {
-    let reviewer = reviewer_id
-        .map(|id| format!("&searchCriteria.reviewerId={}", encode_segment(id)))
-        .unwrap_or_default();
+) -> Result<Vec<Item>, String> {
     let path = format!(
-        "/{}/_apis/git/repositories/{}/pullrequests?searchCriteria.status={}{}&$top={}&api-version={}",
+        "/{}/_apis/git/repositories/{}/pullrequests?searchCriteria.status={}&$top={}&api-version={}",
         encode_segment(project),
         encode_segment(repo_name),
         status,
-        reviewer,
         limit.clamp(1, 100),
         API_VERSION
     );
@@ -552,10 +427,7 @@ fn azure_fetch_prs(
     parse_pr_list(&response.value, repo, &config.url)
 }
 
-fn azure_list_pr_reviews_for(
-    config: &AzureDevOpsConfig,
-    limit: u32,
-) -> Result<Vec<AzureDevOpsWorkItem>, String> {
+fn azure_list_pr_reviews_for(config: &AzureDevOpsConfig, limit: u32) -> Result<Vec<Item>, String> {
     let user_id = azure_current_user_id(config)?;
     let path = format!(
         "/_apis/git/pullrequests?searchCriteria.status=active&searchCriteria.reviewerId={}&$top={}&api-version={}",
@@ -594,7 +466,7 @@ fn azure_list_wit_for(
     assigned_to_me: bool,
     state: &str,
     limit: u32,
-) -> Result<Vec<AzureDevOpsWorkItem>, String> {
+) -> Result<Vec<Item>, String> {
     let limit = limit.clamp(1, 100);
     let wiql = wit_wiql(project, assigned_to_me, state);
     let ids = azure_query_wit_ids(config, &wiql, limit)?;
@@ -647,10 +519,22 @@ fn azure_query_wit_ids(
         .collect())
 }
 
-fn azure_fetch_wit_batch(
-    config: &AzureDevOpsConfig,
-    ids: &[i64],
-) -> Result<Vec<AzureDevOpsWorkItem>, String> {
+fn azure_fetch_wit_batch(config: &AzureDevOpsConfig, ids: &[i64]) -> Result<Vec<Item>, String> {
+    let response = azure_get(config, &wit_batch_path(ids))?;
+    let rows = response
+        .value
+        .get("value")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "Azure DevOps did not return work items".to_string())?;
+    let mut items: Vec<Item> = rows.iter().filter_map(parse_wit).collect();
+    for item in items.iter_mut().filter(|item| item.url.is_empty()) {
+        item.url = wit_web_url(&config.url, &item.repo, item.number);
+    }
+    items.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    Ok(items)
+}
+
+fn wit_batch_path(ids: &[i64]) -> String {
     let joined = ids
         .iter()
         .map(ToString::to_string)
@@ -667,27 +551,14 @@ fn azure_fetch_wit_batch(
         "System.TeamProject",
     ]
     .join(",");
-    let path = format!(
-        "/_apis/wit/workitems?ids={joined}&fields={fields}&$expand=relations&api-version={API_VERSION}"
-    );
-    let response = azure_get(config, &path)?;
-    let rows = response
-        .value
-        .get("value")
-        .and_then(Value::as_array)
-        .ok_or_else(|| "Azure DevOps did not return work items".to_string())?;
-    let mut items: Vec<AzureDevOpsWorkItem> = rows.iter().filter_map(parse_wit).collect();
-    items.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
-    Ok(items)
+    // Azure DevOps refuses $expand together with fields, and the list reads
+    // no relations.
+    format!("/_apis/wit/workitems?ids={joined}&fields={fields}&api-version={API_VERSION}")
 }
 
 // ---- Parsing ----
 
-fn parse_pr_list(
-    value: &Value,
-    repo: &str,
-    base_url: &str,
-) -> Result<Vec<AzureDevOpsWorkItem>, String> {
+fn parse_pr_list(value: &Value, repo: &str, base_url: &str) -> Result<Vec<Item>, String> {
     let rows = value
         .get("value")
         .and_then(Value::as_array)
@@ -698,16 +569,17 @@ fn parse_pr_list(
         .collect())
 }
 
-fn parse_pr(row: &Value, repo: &str, base_url: &str) -> Option<AzureDevOpsWorkItem> {
+fn parse_pr(row: &Value, repo: &str, base_url: &str) -> Option<Item> {
     let number = row.get("pullRequestId").and_then(Value::as_i64)?;
     if number <= 0 {
         return None;
     }
-    let status = string_field(row, "status").unwrap_or_default();
-    Some(AzureDevOpsWorkItem {
+    let status = trimmed_field(row, "status").unwrap_or_default();
+    Some(Item {
+        provider: Provider::AzureDevOps,
         kind: "pr".into(),
         number,
-        title: string_field(row, "title").unwrap_or_default(),
+        title: trimmed_field(row, "title").unwrap_or_default(),
         // List responses often omit `_links.web` and even `remoteUrl`, so the
         // last resort builds the standard web URL from request-side data.
         url: pr_link(row)
@@ -715,60 +587,56 @@ fn parse_pr(row: &Value, repo: &str, base_url: &str) -> Option<AzureDevOpsWorkIt
             .or_else(|| pr_url_from_parts(repo, base_url, number))
             .unwrap_or_default(),
         state: normalize_pr_state(&status),
-        updated_at: string_field(row, "closedDate")
-            .or_else(|| string_field(row, "creationDate"))
+        updated_at: trimmed_field(row, "closedDate")
+            .or_else(|| trimmed_field(row, "creationDate"))
             .unwrap_or_default(),
         labels: parse_pr_labels(row),
         assignees: parse_pr_assignees(row),
         draft: row.get("isDraft").and_then(Value::as_bool).unwrap_or(false),
         repo: repo.into(),
-        attention_reason: String::new(),
+        ..Item::default()
     })
 }
 
-fn parse_pr_details(value: &Value) -> Result<AzureDevOpsWorkItemDetails, String> {
+fn parse_pr_details(value: &Value) -> Result<Details, String> {
     if !value.is_object() {
         return Err("Azure DevOps did not return that pull request".into());
     }
     let creator = value.get("createdBy");
-    Ok(AzureDevOpsWorkItemDetails {
-        body: string_field(value, "description").unwrap_or_default(),
+    Ok(Details {
+        body: trimmed_field(value, "description").unwrap_or_default(),
         author: creator
-            .and_then(|user| string_field(user, "displayName"))
+            .and_then(|user| trimmed_field(user, "displayName"))
             .unwrap_or_default(),
         author_avatar_url: creator
-            .and_then(|user| string_field(user, "imageUrl"))
+            .and_then(|user| trimmed_field(user, "imageUrl"))
             .or_else(|| {
                 creator.and_then(|user| {
                     user.get("_links")
                         .and_then(|links| links.get("avatar"))
-                        .and_then(|avatar| string_field(avatar, "href"))
+                        .and_then(|avatar| trimmed_field(avatar, "href"))
                 })
             })
             .unwrap_or_default(),
-        base_ref_name: short_ref(&string_field(value, "targetRefName").unwrap_or_default()),
-        head_ref_name: short_ref(&string_field(value, "sourceRefName").unwrap_or_default()),
-        review_decision: String::new(),
+        base_ref_name: short_ref(&trimmed_field(value, "targetRefName").unwrap_or_default()),
+        head_ref_name: short_ref(&trimmed_field(value, "sourceRefName").unwrap_or_default()),
+        ..Details::default()
     })
 }
 
-fn parse_pr_thread(
-    value: &Value,
-    pr_url: &str,
-    truncated: bool,
-) -> Result<AzureDevOpsWorkItemThread, String> {
+fn parse_pr_thread(value: &Value, pr_url: &str, truncated: bool) -> Result<Thread, String> {
     let rows = value
         .get("value")
         .and_then(Value::as_array)
         .ok_or_else(|| "Azure DevOps did not return comments".to_string())?;
-    let mut comments: Vec<AzureDevOpsWorkItemComment> = Vec::new();
+    let mut comments: Vec<Comment> = Vec::new();
     for thread in rows {
         let thread_id = thread
             .get("id")
             .and_then(Value::as_i64)
             .map(|id| id.to_string())
             .unwrap_or_default();
-        let status = string_field(thread, "status").unwrap_or_default();
+        let status = trimmed_field(thread, "status").unwrap_or_default();
         let resolved = matches!(
             status.to_ascii_lowercase().as_str(),
             "fixed" | "closed" | "resolved"
@@ -784,7 +652,7 @@ fn parse_pr_thread(
             {
                 continue;
             }
-            let body = string_field(comment, "content").unwrap_or_default();
+            let body = trimmed_field(comment, "content").unwrap_or_default();
             if body.is_empty() {
                 continue;
             }
@@ -794,7 +662,7 @@ fn parse_pr_thread(
                 .and_then(Value::as_i64)
                 .map(|id| id.to_string())
                 .unwrap_or_default();
-            comments.push(AzureDevOpsWorkItemComment {
+            comments.push(Comment {
                 id: if thread_id.is_empty() {
                     comment_id.clone()
                 } else {
@@ -802,64 +670,60 @@ fn parse_pr_thread(
                 },
                 kind: "comment".into(),
                 author: author
-                    .and_then(|user| string_field(user, "displayName"))
+                    .and_then(|user| trimmed_field(user, "displayName"))
                     .unwrap_or_default(),
                 author_avatar_url: author
-                    .and_then(|user| string_field(user, "imageUrl"))
+                    .and_then(|user| trimmed_field(user, "imageUrl"))
                     .unwrap_or_default(),
                 body,
-                created_at: string_field(comment, "publishedDate")
-                    .or_else(|| string_field(comment, "lastUpdatedDate"))
+                created_at: trimmed_field(comment, "publishedDate")
+                    .or_else(|| trimmed_field(comment, "lastUpdatedDate"))
                     .unwrap_or_default(),
                 url: pr_url.into(),
-                state: String::new(),
-                path: String::new(),
-                line: None,
                 resolved,
                 thread_id: thread_id.clone(),
-                replies: Vec::new(),
+                ..Comment::default()
             });
         }
     }
     comments.sort_by(|a, b| a.created_at.cmp(&b.created_at));
-    Ok(AzureDevOpsWorkItemThread {
+    Ok(Thread {
         comments,
         truncated,
-        review_decision: String::new(),
-        base_ref_name: String::new(),
-        head_ref_name: String::new(),
+        ..Thread::default()
     })
 }
 
-fn parse_wit(row: &Value) -> Option<AzureDevOpsWorkItem> {
+fn parse_wit(row: &Value) -> Option<Item> {
     let number = row.get("id").and_then(Value::as_i64)?;
     if number <= 0 {
         return None;
     }
     let fields = row.get("fields")?;
-    let project = string_field(fields, "System.TeamProject").unwrap_or_default();
-    Some(AzureDevOpsWorkItem {
+    let project = trimmed_field(fields, "System.TeamProject").unwrap_or_default();
+    Some(Item {
+        provider: Provider::AzureDevOps,
         kind: "issue".into(),
         number,
-        title: string_field(fields, "System.Title").unwrap_or_default(),
+        title: trimmed_field(fields, "System.Title").unwrap_or_default(),
         url: row
             .get("_links")
             .and_then(|links| links.get("html"))
-            .and_then(|html| string_field(html, "href"))
+            .and_then(|html| trimmed_field(html, "href"))
             .unwrap_or_default(),
-        state: normalize_wit_state(&string_field(fields, "System.State").unwrap_or_default()),
-        updated_at: string_field(fields, "System.ChangedDate")
-            .or_else(|| string_field(fields, "System.CreatedDate"))
+        state: normalize_wit_state(&trimmed_field(fields, "System.State").unwrap_or_default()),
+        updated_at: trimmed_field(fields, "System.ChangedDate")
+            .or_else(|| trimmed_field(fields, "System.CreatedDate"))
             .unwrap_or_default(),
         labels: parse_wit_labels(fields),
         assignees: parse_wit_assignees(fields),
         draft: false,
         repo: project,
-        attention_reason: String::new(),
+        ..Item::default()
     })
 }
 
-fn parse_wit_details(value: &Value) -> Result<AzureDevOpsWorkItemDetails, String> {
+fn parse_wit_details(value: &Value) -> Result<Details, String> {
     if !value.is_object() {
         return Err("Azure DevOps did not return that work item".into());
     }
@@ -867,55 +731,48 @@ fn parse_wit_details(value: &Value) -> Result<AzureDevOpsWorkItemDetails, String
         .get("fields")
         .ok_or_else(|| "Azure DevOps did not return that work item".to_string())?;
     let creator = fields.get("System.CreatedBy");
-    Ok(AzureDevOpsWorkItemDetails {
-        body: string_field(fields, "System.Description").unwrap_or_default(),
+    Ok(Details {
+        body: trimmed_field(fields, "System.Description").unwrap_or_default(),
         author: creator
-            .and_then(|user| string_field(user, "displayName"))
+            .and_then(|user| trimmed_field(user, "displayName"))
             .unwrap_or_default(),
         author_avatar_url: creator
-            .and_then(|user| string_field(user, "imageUrl"))
+            .and_then(|user| trimmed_field(user, "imageUrl"))
             .unwrap_or_default(),
-        base_ref_name: String::new(),
-        head_ref_name: String::new(),
-        review_decision: String::new(),
+        ..Details::default()
     })
 }
 
-fn parse_wit_thread(value: &Value, truncated: bool) -> Result<AzureDevOpsWorkItemThread, String> {
+fn parse_wit_thread(value: &Value, truncated: bool) -> Result<Thread, String> {
     let rows = value
         .get("comments")
         .and_then(Value::as_array)
         .ok_or_else(|| "Azure DevOps did not return comments".to_string())?;
-    let mut comments: Vec<AzureDevOpsWorkItemComment> = rows
+    let mut comments: Vec<Comment> = rows
         .iter()
         .filter_map(|row| {
             let id = row
                 .get("commentId")
                 .or_else(|| row.get("id"))
                 .and_then(Value::as_i64)?;
-            let body = string_field(row, "text").unwrap_or_default();
+            let body = trimmed_field(row, "text").unwrap_or_default();
             if body.is_empty() {
                 return None;
             }
             let author = row.get("createdBy");
-            Some(AzureDevOpsWorkItemComment {
+            Some(Comment {
                 id: id.to_string(),
                 kind: "comment".into(),
                 author: author
-                    .and_then(|user| string_field(user, "displayName"))
+                    .and_then(|user| trimmed_field(user, "displayName"))
                     .unwrap_or_default(),
                 author_avatar_url: author
-                    .and_then(|user| string_field(user, "imageUrl"))
+                    .and_then(|user| trimmed_field(user, "imageUrl"))
                     .unwrap_or_default(),
                 body,
-                created_at: string_field(row, "createdDate").unwrap_or_default(),
-                url: string_field(row, "url").unwrap_or_default(),
-                state: String::new(),
-                path: String::new(),
-                line: None,
-                resolved: false,
-                thread_id: String::new(),
-                replies: Vec::new(),
+                created_at: trimmed_field(row, "createdDate").unwrap_or_default(),
+                url: trimmed_field(row, "url").unwrap_or_default(),
+                ..Comment::default()
             })
         })
         .collect();
@@ -924,12 +781,10 @@ fn parse_wit_thread(value: &Value, truncated: bool) -> Result<AzureDevOpsWorkIte
         .get("totalCount")
         .and_then(Value::as_i64)
         .unwrap_or(comments.len() as i64);
-    Ok(AzureDevOpsWorkItemThread {
+    Ok(Thread {
         truncated: truncated || total > comments.len() as i64,
         comments,
-        review_decision: String::new(),
-        base_ref_name: String::new(),
-        head_ref_name: String::new(),
+        ..Thread::default()
     })
 }
 
@@ -948,7 +803,7 @@ fn parse_iteration_change_list(value: &Value) -> Vec<IterationChange> {
     for entry in &entries {
         let item = entry.get("item");
         let path = item
-            .and_then(|item| string_field(item, "path"))
+            .and_then(|item| trimmed_field(item, "path"))
             .unwrap_or_default();
         let is_folder = item
             .and_then(|item| item.get("isFolder"))
@@ -963,7 +818,7 @@ fn parse_iteration_change_list(value: &Value) -> Vec<IterationChange> {
         }
         changes.push(IterationChange {
             path: clean,
-            change_type: string_field(entry, "changeType").unwrap_or_default(),
+            change_type: trimmed_field(entry, "changeType").unwrap_or_default(),
         });
     }
     changes.sort_by(|a, b| a.path.cmp(&b.path));
@@ -1104,10 +959,8 @@ fn azure_file_content(
         encode_segment(sha.trim()),
         API_VERSION
     );
-    let (bytes, _) = match azure_get_bytes(config, &url_path) {
-        Ok(content) => content,
-        Err(error) if error == "Azure DevOps did not find that item" => return Ok(None),
-        Err(error) => return Err(error),
+    let Some((bytes, _)) = azure_get_bytes(config, &url_path)? else {
+        return Ok(None);
     };
     if bytes.len() > MAX_DIFF_FILE_BYTES {
         // Oversized bodies stay listed without hunks; the caller marks the
@@ -1151,10 +1004,7 @@ fn sniff_content(bytes: &[u8]) -> FileContent {
 /// owner-only permissions, so other local users on a shared machine cannot
 /// guess or read the diff scratch files.
 fn create_secure_tmp_dir() -> Option<PathBuf> {
-    let dir = std::env::temp_dir().join(format!(
-        "monocode-ado-diff-{}",
-        crate::accounts::request_id()
-    ));
+    let dir = std::env::temp_dir().join(format!("monocode-ado-diff-{}", uuid::Uuid::new_v4()));
     if fs::create_dir(&dir).is_err() {
         return None;
     }
@@ -1197,10 +1047,7 @@ fn git_unified_hunks(old: Option<&[u8]>, new: Option<&[u8]>) -> Option<(i64, i64
     // replace the unified output this parser expects.
     let null_device = if cfg!(windows) { "NUL" } else { "/dev/null" };
     let null_file: &Path = Path::new(null_device);
-    let mut cmd = Command::new("git");
-    crate::process::configure_child(&mut cmd);
-    crate::scm::shell::apply_gui_env(&mut cmd);
-    let output = cmd
+    let output = crate::util::git::git(&dir)
         .args([
             "-c",
             "core.autocrlf=false",
@@ -1232,7 +1079,7 @@ fn git_unified_hunks(old: Option<&[u8]>, new: Option<&[u8]>) -> Option<(i64, i64
         })
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", null_device)
-        .current_dir(&dir)
+        .deadline(super::GIT_DEADLINE)
         .output();
     cleanup();
     let output = output.ok()?;
@@ -1284,18 +1131,18 @@ fn parse_git_diff_hunks(output: &str) -> (i64, i64, String, bool) {
     }
     (additions, deletions, hunks, false)
 }
-fn parse_pr_labels(row: &Value) -> Vec<AzureDevOpsLabel> {
+fn parse_pr_labels(row: &Value) -> Vec<Label> {
     row.get("labels")
         .and_then(Value::as_array)
         .map(|labels| {
             labels
                 .iter()
                 .filter_map(|label| {
-                    let name = string_field(label, "name")?;
+                    let name = trimmed_field(label, "name")?;
                     if name.is_empty() {
                         return None;
                     }
-                    Some(AzureDevOpsLabel {
+                    Some(Label {
                         name,
                         color: String::new(),
                     })
@@ -1305,32 +1152,32 @@ fn parse_pr_labels(row: &Value) -> Vec<AzureDevOpsLabel> {
         .unwrap_or_default()
 }
 
-fn parse_pr_assignees(row: &Value) -> Vec<AzureDevOpsAssignee> {
-    let mut people: Vec<AzureDevOpsAssignee> = row
+fn parse_pr_assignees(row: &Value) -> Vec<Person> {
+    let mut people: Vec<Person> = row
         .get("reviewers")
         .and_then(Value::as_array)
         .map(|reviewers| {
             reviewers
                 .iter()
                 .filter_map(|reviewer| {
-                    let login = string_field(reviewer, "displayName")?;
+                    let login = trimmed_field(reviewer, "displayName")?;
                     if login.is_empty() {
                         return None;
                     }
-                    Some(AzureDevOpsAssignee {
+                    Some(Person {
                         login,
-                        avatar_url: string_field(reviewer, "imageUrl").unwrap_or_default(),
+                        avatar_url: trimmed_field(reviewer, "imageUrl").unwrap_or_default(),
                     })
                 })
                 .collect()
         })
         .unwrap_or_default();
     if let Some(creator) = row.get("createdBy") {
-        if let Some(login) = string_field(creator, "displayName").filter(|name| !name.is_empty()) {
+        if let Some(login) = trimmed_field(creator, "displayName").filter(|name| !name.is_empty()) {
             if !people.iter().any(|person| person.login == login) {
-                people.push(AzureDevOpsAssignee {
+                people.push(Person {
                     login,
-                    avatar_url: string_field(creator, "imageUrl").unwrap_or_default(),
+                    avatar_url: trimmed_field(creator, "imageUrl").unwrap_or_default(),
                 });
             }
         }
@@ -1338,13 +1185,13 @@ fn parse_pr_assignees(row: &Value) -> Vec<AzureDevOpsAssignee> {
     people
 }
 
-fn parse_wit_labels(fields: &Value) -> Vec<AzureDevOpsLabel> {
-    string_field(fields, "System.Tags")
+fn parse_wit_labels(fields: &Value) -> Vec<Label> {
+    trimmed_field(fields, "System.Tags")
         .map(|tags| {
             tags.split(';')
                 .map(str::trim)
                 .filter(|tag| !tag.is_empty())
-                .map(|tag| AzureDevOpsLabel {
+                .map(|tag| Label {
                     name: tag.to_string(),
                     color: String::new(),
                 })
@@ -1353,17 +1200,17 @@ fn parse_wit_labels(fields: &Value) -> Vec<AzureDevOpsLabel> {
         .unwrap_or_default()
 }
 
-fn parse_wit_assignees(fields: &Value) -> Vec<AzureDevOpsAssignee> {
+fn parse_wit_assignees(fields: &Value) -> Vec<Person> {
     let assigned = fields.get("System.AssignedTo");
     assigned
         .and_then(|user| {
-            let login = string_field(user, "displayName")?;
+            let login = trimmed_field(user, "displayName")?;
             if login.is_empty() {
                 return None;
             }
-            Some(vec![AzureDevOpsAssignee {
+            Some(vec![Person {
                 login,
-                avatar_url: string_field(user, "imageUrl").unwrap_or_default(),
+                avatar_url: trimmed_field(user, "imageUrl").unwrap_or_default(),
             }])
         })
         .unwrap_or_default()
@@ -1390,14 +1237,14 @@ fn normalize_wit_state(state: &str) -> String {
 fn pr_link(row: &Value) -> Option<String> {
     row.get("_links")
         .and_then(|links| links.get("web"))
-        .and_then(|web| string_field(web, "href"))
+        .and_then(|web| trimmed_field(web, "href"))
         .filter(|href| !href.is_empty())
 }
 
 fn pr_url_from_repository(row: &Value, number: i64) -> Option<String> {
     let remote = row
         .get("repository")
-        .and_then(|repo| string_field(repo, "remoteUrl"))
+        .and_then(|repo| trimmed_field(repo, "remoteUrl"))
         .filter(|url| !url.is_empty())?;
     Some(format!(
         "{}/pullrequest/{number}",
@@ -1422,9 +1269,18 @@ fn pr_repo_parts(row: &Value) -> (Option<String>, Option<String>) {
     let repository = row.get("repository");
     let project = repository
         .and_then(|repo| repo.get("project"))
-        .and_then(|project| string_field(project, "name"));
-    let repo_name = repository.and_then(|repo| string_field(repo, "name"));
+        .and_then(|project| trimmed_field(project, "name"));
+    let repo_name = repository.and_then(|repo| trimmed_field(repo, "name"));
     (project, repo_name)
+}
+
+/// A work item's page, for responses without `_links`.
+fn wit_web_url(base_url: &str, project: &str, number: i64) -> String {
+    format!(
+        "{}/{}/_workitems/edit/{number}",
+        base_url.trim_end_matches('/'),
+        encode_segment(project.trim())
+    )
 }
 
 fn pr_web_url(config: &AzureDevOpsConfig, project: &str, repo: &str, number: i64) -> String {
@@ -1454,7 +1310,7 @@ fn latest_iteration_commits(value: &Value) -> Option<(i64, String, String)> {
     let id = row.get("id").and_then(Value::as_i64)?;
     let commit_id = |key: &str| {
         row.get(key)
-            .and_then(|commit| string_field(commit, "commitId"))
+            .and_then(|commit| trimmed_field(commit, "commitId"))
             .unwrap_or_default()
     };
     let source = commit_id("sourceRefCommit");
@@ -1474,22 +1330,6 @@ fn latest_iteration_commits(value: &Value) -> Option<(i64, String, String)> {
 }
 
 // ---- Validation ----
-
-fn validate_kind(kind: &str) -> Result<(), String> {
-    if kind == "issue" || kind == "pr" {
-        Ok(())
-    } else {
-        Err("Unknown Azure DevOps task kind".into())
-    }
-}
-
-fn validate_item(kind: &str, number: i64) -> Result<(), String> {
-    validate_kind(kind)?;
-    if number <= 0 {
-        return Err("Invalid Azure DevOps item number".into());
-    }
-    Ok(())
-}
 
 /// Boards work items carry only the project name in `repo` (e.g. `"platform"`
 /// instead of `"platform/web"`), so comment paths take the leading segment.
@@ -1579,12 +1419,12 @@ fn azure_current_user_id(config: &AzureDevOpsConfig) -> Result<String, String> {
     let id = response
         .value
         .get("authenticatedUser")
-        .and_then(|user| string_field(user, "id"))
+        .and_then(|user| trimmed_field(user, "id"))
         .or_else(|| {
             response
                 .value
                 .get("authorizedUser")
-                .and_then(|user| string_field(user, "id"))
+                .and_then(|user| trimmed_field(user, "id"))
         })
         .unwrap_or_default();
     if id.trim().is_empty() {
@@ -1594,10 +1434,7 @@ fn azure_current_user_id(config: &AzureDevOpsConfig) -> Result<String, String> {
 }
 
 fn azure_agent() -> ureq::Agent {
-    ureq::AgentBuilder::new()
-        .timeout(HTTP_TIMEOUT)
-        .redirects(0)
-        .build()
+    shared_agent(&AGENT, false)
 }
 
 fn read_azure_response(
@@ -1615,16 +1452,24 @@ fn read_azure_response(
 }
 
 /// Raw-bytes variant for file content, which is not necessarily UTF-8 JSON.
-fn azure_get_bytes(config: &AzureDevOpsConfig, path: &str) -> Result<(Vec<u8>, bool), String> {
+/// None when there is no such item.
+fn azure_get_bytes(
+    config: &AzureDevOpsConfig,
+    path: &str,
+) -> Result<Option<(Vec<u8>, bool)>, String> {
     let url = format!("{}{}", config.url.trim_end_matches('/'), path);
     let agent = azure_agent();
+    let result = agent
+        .get(&url)
+        .set("Authorization", &basic_auth(&config.token))
+        .set("Accept", "application/json")
+        .set("User-Agent", USER_AGENT)
+        .call();
+    if matches!(result, Err(ureq::Error::Status(404, _))) {
+        return Ok(None);
+    }
     let (bytes, status, truncated) = read_azure_bytes(
-        agent
-            .get(&url)
-            .set("Authorization", &basic_auth(&config.token))
-            .set("Accept", "application/json")
-            .set("User-Agent", USER_AGENT)
-            .call(),
+        result,
         // One byte past the cap is enough to flag the content as too large
         // without buffering an unbounded blob.
         Some(MAX_DIFF_FILE_BYTES),
@@ -1633,7 +1478,7 @@ fn azure_get_bytes(config: &AzureDevOpsConfig, path: &str) -> Result<(Vec<u8>, b
         let body = String::from_utf8_lossy(&bytes);
         return Err(azure_http_error(status, &body));
     }
-    Ok((bytes, truncated))
+    Ok(Some((bytes, truncated)))
 }
 
 fn read_azure_bytes(
@@ -1682,13 +1527,6 @@ fn azure_http_error(status: u16, body: &str) -> String {
             .map(str::to_string)
     });
     message.unwrap_or_else(|| format!("Azure DevOps request failed ({status})"))
-}
-
-fn string_field(value: &Value, key: &str) -> Option<String> {
-    value
-        .get(key)
-        .and_then(Value::as_str)
-        .map(|value| value.trim().to_string())
 }
 
 // ---- URLs / remotes ----
@@ -1778,46 +1616,12 @@ fn canonical_org_key(url: &str) -> Option<String> {
     Some(normalized.to_ascii_lowercase())
 }
 
-fn encode_segment(value: &str) -> String {
-    let mut encoded = String::new();
-    for byte in value.as_bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(*byte, b'-' | b'_' | b'.' | b'~') {
-            encoded.push(*byte as char);
-        } else {
-            encoded.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    encoded
-}
-
 fn azure_devops_repo_for(root: &Path, organization_url: &str) -> Result<String, String> {
-    let mut cmd = Command::new("git");
-    crate::process::configure_child(&mut cmd);
-    crate::scm::shell::apply_gui_env(&mut cmd);
-    let output = cmd
-        .args(["config", "--get-regexp", r"^remote\..*\.url$"])
-        .current_dir(root)
-        .output()
-        .map_err(|_| "Could not run git".to_string())?;
-    if !output.status.success() && output.status.code() != Some(1) {
-        return Err("Could not read git remotes".into());
-    }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut matches = Vec::new();
-    for line in stdout.lines() {
-        let Some((name, remote)) = line.split_once(char::is_whitespace) else {
-            continue;
-        };
-        if let Some(repo) = project_repo_from_remote(remote.trim(), organization_url) {
-            matches.push((name == "remote.origin.url", repo));
-        }
-    }
-    matches
-        .iter()
-        .find(|(origin, _)| *origin)
-        .or_else(|| matches.first())
-        .map(|(_, repo)| repo.clone())
-        .ok_or_else(|| "No Azure DevOps remote matches the configured organization".to_string())
+    repo_from_remotes(
+        root,
+        |remote| project_repo_from_remote(remote, organization_url),
+        "No Azure DevOps remote matches the configured organization",
+    )
 }
 
 fn project_repo_from_remote(remote: &str, organization_url: &str) -> Option<String> {
@@ -1962,84 +1766,184 @@ fn valid_repo_parts(project: &str, repo: &str) -> bool {
 
 // ---- Config storage ----
 
-fn config_path(app: &Path) -> Result<PathBuf, String> {
-    Ok(app.join("azure-devops-config.json"))
+fn read_config(file: &ConfigFile) -> Result<Option<AzureDevOpsConfig>, String> {
+    let Some(mut config) = file.read::<AzureDevOpsConfig>("Azure DevOps settings are invalid")?
+    else {
+        return Ok(None);
+    };
+    config.url = normalize_azure_devops_url(&config.url)?;
+    config.token = config.token.trim().to_string();
+    Ok((!config.token.is_empty()).then_some(config))
 }
 
-fn read_config(app: &Path) -> Result<Option<AzureDevOpsConfig>, String> {
-    let path = config_path(app)?;
-    match fs::read_to_string(path) {
-        Ok(raw) => {
-            let mut config: AzureDevOpsConfig = serde_json::from_str(&raw)
-                .map_err(|_| "Azure DevOps settings are invalid".to_string())?;
-            config.url = normalize_azure_devops_url(&config.url)?;
-            config.token = config.token.trim().to_string();
-            if config.token.is_empty() {
-                Ok(None)
-            } else {
-                Ok(Some(config))
-            }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_work_item_list_asks_for_fields_without_expand() {
+        let path = wit_batch_path(&[1, 2]);
+        assert!(path.contains("ids=1,2&fields=System.Id,"));
+        assert!(!path.contains("$expand"), "{path}");
+        let item =
+            parse_wit(&json!({"id": 7, "fields": {"System.TeamProject": "My Team"}})).unwrap();
+        assert!(item.url.is_empty());
+        assert_eq!(
+            wit_web_url("https://dev.azure.com/acme/", &item.repo, item.number),
+            "https://dev.azure.com/acme/My%20Team/_workitems/edit/7"
+        );
+    }
+
+    #[test]
+    fn unreadable_files_mark_the_diff_incomplete_and_fail_it_only_when_none_was_read() {
+        let changes: Vec<_> = ["big.bin", "gone.rs"]
+            .into_iter()
+            .map(|path| IterationChange {
+                path: path.into(),
+                change_type: "edit".into(),
+            })
+            .collect();
+        let diff = assemble_diff(&changes, false, |change| match change.path.as_str() {
+            "big.bin" => Ok(FileDiff::Skipped { too_large: false }),
+            _ => Err("Azure DevOps request failed (500)".into()),
+        })
+        .unwrap();
+        assert!(diff.truncated);
+        assert_eq!(diff.files.len(), 2);
+        let error = assemble_diff(&changes, false, |_| Err("expired token".into())).unwrap_err();
+        assert_eq!(error, "expired token");
+    }
+
+    #[test]
+    fn a_recorded_pull_request_list_fills_the_shared_item() {
+        let data = json!({"value":[{"pullRequestId":12,"title":"Add feed","status":"active",
+            "creationDate":"2026-10-01T08:00:00Z","isDraft":true,
+            "_links":{"web":{"href":"https://dev.azure.com/acme/Platform/_git/web/pullrequest/12"}},
+            "labels":[{"name":"ui"}],
+            "reviewers":[{"displayName":"Ada","imageUrl":"https://x/a.png"}]}]});
+        let items = parse_pr_list(&data, "Platform/web", "https://dev.azure.com/acme").unwrap();
+        assert_eq!(items.len(), 1);
+        let item = &items[0];
+        assert_eq!(item.provider, Provider::AzureDevOps);
+        assert_eq!((item.kind.as_str(), item.number), ("pr", 12));
+        assert_eq!(item.title, "Add feed");
+        assert_eq!(
+            item.url,
+            "https://dev.azure.com/acme/Platform/_git/web/pullrequest/12"
+        );
+        assert_eq!(item.state, "open");
+        assert_eq!(item.updated_at, "2026-10-01T08:00:00Z");
+        assert!(item.draft);
+        assert_eq!(item.repo, "Platform/web");
+    }
+
+    #[test]
+    fn a_recorded_work_item_fills_the_shared_item_details_and_thread() {
+        let item = parse_wit(&json!({"id":77,"_links":{"html":{"href":"https://dev.azure.com/acme/_workitems/edit/77"}},
+            "fields":{"System.TeamProject":"Platform","System.Title":"Crash on start",
+                "System.State":"Active","System.ChangedDate":"2026-10-02T09:30:00Z"}}))
+        .unwrap();
+        assert_eq!(item.provider, Provider::AzureDevOps);
+        assert_eq!((item.kind.as_str(), item.number), ("issue", 77));
+        assert_eq!(item.title, "Crash on start");
+        assert_eq!(item.repo, "Platform");
+        assert_eq!(item.updated_at, "2026-10-02T09:30:00Z");
+
+        let details = parse_wit_details(&json!({"fields":{"System.Description":"Steps",
+            "System.CreatedBy":{"displayName":"Bob","imageUrl":"https://x/b.png"}}}))
+        .unwrap();
+        assert_eq!(
+            (details.body.as_str(), details.author.as_str()),
+            ("Steps", "Bob")
+        );
+        assert_eq!(details.author_avatar_url, "https://x/b.png");
+
+        let thread = parse_wit_thread(
+            &json!({"totalCount":1,"comments":[{"id":3,"text":"Repro","createdDate":"2026-10-02T10:00:00Z",
+                "url":"https://dev.azure.com/c/3","createdBy":{"displayName":"Bob","imageUrl":"https://x/b.png"}}]}),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            thread.comments,
+            [Comment {
+                id: "3".into(),
+                kind: "comment".into(),
+                author: "Bob".into(),
+                author_avatar_url: "https://x/b.png".into(),
+                body: "Repro".into(),
+                created_at: "2026-10-02T10:00:00Z".into(),
+                url: "https://dev.azure.com/c/3".into(),
+                ..Comment::default()
+            }]
+        );
+    }
+
+    #[test]
+    fn an_organization_url_is_https_only_and_loses_what_was_pasted_after_it() {
+        for (typed, url) in [
+            ("myorg", "https://dev.azure.com/myorg"),
+            (
+                "https://dev.azure.com/org/proj/_git/repo",
+                "https://dev.azure.com/org",
+            ),
+            ("https://org.visualstudio.com/", "https://dev.azure.com/org"),
+            (
+                "https://tfs.contoso.com:8080/tfs/Coll/proj/_apis",
+                "https://tfs.contoso.com:8080/tfs/Coll",
+            ),
+        ] {
+            assert_eq!(normalize_azure_devops_url(typed).unwrap(), url, "{typed}");
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error.to_string()),
+        for refused in [
+            "",
+            "http://dev.azure.com/org",
+            "https://me@dev.azure.com/org",
+            "https://dev.azure.com",
+            "https://tfs.contoso.com:http/tfs",
+            "https://dev.azure.com/org?x=1",
+        ] {
+            assert!(normalize_azure_devops_url(refused).is_err(), "{refused}");
+        }
     }
-}
 
-fn require_config(app: &Path) -> Result<AzureDevOpsConfig, String> {
-    read_config(app)?.ok_or_else(|| "Connect Azure DevOps in Settings".to_string())
-}
+    #[test]
+    fn every_remote_form_names_the_same_organization_project_and_repository() {
+        let expected = Some((
+            "https://dev.azure.com/org".to_string(),
+            "My Project".to_string(),
+            "repo".to_string(),
+        ));
+        for remote in [
+            "https://org@dev.azure.com/org/My%20Project/_git/repo",
+            "git@ssh.dev.azure.com:v3/org/My%20Project/repo",
+            "https://org.visualstudio.com/My%20Project/_git/repo",
+        ] {
+            assert_eq!(parse_azure_remote(remote), expected, "{remote}");
+        }
+        assert_eq!(
+            parse_azure_remote("https://tfs.example.com/tfs/Coll/proj/_git/app.git"),
+            Some((
+                "https://tfs.example.com/tfs/coll".to_string(),
+                "proj".to_string(),
+                "app".to_string()
+            ))
+        );
+        assert_eq!(parse_azure_remote("https://github.com/acme/app.git"), None);
+        assert_eq!(parse_azure_remote(""), None);
+    }
 
-fn write_config(app: &Path, config: &AzureDevOpsConfig) -> Result<(), String> {
-    let path = config_path(app)?;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    #[test]
+    fn a_binary_file_has_no_hunks_and_a_text_file_counts_only_its_changed_lines() {
+        assert_eq!(
+            parse_git_diff_hunks("Binary files a/x and b/x differ\n"),
+            (0, 0, String::new(), true)
+        );
+        let (added, removed, hunks, binary) = parse_git_diff_hunks(
+            "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,2 +1,2 @@\n-old\n+new\n keep\n",
+        );
+        assert_eq!((added, removed, binary), (1, 1, false));
+        assert!(hunks.starts_with("@@ -1,2 +1,2 @@\n"));
+        assert!(!hunks.contains("+++ b/x"));
     }
-    let value = serde_json::to_string(config).map_err(|error| error.to_string())?;
-    write_secret_file(&path, &value)
-}
-
-fn delete_config(app: &Path) -> Result<(), String> {
-    let path = config_path(app)?;
-    match fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error.to_string()),
-    }
-}
-
-fn write_secret_file(path: &Path, value: &str) -> Result<(), String> {
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut file = fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)
-            .map_err(|error| error.to_string())?;
-        file.write_all(value.as_bytes())
-            .map_err(|error| error.to_string())?;
-        Ok(())
-    }
-    #[cfg(not(unix))]
-    {
-        fs::write(path, value).map_err(|error| error.to_string())
-    }
-}
-
-fn expand_home(input: &str) -> PathBuf {
-    if input == "~" {
-        return crate::scm::shell::dirs_home()
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(input));
-    }
-    if let Some(rest) = input.strip_prefix("~/") {
-        return crate::scm::shell::dirs_home()
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("~"))
-            .join(rest);
-    }
-    PathBuf::from(input)
 }

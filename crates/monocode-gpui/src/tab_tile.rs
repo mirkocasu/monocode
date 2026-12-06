@@ -3,7 +3,8 @@
 //! stacks one tile per pane, the focused one in front and the rest tucked
 //! behind it, each peeking out a little further right.
 use crate::theme::*;
-use gpui::{AnyElement, Corners, Div, Hsla, canvas, div, prelude::*, px};
+use crate::ui::icon;
+use gpui::{AnyElement, Corners, Div, Hsla, canvas, div, prelude::*, px, rgb, svg};
 
 /// What a tile is made of.
 #[derive(Clone, Copy)]
@@ -44,7 +45,10 @@ const PEEK: f32 = 4.;
 /// How much smaller each tile behind is, on each axis.
 const SHRINK: f32 = 2.;
 /// Tiles drawn for one stack; further panes fold into the count.
-pub(crate) const STACK_MAX: usize = 3;
+const STACK_MAX: usize = 3;
+
+/// The top and bottom of the neutral tile gradient.
+const NEUTRAL: (u32, u32) = (0x3A3A3C, 0x1C1C1E);
 
 /// The left inset that matches a tile's gap above and below in a tab plate.
 pub(crate) fn tab_tile_inset() -> f32 {
@@ -264,13 +268,8 @@ fn neutral_shades(depth: usize) -> (Hsla, Hsla) {
 
 /// One tile at `depth` in a stack (0 is the front); a shuffle passes
 /// depths in between. Each step back is smaller; the front tile alone
-/// carries the lift and the brighter border.
-fn tile(size: &TileSize, depth: f32, face: Face, mark: AnyElement) -> Div {
-    tile_lifted(size, depth, face, mark, 0., 0.)
-}
-
-/// [`tile`] partway off the stack: `lifted` 0 resting to 1 held up high,
-/// turned `tilt` degrees clockwise.
+/// carries the lift and the brighter border. `lifted` is partway off the
+/// stack, 0 resting to 1 held up high, turned `tilt` degrees clockwise.
 fn tile_lifted(
     size: &TileSize,
     depth: f32,
@@ -297,9 +296,8 @@ fn tile_lifted(
         .child(mark)
 }
 
-/// A single mark on a tile.
 pub(crate) fn mark_tile(size: &TileSize, face: Face, mark: impl IntoElement) -> Div {
-    tile(size, 0., face, mark.into_any_element()).flex_shrink_0()
+    tile_lifted(size, 0., face, mark.into_any_element(), 0., 0.).flex_shrink_0()
 }
 
 /// One pane's tile in a stack, and where it sits before and after a
@@ -417,7 +415,7 @@ pub(crate) fn tile_stack(size: &TileSize, tiles: Vec<StackTile>, t: f32) -> Div 
 }
 
 /// A tab's icon on a neutral tile: app views, Search, Monos, files and diffs.
-pub(crate) fn neutral_tile(mark: impl IntoElement) -> Div {
+fn neutral_tile(mark: impl IntoElement) -> Div {
     mark_tile(&TAB_TILE, Face::Neutral, mark)
 }
 
@@ -431,7 +429,45 @@ pub(crate) fn tile_ink() -> Hsla {
     }
 }
 
-/// A file tab's tile: its type icon on a neutral tile, or the compare mark for a diff.
+/// A provider's brand fill for its icon tile, top and bottom of a gentle
+/// gradient. `None` for a multicolour logo that keeps a light tile.
+pub(crate) fn provider_tile(provider: &str) -> Option<(Hsla, Hsla)> {
+    let (top, bottom) = crate::provider_art::of(provider).tile?;
+    Some((rgb(top).into(), rgb(bottom).into()))
+}
+
+/// The provider's mark in white, to sit on its [`provider_tile`] colour.
+/// A multicolour logo sits on a neutral tile in that tile's ink.
+pub(crate) fn provider_glyph(provider: &str, side: f32) -> AnyElement {
+    let art = crate::provider_art::of(provider);
+    svg()
+        .path(art.glyph)
+        .size(px(side * art.scale))
+        .text_color(if art.tile.is_some() {
+            gpui::white()
+        } else {
+            tile_ink()
+        })
+        .flex_shrink_0()
+        .into_any_element()
+}
+
+/// The plate for session tabs in the title bar.
+/// Headline ink owns inactive dimming; the plate never fades its children.
+/// Its icon tile sits as far from the left edge as from the top and bottom.
+pub(crate) fn title_tab_plate(selected: bool, hovered: bool) -> Div {
+    div()
+        .h(px(TAB_PLATE_HEIGHT))
+        .rounded_md()
+        .pl(px(tab_tile_inset()))
+        .pr_2()
+        .flex()
+        .items_center()
+        .bg(title_tab_fill(selected, hovered))
+}
+
+/// A file tab's tile: its type icon on a neutral tile, or the compare mark
+/// for a diff.
 pub(crate) fn file_tile(name: Option<&str>) -> Div {
     neutral_tile(match name {
         Some(name) => crate::file_icons::file_type_glyph(name, 14., tile_ink()),
@@ -452,7 +488,7 @@ pub(crate) fn terminal_tile(agent: Option<&str>) -> Div {
         ),
         None => mark_tile(
             &TAB_TILE,
-            Face::Fill(gpui::rgb(0x3A3A3C).into(), gpui::rgb(0x1C1C1E).into()),
+            Face::Fill(gpui::rgb(NEUTRAL.0).into(), gpui::rgb(NEUTRAL.1).into()),
             gpui::svg()
                 .path("prompt.svg")
                 .size(px(13.))
@@ -473,7 +509,8 @@ pub(crate) const ACTIVITY_TILE: TileSize = TileSize {
 /// searching blue, sub-agents violet, the app's own visuals neutral.
 /// A work phase's tile face, its mark and the ink that suits other marks
 /// on it: white on a coloured tile, the theme's ink on a neutral one.
-pub(crate) fn activity_face(glyph: &'static str) -> (Face, AnyElement, Hsla) {
+pub(crate) fn activity_face(kind: crate::activity::Kind) -> (Face, AnyElement, Hsla) {
+    use crate::activity::Kind;
     let fill = |top: u32, bottom: u32| Face::Fill(gpui::rgb(top).into(), gpui::rgb(bottom).into());
     let white = |name: &'static str, side: f32| {
         gpui::svg()
@@ -483,20 +520,14 @@ pub(crate) fn activity_face(glyph: &'static str) -> (Face, AnyElement, Hsla) {
             .into_any_element()
     };
     let ink: Hsla = gpui::white();
-    match glyph {
-        "terminal" => (fill(0x3A3A3C, 0x1C1C1E), white("prompt.svg", 12.), ink),
-        "pencil-line" => (fill(0xF6B44B, 0xE08A12), white("pencil-line", 12.), ink),
-        "search" => (fill(0x6AAEFF, 0x2F6FE4), white("search", 12.), ink),
-        "bot" => (fill(0xA98BF5, 0x7246E0), white("bot", 12.), ink),
-        // The app's own logo keeps its colours.
-        "monocode" => (
+    match kind {
+        Kind::Run | Kind::Other => (fill(NEUTRAL.0, NEUTRAL.1), white("prompt.svg", 12.), ink),
+        Kind::Edit => (fill(0xF6B44B, 0xE08A12), white("pencil-line", 12.), ink),
+        Kind::Research => (fill(0x6AAEFF, 0x2F6FE4), white("search", 12.), ink),
+        Kind::Agent => (fill(0xA98BF5, 0x7246E0), white("bot", 12.), ink),
+        Kind::Visual | Kind::Think | Kind::Note => (
             Face::Neutral,
-            crate::activity::glyph("monocode", 12.).into_any_element(),
-            tile_ink(),
-        ),
-        other => (
-            Face::Neutral,
-            icon(other, 12.).text_color(tile_ink()).into_any_element(),
+            crate::ui::tool_glyph(kind.tile_glyph(), 12., Some(tile_ink())).into_any_element(),
             tile_ink(),
         ),
     }
@@ -535,7 +566,7 @@ pub(crate) fn push_tile(
 }
 
 /// Between pinned cards once they fan out.
-pub(crate) const FAN_GAP: f32 = 6.;
+const FAN_GAP: f32 = 6.;
 
 /// Where one pinned card sits, `fan` (eased, 0 stacked to 1 spread out)
 /// of the way from the deck to its own slot in a row.

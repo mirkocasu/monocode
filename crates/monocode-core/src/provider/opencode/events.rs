@@ -55,7 +55,7 @@ fn inboxes() -> &'static Mutex<Vec<CachedInbox>> {
 }
 fn session_inbox(request: &Request, session: &str) -> Arc<Mutex<Inbox>> {
     let key = json!([
-        process::owner(),
+        request.owner,
         request.settings.account,
         request.cwd,
         session
@@ -188,28 +188,42 @@ impl State {
             }
         }
     }
-    fn descendant(&mut self, client: &Client, id: &str) -> Result<bool, String> {
+    fn descendant(&mut self, client: &Client, id: &str) -> bool {
         let mut seen = HashSet::new();
         let mut at = Some(id.to_owned());
         while let Some(id) = at {
             if id == self.session {
-                return Ok(true);
+                return true;
             }
             if !seen.insert(id.clone()) {
                 break;
             }
             if !self.parents.contains_key(&id) {
-                let value = client.request(
+                let value = match client.request(
                     "GET",
                     &client.path(&format!("/session/{}", client::encode(&id))),
                     None,
-                )?;
+                ) {
+                    Ok(value) => value,
+                    // A session the server will not describe is not this
+                    // conversation's. A broken connection says nothing, so
+                    // that one is asked again next time.
+                    Err(error) => {
+                        let answered = error
+                            .strip_prefix("OpenCode HTTP ")
+                            .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()));
+                        if answered {
+                            self.parents.insert(id, None);
+                        }
+                        return false;
+                    }
+                };
                 self.parents
                     .insert(id.clone(), value["parentID"].as_str().map(str::to_owned));
             }
             at = self.parents.get(&id).cloned().flatten();
         }
-        Ok(false)
+        false
     }
     fn known_descendant(&self, id: &str) -> bool {
         let mut seen = HashSet::new();
@@ -249,11 +263,10 @@ impl State {
         let p = event
             .get("properties")
             .or_else(|| event.get("data"))
-            .unwrap_or(&Value::Null)
-            .clone();
+            .unwrap_or(&Value::Null);
         let mut events = Vec::new();
         if matches!(kind, "session.created" | "session.updated") {
-            let info = p.get("info").unwrap_or(&p);
+            let info = p.get("info").unwrap_or(p);
             if let Some(id) = info["id"].as_str().or_else(|| p["sessionID"].as_str()) {
                 self.parents
                     .insert(id.into(), info["parentID"].as_str().map(str::to_owned));
@@ -275,7 +288,7 @@ impl State {
             // interactions need an HTTP ancestry lookup; a foreign transcript
             // or terminal event must never fail or finish this conversation.
             let owned = if interaction {
-                self.descendant(client, &session)?
+                self.descendant(client, &session)
             } else {
                 self.known_descendant(&session)
             };
@@ -352,7 +365,7 @@ impl State {
             }
             "session.error" if !child => self.terminal = Some(Err(error_message(&p["error"]))),
             "message.updated" => {
-                let info = p.get("info").unwrap_or(&p);
+                let info = p.get("info").unwrap_or(p);
                 self.message(info, child, &mut events);
             }
             "session.step.started" | "session.step.ended" | "session.step.failed" => {
@@ -362,11 +375,7 @@ impl State {
             "message.part.updated" => self.part(&p["part"], &session, child, &mut events),
             "message.part.delta" => {
                 if let (Some(id), Some(delta)) = (p["partID"].as_str(), p["delta"].as_str()) {
-                    if let Some(mut part) = self.parts.get(id).cloned() {
-                        part["text"] =
-                            format!("{}{}", part["text"].as_str().unwrap_or(""), delta).into();
-                        self.part(&part, &session, child, &mut events);
-                    }
+                    self.part_delta(id, None, delta, &session, child, &mut events);
                 }
             }
             "session.text.started"
@@ -385,20 +394,26 @@ impl State {
                         "{message}:{part_kind}:{}",
                         p["ordinal"].as_u64().unwrap_or(0)
                     );
-                    let mut part = self.parts.get(&id).cloned().unwrap_or_else(
-                        || json!({"id":id,"type":part_kind,"messageID":message,"text":""}),
-                    );
                     if kind.ends_with(".delta") {
-                        part["text"] = format!(
-                            "{}{}",
-                            part["text"].as_str().unwrap_or(""),
-                            p["delta"].as_str().unwrap_or("")
-                        )
-                        .into();
-                    } else if let Some(text) = p["text"].as_str() {
-                        part["text"] = text.into();
+                        let created =
+                            json!({"id":id,"type":part_kind,"messageID":message,"text":""});
+                        self.part_delta(
+                            &id,
+                            Some(created),
+                            p["delta"].as_str().unwrap_or(""),
+                            &session,
+                            child,
+                            &mut events,
+                        );
+                    } else {
+                        let mut part = self.parts.get(&id).cloned().unwrap_or_else(
+                            || json!({"id":id,"type":part_kind,"messageID":message,"text":""}),
+                        );
+                        if let Some(text) = p["text"].as_str() {
+                            part["text"] = text.into();
+                        }
+                        self.part(&part, &session, child, &mut events);
                     }
-                    self.part(&part, &session, child, &mut events);
                 }
             }
             "session.tool.input.started"
@@ -428,7 +443,7 @@ impl State {
                 }
             }
             "permission.asked" => {
-                let permission = p.get("request").unwrap_or(&p);
+                let permission = p.get("request").unwrap_or(p);
                 let id = permission["id"]
                     .as_str()
                     .or_else(|| permission["requestID"].as_str());
@@ -440,26 +455,13 @@ impl State {
                         .as_str()
                         .or_else(|| permission["action"].as_str())
                         .unwrap_or("tool");
-                    let planning = self.protocol.request.settings.plan
-                        || self.protocol.request.settings.access == AccessMode::ReadOnly;
-                    if planning
-                        || self.protocol.request.settings.access == AccessMode::FullAccess
-                        || !interactive
-                    {
-                        let action = action.to_lowercase();
-                        let writing = ["bash", "command", "shell", "edit", "write", "patch"]
-                            .iter()
-                            .any(|kind| action.contains(kind));
-                        let reading = ["read", "grep", "glob", "search", "find"]
-                            .iter()
-                            .any(|kind| action.contains(kind));
-                        let allow = if planning {
-                            !writing && reading
-                        } else {
-                            interactive
-                                && self.protocol.request.settings.access == AccessMode::FullAccess
-                        };
-                        client.permission(&session, id, allow)?;
+                    let asked = access::Asked::OpenCode {
+                        action,
+                        interactive,
+                    };
+                    let request = &self.protocol.request;
+                    if let Some(decision) = access::decide(request.kind, &request.settings, asked) {
+                        client.permission(&session, id, matches!(decision, Decision::Allow))?;
                     } else {
                         let ui = format!("opencode-permission-{id}");
                         self.approvals.insert(
@@ -480,7 +482,7 @@ impl State {
                 }
             }
             "question.asked" | "form.created" => {
-                let raw = p.get("form").unwrap_or(&p);
+                let raw = p.get("form").unwrap_or(p);
                 if let Some(id) = raw["id"].as_str().or_else(|| raw["requestID"].as_str()) {
                     if self.questions.values().any(|pending| pending.wire == id) {
                         return Ok(events);
@@ -577,6 +579,61 @@ impl State {
             events.push(Event::Metrics(total));
         }
     }
+    /// Append a streamed delta to a text or reasoning part. A top-level
+    /// part whose text the transcript already holds up to this delta emits
+    /// just the delta, so a long answer is not copied and compared again for
+    /// every token. `created` makes the part when it is not known yet.
+    fn part_delta(
+        &mut self,
+        id: &str,
+        created: Option<Value>,
+        delta: &str,
+        session: &str,
+        child: bool,
+        events: &mut Vec<Event>,
+    ) {
+        if !self.parts.contains_key(id) {
+            let Some(created) = created else {
+                return;
+            };
+            self.parts.insert(id.into(), created);
+        }
+        let part = self.parts.get_mut(id).expect("part exists");
+        if !part["text"].is_string() {
+            part["text"] = "".into();
+        }
+        let Value::String(text) = &mut part["text"] else {
+            return;
+        };
+        let before = text.len();
+        text.push_str(delta);
+        let kind = part["type"].as_str().unwrap_or("");
+        let key = match kind {
+            "text" if !child => id.to_owned(),
+            "reasoning" if !child => format!("reasoning-{id}"),
+            _ => String::new(),
+        };
+        let hidden = part["messageID"]
+            .as_str()
+            .and_then(|message| self.roles.get(message))
+            .is_some_and(|role| role != "assistant");
+        let streamed =
+            !key.is_empty() && self.protocol.shown.get(&key).map_or(0, shown::Shown::len) == before;
+        if hidden && !child {
+            return;
+        }
+        if !streamed {
+            let part = part.clone();
+            self.part(&part, session, child, events);
+        } else if kind == "text" {
+            self.protocol.text(id, delta, false, events);
+        } else {
+            self.protocol.shown.entry(key).or_default().push(delta);
+            if !delta.is_empty() {
+                events.push(Event::Reasoning(delta.into()));
+            }
+        }
+    }
     fn part(&mut self, part: &Value, session: &str, child: bool, events: &mut Vec<Event>) {
         let Some(id) = part["id"].as_str() else {
             return;
@@ -598,23 +655,18 @@ impl State {
                     if !state["input"].is_null() {
                         call.input = state["input"].to_string();
                     }
-                    call.state = match state["status"].as_str() {
-                        Some("completed") => ToolState::Completed,
-                        Some("error" | "failed") => ToolState::Failed,
-                        Some("cancelled" | "canceled" | "aborted") => ToolState::Cancelled,
-                        _ => ToolState::Running,
-                    };
-                    call.output =
-                        state["output"]
-                            .as_str()
-                            .map(str::to_owned)
-                            .unwrap_or_else(|| {
-                                if call.state == ToolState::Failed {
-                                    error_message(&state["error"])
-                                } else {
-                                    String::new()
-                                }
-                            });
+                    call.state = tool_state(state);
+                    call.output = state["output"]
+                        .as_str()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| {
+                            if call.state == ToolState::Failed {
+                                error_message(&state["error"])
+                            } else {
+                                String::new()
+                            }
+                        })
+                        .into();
                     if matches!(call.name.as_str(), "task" | "agent" | "subagent") {
                         call.panel = Some(Panel::Agent(AgentRun::from_input(&state["input"])));
                     }
@@ -655,12 +707,11 @@ impl State {
                 .text(id, part["text"].as_str().unwrap_or(""), true, events);
         } else if kind == "reasoning" {
             let key = format!("reasoning-{id}");
-            let previous = self.protocol.emitted.entry(key).or_default();
-            let delta = snapshot_remainder(previous, part["text"].as_str().unwrap_or(""));
+            let shown = self.protocol.shown.entry(key).or_default();
+            let delta = shown.remainder(part["text"].as_str().unwrap_or(""));
             if !delta.is_empty() {
-                let delta = delta.to_owned();
-                previous.push_str(&delta);
-                events.push(Event::Reasoning(delta));
+                shown.push(delta);
+                events.push(Event::Reasoning(delta.into()));
             }
         } else if kind == "tool" {
             let call = part["callID"].as_str().unwrap_or(id);
@@ -672,12 +723,7 @@ impl State {
             if !state["input"].is_null() {
                 tool.input = state["input"].to_string();
             }
-            tool.state = match state["status"].as_str() {
-                Some("completed") => ToolState::Completed,
-                Some("error") => ToolState::Failed,
-                Some("cancelled" | "canceled" | "aborted") => ToolState::Cancelled,
-                _ => ToolState::Running,
-            };
+            tool.state = tool_state(state);
             tool.output = state["output"]
                 .as_str()
                 .map(str::to_owned)
@@ -687,8 +733,8 @@ impl State {
                     } else {
                         String::new()
                     }
-                });
-            tool.bound_output();
+                })
+                .into();
             let mut bound_child = None;
             if matches!(tool.name.as_str(), "task" | "agent" | "subagent") {
                 let child = [&state["metadata"], state, &state["input"]]
@@ -910,6 +956,13 @@ fn content_text(value: &Value) -> String {
             .collect()
     })
 }
+/// A tool part's state, read the same way for child and top-level parts.
+fn tool_state(state: &Value) -> ToolState {
+    state["status"]
+        .as_str()
+        .and_then(ToolState::from_status)
+        .unwrap_or(ToolState::Running)
+}
 pub(super) fn error_message(value: &Value) -> String {
     value
         .as_str()
@@ -918,4 +971,113 @@ pub(super) fn error_message(value: &Value) -> String {
         .or_else(|| value["error"]["message"].as_str())
         .unwrap_or("OpenCode session failed.")
         .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state() -> (State, Client) {
+        let request = Request {
+            owner: None,
+            kind: Kind::OpenCode,
+            binary: "unused".into(),
+            cwd: "/work".into(),
+            prompt: String::new(),
+            provider_id: None,
+            model: None,
+            settings: Default::default(),
+            turn: Default::default(),
+        };
+        (
+            State::new(request, "ours".into(), false),
+            Client::new("http://127.0.0.1:1".into(), "/work".into(), false, None),
+        )
+    }
+
+    #[test]
+    fn streamed_text_and_reasoning_arrive_as_their_deltas_and_a_snapshot_adds_nothing() {
+        let (mut state, client) = state();
+        let mut frame = |event: Value| state.frame(&client, event, true).unwrap();
+        let part = |kind: &str, text: &str| {
+            json!({"type":"message.part.updated","properties":{"sessionID":"ours",
+                "part":{"id":format!("{kind}-1"),"type":kind,"messageID":"m","sessionID":"ours","text":text}}})
+        };
+        let delta = |kind: &str, text: &str| {
+            json!({"type":"message.part.delta","properties":{"sessionID":"ours",
+                "partID":format!("{kind}-1"),"field":"text","delta":text}})
+        };
+        let mut shown = Vec::new();
+        for kind in ["text", "reasoning"] {
+            frame(part(kind, ""));
+            for piece in ["Hel", "lo ", "there"] {
+                shown.extend(frame(delta(kind, piece)));
+            }
+        }
+        assert_eq!(
+            shown,
+            vec![
+                Event::BeginAssistant,
+                Event::Text("Hel".into()),
+                Event::Text("lo ".into()),
+                Event::Text("there".into()),
+                Event::Reasoning("Hel".into()),
+                Event::Reasoning("lo ".into()),
+                Event::Reasoning("there".into()),
+            ]
+        );
+        assert!(frame(part("text", "Hello there")).is_empty());
+        assert!(frame(part("reasoning", "Hello there")).is_empty());
+        assert_eq!(
+            frame(part("text", "Hello there, friend")),
+            vec![Event::Text(", friend".into())]
+        );
+    }
+
+    #[test]
+    fn a_delta_for_a_part_that_was_never_announced_is_ignored() {
+        let (mut state, client) = state();
+        let events = state
+            .frame(
+                &client,
+                json!({"type":"message.part.delta","properties":{"sessionID":"ours","partID":"x","delta":"?"}}),
+                true,
+            )
+            .unwrap();
+        assert!(events.is_empty());
+    }
+
+    #[test]
+    fn a_permission_asked_in_a_session_the_server_will_not_describe_does_not_fail_the_turn() {
+        let url = client::testing::serve(|_, _| (404, "not found"));
+        let client = Client::new(url, "/work".into(), false, None);
+        let request = Request {
+            owner: None,
+            kind: Kind::OpenCode,
+            binary: "unused".into(),
+            cwd: "/work".into(),
+            prompt: String::new(),
+            provider_id: None,
+            model: None,
+            settings: Default::default(),
+            turn: Default::default(),
+        };
+        let mut state = State::new(request, "ours".into(), false);
+        let asked = json!({"type":"permission.asked","properties":{
+            "id":"p1","sessionID":"foreign","permission":"edit","patterns":["*"]}});
+        assert!(state.frame(&client, asked, true).unwrap().is_empty());
+        assert!(state.approvals.is_empty());
+        assert_eq!(state.parents.get("foreign"), Some(&None));
+    }
+
+    #[test]
+    fn a_session_lookup_that_never_reached_the_server_is_asked_again() {
+        let closed = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let url = format!("http://{}", closed.local_addr().unwrap());
+        drop(closed);
+        let (mut state, _) = state();
+        let client = Client::new(url, "/work".into(), false, None);
+        assert!(!state.descendant(&client, "foreign"));
+        assert!(!state.parents.contains_key("foreign"));
+    }
 }

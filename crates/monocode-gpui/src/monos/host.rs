@@ -1,9 +1,62 @@
 //! Capability-checked app actions used by Mono provider subprocesses.
-use super::*;
-use monocode_core::mono::{Document, Launch, bridge::Call, files, memory};
-use monocode_core::{app_access as app, session_groups::Groups, time::now_ms};
+use super::{Monos, panels::Route};
+use crate::{
+    app_calls,
+    store::{Database, locked},
+};
+use gpui::{App, Context, Window};
+use monocode_core::agent::Settings;
+use monocode_core::mono::cards::{Card, LaunchState};
+use monocode_core::mono::{
+    self, Document, Launch, Mono,
+    api::Action,
+    bridge::Call,
+    files,
+    habits::{self, Habit},
+    memory,
+};
+use monocode_core::{
+    app_access as app, provider::Kind, session_groups::Groups, store::Session, time::now_ms,
+};
 use serde_json::{Value, json};
-use std::path::Path;
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+};
+
+pub(super) struct State {
+    pub(super) bridge: Option<mono::bridge::Server>,
+    pub(super) _bridge_task: Option<gpui::Task<()>>,
+    pub(super) completion_work: HashSet<(String, mono::Origin)>,
+    pub(super) ledger: monocode_core::app_access::ledger::Ledger,
+    /// When expired receipts are next deleted from the store.
+    pub(super) receipts_due: Option<std::time::Instant>,
+}
+
+impl State {
+    pub(super) fn new(
+        bridge: Option<mono::bridge::Server>,
+        _bridge_task: Option<gpui::Task<()>>,
+    ) -> Self {
+        Self {
+            bridge,
+            _bridge_task,
+            completion_work: HashSet::new(),
+            ledger: monocode_core::app_access::ledger::Ledger::new(
+                1024,
+                monocode_core::store::keys::app_receipt,
+            ),
+            receipts_due: None,
+        }
+    }
+
+    pub(super) fn environment(&self, session: i64) -> HashMap<String, String> {
+        self.bridge
+            .as_ref()
+            .map(|b| b.environment(session))
+            .unwrap_or_default()
+    }
+}
 enum Effect {
     Card(Value),
     None,
@@ -15,6 +68,7 @@ enum Effect {
         Option<(i64, crate::pane_layout::Edge)>,
     ),
     Groups(String, Groups),
+    Document(Document),
 }
 fn text(v: &Value, key: &str, max: usize) -> Result<String, String> {
     v.get(key)
@@ -32,61 +86,75 @@ fn id(v: &Value, key: &str) -> Result<i64, String> {
 fn flag(v: &Value, key: &str, default: bool) -> bool {
     v.get(key).and_then(Value::as_bool).unwrap_or(default)
 }
-fn fingerprint(call: &Call) -> String {
-    files::content_hash(&format!("{}:{}", call.action, call.input))
+/// A Mono's folder takes the same hue from the session-group palette, the
+/// project one. Indigo, the one Mono colour that palette lacks, files under
+/// purple.
+fn folder_color(color: u32) -> Option<usize> {
+    use monocode_core::project_appearance::COLORS;
+    const PURPLE: usize = 6;
+    COLORS
+        .iter()
+        .position(|c| *c == color)
+        .or(mono::COLORS_MONO.contains(&color).then_some(PURPLE))
 }
+/// How often expired receipts are deleted from the store.
+const RECEIPT_SWEEP: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 impl Monos {
+    /// Deletes expired app receipts on the first call and then once a day.
+    pub(super) fn sweep_receipts(&mut self, cx: &mut Context<Self>) {
+        let now = cx.background_executor().now();
+        if self.host.receipts_due.is_some_and(|due| now < due) {
+            return;
+        }
+        self.host.receipts_due = Some(now + RECEIPT_SWEEP);
+        let store = self.store.clone();
+        cx.background_executor()
+            .spawn(async move {
+                let swept =
+                    locked(&store).and_then(|db| app::ledger::forget_expired(&db, now_ms()));
+                if let Err(error) = swept {
+                    eprintln!("Cannot delete expired app receipts: {error}");
+                }
+            })
+            .detach();
+    }
     fn app_caller(&self, call: &Call) -> Result<Mono, String> {
         let mono = self
             .roster
+            .data
             .of_session(call.session)
             .or_else(|| {
-                self.running
+                self.scheduler
+                    .running
                     .get(&call.session)
                     .and_then(|r| self.roster.get(&r.mono))
             })
             .cloned()
             .ok_or("This Mono no longer owns an active app capability")?;
-        if call.action.starts_with("habits.")
-            && call.action != "habits.list"
-            && self.running.contains_key(&call.session)
+        if matches!(
+            Action::parse(&call.action),
+            Some(
+                Action::HabitsAdd | Action::HabitsUpdate | Action::HabitsRun | Action::HabitsRemove
+            )
+        ) && self.scheduler.running.contains_key(&call.session)
         {
             return Err("A habit run cannot schedule more runs".into());
         }
         Ok(mono)
     }
     fn finish_call(&mut self, call: Call, result: Result<Value, String>, cx: &mut Context<Self>) {
-        let key = (call.session, call.request_id.clone());
-        self.app_pending.remove(&key);
-        if self.app_results.len() > 1024
-            && let Some(key) = self.app_results.keys().next().cloned()
-        {
-            self.app_results.remove(&key);
-        }
-        self.app_results
-            .insert(key, (fingerprint(&call), result.clone()));
+        let Some((key, receipt)) = app_calls::settle(&mut self.host.ledger, &call, &result) else {
+            let _ = call.reply.send(result);
+            return;
+        };
         let store = self.store.clone();
-        let receipt_key = format!(
-            "mono-app-receipt:{}:{}",
-            call.session,
-            files::content_hash(&call.request_id)
-        );
-        let receipt =
-            serde_json::to_string(&(fingerprint(&call), result.clone())).unwrap_or_default();
-        let previous = self.writes.take();
-        self.writes = Some(cx.spawn(async move |_, cx| {
-            if let Some(previous) = previous {
-                previous.await;
-            }
-            let work = cx
+        self.roster.writes.push(cx, async move |_, cx| {
+            let saved = cx
                 .background_executor()
-                .spawn(async move { locked(&store)?.save_setting(&receipt_key, &receipt) });
-            let reply = work
-                .await
-                .map(|_| ())
-                .map_err(|e| format!("Could not persist app result: {e}"));
-            let _ = call.reply.send(reply.and(result));
-        }));
+                .spawn(async move { app_calls::store_receipt(&store, &key, &receipt) })
+                .await;
+            let _ = call.reply.send(saved.and(result));
+        });
     }
     fn call_work(
         &mut self,
@@ -107,6 +175,23 @@ impl Monos {
                             this.hold_card(call.session, &mono_id, value);
                             this.save(cx);
                         }
+                        Effect::Document(document) => {
+                            let id = document.id.clone();
+                            if let Some(m) = this.roster.get_mut(&mono_id) {
+                                match m.documents.iter_mut().find(|d| d.id == id) {
+                                    Some(old) => *old = document.clone(),
+                                    None => m.documents.push(document.clone()),
+                                }
+                            }
+                            this.forget_document(&id);
+                            if this.roster.active.as_deref() == Some(mono_id.as_str())
+                                && this.surfaces.overview.route == Some(Route::Document(id.clone()))
+                            {
+                                this.open_document(&id, cx);
+                            }
+                            this.hold_card(call.session, &mono_id, json!({"id":monocode_core::util::ids::new_id(),"type":"document","documentId":id,"title":document.title,"summary":document.summary}));
+                            this.save(cx);
+                        }
                         Effect::Groups(project, groups) => {
                             let _ = this.owner.update(cx, |owner, cx| {
                                 owner.mono_apply_groups(project, groups, cx)
@@ -116,11 +201,12 @@ impl Monos {
                             let id = summary.id;
                             let caller = call.session;
                             let origin = this
+                                .roster
                                 .chats
                                 .values()
-                                .chain(this.running.values().map(|r| &r.view))
-                                .find(|v| v.read(cx).summary.id == caller)
-                                .map(|v| v.read(cx).mono_turn)
+                                .chain(this.scheduler.running.values().map(|r| &r.view))
+                                .find(|v| v.read(cx).summary().id == caller)
+                                .map(|v| v.read(cx).mono_turn())
                                 .unwrap_or(0);
                             if let Some(mono) = this.roster.get_mut(&mono_id) {
                                 mono.launches.push(Launch {
@@ -129,7 +215,10 @@ impl Monos {
                                     title: summary.title.clone(),
                                     harness: summary.provider.clone(),
                                     model: settings.model.clone(),
-                                    origin_turn: ((caller as u64) << 32) | origin,
+                                    origin: mono::Origin {
+                                        session: caller,
+                                        turn: origin,
+                                    },
                                     notify_on_complete: flag(
                                         &call.input,
                                         "notifyOnComplete",
@@ -144,9 +233,9 @@ impl Monos {
                             });
                             this.save(cx);
                             this.group_launch(&mono_id, id, cx);
-                            // Like Tauri, Mono launches stay in the background
-                            // even if the agent asks to reveal a tab. Only an
-                            // explicit split places a new session in the workspace.
+                            // Mono launches stay in the background even if the
+                            // agent asks to reveal a tab. Only an explicit
+                            // split places a new session in the workspace.
                             if placement.is_some() {
                                 let _ = this.owner.update(cx, |owner, cx| {
                                     owner.app_place_launch(id, placement, true, window, cx)
@@ -164,81 +253,30 @@ impl Monos {
         })
         .detach();
     }
-    pub(super) fn app_call(&mut self, call: Call, _window: &mut Window, cx: &mut Context<Self>) {
-        if let Err(error) = self.app_caller(&call) {
+    pub(super) fn app_call(&mut self, call: Call, cx: &mut Context<Self>) {
+        if let Err(error) = self
+            .app_caller(&call)
+            .and_then(|_| mono::api::validate(&call.action, &call.input))
+        {
             let _ = call.reply.send(Err(error));
             return;
         }
-        if let Err(error) = mono::api::validate(&call.action, &call.input) {
-            let _ = call.reply.send(Err(error));
-            return;
-        }
-        let key = (call.session, call.request_id.clone());
-        if let Some((hash, result)) = self.app_results.get(&key) {
-            let _ = call.reply.send(if hash == &fingerprint(&call) {
-                result.clone()
-            } else {
-                Err("Request ID was already used with different input".into())
-            });
-            return;
-        }
-        if !self.app_pending.insert(key.clone()) {
-            let _ = call.reply.send(Err(
-                "Request is still running; retry with the same request ID".into(),
-            ));
-            return;
-        }
-        let receipt_key = format!(
-            "mono-app-receipt:{}:{}",
-            call.session,
-            files::content_hash(&call.request_id)
-        );
         let store = self.store.clone();
-        let lookup = cx.background_executor().spawn(async move {
-            locked(&store)?
-                .setting(&receipt_key)?
-                .map(|raw| {
-                    serde_json::from_str::<(String, Result<Value, String>)>(&raw)
-                        .map_err(|error| error.to_string())
-                })
-                .transpose()
-        });
-        cx.spawn(async move |this, cx| {
-            let stored = lookup.await;
-            let _ = this.update_in(cx, |this, window, cx| {
-                // Capabilities may have been revoked while storage was busy.
-                let mono = match this.app_caller(&call) {
-                    Ok(mono) => mono,
-                    Err(error) => {
-                        this.app_pending.remove(&key);
-                        let _ = call.reply.send(Err(error));
-                        return;
-                    }
-                };
-                match stored {
-                    Ok(None) => {
-                        this.app_call_ready(call, mono, window, cx);
-                    }
-                    Ok(Some((hash, result))) => {
-                        this.app_pending.remove(&key);
-                        let _ = call.reply.send(if hash == fingerprint(&call) {
-                            result
-                        } else {
-                            Err("Request ID was already used with different input".into())
-                        });
-                    }
-                    Err(error) => {
-                        this.app_pending.remove(&key);
-                        // A failed read is not a missing receipt: replaying the
-                        // action could repeat a mutation that already committed.
-                        let _ = call
-                            .reply
-                            .send(Err(format!("Could not read app result: {error}")));
-                    }
+        app_calls::begin(
+            self,
+            |this| &mut this.host.ledger,
+            call,
+            store,
+            cx,
+            |this, call, window, cx| match this.app_caller(&call) {
+                Ok(mono) => this.app_call_ready(call, mono, window, cx),
+                Err(error) => {
+                    // Capabilities may have been revoked while storage was busy.
+                    this.host.ledger.release(call.session, &call.request_id);
+                    let _ = call.reply.send(Err(error));
                 }
-            });
-        })
-        .detach();
+            },
+        );
     }
     fn app_call_ready(
         &mut self,
@@ -252,20 +290,25 @@ impl Monos {
             return;
         }
         let mut input = call.input.clone();
-        let action = call.action.clone();
+        let name = call.action.clone();
+        let Some(action) = Action::parse(&name) else {
+            self.finish_call(
+                call,
+                Err("Unknown action. Run app help to see supported actions".into()),
+                cx,
+            );
+            return;
+        };
         // A session it starts without naming a model takes the one set for
         // its sessions, if any; the receipt still keys on what it sent.
-        if action == "sessions.start"
+        if action == Action::SessionsStart
             && let Some(subsessions) = &mono.subsessions
         {
             subsessions.fill(&mut input);
         }
         let root = self.root.clone();
         let target = mono.id.clone();
-        let project = if action.starts_with("sessions.")
-            || action.starts_with("folders.")
-            || action.starts_with("worktrees.")
-        {
+        let project = if action.spec().takes_project() {
             match mono.project(input.get("project").and_then(Value::as_str)) {
                 Ok(p) => p,
                 Err(e) => {
@@ -276,29 +319,27 @@ impl Monos {
         } else {
             String::new()
         };
-        let hidden = self.roster.hidden_sessions.clone();
+        let hidden = self.roster.data.hidden_sessions.clone();
         let source = self
+            .roster
             .chats
             .get(&mono.id)
-            .or_else(|| self.running.get(&call.session).map(|r| &r.view))
+            .or_else(|| self.scheduler.running.get(&call.session).map(|r| &r.view))
             .cloned();
-        let result = match action.as_str() {
-            "models.list" => {
-                let profiles = Kind::ALL
-                    .into_iter()
-                    .map(|kind| {
-                        let profile = source
-                            .as_ref()
-                            .filter(|s| s.read(cx).summary.provider == kind.id())
-                            .map(|s| s.read(cx).settings.account.clone())
-                            .unwrap_or_else(|| {
-                                crate::accounts::get(cx)
-                                    .map(|center| center.read(cx).selected(kind, &project))
-                                    .unwrap_or_default()
-                            });
-                        (kind, profile)
-                    })
-                    .collect();
+        let result = match action {
+            Action::ModelsList => {
+                let asker = source.as_ref().map(|s| {
+                    let view = s.read(cx);
+                    (
+                        view.summary().provider.clone(),
+                        view.settings().account.clone(),
+                    )
+                });
+                let profiles = crate::app_calls::catalog_profiles(
+                    asker.as_ref().map(|(p, a)| (p.as_str(), a)),
+                    &project,
+                    cx,
+                );
                 self.call_work(
                     call,
                     target,
@@ -307,26 +348,30 @@ impl Monos {
                 );
                 return;
             }
-            "sessions.start" => {
+            Action::SessionsStart => {
                 let parsed = (|| {
                     let prompt = app::prompt(&input)?;
                     let provider = input["harness"]
                         .as_str()
                         .map(str::to_owned)
-                        .or_else(|| source.as_ref().map(|v| v.read(cx).summary.provider.clone()))
+                        .or_else(|| {
+                            source
+                                .as_ref()
+                                .map(|v| v.read(cx).summary().provider.clone())
+                        })
                         .unwrap_or_else(|| "codex".into());
                     let kind = Kind::parse(&provider).ok_or("Unknown provider")?;
                     let source_provider = source
                         .as_ref()
-                        .map(|v| v.read(cx).summary.provider.clone())
+                        .map(|v| v.read(cx).summary().provider.clone())
                         .unwrap_or_else(|| provider.clone());
                     let mut settings = source
                         .as_ref()
-                        .map(|v| v.read(cx).settings.clone())
+                        .map(|v| v.read(cx).settings().clone())
                         .unwrap_or_default();
                     if source
                         .as_ref()
-                        .is_none_or(|v| v.read(cx).summary.cwd != project)
+                        .is_none_or(|v| v.read(cx).summary().cwd != project)
                     {
                         settings.worktree_cwd = None;
                     }
@@ -341,9 +386,9 @@ impl Monos {
                             owner.app_placement(&input, call.session, &project, cx)
                         })
                         .map_err(|e| e.to_string())??;
-                    Ok::<_, String>((prompt, provider, kind, source_provider, settings, placement))
+                    Ok::<_, String>((prompt, kind, source_provider, settings, placement))
                 })();
-                let (prompt, provider, kind, source_provider, settings, placement) = match parsed {
+                let (prompt, kind, source_provider, settings, placement) = match parsed {
                     Ok(value) => value,
                     Err(error) => {
                         self.finish_call(call, Err(error), cx);
@@ -352,70 +397,69 @@ impl Monos {
                 };
                 let draft = flag(&input, "draft", false);
                 let request = call.request_id.clone();
+                let caller = call.session;
+                let fingerprint = app::ledger::fingerprint(&name, &input);
                 self.call_work(
                     call,
                     target,
                     move |store| {
-                        let models = if input.get("model").is_some()
-                            || input.get("modelSettings").is_some()
-                            || input.get("effort").is_some()
-                        {
-                            monocode_core::catalog::models_for(kind, &settings.account)?
-                        } else {
-                            monocode_core::catalog::cached_models_for(kind, &settings.account)
-                                .unwrap_or_default()
-                        };
-                        let mut settings = app::launch_settings(
-                            &input,
-                            &source_provider,
+                        let app::Started {
+                            summary,
                             settings,
+                            fresh,
+                        } = store.app_start_session(app::Start {
+                            input: &input,
+                            prompt: &prompt,
+                            project: &project,
                             kind,
-                            &models,
-                        )?;
-                        settings.revision = 0;
-                        let mut summary = locked(&store)?.create(&provider, &project)?;
-                        app::launch_checkout(&input, &project, summary.id, &mut settings)?;
-                        summary.title = app::optional_text(&input, "title", 160)?
-                            .unwrap_or_else(|| prompt.chars().take(160).collect());
-                        // Worktree creation can run git; do not hold the
-                        // application store lock while that command runs.
-                        let db = locked(&store)?;
-                        db.title(summary.id, &summary.title)?;
-                        db.configure_agent(summary.id, &provider, &settings)?;
-                        db.prepare_app_prompt(summary.id, &request, &prompt)?;
-                        summary.has_messages = true;
-                        Ok((
-                            json!({"sessionId":summary.id,"accepted":true,"project":project}),
-                            Effect::Start(summary, Box::new(settings), prompt, draft, placement),
-                        ))
+                            source_provider: &source_provider,
+                            settings,
+                            caller,
+                            request: &request,
+                            fingerprint: &fingerprint,
+                            link_caller: false,
+                        })?;
+                        let value =
+                            json!({"sessionId":summary.id,"accepted":true,"project":project});
+                        // A request that already started its session (its
+                        // receipt expired) answers as a replay would.
+                        let effect = if fresh {
+                            Effect::Start(summary, Box::new(settings), prompt, draft, placement)
+                        } else {
+                            Effect::None
+                        };
+                        Ok((value, effect))
                     },
                     cx,
                 );
                 return;
             }
-            "sessions.list" | "sessions.read" => {
-                let views = self
+            Action::SessionsList | Action::SessionsRead => {
+                let busy = self
                     .owner
                     .upgrade()
-                    .map(|owner| owner.read(cx).mono_session_views(cx))
+                    .map(|owner| owner.read(cx).mono_busy_sessions(cx))
                     .unwrap_or_default();
                 self.call_work(call,target,move|store|{
                     let db=locked(&store)?;let all=db.sessions()?;
                     let sessions:Vec<_>=all.iter().filter(|s|!hidden.contains(&s.id)&&s.cwd==project).collect();
-                    let value=if action=="sessions.list" {
+                    let value=if action==Action::SessionsList {
                         let drafts=db.draft_sessions()?;let metadata=db.mobile_session_metadata()?;
-                        json!({"cwd":project,"sessions":sessions.iter().map(|s|json!({"id":s.id,"sessionId":s.id,"title":s.title,"harness":s.provider,"model":metadata.get(&s.id).and_then(|m|m.model.clone()),"busy":views.iter().any(|v|v.id==s.id&&v.busy),"hasDraft":drafts.contains(&s.id),"archived":s.archived})).collect::<Vec<_>>()})
+                        json!({"cwd":project,"sessions":sessions.iter().map(|s|json!({"id":s.id,"sessionId":s.id,"title":s.title,"harness":s.provider,"model":metadata.get(&s.id).and_then(|m|m.model.clone()),"busy":busy.contains(&s.id),"hasDraft":drafts.contains(&s.id),"archived":s.archived})).collect::<Vec<_>>()})
                     }else{
                         let session=if let Some(id)=input["sessionId"].as_str(){db.resolve_session_id(id)?}else{id(&input,"sessionId")?};
                         if !sessions.iter().any(|s|s.id==session){return Err("Session is outside the assigned project".into());}
-                        db.app_conversation(session,&input,views.iter().any(|v|v.id==session&&v.busy),db.draft_sessions()?.contains(&session))?
+                        db.app_conversation(session,&input,busy.contains(&session),db.draft_sessions()?.contains(&session))?
                     };
                     Ok((value,Effect::None))
                 },cx);
                 return;
             }
-            "sessions.send" | "sessions.draft" | "sessions.stop" | "sessions.archive"
-            | "sessions.delete" => {
+            Action::SessionsSend
+            | Action::SessionsDraft
+            | Action::SessionsStop
+            | Action::SessionsArchive
+            | Action::SessionsDelete => {
                 let session = match id(&input, "sessionId") {
                     Ok(id) => id,
                     Err(e) => {
@@ -423,17 +467,17 @@ impl Monos {
                         return;
                     }
                 };
-                let view = self
-                    .owner
-                    .upgrade()
-                    .and_then(|owner| {
-                        owner.update(cx, |owner, cx| owner.mono_ensure_session(session, cx))
-                    })
-                    .filter(|v| {
-                        monocode_core::files::path_key(&v.read(cx).summary.cwd)
-                            == monocode_core::files::path_key(&project)
-                    });
-                let Some(view) = view else {
+                let owner = self.owner.upgrade();
+                let inside = owner.as_ref().is_some_and(|owner| {
+                    owner
+                        .read(cx)
+                        .mono_session_view(session, cx)
+                        .is_some_and(|v| {
+                            monocode_core::files::path_key(&v.cwd)
+                                == monocode_core::files::path_key(&project)
+                        })
+                });
+                let Some(owner) = owner.filter(|_| inside) else {
                     self.finish_call(
                         call,
                         Err("Session is outside the assigned project".into()),
@@ -441,10 +485,21 @@ impl Monos {
                     );
                     return;
                 };
-                if action == "sessions.send" || action == "sessions.draft" {
-                    if view.read(cx).busy
+                if matches!(action, Action::SessionsSend | Action::SessionsDraft) {
+                    // Only a session it drives needs its conversation loaded.
+                    let Some(view) =
+                        owner.update(cx, |owner, cx| owner.ensure_session(session, cx))
+                    else {
+                        self.finish_call(
+                            call,
+                            Err("Session is outside the assigned project".into()),
+                            cx,
+                        );
+                        return;
+                    };
+                    if view.read(cx).is_busy()
                         || view.read(cx).mono_external_pending()
-                        || !view.read(cx).input.read(cx).content.trim().is_empty()
+                        || !view.read(cx).input().read(cx).text().trim().is_empty()
                     {
                         self.finish_call(
                             call,
@@ -456,7 +511,7 @@ impl Monos {
                     match text(&input, "prompt", 65536) {
                         Ok(prompt) => {
                             let sent = view.update(cx, |v, cx| {
-                                v.mono_external_send(prompt, action == "sessions.draft", cx)
+                                v.mono_external_send(prompt, action == Action::SessionsDraft, cx)
                             });
                             if let Err(e) = sent {
                                 self.finish_call(call, Err(e), cx);
@@ -464,23 +519,30 @@ impl Monos {
                             }
                             if flag(&input, "notifyOnComplete", false) {
                                 if let Some(m) = self.roster.get_mut(&mono.id) {
-                                    let origin = source.map(|v| v.read(cx).mono_turn).unwrap_or(0);
+                                    let origin =
+                                        source.map(|v| v.read(cx).mono_turn()).unwrap_or(0);
                                     if let Some(launch) =
                                         m.launches.iter_mut().find(|l| l.session_id == session)
                                     {
                                         launch.completed = false;
                                         launch.dismissed = false;
                                         launch.notify_on_complete = true;
-                                        launch.origin_turn = ((call.session as u64) << 32) | origin;
+                                        launch.origin = mono::Origin {
+                                            session: call.session,
+                                            turn: origin,
+                                        };
                                     } else {
-                                        let summary = &view.read(cx).summary;
+                                        let summary = view.read(cx).summary();
                                         m.launches.push(Launch {
                                             session_id: session,
                                             cwd: summary.cwd.clone(),
                                             title: summary.title.clone(),
                                             harness: summary.provider.clone(),
                                             model: view.read(cx).mono_model(),
-                                            origin_turn: ((call.session as u64) << 32) | origin,
+                                            origin: mono::Origin {
+                                                session: call.session,
+                                                turn: origin,
+                                            },
                                             notify_on_complete: true,
                                             completed: false,
                                             dismissed: false,
@@ -494,7 +556,7 @@ impl Monos {
                         Err(e) => Err(e),
                     }
                 } else {
-                    for m in &mut self.roster.monos {
+                    for m in &mut self.roster.data.monos {
                         for launch in &mut m.launches {
                             if launch.session_id == session {
                                 launch.dismissed = true;
@@ -502,10 +564,12 @@ impl Monos {
                         }
                     }
                     self.save(cx);
-                    if action == "sessions.stop" {
-                        view.update(cx, |v, cx| v.stop_if_busy(cx));
+                    if action == Action::SessionsStop {
+                        if let Some(view) = owner.read(cx).mono_session_entity(session) {
+                            view.update(cx, |v, cx| v.stop_if_busy(cx));
+                        }
                     } else {
-                        let delete = action == "sessions.delete";
+                        let delete = action == Action::SessionsDelete;
                         let owner = self.owner.clone();
                         let handle = window.window_handle();
                         let app: &mut App = cx;
@@ -520,14 +584,14 @@ impl Monos {
                     Ok(json!({"accepted":true}))
                 }
             }
-            "folders.list" => Ok(json!(
+            Action::FoldersList => Ok(json!(
                 self.owner
                     .upgrade()
                     .map(|o| o.read(cx).mono_groups(&project))
                     .unwrap_or_default()
                     .folders
             )),
-            "folders.move" => {
+            Action::FoldersMove => {
                 let session = match id(&input, "sessionId") {
                     Ok(id) => id,
                     Err(e) => {
@@ -535,11 +599,11 @@ impl Monos {
                         return;
                     }
                 };
-                let allowed = self
-                    .owner
-                    .upgrade()
-                    .and_then(|o| o.update(cx, |owner, cx| owner.mono_ensure_session(session, cx)))
-                    .is_some_and(|v| v.read(cx).summary.cwd == project);
+                let allowed = self.owner.upgrade().is_some_and(|o| {
+                    o.read(cx)
+                        .mono_session_view(session, cx)
+                        .is_some_and(|v| v.cwd == project)
+                });
                 if !allowed {
                     self.finish_call(call, Err("Session is outside this project".into()), cx);
                     return;
@@ -550,7 +614,9 @@ impl Monos {
                     .map(|o| o.read(cx).mono_groups(&project))
                     .unwrap_or_default();
                 if let Some(name) = input.get("newFolderName").and_then(Value::as_str) {
-                    if let Some(folder) = groups.create_folder(&[session], mono::new_id()) {
+                    if let Some(folder) =
+                        groups.create_folder(&[session], monocode_core::util::ids::new_id())
+                    {
                         groups.rename_folder(&folder, name);
                     }
                 } else if let Some(folder) = input.get("folderId").and_then(Value::as_str) {
@@ -573,7 +639,7 @@ impl Monos {
                 );
                 return;
             }
-            "artifacts.list" => Ok(json!(
+            Action::ArtifactsList => Ok(json!(
                 mono.documents
                     .iter()
                     .filter(|d| input
@@ -588,15 +654,59 @@ impl Monos {
                             .unwrap_or(50)
                             .min(200) as usize
                     )
+                    .map(|d| json!({
+                        "id": d.id,
+                        "kind": d.kind,
+                        "title": d.title,
+                        "summary": d.summary,
+                        "createdAt": d.created_at,
+                        "updatedAt": d.updated_at,
+                    }))
                     .collect::<Vec<_>>()
             )),
-            "artifacts.read" => input
-                .get("id")
-                .and_then(Value::as_str)
-                .and_then(|id| mono.documents.iter().find(|d| d.id == id))
-                .map(|d| json!(d))
-                .ok_or("Document not found".into()),
-            "chat.card" => {
+            Action::ArtifactsRead => {
+                let Some(id) = input.get("id").and_then(Value::as_str).map(str::to_owned) else {
+                    self.finish_call(call, Err("Document not found".into()), cx);
+                    return;
+                };
+                let Some(document) = mono.documents.iter().find(|d| d.id == id).cloned() else {
+                    self.finish_call(call, Err("Document not found".into()), cx);
+                    return;
+                };
+                let native = mono.native_document(&id).is_some();
+                let visual = document.kind == "visual";
+                if visual && !document.body.is_empty() {
+                    Ok(json!(document))
+                } else {
+                    let mono_id = mono.id.clone();
+                    let session = mono.session_id;
+                    self.call_work(
+                        call,
+                        target,
+                        move |store| {
+                            let db = locked(&store)?;
+                            let document = if native {
+                                Document {
+                                    body: db.mono_body(&mono_id, &id)?.unwrap_or_default(),
+                                    ..document
+                                }
+                            } else if visual {
+                                session
+                                    .map(|session| db.mono_visual(session, &id))
+                                    .transpose()?
+                                    .flatten()
+                                    .ok_or("Document not found")?
+                            } else {
+                                db.mono_document(&id)?.ok_or("Document not found")?
+                            };
+                            Ok((json!(document), Effect::None))
+                        },
+                        cx,
+                    );
+                    return;
+                }
+            }
+            Action::ChatCard => {
                 let mut card = match mono::cards::parse(&input) {
                     Ok(c) => c,
                     Err(e) => {
@@ -604,16 +714,19 @@ impl Monos {
                         return;
                     }
                 };
-                card["id"] = json!(mono::new_id());
-                if card["type"] == "session" {
-                    let session = card["sessionId"].as_i64().unwrap();
+                card.set_id(monocode_core::util::ids::new_id());
+                if let Card::Session {
+                    session_id,
+                    title,
+                    state,
+                    ..
+                } = &mut card
+                {
                     let view = self
                         .owner
                         .upgrade()
-                        .and_then(|o| {
-                            o.update(cx, |owner, cx| owner.mono_ensure_session(session, cx))
-                        })
-                        .filter(|v| mono.works_on(&v.read(cx).summary.cwd));
+                        .and_then(|o| o.read(cx).mono_session_view(*session_id, cx))
+                        .filter(|v| mono.works_on(&v.cwd));
                     let Some(view) = view else {
                         self.finish_call(
                             call,
@@ -622,43 +735,38 @@ impl Monos {
                         );
                         return;
                     };
-                    card["title"] = json!(view.read(cx).summary.title);
-                    card["state"] = json!(if view.read(cx).busy {
-                        "Working"
-                    } else {
-                        "Saved"
-                    });
+                    *title = Some(view.title);
+                    *state = Some(LaunchState::of_summary(
+                        view.needs_input,
+                        view.busy,
+                        view.has_messages,
+                    ));
                 }
-                if card["type"] == "pr" {
-                    let cwd =
-                        mono.projects.first().cloned().unwrap_or_else(|| {
-                            std::env::var("HOME").unwrap_or_else(|_| ".".into())
-                        });
+                if let Card::Pr { repo, number, .. } = &card {
+                    let cwd = mono.projects.first().cloned().unwrap_or_else(|| {
+                        monocode_core::util::env::home()
+                            .map_or(".".into(), |home| home.display().to_string())
+                    });
+                    let (repo, number) = (repo.clone(), *number);
                     self.call_work(
                         call,
                         target,
                         move |_| {
-                            let metadata = mono::cards::pull_request(
-                                &cwd,
-                                card["repo"].as_str(),
-                                card["number"].as_u64().unwrap(),
-                            )?;
-                            for key in
-                                ["title", "state", "url", "isDraft", "additions", "deletions"]
-                            {
-                                card[key] = metadata[key].clone();
-                            }
-                            Ok((card.clone(), Effect::Card(card)))
+                            let details = mono::cards::pull_request(&cwd, repo.as_deref(), number)?;
+                            card.set_pull_request(&details);
+                            let value = card.to_value();
+                            Ok((value.clone(), Effect::Card(value)))
                         },
                         cx,
                     );
                     return;
                 }
+                let card = card.to_value();
                 self.hold_card(call.session, &mono.id, card.clone());
                 self.save(cx);
                 Ok(card)
             }
-            "artifacts.write" => {
+            Action::ArtifactsWrite => {
                 let kind = input
                     .get("kind")
                     .and_then(Value::as_str)
@@ -677,7 +785,7 @@ impl Monos {
                                 .get("id")
                                 .and_then(Value::as_str)
                                 .map(str::to_owned)
-                                .unwrap_or_else(mono::new_id);
+                                .unwrap_or_else(monocode_core::util::ids::new_id);
                             let now = now_ms();
                             let document = Document {
                                 id: id.clone(),
@@ -699,51 +807,73 @@ impl Monos {
                                     .unwrap_or(now),
                                 updated_at: now,
                             };
-                            if let Some(m) = self.roster.get_mut(&mono.id) {
-                                if let Some(old) = m.documents.iter_mut().find(|d| d.id == id) {
-                                    *old = document.clone();
-                                } else {
-                                    m.documents.push(document.clone());
-                                }
-                            }
-                            self.documents.remove(&id);
-                            self.html_documents.remove(&id);
-                            self.hold_card(call.session,&mono.id,json!({"id":mono::new_id(),"type":"document","documentId":id,"title":document.title,"summary":document.summary}));
-                            self.save(cx);
-                            Ok(json!(document))
+                            let mono_id = mono.id.clone();
+                            self.call_work(
+                                call,
+                                target,
+                                move |store| {
+                                    locked(&store)?.save_mono_body(
+                                        &mono_id,
+                                        &document.id,
+                                        &document.body,
+                                    )?;
+                                    let reply = json!(document);
+                                    Ok((
+                                        reply,
+                                        Effect::Document(Document {
+                                            body: String::new(),
+                                            ..document
+                                        }),
+                                    ))
+                                },
+                                cx,
+                            );
+                            return;
                         }
                     }
                 }
             }
-            "soul.read" | "soul.update" | "memory.read" | "memory.search" | "memory.add"
-            | "memory.replace" | "memory.remove" | "habits.list" | "habits.add"
-            | "habits.update" | "habits.run" | "habits.remove" | "notes.list" | "notes.read"
-            | "notes.write" | "worktrees.list" | "worktrees.create" => {
+            Action::SoulRead
+            | Action::SoulUpdate
+            | Action::MemoryRead
+            | Action::MemorySearch
+            | Action::MemoryAdd
+            | Action::MemoryReplace
+            | Action::MemoryRemove
+            | Action::HabitsList
+            | Action::HabitsAdd
+            | Action::HabitsUpdate
+            | Action::HabitsRun
+            | Action::HabitsRemove
+            | Action::NotesList
+            | Action::NotesRead
+            | Action::NotesWrite
+            | Action::WorktreesList
+            | Action::WorktreesCreate => {
                 let caller = call.session;
                 let request = call.request_id.clone();
                 let projects = mono.projects.clone();
                 self.call_work(call,target.clone(),move|store|{
-                    let value=match action.as_str(){
-                        "soul.read"=>json!(files::read(&root,&target,None,"SOUL.md")?),
-                        "soul.update"=>{let body=input.get("text").and_then(Value::as_str).filter(|t|t.len()<=128*1024).ok_or("Provide text")?;let expected=text(&input,"expectedHash",128)?;json!({"hash":files::save(&root,&target,None,"SOUL.md",body,Some(&expected))?})},
-                        "memory.read"=>json!(memory::read(&root,&target,input.get("topic").and_then(Value::as_str))?),
-                        "memory.search"=>json!(memory::search(&root,&target,&text(&input,"query",4000)?,input.get("since").and_then(Value::as_str))?),
-                        "memory.add"|"memory.replace"|"memory.remove"=>{let entry=if action=="memory.remove"{None}else{Some(memory::entry(&text(&input,"fact",4000)?,&memory::date(),input.get("until").and_then(Value::as_str))?)};let find=input.get("find").and_then(Value::as_str).unwrap_or_default();let hash=memory::edit(&root,&target,input.get("topic").and_then(Value::as_str),|old|if action=="memory.add"{Ok(memory::add(old,entry.as_deref().unwrap()))}else{memory::replace(old,find,entry.as_deref(),&memory::date())})?;json!({"hash":hash})},
-                        "habits.list"=>json!(habits::load(&root,&target)?),
-                        "habits.add"=>{let schedule:habits::Schedule=serde_json::from_value(input.get("schedule").cloned().ok_or("Provide schedule")?).map_err(|e|e.to_string())?;let h=Habit::new(text(&input,"name",480)?,text(&input,"instructions",32000)?,schedule,now_ms())?;habits::update(&root,&target,|all|{all.push(h.clone());Ok(())})?;json!(h)},
-                        "habits.update"|"habits.run"|"habits.remove"=>{let id=text(&input,"id",128)?;habits::update(&root,&target,|all|{let index=all.iter().position(|h|h.id==id).ok_or("Habit not found")?;if action=="habits.remove"{all.remove(index);return Ok(json!({"removed":true}));}let h=&mut all[index];if action=="habits.run"{h.run_requested=true;}else{if let Some(name)=input.get("name").and_then(Value::as_str){if name.trim().is_empty()||name.chars().count()>120{return Err("Invalid habit name".into());}h.name=name.trim().into();}
-if let Some(instructions)=input.get("instructions").and_then(Value::as_str){if instructions.trim().is_empty()||instructions.len()>32000{return Err("Invalid habit instructions".into());}h.instructions=instructions.into();}
+                    let value=match action{
+                        Action::SoulRead=>json!(files::read(&root,&target,None,"SOUL.md")?),
+                        Action::SoulUpdate=>{let body=input.get("text").and_then(Value::as_str).filter(|t|t.len()<=128*1024).ok_or("Provide text")?;let expected=text(&input,"expectedHash",128)?;json!({"hash":files::save(&root,&target,None,"SOUL.md",body,Some(&expected))?})},
+                        Action::MemoryRead=>json!(memory::read(&root,&target,input.get("topic").and_then(Value::as_str))?),
+                        Action::MemorySearch=>json!(memory::search(&root,&target,&text(&input,"query",4000)?,input.get("since").and_then(Value::as_str))?),
+                        Action::MemoryAdd|Action::MemoryReplace|Action::MemoryRemove=>{let entry=if action==Action::MemoryRemove{None}else{Some(memory::entry(&text(&input,"fact",4000)?,&memory::date(),input.get("until").and_then(Value::as_str))?)};let find=input.get("find").and_then(Value::as_str).unwrap_or_default();let hash=memory::edit(&root,&target,input.get("topic").and_then(Value::as_str),|old|if action==Action::MemoryAdd{Ok(memory::add(old,entry.as_deref().unwrap()))}else{memory::replace(old,find,entry.as_deref(),&memory::date())})?;json!({"hash":hash})},
+                        Action::HabitsList=>json!(habits::load(&root,&target)?),
+                        Action::HabitsAdd=>{let schedule:habits::Schedule=serde_json::from_value(input.get("schedule").cloned().ok_or("Provide schedule")?).map_err(|e|e.to_string())?;let name=input.get("name").and_then(Value::as_str).ok_or("Provide name")?;let h=Habit::new(name.into(),text(&input,"instructions",habits::INSTRUCTIONS_MAX)?,schedule,now_ms())?;habits::update(&root,&target,|all|{all.push(h.clone());Ok(())})?;json!(h)},
+                        Action::HabitsUpdate|Action::HabitsRun|Action::HabitsRemove=>{let id=text(&input,"id",128)?;habits::update(&root,&target,|all|{let index=all.iter().position(|h|h.id==id).ok_or("Habit not found")?;if action==Action::HabitsRemove{all.remove(index);return Ok(json!({"removed":true}));}let h=&mut all[index];if action==Action::HabitsRun{h.run_requested=true;}else{if let Some(name)=input.get("name").and_then(Value::as_str){h.name=habits::valid_name(name)?;}
+if let Some(instructions)=input.get("instructions").and_then(Value::as_str){h.instructions=habits::valid_instructions(instructions)?.into();}
 if let Some(schedule)=input.get("schedule"){h.schedule=serde_json::from_value(schedule.clone()).map_err(|e|e.to_string())?;h.schedule.validate()?;h.next_run_at=h.schedule.next(now_ms())?;}
 if let Some(enabled)=input.get("enabled").and_then(Value::as_bool){h.enabled=enabled;if enabled{h.next_run_at=h.schedule.next(now_ms())?;}}}Ok(json!(h))})?},
-                        "notes.list"|"notes.read"|"notes.write"=>app::notes_action(&*locked(&store)?,caller,&request,&action,&input,&projects)?,
-                        "worktrees.list"=>json!(monocode_core::git::snapshot(Path::new(&project))?.worktrees.iter().map(|w|json!({"path":w.path,"branch":w.branch,"head":w.head,"main":w.main})).collect::<Vec<_>>()),
-                        "worktrees.create"=>{let branch=text(&input,"branch",240)?;let tree=monocode_core::git::create_project_worktree(Path::new(&project),&branch,input.get("base").and_then(Value::as_str),flag(&input,"existing",false))?;json!({"path":tree.path,"branch":tree.branch})},
+                        Action::NotesList|Action::NotesRead|Action::NotesWrite=>app::notes_action(&*locked(&store)?,caller,&request,&name,&input,&projects)?,
+                        Action::WorktreesList=>json!(monocode_core::git::worktrees(Path::new(&project))?.iter().map(|w|json!({"path":w.path,"branch":w.branch,"head":w.head,"main":w.main})).collect::<Vec<_>>()),
+                        Action::WorktreesCreate=>{let branch=text(&input,"branch",240)?;let tree=monocode_core::git::create_project_worktree(Path::new(&project),&branch,input.get("base").and_then(Value::as_str),flag(&input,"existing",false))?;json!({"path":tree.path,"branch":tree.branch})},
                         _=>unreachable!(),
                     };Ok((value,Effect::None))
                 },cx);
                 return;
             }
-            _ => Err("Unknown action. Run app help to see supported actions".into()),
         };
         self.finish_call(call, result, cx);
     }
@@ -765,52 +895,48 @@ if let Some(enabled)=input.get("enabled").and_then(Value::as_bool){h.enabled=ena
             .upgrade()
             .map(|o| o.read(cx).mono_groups(&project))
             .unwrap_or_default();
-        let folder = groups
-            .folders
-            .iter()
-            .find(|f| f.name == mono.label())
-            .map(|f| f.id.clone())
-            .or_else(|| groups.create_folder(&[session], mono::new_id()));
+        let folder = mono
+            .sidebar_folder(&groups, &project)
+            .or_else(|| groups.create_folder(&[session], monocode_core::util::ids::new_id()));
         if let Some(folder) = folder {
             groups.rename_folder(&folder, &mono.label());
-            let color = mono::COLORS_MONO
-                .iter()
-                .position(|c| *c == mono.color)
-                .map(|n| if n == 8 { 6 } else { n + 1 });
-            groups.set_color(&folder, color);
+            groups.set_color(&folder, folder_color(mono.color));
             groups.add_to_folder(&folder, session);
+            let key = monocode_core::util::paths::path_key(&project);
+            if let Some(m) = self.roster.get_mut(id)
+                && m.sidebar_folders.get(&key) != Some(&folder)
+            {
+                m.sidebar_folders.insert(key, folder);
+                self.save(cx);
+            }
         }
         let _ = self.owner.update(cx, |o, cx| {
             o.mono_apply_groups(project.clone(), groups.clone(), cx)
         });
         let store = self.store.clone();
-        cx.background_executor()
-            .spawn(async move {
-                let _ = locked(&store).and_then(|db| db.save_groups(&project, &groups));
-            })
-            .detach();
+        let work = cx
+            .background_executor()
+            .spawn(async move { locked(&store)?.save_groups(&project, &groups) });
+        self.surface(work, cx);
     }
     pub(super) fn check_completions(&mut self, cx: &mut Context<Self>) {
-        let views = self
-            .owner
-            .upgrade()
-            .map(|o| o.read(cx).mono_session_views(cx))
-            .unwrap_or_default();
+        let owner = self.owner.upgrade();
         let mut ready = Vec::new();
-        for mono in &self.roster.monos {
+        for mono in &self.roster.data.monos {
             let groups: HashSet<_> = mono
                 .launches
                 .iter()
                 .filter(|l| l.notify_on_complete && !l.completed && !l.dismissed)
-                .map(|l| l.origin_turn)
+                .map(|l| l.origin)
                 .collect();
             for group in groups {
-                let source = (group >> 32) as i64;
+                let source = group.session;
                 if self
+                    .roster
                     .chats
                     .values()
-                    .chain(self.running.values().map(|r| &r.view))
-                    .any(|v| v.read(cx).summary.id == source && v.read(cx).busy)
+                    .chain(self.scheduler.running.values().map(|r| &r.view))
+                    .any(|v| v.read(cx).summary().id == source && v.read(cx).is_busy())
                 {
                     continue;
                 }
@@ -818,20 +944,20 @@ if let Some(enabled)=input.get("enabled").and_then(Value::as_bool){h.enabled=ena
                     .launches
                     .iter()
                     .filter(|l| {
-                        l.origin_turn == group
-                            && l.notify_on_complete
-                            && !l.completed
-                            && !l.dismissed
+                        l.origin == group && l.notify_on_complete && !l.completed && !l.dismissed
                     })
                     .collect();
                 if !children.is_empty()
                     && children.iter().all(|l| {
-                        views
-                            .iter()
-                            .find(|v| v.id == l.session_id)
+                        owner
+                            .as_ref()
+                            .and_then(|o| o.read(cx).mono_session_view(l.session_id, cx))
                             .is_none_or(|v| !v.busy && v.has_messages)
                     })
-                    && !self.completion_work.contains(&(mono.id.clone(), group))
+                    && !self
+                        .host
+                        .completion_work
+                        .contains(&(mono.id.clone(), group))
                 {
                     ready.push((
                         mono.id.clone(),
@@ -845,19 +971,19 @@ if let Some(enabled)=input.get("enabled").and_then(Value::as_bool){h.enabled=ena
             }
         }
         for (id, group, children) in ready {
-            self.completion_work.insert((id.clone(), group));
+            self.host.completion_work.insert((id.clone(), group));
             let store = self.store.clone();
             let work = cx.background_executor().spawn(async move {
                 children
                     .into_iter()
                     .map(|(id, title)| {
-                        let rows = locked(&store)
-                            .and_then(|db| db.load(id))
+                        let rows = store
+                            .read(|db| db.load(id))
                             .map(|t| monocode_core::response::prose(&t.rows))
                             .unwrap_or_else(|_| "Session was removed".into());
                         format!(
                             "Session {id}: {title}\n{}",
-                            monocode_core::response::limit(&rows, 12000)
+                            monocode_core::util::text::limit(&rows, 12000)
                         )
                     })
                     .collect::<Vec<_>>()
@@ -866,13 +992,31 @@ if let Some(enabled)=input.get("enabled").and_then(Value::as_bool){h.enabled=ena
             cx.spawn(async move |this,cx| {
                 let report=work.await;
                 let _=this.update(cx,|this,cx|{
-                    this.completion_work.remove(&(id.clone(),group));
-                    if let Some(mono)=this.roster.get_mut(&id){for launch in &mut mono.launches{if launch.origin_turn==group{launch.completed=true;}}}
+                    this.host.completion_work.remove(&(id.clone(),group));
+                    if let Some(mono)=this.roster.get_mut(&id){for launch in &mut mono.launches{if launch.origin==group{launch.completed=true;}}}
                     let message=format!("[Delegated work completed]\nAll sessions in this group have stopped. Inspect their results and give an integrated update.\n\n{report}");
-                    let source=(group>>32) as i64;
-                    if let Some(run)=this.running.get_mut(&source){run.mailbox.push(message);this.save(cx);this.habit_changed(source,cx);}else{this.enqueue(&id,message,Vec::new(),true,cx);this.ensure_chat(&id,cx);}
+                    let source=group.session;
+                    if let Some(run)=this.scheduler.running.get_mut(&source){run.mailbox.push(message);this.save(cx);this.habit_changed(source,cx);}else{this.enqueue(&id,message,Vec::new(),true,cx);this.ensure_chat(&id,cx);}
                 });
             }).detach();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mono_folders_keep_their_hue_in_the_group_palette() {
+        use monocode_core::project_appearance::COLORS;
+        for (n, &color) in mono::COLORS_MONO.iter().enumerate() {
+            let index = folder_color(color).unwrap();
+            assert_eq!(index, if n == 8 { 6 } else { n + 1 });
+            if n < 8 {
+                assert_eq!(COLORS[index], color);
+            }
+        }
+        assert_eq!(folder_color(0x123456), None);
     }
 }

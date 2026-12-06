@@ -2,46 +2,25 @@
 use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use monocode_core::{
-    agent::{Decision, Question, QuestionItem, QuestionOption},
+    agent::{Approval, Decision, Question, QuestionItem, QuestionOption},
     store::{RemoteSession, RemoteUpload},
+    util::limits::{HOST_ATTACHMENT_BYTES, HOST_ATTACHMENT_CHUNK_BYTES},
 };
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
     io::Read,
+    sync::Mutex,
 };
 
-fn update(status: impl Into<String>, finished: bool) -> Update {
+fn update(status: impl Into<String>, end: Option<End>) -> Update {
     Update {
-        worktree_cwd: None,
-        commands: None,
-        provider_turn_id: None,
-        turn_ready: false,
-        follow_up_delivered: vec![],
-        follow_up_errors: vec![],
-        delivered: None,
-        start: 0,
-        rows: vec![],
-        provider_id: None,
-        model: None,
-        config_model: None,
-        config_settings: None,
-        title: None,
-        context: None,
-        metrics: None,
-        usage_limit: None,
-        background: None,
-        approvals: vec![],
-        approvals_resolved: vec![],
-        questions: vec![],
-        questions_resolved: vec![],
-        handoff: None,
-        status: status.into(),
-        finished,
+        end,
+        ..Update::status(status)
     }
 }
 fn command(kind: &str, session_id: Option<&str>) -> Value {
-    let mut value = json!({"type":kind,"commandId":monocode_core::mono::new_id()});
+    let mut value = json!({"type":kind,"commandId":monocode_core::util::ids::new_id()});
     if let Some(id) = session_id {
         value["sessionId"] = json!(id);
     }
@@ -70,7 +49,7 @@ fn operation_lock(store: &Database, id: i64) -> Arc<Mutex<()>> {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     locks.retain(|_, lock| lock.strong_count() > 0);
-    let key = (Arc::as_ptr(store) as usize, id);
+    let key = (store.identity(), id);
     if let Some(lock) = locks.get(&key).and_then(std::sync::Weak::upgrade) {
         return lock;
     }
@@ -78,16 +57,26 @@ fn operation_lock(store: &Database, id: i64) -> Arc<Mutex<()>> {
     locks.insert(key, Arc::downgrade(&lock));
     lock
 }
+/// A command that sets the conversation's model, its settings and its access.
+/// `create` and `configure` carry the same three fields.
+fn configured_command(
+    kind: &str,
+    provider: &str,
+    settings: &Settings,
+    session_id: Option<&str>,
+) -> Result<Value, String> {
+    let mut value = command(kind, session_id);
+    value["model"] = json!(host_model(provider, settings.model.as_deref())?);
+    value["modelSettings"] = json!(model_settings(provider, settings));
+    value["runtimeMode"] = json!(settings.access.id());
+    Ok(value)
+}
 fn configure_command(
     provider: &str,
     settings: &Settings,
     session_id: &str,
 ) -> Result<Value, String> {
-    let mut value = command("configure", Some(session_id));
-    value["model"] = json!(host_model(provider, settings.model.as_deref())?);
-    value["modelSettings"] = json!(model_settings(provider, settings));
-    value["runtimeMode"] = json!(settings.access.id());
-    Ok(value)
+    configured_command("configure", provider, settings, Some(session_id))
 }
 /// Called off-thread after saving an idle remote conversation's settings.
 /// Read the latest settings after acquiring the operation lock so an older
@@ -107,8 +96,7 @@ pub(crate) fn configure_saved(store: Database, id: i64) -> Result<(), String> {
     };
     let client = monocode_core::remote::default_connections()?;
     let machine = binding.machine(&client)?;
-    let snapshot =
-        client.load_session(&machine.id, binding.session_id.as_deref().unwrap(), None)?;
+    let snapshot = client.load_session(&machine.id, binding.session_id.as_deref().unwrap())?;
     if snapshot["status"] == "running" {
         return Ok(());
     }
@@ -125,7 +113,7 @@ pub(crate) fn configure_saved(store: Database, id: i64) -> Result<(), String> {
     }
     binding.outbox.push(next);
     journal(&store, &binding)?;
-    dispatch_outbox(&client, &machine.id, &store, &mut binding)
+    dispatch_outbox(&client, &machine.id, &store, &mut binding).map(|_| ())
 }
 
 fn journal(store: &Database, binding: &RemoteSession) -> Result<(), String> {
@@ -143,12 +131,15 @@ fn commit(
 }
 /// Commands are written before I/O. A lost response leaves the original ID for
 /// Retry or restart recovery; the host's receipt is the only commit boundary.
+/// Returns the revision at which the host accepted the last command that
+/// starts a run: until the session shows it, the run has not begun yet.
 fn dispatch_outbox(
     client: &monocode_core::remote::Connections,
     machine: &str,
     store: &Database,
     binding: &mut RemoteSession,
-) -> Result<(), String> {
+) -> Result<Option<u64>, String> {
+    let mut starts_at = None;
     while let Some(mut next) = binding.outbox.first().cloned() {
         if next["type"] != "create" && next["sessionId"].is_null() {
             next["sessionId"] = json!(
@@ -193,8 +184,11 @@ fn dispatch_outbox(
         if next["type"] != "create" && binding.session_id.as_deref() != Some(id) {
             return Err("Host returned a receipt for another session".into());
         }
-        if receipt["revision"].as_u64().is_none() {
+        let Some(revision) = receipt["revision"].as_u64() else {
             return Err("Host command receipt has no revision".into());
+        };
+        if matches!(next["type"].as_str(), Some("send" | "compact")) {
+            starts_at = Some(revision);
         }
         let mut durable = binding.clone();
         if next["type"] == "create" {
@@ -203,10 +197,26 @@ fn dispatch_outbox(
         durable.outbox.remove(0);
         commit(store, binding, durable)?;
     }
-    Ok(())
+    Ok(starts_at)
 }
-const MAX_ATTACHMENT_BYTES: u64 = 20 * 1024 * 1024;
-const ATTACHMENT_CHUNK_BYTES: usize = 512 * 1024;
+
+/// How many polls, 750 ms apart, the observer waits for a run the host has
+/// accepted to show itself before it reports the turn as over.
+const RUN_START_POLLS: u32 = if cfg!(test) { 3 } else { 40 };
+/// Waits one poll interval, ending early for a Stop that is yet to be sent.
+/// False when the receiver is gone and observation should end.
+fn pause(tx: &async_channel::Sender<Update>, cancel: &AtomicBool, stopping: bool) -> bool {
+    for _ in 0..15 {
+        if tx.is_closed() {
+            return false;
+        }
+        if cancel.load(Ordering::Relaxed) && !stopping {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    true
+}
 
 fn attachment_type(path: &std::path::Path) -> (&'static str, &'static str) {
     match path
@@ -245,7 +255,7 @@ fn prepare_attachments(
             return Err(format!("{} is not a file", path.display()));
         }
         let size = metadata.len();
-        if size > MAX_ATTACHMENT_BYTES {
+        if size > HOST_ATTACHMENT_BYTES as u64 {
             return Err(format!(
                 "{} is too large to send to a remote machine (20 MB maximum)",
                 path.display()
@@ -280,6 +290,7 @@ fn prepare_for_session(
     }
     let mut references = Vec::new();
     let mut uploads = Vec::new();
+    let mut snapshots = HashMap::new();
     for path in files {
         let source = path.to_string_lossy();
         if monocode_core::remote::attachments::is_attachment_source(&source) {
@@ -288,8 +299,11 @@ fn prepare_for_session(
             if source.environment != environment {
                 return Err("Attachment belongs to another machine".into());
             }
-            let snapshot = client.load_session(machine, &source.session, None)?;
-            let file = snapshot["session"]["blocks"]
+            if !snapshots.contains_key(&source.session) {
+                let snapshot = client.load_session(machine, &source.session)?;
+                snapshots.insert(source.session.clone(), snapshot);
+            }
+            let file = snapshots[&source.session]["session"]["blocks"]
                 .as_array()
                 .into_iter()
                 .flatten()
@@ -325,7 +339,7 @@ fn upload_pending(
         let metadata = file.metadata().map_err(|e| e.to_string())?;
         if !metadata.is_file()
             || metadata.len() != upload.size
-            || upload.size > MAX_ATTACHMENT_BYTES
+            || upload.size > HOST_ATTACHMENT_BYTES as u64
         {
             return Err(
                 "Attachment changed before upload. Restore the original file before retrying."
@@ -334,7 +348,7 @@ fn upload_pending(
         }
         let mut offset = 0u64;
         loop {
-            let mut data = vec![0; ATTACHMENT_CHUNK_BYTES];
+            let mut data = vec![0; HOST_ATTACHMENT_CHUNK_BYTES];
             let read = file.read(&mut data).map_err(|e| e.to_string())?;
             data.truncate(read);
             if read == 0 && offset > 0 {
@@ -468,21 +482,27 @@ fn reply(question: &Question, answers: Vec<Vec<String>>) -> Value {
     }
     json!({"kind":"answered","answers":selected,"custom":custom})
 }
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Mirrors the turn worker inputs: the turn, its channels and its stores"
+)]
 pub(crate) fn run(
+    client: Option<Arc<monocode_core::remote::Connections>>,
     summary: Session,
     prompt: String,
     settings: Settings,
+    turn: TurnRequest,
     controls: std::sync::mpsc::Receiver<Control>,
     store: Database,
     cancel: Arc<AtomicBool>,
     tx: async_channel::Sender<Update>,
 ) {
-    match monocode_core::remote::default_connections() {
+    match client.map_or_else(monocode_core::remote::default_connections, Ok) {
         Ok(client) => run_with_client(
-            client, summary, prompt, settings, controls, store, cancel, tx,
+            client, summary, prompt, settings, turn, controls, store, cancel, tx,
         ),
         Err(error) => {
-            let _ = tx.send_blocking(update(error, true));
+            let _ = tx.send_blocking(update(error, Some(End::Failed)));
         }
     }
 }
@@ -495,6 +515,7 @@ pub(crate) fn run_with_client(
     summary: Session,
     prompt: String,
     mut settings: Settings,
+    mut turn: TurnRequest,
     controls: std::sync::mpsc::Receiver<Control>,
     store: Database,
     cancel: Arc<AtomicBool>,
@@ -512,7 +533,7 @@ pub(crate) fn run_with_client(
         let mut binding = locked(&store)?
             .remote_session(summary.id)?
             .ok_or("Remote session no longer exists")?;
-        let action = settings
+        let action = turn
             .remote_action
             .take()
             .unwrap_or_else(|| json!({"type":"send"}));
@@ -544,8 +565,10 @@ pub(crate) fn run_with_client(
                 .as_deref()
                 .is_none_or(|value| value.trim().is_empty())
             {
-                let models =
-                    monocode_core::catalog::remote_models(&summary.cwd, &summary.provider)?;
+                let models = monocode_core::catalog::remote_models_blocking(
+                    &summary.cwd,
+                    &summary.provider,
+                )?;
                 if let Some(model) = models
                     .iter()
                     .find(|model| model.default)
@@ -564,14 +587,11 @@ pub(crate) fn run_with_client(
                 }
             }
             if binding.session_id.is_none() {
-                let mut create = command("create", None);
+                let mut create = configured_command("create", &summary.provider, &settings, None)?;
                 create["projectId"] = json!(binding.project.project_id);
                 create["harness"] = json!(summary.provider);
-                create["model"] = json!(host_model(&summary.provider, settings.model.as_deref())?);
-                create["modelSettings"] = json!(model_settings(&summary.provider, &settings));
-                create["runtimeMode"] = json!(settings.access.id());
                 if let Some(path) = &settings.worktree_cwd {
-                    let remote = monocode_core::remote::parse_remote_path(path)
+                    let remote = monocode_core::util::paths::parse_remote_path(path)
                         .ok_or("Invalid remote worktree")?;
                     if remote.environment_id != binding.project.environment_id {
                         return Err("Worktree belongs to another machine".into());
@@ -580,12 +600,12 @@ pub(crate) fn run_with_client(
                 }
                 binding.outbox.push(create);
             } else {
-                let mut configure = command("configure", binding.session_id.as_deref());
-                configure["model"] =
-                    json!(host_model(&summary.provider, settings.model.as_deref())?);
-                configure["modelSettings"] = json!(model_settings(&summary.provider, &settings));
-                configure["runtimeMode"] = json!(settings.access.id());
-                binding.outbox.push(configure);
+                binding.outbox.push(configured_command(
+                    "configure",
+                    &summary.provider,
+                    &settings,
+                    binding.session_id.as_deref(),
+                )?);
             }
             let operation = action["type"].as_str().unwrap_or("send");
             let operation = if prompt.trim() == "/compact" {
@@ -600,7 +620,7 @@ pub(crate) fn run_with_client(
                     &client,
                     &machine.id,
                     &binding.project.environment_id,
-                    &settings.attachments,
+                    &turn.attachments,
                     send["commandId"]
                         .as_str()
                         .ok_or("Remote command identity is missing")?,
@@ -635,9 +655,10 @@ pub(crate) fn run_with_client(
                 ));
             }
         }
+        let mut run_starts_at = None;
         if !attaching {
             upload_pending(&client, &machine.id, &store, &mut binding)?;
-            dispatch_outbox(&client, &machine.id, &store, &mut binding)?;
+            run_starts_at = dispatch_outbox(&client, &machine.id, &store, &mut binding)?;
         }
         drop(guard);
         let id = binding
@@ -648,6 +669,10 @@ pub(crate) fn run_with_client(
         let mut seen_approvals = HashSet::new();
         let mut seen_questions = HashSet::new();
         let mut last_revision = None;
+        let mut last_running = false;
+        let mut last_starting = false;
+        let mut current_question = None;
+        let mut waits_left = RUN_START_POLLS;
         let mut control_commands = Vec::<Value>::new();
         let mut stopping_run = None::<String>;
         loop {
@@ -656,70 +681,107 @@ pub(crate) fn run_with_client(
             if tx.is_closed() {
                 return Ok(());
             }
-            let snapshot = client.load_session(&machine.id, &id, known.as_ref())?;
+            client.sync_session(&machine.id, &id, &mut known)?;
+            let snapshot = known.as_ref().ok_or("Invalid session snapshot")?;
             let revision = snapshot["revision"].as_u64();
             let running = snapshot["status"] == "running";
-            let current_approvals = approvals(&snapshot);
-            let current_question = question(&snapshot);
-            let mut next = update(if running { "Working…" } else { "Ready" }, !running);
-            next.start = latest_rows.len();
-            if revision != last_revision {
-                let mut projected = snapshot.clone();
-                monocode_core::remote::attachments::qualify_snapshot(
-                    &mut projected,
-                    &binding.project.environment_id,
-                    &id,
-                );
-                let (history, _) = monocode_core::store::Store::project_remote_history(&projected)?;
-                let prefix = latest_rows
+            // A command the host accepted may not have started its run yet.
+            if running || cancel.load(Ordering::Relaxed) {
+                run_starts_at = None;
+            }
+            let starting = !running
+                && waits_left > 0
+                && run_starts_at.is_some_and(|at| revision.is_none_or(|seen| seen < at));
+            // The host bumps the revision on every change, so a poll that finds
+            // the same one has nothing to publish, store or project. A wait that
+            // ends without a run still owes the view its final update.
+            if revision.is_none()
+                || revision != last_revision
+                || running != last_running
+                || starting
+                || last_starting
+            {
+                let current_approvals = approvals(snapshot);
+                current_question = question(snapshot);
+                let mut next = if running || starting {
+                    update("Working…", None)
+                } else {
+                    update("Ready", Some(End::Ready))
+                };
+                next.start = latest_rows.len();
+                if revision != last_revision {
+                    let (history, _) = monocode_core::store::Store::project_remote_snapshot(
+                        snapshot,
+                        &binding.project.environment_id,
+                        Some(&id),
+                    )?;
+                    let prefix = latest_rows
+                        .iter()
+                        .zip(&history.rows)
+                        .take_while(|(known, next)| known == next)
+                        .count();
+                    next.start = prefix;
+                    next.rows = history.rows[prefix..].to_vec();
+                    // Rows the host dropped do not come back as a patch.
+                    if history.rows.len() < latest_rows.len() {
+                        next.truncate = Some(history.rows.len());
+                    }
+                    latest_rows = history.rows;
+                }
+                next.provider_id = snapshot["session"]["providerSessionId"]
+                    .as_str()
+                    .map(str::to_owned);
+                next.model = snapshot["session"]["model"].as_str().map(str::to_owned);
+                (next.context, next.metrics) = accounting(snapshot);
+                let current_ids: HashSet<_> =
+                    current_approvals.iter().map(|a| a.id.clone()).collect();
+                next.approvals_resolved =
+                    seen_approvals.difference(&current_ids).cloned().collect();
+                next.approvals = current_approvals
+                    .into_iter()
+                    .filter(|a| !seen_approvals.contains(&a.id))
+                    .collect();
+                seen_approvals = current_ids;
+                let question_ids: HashSet<_> =
+                    current_question.iter().map(|q| q.id.clone()).collect();
+                next.questions_resolved =
+                    seen_questions.difference(&question_ids).cloned().collect();
+                next.questions = current_question
                     .iter()
-                    .zip(&history.rows)
-                    .take_while(|(known, next)| known == next)
-                    .count();
-                next.start = prefix;
-                next.rows = history.rows[prefix..].to_vec();
-                latest_rows = history.rows;
+                    .filter(|q| !seen_questions.contains(&q.id))
+                    .cloned()
+                    .collect();
+                seen_questions = question_ids;
+                // Keep the selected desktop handle when creation's receipt binds a
+                // new host session. Metadata refreshes find this binding by host ID.
+                binding.running = running;
+                binding.needs_input = !seen_approvals.is_empty() || !seen_questions.is_empty();
+                let title = snapshot["session"]["title"]
+                    .as_str()
+                    .unwrap_or(&binding.summary.title)
+                    .to_owned();
+                // Only a host change reaches the open view; it is never written back.
+                if binding.summary.title != title {
+                    next.title = Some(title.clone());
+                }
+                binding.summary.title = title;
+                binding.summary.provider_id = next.provider_id.clone();
+                binding.summary.updated_at = snapshot["updatedAt"]
+                    .as_u64()
+                    .unwrap_or(binding.summary.updated_at);
+                journal(&store, &binding)?;
+                tx.send_blocking(next).map_err(|_| WINDOW_CLOSED)?;
+                last_revision = revision;
+                last_running = running;
             }
-            next.provider_id = snapshot["session"]["providerSessionId"]
-                .as_str()
-                .map(str::to_owned);
-            next.model = snapshot["session"]["model"].as_str().map(str::to_owned);
-            (next.context, next.metrics) = accounting(&snapshot);
-            let current_ids: HashSet<_> = current_approvals.iter().map(|a| a.id.clone()).collect();
-            next.approvals_resolved = seen_approvals.difference(&current_ids).cloned().collect();
-            next.approvals = current_approvals
-                .into_iter()
-                .filter(|a| !seen_approvals.contains(&a.id))
-                .collect();
-            seen_approvals = current_ids;
-            let question_ids: HashSet<_> = current_question.iter().map(|q| q.id.clone()).collect();
-            next.questions_resolved = seen_questions.difference(&question_ids).cloned().collect();
-            next.questions = current_question
-                .iter()
-                .filter(|q| !seen_questions.contains(&q.id))
-                .cloned()
-                .collect();
-            seen_questions = question_ids;
-            // Keep the selected desktop handle when creation's receipt binds a
-            // new host session. Metadata refreshes find this binding by host ID.
-            binding.running = running;
-            binding.needs_input = !seen_approvals.is_empty() || !seen_questions.is_empty();
-            let title = snapshot["session"]["title"]
-                .as_str()
-                .unwrap_or(&binding.summary.title)
-                .to_owned();
-            // Only a host change reaches the open view; it is never written back.
-            if binding.summary.title != title {
-                next.title = Some(title.clone());
+            last_starting = starting;
+            if starting {
+                waits_left -= 1;
+                if !pause(&tx, &cancel, false) {
+                    return Ok(());
+                }
+                continue;
             }
-            binding.summary.title = title;
-            binding.summary.provider_id = next.provider_id.clone();
-            binding.summary.updated_at = snapshot["updatedAt"]
-                .as_u64()
-                .unwrap_or(binding.summary.updated_at);
-            journal(&store, &binding)?;
-            tx.send_blocking(next).map_err(|_| "Window closed")?;
-            last_revision = revision;
             if !running {
                 break;
             }
@@ -773,21 +835,14 @@ pub(crate) fn run_with_client(
                 journal(&store, &binding)?;
                 dispatch_outbox(&client, &machine.id, &store, &mut binding)?;
             }
-            known = Some(snapshot);
-            for _ in 0..15 {
-                if tx.is_closed() {
-                    return Ok(());
-                }
-                if cancel.load(Ordering::Relaxed) && stopping_run.is_none() {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(50));
+            if !pause(&tx, &cancel, stopping_run.is_some()) {
+                return Ok(());
             }
         }
         Ok(())
     })();
     if let Err(error) = result {
-        let mut next = update(error, true);
+        let mut next = update(error, Some(End::Failed));
         // Every valid snapshot was already published. An empty error patch
         // preserves any optimistic prompt awaiting a host receipt.
         next.start = latest_rows.len();

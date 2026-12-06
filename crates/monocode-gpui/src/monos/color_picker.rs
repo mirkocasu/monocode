@@ -1,6 +1,13 @@
-//! ColorPickerPopover.tsx's saturation/value surface, hue track and hex field.
-use super::*;
-use gpui::{DispatchPhase, canvas, linear_color_stop, linear_gradient};
+//! The color picker's saturation/value surface, hue track and hex field.
+use crate::{
+    input::{self, Input},
+    theme::*,
+    ui::AnchorSlot,
+};
+use gpui::{
+    AnyElement, Context, DispatchPhase, Entity, EventEmitter, MouseButton, Role, Subscription,
+    Window, canvas, div, linear_color_stop, linear_gradient, prelude::*, px, rgb,
+};
 
 pub(super) struct Picked(pub u32);
 #[derive(Clone, Copy)]
@@ -71,11 +78,7 @@ impl ColorPicker {
             field
         });
         let change = cx.subscribe(&hex, |this, field, _: &input::Changed, cx| {
-            let text = field.read(cx).content.trim();
-            if text.len() == 7
-                && text.starts_with('#')
-                && let Ok(color) = u32::from_str_radix(&text[1..], 16)
-            {
+            if let Some(color) = crate::theme::parse_hex(field.read(cx).text()) {
                 this.hsv = Hsv::from_hex(color);
                 cx.emit(Picked(color));
                 cx.notify();
@@ -95,7 +98,7 @@ impl ColorPicker {
         let text = format!("#{color:06x}");
         // The enclosing editor mirrors Picked back into this picker. Rewriting
         // an unchanged hex field emits Changed again and never settles.
-        if self.hex.read(cx).content.as_ref() == text {
+        if self.hex.read(cx).text().as_ref() == text {
             return;
         }
         self.hex.update(cx, |field, cx| field.set_text(text, cx));
@@ -337,20 +340,23 @@ mod tests {
     ) {
         let picker = cx.new(|cx| ColorPicker::new(0xff0000, cx));
         let picks = std::rc::Rc::new(std::cell::Cell::new(0));
+        let last = std::rc::Rc::new(std::cell::Cell::new(0u32));
         let count = picks.clone();
+        let picked = last.clone();
         let _subscription = cx.update(|cx| {
             cx.subscribe(&picker, move |picker, event: &Picked, cx| {
                 let next = count.get() + 1;
                 // Fail promptly if the old feedback loop comes back.
                 assert!(next <= 2, "a mirrored color change must settle");
                 count.set(next);
+                picked.set(event.0);
                 picker.update(cx, |picker, cx| picker.set_color(event.0, cx));
             })
         });
         picker.update(cx, |picker, cx| picker.set_color(0x459cf7, cx));
         assert_eq!(picks.get(), 1);
         picker.update(cx, |picker, cx| {
-            assert_eq!(picker.hex.read(cx).content.as_ref(), "#459cf7");
+            assert_eq!(picker.hex.read(cx).text().as_ref(), "#459cf7");
             picker.set_color(0x459cf7, cx);
         });
         assert_eq!(picks.get(), 1);
@@ -360,7 +366,7 @@ mod tests {
                 .update(cx, |field, cx| field.set_text("#37beb4".into(), cx));
         });
         assert_eq!(picks.get(), 2);
-        assert_eq!(picker.read_with(cx, |picker, _| picker.hsv.hex()), 0x37beb4);
+        assert_eq!(last.get(), 0x37beb4);
     }
 
     #[test]
