@@ -175,6 +175,10 @@ impl FollowUps {
 pub(super) struct QueueEdit {
     id: String,
     input: Entity<input::Input>,
+    attachments: Vec<std::path::PathBuf>,
+    reading_attachments: bool,
+    attachment_error: Option<String>,
+    attachment_generation: u64,
     _submit: Subscription,
 }
 
@@ -448,7 +452,10 @@ impl Conversation {
         }
     }
     pub(super) fn pump_follow_ups(&mut self, cx: &mut Context<Self>) {
-        if self.blocked_by(&[Blocker::EditingLastTurn, Blocker::Stopping], cx) {
+        // A quit cancels running turns; the queue must survive it untouched.
+        if self.blocked_by(&[Blocker::EditingLastTurn, Blocker::Stopping], cx)
+            || monocode_core::process::shutting_down()
+        {
             return;
         }
         if !self.history_ready() {
@@ -623,15 +630,16 @@ impl Conversation {
             return;
         };
         let text = message.text.clone();
+        let attachments = message.attachments.clone();
         let input = cx.new(|cx| {
-            // The field keeps its one-row height while Shift+Enter inserts
-            // newlines; it scrolls to the caret.
+            // Grow smoothly with multi-line drafts up to the composer cap,
+            // scrolling beyond that instead of clipping to one line.
             let mut input = input::Input::new(cx)
                 .label("Edit queued message")
                 .placeholder_alpha(0.35)
                 .font_size(12.)
                 .line_height(18.)
-                .rows(18., 18.);
+                .rows(18., input::MAX_HEIGHT);
             input.set_text(text, cx);
             input
         });
@@ -644,19 +652,167 @@ impl Conversation {
         self.follow_ups.edit = Some(QueueEdit {
             id,
             input,
+            attachments,
+            reading_attachments: false,
+            attachment_error: None,
+            attachment_generation: 0,
             _submit: submit,
         });
         cx.notify();
+    }
+    fn choose_queue_edit_attachments(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.follow_ups.edit.is_none() {
+            return;
+        }
+        let paths = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Attach files".into()),
+        });
+        let before = window.focused(cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let picked = paths.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if let Ok(Ok(Some(paths))) = picked {
+                    this.add_queue_edit_attachments(paths, cx);
+                }
+                let now = window.focused(cx);
+                if (now.is_none() || now == before)
+                    && let Some(edit) = &this.follow_ups.edit
+                {
+                    window.focus(&edit.input.focus_handle(cx), cx);
+                }
+            });
+        })
+        .detach();
+    }
+    fn add_queue_edit_attachments(
+        &mut self,
+        paths: Vec<std::path::PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(edit) = &mut self.follow_ups.edit else {
+            return;
+        };
+        let incoming: Vec<_> = paths
+            .into_iter()
+            .filter(|path| !edit.attachments.contains(path))
+            .collect();
+        if incoming.is_empty() {
+            return;
+        }
+        let mut all = edit.attachments.clone();
+        all.extend(incoming.iter().cloned());
+        edit.reading_attachments = true;
+        edit.attachment_error = None;
+        edit.attachment_generation = edit.attachment_generation.wrapping_add(1);
+        let edit_id = edit.id.clone();
+        let generation = edit.attachment_generation;
+        let work = cx.background_executor().spawn(async move {
+            monocode_core::composer::validate_attachments(&all).map(|_| incoming)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| {
+                let Some(edit) = &mut this.follow_ups.edit else {
+                    return;
+                };
+                if edit.id != edit_id || edit.attachment_generation != generation {
+                    return;
+                }
+                edit.reading_attachments = false;
+                match result {
+                    Ok(valid) => {
+                        for path in valid {
+                            if !edit.attachments.contains(&path) {
+                                edit.attachments.push(path);
+                            }
+                        }
+                        edit.attachment_error = None;
+                    }
+                    Err(error) => {
+                        edit.attachment_error = Some(error);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+    fn remove_queue_edit_attachment(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(edit) = &mut self.follow_ups.edit else {
+            return;
+        };
+        if index < edit.attachments.len() {
+            edit.attachments.remove(index);
+            edit.attachment_generation = edit.attachment_generation.wrapping_add(1);
+            edit.reading_attachments = false;
+            edit.attachment_error = None;
+            cx.notify();
+        }
+    }
+    fn move_queued(&mut self, id: &str, delta: isize, cx: &mut Context<Self>) -> bool {
+        if self.follow_ups.sending.as_deref() == Some(id) {
+            return false;
+        }
+        let Some(from) = self
+            .follow_ups
+            .state
+            .messages
+            .iter()
+            .position(|m| m.id == id)
+        else {
+            return false;
+        };
+        let Some(to) = from.checked_add_signed(delta) else {
+            return false;
+        };
+        if self
+            .follow_ups
+            .state
+            .messages
+            .get(to)
+            .is_some_and(|target| self.follow_ups.sending.as_deref() == Some(target.id.as_str()))
+        {
+            return false;
+        }
+        if !self.follow_ups.state.reorder(id, to) {
+            return false;
+        }
+        self.save_follow_ups(cx);
+        cx.notify();
+        true
+    }
+    fn move_queued_to_front(&mut self, id: &str, cx: &mut Context<Self>) -> bool {
+        if self.follow_ups.sending.as_deref() == Some(id)
+            || self
+                .follow_ups
+                .state
+                .messages
+                .first()
+                .is_some_and(|head| self.follow_ups.sending.as_deref() == Some(head.id.as_str()))
+        {
+            return false;
+        }
+        if !self.follow_ups.state.move_to_front(id) {
+            return false;
+        }
+        self.save_follow_ups(cx);
+        cx.notify();
+        true
     }
     fn finish_queue_edit(&mut self, save: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(edit) = &self.follow_ups.edit else {
             return;
         };
-        if edit.input.read(cx).is_composing() {
+        if edit.input.read(cx).is_composing() || (save && edit.reading_attachments) {
             return;
         }
         if save {
             let text = edit.input.read(cx).text().to_string();
+            let attachments = edit.attachments.clone();
             let prepared = self.composer.completion().read(cx).prepare_prompt(&text);
             if let Some(message) = self
                 .follow_ups
@@ -665,10 +821,11 @@ impl Conversation {
                 .iter_mut()
                 .find(|m| m.id == edit.id)
             {
-                if text.trim().is_empty() && message.attachments.is_empty() {
+                if text.trim().is_empty() && attachments.is_empty() {
                     return;
                 }
                 message.replace_text(text, prepared);
+                message.attachments = attachments;
                 message.error = None;
             }
         }
@@ -740,99 +897,306 @@ impl Conversation {
                         )
                     },
                 )
-                .children(self.follow_ups.state.messages.iter().enumerate().map(
-                    |(index, message)| {
-                        let id = message.id.clone();
-                        let editing = self.follow_ups.edit.as_ref().filter(|edit| edit.id == id);
-                        let sending = self.follow_ups.sending.as_ref() == Some(&id);
-                        div()
-                            .id(SharedString::from(format!("queued-{id}")))
-                            .role(Role::Group)
-                            .aria_label(format!("Queued message: {}", message.label()))
-                            .min_h(px(32.))
-                            .flex()
-                            .items_center()
-                            .gap(px(10.))
-                            .when(index > 0, |d| d.border_t_1().border_color(content(0.05)))
-                            .child(icon("queue-list", 14.).text_color(content(0.35)))
-                            .map(|row| {
-                                if let Some(edit) = editing {
-                                    row.child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .px(px(6.))
-                                            .py(px(2.))
-                                            .rounded_md()
-                                            .border_1()
-                                            .border_color(content(0.3))
-                                            .bg(content(0.05))
-                                            .on_action(cx.listener(
-                                                |this, _: &crate::ui::DismissMenu, window, cx| {
-                                                    this.finish_queue_edit(false, window, cx);
-                                                    cx.stop_propagation();
-                                                },
-                                            ))
-                                            .child(edit.input.clone()),
-                                    )
-                                    .child(
-                                        queue_button("queue-save", "Save queued message", "check")
+                .children({
+                    let total = self.follow_ups.state.messages.len();
+                    let supports_attachments =
+                        Kind::from_id(&self.summary.provider).facts().attachments;
+                    self.follow_ups.state.messages.iter().enumerate().map(
+                        move |(index, message)| {
+                            let id = message.id.clone();
+                            let editing = self.follow_ups.edit.as_ref().filter(|edit| edit.id == id);
+                            let sending = self.follow_ups.sending.as_ref() == Some(&id);
+                            let prev_not_sending = index > 0
+                                && self.follow_ups.sending.as_deref()
+                                    != Some(self.follow_ups.state.messages[index - 1].id.as_str());
+                            let next_not_sending = index + 1 < total
+                                && self.follow_ups.sending.as_deref()
+                                    != Some(self.follow_ups.state.messages[index + 1].id.as_str());
+                            let can_move_up = !sending && prev_not_sending;
+                            let can_move_down = !sending && next_not_sending;
+                            div()
+                                .id(SharedString::from(format!("queued-{id}")))
+                                .role(Role::Group)
+                                .aria_label(format!("Queued message: {}", message.label()))
+                                .min_h(px(32.))
+                                .flex()
+                                .when(editing.is_some(), |d| d.items_start().py_1())
+                                .when(editing.is_none(), |d| d.items_center())
+                                .gap(px(10.))
+                                .when(index > 0, |d| d.border_t_1().border_color(content(0.05)))
+                                .child(
+                                    div()
+                                        .when(editing.is_some(), |d| d.mt(px(5.)))
+                                        .child(icon("queue-list", 14.).text_color(content(0.35))),
+                                )
+                                .map(|row| {
+                                    if let Some(edit) = editing {
+                                        let edit_attachments = (!edit.attachments.is_empty()).then(|| {
+                                            div()
+                                                .debug_selector(|| "queue-edit-attachments".into())
+                                                .flex()
+                                                .flex_wrap()
+                                                .gap_1()
+                                                .mb_1()
+                                                .children(edit.attachments.iter().enumerate().map(
+                                                    |(ix, path)| {
+                                                        let label = path
+                                                            .file_name()
+                                                            .unwrap_or_default()
+                                                            .to_string_lossy()
+                                                            .to_string();
+                                                        div()
+                                                            .id(("queue-edit-attachment", ix))
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap_1()
+                                                            .px(px(6.))
+                                                            .py(px(2.))
+                                                            .rounded_md()
+                                                            .bg(content(0.08))
+                                                            .text_size(px(11.))
+                                                            .text_color(content(0.8))
+                                                            .child(crate::file_icons::file_type_icon(
+                                                                &label, false, false, 12.,
+                                                            ))
+                                                            .child(
+                                                                div()
+                                                                    .max_w(px(150.))
+                                                                    .truncate()
+                                                                    .child(label.clone()),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .id((
+                                                                        "queue-edit-remove-attachment",
+                                                                        ix,
+                                                                    ))
+                                                                    .role(Role::Button)
+                                                                    .aria_label(format!(
+                                                                        "Remove {label}"
+                                                                    ))
+                                                                    .cursor_pointer()
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .justify_center()
+                                                                    .size(px(16.))
+                                                                    .rounded_sm()
+                                                                    .text_color(content(0.5))
+                                                                    .hover(|s| {
+                                                                        s.bg(content(0.12))
+                                                                            .text_color(content(1.))
+                                                                    })
+                                                                    .on_mouse_down(
+                                                                        MouseButton::Left,
+                                                                        |_, _, cx| {
+                                                                            cx.stop_propagation()
+                                                                        },
+                                                                    )
+                                                                    .child(icon("close", 10.))
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, _, cx| {
+                                                                            cx.stop_propagation();
+                                                                            this.remove_queue_edit_attachment(
+                                                                                ix, cx,
+                                                                            );
+                                                                        },
+                                                                    )),
+                                                            )
+                                                    },
+                                                ))
+                                        });
+                                        let edit_error = edit.attachment_error.clone();
+                                        row.child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .flex()
+                                                .flex_col()
+                                                .px(px(6.))
+                                                .py(px(4.))
+                                                .rounded_md()
+                                                .border_1()
+                                                .border_color(content(0.3))
+                                                .bg(content(0.05))
+                                                .on_action(cx.listener(
+                                                    |this, _: &crate::ui::DismissMenu, window, cx| {
+                                                        this.finish_queue_edit(false, window, cx);
+                                                        cx.stop_propagation();
+                                                    },
+                                                ))
+                                                .children(edit_attachments)
+                                                .child(
+                                                    div()
+                                                        .debug_selector(|| {
+                                                            "queue-edit-input".into()
+                                                        })
+                                                        .child(edit.input.clone()),
+                                                )
+                                                .when_some(edit_error, |d, error| {
+                                                    d.child(
+                                                        div()
+                                                            .id("queue-edit-error")
+                                                            .role(Role::Alert)
+                                                            .mt_1()
+                                                            .text_size(px(11.))
+                                                            .text_color(gpui::rgb(
+                                                                crate::ui::DANGER,
+                                                            ))
+                                                            .child(error),
+                                                    )
+                                                }),
+                                        )
+                                        .when(supports_attachments, |d| {
+                                            d.child(
+                                                queue_button(
+                                                    "queue-attach",
+                                                    "Attach files to queued message",
+                                                    "file-add",
+                                                )
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.choose_queue_edit_attachments(window, cx)
+                                                })),
+                                            )
+                                        })
+                                        .child(
+                                            queue_button(
+                                                "queue-save",
+                                                "Save queued message",
+                                                "check",
+                                            )
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.finish_queue_edit(true, window, cx)
                                             })),
-                                    )
-                                    .child(
-                                        queue_button(
-                                            "queue-cancel",
-                                            "Cancel queued message edit",
-                                            "close",
                                         )
-                                        .on_click(
-                                            cx.listener(|this, _, window, cx| {
-                                                this.finish_queue_edit(false, window, cx)
-                                            }),
-                                        ),
-                                    )
-                                } else {
-                                    let (steer, edit, remove) = (id.clone(), id.clone(), id);
-                                    row.child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .py_1()
-                                            .child(
-                                                div()
-                                                    .id("queued-message-text")
-                                                    .role(Role::Label)
-                                                    .aria_label(message.label())
-                                                    .truncate()
-                                                    .text_color(content(0.75))
-                                                    .child(message.label()),
-                                            )
-                                            .when_some(message.error.clone(), |d, error| {
-                                                d.child(
-                                                    div()
-                                                        .id("queue-error")
-                                                        .role(Role::Alert)
-                                                        .text_color(gpui::rgb(crate::ui::DANGER))
-                                                        .child(error),
-                                                )
-                                            }),
-                                    )
-                                    .when(Kind::from_id(&self.summary.provider).can_steer(), |d| {
-                                        d.child(
+                                        .child(
                                             queue_button(
-                                                "queue-steer",
-                                                "Steer queued message",
-                                                "queue-steer",
+                                                "queue-cancel",
+                                                "Cancel queued message edit",
+                                                "close",
                                             )
-                                            .w_auto()
-                                            .px_2()
-                                            .gap(px(6.))
-                                            .opacity(if sending { 0.4 } else { 1. })
-                                            .child("Steer")
-                                            .on_click(
-                                                cx.listener(move |this, _, _, cx| {
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.finish_queue_edit(false, window, cx)
+                                            })),
+                                        )
+                                    } else {
+                                        let (steer, edit, remove, move_up, move_down) = (
+                                            id.clone(),
+                                            id.clone(),
+                                            id.clone(),
+                                            id.clone(),
+                                            id,
+                                        );
+                                        let attachment_chips = (!message.attachments.is_empty()).then(
+                                            || {
+                                                div()
+                                                    .debug_selector(|| "queued-attachments".into())
+                                                    .flex()
+                                                    .flex_wrap()
+                                                    .gap_1()
+                                                    .mt_1()
+                                                    .children(message.attachments.iter().enumerate().map(
+                                                        |(ix, path)| {
+                                                            let label = path
+                                                                .file_name()
+                                                                .unwrap_or_default()
+                                                                .to_string_lossy()
+                                                                .to_string();
+                                                            div()
+                                                                .id(("queued-attachment", ix))
+                                                                .flex()
+                                                                .items_center()
+                                                                .gap_1()
+                                                                .px(px(6.))
+                                                                .py(px(1.))
+                                                                .rounded_md()
+                                                                .bg(content(0.06))
+                                                                .text_size(px(11.))
+                                                                .text_color(content(0.65))
+                                                                .child(
+                                                                    crate::file_icons::file_type_icon(
+                                                                        &label, false, false, 12.,
+                                                                    ),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .max_w(px(160.))
+                                                                        .truncate()
+                                                                        .child(label),
+                                                                )
+                                                        },
+                                                    ))
+                                            },
+                                        );
+                                        row.child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .py_1()
+                                                .child(
+                                                    div()
+                                                        .id("queued-message-text")
+                                                        .role(Role::Label)
+                                                        .aria_label(message.label())
+                                                        .truncate()
+                                                        .text_color(content(0.75))
+                                                        .child(message.label()),
+                                                )
+                                                .children(attachment_chips)
+                                                .when_some(message.error.clone(), |d, error| {
+                                                    d.child(
+                                                        div()
+                                                            .id("queue-error")
+                                                            .role(Role::Alert)
+                                                            .text_color(gpui::rgb(
+                                                                crate::ui::DANGER,
+                                                            ))
+                                                            .child(error),
+                                                    )
+                                                }),
+                                        )
+                                        .when(total > 1 && can_move_up, |d| {
+                                            d.child(
+                                                queue_button(
+                                                    "queue-move-up",
+                                                    "Move queued message up",
+                                                    "chevron-up",
+                                                )
+                                                .on_click(cx.listener(
+                                                    move |this, event: &gpui::ClickEvent, _, cx| {
+                                                        if event.modifiers().shift {
+                                                            this.move_queued_to_front(&move_up, cx);
+                                                        } else {
+                                                            this.move_queued(&move_up, -1, cx);
+                                                        }
+                                                    },
+                                                )),
+                                            )
+                                        })
+                                        .when(total > 1 && can_move_down, |d| {
+                                            d.child(
+                                                queue_button(
+                                                    "queue-move-down",
+                                                    "Move queued message down",
+                                                    "chevron-down",
+                                                )
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.move_queued(&move_down, 1, cx);
+                                                })),
+                                            )
+                                        })
+                                        .when(Kind::from_id(&self.summary.provider).can_steer(), |d| {
+                                            d.child(
+                                                queue_button(
+                                                    "queue-steer",
+                                                    "Steer queued message",
+                                                    "queue-steer",
+                                                )
+                                                .w_auto()
+                                                .px_2()
+                                                .gap(px(6.))
+                                                .opacity(if sending { 0.4 } else { 1. })
+                                                .child("Steer")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
                                                     if !sending
                                                         && let Some(message) = this
                                                             .follow_ups
@@ -851,34 +1215,30 @@ impl Conversation {
                                                             Some(steer.clone());
                                                         this.save_follow_ups(cx);
                                                     }
-                                                }),
-                                            ),
-                                        )
-                                    })
-                                    .child(
-                                        queue_button(
-                                            "queue-edit",
-                                            "Edit queued message",
-                                            "pencil-edit",
-                                        )
-                                        .opacity(if sending { 0.4 } else { 1. })
-                                        .on_click(
-                                            cx.listener(move |this, _, window, cx| {
+                                                })),
+                                            )
+                                        })
+                                        .child(
+                                            queue_button(
+                                                "queue-edit",
+                                                "Edit queued message",
+                                                "pencil-edit",
+                                            )
+                                            .opacity(if sending { 0.4 } else { 1. })
+                                            .on_click(cx.listener(move |this, _, window, cx| {
                                                 if !sending {
                                                     this.edit_queued(edit.clone(), window, cx);
                                                 }
-                                            }),
-                                        ),
-                                    )
-                                    .child(
-                                        queue_button(
-                                            "queue-remove",
-                                            "Remove queued message",
-                                            "trash",
+                                            })),
                                         )
-                                        .opacity(if sending { 0.4 } else { 1. })
-                                        .on_click(
-                                            cx.listener(move |this, _, _, cx| {
+                                        .child(
+                                            queue_button(
+                                                "queue-remove",
+                                                "Remove queued message",
+                                                "trash",
+                                            )
+                                            .opacity(if sending { 0.4 } else { 1. })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
                                                 if !sending {
                                                     this.follow_ups
                                                         .state
@@ -898,18 +1258,18 @@ impl Conversation {
                                                     }
                                                     this.save_follow_ups(cx);
                                                 }
-                                            }),
-                                        ),
-                                    )
-                                }
-                            })
-                            .map(|row| {
-                                self.follow_ups
-                                    .motion
-                                    .row(&message.id, row, row_width, window)
-                            })
-                    },
-                ));
+                                            })),
+                                        )
+                                    }
+                                })
+                                .map(|row| {
+                                    self.follow_ups
+                                        .motion
+                                        .row(&message.id, row, row_width, window)
+                                })
+                        },
+                    )
+                });
         composer_shelf::shelf("message-queue")
             .child(self.follow_ups.motion.card(card, card_width, window))
             .into_any_element()
@@ -1618,6 +1978,223 @@ mod tests {
                     [std::path::PathBuf::from("/tmp/new-file.txt")]
                 );
                 assert!(view.follow_ups.state.draft.is_none());
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn pump_follow_ups_leaves_queue_untouched_while_shutting_down(cx: &mut TestAppContext) {
+        if !crate::runtime::runs_alone(
+            "conversation::follow_up::tests::pump_follow_ups_leaves_queue_untouched_while_shutting_down",
+        ) {
+            return;
+        }
+        let window = conversation(cx);
+        cx.run_until_parked();
+        monocode_core::process::shutdown_all();
+        window
+            .update(cx, |view, _, cx| {
+                view.summary.provider = "fixture".into();
+                view.summary.has_messages = true;
+                view.follow_ups
+                    .set_messages_for_test(vec![monocode_core::follow_up::Message {
+                        id: "queued".into(),
+                        text: "Keep queued across quit".into(),
+                        ..Default::default()
+                    }]);
+                view.pump_follow_ups(cx);
+                assert!(!view.turn.busy());
+                assert!(view.follow_ups.sending.is_none());
+                assert_eq!(view.follow_ups.state.messages.len(), 1);
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn edit_queued_supports_multiline_and_adding_removing_attachments(cx: &mut TestAppContext) {
+        let dir = crate::shell::scratch_dir::ScratchDir::new("queue-edit-attachments");
+        let first = dir.join("first.txt");
+        let second = dir.join("second.txt");
+        std::fs::write(&first, "one").unwrap();
+        std::fs::write(&second, "two").unwrap();
+
+        let window = conversation(cx);
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+        window
+            .update(visual, |view, _, cx| {
+                view.summary.has_messages = true;
+                view.turn.set_busy(true);
+                view.follow_ups.state.paused = true;
+                view.follow_ups
+                    .set_messages_for_test(vec![monocode_core::follow_up::Message {
+                        id: "m1".into(),
+                        text: "line 1\nline 2\nline 3".into(),
+                        attachments: vec![first.clone()],
+                        ..Default::default()
+                    }]);
+                cx.notify();
+            })
+            .unwrap();
+        visual.refresh().unwrap();
+        assert!(
+            visual.debug_bounds("queued-attachments").is_some(),
+            "non-editing queued row must show attachment chips even when text is non-empty"
+        );
+        window
+            .update(visual, |view, w, cx| {
+                view.edit_queued("m1".into(), w, cx);
+                let edit = view.follow_ups.edit.as_ref().expect("editing queued item");
+                assert_eq!(edit.attachments, vec![first.clone()]);
+                view.add_queue_edit_attachments(vec![second.clone()], cx);
+            })
+            .unwrap();
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+        assert!(
+            visual.debug_bounds("queue-edit-attachments").is_some(),
+            "editing queued row must show existing and added attachment chips"
+        );
+        let edit_height = visual
+            .debug_bounds("queue-edit-input")
+            .expect("queue-edit-input bounds")
+            .size
+            .height;
+        assert!(
+            edit_height > gpui::px(36.),
+            "multi-line queued edit input must grow beyond a single 18px line, got {edit_height:?}"
+        );
+
+        // Cancel discards edits (attachments and text stay untouched).
+        window
+            .update(visual, |view, w, cx| {
+                let edit = view.follow_ups.edit.as_ref().unwrap();
+                assert_eq!(edit.attachments, vec![first.clone(), second.clone()]);
+                view.remove_queue_edit_attachment(0, cx);
+                assert_eq!(
+                    view.follow_ups.edit.as_ref().unwrap().attachments,
+                    vec![second.clone()]
+                );
+                view.finish_queue_edit(false, w, cx);
+                assert_eq!(
+                    view.follow_ups.state.messages[0].attachments,
+                    vec![first.clone()],
+                    "cancelling edit must leave queued attachments unchanged"
+                );
+            })
+            .unwrap();
+
+        // Re-open edit, replace attachment, and save.
+        window
+            .update(visual, |view, w, cx| {
+                view.edit_queued("m1".into(), w, cx);
+                view.add_queue_edit_attachments(vec![second.clone()], cx);
+            })
+            .unwrap();
+        visual.run_until_parked();
+        window
+            .update(visual, |view, w, cx| {
+                view.remove_queue_edit_attachment(0, cx);
+                view.follow_ups
+                    .edit
+                    .as_ref()
+                    .unwrap()
+                    .input
+                    .update(cx, |i, cx| {
+                        i.set_text("line 1\nline 2\nline 3\nline 4".into(), cx)
+                    });
+                view.finish_queue_edit(true, w, cx);
+            })
+            .unwrap();
+        visual.run_until_parked();
+        window
+            .update(visual, |view, _, _| {
+                assert_eq!(
+                    view.follow_ups.state.messages[0].text,
+                    "line 1\nline 2\nline 3\nline 4"
+                );
+                assert_eq!(
+                    view.follow_ups.state.messages[0].attachments,
+                    vec![second.clone()]
+                );
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn reordering_queued_follow_ups_changes_order_and_respects_sending_head(
+        cx: &mut TestAppContext,
+    ) {
+        let window = conversation(cx);
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, cx| {
+                view.summary.has_messages = true;
+                view.turn.set_busy(true);
+                view.follow_ups.state.paused = true;
+                view.follow_ups.set_messages_for_test(
+                    ["first", "second", "third"]
+                        .into_iter()
+                        .map(|id| monocode_core::follow_up::Message {
+                            id: id.into(),
+                            text: id.into(),
+                            ..Default::default()
+                        })
+                        .collect(),
+                );
+                assert!(view.move_queued("third", -1, cx));
+                assert_eq!(
+                    view.follow_ups
+                        .state
+                        .messages
+                        .iter()
+                        .map(|m| m.id.as_str())
+                        .collect::<Vec<_>>(),
+                    ["first", "third", "second"]
+                );
+                assert!(view.move_queued_to_front("second", cx));
+                assert_eq!(
+                    view.follow_ups
+                        .state
+                        .messages
+                        .iter()
+                        .map(|m| m.id.as_str())
+                        .collect::<Vec<_>>(),
+                    ["second", "first", "third"]
+                );
+
+                // While the head is actively sending, neither moving it nor displacing it is allowed.
+                view.follow_ups.sending = Some("second".into());
+                assert!(!view.move_queued("second", 1, cx));
+                assert!(!view.move_queued("first", -1, cx));
+                assert!(!view.move_queued_to_front("third", cx));
+                assert!(view.move_queued("third", -1, cx));
+                assert_eq!(
+                    view.follow_ups
+                        .state
+                        .messages
+                        .iter()
+                        .map(|m| m.id.as_str())
+                        .collect::<Vec<_>>(),
+                    ["second", "third", "first"]
+                );
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, _| {
+                let saved = locked(&view.store)
+                    .unwrap()
+                    .follow_ups(view.summary.id)
+                    .unwrap();
+                assert_eq!(
+                    saved
+                        .messages
+                        .iter()
+                        .map(|m| m.id.as_str())
+                        .collect::<Vec<_>>(),
+                    ["second", "third", "first"]
+                );
             })
             .unwrap();
     }

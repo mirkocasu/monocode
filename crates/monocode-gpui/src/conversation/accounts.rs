@@ -147,18 +147,7 @@ impl Conversation {
         if self.turn.busy() || monocode_core::accounts::login_arguments(kind, action).is_none() {
             return None;
         }
-        let status = self.turn.status().to_ascii_lowercase();
-        if ![
-            "not signed in",
-            "not authenticated",
-            "authentication required",
-            "please log in",
-            "please login",
-            "no longer signed in",
-        ]
-        .iter()
-        .any(|s| status.contains(s))
-        {
+        if !is_auth_error_status(self.turn.status()) {
             return None;
         }
         let id = self.settings.account.id.clone();
@@ -481,6 +470,9 @@ impl Conversation {
     }
     pub(crate) fn account_authenticated(&mut self, cx: &mut Context<Self>) {
         self.attach_account(cx);
+        if !self.turn.busy() && is_auth_error_status(self.turn.status()) {
+            self.turn.set_status("Ready");
+        }
         self.refresh_catalog(cx);
         cx.notify();
     }
@@ -766,6 +758,20 @@ pub(super) fn usage_reset_label(limit: &Limit, now: i64) -> Option<String> {
             .countdown(now)
         )
     })
+}
+
+fn is_auth_error_status(status: &str) -> bool {
+    let status = status.to_ascii_lowercase();
+    [
+        "not signed in",
+        "not authenticated",
+        "authentication required",
+        "please log in",
+        "please login",
+        "no longer signed in",
+    ]
+    .iter()
+    .any(|s| status.contains(s))
 }
 
 #[cfg(test)]
@@ -1296,5 +1302,41 @@ mod tests {
             after_resume,
             "auto-resume must release the shared usage watch"
         );
+    }
+
+    #[gpui::test]
+    fn account_authenticated_clears_stale_auth_error_status_and_hides_notice(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let store = Database::new(
+            monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap(),
+        );
+        let summary = locked(&store)
+            .unwrap()
+            .create("cursor", "/fixture")
+            .unwrap();
+        let view = cx.new(|cx| Conversation::new(summary, store, cx));
+        view.update(cx, |v, cx| {
+            v.turn.set_status("Cursor CLI: not signed in");
+            assert!(v.auth_notice(cx).is_some());
+            v.account_authenticated(cx);
+            assert_eq!(v.turn.status(), "Ready");
+            assert!(v.auth_notice(cx).is_none());
+
+            v.turn.set_status(
+                "This provider account is no longer signed in. Choose another account to continue.",
+            );
+            assert!(v.auth_notice(cx).is_some());
+            v.account_authenticated(cx);
+            assert_eq!(v.turn.status(), "Ready");
+
+            v.turn
+                .set_status("Select a branch or worktree to continue this conversation.");
+            v.account_authenticated(cx);
+            assert_eq!(
+                v.turn.status(),
+                "Select a branch or worktree to continue this conversation."
+            );
+        });
     }
 }

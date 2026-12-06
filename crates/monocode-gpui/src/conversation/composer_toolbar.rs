@@ -27,6 +27,7 @@ impl Conversation {
             Vec::new()
         };
         let kind = Kind::from_id(&self.summary.provider);
+        let access = self.supported_access();
         let models_open = self.menu_is(ComposerMenu::Model)
             || self.menu_is(ComposerMenu::Recent)
             || self.mono.models_open();
@@ -86,20 +87,20 @@ impl Conversation {
             .children(controls)
             .child(
                 tool_pill(access_id, "Access")
-                    .aria_label(format!("Access, {}", self.settings.access.label()))
+                    .aria_label(format!("Access, {}", access.label()))
                     .aria_expanded(self.menu_is(ComposerMenu::Access))
                     .child(self.composer.access_anchor().probe())
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.toggle_menu(ComposerMenu::Access, window, cx)
                     }))
-                    .child(icon(self.settings.access.icon(), 14.).text_color(
-                        if self.settings.access == AccessMode::FullAccess {
+                    .child(icon(access.icon(), 14.).text_color(
+                        if access == AccessMode::FullAccess {
                             crate::ui::tinted(crate::ui::WARNING, 0.9)
                         } else {
                             content(1.)
                         },
                     ))
-                    .child(pill_label(self.settings.access.label()))
+                    .child(pill_label(access.label()))
                     .child(icon("chevron-down", 12.)),
             )
     }

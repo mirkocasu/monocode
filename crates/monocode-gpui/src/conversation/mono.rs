@@ -299,6 +299,10 @@ impl Conversation {
             .update(cx, |t, cx| t.set_pending(pending, cx));
     }
     pub(crate) fn mono_dispatch(&mut self, message: &Message, cx: &mut Context<Self>) -> bool {
+        // A quit cancels running turns; the outbox must survive it untouched.
+        if monocode_core::process::shutting_down() {
+            return false;
+        }
         if self.mono.delivered.contains(&message.id) || (self.turn.busy() && message.internal) {
             return false;
         }
@@ -496,15 +500,28 @@ impl Conversation {
         .detach();
         Ok(())
     }
+    /// The access mode a turn runs with. The saved mode stays the user's
+    /// choice; when the current provider does not offer it, show (and run with)
+    /// the closest preceding mode it supports.
+    pub(crate) fn supported_access(&self) -> AccessMode {
+        Kind::from_id(&self.summary.provider).supported_access(self.settings.access)
+    }
     pub(crate) fn mono_access_options(&self) -> Vec<MenuItem> {
         let provider = Kind::from_id(&self.summary.provider);
+        let access = self.supported_access();
+        let offered = provider.access_modes();
         let mut items: Vec<MenuItem> = AccessMode::ALL
             .into_iter()
+            .filter(|mode| {
+                *mode == AccessMode::ReadOnly
+                    || offered.contains(mode)
+                    || (offered.is_empty() && *mode == AccessMode::Supervised)
+            })
             .map(|mode| {
                 let action = MenuAction::new(format!("access:{}", mode.id()), mode.label())
                     .icon(mode.icon())
                     .description(provider.access_hint(mode))
-                    .checked(self.settings.access == mode);
+                    .checked(access == mode);
                 MenuItem::from(if mode == AccessMode::FullAccess {
                     action.icon_color(crate::ui::tinted(crate::ui::WARNING, 0.9))
                 } else {
@@ -522,6 +539,7 @@ impl Conversation {
         mode: monocode_core::agent::AccessMode,
         cx: &mut Context<Self>,
     ) {
+        let mode = Kind::from_id(&self.summary.provider).supported_access(mode);
         self.settings.access = mode;
         crate::pickers::remember_access(mode, cx);
         self.save_settings(cx);
@@ -1539,5 +1557,35 @@ mod tests {
         let loaded = db.read(|s| Ok((s.session(id)?, s.load(id)?))).unwrap();
         assert_eq!(loaded.0.unwrap().provider, "codex");
         assert_eq!(loaded.1.rows.last().unwrap().text, "Queued status");
+    }
+
+    #[gpui::test]
+    fn mono_dispatch_leaves_outbox_untouched_while_shutting_down(cx: &mut TestAppContext) {
+        if !crate::runtime::runs_alone(
+            "conversation::mono::tests::mono_dispatch_leaves_outbox_untouched_while_shutting_down",
+        ) {
+            return;
+        }
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let session = store.create("codex", "/tmp").unwrap();
+        let db = Database::new(store);
+        let chat = cx.new(|cx| {
+            let mut view = Conversation::new(session, db, cx);
+            view.turn.set_loaded(true);
+            view
+        });
+        monocode_core::process::shutdown_all();
+        let message = monocode_core::mono::Message {
+            id: "outbox-1".into(),
+            text: "Stay queued".into(),
+            sent_at: None,
+            attachments: Vec::new(),
+            internal: false,
+            error: None,
+        };
+        chat.update(cx, |chat, cx| {
+            assert!(!chat.mono_dispatch(&message, cx));
+            assert!(!chat.turn.busy());
+        });
     }
 }
