@@ -23,7 +23,7 @@ pub(super) struct State {
     catalog_models: HashMap<String, Value>,
     /// Each tool's arguments as merged so far, so an update that repeats
     /// them does not parse and print the input again.
-    args: HashMap<String, Value>,
+    pub(super) args: HashMap<String, Value>,
 }
 
 pub(super) fn configure(command: &mut Command, request: &Request, operation: Operation) {
@@ -158,6 +158,7 @@ impl Protocol {
     fn pi_finish(&mut self) -> Result<Vec<Event>, String> {
         self.pi.deadlines.clear();
         self.pi.pending.clear();
+        self.pi.args.clear();
         if !self.pi.cancelling {
             if let Some(error) = self.pi.error.take() {
                 return Err(error);
@@ -549,7 +550,13 @@ impl Protocol {
                         Some(parsed) => Cow::Owned(parsed),
                         None => Cow::Borrowed(input),
                     };
-                    let previous = self.pi.args.entry(id.into()).or_insert_with(|| json!({}));
+                    let previous = self.pi.args.entry(id.into()).or_insert_with(|| {
+                        if tool.input.is_empty() {
+                            json!({})
+                        } else {
+                            serde_json::from_str(&tool.input).unwrap_or_else(|_| json!({}))
+                        }
+                    });
                     let mut changed = tool.input.is_empty();
                     if let (Some(previous), Some(next)) =
                         (previous.as_object_mut(), input.as_object())
@@ -576,6 +583,7 @@ impl Protocol {
                     tool.output = output.into();
                 }
                 if kind == "tool_execution_end" {
+                    self.pi.args.remove(id);
                     tool.state = if v["isCancelled"] == true || v["isCanceled"] == true {
                         ToolState::Cancelled
                     } else if v["isError"] == true {
@@ -865,7 +873,11 @@ mod tests {
         p.frame(json!({"type":"tool_execution_end","toolCallId":"t","isError":true,"result":{"content":[{"text":"failed"}]}}),&mut out).unwrap();
         let tool = &p.tools["t"];
         assert!(tool.input.contains("file") && tool.input.contains("offset"));
-        assert_eq!(p.pi.args["t"], json!({"path":"file","offset":2}));
+        assert_eq!(
+            serde_json::from_str::<Value>(&tool.input).unwrap(),
+            json!({"path":"file","offset":2})
+        );
+        assert!(!p.pi.args.contains_key("t"));
         assert_eq!(tool.output, "failed");
         assert_eq!(tool.state, ToolState::Failed);
         p.frame(json!({"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"Unauthorized"}}),&mut out).unwrap();
@@ -876,5 +888,80 @@ mod tests {
             )
             .unwrap_err()
             .contains("Unauthorized"));
+    }
+    #[test]
+    fn tool_args_are_released_on_tool_end_and_turn_finish() {
+        let mut p = protocol(Kind::Pi);
+        let mut out = Vec::new();
+        p.frame(
+            json!({"type":"tool_execution_start","toolCallId":"t1","toolName":"edit","args":{"path":"a.rs"}}),
+            &mut out,
+        )
+        .unwrap();
+        p.frame(
+            json!({"type":"tool_execution_update","toolCallId":"t1","args":{"content":"body"}}),
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(
+            p.pi.args.get("t1"),
+            Some(&json!({"path":"a.rs","content":"body"}))
+        );
+        p.frame(
+            json!({"type":"tool_execution_end","toolCallId":"t1","args":{"line":1},"result":{"content":[{"text":"ok"}]}}),
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&p.tools["t1"].input).unwrap(),
+            json!({"path":"a.rs","content":"body","line":1})
+        );
+        assert!(
+            !p.pi.args.contains_key("t1"),
+            "completed tool args should be released"
+        );
+        p.frame(
+            json!({"type":"tool_execution_update","toolCallId":"t1","args":{"late":true}}),
+            &mut out,
+        )
+        .unwrap();
+        assert!(!p.pi.args.contains_key("t1"));
+
+        p.frame(
+            json!({"type":"tool_execution_start","toolCallId":"t2","toolName":"read","args":{"path":"b.rs"}}),
+            &mut out,
+        )
+        .unwrap();
+        assert!(p.pi.args.contains_key("t2"));
+        p.frame(
+            json!({"type":"response","id":"native-stats","success":true,"data":{}}),
+            &mut out,
+        )
+        .unwrap();
+        assert!(p.pi.args.is_empty(), "pi_finish should clear leftover args");
+
+        let mut errored = protocol(Kind::Omp);
+        errored
+            .frame(
+                json!({"type":"tool_execution_start","toolCallId":"t3","toolName":"read","args":{"path":"c.rs"}}),
+                &mut out,
+            )
+            .unwrap();
+        errored
+            .frame(
+                json!({"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"boom"}}),
+                &mut out,
+            )
+            .unwrap();
+        assert!(errored
+            .frame(
+                json!({"type":"response","id":"native-stats","success":true,"data":{}}),
+                &mut out,
+            )
+            .is_err());
+        assert!(
+            errored.pi.args.is_empty(),
+            "pi_finish should clear args even on error"
+        );
     }
 }
