@@ -1393,6 +1393,7 @@ fn fresh_native_turn_receipts_persist_source_fields_without_changing_saved_prove
     receipt.metrics = Some(crate::agent::TurnMetrics {
         input_tokens: 25,
         output_tokens: 10,
+        api_duration_ms: Some(1200),
         ..Default::default()
     });
     store.save_turn_receipts(session.id, &receipts).unwrap();
@@ -1404,8 +1405,13 @@ fn fresh_native_turn_receipts_persist_source_fields_without_changing_saved_prove
     assert_eq!(source[0]["providerTurnId"], "provider-turn");
     assert_eq!(source[0]["durationMs"], 5000);
     assert_eq!(source[0]["turnMetrics"]["outputTokens"], 10);
+    assert_eq!(source[0]["turnMetrics"]["apiDurationMs"], 1200);
     let restored = store.turn_receipts(session.id).unwrap();
     assert_eq!(restored[&turn].completed_at, Some(5100));
+    assert_eq!(
+        restored[&turn].metrics.unwrap().api_duration_ms,
+        Some(1200)
+    );
     assert_eq!(store.load(session.id).unwrap().rows, transcript.rows);
     receipts.get_mut(&turn).unwrap().model = "Wrong later picker".into();
     store.save_turn_receipts(session.id, &receipts).unwrap();

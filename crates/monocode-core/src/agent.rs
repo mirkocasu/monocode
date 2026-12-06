@@ -439,6 +439,12 @@ pub struct TurnMetrics {
     pub cache_write_tokens: u64,
     #[serde(alias = "cacheHitPercent")]
     pub cache_hit_percent: Option<f64>,
+    #[serde(
+        default,
+        alias = "apiDurationMs",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub api_duration_ms: Option<u64>,
 }
 impl TurnMetrics {
     pub fn reported(self) -> bool {

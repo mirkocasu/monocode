@@ -323,6 +323,7 @@ fn turn_fingerprint(source: &Source, turn: &Turn) -> u64 {
                 m.cache_read_tokens.hash(&mut hasher);
                 m.cache_write_tokens.hash(&mut hasher);
                 m.cache_hit_percent.map(f64::to_bits).hash(&mut hasher);
+                m.api_duration_ms.hash(&mut hasher);
             } else {
                 false.hash(&mut hasher);
             }
@@ -885,6 +886,7 @@ fn agent_turn(source: &Source, turn: &Turn, live: bool) -> Value {
                 "cacheWriteTokens": metrics.cache_write_tokens,
             }));
             put(&mut value, "cacheHitPercent", metrics.cache_hit_percent);
+            put(&mut value, "apiDurationMs", metrics.api_duration_ms);
             out.insert("metrics".into(), Value::Object(value));
         }
     }
@@ -1826,5 +1828,30 @@ mod tests {
         assert_eq!(types(turn), ["user", "header", "text", "text"]);
         assert_eq!(turn["items"][2]["text"], "Started; I'll report back.");
         assert_eq!(turn["items"][3]["text"], "4 of 5 passed.");
+    }
+
+    #[test]
+    fn settled_turn_projects_api_duration_ms_in_metrics() {
+        let rows = [row("user", "Go"), row("assistant", "Done")];
+        let mut infos = HashMap::new();
+        infos.insert(
+            1,
+            TurnInfo {
+                provider: "claude".into(),
+                model: "Opus".into(),
+                duration_ms: 30_000,
+                duration_known: true,
+                metrics: Some(monocode_core::agent::TurnMetrics {
+                    input_tokens: 1_000,
+                    output_tokens: 400,
+                    api_duration_ms: Some(4_000),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        let turn = &all(&source(&rows, &infos, false))[0];
+        assert_eq!(turn["metrics"]["outputTokens"], 400);
+        assert_eq!(turn["metrics"]["apiDurationMs"], 4_000);
     }
 }

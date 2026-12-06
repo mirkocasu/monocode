@@ -1083,9 +1083,17 @@ impl Store {
                 }
             }
             if let Some(metrics) = info.metrics.filter(|metrics| metrics.reported()) {
-                fields.push(("turnMetrics", json!({"inputTokens":metrics.input_tokens,
-                    "outputTokens":metrics.output_tokens,"cacheReadTokens":metrics.cache_read_tokens,
-                    "cacheWriteTokens":metrics.cache_write_tokens,"cacheHitPercent":metrics.cache_hit_percent})));
+                let mut value = json!({
+                    "inputTokens": metrics.input_tokens,
+                    "outputTokens": metrics.output_tokens,
+                    "cacheReadTokens": metrics.cache_read_tokens,
+                    "cacheWriteTokens": metrics.cache_write_tokens,
+                    "cacheHitPercent": metrics.cache_hit_percent,
+                });
+                if let Some(api_duration_ms) = metrics.api_duration_ms {
+                    value["apiDurationMs"] = json!(api_duration_ms);
+                }
+                fields.push(("turnMetrics", value));
             }
             for (key, value) in fields {
                 if block[key].is_null() {

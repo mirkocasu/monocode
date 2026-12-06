@@ -372,6 +372,7 @@ impl Protocol {
                 let output = usage["output_tokens"].as_u64().unwrap_or(0);
                 let read = usage["cache_read_input_tokens"].as_u64().unwrap_or(0);
                 let write = usage["cache_creation_input_tokens"].as_u64().unwrap_or(0);
+                let api_duration_ms = v["duration_api_ms"].as_u64().filter(|&ms| ms > 0);
                 let metrics = TurnMetrics {
                     input_tokens: input,
                     output_tokens: output,
@@ -381,6 +382,7 @@ impl Protocol {
                         || usage.get("cache_creation_input_tokens").is_some())
                         && input + read + write > 0)
                         .then(|| read as f64 / (input + read + write) as f64 * 100.),
+                    api_duration_ms,
                 };
                 if metrics.reported() {
                     events.push(Event::Metrics(metrics));
@@ -884,5 +886,54 @@ mod tests {
             .unwrap_err();
         assert_eq!(err, "api_error");
         assert!(!claude.done);
+    }
+
+    #[test]
+    fn result_records_positive_duration_api_ms_on_turn_metrics() {
+        let mut claude = claude_protocol();
+        let events = claude
+            .frame(
+                json!({
+                    "type": "result",
+                    "duration_ms": 20_000,
+                    "duration_api_ms": 2_500,
+                    "usage": {"input_tokens": 500, "output_tokens": 250}
+                }),
+                &mut Vec::new(),
+            )
+            .unwrap();
+        let metrics = events.iter().find_map(|event| match event {
+            Event::Metrics(metrics) => Some(*metrics),
+            _ => None,
+        });
+        assert_eq!(
+            metrics,
+            Some(TurnMetrics {
+                input_tokens: 500,
+                output_tokens: 250,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+                cache_hit_percent: None,
+                api_duration_ms: Some(2_500),
+            })
+        );
+
+        let mut zero = claude_protocol();
+        let events = zero
+            .frame(
+                json!({
+                    "type": "result",
+                    "duration_ms": 20_000,
+                    "duration_api_ms": 0,
+                    "usage": {"input_tokens": 500, "output_tokens": 250}
+                }),
+                &mut Vec::new(),
+            )
+            .unwrap();
+        let metrics = events.iter().find_map(|event| match event {
+            Event::Metrics(metrics) => Some(*metrics),
+            _ => None,
+        });
+        assert_eq!(metrics.unwrap().api_duration_ms, None);
     }
 }
