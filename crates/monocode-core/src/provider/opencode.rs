@@ -591,7 +591,7 @@ pub(super) fn run(
             if compact && started.elapsed() >= deadlines::OPENCODE_COMPACTION {
                 return Err("OpenCode compaction timed out".into());
             }
-            if request.turn.text_only && started.elapsed() >= deadlines::TEXT_ONLY {
+            if super::text_deadline_exceeded(&request.turn, started.elapsed()) {
                 return Err("Background text request timed out".into());
             }
         }

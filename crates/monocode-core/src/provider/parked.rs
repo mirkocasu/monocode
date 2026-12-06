@@ -211,6 +211,7 @@ pub(super) fn key(request: &Request) -> String {
     let TurnRequest {
         remote_action: _,
         text_only,
+        text_deadline: _,
         prepared_prompt: _,
         turn_model: _,
         disable_claude_hooks,
