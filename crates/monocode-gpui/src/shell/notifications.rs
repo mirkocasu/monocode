@@ -67,7 +67,10 @@ pub(super) struct State {
     clicks: Option<gpui::Task<()>>,
     announcements: approvals::InputAnnouncements,
     chats: BTreeMap<i64, SessionInputs>,
-    mono_chat_ids: HashSet<i64>,
+    mono_chats: HashMap<i64, Entity<Conversation>>,
+    /// True while `Monos` is calling into `Shell`, so badge/chat lookups must
+    /// not re-enter `self.monos.read(cx)`.
+    pub(super) in_mono_call: bool,
     focus_subscriptions: HashMap<i64, [Subscription; 2]>,
     responding: HashSet<i64>,
     /// Sessions whose last turn finished and the user has not looked at yet.
@@ -110,7 +113,8 @@ impl State {
             clicks: None,
             announcements: Default::default(),
             chats: BTreeMap::new(),
-            mono_chat_ids: HashSet::new(),
+            mono_chats: HashMap::new(),
+            in_mono_call: false,
             focus_subscriptions: HashMap::new(),
             responding: HashSet::new(),
             finished: HashSet::new(),
@@ -242,7 +246,7 @@ impl Shell {
         self.notification_state.responding.remove(&id);
         self.notification_state.finished.remove(&id);
         self.notification_state.chats.remove(&id);
-        self.notification_state.mono_chat_ids.remove(&id);
+        self.notification_state.mono_chats.remove(&id);
         self.notification_state.focus_subscriptions.remove(&id);
         self.notification_state.announcements.remove_session(id);
         self.notification_state
@@ -533,7 +537,12 @@ impl Shell {
         self.sessions
             .view(id)
             .cloned()
-            .or_else(|| self.monos.as_ref()?.read(cx).notification_entity(id, cx))
+            .or_else(|| self.notification_state.mono_chats.get(&id).cloned())
+            .or_else(|| {
+                (!self.notification_state.in_mono_call)
+                    .then(|| self.monos.as_ref()?.read(cx).notification_entity(id, cx))
+                    .flatten()
+            })
     }
 
     fn build_chat_inputs(&self, chat: &Conversation, cx: &App) -> SessionInputs {
@@ -589,6 +598,13 @@ impl Shell {
     /// one count per session that waits for input or finished unseen. Call it
     /// after any event that changes either side; render is not guaranteed.
     pub(super) fn reconcile_dock_badge(&mut self, cx: &mut Context<Self>) {
+        if self.notification_state.in_mono_call {
+            cx.spawn(async move |this, cx| {
+                let _ = this.update(cx, |this, cx| this.reconcile_dock_badge(cx));
+            })
+            .detach();
+            return;
+        }
         let finished_ids: Vec<i64> = self.notification_state.finished.iter().copied().collect();
         for id in finished_ids {
             let seen = self.notification_chat(id, cx).is_some_and(|view| {
@@ -642,15 +658,18 @@ impl Shell {
             .as_ref()
             .map(|m| m.read(cx).all_notification_chats(cx))
             .unwrap_or_default();
-        let next_ids: HashSet<i64> = views.iter().map(|v| v.read(cx).summary().id).collect();
+        let next_chats: HashMap<i64, Entity<Conversation>> = views
+            .iter()
+            .map(|v| (v.read(cx).summary().id, v.clone()))
+            .collect();
         let stale: Vec<i64> = self
             .notification_state
-            .mono_chat_ids
-            .iter()
+            .mono_chats
+            .keys()
             .copied()
-            .filter(|id| !next_ids.contains(id) && !self.sessions.is_live(*id))
+            .filter(|id| !next_chats.contains_key(id) && !self.sessions.is_live(*id))
             .collect();
-        self.notification_state.mono_chat_ids = next_ids;
+        self.notification_state.mono_chats = next_chats;
         for id in stale {
             self.notification_state.finished.remove(&id);
             self.notification_state.chats.remove(&id);

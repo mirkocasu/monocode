@@ -28,10 +28,13 @@ impl Shell {
         self.sessions.set_draft(id, true);
         self.sessions
             .set_worktree(id, settings.worktree_cwd.clone());
+        let prev_in_mono_call = self.notification_state.in_mono_call;
+        self.notification_state.in_mono_call = true;
         self.add_loaded(summary, cx);
         if let Some(view) = self.sessions.view(id).cloned() {
             view.update(cx, |view, cx| view.install_app_launch(settings, !draft, cx));
         }
+        self.notification_state.in_mono_call = prev_in_mono_call;
         self.invalidate_chrome(cx);
     }
     pub(crate) fn close_mono_overview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
