@@ -323,20 +323,25 @@ for line in sys.stdin:
 }
 
 #[test]
-fn claude_entrypoint_label_is_opt_in_for_every_profile() {
+fn claude_entrypoint_label_is_opt_in_and_nested_markers_are_scrubbed() {
     let root = tempfile::tempdir().unwrap();
-    let label = |on: bool, profile: &Profile| {
+    let check = |on: bool, profile: &Profile| {
         let mut command = Command::new("provider");
-        command.env("CLAUDE_CODE_ENTRYPOINT", "sdk-cli");
+        command
+            .env("CLAUDECODE", "1")
+            .env("CLAUDE_CODE_SSE_PORT", "12345")
+            .env("CLAUDE_CODE_ENTRYPOINT", "cli");
         profile
             .apply_labelled(Kind::Claude, &mut command, on)
             .unwrap();
         let env: HashMap<_, _> = command.get_envs().collect();
+        assert_eq!(env[std::ffi::OsStr::new("CLAUDECODE")], None);
+        assert_eq!(env[std::ffi::OsStr::new("CLAUDE_CODE_SSE_PORT")], None);
         env[std::ffi::OsStr::new("CLAUDE_CODE_ENTRYPOINT")].map(|v| v.to_owned())
     };
     for profile in [Profile::default(), Profile::new("work-1", root.path())] {
-        assert_eq!(label(true, &profile), Some("monocode".into()));
-        assert_eq!(label(false, &profile), Some("sdk-cli".into()));
+        assert_eq!(check(true, &profile), Some("monocode".into()));
+        assert_eq!(check(false, &profile), None);
     }
 }
 

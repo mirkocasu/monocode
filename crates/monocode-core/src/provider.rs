@@ -780,8 +780,35 @@ fn catalog_dir(
     }
 }
 
+/// How long an unexpected exit waits for `stderr_reader` to drain. Returns
+/// immediately once the child closes stderr; only reaches this bound if a
+/// grandchild inherited the pipe.
+const STDERR_DRAIN: Duration = Duration::from_millis(200);
+
+enum AttemptError {
+    Message(String),
+    RecoverableClaudeResume,
+}
+
+impl AttemptError {
+    fn into_message(self) -> String {
+        match self {
+            Self::Message(message) => message,
+            Self::RecoverableClaudeResume => {
+                "Claude Code could not resume the saved conversation".into()
+            }
+        }
+    }
+}
+
+impl From<String> for AttemptError {
+    fn from(message: String) -> Self {
+        Self::Message(message)
+    }
+}
+
 fn run_operation(
-    request: Request,
+    mut request: Request,
     cancel: Arc<AtomicBool>,
     controls: Option<mpsc::Receiver<Control>>,
     operation: Operation,
@@ -794,6 +821,39 @@ fn run_operation(
         Wire::None => return Err(request.kind.unavailable_hint()),
         Wire::OpenCode => return opencode::run(request, cancel, controls, operation, emit),
         Wire::Codex | Wire::Claude | Wire::Acp | Wire::Pi => {}
+    }
+    let can_recover_claude = request.kind == Kind::Claude
+        && request.provider_id.is_some()
+        && !request.turn.text_only
+        && operation == Operation::Turn;
+    match run_operation_once(
+        request.clone(),
+        cancel.clone(),
+        controls.as_ref(),
+        operation,
+        &mut emit,
+    ) {
+        Err(AttemptError::RecoverableClaudeResume) if can_recover_claude => {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(STOPPED.into());
+            }
+            request.provider_id = None;
+            run_operation_once(request, cancel, controls.as_ref(), operation, &mut emit)
+                .map_err(AttemptError::into_message)
+        }
+        other => other.map_err(AttemptError::into_message),
+    }
+}
+
+fn run_operation_once(
+    request: Request,
+    cancel: Arc<AtomicBool>,
+    controls: Option<&mpsc::Receiver<Control>>,
+    operation: Operation,
+    emit: &mut impl FnMut(Vec<Event>) -> Result<(), String>,
+) -> Result<Option<Value>, AttemptError> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(STOPPED.to_owned().into());
     }
     let claude_new_session =
         (request.kind == Kind::Claude && request.provider_id.is_none() && !request.turn.text_only)
@@ -935,7 +995,7 @@ fn run_operation(
         _ => acp::configure(&mut command, &request)?,
     }
     if cancel.load(Ordering::Relaxed) {
-        return Err(STOPPED.into());
+        return Err(STOPPED.to_owned().into());
     }
     let eligible =
         matches!(operation, Operation::Turn | Operation::Compact) && !request.turn.text_only;
@@ -962,14 +1022,14 @@ fn run_operation(
     };
     let rx = &wire.rx;
     let tail = &wire.tail;
+    let stderr_done = &wire.stderr_done;
     let mut stdin = &mut wire.stdin;
     let mut pending = batch::Batch::new();
-    if let Some(id) = claude_new_session {
-        protocol.request.provider_id = Some(id.clone());
-        pending.extend([Event::SessionId(id)]);
-    }
+    // Hold a newly minted Claude `--session-id` until Claude initializes so a
+    // startup crash never persists a dead id that wedges future `--resume`s.
+    protocol.claude.pending_session_id = claude_new_session;
     let mut stop_confirmed = false;
-    let result = (|| {
+    let result: Result<Option<Value>, AttemptError> = (|| {
         protocol.operation = operation;
         if warm {
             if protocol.request.kind.is_acp() {
@@ -980,6 +1040,7 @@ fn run_operation(
                 protocol.initialized = true;
                 protocol.frame(json!({"id":1,"result":{}}), &mut stdin)?;
             } else {
+                protocol.initialized = true;
                 protocol.follow_up_ready = true;
                 protocol.frame(
                     json!({"type":"control_response","response":{"request_id":"native-init"}}),
@@ -995,11 +1056,22 @@ fn run_operation(
                 &mut stdin,
                 json!({"id":1,"method":"initialize","params":codex::initialize_params()}),
             )?;
-        } else {
-            write_json(
-                &mut stdin,
-                json!({"type":"control_request","request_id":"native-init","request":{"subtype":"initialize"}}),
-            )?;
+        } else if let Err(error) = write_json(
+            &mut stdin,
+            json!({"type":"control_request","request_id":"native-init","request":{"subtype":"initialize"}}),
+        ) {
+            let stderr = parked::drain_stderr(stderr_done, tail, STDERR_DRAIN);
+            if !cancel.load(Ordering::Relaxed)
+                && protocol.request.provider_id.is_some()
+                && lifecycle::recoverable_claude_resume(&stderr)
+            {
+                return Err(AttemptError::RecoverableClaudeResume);
+            }
+            return Err(AttemptError::Message(if stderr.trim().is_empty() {
+                error
+            } else {
+                format!("{error}. {}", stderr.trim())
+            }));
         }
         let started = Instant::now();
         let trace = tracing();
@@ -1009,11 +1081,11 @@ fn run_operation(
             if cancel.load(Ordering::Relaxed) && !interrupted {
                 interrupted = true;
                 if let lifecycle::Stop::Return = protocol.interrupt(&mut stdin)? {
-                    return Err(STOPPED.into());
+                    return Err(STOPPED.to_owned().into());
                 }
             }
             if !interrupted {
-                if let Some(controls) = &controls {
+                if let Some(controls) = controls {
                     while let Ok(control) = controls.try_recv() {
                         if let Decision::Steer(message) = control.decision {
                             let id = message.id.clone();
@@ -1038,10 +1110,10 @@ fn run_operation(
             }
             if interrupted && protocol.done {
                 stop_confirmed = true;
-                return Err(STOPPED.into());
+                return Err(STOPPED.to_owned().into());
             }
             if protocol.request.turn.text_only && started.elapsed() >= deadlines::TEXT_ONLY {
-                return Err("Background text request timed out".into());
+                return Err("Background text request timed out".to_owned().into());
             }
             match rx.recv_timeout(pending.wait()) {
                 Ok(Ok(line)) => {
@@ -1057,7 +1129,7 @@ fn run_operation(
                         {
                             continue;
                         }
-                        Err(e) => return Err(format!("Invalid provider JSON: {e}")),
+                        Err(e) => return Err(format!("Invalid provider JSON: {e}").into()),
                     };
                     if trace {
                         let method = value["method"].as_str().unwrap_or("");
@@ -1100,13 +1172,13 @@ fn run_operation(
                             if terminal || claude_end {
                                 protocol.done = true;
                             }
-                            return Err(STOPPED.into());
+                            return Err(STOPPED.to_owned().into());
                         }
                     }
                     let events = match protocol.frame(value, &mut stdin) {
                         Ok(events) => events,
-                        Err(_) if interrupted => return Err(STOPPED.into()),
-                        Err(error) => return Err(error),
+                        Err(_) if interrupted => return Err(STOPPED.to_owned().into()),
+                        Err(error) => return Err(error.into()),
                     };
                     for event in events {
                         if controls.is_none() || interrupted {
@@ -1138,15 +1210,24 @@ fn run_operation(
                         pending.push(event);
                     }
                 }
-                Ok(Err(error)) => return Err(error),
+                Ok(Err(error)) => return Err(error.into()),
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    if interrupted {
-                        return Err(STOPPED.into());
+                    if interrupted || cancel.load(Ordering::Relaxed) {
+                        return Err(STOPPED.to_owned().into());
+                    }
+                    let stderr = parked::drain_stderr(stderr_done, tail, STDERR_DRAIN);
+                    if !warm
+                        && protocol.request.kind == Kind::Claude
+                        && !protocol.initialized
+                        && protocol.request.provider_id.is_some()
+                        && lifecycle::recoverable_claude_resume(&stderr)
+                    {
+                        return Err(AttemptError::RecoverableClaudeResume);
                     }
                     return Err(format!(
-                        "Provider exited before completing the turn. {}",
-                        String::from_utf8_lossy(&tail.lock().unwrap())
-                    ));
+                        "Provider exited before completing the turn. {stderr}"
+                    )
+                    .into());
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
@@ -1161,19 +1242,19 @@ fn run_operation(
             if protocol.done {
                 if interrupted {
                     stop_confirmed = true;
-                    return Err(STOPPED.into());
+                    return Err(STOPPED.to_owned().into());
                 }
                 return Ok(protocol.catalog_result.take());
             }
             if operation == Operation::Commands && started.elapsed() > deadlines::COMMAND_DISCOVERY
             {
-                return Err("Command discovery timed out".into());
+                return Err("Command discovery timed out".to_owned().into());
             }
             if operation == Operation::Models
                 && deadlines::model_discovery(protocol.request.kind)
                     .is_some_and(|limit| started.elapsed() > limit)
             {
-                return Err("Model discovery timed out".into());
+                return Err("Model discovery timed out".to_owned().into());
             }
         }
     })();
@@ -1992,5 +2073,129 @@ for line in sys.stdin:
         let (_tmp, request) = fixture("#!/bin/sh\nIFS= read -r init\nprintf '{invalid json\\n'\n");
         let error = run(request, Arc::new(AtomicBool::new(false)), |_| Ok(())).unwrap_err();
         assert!(error.starts_with("Invalid provider JSON:"), "{error}");
+    }
+
+    #[test]
+    fn claude_startup_failure_does_not_emit_poisoned_session_id_and_drains_stderr() {
+        // Close stdout before writing stderr to exercise the stderr drain race.
+        let (_tmp, mut request) = fixture(
+            r#"#!/usr/bin/env python3
+import os, sys, time
+sys.stdout.close()
+os.close(1)
+time.sleep(0.03)
+sys.stderr.write("Claude startup exploded\n")
+sys.stderr.flush()
+sys.exit(1)
+"#,
+        );
+        request.kind = Kind::Claude;
+        request.provider_id = None;
+        let mut session_ids = Vec::new();
+        let error = run(request, Arc::new(AtomicBool::new(false)), |events| {
+            for event in events {
+                if let Event::SessionId(id) = event {
+                    session_ids.push(id);
+                }
+            }
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(
+            session_ids.is_empty(),
+            "startup failure must not persist an uninitialized session id: {session_ids:?}"
+        );
+        assert!(
+            error.contains("Claude startup exploded"),
+            "stderr must be drained before failing: {error}"
+        );
+    }
+
+    #[test]
+    fn claude_missing_resume_session_recovers_once_as_fresh_conversation() {
+        let (_tmp, mut request) = fixture(
+            r#"#!/usr/bin/env python3
+import json, pathlib, sys
+log = pathlib.Path(sys.argv[0]).with_suffix('.log')
+with log.open('a') as f:
+    f.write(json.dumps(sys.argv[1:]) + '\n')
+if '--resume' in sys.argv:
+    sys.stderr.write("No conversation found with session ID: dead-session\n")
+    sys.stderr.flush()
+    sys.exit(1)
+session_id = sys.argv[sys.argv.index('--session-id') + 1]
+for line in sys.stdin:
+    frame = json.loads(line)
+    if frame.get('type') == 'control_request' and frame.get('request', {}).get('subtype') == 'initialize':
+        print(json.dumps({'type': 'control_response', 'response': {'subtype': 'success', 'request_id': frame['request_id']}}), flush=True)
+    elif frame.get('type') == 'user':
+        print(json.dumps({'type': 'assistant', 'session_id': session_id, 'message': {'content': [{'type': 'text', 'text': 'Recovered!'}]}}), flush=True)
+        print(json.dumps({'type': 'result', 'subtype': 'success', 'num_turns': 1, 'session_id': session_id, 'result': 'Recovered!'}), flush=True)
+        break
+"#,
+        );
+        request.kind = Kind::Claude;
+        request.provider_id = Some("dead-session".into());
+        let log_path = request.binary.with_extension("log");
+        let mut session_ids = Vec::new();
+        let mut text = String::new();
+        let mut done = false;
+        run(request, Arc::new(AtomicBool::new(false)), |events| {
+            for event in events {
+                match event {
+                    Event::SessionId(id) => session_ids.push(id),
+                    Event::Text(delta) => text.push_str(&delta),
+                    Event::Done => done = true,
+                    _ => {}
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert!(done);
+        assert_eq!(text, "Recovered!");
+        assert!(!session_ids.is_empty());
+        assert!(session_ids.iter().all(|id| id != "dead-session"));
+        let invocations: Vec<Vec<String>> = std::fs::read_to_string(log_path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(invocations.len(), 2);
+        assert!(invocations[0].iter().any(|arg| arg == "--resume"));
+        assert!(!invocations[1].iter().any(|arg| arg == "--resume"));
+        assert!(invocations[1].iter().any(|arg| arg == "--session-id"));
+    }
+
+    #[test]
+    fn claude_init_error_control_response_fails_without_sending_prompt() {
+        let mut p = Protocol::new(Request {
+            owner: None,
+            kind: Kind::Claude,
+            binary: "unused".into(),
+            cwd: "/tmp".into(),
+            prompt: "Hello".into(),
+            provider_id: None,
+            model: None,
+            settings: Default::default(),
+            turn: Default::default(),
+        });
+        let mut out = Vec::new();
+        let err = p
+            .frame(
+                json!({
+                    "type": "control_response",
+                    "response": {
+                        "subtype": "error",
+                        "request_id": "native-init",
+                        "error": "auth expired"
+                    }
+                }),
+                &mut out,
+            )
+            .unwrap_err();
+        assert_eq!(err, "auth expired");
+        assert!(out.is_empty(), "must not send prompt on init error");
+        assert!(!p.initialized);
     }
 }

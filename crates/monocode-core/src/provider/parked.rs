@@ -41,6 +41,8 @@ pub(super) struct Wire {
     pub stdin: Input,
     pub rx: mpsc::Receiver<Result<Vec<u8>, String>>,
     pub tail: Arc<Mutex<Vec<u8>>>,
+    /// Closes as soon as `stderr_reader` reaches EOF, bounding exit waits.
+    pub stderr_done: mpsc::Receiver<()>,
     reader: Option<thread::JoinHandle<()>>,
     stderr_reader: Option<thread::JoinHandle<()>>,
     writer: Option<thread::JoinHandle<()>>,
@@ -94,6 +96,7 @@ impl Wire {
         });
         let tail = Arc::new(Mutex::new(Vec::new()));
         let stderr_tail = tail.clone();
+        let (stderr_drained, stderr_done) = mpsc::channel::<()>();
         let stderr_reader = thread::spawn(move || {
             let mut reader = BufReader::new(stderr);
             let mut chunk = [0; 4096];
@@ -106,6 +109,7 @@ impl Wire {
                 let excess = tail.len().saturating_sub(8192);
                 tail.drain(..excess);
             }
+            drop(stderr_drained);
         });
         Ok(Self {
             child,
@@ -114,6 +118,7 @@ impl Wire {
             },
             rx,
             tail,
+            stderr_done,
             reader: Some(reader),
             stderr_reader: Some(stderr_reader),
             writer: Some(writer),
@@ -121,6 +126,17 @@ impl Wire {
             _account: Some(account),
         })
     }
+}
+
+/// Wait up to `timeout` for `stderr_reader` to reach EOF, then return the
+/// captured stderr tail. Returns immediately once the child closes stderr.
+pub(super) fn drain_stderr(
+    done: &mpsc::Receiver<()>,
+    tail: &Arc<Mutex<Vec<u8>>>,
+    timeout: Duration,
+) -> String {
+    let _ = done.recv_timeout(timeout);
+    String::from_utf8_lossy(&tail.lock().unwrap()).into_owned()
 }
 impl Drop for Wire {
     /// Close stdin and let the provider exit on its own before any signal, on

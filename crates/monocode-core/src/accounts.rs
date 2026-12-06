@@ -151,8 +151,18 @@ impl Profile {
         command: &mut Command,
         label_entrypoint: bool,
     ) -> Result<(), String> {
-        if kind == Kind::Claude && label_entrypoint {
-            command.env("CLAUDE_CODE_ENTRYPOINT", "monocode");
+        if kind == Kind::Claude {
+            // MonoCode may be launched from inside a Claude Code session, and
+            // inherited markers cause a spawned Claude CLI to refuse nested
+            // startup before reading stdin.
+            command
+                .env_remove("CLAUDECODE")
+                .env_remove("CLAUDE_CODE_SSE_PORT");
+            if label_entrypoint {
+                command.env("CLAUDE_CODE_ENTRYPOINT", "monocode");
+            } else {
+                command.env_remove("CLAUDE_CODE_ENTRYPOINT");
+            }
         }
         let Some(dir) = self.directory(kind)? else {
             return Ok(());

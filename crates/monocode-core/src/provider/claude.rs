@@ -8,6 +8,9 @@ pub(super) struct State {
     pub context_compacted: bool,
     pub assistant_context_seen: bool,
     pub main_model: Option<String>,
+    /// Newly generated `--session-id` held until Claude initializes so a failed
+    /// startup never persists a poisoned session id.
+    pub pending_session_id: Option<String>,
     pub usage_limit: Option<crate::usage::Limit>,
     pub resume_at: Option<Instant>,
     pub message: usize,
@@ -112,10 +115,20 @@ impl Protocol {
             }
             return Ok(Some(events));
         }
-        if v["type"] == "control_response"
-            || (v["type"] == "system"
-                && matches!(v["subtype"].as_str(), Some("init" | "initialized")))
+        if v["type"] == "control_response" {
+            if v["response"]["request_id"] == "native-init" && v["response"]["subtype"] == "error" {
+                let message = v["response"]["error"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("Claude Code failed to initialize");
+                return Err(message.to_owned());
+            }
+            self.initialized = true;
+            self.claude_prompt(stdin)?;
+        } else if v["type"] == "system"
+            && matches!(v["subtype"].as_str(), Some("init" | "initialized"))
         {
+            self.initialized = true;
             self.claude_prompt(stdin)?;
         }
         let starts_message = v["parent_tool_use_id"].is_null()
@@ -177,8 +190,14 @@ impl Protocol {
         {
             self.compact_confirmed = true;
         }
-        if let Some(id) = v["session_id"].as_str() {
+        if let Some(id) = v["session_id"].as_str().filter(|id| !id.is_empty()) {
+            self.initialized = true;
+            self.claude.pending_session_id = None;
             events.push(Event::SessionId(id.into()));
+        } else if self.initialized {
+            if let Some(id) = self.claude.pending_session_id.take() {
+                events.push(Event::SessionId(id));
+            }
         }
         if let Some(model) = v["model"].as_str().filter(|_| v["type"] == "system") {
             events.push(Event::Model(model.into()));
@@ -239,6 +258,10 @@ impl Protocol {
             "assistant" => {
                 if let Some(error) = v["error"].as_str() {
                     return Err(self.claude_error(error, &v));
+                }
+                self.initialized = true;
+                if let Some(id) = self.claude.pending_session_id.take() {
+                    events.push(Event::SessionId(id));
                 }
                 if v["parent_tool_use_id"].is_null() {
                     if let Some(model) = v["message"]["model"]
@@ -396,6 +419,10 @@ impl Protocol {
                         .map(str::to_owned)
                         .unwrap_or_else(|| v["errors"].to_string());
                     return Err(self.claude_error(&error, &v));
+                }
+                self.initialized = true;
+                if let Some(id) = self.claude.pending_session_id.take() {
+                    events.push(Event::SessionId(id));
                 }
                 // Some versions omit partial/assistant frames in simple turns.
                 if !self.begun {
