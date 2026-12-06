@@ -268,7 +268,10 @@ mod tests {
     #[test]
     fn git_runs_through_full_path_wrapper_for_posix_spawn() {
         let dir = tempfile::tempdir().unwrap();
-        let cmd = git(dir.path()).args(["--version"]).run.into_prepared_command();
+        let cmd = git(dir.path())
+            .args(["--version"])
+            .run
+            .into_prepared_command();
         let program = Path::new(cmd.get_program());
         assert!(
             program.is_absolute(),
@@ -280,7 +283,8 @@ mod tests {
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
         assert!(
-            args.iter().any(|a| Path::new(a).is_absolute() && Path::new(a).ends_with("git")),
+            args.iter()
+                .any(|a| Path::new(a).is_absolute() && Path::new(a).ends_with("git")),
             "expected resolved absolute git binary in args: {args:?}"
         );
     }

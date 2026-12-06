@@ -1513,11 +1513,18 @@ fn a_failing_clean_filter_errors_instead_of_returning_an_empty_or_partial_list()
     let dir = dir.path();
     assert!(init_git_commit(
         dir,
-        &[("a.bin", "one\n"), (".gitattributes", "*.bin filter=broken\n")],
+        &[
+            ("a.bin", "one\n"),
+            (".gitattributes", "*.bin filter=broken\n")
+        ],
     ));
     assert!(git(
         dir,
-        &["config", "filter.broken.clean", "echo filter boom >&2; exit 1"]
+        &[
+            "config",
+            "filter.broken.clean",
+            "echo filter boom >&2; exit 1"
+        ]
     ));
     assert!(git(dir, &["config", "filter.broken.required", "true"]));
     std::fs::write(dir.join("a.bin"), "two\n").unwrap();

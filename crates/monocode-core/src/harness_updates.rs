@@ -137,6 +137,7 @@ pub fn find_updates(hidden: &[String]) -> Vec<Update> {
             .collect()
     })
 }
+#[cfg(test)]
 fn run_updater_binary(path: &Path, args: &[&str], update: &Update) -> Result<String, String> {
     let owned = args.iter().map(|s| s.to_string()).collect::<Vec<_>>();
     update_cli(path, &owned, None, None, || {})
@@ -235,8 +236,13 @@ fn update_cli(
 ) -> Result<String, String> {
     match installer(binary, mise)? {
         Installer::Cli => {
-            let (stdout, stderr) =
-                cli::output_streams_blocking_with(binary, args, &cwd(), UPDATE_TIMEOUT, |_| Ok(()))?;
+            let (stdout, stderr) = cli::output_streams_blocking_with(
+                binary,
+                args,
+                &cwd(),
+                UPDATE_TIMEOUT,
+                |_| Ok(()),
+            )?;
             apply_package_manager_handoff(binary, &stdout, &stderr, mise, &mut forget_shell_env)?;
             Ok(stdout)
         }

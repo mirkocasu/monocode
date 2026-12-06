@@ -306,8 +306,12 @@ pub fn worktrees(cwd: &Path) -> Result<Vec<Worktree>, String> {
     }
     let mut trees = Vec::new();
     let mut tree = Worktree::default();
-    for field in git_read(cwd, &["worktree", "list", "--porcelain", "-z"], QUERY_DEADLINE)?
-        .split('\0')
+    for field in git_read(
+        cwd,
+        &["worktree", "list", "--porcelain", "-z"],
+        QUERY_DEADLINE,
+    )?
+    .split('\0')
     {
         if field.is_empty() {
             if !tree.path.is_empty() {
@@ -338,7 +342,12 @@ fn valid_branch(cwd: &Path, name: &str) -> Result<(), String> {
     if name.is_empty() || name.starts_with(['-', '@']) {
         return Err("Enter a valid branch name".into());
     }
-    git_read(cwd, &["check-ref-format", "--branch", name], METADATA_DEADLINE).map(|_| ())
+    git_read(
+        cwd,
+        &["check-ref-format", "--branch", name],
+        METADATA_DEADLINE,
+    )
+    .map(|_| ())
 }
 pub fn checkout(cwd: &Path, branch: &Branch) -> Result<(), String> {
     if crate::files::remote::is_remote(cwd) {

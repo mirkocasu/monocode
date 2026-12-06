@@ -207,7 +207,9 @@ fn placeholder(index: Option<&DiffIndex>, error: Option<&str>) -> Option<String>
 /// Shown above the kept snapshot when a refresh fails after a previous read
 /// succeeded (a failed initial read is already shown by [`placeholder`]).
 fn refresh_error(index: Option<&DiffIndex>, error: Option<&str>) -> Option<String> {
-    index.and(error).map(|error| format!("Git status failed: {error}"))
+    index
+        .and(error)
+        .map(|error| format!("Git status failed: {error}"))
 }
 fn sync_status_label(index: &DiffIndex) -> String {
     let plural = |n: i64| if n == 1 { "" } else { "s" };

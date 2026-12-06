@@ -275,10 +275,7 @@ fn gui_search_path_from(
 /// passwd, and a UTF-8 locale.
 pub fn apply_gui_env(cmd: &mut Command) {
     let login_env = login_shell_env();
-    let login_path = login_env
-        .as_ref()
-        .and_then(|env| env.get("PATH"))
-        .cloned();
+    let login_path = login_env.as_ref().and_then(|env| env.get("PATH")).cloned();
     if let Some(env) = &login_env {
         apply_login_shell_vars(cmd, env, |key| std::env::var_os(key).is_some());
     }

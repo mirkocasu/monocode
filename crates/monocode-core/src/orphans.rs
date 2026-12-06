@@ -246,7 +246,11 @@ mod tests {
             7,
             dead
         ));
-        assert!(should_reap(&row("/usr/local/bin/agy acp", Some(42)), 7, dead));
+        assert!(should_reap(
+            &row("/usr/local/bin/agy acp", Some(42)),
+            7,
+            dead
+        ));
         assert!(!should_reap(
             &row("/usr/local/bin/opencode serve", Some(42)),
             7,

@@ -1328,7 +1328,10 @@ fn git_work_tree(root: &Path) -> Result<bool, String> {
         return Ok(String::from_utf8_lossy(&output.stdout).trim() == "true");
     }
     let complaint = output.complaint();
-    if complaint.to_ascii_lowercase().contains("not a git repository") {
+    if complaint
+        .to_ascii_lowercase()
+        .contains("not a git repository")
+    {
         return Ok(false);
     }
     Err(if complaint.is_empty() {
