@@ -2062,6 +2062,16 @@ impl Shell {
             .view(self.workspace.session_for_pane(active))
             .cloned()
     }
+    /// The composer the model and effort shortcuts act on: the open Mono's
+    /// chat, otherwise the active session.
+    pub(crate) fn shortcut_conversation(&self, cx: &App) -> Option<Entity<Conversation>> {
+        if self.mono_active(cx) {
+            return self.monos.as_ref()?.read(cx).workspace_chat(cx);
+        }
+        self.active_session()
+            .and_then(|id| self.sessions.view(id))
+            .cloned()
+    }
     fn update_usage_provider(&self, cx: &mut Context<Self>) {
         let view = self.active_chat(cx);
         if let Some(view) = view {
@@ -4148,11 +4158,7 @@ impl Shell {
                 cx.listener(|this, _: &MoveProjectForward, _, cx| this.move_current_project(1, cx)),
             )
             .on_action(cx.listener(|this, _: &SwitchModel, window, cx| {
-                if let Some(view) = this
-                    .active_session()
-                    .and_then(|id| this.sessions.view(id))
-                    .cloned()
-                {
+                if let Some(view) = this.shortcut_conversation(cx) {
                     view.update(cx, |v, cx| v.toggle_recent_models(window, cx));
                 }
             }))
