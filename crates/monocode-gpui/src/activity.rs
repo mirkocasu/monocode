@@ -237,6 +237,68 @@ pub(crate) fn summary(tools: &[Arc<Presented>], live: bool) -> (String, Kind) {
         Kind::dominant(|kind| counts[kind as usize]).unwrap_or(Kind::Other),
     )
 }
+
+/// The first prose line of a reasoning block, collapsed onto one line.
+/// Code-only or rule-only reasoning returns an empty string so a live phase
+/// header falls back to counting calls rather than printing raw code.
+pub(crate) fn thought_summary(text: &str) -> String {
+    let tree = crate::markdown_model::parse_full(text);
+    tree.blocks
+        .iter()
+        .flat_map(|block| crate::markdown::rows(&block.block))
+        .filter_map(|row| match row.part {
+            crate::markdown::Part::Text { runs, .. } => {
+                Some(runs.iter().map(|r| r.text.as_str()).collect::<String>())
+            }
+            crate::markdown::Part::Table { cells, .. } => Some(
+                cells
+                    .iter()
+                    .flatten()
+                    .flatten()
+                    .map(|r| r.text.as_str())
+                    .collect::<String>(),
+            ),
+            _ => None,
+        })
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or_default()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The header title and dominant work kind for an activity phase group.
+///
+/// While a live group tracks `latest_thought`, its header follows the newest
+/// readable thought instead of freezing on a static call count or `"Thinking…"`.
+/// Failed subagents still take precedence, and settled or thought-free groups
+/// keep their count / `"Thought"` label.
+pub(crate) fn phase_header(
+    tools: &[Arc<Presented>],
+    live: bool,
+    latest_thought: Option<&str>,
+) -> (String, Kind) {
+    let has_failed_agent = tools.iter().any(|tool| {
+        tool.kind() == Kind::Agent && matches!(tool.state, ToolState::Failed | ToolState::Cancelled)
+    });
+    let (default_title, kind) = if tools.is_empty() {
+        (
+            if live { "Thinking…" } else { "Thought" }.into(),
+            Kind::Think,
+        )
+    } else {
+        summary(tools, live)
+    };
+    if live && !has_failed_agent {
+        if let Some(thought) = latest_thought {
+            let line = thought_summary(thought);
+            if !line.is_empty() {
+                return (line, kind);
+            }
+        }
+    }
+    (default_title, kind)
+}
 /// A phase step's rail: a spine 6px from the left, an 8px quarter curve and a
 /// 20px content inset.
 pub(crate) fn rail(last: bool) -> impl IntoElement {
@@ -388,5 +450,45 @@ mod tests {
         );
         assert_eq!(summary(&[edit], false).1, Kind::Edit);
         assert_eq!(summary(&[], false).1, Kind::Other);
+    }
+
+    #[test]
+    fn live_phase_header_follows_newest_prose_thought_with_safe_fallbacks() {
+        let read = presented("Read", json!({"file_path": "/repo/src/a.rs"}));
+        assert_eq!(
+            phase_header(
+                &[read.clone()],
+                true,
+                Some("**Checking the tracker.**\n\nNext line.")
+            ),
+            ("Checking the tracker.".into(), Kind::Research)
+        );
+        // Reasoning-only live phase replaces static "Thinking…" with the thought.
+        assert_eq!(
+            phase_header(&[], true, Some("Comparing both parsers")),
+            ("Comparing both parsers".into(), Kind::Think)
+        );
+        // Code-only thought falls back to counting tool calls.
+        assert_eq!(
+            phase_header(&[read.clone()], true, Some("```sh\nnpm test\n```")),
+            ("Reading a.rs".into(), Kind::Research)
+        );
+        // Settled phases never expose private thoughts.
+        assert_eq!(
+            phase_header(&[read.clone()], false, Some("Checking the tracker.")),
+            ("Read a.rs".into(), Kind::Research)
+        );
+        assert_eq!(
+            phase_header(&[], false, Some("Checking the tracker.")),
+            ("Thought".into(), Kind::Think)
+        );
+        // Failed subagent summary still takes precedence over a thought.
+        let mut failed_agent = ToolCall::new("agent", "Task");
+        failed_agent.state = ToolState::Failed;
+        let failed = Arc::new(Presented::new(failed_agent, None));
+        assert_eq!(
+            phase_header(&[failed], true, Some("Checking what failed")),
+            ("Subagent failed".into(), Kind::Agent)
+        );
     }
 }

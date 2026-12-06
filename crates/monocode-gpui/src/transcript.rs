@@ -3805,14 +3805,20 @@ impl TranscriptView {
                 && phase.is_some_and(|group| group.start == at)
             {
                 let group = phase.unwrap();
-                let (title, kind) = if group.calls.is_empty() {
-                    (
-                        if active { "Thinking…" } else { "Thought" }.into(),
-                        crate::activity::Kind::Think,
-                    )
-                } else {
-                    crate::activity::summary(&group.calls, active)
-                };
+                let latest_thought = (active && !phase_open)
+                    .then_some(group.latest_thought)
+                    .flatten()
+                    .map(|(from, to)| {
+                        self.source[from..to]
+                            .iter()
+                            .map(|r| r.text.as_str())
+                            .collect::<String>()
+                    });
+                let (title, kind) = crate::activity::phase_header(
+                    &group.calls,
+                    active,
+                    latest_thought.as_deref(),
+                );
                 self.rows.push(UiRow::unkeyed(
                     Body::Phase {
                         title,

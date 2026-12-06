@@ -656,11 +656,11 @@ fn phase(
         *budget = budget.saturating_sub(1);
         return json!({"id": id, "kind": kind.name(), "title": title, "steps": []});
     }
-    let title = if group.calls.is_empty() {
-        if active { "Thinking…" } else { "Thought" }.to_owned()
-    } else {
-        crate::activity::summary(&group.calls, active).0
-    };
+    let latest_thought = active
+        .then_some(group.latest_thought)
+        .flatten()
+        .map(|(from, to)| joined(&rows[from..to]));
+    let title = crate::activity::phase_header(&group.calls, active, latest_thought.as_deref()).0;
     let keep = steps.len().min(*budget);
     *budget -= keep;
     steps.drain(..steps.len() - keep);
@@ -1404,6 +1404,35 @@ mod tests {
         assert_eq!(phase["steps"], json!([]));
         assert_eq!(phase["kind"], "run");
         assert!(phase["title"].as_str().unwrap().contains("ls"));
+    }
+
+    #[test]
+    fn live_phase_header_tracks_newest_thought_and_reverts_when_settled() {
+        let mut rows = vec![
+            row("user", "Investigate"),
+            tool(
+                "Read",
+                json!({"file_path": "/repo/a.rs"}),
+                ToolState::Completed,
+            ),
+            row("reasoning", "Reading the runbook to locate detection."),
+        ];
+        let infos = HashMap::new();
+        let live = &all(&source(&rows, &infos, true))[0];
+        assert_eq!(
+            live["items"][2]["phases"][0]["title"],
+            "Reading the runbook to locate detection."
+        );
+
+        rows.push(row("reasoning", "The tracker resets boxes at 40 m."));
+        let updated = &all(&source(&rows, &infos, true))[0];
+        assert_eq!(
+            updated["items"][2]["phases"][0]["title"],
+            "The tracker resets boxes at 40 m."
+        );
+
+        let settled = &all(&source(&rows, &infos, false))[0];
+        assert_eq!(settled["items"][2]["phases"][0]["title"], "Read a.rs");
     }
 
     #[test]

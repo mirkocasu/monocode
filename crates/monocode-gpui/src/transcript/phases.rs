@@ -24,6 +24,9 @@ pub(crate) struct Group {
     pub last: usize,
     pub steps: usize,
     pub calls: Vec<Arc<Presented>>,
+    /// Source row range `(start, end)` of the newest readable reasoning message
+    /// in this group, if any.
+    pub latest_thought: Option<(usize, usize)>,
 }
 impl Phases {
     pub fn at(&self, message: usize) -> Option<&Group> {
@@ -55,27 +58,34 @@ pub(crate) fn collect(
     let mut result = Phases::default();
     let mut members = Vec::new();
     let mut calls = Vec::new();
+    let mut latest_thought: Option<(usize, usize)> = None;
     let live_turn = live_turn(rows, streaming);
     let turn = turn_key(&rows[..from]);
     let mut leading = !rows[turn..from].iter().any(|r| {
         r.role == RowRole::Tool || (r.role == RowRole::Assistant && !r.text.trim().is_empty())
     });
-    let flush =
-        |end, members: &mut Vec<usize>, calls: &mut Vec<Arc<Presented>>, result: &mut Phases| {
-            if let (Some(&start), Some(&last)) = (members.first(), members.last()) {
-                for &at in members.iter() {
-                    result.messages.insert(at, result.groups.len());
-                }
-                result.groups.push(Group {
-                    start,
-                    end,
-                    last,
-                    steps: members.len(),
-                    calls: std::mem::take(calls),
-                });
-                members.clear();
+    let flush = |end,
+                 members: &mut Vec<usize>,
+                 calls: &mut Vec<Arc<Presented>>,
+                 latest_thought: &mut Option<(usize, usize)>,
+                 result: &mut Phases| {
+        if let (Some(&start), Some(&last)) = (members.first(), members.last()) {
+            for &at in members.iter() {
+                result.messages.insert(at, result.groups.len());
             }
-        };
+            result.groups.push(Group {
+                start,
+                end,
+                last,
+                steps: members.len(),
+                calls: std::mem::take(calls),
+                latest_thought: latest_thought.take(),
+            });
+            members.clear();
+        } else {
+            *latest_thought = None;
+        }
+    };
     // Only rebuild the changed suffix; older tool payloads stay virtualized.
     let mut at = from;
     while at < rows.len() {
@@ -86,6 +96,7 @@ pub(crate) fn collect(
             result.hidden.insert(at);
         } else if *role == RowRole::Reasoning {
             members.push(at);
+            latest_thought = Some((at, end));
         } else if *role == RowRole::Tool
             && let Some(call) = tool(at)
         {
@@ -96,7 +107,7 @@ pub(crate) fn collect(
                 call.panel_kind() == Some(PanelKind::Tasks)
             };
             if standalone {
-                flush(at, &mut members, &mut calls, &mut result);
+                flush(at, &mut members, &mut calls, &mut latest_thought, &mut result);
                 leading = false;
                 at = end;
                 continue;
@@ -105,13 +116,13 @@ pub(crate) fn collect(
             // burying them in an unrelated group of reads, commands or reasoning.
             let compaction = call.is_milestone();
             if compaction {
-                flush(at, &mut members, &mut calls, &mut result);
+                flush(at, &mut members, &mut calls, &mut latest_thought, &mut result);
             }
             members.push(at);
             calls.push(call);
             leading = false;
             if compaction {
-                flush(end, &mut members, &mut calls, &mut result);
+                flush(end, &mut members, &mut calls, &mut latest_thought, &mut result);
             }
         } else if *role == RowRole::Visual {
             // A visual published mid-work belongs to that work; it must not
@@ -120,8 +131,9 @@ pub(crate) fn collect(
             // The first assistant message replaces the initial private think.
             if *role == RowRole::Assistant && leading && calls.is_empty() {
                 result.hidden.extend(members.drain(..));
+                latest_thought = None;
             }
-            flush(at, &mut members, &mut calls, &mut result);
+            flush(at, &mut members, &mut calls, &mut latest_thought, &mut result);
             if rows[at].is_prompt() {
                 leading = true;
             } else if *role != RowRole::System {
@@ -130,7 +142,13 @@ pub(crate) fn collect(
         }
         at = end;
     }
-    flush(rows.len(), &mut members, &mut calls, &mut result);
+    flush(
+        rows.len(),
+        &mut members,
+        &mut calls,
+        &mut latest_thought,
+        &mut result,
+    );
     result
 }
 
@@ -260,5 +278,26 @@ mod tests {
         let group = phases.at(5).unwrap();
         assert_eq!((group.start, group.last, group.steps), (5, 6, 2));
         assert!(!phases.hidden.contains(&5));
+    }
+
+    #[test]
+    fn group_tracks_the_newest_readable_thought_and_resets_across_phases() {
+        let mut second_continuation = row("reasoning", " more detail");
+        second_continuation.first = false;
+        let phases = build(&[
+            row("user", "Investigate"),
+            row("reasoning", "First thought"),
+            tool(),
+            row("reasoning", "Second thought"),
+            second_continuation,
+            row("reasoning", "  \n "),
+            tool(),
+            row("assistant", "Preamble"),
+            tool(),
+        ]);
+        let first = phases.at(1).unwrap();
+        assert_eq!(first.latest_thought, Some((3, 5)));
+        let second = phases.at(8).unwrap();
+        assert_eq!(second.latest_thought, None);
     }
 }
