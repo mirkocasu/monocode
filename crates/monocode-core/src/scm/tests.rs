@@ -1487,3 +1487,21 @@ fn a_diff_id_names_its_side_and_path() {
     }
     assert_eq!(parse_diff_id("a.rs"), None);
 }
+
+#[cfg(unix)]
+#[test]
+fn upstream_lookup_keeps_a_timeout_apart_from_a_missing_upstream() {
+    let lookup = |script: &str, timeout: Duration| {
+        upstream_from_output(
+            crate::util::run::Run::new("/bin/sh")
+                .args(["-c", script])
+                .deadline(timeout)
+                .run_blocking(),
+        )
+    };
+    let limit = Duration::from_secs(5);
+    assert_eq!(lookup("printf 'origin/main\\n'", limit), Ok(true));
+    // Exit 128 with no stdout is how git reports a branch without an upstream.
+    assert_eq!(lookup("exit 128", limit), Ok(false));
+    assert!(lookup("exec sleep 10", Duration::from_millis(50)).is_err());
+}

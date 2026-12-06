@@ -7,14 +7,22 @@ use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock, PoisonError};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use crate::files::remote as remote_workspace;
 use crate::util::env::expand_home;
 use crate::util::git::{git, Git};
 use crate::util::paths::path_to_js;
+use crate::util::run::{Failure, Output};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+
+/// Read-only single-ref / config queries must release their worker when Git
+/// stalls on a folder-access prompt or a slow filesystem.
+const METADATA_DEADLINE: Duration = Duration::from_secs(5);
+/// Read-only tree/status/diff queries get a wider bound for large repos and
+/// LFS filters, but still never hang a worker forever.
+const QUERY_DEADLINE: Duration = Duration::from_secs(30);
 
 pub use review::{
     commit_file_diff, commit_files, diff_files, diff_id, file_diff, file_diff_versions,
@@ -298,6 +306,7 @@ pub fn head_message(cwd: &Path) -> Result<String, String> {
     }
     git(&expand_home(cwd))
         .args(["log", "-1", "--pretty=%B"])
+        .deadline(QUERY_DEADLINE)
         .value()
         .ok_or_else(|| "No commits yet".to_string())
 }
@@ -324,7 +333,7 @@ pub fn sync(cwd: &Path) -> Result<(), String> {
         return remote_workspace::command(remote_workspace::Command::GitSync, json!({"cwd":cwd}));
     }
     let root = expand_home(cwd);
-    if upstream(&root).is_some() {
+    if git_has_upstream(&root)? {
         run(with_helpers(&root).args(["pull", "--no-edit", "--ff"])).map_err(with_signing_hint)?;
         return run(with_helpers(&root).arg("push"));
     }
@@ -506,6 +515,7 @@ fn diff_stats_for(root: &Path) -> DiffStats {
     let mut files = numstat(root, true);
     if let Some(text) = git(root)
         .args(["ls-files", "-o", "--exclude-standard", "-z", "--", "."])
+        .deadline(QUERY_DEADLINE)
         .text()
     {
         let mut lines = LineCounter::new();
@@ -577,6 +587,7 @@ fn read_status(root: &Path) -> Option<DiffIndex> {
             "--",
             ".",
         ])
+        .deadline(QUERY_DEADLINE)
         .text()?;
     let prefix = repo_prefix(root);
     let (branch, entries) = parse_status(&text);
@@ -599,7 +610,12 @@ fn read_status(root: &Path) -> Option<DiffIndex> {
     Some(DiffIndex {
         branch: branch.head.or_else(|| {
             detached
-                .then(|| git(root).args(["rev-parse", "--short", "HEAD"]).value())
+                .then(|| {
+                    git(root)
+                        .args(["rev-parse", "--short", "HEAD"])
+                        .deadline(METADATA_DEADLINE)
+                        .value()
+                })
                 .flatten()
         }),
         head: branch.oid,
@@ -615,6 +631,7 @@ fn repo_prefix(root: &Path) -> String {
     }
     git(root)
         .args(["rev-parse", "--show-prefix"])
+        .deadline(METADATA_DEADLINE)
         .text()
         .map(|text| text.strip_suffix('\n').unwrap_or(&text).to_owned())
         .unwrap_or_default()
@@ -793,6 +810,7 @@ fn numstat(root: &Path, born: bool) -> HashMap<String, Counts> {
             ])
             .args(extra)
             .args(["--", "."])
+            .deadline(QUERY_DEADLINE)
             .text()
     };
     let mut files = HashMap::new();
@@ -925,7 +943,10 @@ fn history_for(root: &Path, limit: Option<u32>) -> Result<History, String> {
     }
     let n = limit.unwrap_or(HISTORY_DEFAULT).clamp(1, HISTORY_MAX);
     let count = n.to_string();
-    let head = git(root).args(["rev-parse", "HEAD"]).value();
+    let head = git(root)
+        .args(["rev-parse", "HEAD"])
+        .deadline(METADATA_DEADLINE)
+        .value();
     let remotes = git_remote_names(root);
     let tips = history_tips(root, &remotes);
     let mut args = vec![
@@ -937,7 +958,7 @@ fn history_for(root: &Path, limit: Option<u32>) -> Result<History, String> {
         "--format=%H%x00%h%x00%P%x00%an%x00%at%x00%D%x00%s%x1e".to_string(),
     ];
     args.extend(tips);
-    let Some(text) = git(root).args(&args).text() else {
+    let Some(text) = git(root).args(&args).deadline(QUERY_DEADLINE).text() else {
         return Ok(History {
             head,
             commits: Vec::new(),
@@ -1049,6 +1070,7 @@ fn parse_decorations(
 fn git_remote_names(root: &Path) -> Vec<String> {
     git(root)
         .arg("remote")
+        .deadline(METADATA_DEADLINE)
         .text()
         .unwrap_or_default()
         .lines()
@@ -1062,6 +1084,7 @@ fn discard_file_for(root: &Path, relative: &str) -> Result<(), String> {
     let relative = resolve_repo_path(root, relative)?;
     if !git(root)
         .args(["ls-files", "--error-unmatch", "--", &relative])
+        .deadline(METADATA_DEADLINE)
         .succeeds()
     {
         return discard_untracked(root, &relative);
@@ -1103,7 +1126,7 @@ fn with_signing_hint(error: String) -> String {
 }
 
 fn push_for(root: &Path) -> Result<(), String> {
-    if upstream(root).is_some() {
+    if git_has_upstream(root)? {
         return run(with_helpers(root).arg("push"));
     }
     let remote = preferred_remote(&git_remote_names(root))
@@ -1240,14 +1263,21 @@ fn with_helpers(root: &Path) -> Git<'static> {
 fn git_branch(root: &Path) -> Option<String> {
     git(root)
         .args(["symbolic-ref", "--short", "HEAD"])
+        .deadline(METADATA_DEADLINE)
         .value()
         .filter(|branch| branch != "HEAD")
-        .or_else(|| git(root).args(["rev-parse", "--short", "HEAD"]).value())
+        .or_else(|| {
+            git(root)
+                .args(["rev-parse", "--short", "HEAD"])
+                .deadline(METADATA_DEADLINE)
+                .value()
+        })
 }
 
 fn git_is_work_tree(root: &Path) -> bool {
     git(root)
         .args(["rev-parse", "--is-inside-work-tree"])
+        .deadline(METADATA_DEADLINE)
         .value()
         .as_deref()
         == Some("true")
@@ -1256,7 +1286,29 @@ fn git_is_work_tree(root: &Path) -> bool {
 fn upstream(root: &Path) -> Option<String> {
     git(root)
         .args(["rev-parse", "--abbrev-ref", "@{upstream}"])
+        .deadline(METADATA_DEADLINE)
         .value()
+}
+
+/// Whether the current branch tracks an upstream. Push and sync choose between
+/// a plain push and `push -u` on this answer, so a lookup that timed out or
+/// could not run is an error here, never "no upstream": guessing would rewrite
+/// the branch's tracking and skip its pull.
+fn git_has_upstream(root: &Path) -> Result<bool, String> {
+    upstream_from_output(
+        git(root)
+            .args(["rev-parse", "--abbrev-ref", "@{upstream}"])
+            .deadline(METADATA_DEADLINE)
+            .output(),
+    )
+}
+
+fn upstream_from_output(lookup: Result<Output, Failure>) -> Result<bool, String> {
+    let output = lookup.map_err(|failure| match failure {
+        Failure::Start(error) => format!("Could not run Git: {error}"),
+        _ => "Git did not answer in time. Try again.".to_string(),
+    })?;
+    Ok(output.status.success() && !String::from_utf8_lossy(&output.stdout).trim().is_empty())
 }
 
 #[derive(Default)]
@@ -1343,6 +1395,7 @@ fn git_default_branch(root: &Path, remote: Option<&str>) -> Option<String> {
                 "--short",
                 &format!("refs/remotes/{remote}/HEAD"),
             ])
+            .deadline(METADATA_DEADLINE)
             .value()
         {
             if let Some((_, name)) = head.split_once('/') {
@@ -1367,6 +1420,7 @@ fn git_default_branch(root: &Path, remote: Option<&str>) -> Option<String> {
 fn git_ref_exists(root: &Path, spec: &str) -> bool {
     git(root)
         .args(["show-ref", "--verify", "--quiet", spec])
+        .deadline(METADATA_DEADLINE)
         .succeeds()
 }
 
@@ -1374,6 +1428,7 @@ fn git_ahead_behind(root: &Path, base: &str) -> (i64, i64) {
     let spec = format!("{base}...HEAD");
     let Some(text) = git(root)
         .args(["rev-list", "--left-right", "--count", &spec])
+        .deadline(METADATA_DEADLINE)
         .value()
     else {
         return (0, 0);
@@ -1401,6 +1456,7 @@ pub(crate) fn pushed(root: &Path, commit: &str) -> Option<bool> {
             &format!("--contains={commit}"),
             "refs/remotes",
         ])
+        .deadline(METADATA_DEADLINE)
         .text()
         .map(|text| !text.trim().is_empty())
 }
@@ -1415,6 +1471,7 @@ pub fn git_dirs(root: &Path) -> Vec<PathBuf> {
             "--git-dir",
             "--git-common-dir",
         ])
+        .deadline(METADATA_DEADLINE)
         .text()
     else {
         return Vec::new();
