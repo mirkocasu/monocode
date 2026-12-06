@@ -97,9 +97,9 @@ pub(crate) fn paint_card(bounds: Bounds<Pixels>, window: &mut Window) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::theme::{ThemeInput, configure_project};
+    use crate::theme::{ThemeInput, ThemeMode, configure_project};
 
-    fn configure_mode(theme: &str) {
+    fn configure_mode(theme: ThemeMode) {
         configure_project(
             &ThemeInput {
                 theme,
@@ -148,12 +148,15 @@ mod tests {
 
     #[test]
     fn dark_glass_tint_provides_readable_scrim_over_bright_backdrops() {
-        configure_mode("dark");
+        configure_mode(ThemeMode::Dark);
         let tint = glass_tint();
         let pane = pane_fill();
         assert!(!is_light());
         assert_eq!(tint.a, DARK_GLASS_ALPHA);
-        assert!(tint.a >= 0.70 && tint.a < 1.0, "calibrated translucent scrim");
+        assert!(
+            tint.a >= 0.70 && tint.a < 1.0,
+            "calibrated translucent scrim"
+        );
         assert!(
             (tint.l - pane.l).abs() < 1e-4 && tint.l < 0.35,
             "scrim follows dark pane surface instead of light content ink"
@@ -177,10 +180,10 @@ mod tests {
 
     #[test]
     fn light_mode_keeps_opaque_floating_card_and_light_tint() {
-        configure_mode("light");
+        configure_mode(ThemeMode::Light);
         assert!(is_light());
         assert_eq!(glass_tint(), content(0.02));
         assert_eq!(floating_fill().a, 1.);
-        configure_mode("dark");
+        configure_mode(ThemeMode::Dark);
     }
 }

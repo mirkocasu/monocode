@@ -56,7 +56,9 @@ fn next_label_change(ms: u64) -> u64 {
 /// Keep the card visible whenever any working or unseen-finished agent is not
 /// the currently open session (`#490`, `#489`).
 fn should_show_live_agents(agents: &[LiveAgent], active_session_id: Option<i64>) -> bool {
-    agents.iter().any(|agent| Some(agent.id) != active_session_id)
+    agents
+        .iter()
+        .any(|agent| Some(agent.id) != active_session_id)
 }
 
 /// Header title, accessible summary label, and whether any listed agent is still working.
@@ -130,11 +132,10 @@ impl Shell {
         } else {
             Vec::new()
         };
-        let active_session_id = (!self.mono_active(cx)
-            && !self.app_view_open()
-            && self.settings.is_none())
-        .then_some(self.workspace.active)
-        .flatten();
+        let active_session_id =
+            (!self.mono_active(cx) && !self.app_view_open() && self.settings.is_none())
+                .then_some(self.workspace.active)
+                .flatten();
         let shown = should_show_live_agents(&agents, active_session_id);
         let ticking = shown && agents.iter().any(|a| !a.done && a.started_at.is_some());
         let now = monocode_core::time::now_ms();
@@ -198,22 +199,16 @@ impl Shell {
                                 .gap_2()
                                 .px(px(14.))
                                 .py_1p5()
-                                .child(
-                                    div()
-                                        .size(px(6.))
-                                        .flex_shrink_0()
-                                        .rounded_full()
-                                        .map(|d| {
-                                            if has_working {
-                                                d.bg(accent_color()).shadow(vec![
-                                                    BoxShadow::new(px(0.), px(0.), accent_color())
-                                                        .blur_radius(px(8.)),
-                                                ])
-                                            } else {
-                                                d.bg(content(0.35))
-                                            }
-                                        }),
-                                )
+                                .child(div().size(px(6.)).flex_shrink_0().rounded_full().map(|d| {
+                                    if has_working {
+                                        d.bg(accent_color()).shadow(vec![
+                                            BoxShadow::new(px(0.), px(0.), accent_color())
+                                                .blur_radius(px(8.)),
+                                        ])
+                                    } else {
+                                        d.bg(content(0.35))
+                                    }
+                                }))
                                 .child(
                                     div()
                                         .flex_1()
@@ -426,7 +421,11 @@ mod tests {
             cwd: "/work/project".into(),
             provider: "claude".into(),
             title: format!("Session {id}"),
-            activity: if done { "Done".into() } else { "Working".into() },
+            activity: if done {
+                "Done".into()
+            } else {
+                "Working".into()
+            },
             started_at: Some(1_000),
             duration_ms: done.then_some(5_000),
             needs_approval: false,

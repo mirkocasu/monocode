@@ -71,7 +71,11 @@ fn document_workspace_filename(document: &mono::Document) -> String {
     let slug = if slug.is_empty() { "document" } else { slug };
     let hash = monocode_core::util::ids::content_hash(&document.id);
     let suffix = &hash[..hash.len().min(8)];
-    let ext = if document.kind == "html" { "html" } else { "md" };
+    let ext = if document.kind == "html" {
+        "html"
+    } else {
+        "md"
+    };
     format!("{slug}-{suffix}.{ext}")
 }
 
@@ -89,8 +93,7 @@ fn materialize_mono_document(
     if std::fs::symlink_metadata(&dir).is_ok_and(|meta| meta.file_type().is_symlink()) {
         return Err("Refused to write Mono document through a symlinked directory.".into());
     }
-    std::fs::create_dir_all(&dir)
-        .map_err(|e| format!("Could not prepare document folder: {e}"))?;
+    std::fs::create_dir_all(&dir).map_err(|e| format!("Could not prepare document folder: {e}"))?;
     if monocode_core::files::path_within_roots(&dir, allowed_roots).is_none() {
         return Err("Mono document folder is outside this Mono's allowed roots.".into());
     }
@@ -247,9 +250,7 @@ impl Monos {
         let mono_dir = self.root.join(&mono_id);
         let allowed_roots = mono.allowed_link_roots(&self.root);
         let owner = self.owner.clone();
-        let handle = self
-            .parent_window
-            .unwrap_or_else(|| window.window_handle());
+        let handle = self.parent_window.unwrap_or_else(|| window.window_handle());
         let activate = self
             .parent_window
             .is_some_and(|parent| parent != window.window_handle());
@@ -438,6 +439,7 @@ impl Monos {
         } else if id == "composer" {
             // The composer is its own panel: the workspace window
             // stays where it is.
+            #[cfg(all(target_os = "macos", not(test)))]
             if let Some(handle) = self.parent_window {
                 let owner = self.owner.clone();
                 let app: &mut App = cx;

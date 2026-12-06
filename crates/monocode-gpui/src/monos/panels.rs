@@ -1731,11 +1731,13 @@ impl Monos {
                                         "Copy document",
                                         "response-copy",
                                     )
-                                    .on_click(move |_, _, cx| {
-                                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                                            document.body.clone(),
-                                        ))
-                                    }),
+                                    .on_click(
+                                        move |_, _, cx| {
+                                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                                document.body.clone(),
+                                            ))
+                                        },
+                                    ),
                                 )
                         },
                     ))

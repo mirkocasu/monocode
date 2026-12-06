@@ -2125,11 +2125,11 @@ impl Shell {
         };
         if self.dock_focused(window, cx).is_some() {
             self.session_focus.insert(id, SessionFocus::Terminal);
-        } else if self
-            .sessions
-            .view(id)
-            .is_some_and(|view| view.read(cx).composer_focus(cx).contains_focused(window, cx))
-        {
+        } else if self.sessions.view(id).is_some_and(|view| {
+            view.read(cx)
+                .composer_focus(cx)
+                .contains_focused(window, cx)
+        }) {
             self.session_focus.insert(id, SessionFocus::Composer);
         }
     }
@@ -3920,11 +3920,14 @@ impl Shell {
     fn render_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if let Some(id) = self.pending_composer_focus.take()
             && self.active_session() == Some(id)
-            && let Some(view) = self.sessions.view(id)
+            && let Some(focus) = self
+                .sessions
+                .view(id)
+                .map(|view| view.read(cx).composer_focus(cx))
         {
             self.review_focused = false;
             self.clear_session_terminal_focus(id);
-            window.focus(&view.read(cx).composer_focus(cx), cx);
+            window.focus(&focus, cx);
         }
         if let Some(m) = &self.monos {
             m.read(cx).hide_html(cx);
@@ -7309,7 +7312,7 @@ mod tests {
             .unwrap();
         cx.run_until_parked();
     }
-    fn same_project_window(cx: &mut TestAppContext) -> (WindowHandle<Shell>, i64, i64) {
+    pub(super) fn same_project_window(cx: &mut TestAppContext) -> (WindowHandle<Shell>, i64, i64) {
         let (window, a, b) = window(cx);
         window
             .update(cx, |shell, _, cx| {

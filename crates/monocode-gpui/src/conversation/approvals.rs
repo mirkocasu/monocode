@@ -325,16 +325,16 @@ mod tests {
     #[gpui::test]
     fn approval_actions_restore_composer_focus(cx: &mut TestAppContext) {
         let window = conversation(cx);
+        cx.update(|cx| cx.set_reduce_motion(true));
         let (send, _receive) = std::sync::mpsc::channel();
         window
             .update(cx, |view, _, cx| {
-                view.turn.set_control_for_test(send);
-                view.turn.push_approval(request("allow", true));
-                view.turn.push_approval(request("session", true));
-                view.turn.push_approval(request("deny", false));
-                view.approval_ui
-                    .motion
-                    .advance_for_test(Duration::from_secs(1));
+                view.turn.set_controls(send);
+                view.turn.extend_approvals([
+                    request("allow", true),
+                    request("session", true),
+                    request("deny", false),
+                ]);
                 cx.notify();
             })
             .unwrap();

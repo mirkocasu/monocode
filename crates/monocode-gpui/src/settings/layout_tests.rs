@@ -1127,11 +1127,7 @@ fn saving_cli_path_configures_cli_invalidates_cache_and_reloads_models_from_new_
                 self.inner.models(kind, account)
             }
         }
-        fn remote_models(
-            &self,
-            project: &str,
-            kind: Kind,
-        ) -> Result<Vec<catalog::Model>, String> {
+        fn remote_models(&self, project: &str, kind: Kind) -> Result<Vec<catalog::Model>, String> {
             self.inner.remote_models(project, kind)
         }
         fn remote_catalog(&self, project: &str) -> Result<catalog::RemoteCatalog, String> {
@@ -1252,9 +1248,9 @@ fn saving_cli_path_configures_cli_invalidates_cache_and_reloads_models_from_new_
             .update(cx, |view, w, cx| {
                 view.open_management(super::management::Target::Cli(Kind::Fx), w, cx);
                 let editor = view.management.editor.as_ref().unwrap();
-                editor
-                    .name
-                    .update(cx, |input, cx| input.set_text(cli.to_string_lossy().into_owned(), cx));
+                editor.name.update(cx, |input, cx| {
+                    input.set_text(cli.to_string_lossy().into_owned(), cx)
+                });
                 view.inspect_cli(Kind::Fx, true, cx);
             })
             .unwrap();
@@ -1262,7 +1258,10 @@ fn saving_cli_path_configures_cli_invalidates_cache_and_reloads_models_from_new_
     };
 
     save_path(cx, &cli_one);
-    assert_eq!(monocode_core::cli::configured(Kind::Fx), Some(cli_one.clone()));
+    assert_eq!(
+        monocode_core::cli::configured(Kind::Fx),
+        Some(cli_one.clone())
+    );
     window
         .update(cx, |view, _, _| {
             assert_eq!(
@@ -1275,7 +1274,10 @@ fn saving_cli_path_configures_cli_invalidates_cache_and_reloads_models_from_new_
     // Switching to a second fake CLI through the actual Save/refresh flow must
     // apply cli::configure, invalidate the core catalog cache, and load the new models.
     save_path(cx, &cli_two);
-    assert_eq!(monocode_core::cli::configured(Kind::Fx), Some(cli_two.clone()));
+    assert_eq!(
+        monocode_core::cli::configured(Kind::Fx),
+        Some(cli_two.clone())
+    );
     window
         .update(cx, |view, _, _| {
             assert_eq!(

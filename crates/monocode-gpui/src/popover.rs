@@ -2323,7 +2323,7 @@ mod tests {
     fn standard_popovers_use_dark_glass_scrim_while_classic_modals_keep_their_tint() {
         crate::theme::configure_project(
             &crate::theme::ThemeInput {
-                theme: "dark",
+                theme: crate::theme::ThemeMode::Dark,
                 workspace_theme: "monocode",
                 accent_color: None,
                 hue: 0,
@@ -2338,7 +2338,7 @@ mod tests {
             false,
         );
         let standard = popover("model-picker", Anchor::Center);
-        let classic_modal = popover("classic-modal", Anchor::Center).modal_classic(true);
+        let classic_modal = popover("classic-modal", Anchor::Center).modal_surface(true);
         let standard_tint = standard.surface_tint();
         let modal_tint = classic_modal.surface_tint();
         assert_eq!(standard_tint, crate::ui::glass_tint());
@@ -2346,6 +2346,9 @@ mod tests {
             standard_tint.a >= 0.70,
             "standard popovers in dark mode carry the calibrated scrim"
         );
-        assert_eq!(modal_tint.a, 0.55, "classic modals preserve their 0.55 tint");
+        assert_eq!(
+            modal_tint.a, 0.55,
+            "classic modals preserve their 0.55 tint"
+        );
     }
 }

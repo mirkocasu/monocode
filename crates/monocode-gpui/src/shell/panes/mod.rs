@@ -1490,10 +1490,7 @@ mod focus_tests {
             .update(visual, |shell, w, cx| {
                 assert_eq!(shell.workspace.active, Some(b));
                 assert!(
-                    shell.sessions[&b]
-                        .read(cx)
-                        .composer_focus(cx)
-                        .is_focused(w),
+                    shell.sessions[&b].read(cx).composer_focus(cx).is_focused(w),
                     "clicking an inactive split header must keep focus in its composer"
                 );
             })
@@ -1510,10 +1507,7 @@ mod focus_tests {
             .update(visual, |shell, w, cx| {
                 assert_eq!(shell.workspace.active, Some(a));
                 assert!(
-                    shell.sessions[&a]
-                        .read(cx)
-                        .composer_focus(cx)
-                        .is_focused(w),
+                    shell.sessions[&a].read(cx).composer_focus(cx).is_focused(w),
                     "clicking an inactive split pane body must not lose composer focus to root"
                 );
             })

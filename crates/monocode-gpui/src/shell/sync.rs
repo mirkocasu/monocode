@@ -661,7 +661,12 @@ mod tests {
             .update(visual, |shell, w, cx| {
                 w.focus(&shell.focus, cx);
                 assert!(shell.focus.is_focused(w));
-                assert!(!shell.sessions[&active].read(cx).composer_focus(cx).is_focused(w));
+                assert!(
+                    !shell.sessions[&active]
+                        .read(cx)
+                        .composer_focus(cx)
+                        .is_focused(w)
+                );
             })
             .unwrap();
         visual.update(|w, _| w.activate_window());
@@ -680,16 +685,19 @@ mod tests {
 
         // Reactivating while focus is already in a specific child (e.g. sidebar) preserves it.
         let other = visual.update(|_, cx| {
-            cx.open_window(Default::default(), |_, cx| cx.new(|_| gpui::Empty))
-                .unwrap()
+            cx.open_window(Default::default(), |_, cx| {
+                gpui::AppContext::new(cx, |_| gpui::Empty)
+            })
+            .unwrap()
         });
-        other
-            .update(visual, |_, w, _| w.activate_window())
-            .unwrap();
+        other.update(visual, |_, w, _| w.activate_window()).unwrap();
         visual.run_until_parked();
         window
             .update(visual, |shell, w, cx| {
-                assert!(!shell.window_active, "window deactivated before reactivation");
+                assert!(
+                    !shell.window_active,
+                    "window deactivated before reactivation"
+                );
                 w.focus(&shell.sidebar_focus, cx);
                 assert!(shell.sidebar_focus.is_focused(w));
             })

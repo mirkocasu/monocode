@@ -5754,11 +5754,7 @@ fn mono_document_open_in_workspace_opens_full_width_tab_and_preserves_mono(
                     updated_at: 1,
                 };
                 m.roster.get_mut(&s.id).unwrap().documents.push(doc.clone());
-                m.surfaces
-                    .docs
-                    .work
-                    .documents
-                    .insert(doc.id.clone(), doc);
+                m.surfaces.docs.work.documents.insert(doc.id.clone(), doc);
                 m.surfaces.overview.route = Some(Route::Document("plan-doc".into()));
                 m.surfaces.editor.section = None;
                 cx.notify();
@@ -5884,8 +5880,7 @@ fn menu_bar_status_quit_uses_app_shutdown_hook(cx: &mut TestAppContext) {
     let s = setup(cx);
     // Selecting a Mono from the status action opens its floating panel cleanly.
     cx.update(|cx| {
-        s.manager
-            .update(cx, |m, cx| m.run_status_action(&s.id, cx));
+        s.manager.update(cx, |m, cx| m.run_status_action(&s.id, cx));
     });
     cx.run_until_parked();
     assert_eq!(cx.update(|cx| s.manager.read(cx).floating.windows.len()), 1);

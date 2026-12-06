@@ -350,10 +350,9 @@ impl Shell {
         let pane = self.workspace.active?;
         let review = self.reviews.get(&pane)?;
         let chat_hidden = review.read(cx).state().chat_hidden;
-        let focused = review
-            .read(cx)
-            .active_editor()
-            .is_some_and(|editor| editor.read(cx).focus_handle(cx).contains_focused(window, cx));
+        let focused = review.read(cx).active_editor().is_some_and(|editor| {
+            gpui::Focusable::focus_handle(editor.read(cx), cx).contains_focused(window, cx)
+        });
         Some((chat_hidden, focused))
     }
 }

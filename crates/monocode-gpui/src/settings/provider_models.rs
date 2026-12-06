@@ -68,9 +68,7 @@ impl SettingsView {
         let previous = self.providers.models.get(&kind);
         let binary_changed = previous.is_some_and(|p| p.binary != binary);
         let stale = previous.is_some_and(|p| p.stale);
-        if !retry
-            && !stale
-            && previous.is_some_and(|p| p.profile == profile && p.binary == binary)
+        if !retry && !stale && previous.is_some_and(|p| p.profile == profile && p.binary == binary)
         {
             return;
         }
