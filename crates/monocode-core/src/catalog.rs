@@ -174,6 +174,28 @@ pub struct Model {
     #[serde(default)]
     pub controls: Vec<ModelControl>,
 }
+impl Model {
+    /// Whether `id` names this catalog entry directly, via its `alias_target`,
+    /// or through provider spelling normalization (`same_model`).
+    pub fn matches(&self, kind: Kind, id: &str) -> bool {
+        same_model(kind.id(), id, &self.id)
+            || self
+                .alias_target
+                .as_deref()
+                .is_some_and(|target| same_model(kind.id(), id, target))
+    }
+}
+/// Finds the catalog entry for `id`, preferring an exact id match before
+/// matching normalized spellings or `alias_target`.
+pub fn find_model<'a>(models: &'a [Model], kind: Kind, id: Option<&str>) -> Option<&'a Model> {
+    match id {
+        Some(id) => models
+            .iter()
+            .find(|m| m.id == id)
+            .or_else(|| models.iter().find(|m| m.matches(kind, id))),
+        None => models.iter().find(|m| m.default).or_else(|| models.first()),
+    }
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ModelControl {
     pub id: String,
@@ -200,6 +222,11 @@ impl CatalogCache {
                 self.names
                     .entry((*kind, model.id.clone()))
                     .or_insert_with(|| model.name.clone());
+                if let Some(target) = &model.alias_target {
+                    self.names
+                        .entry((*kind, target.clone()))
+                        .or_insert_with(|| model.name.clone());
+                }
             }
         }
     }
@@ -288,7 +315,38 @@ pub fn invalidate(kind: Kind, account: &crate::accounts::Profile) {
 }
 /// A model's catalog name from any account's cached catalog, without querying.
 pub fn cached_name(kind: Kind, id: &str) -> Option<String> {
-    lock().names.get(&(kind, id.to_owned())).cloned()
+    let cache = lock();
+    if let Some(name) = cache.names.get(&(kind, id.to_owned())) {
+        return Some(name.clone());
+    }
+    cache
+        .entries
+        .iter()
+        .filter(|(k, ..)| *k == kind)
+        .find_map(|(_, _, models, _)| {
+            models
+                .iter()
+                .find(|m| m.matches(kind, id))
+                .map(|m| m.name.clone())
+        })
+}
+/// Whether two model ids refer to the same model for `kind`, either directly
+/// by spelling or by matching the same cached catalog entry (e.g. an alias and
+/// its `alias_target`).
+pub fn same_cached_model(kind: Kind, left: &str, right: &str) -> bool {
+    if same_model(kind.id(), left, right) {
+        return true;
+    }
+    let cache = lock();
+    cache
+        .entries
+        .iter()
+        .filter(|(k, ..)| *k == kind)
+        .any(|(_, _, models, _)| {
+            models
+                .iter()
+                .any(|m| m.matches(kind, left) && m.matches(kind, right))
+        })
 }
 /// A model's name for display, without querying: a cached catalog's name,
 /// then the app's built-in label, then the id itself.
@@ -301,6 +359,9 @@ pub fn display_name(kind: Kind, id: &str) -> String {
 pub fn builtin_name(id: &str) -> Option<String> {
     if let Some(name) = desktop_model_name(id) {
         return Some(name.into());
+    }
+    if let Some(name) = claude_builtin_name(id) {
+        return Some(name);
     }
     let parts = id.strip_prefix("gpt-")?;
     let parts: Vec<String> = parts
@@ -315,6 +376,39 @@ pub fn builtin_name(id: &str) -> Option<String> {
         })
         .collect();
     Some(format!("GPT-{}", parts.join("-")))
+}
+fn claude_builtin_name(id: &str) -> Option<String> {
+    let rest = id
+        .strip_prefix("claude:")
+        .or_else(|| id.strip_prefix("claude-"))?;
+    let rest = rest.split('[').next()?.trim();
+    let parts: Vec<&str> = rest.split('-').filter(|p| !p.is_empty()).collect();
+    let is_version = |part: &str| {
+        part.len() != 8
+            && part
+                .split('.')
+                .all(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
+    };
+    let start = parts.iter().position(|part| is_version(part))?;
+    if start == 0 {
+        return None;
+    }
+    let family: Vec<String> = parts[..start]
+        .iter()
+        .map(|word| {
+            let mut chars = word.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+                None => String::new(),
+            }
+        })
+        .collect();
+    let version: Vec<&str> = parts[start..]
+        .iter()
+        .take_while(|part| is_version(part))
+        .copied()
+        .collect();
+    Some(format!("Claude {} {}", family.join(" "), version.join(".")))
 }
 fn desktop_model_name(id: &str) -> Option<&'static str> {
     Some(match id {
@@ -1253,5 +1347,31 @@ mod tests {
         assert_eq!(rows[0].controls.len(), 2);
         assert_eq!(rows[0].controls[0].current, "false");
         assert_eq!(rows[0].controls[1].choices[1], ("1m".into(), "1M".into()));
+    }
+    #[test]
+    fn find_model_and_builtin_name_handle_claude_aliases_and_versions() {
+        assert_eq!(
+            builtin_name("claude-fable-5-2").as_deref(),
+            Some("Claude Fable 5.2")
+        );
+        assert_eq!(
+            builtin_name("claude-fable-5-2[1m]").as_deref(),
+            Some("Claude Fable 5.2")
+        );
+        assert_eq!(
+            builtin_name("claude-sonnet-5-5-20261101").as_deref(),
+            Some("Claude Sonnet 5.5")
+        );
+        let mut fable = model("fable", "Fable 5.2");
+        fable.alias_target = Some("claude-fable-5-2".into());
+        let models = [fable];
+        assert_eq!(
+            find_model(&models, Kind::Claude, Some("claude-fable-5-2")).map(|m| m.id.as_str()),
+            Some("fable")
+        );
+        assert_eq!(
+            find_model(&models, Kind::Claude, Some("claude:fable-5.2[1m]")).map(|m| m.id.as_str()),
+            Some("fable")
+        );
     }
 }

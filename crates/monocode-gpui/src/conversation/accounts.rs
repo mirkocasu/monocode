@@ -86,15 +86,8 @@ impl State {
             .or_else(|| self.catalog.first())
             .map(|m| m.id.clone())
     }
-    pub(super) fn find_model(&self, id: Option<&str>) -> Option<&Model> {
-        match id {
-            Some(id) => self.catalog.iter().find(|m| m.id == id),
-            None => self
-                .catalog
-                .iter()
-                .find(|m| m.default)
-                .or_else(|| self.catalog.first()),
-        }
+    pub(super) fn find_model(&self, kind: Kind, id: Option<&str>) -> Option<&Model> {
+        monocode_core::catalog::find_model(&self.catalog, kind, id)
     }
     pub(super) fn clear_catalog(&mut self) {
         self.catalog.clear();

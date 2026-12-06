@@ -5,6 +5,7 @@ use std::collections::HashSet;
 
 pub(super) fn models(rows: &Value) -> Vec<Model> {
     let mut seen = HashSet::new();
+    let mut seen_resolved = HashSet::new();
     let default = rows
         .as_array()
         .into_iter()
@@ -36,7 +37,9 @@ pub(super) fn models(rows: &Value) -> Vec<Model> {
             } else {
                 format!("claude-{value}")
             };
-            if !seen.insert(id.clone()) {
+            if !seen.insert(id.clone())
+                || (!resolved.is_empty() && !seen_resolved.insert(resolved.to_owned()))
+            {
                 return None;
             }
             let name = picker_name(row, &id, resolved);
@@ -227,5 +230,17 @@ mod tests {
             ]
         );
         assert_eq!(models[3].id, "claude-opus-5-5");
+    }
+
+    #[test]
+    fn deduplicates_alias_and_concrete_rows_with_the_same_resolved_model() {
+        let models = models(&json!([
+            {"value":"fable[1m]","resolvedModel":"claude-fable-5-2","displayName":"Fable","description":"Fable 5.2 · Capable"},
+            {"value":"claude-fable-5-2[1m]","resolvedModel":"claude-fable-5-2","displayName":"Fable","description":"Fable 5.2 · Capable"}
+        ]));
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id, "fable");
+        assert_eq!(models[0].name, "Fable 5.2");
+        assert_eq!(models[0].alias_target.as_deref(), Some("claude-fable-5-2"));
     }
 }

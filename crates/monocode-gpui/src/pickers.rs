@@ -49,7 +49,15 @@ pub(crate) fn remember_model(kind: Kind, model: Option<String>, cx: &mut gpui::A
             provider: kind.id().into(),
             model,
         };
-        prefs.recent_models.retain(|old| old != &choice);
+        prefs.recent_models.retain(|old| {
+            if old.provider != choice.provider {
+                return true;
+            }
+            match (old.model.as_deref(), choice.model.as_deref()) {
+                (Some(a), Some(b)) => !catalog::same_cached_model(kind, a, b),
+                (a, b) => a != b,
+            }
+        });
         prefs.recent_models.insert(0, choice);
         prefs.recent_models.truncate(6);
     });
@@ -235,6 +243,95 @@ mod model_label_tests {
             assert_eq!(rows[1].id.as_deref(), Some("gpt-recent"));
             assert_eq!(rows[2].id.as_deref(), Some("gpt-saved"));
             assert_eq!(list.read(cx).current_index(cx), 2);
+        });
+    }
+
+    #[gpui::test]
+    fn picker_deduplicates_claude_alias_and_resolved_model_ids(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let prefs =
+                crate::settings::Preferences::from(monocode_core::prefs_schema::Preferences {
+                    recent_models: vec![
+                        crate::settings::ModelChoice {
+                            provider: "claude".into(),
+                            model: Some("claude-fable-5-2".into()),
+                        },
+                        crate::settings::ModelChoice {
+                            provider: "claude".into(),
+                            model: Some("opus".into()),
+                        },
+                        crate::settings::ModelChoice {
+                            provider: "claude".into(),
+                            model: Some("fable".into()),
+                        },
+                    ],
+                    ..Default::default()
+                });
+            cx.set_global(prefs);
+            let list = cx.new(|cx| {
+                let mut list = ModelList::new_for(
+                    Kind::Claude,
+                    Some("claude-fable-5-2".into()),
+                    "/work",
+                    Default::default(),
+                    cx,
+                );
+                list.catalogs = vec![(
+                    Kind::Claude,
+                    vec![
+                        Model {
+                            id: "opus".into(),
+                            name: "Opus 5.5".into(),
+                            alias_target: Some("claude-opus-5-5".into()),
+                            efforts: vec!["low".into(), "high".into()],
+                            default_effort: Some("high".into()),
+                            fast: true,
+                            thinking: false,
+                            default: false,
+                            tiers: Vec::new(),
+                            controls: Vec::new(),
+                        },
+                        Model {
+                            id: "fable".into(),
+                            name: "Fable 5.2".into(),
+                            alias_target: Some("claude-fable-5-2".into()),
+                            efforts: vec!["medium".into(), "high".into()],
+                            default_effort: Some("high".into()),
+                            fast: false,
+                            thinking: false,
+                            default: false,
+                            tiers: Vec::new(),
+                            controls: Vec::new(),
+                        },
+                        Model {
+                            id: "sonnet".into(),
+                            name: "Sonnet 5.5".into(),
+                            alias_target: Some("claude-sonnet-5-5".into()),
+                            efforts: Vec::new(),
+                            default_effort: None,
+                            fast: false,
+                            thinking: false,
+                            default: true,
+                            tiers: Vec::new(),
+                            controls: Vec::new(),
+                        },
+                    ],
+                )];
+                list
+            });
+            let list_ref = list.read(cx);
+            let rows = list_ref.entries(cx);
+            let names: Vec<&str> = rows.iter().map(|r| r.name.as_ref()).collect();
+            assert_eq!(names, ["Default", "Fable 5.2", "Opus 5.5", "Sonnet 5.5"]);
+            assert_eq!(rows[1].id.as_deref(), Some("fable"));
+            assert_eq!(list_ref.current_index(cx), 1);
+            assert!(list_ref.row_state(1, &rows[1], cx).current);
+            assert_eq!(
+                list_ref
+                    .catalog_model(Kind::Claude, Some("claude-fable-5-2"))
+                    .map(|m| m.name.as_str()),
+                Some("Fable 5.2")
+            );
         });
     }
 
@@ -666,26 +763,49 @@ impl ModelList {
     /// The live catalog entry behind a choice, once discovery has run.
     pub(crate) fn catalog_model(&self, kind: Kind, id: Option<&str>) -> Option<&Model> {
         let models = &self.catalogs.iter().find(|(k, _)| *k == kind)?.1;
-        match id {
-            Some(id) => models.iter().find(|m| m.id == id),
-            None => models.iter().find(|m| m.default).or(models.first()),
+        catalog::find_model(models, kind, id)
+    }
+    fn canonical_id(&self, kind: Kind, id: Option<&str>) -> Option<String> {
+        let id = id?;
+        Some(
+            self.catalog_model(kind, Some(id))
+                .map(|model| model.id.clone())
+                .unwrap_or_else(|| id.to_owned()),
+        )
+    }
+    fn same_choice(&self, kind: Kind, left: Option<&str>, right: Option<&str>) -> bool {
+        match (left, right) {
+            (None, None) => true,
+            (Some(a), Some(b)) => {
+                a == b
+                    || self.canonical_id(kind, Some(a)) == self.canonical_id(kind, Some(b))
+                    || catalog::same_cached_model(kind, a, b)
+            }
+            _ => false,
         }
     }
     fn favorite(&self, kind: Kind, id: Option<&str>, cx: &gpui::App) -> bool {
         crate::settings::Preferences::favorites_in(cx)
             .iter()
-            .any(|c| c.provider == kind.id() && c.model.as_deref() == id)
+            .any(|c| c.provider == kind.id() && self.same_choice(kind, c.model.as_deref(), id))
     }
     fn toggle_favorite(&mut self, kind: Kind, id: Option<String>, cx: &mut Context<Self>) {
+        let canonical = self.canonical_id(kind, id.as_deref());
+        let matching: Vec<_> = crate::settings::Preferences::favorites_in(cx)
+            .iter()
+            .filter(|c| {
+                c.provider == kind.id()
+                    && self.same_choice(kind, c.model.as_deref(), canonical.as_deref())
+            })
+            .cloned()
+            .collect();
         if crate::settings::Preferences::update(cx, |prefs| {
             let before = prefs.favorite_models.len();
-            prefs
-                .favorite_models
-                .retain(|c| !(c.provider == kind.id() && c.model == id));
+            prefs.favorite_models.retain(|c| !matching.contains(c));
             if prefs.favorite_models.len() == before {
                 prefs.favorite_models.push(crate::settings::ModelChoice {
                     provider: kind.id().into(),
-                    model: id,
+                    model: canonical,
                 });
             }
         }) {
@@ -823,26 +943,33 @@ impl ModelList {
     fn entries(&self, cx: &gpui::App) -> Vec<ModelEntry> {
         let ModelTab::Harness(kind) = self.tab else {
             let query = self.query(cx);
-            return crate::settings::Preferences::favorites_in(cx)
-                .iter()
-                .filter_map(|choice| {
-                    let kind = Kind::parse(&choice.provider)?;
-                    if kind != self.provider && self.hidden.iter().any(|id| id == kind.id()) {
-                        return None;
-                    }
-                    let name = self.saved_model_name(kind, choice.model.as_deref());
-                    let name: SharedString = format!("{} · {}", kind.label(), name).into();
-                    if !query.is_empty() && !name.to_lowercase().contains(&query) {
-                        return None;
-                    }
-                    Some(ModelEntry {
-                        kind,
-                        id: choice.model.clone(),
-                        name,
-                        enabled: self.enabled(kind),
-                    })
-                })
-                .collect();
+            let mut entries: Vec<ModelEntry> = Vec::new();
+            for choice in crate::settings::Preferences::favorites_in(cx) {
+                let Some(kind) = Kind::parse(&choice.provider) else {
+                    continue;
+                };
+                if kind != self.provider && self.hidden.iter().any(|id| id == kind.id()) {
+                    continue;
+                }
+                let id = self.canonical_id(kind, choice.model.as_deref());
+                if entries.iter().any(|e| {
+                    e.kind == kind && self.same_choice(kind, e.id.as_deref(), id.as_deref())
+                }) {
+                    continue;
+                }
+                let name = self.saved_model_name(kind, id.as_deref());
+                let name: SharedString = format!("{} · {}", kind.label(), name).into();
+                if !query.is_empty() && !name.to_lowercase().contains(&query) {
+                    continue;
+                }
+                entries.push(ModelEntry {
+                    kind,
+                    id,
+                    name,
+                    enabled: self.enabled(kind),
+                });
+            }
+            return entries;
         };
         let enabled = self.enabled(kind);
         let mut entries = vec![ModelEntry {
@@ -852,16 +979,19 @@ impl ModelList {
             enabled,
         }];
         for choice in crate::settings::Preferences::recents_in(cx) {
-            if choice.provider == kind.id()
-                && choice.model.is_some()
-                && !entries.iter().any(|entry| entry.id == choice.model)
-            {
-                entries.push(ModelEntry {
-                    kind,
-                    id: choice.model.clone(),
-                    name: self.saved_model_name(kind, choice.model.as_deref()),
-                    enabled,
-                });
+            if choice.provider == kind.id() && choice.model.is_some() {
+                let id = self.canonical_id(kind, choice.model.as_deref());
+                if !entries
+                    .iter()
+                    .any(|entry| self.same_choice(kind, entry.id.as_deref(), id.as_deref()))
+                {
+                    entries.push(ModelEntry {
+                        kind,
+                        name: self.saved_model_name(kind, id.as_deref()),
+                        id,
+                        enabled,
+                    });
+                }
             }
         }
         if let Some((_, catalog)) = self.catalogs.iter().find(|(k, _)| *k == kind) {
@@ -869,9 +999,9 @@ impl ModelList {
                 .iter()
                 .filter(|model| {
                     model.id != "default"
-                        && !entries
-                            .iter()
-                            .any(|entry| entry.id.as_deref() == Some(model.id.as_str()))
+                        && !entries.iter().any(|entry| {
+                            self.same_choice(kind, entry.id.as_deref(), Some(model.id.as_str()))
+                        })
                 })
                 .map(|model| ModelEntry {
                     kind,
@@ -885,7 +1015,11 @@ impl ModelList {
             // Stable CLI aliases remain usable while discovery is loading.
             let additional: Vec<_> = ["sonnet", "opus", "haiku"]
                 .into_iter()
-                .filter(|id| !entries.iter().any(|entry| entry.id.as_deref() == Some(*id)))
+                .filter(|id| {
+                    !entries
+                        .iter()
+                        .any(|entry| self.same_choice(kind, entry.id.as_deref(), Some(*id)))
+                })
                 .map(|id| ModelEntry {
                     kind,
                     id: Some(id.into()),
@@ -898,14 +1032,19 @@ impl ModelList {
         // An override from the environment that the catalog doesn't name.
         if kind == self.provider
             && let Some(id) = &self.current
-            && !entries.iter().any(|e| e.id.as_ref() == Some(id))
         {
-            entries.push(ModelEntry {
-                kind,
-                id: Some(id.clone()),
-                name: model_name(kind, Some(id)),
-                enabled,
-            });
+            let id = self.canonical_id(kind, Some(id));
+            if !entries
+                .iter()
+                .any(|e| self.same_choice(kind, e.id.as_deref(), id.as_deref()))
+            {
+                entries.push(ModelEntry {
+                    kind,
+                    name: self.saved_model_name(kind, id.as_deref()),
+                    id,
+                    enabled,
+                });
+            }
         }
         let query = self.query(cx);
         entries
@@ -928,17 +1067,17 @@ impl ModelList {
                     .is_some_and(|providers| providers.contains(&kind)))
     }
     fn saved_model_name(&self, kind: Kind, id: Option<&str>) -> SharedString {
-        self.catalogs
-            .iter()
-            .find(|(provider, _)| *provider == kind)
-            .and_then(|(_, models)| models.iter().find(|model| Some(model.id.as_str()) == id))
+        id.and_then(|id| self.catalog_model(kind, Some(id)))
             .map(|model| model_display_name(kind, &model.id, &model.name))
-            .unwrap_or_else(|| model_name(kind, id))
+            .unwrap_or_else(|| cached_model_name(kind, id))
     }
     fn current_index(&self, cx: &gpui::App) -> usize {
         self.entries(cx)
             .iter()
-            .position(|entry| entry.kind == self.provider && entry.id == self.current)
+            .position(|entry| {
+                entry.kind == self.provider
+                    && self.same_choice(entry.kind, entry.id.as_deref(), self.current.as_deref())
+            })
             .unwrap_or(0)
     }
     fn persist_tab(&mut self, cx: &mut gpui::App) {
@@ -1003,7 +1142,8 @@ impl ModelList {
     fn row_state(&self, ix: usize, entry: &ModelEntry, cx: &gpui::App) -> RowState {
         RowState {
             highlighted: self.highlighted == ix,
-            current: entry.kind == self.provider && entry.id == self.current,
+            current: entry.kind == self.provider
+                && self.same_choice(entry.kind, entry.id.as_deref(), self.current.as_deref()),
             starred: self.favorite(entry.kind, entry.id.as_deref(), cx),
             favorite_target: (entry.kind, entry.id.clone()),
         }

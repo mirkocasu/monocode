@@ -417,13 +417,10 @@ impl Conversation {
     pub(crate) fn preview(&self, done: bool) -> AnyElement {
         let kind = Kind::from_id(&self.summary.provider);
         let model = self.composer.preview_model();
-        let name = self
-            .accounts
-            .catalog()
-            .iter()
-            .find(|entry| Some(entry.id.as_str()) == model)
+        let name = model
+            .and_then(|id| self.accounts.find_model(kind, Some(id)))
             .map(|entry| model_display_name(kind, &entry.id, &entry.name))
-            .unwrap_or_else(|| model_name(kind, model));
+            .unwrap_or_else(|| cached_model_name(kind, model));
         let cwd = self.execution_cwd();
         let directory = monocode_core::util::paths::tilde(cwd);
         let linked = self.settings.worktree_cwd.is_some() || self.git.is_linked();
@@ -1675,7 +1672,10 @@ impl Conversation {
         .detach();
     }
     fn model_info(&self) -> Option<&Model> {
-        self.accounts.find_model(self.composer.active_model())
+        self.accounts.find_model(
+            Kind::from_id(&self.summary.provider),
+            self.composer.active_model(),
+        )
     }
     /// A new tab shows the model and access it was created with from its
     /// first frame instead of flipping when the stored settings load.
@@ -2407,24 +2407,38 @@ impl Conversation {
         let provider = Kind::from_id(&self.summary.provider);
         let current = (provider, self.composer.model_cloned());
         let hidden = crate::settings::Preferences::hidden_for_cwd_in(&self.summary.cwd, cx);
-        let mut choices: Vec<(Kind, Option<String>)> = crate::settings::Preferences::recents_in(cx)
-            .iter()
-            .filter_map(|choice| {
-                let kind = Kind::parse(&choice.provider)?;
-                choice.model.as_ref()?;
-                (kind == provider || !hidden.iter().any(|id| id == kind.id()))
-                    .then(|| (kind, choice.model.clone()))
-            })
-            .collect();
-        choices.dedup();
-        if !choices.contains(&current) {
+        let same = |a: &(Kind, Option<String>), b: &(Kind, Option<String>)| -> bool {
+            a.0 == b.0
+                && match (a.1.as_deref(), b.1.as_deref()) {
+                    (Some(left), Some(right)) => {
+                        monocode_core::catalog::same_cached_model(a.0, left, right)
+                    }
+                    (left, right) => left == right,
+                }
+        };
+        let mut choices: Vec<(Kind, Option<String>)> = Vec::new();
+        for choice in crate::settings::Preferences::recents_in(cx) {
+            let Some(kind) = Kind::parse(&choice.provider) else {
+                continue;
+            };
+            if choice.model.is_none()
+                || (kind != provider && hidden.iter().any(|id| id == kind.id()))
+            {
+                continue;
+            }
+            let entry = (kind, choice.model.clone());
+            if !choices.iter().any(|existing| same(existing, &entry)) {
+                choices.push(entry);
+            }
+        }
+        if !choices.iter().any(|existing| same(existing, &current)) {
             choices.push(current.clone());
         }
         choices.truncate(6);
         choices
             .into_iter()
             .map(|(kind, model)| {
-                let selected = (kind, model.clone()) == current;
+                let selected = same(&(kind, model.clone()), &current);
                 let name = if selected {
                     self.model_label()
                 } else {
