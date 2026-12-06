@@ -166,13 +166,14 @@ impl SettingsView {
         self.select.open = None;
         cx.notify();
     }
-    fn inspect_cli(&mut self, kind: Kind, save: bool, cx: &mut Context<Self>) {
+    pub(super) fn inspect_cli(&mut self, kind: Kind, save: bool, cx: &mut Context<Self>) {
         let Some(editor) = &mut self.management.editor else {
             return;
         };
         let draft = editor.name.read(cx).text().trim().to_owned();
         editor.set_busy(true, cx);
         editor.error = None;
+        self.management.generation += 1;
         let generation = self.management.generation;
         let work = cx
             .background_executor()
@@ -197,7 +198,10 @@ impl SettingsView {
                                         p.binary_paths.insert(kind.id().into(), value);
                                     }
                                 });
+                                monocode_core::cli::configure(&this.prefs.binary_paths);
+                                monocode_core::catalog::invalidate_all(kind);
                                 this.management.editor = None;
+                                this.refresh(cx);
                             }
                         }
                         Err(e) => editor.error = Some(e),

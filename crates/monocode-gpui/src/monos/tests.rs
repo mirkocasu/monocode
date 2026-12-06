@@ -5724,3 +5724,164 @@ fn the_sidebar_lists_monos_that_do_not_work_on_the_open_project(cx: &mut TestApp
         "an existing Mono stays listed whichever project is open"
     );
 }
+
+#[gpui::test]
+fn mono_document_open_in_workspace_opens_full_width_tab_and_preserves_mono(
+    cx: &mut TestAppContext,
+) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let s = setup(cx);
+    let body = "# Launch Plan\n\nDetailed architecture notes for full-width reading.\n";
+    let (chat, allowed_roots) = s
+        .window
+        .update(cx, |_, _, cx| {
+            let chat = s.manager.read(cx).chat().unwrap();
+            let allowed_roots = s
+                .manager
+                .read(cx)
+                .roster
+                .get(&s.id)
+                .unwrap()
+                .allowed_link_roots(&s.root);
+            s.manager.update(cx, |m, cx| {
+                let doc = mono::Document {
+                    id: "plan-doc".into(),
+                    kind: "markdown".into(),
+                    title: "Launch Plan".into(),
+                    summary: "Plan".into(),
+                    body: body.into(),
+                    created_at: 1,
+                    updated_at: 1,
+                };
+                m.roster.get_mut(&s.id).unwrap().documents.push(doc.clone());
+                m.surfaces.docs.work.documents.insert(doc.id.clone(), doc);
+                m.surfaces.overview.route = Some(Route::Document("plan-doc".into()));
+                m.surfaces.editor.section = None;
+                cx.notify();
+            });
+            (chat, allowed_roots)
+        })
+        .unwrap();
+
+    let visual = &mut gpui::VisualTestContext::from_window(s.window.into(), cx);
+    visual.run_until_parked();
+    visual.refresh().unwrap();
+
+    let button = visual
+        .debug_bounds("mono-open-document")
+        .expect("document header offers Open in workspace");
+    visual.simulate_click(button.center(), Default::default());
+    visual.run_until_parked();
+    visual.refresh().unwrap();
+
+    assert!(
+        visual.debug_bounds("review-tab-strip").is_some(),
+        "document opened as a standalone full-width file tab"
+    );
+    s.window
+        .update(visual, |shell, w, cx| {
+            assert!(
+                !s.manager.read(cx).has_active(),
+                "Mono overlay closes so the workspace tab is visible"
+            );
+            assert_eq!(
+                s.manager.read(cx).roster.chats.get(&s.id).cloned(),
+                Some(chat),
+                "the live Mono conversation is preserved"
+            );
+            let (opened_path, _) = shell
+                .active_file_for_test(cx)
+                .expect("the materialized document is open in the file editor");
+            assert!(
+                opened_path.ends_with(".md"),
+                "markdown document opens as .md: {opened_path}"
+            );
+            assert!(
+                monocode_core::files::path_within_roots(
+                    std::path::Path::new(&opened_path),
+                    &allowed_roots
+                )
+                .is_some(),
+                "opened path must stay strictly inside allowed link roots (#1141)"
+            );
+            assert_eq!(std::fs::read_to_string(&opened_path).unwrap(), body);
+            let (chat_hidden, focused) = shell
+                .active_file_pane_status_for_test(w, cx)
+                .expect("standalone file pane is active");
+            assert!(chat_hidden, "document opens full-width (chat_hidden)");
+            assert!(focused, "focus moves into the full-width document viewer");
+        })
+        .unwrap();
+}
+
+#[test]
+fn mono_document_materialization_blocks_traversal_and_symlink_escapes() {
+    let dir = ScratchDir::new("mono-doc-security");
+    let mono_dir = dir.join("mono-1");
+    let outside = dir.join("outside");
+    std::fs::create_dir_all(&mono_dir).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+
+    let tricky = mono::Document {
+        id: "../../etc/passwd".into(),
+        kind: "markdown".into(),
+        title: "../../Secret / Plan".into(),
+        summary: String::new(),
+        body: "safe body".into(),
+        created_at: 1,
+        updated_at: 1,
+    };
+    let name = document_workspace_filename(&tricky);
+    assert!(!name.contains('/') && !name.contains('\\') && !name.contains(".."));
+    assert!(name.ends_with(".md"));
+
+    let html = mono::Document {
+        id: "report".into(),
+        kind: "html".into(),
+        title: "Report".into(),
+        summary: String::new(),
+        body: "<h1>Hi</h1>".into(),
+        created_at: 1,
+        updated_at: 1,
+    };
+    assert!(document_workspace_filename(&html).ends_with(".html"));
+
+    let allowed = vec![mono_dir.clone()];
+    let written = materialize_mono_document(&mono_dir, &allowed, &tricky).unwrap();
+    assert!(monocode_core::files::path_within_roots(&written, &allowed).is_some());
+    assert_eq!(std::fs::read_to_string(&written).unwrap(), "safe body");
+
+    #[cfg(unix)]
+    {
+        let escaped_mono = dir.join("mono-escape");
+        std::fs::create_dir_all(&escaped_mono).unwrap();
+        std::os::unix::fs::symlink(&outside, escaped_mono.join("documents")).unwrap();
+        let allowed_escape = vec![escaped_mono.clone()];
+        let err = materialize_mono_document(&escaped_mono, &allowed_escape, &tricky).unwrap_err();
+        assert!(
+            err.to_lowercase().contains("symlink"),
+            "symlinked documents dir must be refused: {err}"
+        );
+        assert!(
+            std::fs::read_dir(&outside).unwrap().next().is_none(),
+            "nothing may be written outside allowed roots"
+        );
+    }
+}
+
+#[gpui::test]
+fn menu_bar_status_quit_uses_app_shutdown_hook(cx: &mut TestAppContext) {
+    // Menu bar Quit must route through crate::quit (defer_quit + shutdown_all),
+    // never bypassing it with raw cx.quit() (#1194).
+    assert!(std::ptr::fn_addr_eq(
+        Monos::status_menu_quit_hook(),
+        crate::quit as fn(&mut App)
+    ));
+    let s = setup(cx);
+    // Selecting a Mono from the status action opens its floating panel cleanly.
+    cx.update(|cx| {
+        s.manager.update(cx, |m, cx| m.run_status_action(&s.id, cx));
+    });
+    cx.run_until_parked();
+    assert_eq!(cx.update(|cx| s.manager.read(cx).floating.windows.len()), 1);
+}

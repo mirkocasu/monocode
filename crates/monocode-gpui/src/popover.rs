@@ -394,6 +394,16 @@ impl RenderOnce for Popover {
     }
 }
 impl Popover {
+    fn surface_tint(&self) -> Hsla {
+        if self.modal_classic.is_some() {
+            let mut fill = crate::theme::pane_fill();
+            fill.a = 0.55;
+            fill
+        } else {
+            crate::ui::glass_tint()
+        }
+    }
+
     fn render_at(self, enter: f32, viewport: gpui::Size<Pixels>) -> impl IntoElement {
         let (viewport_width, viewport_height) = (viewport.width, viewport.height);
         let radius = if self.modal_classic.is_some() {
@@ -406,13 +416,7 @@ impl Popover {
         } else {
             0.1
         };
-        let tint = if self.modal_classic.is_some() {
-            let mut fill = crate::theme::pane_fill();
-            fill.a = 0.55;
-            fill
-        } else {
-            crate::ui::glass_tint()
-        };
+        let tint = self.surface_tint();
         let viewport = f32::from(viewport_height) - self.options.padding * 2.;
         let max_height = self
             .options
@@ -2313,5 +2317,38 @@ mod tests {
             &with(|o| o.side = Side::Right),
         );
         assert_eq!((low.top, low.max_height), (Some(292.), 300.));
+    }
+
+    #[test]
+    fn standard_popovers_use_dark_glass_scrim_while_classic_modals_keep_their_tint() {
+        crate::theme::configure_project(
+            &crate::theme::ThemeInput {
+                theme: crate::theme::ThemeMode::Dark,
+                workspace_theme: "monocode",
+                accent_color: None,
+                hue: 0,
+                saturation: 0,
+                dark_lightness: 8,
+                sidebar_opacity: 85,
+                body_glass: true,
+                diff_palette: crate::theme::DiffPalette::Default,
+            },
+            None,
+            false,
+            false,
+        );
+        let standard = popover("model-picker", Anchor::Center);
+        let classic_modal = popover("classic-modal", Anchor::Center).modal_surface(true);
+        let standard_tint = standard.surface_tint();
+        let modal_tint = classic_modal.surface_tint();
+        assert_eq!(standard_tint, crate::ui::glass_tint());
+        assert!(
+            standard_tint.a >= 0.70,
+            "standard popovers in dark mode carry the calibrated scrim"
+        );
+        assert_eq!(
+            modal_tint.a, 0.55,
+            "classic modals preserve their 0.55 tint"
+        );
     }
 }

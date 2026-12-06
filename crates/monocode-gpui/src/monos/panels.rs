@@ -1699,6 +1699,7 @@ impl Monos {
                     .expect("a document reader always builds")
                     .into_any_element()
                 };
+                let document_for_open = document.clone();
                 div()
                     .size_full()
                     .flex()
@@ -1706,14 +1707,38 @@ impl Monos {
                     .child(self.page_header(&document.title, cx).when(
                         document.kind != "visual",
                         |header| {
-                            header.child(
-                                icon_button("mono-document-copy", "Copy document", "response-copy")
-                                    .on_click(move |_, _, cx| {
-                                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                                            document.body.clone(),
-                                        ))
-                                    }),
-                            )
+                            header
+                                .child(
+                                    icon_button(
+                                        "mono-open-document",
+                                        "Open in workspace",
+                                        "external-link",
+                                    )
+                                    .debug_selector(|| "mono-open-document".into())
+                                    .on_click(cx.listener(
+                                        move |this, _, window, cx| {
+                                            this.open_document_in_workspace(
+                                                document_for_open.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    icon_button(
+                                        "mono-document-copy",
+                                        "Copy document",
+                                        "response-copy",
+                                    )
+                                    .on_click(
+                                        move |_, _, cx| {
+                                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                                document.body.clone(),
+                                            ))
+                                        },
+                                    ),
+                                )
                         },
                     ))
                     .child(div().flex_1().min_h_0().child(view))
