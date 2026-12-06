@@ -23,10 +23,12 @@ impl Client {
             password,
             agent: ureq::AgentBuilder::new()
                 .timeout_connect(Duration::from_secs(15))
+                .max_idle_connections(0)
                 .build(),
             stream_agent: ureq::AgentBuilder::new()
                 .timeout_connect(Duration::from_secs(15))
                 .timeout_read(deadlines::OPENCODE_STREAM_POLL)
+                .max_idle_connections(0)
                 .build(),
         }
     }
@@ -39,6 +41,7 @@ impl Client {
     }
     fn wire(&self, method: &str, path: &str) -> ureq::Request {
         self.wire_on(&self.agent, method, path)
+            .set("Connection", "close")
     }
     fn wire_on(&self, agent: &ureq::Agent, method: &str, path: &str) -> ureq::Request {
         let mut request = agent.request(
@@ -67,6 +70,19 @@ impl Client {
         body: Option<Value>,
         timeout: Duration,
     ) -> Result<Value, String> {
+        let mut value = self.request_raw(method, path, body, timeout)?;
+        if value.get("data").is_some() {
+            value = value["data"].take();
+        }
+        Ok(value)
+    }
+    fn request_raw(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+        timeout: Duration,
+    ) -> Result<Value, String> {
         let wire = self.wire(method, path).timeout(timeout);
         let response = if let Some(body) = body {
             wire.set("Content-Type", "application/json")
@@ -86,12 +102,7 @@ impl Client {
         if text.trim().is_empty() {
             return Ok(Value::Null);
         }
-        let mut value: Value = serde_json::from_str(&text)
-            .map_err(|e| format!("OpenCode returned invalid JSON: {e}"))?;
-        if value.get("data").is_some() {
-            value = value["data"].take();
-        }
-        Ok(value)
+        serde_json::from_str(&text).map_err(|e| format!("OpenCode returned invalid JSON: {e}"))
     }
     pub fn events(&self, send: mpsc::Sender<Wire>, stop: Arc<AtomicBool>) {
         let client = self.clone();
@@ -293,13 +304,70 @@ impl Client {
         }
         Ok(())
     }
+    pub fn messages(&self, session: &str) -> Result<Vec<Value>, String> {
+        let base = self.path(&format!("/session/{}/message", encode(session)));
+        if !self.v2 {
+            let messages = self.request("GET", &base, None)?;
+            return Ok(messages.as_array().cloned().unwrap_or_default());
+        }
+        let mut all = Vec::new();
+        let mut cursors = std::collections::HashSet::new();
+        let mut cursor: Option<String> = None;
+        let mut parent_id: Option<String> = None;
+        loop {
+            let path = match &cursor {
+                Some(next) => format!("{base}?cursor={}&limit=200", encode(next)),
+                None => format!("{base}?order=asc&limit=200"),
+            };
+            let page = self.request_raw("GET", &path, None, Duration::from_secs(30))?;
+            let Some(rows) = page["data"].as_array() else {
+                return Err("OpenCode returned an invalid message page".into());
+            };
+            for row in rows {
+                let mut row = row.clone();
+                let is_wrapped = row.get("info").is_some();
+                let role = {
+                    let info = row.get("info").unwrap_or(&row);
+                    info["role"]
+                        .as_str()
+                        .or_else(|| info["type"].as_str())
+                        .map(str::to_owned)
+                };
+                if role.as_deref() == Some("user") {
+                    let info = row.get("info").unwrap_or(&row);
+                    parent_id = info["id"].as_str().map(str::to_owned);
+                } else if role.as_deref() == Some("assistant") {
+                    if let Some(parent) = &parent_id {
+                        let info = if is_wrapped { &mut row["info"] } else { &mut row };
+                        if info["parentID"].as_str().is_none() {
+                            info["parentID"] = parent.clone().into();
+                        }
+                    }
+                }
+                all.push(row);
+            }
+            let next = if rows.is_empty() {
+                None
+            } else {
+                page["cursor"]["next"]
+                    .as_str()
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_owned)
+            };
+            match next {
+                Some(next) => {
+                    if !cursors.insert(next.clone()) {
+                        return Err("OpenCode repeated a message pagination cursor".into());
+                    }
+                    cursor = Some(next);
+                }
+                None => break,
+            }
+        }
+        Ok(all)
+    }
     pub fn repair_unsupported_file_turn(&self, session: &str) -> Result<(), String> {
-        let messages = self.request(
-            "GET",
-            &self.path(&format!("/session/{}/message", encode(session))),
-            None,
-        )?;
-        let rows: Vec<_> = messages.as_array().into_iter().flatten().collect();
+        let rows = self.messages(session)?;
         let media = regex::Regex::new(r#"(?i)file part media type\s+([^\s'\"`]+)"#).unwrap();
         let mut failures = Vec::new();
         for row in &rows {
@@ -329,9 +397,7 @@ impl Client {
                 .is_some_and(|row| {
                     row["parts"].as_array().into_iter().flatten().any(|part| {
                         part["type"] == "file"
-                            && part["mime"]
-                                .as_str()
-                                .is_some_and(|value| value.to_lowercase() == mime)
+                            && part_mime(part).is_some_and(|value| value == mime)
                     })
                 });
             if !rejected {
@@ -392,10 +458,8 @@ impl Client {
         session: &str,
         steer: bool,
         compact: bool,
-    ) -> Result<Option<String>, String> {
-        let model = request.model.as_deref().ok_or("OpenCode models use provider/model ids. Wait for the catalog to load, then pick a model.")?;
-        let (provider, model) = model.split_once('/').filter(|(p,m)| !p.is_empty() && !m.is_empty())
-            .ok_or("OpenCode models use provider/model ids. Wait for the catalog to load, then pick a model.")?;
+    ) -> Result<Option<String>, PromptError> {
+        let (provider, model) = parse_model(request).map_err(PromptError::pre_submission)?;
         let base = format!("/session/{}", encode(session));
         let variant = request.settings.model_settings.get("variant");
         if self.v2 {
@@ -407,7 +471,8 @@ impl Client {
                 "POST",
                 &self.path(&format!("{base}/model")),
                 Some(json!({"model":selected})),
-            )?;
+            )
+            .map_err(PromptError::pre_submission)?;
         }
         if compact {
             let result = if self.v2 {
@@ -415,15 +480,16 @@ impl Client {
                     "POST",
                     &self.path(&format!("{base}/compact")),
                     Some(json!({"delivery":"queue"})),
-                )?
+                )
             } else {
                 self.request_timeout(
                     "POST",
                     &format!("{base}/summarize"),
                     Some(json!({"providerID":provider,"modelID":model})),
                     Duration::from_secs(30 * 60),
-                )?
-            };
+                )
+            }
+            .map_err(PromptError::post_submission)?;
             return Ok(result["id"].as_str().map(str::to_owned));
         }
         let agent = if access::planning(&request.settings) {
@@ -437,13 +503,14 @@ impl Client {
                 .filter(|agent| *agent != "plan")
                 .unwrap_or("build")
         };
-        let parts = parts(request)?;
+        let parts = parts(request).map_err(PromptError::pre_submission)?;
         let result = if self.v2 {
             self.request(
                 "POST",
                 &self.path(&format!("{base}/agent")),
                 Some(json!({"agent":agent})),
-            )?;
+            )
+            .map_err(PromptError::pre_submission)?;
             let files: Vec<_> = parts
                 .iter()
                 .filter(|part| part["type"] == "file")
@@ -460,13 +527,15 @@ impl Client {
                 Some(
                     json!({"text":text,"files":files,"delivery":if steer {"steer"} else {"queue"}}),
                 ),
-            )?
+            )
+            .map_err(PromptError::post_submission)?
         } else {
             let mut body = json!({"model":{"providerID":provider,"modelID":model},"agent":agent,"parts":parts});
             if let Some(variant) = variant {
                 body["variant"] = variant.clone().into();
             }
-            self.request("POST", &format!("{base}/prompt_async"), Some(body))?
+            self.request("POST", &format!("{base}/prompt_async"), Some(body))
+                .map_err(PromptError::post_submission)?
         };
         Ok(result["id"].as_str().map(str::to_owned))
     }
@@ -501,6 +570,43 @@ impl Client {
         };
         self.request("POST", &path, Some(body)).map(|_| ())
     }
+}
+pub(super) struct PromptError {
+    pub message: String,
+    pub pre_submission: bool,
+}
+impl PromptError {
+    fn pre_submission(message: String) -> Self {
+        Self {
+            message,
+            pre_submission: true,
+        }
+    }
+    fn post_submission(message: String) -> Self {
+        Self {
+            message,
+            pre_submission: false,
+        }
+    }
+}
+pub(super) fn parse_model(request: &Request) -> Result<(&str, &str), String> {
+    const INVALID: &str =
+        "OpenCode models use provider/model ids. Wait for the catalog to load, then pick a model.";
+    let model = request.model.as_deref().ok_or(INVALID)?;
+    model
+        .split_once('/')
+        .filter(|(provider, id)| !provider.is_empty() && !id.is_empty())
+        .ok_or_else(|| INVALID.into())
+}
+fn part_mime(part: &Value) -> Option<String> {
+    if let Some(mime) = part["mime"].as_str().filter(|value| !value.is_empty()) {
+        return Some(mime.to_lowercase());
+    }
+    let uri = part["uri"].as_str().or_else(|| part["url"].as_str())?;
+    let rest = uri.strip_prefix("data:")?;
+    let meta = rest.split_once(',')?.0;
+    let mime = meta.split(';').next()?.trim();
+    (!mime.is_empty()).then(|| mime.to_lowercase())
 }
 pub(super) fn encode(value: &str) -> String {
     url::form_urlencoded::byte_serialize(value.as_bytes())
@@ -800,5 +906,119 @@ mod tests {
         late.push(0);
         assert!(looks_like_text(&write("late", &late)));
         assert!(!looks_like_text(&temp.path().join("missing")));
+    }
+
+    #[test]
+    fn stale_keep_alive_socket_does_not_fail_subsequent_post_request() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (headers_tx, headers_rx) = mpsc::channel();
+        thread::spawn(move || {
+            for index in 0..2 {
+                let (mut socket, _) = listener.accept().unwrap();
+                let head = read_head(&mut socket);
+                let length = head
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length: "))
+                    .and_then(|length| length.trim().parse().ok())
+                    .unwrap_or(0);
+                let mut body = vec![0; length];
+                let _ = socket.read_exact(&mut body);
+                headers_tx.send(head).unwrap();
+                let text = format!(r#"{{"ok":{index}}}"#);
+                // Advertise HTTP/1.1 without Connection: close, then drop the
+                // socket immediately like an idle-expired OpenCode v2 server.
+                let _ = write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{text}",
+                    text.len()
+                );
+                let _ = socket.flush();
+                drop(socket);
+            }
+        });
+        let client = Client::new(url, "/work".into(), true, None);
+        assert_eq!(
+            client
+                .request("POST", "/api/session/s1/model", Some(json!({})))
+                .unwrap()["ok"],
+            0
+        );
+        assert_eq!(
+            client
+                .request("POST", "/api/session/s1/prompt", Some(json!({})))
+                .unwrap()["ok"],
+            1
+        );
+        for _ in 0..2 {
+            let head = headers_rx.recv().unwrap();
+            assert!(
+                head.contains("connection: close"),
+                "expected Connection: close header: {head}"
+            );
+        }
+    }
+
+    #[test]
+    fn v2_messages_paginate_synthesize_parent_id_and_repair_data_uri_files() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (reverted_tx, reverted_rx) = mpsc::channel();
+        thread::spawn(move || {
+            for socket in listener.incoming().flatten() {
+                let reverted_tx = reverted_tx.clone();
+                thread::spawn(move || {
+                    let mut socket = socket;
+                    let head = read_head(&mut socket);
+                    let mut words = head.split_whitespace();
+                    let (method, path) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
+                    let length = head
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length: "))
+                        .and_then(|length| length.trim().parse().ok())
+                        .unwrap_or(0);
+                    let mut body = vec![0; length];
+                    let _ = socket.read_exact(&mut body);
+                    let (status, text) = match (method, path) {
+                        ("get", p) if p.contains("cursor=page2") => (
+                            200,
+                            r#"{"data":[{"id":"a1","type":"assistant","time":{"created":2},"error":{"message":"Functionality not supported: file part media type application/pdf"}}]}"#,
+                        ),
+                        ("get", p) if p.contains("/api/session/ses/message") && p.contains("order=asc") => (
+                            200,
+                            r#"{"data":[{"id":"u1","type":"user","time":{"created":1},"parts":[{"type":"file","uri":"data:application/pdf;base64,JVBERi0="}]}],"cursor":{"next":"page2"}}"#,
+                        ),
+                        ("post", p) if p.starts_with("/api/session/ses/revert/stage") => {
+                            let _ = reverted_tx.send(String::from_utf8_lossy(&body).into_owned());
+                            (200, "{}")
+                        }
+                        ("post", p) if p.starts_with("/api/session/ses/revert/commit") => (200, "{}"),
+                        _ => (404, "not found"),
+                    };
+                    let _ = write!(
+                        socket,
+                        "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                        text.len()
+                    );
+                });
+            }
+        });
+        let client = Client::new(url, "/work".into(), true, None);
+        let rows = client.messages("ses").unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1]["parentID"], "u1");
+        client.repair_unsupported_file_turn("ses").unwrap();
+        let staged: Value =
+            serde_json::from_str(&reverted_rx.recv_timeout(Duration::from_secs(5)).unwrap())
+                .unwrap();
+        assert_eq!(staged["messageID"], "u1");
+    }
+
+    #[test]
+    fn v2_messages_reject_repeated_pagination_cursor() {
+        let url = serve(|_, _| (200, r#"{"data":[{"id":"u1","type":"user"}],"cursor":{"next":"same"}}"#));
+        let client = Client::new(url, "/work".into(), true, None);
+        let error = client.messages("ses").unwrap_err();
+        assert!(error.contains("repeated"), "{error}");
     }
 }
