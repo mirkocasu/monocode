@@ -1,6 +1,8 @@
 //! Skill discovery. No UI or transport dependencies.
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
@@ -9,6 +11,7 @@ use crate::util::env::{expand_home, home};
 
 const MAX_SKILLS: usize = 5_000;
 const MAX_FRONTMATTER_BYTES: usize = 16 * 1024;
+const CODEX_PLUGIN_CACHE_TTL: Duration = Duration::from_secs(60);
 
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -88,16 +91,250 @@ pub fn list_skills(
     cwd: String,
     disabled_paths: Option<Vec<String>>,
 ) -> Result<Vec<DiscoveredSkill>, String> {
+    let project = expand_home(&cwd);
     let home = home();
     let codex_home = std::env::var_os("CODEX_HOME")
         .map(PathBuf::from)
         .or_else(|| home.as_ref().map(|home| home.join(".codex")));
-    Ok(list_skills_from(
-        &expand_home(&cwd),
+    let mut skills = list_skills_from(
+        &project,
         home.as_deref(),
         codex_home.as_deref(),
         disabled_paths.as_deref(),
-    ))
+    );
+    let cached = cached_codex_plugin_skills(&project);
+    if !cached.is_empty() {
+        merge_extra_skills(&mut skills, cached, disabled_paths.as_deref());
+    }
+    Ok(skills)
+}
+
+/// Lists filesystem skills plus enabled Codex plugin skills discovered from
+/// `codex app-server`'s `skills/list` (cached per project). Callers on
+/// background threads (picker / Settings) use this so `list_skills` itself
+/// stays instant for synchronous composer expansion.
+pub fn list_skills_with_codex_plugins(
+    cwd: String,
+    disabled_paths: Option<Vec<String>>,
+) -> Result<Vec<DiscoveredSkill>, String> {
+    let project = expand_home(&cwd);
+    let home = home();
+    let codex_home = std::env::var_os("CODEX_HOME")
+        .map(PathBuf::from)
+        .or_else(|| home.as_ref().map(|home| home.join(".codex")));
+    let mut skills = list_skills_from(
+        &project,
+        home.as_deref(),
+        codex_home.as_deref(),
+        disabled_paths.as_deref(),
+    );
+    let plugins = discover_codex_plugin_skills(&project);
+    if !plugins.is_empty() {
+        merge_extra_skills(&mut skills, plugins, disabled_paths.as_deref());
+    }
+    Ok(skills)
+}
+
+fn codex_plugin_cache() -> &'static Mutex<HashMap<PathBuf, (Instant, Vec<DiscoveredSkill>)>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, (Instant, Vec<DiscoveredSkill>)>>> =
+        OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+fn codex_plugin_cache_key(project: &Path) -> PathBuf {
+    std::fs::canonicalize(project).unwrap_or_else(|_| project.to_path_buf())
+}
+
+fn cached_codex_plugin_skills(project: &Path) -> Vec<DiscoveredSkill> {
+    let key = codex_plugin_cache_key(project);
+    codex_plugin_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .map(|(_, skills)| skills.clone())
+        .unwrap_or_default()
+}
+
+fn discover_codex_plugin_skills(project: &Path) -> Vec<DiscoveredSkill> {
+    if !project.is_dir() || crate::provider::resolve(Kind::Codex).is_none() {
+        return Vec::new();
+    }
+    let key = codex_plugin_cache_key(project);
+    {
+        let cache = codex_plugin_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((at, skills)) = cache.get(&key) {
+            if at.elapsed() < CODEX_PLUGIN_CACHE_TTL {
+                return skills.clone();
+            }
+        }
+    }
+    let cwd_str = project.to_string_lossy().into_owned();
+    let account = crate::accounts::Profile::default();
+    let response = crate::catalog::codex_request_in_cwd_blocking(
+        &account,
+        project,
+        "skills/list",
+        serde_json::json!({ "cwds": [cwd_str], "forceReload": true }),
+    );
+    match response {
+        Ok(result) => {
+            let parsed = parse_codex_plugin_skills(&result, project);
+            codex_plugin_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(key, (Instant::now(), parsed.clone()));
+            parsed
+        }
+        Err(_) => cached_codex_plugin_skills(project),
+    }
+}
+
+fn merge_extra_skills(
+    base: &mut Vec<DiscoveredSkill>,
+    extra: Vec<DiscoveredSkill>,
+    disabled_paths: Option<&[String]>,
+) {
+    let disabled = DisabledFilter::new(disabled_paths);
+    let mut seen_names: HashSet<String> = base.iter().map(|s| s.name.clone()).collect();
+    let mut seen_paths: HashSet<String> = base
+        .iter()
+        .map(|s| normalize_path_for_compare(&s.path))
+        .collect();
+    for skill in extra {
+        if base.len() >= MAX_SKILLS {
+            break;
+        }
+        if disabled
+            .as_ref()
+            .is_some_and(|filter| filter.is_disabled(&skill.path))
+        {
+            continue;
+        }
+        let path_key = normalize_path_for_compare(&skill.path);
+        if seen_names.contains(&skill.name) || seen_paths.contains(&path_key) {
+            continue;
+        }
+        seen_names.insert(skill.name.clone());
+        seen_paths.insert(path_key);
+        base.push(skill);
+    }
+    base.sort_by(|a, b| a.name.cmp(&b.name));
+}
+
+fn is_valid_codex_plugin_skill_name(name: &str) -> bool {
+    let Some((namespace, skill)) = name.split_once(':') else {
+        return false;
+    };
+    let valid_segment = |segment: &str| {
+        !segment.is_empty()
+            && segment.split('-').all(|part| {
+                !part.is_empty()
+                    && part
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            })
+    };
+    valid_segment(namespace) && valid_segment(skill)
+}
+
+fn is_absolute_skill_md_path(path: &str) -> bool {
+    let is_abs = path.starts_with('/')
+        || path.starts_with("\\\\")
+        || (path.len() >= 3
+            && path.as_bytes()[0].is_ascii_alphabetic()
+            && path.as_bytes()[1] == b':'
+            && matches!(path.as_bytes()[2], b'/' | b'\\'));
+    is_abs && (path.ends_with("/SKILL.md") || path.ends_with("\\SKILL.md"))
+}
+
+fn same_cwd(entry_cwd: &str, requested: &Path) -> bool {
+    if entry_cwd == requested.to_string_lossy() {
+        return true;
+    }
+    match (
+        std::fs::canonicalize(entry_cwd),
+        std::fs::canonicalize(requested),
+    ) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// Parse Codex `app-server` `skills/list` response into enabled, namespaced
+/// plugin skills for `cwd`.
+pub(crate) fn parse_codex_plugin_skills(
+    response: &serde_json::Value,
+    cwd: &Path,
+) -> Vec<DiscoveredSkill> {
+    let Some(data) = response["data"].as_array() else {
+        return Vec::new();
+    };
+    let mut by_name: HashMap<String, DiscoveredSkill> = HashMap::new();
+    for entry in data {
+        let Some(entry_cwd) = entry["cwd"].as_str() else {
+            continue;
+        };
+        if !same_cwd(entry_cwd, cwd) {
+            continue;
+        }
+        let Some(rows) = entry["skills"].as_array() else {
+            continue;
+        };
+        for skill in rows {
+            if skill["enabled"] != true {
+                continue;
+            }
+            let Some(plugin_id) = skill["pluginId"]
+                .as_str()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+            else {
+                continue;
+            };
+            let _ = plugin_id;
+            let Some(name) = skill["name"]
+                .as_str()
+                .map(str::trim)
+                .filter(|name| is_valid_codex_plugin_skill_name(name))
+            else {
+                continue;
+            };
+            let Some(path) = skill["path"]
+                .as_str()
+                .map(str::trim)
+                .filter(|path| is_absolute_skill_md_path(path))
+            else {
+                continue;
+            };
+            if by_name.contains_key(name) {
+                continue;
+            }
+            let scope = match skill["scope"].as_str() {
+                Some("repo" | "project") => "project",
+                _ => "user",
+            };
+            by_name.insert(
+                name.into(),
+                DiscoveredSkill {
+                    name: name.into(),
+                    description: skill["description"]
+                        .as_str()
+                        .unwrap_or("")
+                        .trim()
+                        .into(),
+                    path: path.into(),
+                    scope: scope.into(),
+                    source: "codex".into(),
+                    origin: Some("plugin"),
+                },
+            );
+        }
+    }
+    let mut skills: Vec<_> = by_name.into_values().collect();
+    skills.sort_by(|a, b| a.name.cmp(&b.name));
+    skills
 }
 
 pub(crate) fn list_skills_from(
@@ -1610,5 +1847,102 @@ mod tests {
         assert!(skills.iter().any(|skill| skill.name == "eng:plan"));
         assert!(!skills.iter().any(|skill| skill.name == "eng:open-pr"));
         assert!(!skills.iter().any(|skill| skill.name == "renamed:open-pr"));
+    }
+
+    #[test]
+    fn codex_plugin_skills_parse_validate_deduplicate_and_merge() {
+        let response = serde_json::json!({
+            "data": [{
+                "cwd": "/repo",
+                "skills": [
+                    null,
+                    {},
+                    {
+                        "name": "ponytail:ponytail-help",
+                        "description": "Ponytail help",
+                        "path": "/codex/plugins/cache/ponytail/5.2.0/skills/ponytail-help/SKILL.md",
+                        "pluginId": "ponytail@ponytail",
+                        "scope": "user",
+                        "enabled": true
+                    },
+                    {
+                        "name": "ponytail:ponytail-help",
+                        "description": "Duplicate ignored",
+                        "path": "/codex/plugins/cache/ponytail/5.2.0/skills/dup/SKILL.md",
+                        "pluginId": "ponytail@ponytail",
+                        "scope": "user",
+                        "enabled": true
+                    },
+                    {
+                        "name": "repo-plug:check",
+                        "description": "Repo check",
+                        "path": "/repo/.codex/plugins/repo-plug/skills/check/SKILL.md",
+                        "pluginId": "repo-plug@local",
+                        "scope": "repo",
+                        "enabled": true
+                    },
+                    {
+                        "name": "disabled-plug:run",
+                        "path": "/codex/plugins/disabled/SKILL.md",
+                        "pluginId": "disabled@local",
+                        "enabled": false
+                    },
+                    {
+                        "name": "standalone:run",
+                        "path": "/codex/skills/standalone/SKILL.md",
+                        "pluginId": null,
+                        "enabled": true
+                    },
+                    {
+                        "name": "../bad:name",
+                        "path": "/codex/plugins/bad/SKILL.md",
+                        "pluginId": "bad@local",
+                        "enabled": true
+                    },
+                    {
+                        "name": "rel-plug:run",
+                        "path": "relative/SKILL.md",
+                        "pluginId": "rel@local",
+                        "enabled": true
+                    },
+                    {
+                        "name": "wrong-file:run",
+                        "path": "/codex/plugins/wrong/README.md",
+                        "pluginId": "wrong@local",
+                        "enabled": true
+                    }
+                ]
+            }]
+        });
+        let parsed = parse_codex_plugin_skills(&response, Path::new("/repo"));
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].name, "ponytail:ponytail-help");
+        assert_eq!(parsed[0].scope, "user");
+        assert_eq!(parsed[0].source, "codex");
+        assert_eq!(parsed[0].origin, Some("plugin"));
+        assert_eq!(parsed[1].name, "repo-plug:check");
+        assert_eq!(parsed[1].scope, "project");
+        assert!(parse_codex_plugin_skills(&response, Path::new("/other")).is_empty());
+
+        // Merging honors disabled paths and keeps existing filesystem skills on name collision.
+        let mut merged = vec![DiscoveredSkill {
+            name: "ponytail:ponytail-help".into(),
+            description: "Local override".into(),
+            path: "/repo/.agents/skills/ponytail/SKILL.md".into(),
+            scope: "project".into(),
+            source: "agents".into(),
+            origin: None,
+        }];
+        merge_extra_skills(
+            &mut merged,
+            parsed.clone(),
+            Some(&["/repo/.codex/plugins/repo-plug/skills/check/SKILL.md".into()]),
+        );
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].description, "Local override");
+
+        merge_extra_skills(&mut merged, parsed, None);
+        assert_eq!(merged.len(), 2);
+        assert!(merged.iter().any(|s| s.name == "repo-plug:check"));
     }
 }

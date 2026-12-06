@@ -945,7 +945,17 @@ pub fn codex_request_blocking(
     method: &str,
     params: Value,
 ) -> Result<Value, String> {
-    query_provider(Kind::Codex, method, params, account).map(|value| value["result"].clone())
+    query_provider_in_cwd(Kind::Codex, method, params, account, None)
+        .map(|value| value["result"].clone())
+}
+pub(crate) fn codex_request_in_cwd_blocking(
+    account: &crate::accounts::Profile,
+    cwd: &std::path::Path,
+    method: &str,
+    params: Value,
+) -> Result<Value, String> {
+    query_provider_in_cwd(Kind::Codex, method, params, account, Some(cwd))
+        .map(|value| value["result"].clone())
 }
 fn query_provider(
     kind: Kind,
@@ -953,9 +963,21 @@ fn query_provider(
     params: Value,
     account: &crate::accounts::Profile,
 ) -> Result<Value, String> {
+    query_provider_in_cwd(kind, method, params, account, None)
+}
+fn query_provider_in_cwd(
+    kind: Kind,
+    method: &str,
+    params: Value,
+    account: &crate::accounts::Profile,
+    cwd: Option<&std::path::Path>,
+) -> Result<Value, String> {
     let binary =
         provider::resolve(kind).ok_or_else(|| format!("{} CLI not installed", kind.label()))?;
     let mut run = Run::gui(binary);
+    if let Some(dir) = cwd.filter(|dir| dir.is_dir()) {
+        run.command_mut().current_dir(dir);
+    }
     account.apply(kind, run.command_mut())?;
     let run = if kind == Kind::Codex {
         run.arg("app-server")
