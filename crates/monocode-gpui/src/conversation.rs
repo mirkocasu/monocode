@@ -125,6 +125,7 @@ pub(crate) struct Conversation {
     git: git_actions::State,
     response_menu: response_menu::State,
     pending_menu: Option<ComposerMenu>,
+    work_item_write: Option<async_channel::Receiver<()>>,
 }
 
 /// Saves a response as a note in the background and reports the outcome on
@@ -706,6 +707,7 @@ impl Conversation {
             git: git_actions::State::new(git),
             response_menu: Default::default(),
             pending_menu: None,
+            work_item_write: None,
             summary,
             remote_state: remote::State::default(),
             remote_plans: remote_plans::State::default(),
@@ -1317,7 +1319,10 @@ impl Conversation {
                 }
                 for update in coalesce(first, &rx) {
                     if this
-                        .update(cx, |this, cx| this.apply_update(update, &mut run, cx))
+                        .update(cx, |this, cx| {
+                            this.link_opened_pull_request_from_update(&update, &run, cx);
+                            this.apply_update(update, &mut run, cx);
+                        })
                         .is_err()
                     {
                         return;
