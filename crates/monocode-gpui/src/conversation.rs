@@ -2193,7 +2193,7 @@ impl Conversation {
         window.focus(&self.composer.input().focus_handle(cx), cx);
         cx.notify();
     }
-    pub(super) fn open_pending_menu(&mut self, kind: ComposerMenu, cx: &mut Context<Self>) {
+    fn open_pending_menu(&mut self, kind: ComposerMenu, cx: &mut Context<Self>) {
         self.pending_menu = Some(kind);
         cx.notify();
     }
@@ -4704,8 +4704,8 @@ mod menu_tests {
                 rows.begin_prompt(RowRole::User, Some(100), "Hi");
                 rows.begin(RowRole::Assistant);
                 view.transcript.update(cx, |t, cx| {
-                    t.patch(0, rows.rows, cx);
                     t.streaming(true, cx);
+                    t.patch(0, rows.rows, cx);
                 });
                 let mut run = Run {
                     generation: view.turn.submission_generation(),
@@ -4747,17 +4747,19 @@ mod menu_tests {
         let window = conversation(cx);
         window
             .update(cx, |view, window, cx| {
-                let operator_action = |view: &Conversation, window: &mut Window, cx: &mut Context<Conversation>| {
-                    let mut events = Vec::new();
-                    let (_, items, _, _) = view.menu_items(ComposerMenu::Add, &mut events, window, cx);
-                    items
-                        .into_iter()
-                        .find_map(|item| match item {
-                            MenuItem::Action(a) if a.id.as_ref() == "operator" => Some(a),
-                            _ => None,
-                        })
-                        .expect("operator action in + menu")
-                };
+                let operator_action =
+                    |view: &Conversation, window: &mut Window, cx: &mut Context<Conversation>| {
+                        let mut events = Vec::new();
+                        let (_, items, _, _) =
+                            view.menu_items(ComposerMenu::Add, &mut events, window, cx);
+                        items
+                            .into_iter()
+                            .find_map(|item| match item {
+                                MenuItem::Action(a) if a.id.as_ref() == "operator" => Some(a),
+                                _ => None,
+                            })
+                            .expect("operator action in + menu")
+                    };
                 assert!(view.operator_pill().is_none());
                 assert!(!operator_action(view, window, cx).checked);
 
@@ -4806,7 +4808,9 @@ mod menu_tests {
                     view.mono_access_options()
                         .into_iter()
                         .filter_map(|item| match item {
-                            MenuItem::Action(action) => Some((action.id.to_string(), action.checked)),
+                            MenuItem::Action(action) => {
+                                Some((action.id.to_string(), action.checked))
+                            }
                             _ => None,
                         })
                         .collect()
@@ -4863,13 +4867,9 @@ mod menu_tests {
     fn externally_removed_worktree_marks_session_recoverable_and_allows_reattach(
         cx: &mut TestAppContext,
     ) {
-        let project = tempfile::tempdir().unwrap();
-        let project_cwd = project.path().to_string_lossy().into_owned();
-        let missing_wt = project
-            .path()
-            .join("gone-worktree")
-            .to_string_lossy()
-            .into_owned();
+        let project = crate::shell::scratch_dir::ScratchDir::new("worktree-recovery");
+        let project_cwd = project.to_string_lossy().into_owned();
+        let missing_wt = project.join("gone-worktree").to_string_lossy().into_owned();
         let window = conversation(cx);
         window
             .update(cx, |view, _, cx| {

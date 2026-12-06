@@ -61,9 +61,7 @@ impl Conversation {
             .update(cx, |completion, cx| completion.dismiss(cx));
         let query = arg.trim();
         if query.is_empty() {
-            self.composer
-                .input()
-                .update(cx, |input, cx| input.take(cx));
+            self.composer.input().update(cx, |input, cx| input.take(cx));
             self.open_pending_menu(ComposerMenu::Model, cx);
             return;
         }
@@ -81,9 +79,7 @@ impl Conversation {
             let picked = ModelPicked(kind, Some(id));
             if self.apply_model_pick(&picked, cx) {
                 remember_model(kind, picked.1, cx);
-                self.composer
-                    .input()
-                    .update(cx, |input, cx| input.take(cx));
+                self.composer.input().update(cx, |input, cx| input.take(cx));
                 cx.notify();
             }
             return;
@@ -683,7 +679,11 @@ mod tests {
                         cx,
                     );
                 });
-                for allowed in ["/skill:review check this", "/review check this", "/tmp/file.rs"] {
+                for allowed in [
+                    "/skill:review check this",
+                    "/review check this",
+                    "/tmp/file.rs",
+                ] {
                     view.composer
                         .input()
                         .update(cx, |input, cx| input.set_text(allowed.into(), cx));

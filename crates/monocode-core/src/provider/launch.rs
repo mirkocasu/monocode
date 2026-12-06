@@ -118,7 +118,9 @@ mod tests {
             turn: TurnRequest::default(),
         };
         let mut cmd = command(&request).unwrap();
-        let err = spawn(&mut cmd, &request).err().expect("missing worktree must fail");
+        let err = spawn(&mut cmd, &request)
+            .err()
+            .expect("missing worktree must fail");
         assert!(
             err.contains("Worktree directory is missing"),
             "unexpected error: {err}"

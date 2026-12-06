@@ -908,6 +908,11 @@ impl Completion {
                     // Only the bare slash menu uses the fixed command order.
                     let priority = if token.query.is_empty() {
                         100 - order as i64
+                    } else if name
+                        .get(..token.query.len())
+                        .is_some_and(|head| head.eq_ignore_ascii_case(&token.query))
+                    {
+                        150
                     } else {
                         100
                     };

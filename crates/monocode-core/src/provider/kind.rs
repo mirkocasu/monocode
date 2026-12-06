@@ -460,7 +460,7 @@ impl Kind {
     /// For Pi, only `/skill:...` passes through raw `prompt` RPC (local skills
     /// are expanded before reaching the transport); paths like `/tmp/file.rs`
     /// contain `/` or `.` and return `None`.
-    pub fn unsupported_slash_command<'a>(self, text: &'a str) -> Option<&'a str> {
+    pub fn unsupported_slash_command(self, text: &str) -> Option<&str> {
         if self != Self::Pi {
             return None;
         }
@@ -586,10 +586,7 @@ mod tests {
             [Kind::Fx, Kind::Hermes, Kind::Antigravity]
         );
         assert_eq!(without(|f| f.attachments), [Kind::Fx]);
-        assert_eq!(
-            without(|f| f.access_modes),
-            [Kind::Pi, Kind::Omp, Kind::Fx]
-        );
+        assert_eq!(without(|f| f.access_modes), [Kind::Pi, Kind::Omp, Kind::Fx]);
         let own: Vec<_> = Kind::ALL
             .into_iter()
             .filter(|kind| kind.facts().own_slash_commands)
@@ -730,7 +727,10 @@ mod tests {
 
     #[test]
     fn pi_identifies_unsupported_and_tui_only_slash_commands_without_catching_paths_or_skills() {
-        assert_eq!(Kind::Pi.unsupported_slash_command("/reload"), Some("reload"));
+        assert_eq!(
+            Kind::Pi.unsupported_slash_command("/reload"),
+            Some("reload")
+        );
         assert_eq!(
             Kind::Pi.unsupported_slash_command("  /model opus"),
             Some("model")

@@ -181,8 +181,7 @@ fn run_turn_using(
             if std::path::Path::new(&summary.cwd).is_dir() {
                 let mut persisted = settings.clone();
                 persisted.worktree_removed = true;
-                let _ =
-                    locked(&store).and_then(|s| s.save_agent_settings(summary.id, &persisted));
+                let _ = locked(&store).and_then(|s| s.save_agent_settings(summary.id, &persisted));
             }
             return Err(format!(
                 "Worktree directory is missing ({wt}). Select a branch or worktree to continue."
@@ -1490,10 +1489,9 @@ mod quit_tests {
 
     #[test]
     fn missing_worktree_preflight_marks_worktree_removed_and_avoids_os_error_2() {
-        let project = tempfile::tempdir().unwrap();
-        let project_cwd = project.path().to_string_lossy().into_owned();
+        let project = crate::shell::scratch_dir::ScratchDir::new("missing-worktree-preflight");
+        let project_cwd = project.to_string_lossy().into_owned();
         let missing_wt = project
-            .path()
             .join("deleted-worktree")
             .to_string_lossy()
             .into_owned();

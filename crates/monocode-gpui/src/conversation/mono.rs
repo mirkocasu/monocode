@@ -1575,7 +1575,7 @@ mod tests {
             view
         });
         monocode_core::process::shutdown_all();
-        let message = Message {
+        let message = monocode_core::mono::Message {
             id: "outbox-1".into(),
             text: "Stay queued".into(),
             sent_at: None,

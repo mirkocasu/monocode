@@ -709,9 +709,9 @@ impl Conversation {
         edit.attachment_generation = edit.attachment_generation.wrapping_add(1);
         let edit_id = edit.id.clone();
         let generation = edit.attachment_generation;
-        let work = cx
-            .background_executor()
-            .spawn(async move { monocode_core::composer::validate_attachments(&all).map(|_| incoming) });
+        let work = cx.background_executor().spawn(async move {
+            monocode_core::composer::validate_attachments(&all).map(|_| incoming)
+        });
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
@@ -2012,9 +2012,9 @@ mod tests {
 
     #[gpui::test]
     fn edit_queued_supports_multiline_and_adding_removing_attachments(cx: &mut TestAppContext) {
-        let dir = tempfile::tempdir().unwrap();
-        let first = dir.path().join("first.txt");
-        let second = dir.path().join("second.txt");
+        let dir = crate::shell::scratch_dir::ScratchDir::new("queue-edit-attachments");
+        let first = dir.join("first.txt");
+        let second = dir.join("second.txt");
         std::fs::write(&first, "one").unwrap();
         std::fs::write(&second, "two").unwrap();
 
@@ -2036,7 +2036,7 @@ mod tests {
                 cx.notify();
             })
             .unwrap();
-        visual.refresh();
+        visual.refresh().unwrap();
         assert!(
             visual.debug_bounds("queued-attachments").is_some(),
             "non-editing queued row must show attachment chips even when text is non-empty"
@@ -2050,7 +2050,7 @@ mod tests {
             })
             .unwrap();
         visual.run_until_parked();
-        visual.refresh();
+        visual.refresh().unwrap();
         assert!(
             visual.debug_bounds("queue-edit-attachments").is_some(),
             "editing queued row must show existing and added attachment chips"

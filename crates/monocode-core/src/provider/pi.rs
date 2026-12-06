@@ -1617,7 +1617,10 @@ mod tests {
             .pi_prompt(&mut out)
             .expect_err("/reload must not be sent as a literal LLM prompt");
         assert!(err.contains("/reload"), "{err}");
-        assert!(out.is_empty(), "must write nothing to Pi stdin on rejection");
+        assert!(
+            out.is_empty(),
+            "must write nothing to Pi stdin on rejection"
+        );
 
         // Native Pi /skill:... invocations and file paths still go through cleanly.
         p.request.prompt = "/skill:review check this".into();

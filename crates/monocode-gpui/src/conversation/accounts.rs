@@ -1306,9 +1306,11 @@ mod tests {
 
     #[gpui::test]
     fn account_authenticated_clears_stale_auth_error_status_and_hides_notice(
-        cx: &mut TestAppContext,
+        cx: &mut gpui::TestAppContext,
     ) {
-        let store = Database::new(Store::open(std::path::Path::new(":memory:")).unwrap());
+        let store = Database::new(
+            monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap(),
+        );
         let summary = locked(&store)
             .unwrap()
             .create("cursor", "/fixture")
@@ -1321,8 +1323,9 @@ mod tests {
             assert_eq!(v.turn.status(), "Ready");
             assert!(v.auth_notice(cx).is_none());
 
-            v.turn
-                .set_status("This provider account is no longer signed in. Choose another account to continue.");
+            v.turn.set_status(
+                "This provider account is no longer signed in. Choose another account to continue.",
+            );
             assert!(v.auth_notice(cx).is_some());
             v.account_authenticated(cx);
             assert_eq!(v.turn.status(), "Ready");
