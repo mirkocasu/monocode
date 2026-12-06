@@ -1716,6 +1716,21 @@ mod tests {
         );
     }
     #[test]
+    fn grok_auto_leaves_approvals_to_its_classifier_and_the_user() {
+        let mut p = protocol(Kind::Grok);
+        p.request.settings.access = AccessMode::Auto;
+        p.acp.stage = Stage::Prompt;
+        let mut out = Vec::new();
+        let events = p
+            .frame(
+                json!({"id":"permission","method":"session/request_permission","params":{"toolCall":{"kind":"edit"},"options":[{"kind":"allow_once","optionId":"yes"},{"kind":"reject_once","optionId":"no"}]}}),
+                &mut out,
+            )
+            .unwrap();
+        assert!(matches!(events.as_slice(), [Event::Approval(_)]));
+        assert!(out.is_empty());
+    }
+    #[test]
     fn resuming_mutes_replay_and_replaces_missing_sessions_like_the_desktop() {
         let mut p = protocol(Kind::Grok);
         p.request.provider_id = Some("saved".into());

@@ -422,20 +422,32 @@ impl Client {
         Ok(())
     }
     fn permissions(&self, request: &Request) -> Value {
-        let mut rules = if request.settings.access == AccessMode::FullAccess {
-            vec![("*", "allow")]
-        } else {
-            vec![("*", "ask"), ("question", "allow")]
+        let user_config = has_user_permission_config(&request.cwd, &request.turn.environment);
+        self.permissions_with(request.settings.access, user_config)
+    }
+    fn permissions_with(&self, access: AccessMode, has_user_config: bool) -> Value {
+        // OpenCode evaluates session rules after opencode.json (last match wins).
+        // When the user configured rules in opencode.json, never send a `*: ask`
+        // wildcard that would clobber their allow rules; send an empty ruleset
+        // for Supervised (clearing any prior session override on resume) and
+        // narrow allow rules for AutoAcceptEdits / stepped-down Auto.
+        let rules: Vec<(&str, &str)> = match access {
+            AccessMode::FullAccess => vec![("*", "allow")],
+            AccessMode::AutoAcceptEdits | AccessMode::Auto => {
+                if has_user_config {
+                    vec![("question", "allow"), ("edit", "allow")]
+                } else {
+                    vec![("*", "ask"), ("question", "allow"), ("edit", "allow")]
+                }
+            }
+            AccessMode::Supervised | AccessMode::ReadOnly => {
+                if has_user_config {
+                    Vec::new()
+                } else {
+                    vec![("*", "ask"), ("question", "allow")]
+                }
+            }
         };
-        if matches!(
-            request.settings.access,
-            AccessMode::AutoAcceptEdits | AccessMode::Auto
-        ) {
-            rules.push(("edit", "allow"));
-        }
-        if request.settings.access == AccessMode::Auto {
-            rules.push(("read", "allow"));
-        }
         let rows: Vec<_> = rules
             .into_iter()
             .map(|(permission, action)| {
@@ -570,6 +582,143 @@ impl Client {
         };
         self.request("POST", &path, Some(body)).map(|_| ())
     }
+}
+fn has_user_permission_config(cwd: &Path, env: &HashMap<String, String>) -> bool {
+    let mut candidates = Vec::new();
+    if let Some(explicit) = env
+        .get("OPENCODE_CONFIG")
+        .cloned()
+        .or_else(|| std::env::var("OPENCODE_CONFIG").ok())
+        .filter(|value| !value.trim().is_empty())
+    {
+        candidates.push(PathBuf::from(explicit));
+    }
+    candidates.push(cwd.join("opencode.json"));
+    candidates.push(cwd.join("opencode.jsonc"));
+    let config_root = env
+        .get("XDG_CONFIG_HOME")
+        .cloned()
+        .or_else(|| std::env::var("XDG_CONFIG_HOME").ok())
+        .filter(|value| !value.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| crate::util::env::home().map(|home| home.join(".config")));
+    if let Some(root) = config_root {
+        candidates.push(root.join("opencode/opencode.json"));
+        candidates.push(root.join("opencode/opencode.jsonc"));
+    }
+    has_user_permission_config_in(&candidates)
+}
+fn has_user_permission_config_in(paths: &[PathBuf]) -> bool {
+    paths
+        .iter()
+        .any(|path| file_defines_permissions(path))
+}
+fn file_defines_permissions(path: &Path) -> bool {
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut raw = String::new();
+    if file.take(512 * 1024).read_to_string(&mut raw).is_err() {
+        return false;
+    }
+    let cleaned = strip_jsonc_comments(&raw);
+    let Ok(value) = serde_json::from_str::<Value>(&cleaned) else {
+        return false;
+    };
+    let non_empty = |field: &Value| match field {
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(map) => !map.is_empty(),
+        Value::String(text) => !text.trim().is_empty(),
+        _ => false,
+    };
+    value.get("permissions").is_some_and(non_empty)
+        || value.get("permission").is_some_and(non_empty)
+}
+/// Strip `//` and `/* ... */` comments outside quoted strings (and trailing
+/// commas before `}` / `]`) so `opencode.jsonc` parses cleanly as JSON.
+fn strip_jsonc_comments(input: &str) -> String {
+    let chars: Vec<char> = input.chars().collect();
+    let mut no_comments = String::with_capacity(input.len());
+    let mut i = 0;
+    let mut in_string = false;
+    let mut escaped = false;
+    while i < chars.len() {
+        let ch = chars[i];
+        if in_string {
+            no_comments.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '"' {
+            in_string = true;
+            no_comments.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
+            i += 2;
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if ch == '/' && i + 1 < chars.len() && chars[i + 1] == '*' {
+            i += 2;
+            while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
+                i += 1;
+            }
+            i = (i + 2).min(chars.len());
+            continue;
+        }
+        no_comments.push(ch);
+        i += 1;
+    }
+    let chars: Vec<char> = no_comments.chars().collect();
+    let mut cleaned = String::with_capacity(no_comments.len());
+    let mut idx = 0;
+    in_string = false;
+    escaped = false;
+    while idx < chars.len() {
+        let c = chars[idx];
+        if in_string {
+            cleaned.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_string = false;
+            }
+            idx += 1;
+            continue;
+        }
+        if c == '"' {
+            in_string = true;
+            cleaned.push(c);
+            idx += 1;
+            continue;
+        }
+        if c == ',' {
+            let mut look = idx + 1;
+            while look < chars.len() && chars[look].is_whitespace() {
+                look += 1;
+            }
+            if look < chars.len() && matches!(chars[look], '}' | ']') {
+                idx += 1;
+                continue;
+            }
+        }
+        cleaned.push(c);
+        idx += 1;
+    }
+    cleaned
 }
 pub(super) struct PromptError {
     pub message: String,
@@ -1020,5 +1169,58 @@ mod tests {
         let client = Client::new(url, "/work".into(), true, None);
         let error = client.messages("ses").unwrap_err();
         assert!(error.contains("repeated"), "{error}");
+    }
+
+    #[test]
+    fn opencode_permissions_preserve_user_opencode_json_and_step_down_auto() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("opencode.jsonc");
+        std::fs::write(
+            &cfg,
+            r#"{
+              // Allow shell commands like https://opencode.ai/docs
+              "permissions": [
+                { "action": "shell", "resource": "*", "effect": "allow" },
+              ],
+            }"#,
+        )
+        .unwrap();
+        assert!(has_user_permission_config_in(&[cfg.clone()]));
+        let empty = dir.path().join("empty.json");
+        std::fs::write(&empty, r#"{"permissions": []}"#).unwrap();
+        assert!(!has_user_permission_config_in(&[empty]));
+
+        let v2 = Client::new("http://127.0.0.1:1".into(), "/work".into(), true, None);
+        // With opencode.json configured, Supervised clears session rules so opencode.json wins.
+        assert_eq!(
+            v2.permissions_with(AccessMode::Supervised, true),
+            json!({"permissions": []})
+        );
+        // AutoAcceptEdits & legacy Auto add edit/question allow without clobbering `*` with ask.
+        assert_eq!(
+            v2.permissions_with(AccessMode::AutoAcceptEdits, true),
+            json!({"permissions": [
+                {"action":"question","resource":"*","effect":"allow"},
+                {"action":"edit","resource":"*","effect":"allow"}
+            ]})
+        );
+        assert_eq!(
+            v2.permissions_with(AccessMode::Auto, true),
+            v2.permissions_with(AccessMode::AutoAcceptEdits, true)
+        );
+        // Without opencode.json, safe default ruleset applies and Auto steps down to AutoAcceptEdits.
+        assert_eq!(
+            v2.permissions_with(AccessMode::Auto, false),
+            json!({"permissions": [
+                {"action":"*","resource":"*","effect":"ask"},
+                {"action":"question","resource":"*","effect":"allow"},
+                {"action":"edit","resource":"*","effect":"allow"}
+            ]})
+        );
+        // FullAccess explicitly allows all actions.
+        assert_eq!(
+            v2.permissions_with(AccessMode::FullAccess, true),
+            json!({"permissions": [{"action":"*","resource":"*","effect":"allow"}]})
+        );
     }
 }
