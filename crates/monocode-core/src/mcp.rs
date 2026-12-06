@@ -9,6 +9,8 @@ use crate::provider::Kind;
 use crate::util::env::{expand_home, home, xdg_config_home};
 
 mod edit;
+mod login;
+pub use login::{preview_auth_url, start_login, LoginEvent, LoginSession};
 
 /// A tool whose MCP servers Monocode lists and adds. Claude Desktop keeps a
 /// config file but has no CLI, so it is not a provider [`Kind`].
@@ -1006,23 +1008,9 @@ fn mcp_key_values(
     Ok(args)
 }
 
-/// Sign in to a remote server through `provider`'s CLI.
+/// Sign in to a remote server through `provider`'s CLI (under a PTY on Unix).
 pub fn login(cwd: &str, accounts: &Accounts, provider: Provider, name: &str) -> Result<(), String> {
-    if name.trim().is_empty() || name.chars().any(char::is_control) {
-        return Err("Invalid MCP server name".into());
-    }
-    let action = match provider {
-        Provider::OpenCode => "auth",
-        _ => "login",
-    };
-    run_cli(
-        provider,
-        accounts,
-        vec!["mcp".into(), action.into(), name.into()],
-        cwd,
-        Duration::from_secs(180),
-    )
-    .map(drop)
+    login::login_blocking(cwd, accounts, provider, name)
 }
 
 pub fn remove(

@@ -1,21 +1,36 @@
+use crate::input::Input;
 use crate::ui::secondary_button;
 use crate::ui::{icon, provider_icon};
 use crate::{
     settings::{Section, SettingsView, data::Part, management::Target, widgets::note},
     theme::*,
 };
-use gpui::{AnyElement, App, Context, SharedString, Task, div, prelude::*, px};
+use gpui::{
+    AnyElement, App, ClipboardItem, Context, Entity, SharedString, Task, div, prelude::*, px,
+};
 use monocode_core::accounts::Profile;
-use monocode_core::mcp::{Provider, Scope, ServerHealth};
+use monocode_core::mcp::{LoginEvent, LoginSession, Provider, Scope, ServerHealth};
 use std::{
     collections::HashMap,
     time::{Duration, Instant},
 };
 
+pub(in crate::settings) struct McpLogin {
+    pub server: String,
+    pub provider: Provider,
+    pub auth_url: Option<String>,
+    pub status: String,
+    pub submit_error: Option<String>,
+    pub redirect_input: Entity<Input>,
+    pub session: LoginSession,
+    pub _task: Task<()>,
+}
+
 pub(in crate::settings) struct McpState {
     pub(in crate::settings) show_all: bool,
     pub(in crate::settings) remove_scopes: HashMap<String, Scope>,
     pub(in crate::settings) busy: bool,
+    pub(in crate::settings) login: Option<McpLogin>,
     pub(in crate::settings) health: Option<Task<()>>,
     pub(in crate::settings) health_cache: Option<McpHealth>,
     pub(in crate::settings) filter: String,
@@ -30,6 +45,7 @@ impl McpState {
             show_all: false,
             remove_scopes: HashMap::new(),
             busy: false,
+            login: None,
             health: None,
             health_cache: None,
             filter: "all".into(),
@@ -59,7 +75,9 @@ pub(in crate::settings) struct McpHealth {
 impl SettingsView {
     pub(super) fn mcp_page(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let project = self.project_picker(cx);
-        let busy = self.mcp.busy || self.management.editor.as_ref().is_some_and(|e| e.busy);
+        let busy = self.mcp.busy
+            || self.mcp.login.is_some()
+            || self.management.editor.as_ref().is_some_and(|e| e.busy);
         let mut page = vec![
             div()
                 .relative()
@@ -171,6 +189,9 @@ impl SettingsView {
                 ))
                 .into_any_element(),
         );
+        if let Some(card) = self.mcp_login_card(cx) {
+            page.push(card);
+        }
         if let Some(error) = &self.discovery.data.mcp_error {
             page.push(
                 div()
@@ -260,7 +281,7 @@ impl SettingsView {
                                 )
                                 .child("Sign in")
                                 .on_click(cx.listener(
-                                    move |this, _, _, cx| this.mcp_action(login.clone(), false, cx),
+                                    move |this, _, _, cx| this.start_mcp_login(login.clone(), cx),
                                 )),
                             );
                         }
@@ -314,7 +335,7 @@ impl SettingsView {
                                         cx.spawn(async move |this, cx| {
                                             if prompt.await == Ok(0) {
                                                 let _ = this.update(cx, |this, cx| {
-                                                    this.mcp_action(server, true, cx)
+                                                    this.remove_mcp_server(server, cx)
                                                 });
                                             }
                                         })
@@ -396,6 +417,7 @@ impl SettingsView {
             return;
         }
         self.mcp.accounts = accounts;
+        self.mcp.login = None;
         self.mcp.health = None;
         self.discovery.discovered.remove(&Part::Mcp);
         if self.discovery.discovering == Some(Part::Mcp) {
@@ -442,12 +464,240 @@ impl SettingsView {
             }
         }
     }
-    fn mcp_action(
-        &mut self,
-        server: super::super::data::McpServer,
-        remove: bool,
-        cx: &mut Context<Self>,
-    ) {
+    fn mcp_login_card(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let login = self.mcp.login.as_ref()?;
+        let title = format!("Signing in to {} ({})", login.server, login.provider.label());
+        let status = login.status.clone();
+        let auth_url = login.auth_url.clone();
+        let submit_error = login.submit_error.clone();
+        let redirect_input = login.redirect_input.clone();
+        let mut card = div()
+            .id("mcp-login-card")
+            .mt_4()
+            .rounded_xl()
+            .border_1()
+            .border_color(content(0.14))
+            .bg(content(0.04))
+            .p_4()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .mt_1()
+                                    .text_size(px(12.))
+                                    .text_color(content(0.55))
+                                    .child(status),
+                            ),
+                    )
+                    .child(
+                        secondary_button("mcp-login-cancel", "Cancel sign-in", false, false)
+                            .child("Cancel")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.cancel_mcp_login(cx);
+                            })),
+                    ),
+            );
+        if let Some(url) = auth_url {
+            let open_url = url.clone();
+            let copy_url = url.clone();
+            let preview = display_url_preview(&url);
+            card = card.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .truncate()
+                            .text_size(px(11.))
+                            .text_color(content(0.55))
+                            .child(preview),
+                    )
+                    .child(
+                        secondary_button("mcp-login-open-url", "Open sign-in link", false, false)
+                            .child("Open link")
+                            .on_click(move |_, _, cx| cx.open_url(&open_url)),
+                    )
+                    .child(
+                        secondary_button("mcp-login-copy-url", "Copy sign-in link", false, false)
+                            .child("Copy link")
+                            .on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(copy_url.clone()));
+                            }),
+                    ),
+            );
+        }
+        card = card.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(content(0.12))
+                        .bg(content(0.05))
+                        .px_2()
+                        .py(px(6.))
+                        .child(redirect_input),
+                )
+                .child(
+                    secondary_button("mcp-login-submit", "Submit redirect URL", false, false)
+                        .child("Submit")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.submit_mcp_login_redirect(cx);
+                        })),
+                ),
+        );
+        if let Some(error) = submit_error {
+            card = card.child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(gpui::rgb(crate::ui::DANGER))
+                    .child(error),
+            );
+        }
+        Some(card.into_any_element())
+    }
+    fn start_mcp_login(&mut self, server: super::super::data::McpServer, cx: &mut Context<Self>) {
+        if self.mcp.busy || self.mcp.login.is_some() {
+            return;
+        }
+        self.mcp.busy = true;
+        self.discovery.data.mcp_error = None;
+        cx.notify();
+        let cwd = self.discovery.selected_project.clone();
+        let expected = cwd.clone();
+        let accounts = crate::accounts::mcp_accounts(cx, &cwd);
+        let provider = server.provider;
+        let name = server.name.clone();
+        let work = cx
+            .background_executor()
+            .spawn(async move { monocode_core::mcp::start_login(&cwd, &accounts, provider, &name) });
+        cx.spawn(async move |this, cx| {
+            let started = work.await;
+            let _ = this.update(cx, |this, cx| {
+                this.mcp.busy = false;
+                if this.discovery.selected_project != expected {
+                    cx.notify();
+                    return;
+                }
+                let session = match started {
+                    Ok(session) => session,
+                    Err(e) => {
+                        this.discovery.data.mcp_error = Some(e);
+                        cx.notify();
+                        return;
+                    }
+                };
+                let events = session.events();
+                let redirect_input = cx.new(|cx| {
+                    let mut input = Input::field(
+                        "Redirect URL or code",
+                        "Paste redirect URL or code if prompted…",
+                        content(0.35),
+                        cx,
+                    );
+                    input.set_font_size(12.);
+                    input
+                });
+                let task = cx.spawn(async move |this, cx| {
+                    while let Ok(event) = events.recv().await {
+                        let done = matches!(event, LoginEvent::Completed(_));
+                        let updated = this.update(cx, |this, cx| {
+                            match event {
+                                LoginEvent::AuthUrl(url) => {
+                                    if let Some(login) = &mut this.mcp.login {
+                                        login.auth_url = Some(url);
+                                    }
+                                }
+                                LoginEvent::Status(status) => {
+                                    if let Some(login) = &mut this.mcp.login {
+                                        login.status = status;
+                                    }
+                                }
+                                LoginEvent::Completed(Ok(())) => {
+                                    this.mcp.login = None;
+                                    this.mcp.health_cache = None;
+                                    this.discovery.data.mcp_error = None;
+                                    this.refresh(cx);
+                                }
+                                LoginEvent::Completed(Err(err)) => {
+                                    this.mcp.login = None;
+                                    this.discovery.data.mcp_error = Some(err);
+                                }
+                            }
+                            cx.notify();
+                        });
+                        if done || updated.is_err() {
+                            break;
+                        }
+                    }
+                });
+                this.mcp.login = Some(McpLogin {
+                    server: server.name,
+                    provider: server.provider,
+                    auth_url: None,
+                    status: "Waiting for sign-in…".into(),
+                    submit_error: None,
+                    redirect_input,
+                    session,
+                    _task: task,
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn submit_mcp_login_redirect(&mut self, cx: &mut Context<Self>) {
+        let Some(login) = &mut self.mcp.login else {
+            return;
+        };
+        let value = login.redirect_input.read(cx).text().to_owned();
+        match login.session.send_input(&value) {
+            Ok(()) => {
+                login.submit_error = None;
+                login.status = "Submitted redirect, finishing sign-in…".into();
+                login
+                    .redirect_input
+                    .update(cx, |input, cx| input.set_text(String::new(), cx));
+            }
+            Err(error) => {
+                login.submit_error = Some(error);
+            }
+        }
+        cx.notify();
+    }
+    fn cancel_mcp_login(&mut self, cx: &mut Context<Self>) {
+        if let Some(login) = self.mcp.login.take() {
+            login.session.cancel();
+            cx.notify();
+        }
+    }
+    fn remove_mcp_server(&mut self, server: super::super::data::McpServer, cx: &mut Context<Self>) {
         if self.mcp.busy {
             return;
         }
@@ -456,17 +706,13 @@ impl SettingsView {
         let expected = cwd.clone();
         let accounts = crate::accounts::mcp_accounts(cx, &cwd);
         let work = cx.background_executor().spawn(async move {
-            if remove {
-                monocode_core::mcp::remove(
-                    &cwd,
-                    &accounts,
-                    server.provider,
-                    server.scope,
-                    &server.name,
-                )
-            } else {
-                monocode_core::mcp::login(&cwd, &accounts, server.provider, &server.name)
-            }
+            monocode_core::mcp::remove(
+                &cwd,
+                &accounts,
+                server.provider,
+                server.scope,
+                &server.name,
+            )
         });
         cx.spawn(async move |this, cx| {
             let result = work.await;
@@ -484,5 +730,31 @@ impl SettingsView {
             });
         })
         .detach();
+    }
+}
+
+/// Compact display label for an OAuth authorization URL (host + path only,
+/// keeping state/challenge query parameters out of the visual preview).
+fn display_url_preview(raw: &str) -> String {
+    let Ok(parsed) = monocode_core::mcp::preview_auth_url(raw) else {
+        return "Authorization link ready".into();
+    };
+    parsed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::display_url_preview;
+
+    #[test]
+    fn display_url_preview_hides_query_parameters() {
+        assert_eq!(
+            display_url_preview("https://auth.atlassian.com/authorize?state=secret&code_challenge=xyz"),
+            "auth.atlassian.com/authorize"
+        );
+        assert_eq!(
+            display_url_preview("not a url"),
+            "Authorization link ready"
+        );
     }
 }
