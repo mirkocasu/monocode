@@ -147,6 +147,7 @@ impl Render for Page {
             self.list.remeasure_items(0..self.rows.len());
         }
         self.cache.begin_frame(&None, &None);
+        self.highlights.begin_frame();
         div()
             .id("markdown-page")
             .role(Role::Document)
@@ -282,5 +283,31 @@ mod tests {
                 .count()
         });
         assert_eq!(markers, 2);
+    }
+
+    #[gpui::test]
+    fn two_large_visible_fences_highlight_once_without_looping(cx: &mut TestAppContext) {
+        let line = "a".repeat(crate::memory_policy::FENCE_BYTES / 2 + 10_000);
+        let text = format!("```\n{line}\n```\n\n```\n{line}\n```\n");
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|_| Page::new(&text, None))
+            })
+            .unwrap()
+        });
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        visual.simulate_resize(gpui::size(px(900.), px(600.)));
+        visual.run_until_parked();
+        window
+            .read_with(visual, |page, _| {
+                assert_eq!(page.highlights.asked(), 2, "both fences stay cached");
+                assert_eq!(
+                    page.highlights.started(),
+                    2,
+                    "each fence is highlighted once without thrashing"
+                );
+                assert!(page.highlights.bytes() > crate::memory_policy::FENCE_BYTES);
+            })
+            .unwrap();
     }
 }

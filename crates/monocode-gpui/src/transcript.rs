@@ -5958,6 +5958,7 @@ impl Render for TranscriptView {
         }
         self.markdown_cache
             .begin_frame(&self.file_link_base, &self.search_match);
+        self.fence_highlights.begin_frame();
         self.begin_measurements(window, cx);
         if !self.scroll_bound {
             self.scroll_bound = true;
@@ -8033,5 +8034,34 @@ mod scroll_tests {
             assert!(view.note_saved.is_shown(&3));
             assert!(view.indexed.note_error.is_empty());
         });
+    }
+
+    #[gpui::test]
+    fn two_large_visible_fences_in_transcript_highlight_once_without_looping(
+        cx: &mut TestAppContext,
+    ) {
+        let line = "a".repeat(crate::memory_policy::FENCE_BYTES / 2 + 10_000);
+        let text = format!("```\n{line}\n```\n\n```\n{line}\n```\n");
+        let window = cx.open_window(Default::default(), |_, _| TranscriptView::new());
+        window
+            .update(cx, |view, _, cx| {
+                view.patch(0, vec![row("user", "Show"), row("assistant", &text)], cx);
+                settle(view, cx);
+            })
+            .unwrap();
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.simulate_resize(gpui::size(px(900.), px(600.)));
+        visual.run_until_parked();
+        window
+            .read_with(visual, |view, _| {
+                assert_eq!(view.fence_highlights.asked(), 2, "both fences stay cached");
+                assert_eq!(
+                    view.fence_highlights.started(),
+                    2,
+                    "each fence is highlighted once without thrashing"
+                );
+                assert!(view.fence_highlights.bytes() > crate::memory_policy::FENCE_BYTES);
+            })
+            .unwrap();
     }
 }
