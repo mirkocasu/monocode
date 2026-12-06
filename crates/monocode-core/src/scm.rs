@@ -135,7 +135,7 @@ pub fn diff_stats(cwd: &Path) -> Result<DiffStats, String> {
             json!({"cwd":cwd}),
         );
     }
-    Ok(diff_stats_for(&expand_home(cwd)))
+    diff_stats_for(&expand_home(cwd))
 }
 
 /// Changed files under `cwd` (paths relative to it), with per-file line counts,
@@ -148,12 +148,11 @@ pub fn diff_index(cwd: &Path) -> Result<DiffIndex, String> {
         );
     }
     let root = expand_home(cwd);
-    Ok(list_changes(&root)
-        .map(|mut index| {
-            sync_for(&root).apply(&mut index);
-            index
-        })
-        .unwrap_or_default())
+    let Some(mut index) = list_changes(&root)? else {
+        return Ok(DiffIndex::default());
+    };
+    sync_for(&root).apply(&mut index);
+    Ok(index)
 }
 
 /// [`diff_index`] for a caller that keeps its last one: the upstream and
@@ -259,7 +258,7 @@ pub fn discard_all(cwd: &Path) -> Result<(), String> {
         );
     }
     let root = expand_home(cwd);
-    let Some(status) = read_status(&root) else {
+    let Some(status) = read_status(&root)? else {
         return Ok(());
     };
     let mut tracked = Vec::new();
@@ -508,29 +507,28 @@ pub fn pr_create(
     })
 }
 
-fn diff_stats_for(root: &Path) -> DiffStats {
-    if !git_is_work_tree(root) {
-        return DiffStats::default();
+fn diff_stats_for(root: &Path) -> Result<DiffStats, String> {
+    if !git_work_tree(root)? {
+        return Ok(DiffStats::default());
     }
-    let mut files = numstat(root, true);
-    if let Some(text) = git(root)
+    let mut files = numstat(root, true)?;
+    let bytes = git(root)
         .args(["ls-files", "-o", "--exclude-standard", "-z", "--", "."])
         .deadline(QUERY_DEADLINE)
-        .text()
-    {
-        let mut lines = LineCounter::new();
-        for rel in text.split('\0').filter(|rel| !rel.is_empty()) {
-            let counts = files.entry(path_to_js(Path::new(rel))).or_default();
-            if counts.additions == 0 {
-                counts.additions = lines.count(&root.join(rel));
-            }
+        .checked()?;
+    let text = String::from_utf8_lossy(&bytes);
+    let mut lines = LineCounter::new();
+    for rel in text.split('\0').filter(|rel| !rel.is_empty()) {
+        let counts = files.entry(path_to_js(Path::new(rel))).or_default();
+        if counts.additions == 0 {
+            counts.additions = lines.count(&root.join(rel));
         }
     }
-    DiffStats {
+    Ok(DiffStats {
         files: files.len() as i64,
         additions: files.values().map(|counts| counts.additions).sum(),
         deletions: files.values().map(|counts| counts.deletions).sum(),
-    }
+    })
 }
 
 #[derive(Clone, Copy, Default)]
@@ -540,11 +538,13 @@ struct Counts {
 }
 
 /// The files that changed under `root`, with their line counts, branch and
-/// HEAD, but none of the upstream and remote reads; `None` outside a
-/// repository.
-fn list_changes(root: &Path) -> Option<DiffIndex> {
-    let mut index = read_status(root)?;
-    let mut counts = numstat(root, index.head.is_some());
+/// HEAD, but none of the upstream and remote reads; `Ok(None)` outside a
+/// repository, `Err` when git itself fails.
+fn list_changes(root: &Path) -> Result<Option<DiffIndex>, String> {
+    let Some(mut index) = read_status(root)? else {
+        return Ok(None);
+    };
+    let mut counts = numstat(root, index.head.is_some())?;
     let mut lines = LineCounter::new();
     for file in &mut index.files {
         let found = counts.remove(&file.relative).unwrap_or_default();
@@ -563,19 +563,22 @@ fn list_changes(root: &Path) -> Option<DiffIndex> {
             additions: found.additions,
             deletions: found.deletions,
             staged: false,
-            unstaged: false,
+            // A tracked change seen in numstat without a status flag still needs
+            // a section, or it is counted but never shown.
+            unstaged: true,
         });
     }
     index.files.sort_by(|a, b| a.relative.cmp(&b.relative));
     index.additions = index.files.iter().map(|file| file.additions).sum();
     index.deletions = index.files.iter().map(|file| file.deletions).sum();
-    Some(index)
+    Ok(Some(index))
 }
 
 /// One `git status`: the changed files under `root`, what each change did and
 /// whether it is staged, plus the branch and HEAD; no line counts.
-fn read_status(root: &Path) -> Option<DiffIndex> {
-    let text = git(root)
+/// Returns `Ok(None)` outside a work tree and `Err` on real Git failures.
+fn read_status(root: &Path) -> Result<Option<DiffIndex>, String> {
+    let output = git(root)
         .args([
             "status",
             "--porcelain=v2",
@@ -588,7 +591,23 @@ fn read_status(root: &Path) -> Option<DiffIndex> {
             ".",
         ])
         .deadline(QUERY_DEADLINE)
-        .text()?;
+        .output()
+        .map_err(|failure| match failure {
+            Failure::Start(error) => format!("Could not run Git: {error}"),
+            failure => format!("git status failed: {failure}"),
+        })?;
+    if !output.status.success() {
+        if matches!(git_work_tree(root), Ok(false)) {
+            return Ok(None);
+        }
+        let complaint = output.complaint();
+        return Err(if complaint.is_empty() {
+            "git status failed".to_string()
+        } else {
+            complaint
+        });
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
     let prefix = repo_prefix(root);
     let (branch, entries) = parse_status(&text);
     let files = entries
@@ -602,12 +621,13 @@ fn read_status(root: &Path) -> Option<DiffIndex> {
                 additions: 0,
                 deletions: 0,
                 staged: entry.staged,
-                unstaged: entry.unstaged,
+                // A tracked entry missing both flags still needs a section.
+                unstaged: entry.unstaged || !entry.staged,
             })
         })
         .collect();
     let detached = branch.head.is_none() && branch.oid.is_some();
-    Some(DiffIndex {
+    Ok(Some(DiffIndex {
         branch: branch.head.or_else(|| {
             detached
                 .then(|| {
@@ -621,7 +641,7 @@ fn read_status(root: &Path) -> Option<DiffIndex> {
         head: branch.oid,
         files,
         ..Default::default()
-    })
+    }))
 }
 
 /// Where `root` sits in its checkout, as status paths begin: empty at the top.
@@ -797,9 +817,9 @@ pub(crate) fn parse_tree_changes(text: &str) -> Vec<TreeChange> {
 /// Line counts against HEAD (against nothing before the first commit): what
 /// staged and unstaged changes add up to. A rename counts as the deletion and
 /// the addition the file list shows.
-fn numstat(root: &Path, born: bool) -> HashMap<String, Counts> {
-    let diff = |extra: &[&str]| {
-        git(root)
+fn numstat(root: &Path, born: bool) -> Result<HashMap<String, Counts>, String> {
+    let diff = |extra: &[&str]| -> Result<String, String> {
+        let bytes = git(root)
             .args([
                 "diff",
                 "-z",
@@ -811,19 +831,33 @@ fn numstat(root: &Path, born: bool) -> HashMap<String, Counts> {
             .args(extra)
             .args(["--", "."])
             .deadline(QUERY_DEADLINE)
-            .text()
+            .checked()?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
     };
     let mut files = HashMap::new();
-    if let Some(text) = born.then(|| diff(&["HEAD"])).flatten() {
-        add_numstat_map(&text, &mut files);
-    } else {
-        for extra in [&[][..], &["--cached"]] {
-            if let Some(text) = diff(extra) {
-                add_numstat_map(&text, &mut files);
+    if born {
+        match diff(&["HEAD"]) {
+            Ok(text) => add_numstat_map(&text, &mut files),
+            Err(error) if git_has_head(root) => return Err(error),
+            Err(_) => {
+                add_numstat_map(&diff(&[])?, &mut files);
+                add_numstat_map(&diff(&["--cached"])?, &mut files);
             }
         }
+    } else {
+        add_numstat_map(&diff(&[])?, &mut files);
+        add_numstat_map(&diff(&["--cached"])?, &mut files);
     }
-    files
+    Ok(files)
+}
+
+/// `git diff HEAD` fails before the first commit, and the Changes queries then
+/// diff the index and worktree on their own. With a HEAD, a failure is real.
+fn git_has_head(root: &Path) -> bool {
+    git(root)
+        .args(["rev-parse", "--verify", "HEAD"])
+        .deadline(METADATA_DEADLINE)
+        .succeeds()
 }
 
 /// `add <TAB> del <TAB> path <NUL>` records; binary files count nothing.
@@ -1275,12 +1309,33 @@ fn git_branch(root: &Path) -> Option<String> {
 }
 
 fn git_is_work_tree(root: &Path) -> bool {
-    git(root)
+    git_work_tree(root).unwrap_or(false)
+}
+
+/// Distinguishes a directory outside a repository (`Ok(false)`) from a real
+/// Git failure such as a timeout or dubious ownership (`Err`).
+fn git_work_tree(root: &Path) -> Result<bool, String> {
+    let output = git(root)
+        .c_locale()
         .args(["rev-parse", "--is-inside-work-tree"])
         .deadline(METADATA_DEADLINE)
-        .value()
-        .as_deref()
-        == Some("true")
+        .output()
+        .map_err(|failure| match failure {
+            Failure::Start(error) => format!("Could not run Git: {error}"),
+            failure => format!("git rev-parse failed: {failure}"),
+        })?;
+    if output.status.success() {
+        return Ok(String::from_utf8_lossy(&output.stdout).trim() == "true");
+    }
+    let complaint = output.complaint();
+    if complaint.to_ascii_lowercase().contains("not a git repository") {
+        return Ok(false);
+    }
+    Err(if complaint.is_empty() {
+        "git rev-parse failed".to_string()
+    } else {
+        complaint
+    })
 }
 
 fn upstream(root: &Path) -> Option<String> {
