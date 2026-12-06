@@ -176,7 +176,9 @@ impl Inbox {
                 if this.save.dirty {
                     this.save(cx);
                 }
-                if poll {
+                if std::mem::take(&mut this.list.refresh_queued) {
+                    this.refresh(cx);
+                } else if poll {
                     this.refresh_on_open(cx);
                 }
                 cx.notify();
@@ -1031,8 +1033,6 @@ mod tests {
         window
             .update(cx, |inbox, _, cx| {
                 assert!(!inbox.save.loaded);
-                // Keep the list fetch queued instead of reaching real providers.
-                inbox.list.loading = true;
                 inbox.set_context(vec![proj_a.clone(), proj_b.clone()], proj_b.clone(), cx);
                 inbox.mark_seen(&item("github", 2, "2026-01-02T00:00:00Z"), cx);
                 assert!(
@@ -1506,6 +1506,216 @@ mod tests {
                 inbox.set_linked(vec![link(1, 7), link(2, 8)]);
                 let related = inbox.related_sessions(&item("github", 7, ""));
                 assert_eq!(related.iter().map(|l| l.id).collect::<Vec<_>>(), [1]);
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn refresh_on_open_and_set_context_wait_for_loaded_view_state(cx: &mut TestAppContext) {
+        let store = monocode_core::store::Store::open(Path::new(":memory:")).unwrap();
+        let mut stored = ViewState {
+            hidden_linear_teams: vec!["ops".into()],
+            hidden_jira_projects: vec!["ENG".into()],
+            ..Default::default()
+        };
+        stored.filters.assigned_to_me = true;
+        stored.filters.status.open = true;
+        stored.seen.seeded = true;
+        stored.seen.mark(&item("github", 1, "2026-01-01T00:00:00Z"));
+        stored.save(&store).unwrap();
+
+        let recorded = std::sync::Arc::new(std::sync::Mutex::new(
+            Vec::<(Vec<PathBuf>, ViewState)>::new(),
+        ));
+        let log = recorded.clone();
+        let fake = std::sync::Arc::new(crate::outside::fake::Fake {
+            inbox_list: Some(std::sync::Arc::new(move |projects, state| {
+                log.lock().unwrap().push((projects.to_vec(), state.clone()));
+                let mut snapshot = connected(&["github"]);
+                snapshot.items = vec![
+                    item("github", 1, "2026-01-02T00:00:00Z"),
+                    item("github", 2, "2026-01-02T00:00:00Z"),
+                ];
+                snapshot
+            })),
+            ..Default::default()
+        });
+        cx.update(|cx| crate::outside::install(fake.clone(), cx));
+
+        let store = Database::new(store);
+        let shared = store.clone();
+        let proj_a = PathBuf::from("/private/tmp/inbox-r2-11-a");
+        let proj_b = PathBuf::from("/private/tmp/inbox-r2-11-b");
+        let window = cx.update(|cx| {
+            let proj_a = proj_a.clone();
+            let proj_b = proj_b.clone();
+            cx.open_window(Default::default(), |window, cx| {
+                cx.new(|cx| {
+                    Inbox::new(
+                        store,
+                        cx.new(|_| InboxService::default()),
+                        vec![proj_a.clone(), proj_b],
+                        proj_a,
+                        window,
+                        cx,
+                    )
+                })
+            })
+            .unwrap()
+        });
+        window
+            .update(cx, |inbox, _, cx| {
+                assert!(!inbox.save.loaded);
+                inbox.refresh_on_open(cx);
+                inbox.set_context(vec![proj_a.clone(), proj_b.clone()], proj_b.clone(), cx);
+                assert!(!inbox.list.loading, "must wait for ViewState::load");
+                assert!(inbox.list.refresh_queued);
+                assert_eq!(fake.asked("inbox_list"), 0);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            fake.asked("inbox_list"),
+            1,
+            "providers are fetched once after stored filters load"
+        );
+        {
+            let calls = recorded.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            let (_, state) = &calls[0];
+            assert!(state.filters.assigned_to_me);
+            assert!(state.filters.status.open);
+            assert_eq!(state.hidden_linear_teams, vec!["ops"]);
+            assert_eq!(state.hidden_jira_projects, vec!["ENG"]);
+            assert_eq!(
+                state.filters.hidden_projects,
+                vec![proj_a.to_string_lossy().into_owned()]
+            );
+        }
+        window
+            .read_with(cx, |inbox, _| {
+                assert_eq!(inbox.unread_count(), 2, "unread marks are not wiped");
+            })
+            .unwrap();
+        cx.executor().advance_clock(SAVE_DELAY);
+        cx.run_until_parked();
+        let saved: ViewState = serde_json::from_str(
+            &shared
+                .lock()
+                .unwrap()
+                .setting("native-inbox-state")
+                .unwrap()
+                .expect("view state saved"),
+        )
+        .unwrap();
+        assert!(saved.seen.seeded);
+        assert_eq!(
+            saved.seen.items.get(&item("github", 1, "").key()).copied(),
+            Some(model::timestamp_ms("2026-01-01T00:00:00Z")),
+            "existing read mark stays older than the new update"
+        );
+        assert!(
+            !saved.seen.items.contains_key(&item("github", 2, "").key()),
+            "new item stays unread"
+        );
+    }
+
+    #[gpui::test]
+    fn finish_refresh_before_loaded_does_not_seed_seen_or_keep_snapshot(cx: &mut TestAppContext) {
+        let store = monocode_core::store::Store::open(Path::new(":memory:")).unwrap();
+        let mut stored = ViewState::default();
+        stored.filters.assigned_to_me = true;
+        stored.seen.seeded = true;
+        stored.seen.mark(&item("github", 1, "2026-01-01T00:00:00Z"));
+        stored.save(&store).unwrap();
+
+        let fake = std::sync::Arc::new(crate::outside::fake::Fake {
+            inbox_list: Some(std::sync::Arc::new(|_, state| {
+                assert!(state.filters.assigned_to_me);
+                let mut snapshot = connected(&["github"]);
+                snapshot.items = vec![
+                    item("github", 1, "2026-01-02T00:00:00Z"),
+                    item("github", 2, "2026-01-02T00:00:00Z"),
+                ];
+                snapshot
+            })),
+            ..Default::default()
+        });
+        cx.update(|cx| crate::outside::install(fake.clone(), cx));
+
+        let store = Database::new(store);
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |window, cx| {
+                cx.new(|cx| {
+                    Inbox::new(
+                        store,
+                        cx.new(|_| InboxService::default()),
+                        vec![],
+                        PathBuf::from("/private/tmp/inbox-r2-11-finish"),
+                        window,
+                        cx,
+                    )
+                })
+            })
+            .unwrap()
+        });
+        window
+            .update(cx, |inbox, _, cx| {
+                assert!(!inbox.save.loaded);
+                let mut early = connected(&["github"]);
+                early.items = vec![
+                    item("github", 1, "2026-01-02T00:00:00Z"),
+                    item("github", 2, "2026-01-02T00:00:00Z"),
+                ];
+                let scope = inbox.fetch_scope();
+                inbox.finish_refresh(scope, 1, early, Ok(vec![]), cx);
+                assert!(!inbox.list.state.seen.seeded);
+                assert!(inbox.list.state.seen.items.is_empty());
+                assert!(inbox.list.snapshot.items.is_empty());
+                assert!(!inbox.save.dirty);
+                assert!(inbox.list.refresh_queued);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(fake.asked("inbox_list"), 1);
+        window
+            .read_with(cx, |inbox, _| {
+                assert!(inbox.save.loaded);
+                assert_eq!(inbox.unread_count(), 2);
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn refresh_on_open_and_set_context_skip_provider_fetch_without_outside(
+        cx: &mut TestAppContext,
+    ) {
+        let window = open(cx);
+        cx.run_until_parked();
+        let proj_a = PathBuf::from("/private/tmp/inbox-r2-12-a");
+        let proj_b = PathBuf::from("/private/tmp/inbox-r2-12-b");
+        window
+            .update(cx, |inbox, _, cx| {
+                assert!(inbox.save.loaded);
+                inbox.refresh_on_open(cx);
+                assert!(
+                    !inbox.list.loading,
+                    "refresh_on_open must not start a fetch without outside"
+                );
+                inbox.set_context(vec![proj_a.clone(), proj_b.clone()], proj_b.clone(), cx);
+                assert!(
+                    !inbox.list.loading,
+                    "set_context must not start a fetch without outside"
+                );
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .read_with(cx, |inbox, _| {
+                assert!(!inbox.list.loading);
+                assert!(inbox.list.fetched.is_none());
+                assert!(inbox.list.snapshot.connections.is_empty());
+                assert!(inbox.list.snapshot.errors.is_empty());
             })
             .unwrap();
     }

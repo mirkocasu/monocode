@@ -168,6 +168,11 @@ impl Inbox {
         self.list.unread
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_loading(&self) -> bool {
+        self.list.loading
+    }
+
     pub(super) fn recount_unread(&mut self, cx: &mut Context<Self>) {
         let unread = self.list.state.seen.unread_count(&self.list.snapshot.items);
         if self.list.unread != unread {
@@ -186,8 +191,13 @@ impl Inbox {
     /// (just started by a new context, or by the poll), or one that answered a
     /// moment ago, is as good.
     pub(crate) fn refresh_on_open(&mut self, cx: &mut Context<Self>) {
-        let answered =
-            self.list.snapshot.errors.is_empty() && !self.list.snapshot.connections.is_empty();
+        let answered = self.list.snapshot.errors.is_empty()
+            && !self.list.snapshot.connections.is_empty()
+            && self
+                .list
+                .fetched
+                .as_ref()
+                .is_none_or(|(scope, _)| *scope == self.fetch_scope());
         if open_refresh_due(
             self.list.loading,
             answered,
@@ -198,10 +208,13 @@ impl Inbox {
     }
 
     pub(crate) fn refresh(&mut self, cx: &mut Context<Self>) {
-        if self.list.loading {
+        if self.list.loading || !self.save.loaded {
             self.list.refresh_queued = true;
             return;
         }
+        let Some(outside) = crate::outside::get(cx) else {
+            return;
+        };
         self.list.loading = true;
         self.list.last_refresh = Instant::now();
         let started = monocode_core::time::now_ms();
@@ -211,7 +224,7 @@ impl Inbox {
         let scope = self.fetch_scope();
         let store = self.store.clone();
         let task = cx.background_executor().spawn(async move {
-            let snapshot = service.list(&projects, &state);
+            let snapshot = outside.inbox_list(&service, &projects, &state);
             let linked = store.read(|db| db.linked_sessions()).map(|sessions| {
                 sessions
                     .into_iter()
@@ -223,67 +236,82 @@ impl Inbox {
         cx.spawn(async move |this, cx| {
             let (snapshot, linked) = task.await;
             let _ = this.update(cx, |this, cx| {
-                this.list.loading = false;
-                if scope != this.fetch_scope() {
-                    this.list.refresh_queued = false;
-                    this.refresh(cx);
-                    return;
-                }
-                let snapshot = merge(&this.list.snapshot, snapshot);
-                this.list.state.seen.seed(&snapshot.items);
-                this.set_snapshot(snapshot, cx);
-                this.list.fetched = Some((scope, started));
-                this.connections_service.update(cx, |connections, cx| {
-                    connections.record(&this.list.snapshot, cx)
-                });
-                // After a GitHub outage the list repeats its last items.
-                if !this.list.snapshot.errors.contains_key(&Provider::GitHub) {
-                    crate::transcript::WorkItems::refresh_from_inbox(&this.list.snapshot.items, cx);
-                }
-                match linked {
-                    Ok(linked) => {
-                        this.set_linked(linked);
-                        this.sessions_error = None;
-                    }
-                    Err(error) => {
-                        this.sessions_error =
-                            Some(format!("Related threads could not be read: {error}"));
-                    }
-                }
-                if this.active
-                    && let Some(item) = this.item()
-                {
-                    this.list.state.seen.mark(&item);
-                }
-                this.list
-                    .state
-                    .seen
-                    .prune(&this.list.snapshot, monocode_core::time::now_ms() as i64);
-                this.recount_unread(cx);
-                if let Some(source) = fallback_source(&this.list.snapshot, this.list.state.source) {
-                    this.list.state.source = source;
-                }
-                this.save(cx);
-                if this.list.selected.is_some()
-                    && this
-                        .item()
-                        .is_none_or(|item| item.provider != this.list.state.source)
-                {
-                    this.deselect(cx);
-                }
-                if this.active
-                    && this.list.selected.is_none()
-                    && let Some(key) = this.first_visible_key(cx)
-                {
-                    this.select(key, cx);
-                }
-                if std::mem::take(&mut this.list.refresh_queued) {
-                    this.refresh(cx);
-                }
-                cx.notify();
+                this.finish_refresh(scope, started, snapshot, linked, cx);
             });
         })
         .detach();
+        cx.notify();
+    }
+
+    pub(super) fn finish_refresh(
+        &mut self,
+        scope: String,
+        started: u64,
+        snapshot: Snapshot,
+        linked: Result<Vec<Linked>, String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.list.loading = false;
+        if !self.save.loaded {
+            self.list.refresh_queued = true;
+            cx.notify();
+            return;
+        }
+        if scope != self.fetch_scope() {
+            self.list.refresh_queued = false;
+            self.refresh(cx);
+            return;
+        }
+        let snapshot = merge(&self.list.snapshot, snapshot);
+        self.list.state.seen.seed(&snapshot.items);
+        self.set_snapshot(snapshot, cx);
+        self.list.fetched = Some((scope, started));
+        self.connections_service.update(cx, |connections, cx| {
+            connections.record(&self.list.snapshot, cx)
+        });
+        // After a GitHub outage the list repeats its last items.
+        if !self.list.snapshot.errors.contains_key(&Provider::GitHub) {
+            crate::transcript::WorkItems::refresh_from_inbox(&self.list.snapshot.items, cx);
+        }
+        match linked {
+            Ok(linked) => {
+                self.set_linked(linked);
+                self.sessions_error = None;
+            }
+            Err(error) => {
+                self.sessions_error = Some(format!("Related threads could not be read: {error}"));
+            }
+        }
+        if self.active
+            && let Some(item) = self.item()
+        {
+            self.list.state.seen.mark(&item);
+        }
+        self.list
+            .state
+            .seen
+            .prune(&self.list.snapshot, monocode_core::time::now_ms() as i64);
+        self.recount_unread(cx);
+        if let Some(source) = fallback_source(&self.list.snapshot, self.list.state.source) {
+            self.list.state.source = source;
+        }
+        self.save(cx);
+        if self.list.selected.is_some()
+            && self
+                .item()
+                .is_none_or(|item| item.provider != self.list.state.source)
+        {
+            self.deselect(cx);
+        }
+        if self.active
+            && self.list.selected.is_none()
+            && let Some(key) = self.first_visible_key(cx)
+        {
+            self.select(key, cx);
+        }
+        if std::mem::take(&mut self.list.refresh_queued) {
+            self.refresh(cx);
+        }
         cx.notify();
     }
 
