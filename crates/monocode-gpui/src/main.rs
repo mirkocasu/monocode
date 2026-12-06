@@ -121,6 +121,7 @@ fn quit(cx: &mut App) {
     if notifications::updater::defer_quit(cx) {
         return;
     }
+    hide_while_shutting_down(cx);
     let shutdown = cx
         .background_executor()
         .spawn(async { monocode_core::process::shutdown_all() });
@@ -131,12 +132,26 @@ fn quit(cx: &mut App) {
     .detach();
 }
 
+/// Shutdown gives running turns a moment to stop and save. Get out of the way
+/// at once so the quit feels immediate. Only macOS can hide an application;
+/// elsewhere minimize its windows.
+fn hide_while_shutting_down(cx: &mut App) {
+    if cfg!(target_os = "macos") {
+        cx.hide();
+        return;
+    }
+    for window in cx.windows() {
+        let _ = window.update(cx, |_, window, _| window.minimize_window());
+    }
+}
+
 /// Quit, then relaunch the same app once this process has exited. Like `quit`,
 /// it waits for a running update installation.
 fn restart(cx: &mut App) {
     if notifications::updater::defer_restart(cx) {
         return;
     }
+    hide_while_shutting_down(cx);
     let shutdown = cx
         .background_executor()
         .spawn(async { monocode_core::process::shutdown_all() });
@@ -391,6 +406,14 @@ fn main() {
     let seeded = seeds.seed(&db, &cwd);
     #[cfg(not(feature = "dev"))]
     let seeded = false;
+    // A crash, force-quit or kill leaves provider processes running. Stop them
+    // off the launch path.
+    std::thread::spawn(|| {
+        let reaped = monocode_core::orphans::reap();
+        if reaped > 0 {
+            eprintln!("Stopped {reaped} provider processes left by the previous run");
+        }
+    });
     // The fixtures add sessions, so only an unseeded store reuses the first read.
     let mut sessions = match saved_sessions.filter(|_| !seeded) {
         Some(sessions) => sessions,

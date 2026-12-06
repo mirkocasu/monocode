@@ -151,7 +151,7 @@ fn azure_devops_list_work_items_for(
 ) -> Result<Vec<Item>, String> {
     validate_kind(kind, Provider::AzureDevOps)?;
     let (project, repo_name) = split_repo(repo)?;
-    let limit = limit.clamp(1, 100);
+    let limit = limit.clamp(1, super::MAX_FETCH_LIMIT);
     if kind == "pr" {
         return azure_list_prs_for(config, &project, &repo_name, state, limit);
     }
@@ -164,7 +164,7 @@ fn azure_devops_list_todos_for(
     limit: u32,
 ) -> Result<Vec<Item>, String> {
     validate_kind(kind, Provider::AzureDevOps)?;
-    let limit = limit.clamp(1, 100);
+    let limit = limit.clamp(1, super::MAX_FETCH_LIMIT);
     if kind == "pr" {
         return azure_list_pr_reviews_for(config, limit);
     }
@@ -390,12 +390,10 @@ fn azure_list_prs_for(
 ) -> Result<Vec<Item>, String> {
     let repo = format!("{project}/{repo_name}");
     if state.trim().eq_ignore_ascii_case("all") {
-        let mut active = azure_fetch_prs(config, project, repo_name, &repo, "active", limit * 2)?;
-        let mut completed =
-            azure_fetch_prs(config, project, repo_name, &repo, "completed", limit * 2)?;
+        let mut active = azure_fetch_prs(config, project, repo_name, &repo, "active", limit)?;
+        let mut completed = azure_fetch_prs(config, project, repo_name, &repo, "completed", limit)?;
         // Abandoned PRs surface through the "all" view too, like closed GitHub PRs.
-        let mut abandoned =
-            azure_fetch_prs(config, project, repo_name, &repo, "abandoned", limit * 2)?;
+        let mut abandoned = azure_fetch_prs(config, project, repo_name, &repo, "abandoned", limit)?;
         let mut items = Vec::new();
         items.append(&mut active);
         items.append(&mut completed);
@@ -415,46 +413,75 @@ fn azure_fetch_prs(
     status: &str,
     limit: u32,
 ) -> Result<Vec<Item>, String> {
-    let path = format!(
-        "/{}/_apis/git/repositories/{}/pullrequests?searchCriteria.status={}&$top={}&api-version={}",
-        encode_segment(project),
-        encode_segment(repo_name),
-        status,
-        limit.clamp(1, 100),
-        API_VERSION
-    );
-    let response = azure_get(config, &path)?;
-    parse_pr_list(&response.value, repo, &config.url)
+    let page = super::PAGE_SIZE as usize;
+    let mut items = Vec::new();
+    // `$skip` counts the rows the service sent, which parsing may drop.
+    let mut sent = 0;
+    loop {
+        let path = format!(
+            "/{}/_apis/git/repositories/{}/pullrequests?searchCriteria.status={}&$top={}&$skip={}&api-version={}",
+            encode_segment(project),
+            encode_segment(repo_name),
+            status,
+            page,
+            sent,
+            API_VERSION
+        );
+        let response = azure_get(config, &path)?;
+        let returned = response
+            .value
+            .get("value")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        items.extend(parse_pr_list(&response.value, repo, &config.url)?);
+        sent += returned;
+        if returned == 0 || returned < page || items.len() >= limit as usize {
+            break;
+        }
+    }
+    items.truncate(limit as usize);
+    Ok(items)
 }
 
 fn azure_list_pr_reviews_for(config: &AzureDevOpsConfig, limit: u32) -> Result<Vec<Item>, String> {
     let user_id = azure_current_user_id(config)?;
-    let path = format!(
-        "/_apis/git/pullrequests?searchCriteria.status=active&searchCriteria.reviewerId={}&$top={}&api-version={}",
-        encode_segment(&user_id),
-        limit.clamp(1, 100),
-        API_VERSION
-    );
-    let response = azure_get(config, &path)?;
-    let rows = response
-        .value
-        .get("value")
-        .and_then(Value::as_array)
-        .ok_or_else(|| "Azure DevOps did not return pull requests".to_string())?;
+    let page = super::PAGE_SIZE as usize;
     let mut items = Vec::new();
-    for row in rows {
-        let (project, repo_name) = pr_repo_parts(row);
-        let repo = match (project, repo_name) {
-            (Some(project), Some(repo_name)) => format!("{project}/{repo_name}"),
-            _ => continue,
-        };
-        if let Some(mut item) = parse_pr(row, &repo, &config.url) {
-            if item.attention_reason.is_empty() {
-                item.attention_reason = "review_requested".into();
+    // `$skip` counts the rows the service sent, which this loop may drop.
+    let mut sent = 0;
+    loop {
+        let path = format!(
+            "/_apis/git/pullrequests?searchCriteria.status=active&searchCriteria.reviewerId={}&$top={}&$skip={}&api-version={}",
+            encode_segment(&user_id),
+            page,
+            sent,
+            API_VERSION
+        );
+        let response = azure_get(config, &path)?;
+        let rows = response
+            .value
+            .get("value")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "Azure DevOps did not return pull requests".to_string())?;
+        for row in rows {
+            let (project, repo_name) = pr_repo_parts(row);
+            let repo = match (project, repo_name) {
+                (Some(project), Some(repo_name)) => format!("{project}/{repo_name}"),
+                _ => continue,
+            };
+            if let Some(mut item) = parse_pr(row, &repo, &config.url) {
+                if item.attention_reason.is_empty() {
+                    item.attention_reason = "review_requested".into();
+                }
+                items.push(item);
             }
-            items.push(item);
+        }
+        sent += rows.len();
+        if rows.is_empty() || rows.len() < page || items.len() >= limit as usize {
+            break;
         }
     }
+    items.truncate(limit as usize);
     Ok(items)
 }
 
@@ -467,13 +494,15 @@ fn azure_list_wit_for(
     state: &str,
     limit: u32,
 ) -> Result<Vec<Item>, String> {
-    let limit = limit.clamp(1, 100);
+    let limit = limit.clamp(1, super::MAX_FETCH_LIMIT);
     let wiql = wit_wiql(project, assigned_to_me, state);
     let ids = azure_query_wit_ids(config, &wiql, limit)?;
-    if ids.is_empty() {
-        return Ok(Vec::new());
+    let mut items = Vec::new();
+    for chunk in ids.chunks(super::PAGE_SIZE as usize) {
+        items.extend(azure_fetch_wit_batch(config, chunk)?);
     }
-    azure_fetch_wit_batch(config, &ids)
+    items.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    Ok(items)
 }
 
 fn wit_wiql(project: Option<&str>, assigned_to_me: bool, state: &str) -> String {

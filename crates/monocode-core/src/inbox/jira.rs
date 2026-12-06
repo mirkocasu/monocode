@@ -94,6 +94,8 @@ impl Adapter for Jira<'_> {
             return Ok(Listing {
                 items: vec![],
                 options,
+                partial: vec![],
+                capped: false,
             });
         }
         let jql = issue_jql(
@@ -105,14 +107,16 @@ impl Adapter for Jira<'_> {
                 &visible
             },
         );
-        let data = jira_post(
-            &config,
-            "/rest/api/3/search/jql",
-            &json!({ "jql": jql, "maxResults": request.limit.clamp(1, 100), "fields": ISSUE_FIELDS }),
-        )?;
+        let limit = request.limit.clamp(1, super::MAX_FETCH_LIMIT) as usize;
+        let items = fetch_jira_issues(&config.site, &jql, limit, |body| {
+            jira_post(&config, "/rest/api/3/search/jql", body)
+        })?;
+        let capped = items.len() >= limit;
         Ok(Listing {
-            items: parse_jira_issues(&data, &config.site)?,
+            items,
             options,
+            partial: vec![],
+            capped,
         })
     }
 
@@ -155,6 +159,45 @@ impl Adapter for Jira<'_> {
         }
         Ok(comment_url(&config.site, key, &id))
     }
+}
+
+fn fetch_jira_issues(
+    site: &str,
+    jql: &str,
+    limit: usize,
+    mut fetch: impl FnMut(&Value) -> Result<Value, String>,
+) -> Result<Vec<Item>, String> {
+    let mut issues = Vec::new();
+    let mut token: Option<String> = None;
+    let mut seen_tokens = std::collections::HashSet::new();
+    loop {
+        let remaining = limit.saturating_sub(issues.len());
+        if remaining == 0 {
+            break;
+        }
+        let mut body = json!({
+            "jql": jql,
+            "maxResults": remaining.min(super::PAGE_SIZE as usize),
+            "fields": ISSUE_FIELDS,
+        });
+        if let Some(token) = &token {
+            body["nextPageToken"] = json!(token);
+        }
+        let data = fetch(&body)?;
+        issues.extend(parse_jira_issues(&data, site)?);
+        let next = trimmed_field(&data, "nextPageToken").filter(|token| !token.is_empty());
+        match next {
+            Some(next) if issues.len() < limit => {
+                if !seen_tokens.insert(next.clone()) {
+                    return Err("Jira issue pagination did not advance".into());
+                }
+                token = Some(next);
+            }
+            _ => break,
+        }
+    }
+    issues.truncate(limit);
+    Ok(issues)
 }
 
 fn status_for(config: Option<&JiraConfig>) -> Status {
@@ -937,5 +980,57 @@ mod tests {
         );
         assert_eq!(rich_text(Some(&json!("  plain  "))), "plain");
         assert_eq!(rich_text(None), "");
+    }
+
+    #[test]
+    fn issues_page_until_done_and_stop_on_a_repeated_token() {
+        let issue = |key: &str| {
+            json!({
+                "id": key,
+                "key": key,
+                "fields": {
+                    "summary": key,
+                    "updated": "2026-10-01T10:00:00.000+0000",
+                    "status": { "name": "Open", "statusCategory": { "key": "new" } },
+                    "project": { "id": "1", "key": "ENG", "name": "Eng" }
+                }
+            })
+        };
+        let mut seen = Vec::new();
+        let items = fetch_jira_issues(
+            "https://team.atlassian.net",
+            "ORDER BY updated DESC",
+            5,
+            |body| {
+                let token = body
+                    .get("nextPageToken")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                seen.push(token.clone());
+                match token.as_deref() {
+                    None => Ok(json!({ "issues": [issue("ENG-1")], "nextPageToken": "tok-2" })),
+                    Some("tok-2") => Ok(json!({ "issues": [issue("ENG-2")] })),
+                    other => panic!("unexpected token {other:?}"),
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(seen, vec![None, Some("tok-2".to_string())]);
+        assert_eq!(
+            items
+                .iter()
+                .map(|i| i.identifier.as_str())
+                .collect::<Vec<_>>(),
+            vec!["ENG-1", "ENG-2"]
+        );
+
+        let err = fetch_jira_issues(
+            "https://team.atlassian.net",
+            "ORDER BY updated DESC",
+            5,
+            |_| Ok(json!({ "issues": [issue("ENG-1")], "nextPageToken": "stuck" })),
+        )
+        .unwrap_err();
+        assert!(err.contains("did not advance"), "{err}");
     }
 }

@@ -1487,3 +1487,56 @@ fn a_diff_id_names_its_side_and_path() {
     }
     assert_eq!(parse_diff_id("a.rs"), None);
 }
+
+#[cfg(unix)]
+#[test]
+fn upstream_lookup_keeps_a_timeout_apart_from_a_missing_upstream() {
+    let lookup = |script: &str, timeout: Duration| {
+        upstream_from_output(
+            crate::util::run::Run::new("/bin/sh")
+                .args(["-c", script])
+                .deadline(timeout)
+                .run_blocking(),
+        )
+    };
+    let limit = Duration::from_secs(5);
+    assert_eq!(lookup("printf 'origin/main\\n'", limit), Ok(true));
+    // Exit 128 with no stdout is how git reports a branch without an upstream.
+    assert_eq!(lookup("exit 128", limit), Ok(false));
+    assert!(lookup("exec sleep 10", Duration::from_millis(50)).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failing_clean_filter_errors_instead_of_returning_an_empty_or_partial_list() {
+    let dir = tmp();
+    let dir = dir.path();
+    assert!(init_git_commit(
+        dir,
+        &[
+            ("a.bin", "one\n"),
+            (".gitattributes", "*.bin filter=broken\n")
+        ],
+    ));
+    assert!(git(
+        dir,
+        &[
+            "config",
+            "filter.broken.clean",
+            "echo filter boom >&2; exit 1"
+        ]
+    ));
+    assert!(git(dir, &["config", "filter.broken.required", "true"]));
+    std::fs::write(dir.join("a.bin"), "two\n").unwrap();
+    std::fs::write(dir.join("untracked.txt"), "hello\n").unwrap();
+
+    for (name, result) in [
+        ("diff_index", diff_index(dir).map(|_| ())),
+        ("diff_files", diff_files(dir).map(|_| ())),
+        ("diff_stats", diff_stats(dir).map(|_| ())),
+        ("discard_all", discard_all(dir)),
+    ] {
+        let err = result.expect_err(&format!("{name} must surface the clean filter error"));
+        assert!(err.contains("filter boom"), "{name}: {err}");
+    }
+}
