@@ -93,15 +93,11 @@ impl LineLayout {
             }
         }
 
-        if self.len == 1 {
-            if x > self.width / 2. {
-                return 1;
-            } else {
-                return 0;
-            }
+        if self.width - x < x - prev_x {
+            self.len
+        } else {
+            prev_index
         }
-
-        self.len
     }
 
     /// The x position of the character at the given index
@@ -248,7 +244,9 @@ impl LineLayout {
             let next_x = glyphs.peek().map_or(self.width, |(_, _, x)| *x);
             let width = next_x - last_boundary_x;
 
-            if width > wrap_width && boundary > last_boundary {
+            // Spaces at the end of a row hang past the wrap width, as in NSTextView and CSS,
+            // so they never move the word before them to the next row.
+            if ch != ' ' && width > wrap_width && boundary > last_boundary {
                 // When used line_clamp, we should limit the number of lines.
                 if let Some(max_lines) = max_lines
                     && boundaries.len() >= max_lines.saturating_sub(1)
@@ -407,7 +405,9 @@ impl WrappedLineLayout {
         position_in_unwrapped_line.x += wrapped_line_start_x;
         if position_in_unwrapped_line.x < wrapped_line_start_x {
             Err(wrapped_line_start_index)
-        } else if position_in_unwrapped_line.x >= wrapped_line_end_x {
+        } else if position_in_unwrapped_line.x >= wrapped_line_end_x
+            || (closest && self.wrap_width.is_some_and(|w| position.x >= w))
+        {
             Err(wrapped_line_end_index)
         } else {
             if closest {
@@ -447,6 +447,7 @@ impl WrappedLineLayout {
             } else {
                 let line_start_x = self.unwrapped_layout.x_for_index(line_start_ix);
                 let x = self.unwrapped_layout.x_for_index(index) - line_start_x;
+                let x = self.wrap_width.map_or(x, |wrap_width| x.min(wrap_width));
                 return Some(point(x, line_y));
             }
         }
@@ -1188,5 +1189,114 @@ mod tests {
 
         let positions = glyph_x_positions(&layout);
         assert_eq!(positions, vec![0.5, 0.5]);
+    }
+
+    #[test]
+    fn test_hanging_spaces_do_not_wrap_and_clamp_caret_and_hit_test() {
+        let text = "aa bb   ";
+        let glyphs: Vec<_> = text
+            .char_indices()
+            .enumerate()
+            .map(|(ix, (byte_ix, _))| glyph_at(ix as f32 * 10., byte_ix))
+            .collect();
+        let layout = LineLayout {
+            font_size: px(16.),
+            width: px(80.),
+            ascent: px(12.),
+            descent: px(4.),
+            runs: vec![ShapedRun {
+                font_id: FontId(0),
+                glyphs,
+            }],
+            len: text.len(),
+        };
+        let wrap_width = px(50.);
+        let boundaries = layout.compute_wrap_boundaries(text, wrap_width, None);
+        assert!(boundaries.is_empty());
+
+        let wrapped = WrappedLineLayout {
+            unwrapped_layout: Arc::new(layout),
+            wrap_boundaries: boundaries,
+            wrap_width: Some(wrap_width),
+        };
+        assert_eq!(
+            wrapped.position_for_index(text.len(), px(20.)),
+            Some(point(wrap_width, px(0.)))
+        );
+        assert_eq!(
+            wrapped.closest_index_for_position(point(wrap_width, px(10.)), px(20.)),
+            Err(text.len())
+        );
+
+        let text_next = "aa bb   c";
+        let glyphs_next: Vec<_> = text_next
+            .char_indices()
+            .enumerate()
+            .map(|(ix, (byte_ix, _))| glyph_at(ix as f32 * 10., byte_ix))
+            .collect();
+        let layout_next = LineLayout {
+            font_size: px(16.),
+            width: px(90.),
+            ascent: px(12.),
+            descent: px(4.),
+            runs: vec![ShapedRun {
+                font_id: FontId(0),
+                glyphs: glyphs_next,
+            }],
+            len: text_next.len(),
+        };
+        let boundaries_next = layout_next.compute_wrap_boundaries(text_next, wrap_width, None);
+        assert_eq!(
+            boundaries_next.as_slice(),
+            &[WrapBoundary {
+                run_ix: 0,
+                glyph_ix: 8,
+            }]
+        );
+    }
+
+    #[test]
+    fn test_closest_index_for_x_last_character_picks_nearer_side() {
+        let multi = LineLayout {
+            font_size: px(16.),
+            width: px(30.),
+            ascent: px(12.),
+            descent: px(4.),
+            runs: vec![ShapedRun {
+                font_id: FontId(0),
+                glyphs: vec![glyph_at(0., 0), glyph_at(10., 1), glyph_at(20., 2)],
+            }],
+            len: 3,
+        };
+        assert_eq!(multi.closest_index_for_x(px(22.5)), 2);
+        assert_eq!(multi.closest_index_for_x(px(25.)), 2);
+        assert_eq!(multi.closest_index_for_x(px(27.5)), 3);
+        assert_eq!(multi.closest_index_for_x(px(40.)), 3);
+
+        let single_ascii = LineLayout {
+            font_size: px(16.),
+            width: px(10.),
+            ascent: px(12.),
+            descent: px(4.),
+            runs: vec![ShapedRun {
+                font_id: FontId(0),
+                glyphs: vec![glyph_at(0., 0)],
+            }],
+            len: 1,
+        };
+        assert_eq!(single_ascii.closest_index_for_x(px(2.5)), 0);
+        assert_eq!(single_ascii.closest_index_for_x(px(5.)), 0);
+        assert_eq!(single_ascii.closest_index_for_x(px(7.5)), 1);
+
+        let single_multibyte = LineLayout {
+            len: 2,
+            ..single_ascii
+        };
+        assert_eq!(single_multibyte.closest_index_for_x(px(2.5)), 0);
+        assert_eq!(single_multibyte.closest_index_for_x(px(7.5)), 2);
+
+        let empty = LineLayout::default();
+        assert_eq!(empty.closest_index_for_x(px(0.)), 0);
+        assert_eq!(empty.closest_index_for_x(px(5.)), 0);
     }
 }
