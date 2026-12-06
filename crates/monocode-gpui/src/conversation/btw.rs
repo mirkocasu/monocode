@@ -592,6 +592,7 @@ impl Btw {
         self.threads.retain(|thread| !thread.rows.is_empty());
         if self.active().is_none() {
             self.active = self.threads.last().map(|thread| thread.id.clone());
+            self.refresh(cx);
         }
         self.save(cx);
         window.focus(&self.parent_input.focus_handle(cx), cx);
@@ -668,6 +669,12 @@ impl Btw {
     /// `start` on are laid out again.
     fn refresh_from(&mut self, id: &str, start: usize, cx: &mut Context<Self>) {
         if self.active.as_deref() != Some(id) {
+            return;
+        }
+        if self.displayed.as_deref() != Some(id)
+            || start > self.transcript.read(cx).source_rows().len()
+        {
+            self.refresh(cx);
             return;
         }
         if let Some(thread) = self.active() {
@@ -971,6 +978,7 @@ impl Btw {
             } else {
                 self.active = None;
                 self.set_open(false, cx);
+                self.refresh(cx);
             }
         }
         self.save(cx);
@@ -2373,6 +2381,68 @@ mod tests {
             assert_eq!(short_rows.len(), 2);
             assert_ne!(short_id, long_id);
             assert_eq!(btw.transcript.read(cx).source_rows(), thread.rows);
+        });
+    }
+
+    #[gpui::test]
+    fn streaming_chunk_after_closing_empty_tab_syncs_transcript(cx: &mut TestAppContext) {
+        let btw = new_sheet(cx);
+        let window = cx.add_window(|_, _| gpui::Empty);
+        let (id, tx) = ask(&btw, cx);
+        tx.try_send(Stream::Text("First ".into())).unwrap();
+        cx.run_until_parked();
+
+        btw.update(cx, |btw, cx| {
+            btw.new_thread(cx);
+            assert!(btw.transcript.read(cx).source_rows().is_empty());
+        });
+
+        window
+            .update(cx, |_, window, cx| {
+                btw.update(cx, |btw, cx| btw.close(window, cx));
+            })
+            .unwrap();
+        btw.read_with(cx, |btw, cx| {
+            let thread = btw.active().unwrap();
+            assert_eq!(thread.id, id);
+            assert_eq!(btw.displayed.as_deref(), Some(id.as_str()));
+            assert_eq!(btw.transcript.read(cx).source_rows(), thread.rows);
+        });
+
+        tx.try_send(Stream::Text("second".into())).unwrap();
+        cx.run_until_parked();
+        btw.read_with(cx, |btw, cx| {
+            let thread = btw.active().unwrap();
+            assert_eq!(thread.id, id);
+            assert_eq!(btw.displayed.as_deref(), Some(id.as_str()));
+            assert_eq!(answer(thread), "First second");
+            assert_eq!(btw.transcript.read(cx).source_rows(), thread.rows);
+        });
+
+        // Also guard refresh_from directly if displayed/transcript ever lags active.
+        btw.update(cx, |btw, cx| {
+            btw.displayed = None;
+            btw.transcript
+                .update(cx, |view, cx| view.replace_history(Vec::new(), cx));
+        });
+        tx.try_send(Stream::Text(" third".into())).unwrap();
+        cx.run_until_parked();
+        btw.read_with(cx, |btw, cx| {
+            let thread = btw.active().unwrap();
+            assert_eq!(btw.displayed.as_deref(), Some(id.as_str()));
+            assert_eq!(answer(thread), "First second third");
+            assert_eq!(btw.transcript.read(cx).source_rows(), thread.rows);
+        });
+
+        tx.try_send(Stream::Finished(Ok(()))).unwrap();
+        cx.run_until_parked();
+
+        // Removing the last thread clears both displayed and the transcript view.
+        btw.update(cx, |btw, cx| btw.remove(&id, cx));
+        btw.read_with(cx, |btw, cx| {
+            assert!(btw.active.is_none());
+            assert!(btw.displayed.is_none());
+            assert!(btw.transcript.read(cx).source_rows().is_empty());
         });
     }
 
