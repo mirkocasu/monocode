@@ -579,17 +579,41 @@ fn operator_notes_and_conversation_paging_use_the_project_api(cx: &mut TestAppCo
     );
 }
 
+fn git_command(dir: &std::path::Path, args: &[&str]) -> std::process::Command {
+    let mut command = std::process::Command::new("git");
+    command
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args(["-c", "commit.gpgsign=false"])
+        .args(args)
+        .current_dir(dir);
+    command
+}
+
+#[test]
+fn app_commands_git_tests_isolate_git_config() {
+    let command = git_command(std::path::Path::new("."), &["commit", "-qm", "Fixture"]);
+    let envs: std::collections::HashMap<_, _> = command
+        .get_envs()
+        .filter_map(|(k, v)| Some((k.to_str()?, v?.to_str()?)))
+        .collect();
+    assert_eq!(envs.get("GIT_CONFIG_GLOBAL"), Some(&"/dev/null"));
+    assert_eq!(envs.get("GIT_CONFIG_NOSYSTEM"), Some(&"1"));
+    let args: Vec<_> = command.get_args().filter_map(|arg| arg.to_str()).collect();
+    assert!(
+        args.windows(2)
+            .any(|pair| pair == ["-c", "commit.gpgsign=false"]),
+        "commit.gpgsign=false missing from {args:?}"
+    );
+}
+
 #[gpui::test]
 fn operator_creates_selects_and_validates_real_worktrees(cx: &mut TestAppContext) {
     let root = crate::shell::scratch_dir::ScratchDir::new("operator-worktrees");
     let project = root.join("project");
     std::fs::create_dir_all(&project).unwrap();
     let git = |args: &[&str]| {
-        let output = std::process::Command::new("git")
-            .args(args)
-            .current_dir(&project)
-            .output()
-            .unwrap();
+        let output = git_command(&project, args).output().unwrap();
         assert!(
             output.status.success(),
             "{}",

@@ -1739,14 +1739,31 @@ mod tests {
     use gpui::{MouseButton, px};
     use monocode_core::transcript::Role as RowRole;
 
+    fn git_command(root: &std::path::Path, args: &[&str]) -> std::process::Command {
+        let mut command = std::process::Command::new("git");
+        command
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(args)
+            .current_dir(root);
+        command
+    }
+
+    #[test]
+    fn project_rail_git_tests_isolate_git_config() {
+        let command = git_command(std::path::Path::new("."), &["init", "-q"]);
+        let envs: std::collections::HashMap<_, _> = command
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_str()?, v?.to_str()?)))
+            .collect();
+        assert_eq!(envs.get("GIT_CONFIG_GLOBAL"), Some(&"/dev/null"));
+        assert_eq!(envs.get("GIT_CONFIG_NOSYSTEM"), Some(&"1"));
+    }
+
     #[gpui::test]
     fn rail_counts_of_other_projects_follow_their_changes(cx: &mut TestAppContext) {
         let root = crate::shell::scratch_dir::ScratchDir::new("rail-stats");
-        let init = std::process::Command::new("git")
-            .args(["init", "-q"])
-            .current_dir(&root)
-            .status()
-            .unwrap();
+        let init = git_command(&root, &["init", "-q"]).status().unwrap();
         assert!(init.success());
         let other = root.to_string_lossy().to_string();
         let (window, _, _) = crate::shell::tests::window(cx);
