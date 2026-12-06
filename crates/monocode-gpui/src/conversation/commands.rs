@@ -179,6 +179,7 @@ impl Conversation {
         let work = cx.background_executor().spawn(async move {
             let mut commands = None;
             let cancelled = cancel.clone();
+            let mut persisted = false;
             let result = (|| {
                 {
                     let db = locked(&store)?;
@@ -186,6 +187,7 @@ impl Conversation {
                         return Err(reason);
                     }
                     db.write_rows(session, compact_start, &compact_rows)?;
+                    persisted = true;
                 }
                 let binary = outside
                     .and_then(|outside| outside.binary(kind))
@@ -223,27 +225,43 @@ impl Conversation {
                 }
                 Ok(())
             })();
-            compact_tool.state = if cancelled.load(Ordering::Relaxed) {
-                ToolState::Cancelled
-            } else if result.is_ok() {
-                ToolState::Completed
+            let result = if persisted {
+                compact_tool.state = if cancelled.load(Ordering::Relaxed) {
+                    ToolState::Cancelled
+                } else if result.is_ok() {
+                    ToolState::Completed
+                } else {
+                    ToolState::Failed
+                };
+                compact_tool.output = result.as_ref().err().map_or("", String::as_str).into();
+                set_tool_call(&mut compact_rows, 0, &compact_tool);
+                let saved = locked(&store)
+                    .and_then(|store| store.write_rows(session, compact_start, &compact_rows));
+                result.and(saved)
             } else {
-                ToolState::Failed
+                result
             };
-            compact_tool.output = result.as_ref().err().map_or("", String::as_str).into();
-            set_tool_call(&mut compact_rows, 0, &compact_tool);
-            let saved = locked(&store)
-                .and_then(|store| store.write_rows(session, compact_start, &compact_rows));
-            (result.and(saved), context, commands, compact_rows)
+            (result, persisted, context, commands, compact_rows)
         });
         cx.spawn(async move |this, cx| {
-            let (result, context, commands, compact_rows) = work.await;
+            let (result, persisted, context, commands, compact_rows) = work.await;
             let _ = this.update(cx, |this, cx| {
                 this.transcript.update(cx, |view, cx| {
                     if tool_call(view.source_rows(), compact_start)
                         .is_some_and(|row| row.id == compact_id)
                     {
-                        view.patch(compact_start, compact_rows, cx);
+                        if persisted {
+                            view.patch(compact_start, compact_rows, cx);
+                        } else {
+                            let end = compact_start + compact_rows.len();
+                            if view.source_rows().len() == end {
+                                view.truncate_source(compact_start, cx);
+                            } else {
+                                let mut rows = view.source_rows().to_vec();
+                                rows.drain(compact_start..end.min(rows.len()));
+                                view.replace_history(rows, cx);
+                            }
+                        }
                     }
                 });
                 if this.turn.submission_generation() != generation {
@@ -258,7 +276,7 @@ impl Conversation {
                         completion.set_native_commands(commands, cx)
                     });
                 }
-                if source_selected {
+                if persisted && source_selected {
                     this.composer.set_context(Some(context));
                 }
                 this.turn.set_status(match result {
@@ -404,6 +422,103 @@ mod tests {
         window
             .update(visual, |view, _, cx| {
                 assert_eq!(state(view, cx), Some(ToolState::Failed));
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn compact_rejected_by_uncached_edit_recovery_leaves_store_and_transcript_untouched(
+        cx: &mut TestAppContext,
+    ) {
+        use monocode_core::transcript::{Role, Transcript};
+
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let dir = TempDir(std::env::temp_dir().join(format!(
+            "monocode-compact-recovery-{}",
+            monocode_core::util::ids::new_id()
+        )));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let db_path = dir.0.join("native.db");
+
+        let store = Store::open(&db_path).unwrap();
+        let mut summary = store.create("codex", "/missing/compaction").unwrap();
+        summary.provider_id = Some("thread".into());
+        store.provider_id(summary.id, "thread").unwrap();
+        let mut initial = Transcript::default();
+        initial.begin(Role::User);
+        initial.append("Hello");
+        initial.begin(Role::Assistant);
+        initial.append("Hi there");
+        store.write_rows(summary.id, 0, &initial.rows).unwrap();
+        let initial_rows = initial.rows;
+
+        let db = Database::new(store);
+        let session_id = summary.id;
+        let window = cx.update(|cx| {
+            input::bind(cx);
+            crate::popover::bind(cx);
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|cx| {
+                    let mut view = Conversation::new(summary, db.clone(), cx);
+                    view.turn.set_loaded(true);
+                    view.summary.has_messages = true;
+                    view.transcript.update(cx, |t, cx| {
+                        t.patch(0, initial_rows.clone(), cx);
+                    });
+                    view
+                })
+            })
+            .unwrap()
+        });
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+
+        // Mark edit recovery through a second connection so the UI's ReadCache misses.
+        let other = Store::open(&db_path).unwrap();
+        other.mark_edit_recovery_required(session_id).unwrap();
+        drop(other);
+        assert!(db.edit_recovery_reason_cached(session_id).is_none());
+
+        let fake = std::sync::Arc::new(crate::outside::fake::Fake {
+            missing: vec![monocode_core::provider::Kind::Codex],
+            ..Default::default()
+        });
+        window
+            .update(visual, |_, _, cx| crate::outside::install(fake.clone(), cx))
+            .unwrap();
+
+        window
+            .update(visual, |view, _, cx| {
+                view.compact_context(cx);
+            })
+            .unwrap();
+        visual.run_until_parked();
+
+        assert_eq!(fake.asked("binary"), 0);
+        let persisted = crate::store::locked(&db)
+            .unwrap()
+            .load(session_id)
+            .unwrap()
+            .rows;
+        assert_eq!(
+            persisted, initial_rows,
+            "rejected compaction must not write a failed compaction row to SQLite"
+        );
+        window
+            .update(visual, |view, _, cx| {
+                assert_eq!(
+                    view.transcript.read(cx).source_rows(),
+                    initial_rows.as_slice(),
+                    "rejected compaction must remove the unpersisted compaction row from the view"
+                );
+                assert!(!view.turn.busy());
+                assert!(view.turn.status().contains("edit changed provider context"));
+                assert!(view.composer.context().is_none());
             })
             .unwrap();
     }

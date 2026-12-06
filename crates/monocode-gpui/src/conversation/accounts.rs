@@ -7,6 +7,7 @@ use crate::{
 use gpui::{AnyElement, App, Context, EventEmitter, Role, Subscription, div, prelude::*, px};
 use monocode_core::{
     accounts::Profile,
+    agent::Settings,
     catalog::Model,
     provider::Kind,
     transcript::Role as RowRole,
@@ -209,7 +210,11 @@ impl Conversation {
             self.settings.account.attach_root(None);
         }
     }
-    pub(super) fn sync_usage_watch(&mut self, cx: &mut App) {
+    pub(super) fn set_settings(&mut self, settings: Settings, cx: &mut App) {
+        self.settings = settings;
+        self.sync_usage_watch(cx);
+    }
+    pub(crate) fn sync_usage_watch(&mut self, cx: &mut App) {
         if self.settings.usage_limit.is_some() {
             if self.accounts._limited_watch.is_none() {
                 self.accounts._limited_watch = crate::accounts::get(cx)
@@ -1126,6 +1131,177 @@ mod tests {
             limited_notifies.load(std::sync::atomic::Ordering::SeqCst),
             l_before + 1,
             "limited conversation notifies once when countdown text changes"
+        );
+    }
+
+    #[gpui::test]
+    fn usage_watch_stays_synced_across_transferred_and_updated_settings(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use monocode_core::agent::Settings;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let interval = Duration::from_secs(30);
+        let store =
+            Database::new(monocode_core::store::Store::open(Path::new(":memory:")).unwrap());
+        cx.update(|cx| crate::accounts::install(store.clone(), cx));
+        let data = cx.update(|cx| crate::accounts::get(cx).unwrap());
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let tick_count = ticks.clone();
+        let _tick_sub = cx.update(|cx| {
+            cx.subscribe(&data, move |_, _: &crate::accounts::UsageTick, _| {
+                tick_count.fetch_add(1, Ordering::SeqCst);
+            })
+        });
+
+        // Let the shared limited-conversation clock park in Next::Idle.
+        cx.executor().advance_clock(interval * 3);
+        cx.run_until_parked();
+        assert_eq!(ticks.load(Ordering::SeqCst), 0);
+
+        let summary = locked(&store)
+            .unwrap()
+            .create("claude", "/fixture")
+            .unwrap();
+        let view = cx.new(|cx| Conversation::new(summary.clone(), store.clone(), cx));
+
+        // 1) Inheriting a usage limit via install_transfer wakes the idle clock.
+        let future_limit = Settings {
+            usage_limit: Some(Limit {
+                resets_at: Some(monocode_core::time::now_ms() as i64 + 3_600_000),
+                resume_at_reset: false,
+            }),
+            ..Default::default()
+        };
+        view.update(cx, |v, cx| {
+            v.install_transfer(future_limit.clone(), None, cx)
+        });
+        cx.run_until_parked();
+        cx.executor().advance_clock(interval);
+        cx.run_until_parked();
+        let after_transfer = ticks.load(Ordering::SeqCst);
+        assert!(
+            after_transfer > 0,
+            "install_transfer with a usage limit must acquire the shared usage watch"
+        );
+
+        // 2) Replacing with usage_limit: None via install_transfer releases the watch.
+        view.update(cx, |v, cx| {
+            v.install_transfer(Settings::default(), None, cx);
+        });
+        cx.run_until_parked();
+        let after_clear = ticks.load(Ordering::SeqCst);
+        cx.executor().advance_clock(interval * 4);
+        cx.run_until_parked();
+        assert_eq!(
+            ticks.load(Ordering::SeqCst),
+            after_clear,
+            "install_transfer clearing usage_limit must release the 30 s idle timer"
+        );
+
+        // 3) worktree_deleted preserving a usage limit acquires the watch and clearing releases it.
+        view.update(cx, |v, cx| {
+            v.worktree_deleted(summary.clone(), future_limit.clone(), cx);
+        });
+        cx.run_until_parked();
+        cx.executor().advance_clock(interval);
+        cx.run_until_parked();
+        let after_worktree = ticks.load(Ordering::SeqCst);
+        assert!(
+            after_worktree > after_clear,
+            "worktree_deleted with a usage limit must acquire the shared usage watch"
+        );
+
+        view.update(cx, |v, cx| {
+            v.worktree_deleted(summary, Settings::default(), cx);
+        });
+        cx.run_until_parked();
+        let after_worktree_clear = ticks.load(Ordering::SeqCst);
+        cx.executor().advance_clock(interval * 4);
+        cx.run_until_parked();
+        assert_eq!(
+            ticks.load(Ordering::SeqCst),
+            after_worktree_clear,
+            "worktree_deleted clearing usage_limit must release the 30 s idle timer"
+        );
+
+        // 4) seed_new_settings acquires the watch and quick_submit clearing it releases it.
+        let seeded_summary = locked(&store)
+            .unwrap()
+            .create("claude", "/fixture")
+            .unwrap();
+        let seeded = cx.new(|cx| Conversation::new(seeded_summary, store.clone(), cx));
+        seeded.update(cx, |v, cx| v.seed_new_settings(future_limit, cx));
+        cx.run_until_parked();
+        cx.executor().advance_clock(interval);
+        cx.run_until_parked();
+        let after_seed = ticks.load(Ordering::SeqCst);
+        assert!(
+            after_seed > after_worktree_clear,
+            "seed_new_settings with a usage limit must acquire the shared usage watch"
+        );
+
+        seeded.update(cx, |v, cx| {
+            v.quick_submit(String::new(), Settings::default(), cx);
+        });
+        cx.run_until_parked();
+        let after_quick_clear = ticks.load(Ordering::SeqCst);
+        cx.executor().advance_clock(interval * 4);
+        cx.run_until_parked();
+        assert_eq!(
+            ticks.load(Ordering::SeqCst),
+            after_quick_clear,
+            "quick_submit clearing usage_limit must release the 30 s idle timer"
+        );
+
+        // 5) An inherited due limit on a Mono conversation auto-resumes on UsageTick.
+        let mono_summary = locked(&store)
+            .unwrap()
+            .create("claude", "/fixture")
+            .unwrap();
+        let mono_view = cx.new(|cx| {
+            let mut v = Conversation::new(mono_summary, store, cx);
+            v.set_mono_for_test(Some(monocode_core::agent::MonoContext {
+                mono: Default::default(),
+                root: "/fixture".into(),
+                executable: "/fixture/binary".into(),
+            }));
+            v
+        });
+        let resumed = Arc::new(AtomicUsize::new(0));
+        let resumed_count = resumed.clone();
+        let _resumed_sub = cx.update(|cx| {
+            cx.subscribe(&mono_view, move |_, _: &UsageResumed, _| {
+                resumed_count.fetch_add(1, Ordering::SeqCst);
+            })
+        });
+        let due_limit = Settings {
+            usage_limit: Some(Limit {
+                resets_at: Some(monocode_core::time::now_ms() as i64 - 31_000),
+                resume_at_reset: true,
+            }),
+            ..Default::default()
+        };
+        mono_view.update(cx, |v, cx| v.install_transfer(due_limit, None, cx));
+        cx.run_until_parked();
+        cx.executor().advance_clock(interval);
+        cx.run_until_parked();
+        assert_eq!(
+            resumed.load(Ordering::SeqCst),
+            1,
+            "inherited due usage limit must auto-resume when the shared watch wakes"
+        );
+        mono_view.read_with(cx, |v, _| {
+            assert!(v.settings.usage_limit.is_none());
+        });
+        let after_resume = ticks.load(Ordering::SeqCst);
+        cx.executor().advance_clock(interval * 4);
+        cx.run_until_parked();
+        assert_eq!(
+            ticks.load(Ordering::SeqCst),
+            after_resume,
+            "auto-resume must release the shared usage watch"
         );
     }
 }

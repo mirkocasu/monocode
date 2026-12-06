@@ -264,7 +264,6 @@ impl Inbox {
         };
         self.detail.generation += 1;
         let generation = self.detail.generation;
-        self.detail.loading = true;
         self.detail.stale |=
             clear || self.detail.error.is_some() || self.detail.thread_error.is_some();
         self.detail.error = None;
@@ -273,6 +272,10 @@ impl Inbox {
             self.detail.document = None;
             self.detail.documents.clear();
         }
+        if !crate::outside::live(cx) {
+            return;
+        }
+        self.detail.loading = true;
         let service = self.service.clone();
         let cwd = self.document_cwd();
         let known_body = self

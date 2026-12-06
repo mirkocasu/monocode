@@ -251,6 +251,7 @@ impl Conversation {
             }
             if !stopping && let Some(limit) = update.usage_limit {
                 this.settings.usage_limit = Some(limit);
+                this.sync_usage_watch(cx);
             }
             if !this.is_remote() {
                 this.detect_usage_limit(cx);

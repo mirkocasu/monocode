@@ -192,6 +192,7 @@ pub(super) struct Btw {
     /// that has not changed since.
     threads: Vec<Arc<Thread>>,
     active: Option<String>,
+    displayed: Option<String>,
     open: bool,
     /// Still on screen: open, or folding back into the composer.
     rendered: bool,
@@ -349,6 +350,7 @@ impl Btw {
             target,
             threads: Vec::new(),
             active: None,
+            displayed: None,
             open: false,
             rendered: false,
             morph: None,
@@ -635,6 +637,13 @@ impl Btw {
     }
     fn refresh(&mut self, cx: &mut Context<Self>) {
         let Some(thread) = self.active() else {
+            self.displayed = None;
+            self.transcript.update(cx, |view, cx| {
+                if !view.source_rows().is_empty() {
+                    view.replace_history(Vec::new(), cx);
+                }
+                view.streaming(false, cx);
+            });
             cx.notify();
             return;
         };
@@ -642,9 +651,15 @@ impl Btw {
         let streaming = thread.status == "running";
         let provider = thread.provider.clone();
         let model = crate::pickers::model_name(Kind::from_id(&provider), thread.model.as_deref());
+        let switched = self.displayed.as_deref() != Some(thread.id.as_str());
+        self.displayed = Some(thread.id.clone());
         self.transcript.update(cx, |view, cx| {
             view.identity(&provider, &model);
-            view.patch(0, rows, cx);
+            if switched || rows.is_empty() || rows.len() < view.source_rows().len() {
+                view.replace_history(rows, cx);
+            } else {
+                view.patch(0, rows, cx);
+            }
             view.streaming(streaming, cx);
         });
         cx.notify();
@@ -2277,6 +2292,88 @@ mod tests {
                 );
             });
         }
+    }
+
+    #[gpui::test]
+    fn refresh_replaces_transcript_for_new_shorter_and_retried_threads(cx: &mut TestAppContext) {
+        let fake = Arc::new(crate::outside::fake::Fake {
+            missing: vec![Kind::Codex],
+            ..Default::default()
+        });
+        cx.update(|cx| crate::outside::install(fake, cx));
+        let btw = new_sheet(cx);
+
+        let (long_id, long_rows, short_id, short_rows) = btw.update(cx, |btw, cx| {
+            // Tab 1: failed multi-row answer (>12 lines splits across continuation rows).
+            btw.new_thread(cx);
+            let long_id = btw.active.clone().unwrap();
+            let mut long = Transcript::default();
+            long.begin(RowRole::User);
+            long.append("Long question?");
+            long.begin(RowRole::Assistant);
+            long.append(&"Line of failed answer.\n".repeat(40));
+            let long_rows = long.rows;
+            assert!(long_rows.len() > 2, "answer must span multiple rows");
+            let thread = btw.active_mut().unwrap();
+            thread.rows = long_rows.clone();
+            thread.status = "error".into();
+            thread.error = Some("Provider failed".into());
+            btw.refresh(cx);
+            assert_eq!(btw.transcript.read(cx).source_rows(), long_rows);
+
+            // (a) Creating a new empty tab clears the shared transcript view.
+            btw.new_thread(cx);
+            assert!(
+                btw.transcript.read(cx).source_rows().is_empty(),
+                "a new empty /btw tab must not show the previous tab's transcript"
+            );
+
+            // Populate Tab 2 with a shorter 2-row transcript.
+            let short_id = btw.active.clone().unwrap();
+            let mut short = Transcript::default();
+            short.begin(RowRole::User);
+            short.append("Short question?");
+            short.begin(RowRole::Assistant);
+            short.append("Short answer.");
+            let short_rows = short.rows;
+            assert_eq!(short_rows.len(), 2);
+            let thread = btw.active_mut().unwrap();
+            thread.rows = short_rows.clone();
+            thread.status = "completed".into();
+            btw.refresh(cx);
+
+            // (b) Switching from the longer tab to the shorter tab drops trailing rows.
+            btw.select(&long_id, cx);
+            assert_eq!(btw.transcript.read(cx).source_rows(), long_rows);
+            btw.select(&short_id, cx);
+            assert_eq!(
+                btw.transcript.read(cx).source_rows(),
+                short_rows,
+                "switching to a shorter /btw tab must not keep trailing rows from the longer tab"
+            );
+
+            // (c) Retrying the failed multi-row tab drops old continuation rows.
+            btw.select(&long_id, cx);
+            assert_eq!(btw.transcript.read(cx).source_rows(), long_rows);
+            btw.retry(cx);
+            let retried_rows = btw.active().unwrap().rows.clone();
+            assert_eq!(retried_rows.len(), 2);
+            assert_eq!(
+                btw.transcript.read(cx).source_rows(),
+                retried_rows,
+                "retrying a failed multi-row answer must remove stale trailing rows"
+            );
+            (long_id, long_rows, short_id, short_rows)
+        });
+        cx.run_until_parked();
+        btw.read_with(cx, |btw, cx| {
+            let thread = btw.active().unwrap();
+            assert_eq!(thread.id, long_id);
+            assert!(long_rows.len() > thread.rows.len());
+            assert_eq!(short_rows.len(), 2);
+            assert_ne!(short_id, long_id);
+            assert_eq!(btw.transcript.read(cx).source_rows(), thread.rows);
+        });
     }
 
     #[gpui::test]

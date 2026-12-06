@@ -111,15 +111,27 @@ impl TranscriptView {
     pub(crate) fn set_turns(&mut self, turns: HashMap<usize, monocode_core::agent::TurnInfo>) {
         let base = self.base;
         self.turns.retain(|&turn, _| turn <= base);
-        self.turns
-            .extend(turns.into_iter().map(|(turn, info)| (turn + base, info)));
+        self.turns.extend(turns.into_iter().map(|(turn, mut info)| {
+            info.joined_turn = info.joined_turn.map(|root| root + base);
+            (turn + base, info)
+        }));
+        if let Some(mono) = self.mode.mono_mut() {
+            mono.groups.get_mut().clear();
+        }
     }
     /// The window's turn receipts, keyed by store row, as settings save them.
     pub(crate) fn window_turns(&self) -> HashMap<usize, monocode_core::agent::TurnInfo> {
         self.turns
             .iter()
             .filter(|(turn, _)| **turn > self.base)
-            .map(|(turn, info)| (turn - self.base, info.clone()))
+            .map(|(turn, info)| {
+                let mut info = info.clone();
+                info.joined_turn = info
+                    .joined_turn
+                    .filter(|&root| root > self.base)
+                    .map(|root| root - self.base);
+                (turn - self.base, info)
+            })
             .collect()
     }
     /// Reveal a saved search hit. Its row counts from the first turn, so read
@@ -274,6 +286,9 @@ impl TranscriptView {
         self.agent_panels.renumber(f);
         self.note_saved.rekey(|turn| f(*turn));
         indexed::map(&mut self.turns, f);
+        for info in self.turns.values_mut() {
+            info.joined_turn = info.joined_turn.and_then(f).filter(|&root| root > 0);
+        }
         self.action_anchors = std::mem::take(&mut self.action_anchors)
             .into_iter()
             .filter_map(|((at, name), slot)| Some(((f(at)?, name), slot)))
@@ -755,6 +770,214 @@ mod tests {
             assert_eq!(view.history_rows(), &full[50..]);
             assert_eq!(view.turns.len(), 1);
             assert_eq!(view.turns[&1].model, "Window");
+        });
+    }
+
+    #[gpui::test]
+    fn steered_turn_joined_turn_follows_history_pages_and_window_conversion(
+        cx: &mut TestAppContext,
+    ) {
+        use monocode_core::agent::TurnInfo;
+        let older = vec![
+            Row {
+                role: RowRole::User,
+                text: "Old first".into(),
+                first: true,
+                sent_at: Some(1),
+                action: None,
+            },
+            Row {
+                role: RowRole::Tool,
+                text: "{}".into(),
+                first: true,
+                sent_at: None,
+                action: None,
+            },
+            Row {
+                role: RowRole::User,
+                text: "Old steer".into(),
+                first: true,
+                sent_at: Some(2),
+                action: None,
+            },
+            Row {
+                role: RowRole::Assistant,
+                text: "Old done".into(),
+                first: true,
+                sent_at: None,
+                action: None,
+            },
+        ];
+        let k = older.len();
+        let window_rows = vec![
+            Row {
+                role: RowRole::User,
+                text: "First".into(),
+                first: true,
+                sent_at: Some(10),
+                action: None,
+            },
+            Row {
+                role: RowRole::Tool,
+                text: "{}".into(),
+                first: true,
+                sent_at: None,
+                action: None,
+            },
+            Row {
+                role: RowRole::User,
+                text: "Steer".into(),
+                first: true,
+                sent_at: Some(11),
+                action: None,
+            },
+            Row {
+                role: RowRole::Assistant,
+                text: "Done".into(),
+                first: true,
+                sent_at: None,
+                action: None,
+            },
+        ];
+        let page = older;
+        let pager: HistoryPager = Arc::new(move |_, _| {
+            Ok(HistoryPage {
+                rows: page.clone(),
+                turns: HashMap::from([
+                    (
+                        1,
+                        TurnInfo {
+                            model: "Old".into(),
+                            ..Default::default()
+                        },
+                    ),
+                    (
+                        3,
+                        TurnInfo {
+                            joined_turn: Some(1),
+                            model: "Old".into(),
+                            ..Default::default()
+                        },
+                    ),
+                ]),
+                before: None,
+            })
+        });
+        let view = cx.new(|_| TranscriptView::new());
+        view.update(cx, |view, cx| {
+            view.mono_mode("mono", 0xffffff, "Mono", cards::stub());
+            view.install_prepared_history(PreparedHistory::new(window_rows, true), cx);
+            view.set_history_pager(Some(k as i64), Some(pager));
+            view.set_turns(HashMap::from([
+                (
+                    1,
+                    TurnInfo {
+                        model: "M".into(),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    3,
+                    TurnInfo {
+                        joined_turn: Some(1),
+                        model: "M".into(),
+                        ..Default::default()
+                    },
+                ),
+            ]));
+            assert_eq!(view.mono_group_start(3), 1);
+            view.load_older_history(cx);
+        });
+        cx.run_until_parked();
+        view.update(cx, |view, cx| {
+            assert_eq!(view.base, k);
+            assert_eq!(view.turns[&3].joined_turn, Some(1));
+            assert_eq!(view.mono_group_start(3), 1);
+            assert_eq!(
+                view.turns[&(k + 3)].joined_turn,
+                Some(k + 1),
+                "prepending older rows shifts joined_turn alongside turn keys"
+            );
+            assert_eq!(
+                view.mono_group_start(k + 3),
+                k + 1,
+                "steered turn keeps its group after prepending older history"
+            );
+            assert_eq!(view.window_turns()[&3].joined_turn, Some(1));
+
+            // Steer a live turn while older history is loaded (base > 0).
+            view.streaming(true, cx);
+            view.patch(
+                4,
+                vec![
+                    Row {
+                        role: RowRole::User,
+                        text: "Second".into(),
+                        first: true,
+                        sent_at: Some(20),
+                        action: None,
+                    },
+                    Row {
+                        role: RowRole::Tool,
+                        text: "{}".into(),
+                        first: true,
+                        sent_at: None,
+                        action: None,
+                    },
+                ],
+                cx,
+            );
+            view.patch(
+                6,
+                vec![
+                    Row {
+                        role: RowRole::User,
+                        text: "Live steer".into(),
+                        first: true,
+                        sent_at: Some(21),
+                        action: None,
+                    },
+                    Row {
+                        role: RowRole::Assistant,
+                        text: "Reply".into(),
+                        first: true,
+                        sent_at: None,
+                        action: None,
+                    },
+                ],
+                cx,
+            );
+            view.streaming(false, cx);
+            assert_eq!(view.turns[&(k + 7)].joined_turn, Some(k + 5));
+            assert_eq!(view.mono_group_start(k + 7), k + 5);
+
+            let receipts = view.window_turns();
+            assert_eq!(
+                receipts[&7].joined_turn,
+                Some(5),
+                "window_turns converts joined_turn to store-relative numbering"
+            );
+            assert_eq!(
+                projection::group_parent(view.source_rows(), &receipts, 7),
+                Some(5),
+                "mobile projection sees store-relative joined_turn"
+            );
+
+            // set_turns converts store-relative joined_turn back into view numbering.
+            view.set_turns(receipts);
+            assert_eq!(view.turns[&(k + 3)].joined_turn, Some(k + 1));
+            assert_eq!(view.turns[&(k + 7)].joined_turn, Some(k + 5));
+            assert_eq!(view.mono_group_start(k + 7), k + 5);
+
+            // A joined_turn pointing into an older page (<= base) is dropped on window conversion.
+            view.turns.get_mut(&(k + 3)).unwrap().joined_turn = Some(k);
+            assert_eq!(view.window_turns()[&3].joined_turn, None);
+            view.turns.get_mut(&(k + 3)).unwrap().joined_turn = Some(k + 1);
+
+            // Dropping older history shifts joined_turn back into window numbering.
+            view.drop_older_history();
+            assert_eq!(view.turns[&3].joined_turn, Some(1));
+            assert_eq!(view.turns[&7].joined_turn, Some(5));
         });
     }
 

@@ -241,7 +241,7 @@ impl Conversation {
                         if settings.revision > this.settings.revision
                             || (initial && settings.revision >= this.settings.revision)
                         {
-                            this.settings = settings;
+                            this.set_settings(settings, cx);
                             this.composer.set_model(this.settings.model.clone());
                             changed = true;
                         }

@@ -9,6 +9,7 @@ use monocode_core::{
     catalog::{self, Model, RemoteCatalog},
     git::{Snapshot, naming},
     github_star::{self, StarStatus},
+    inbox,
     mcp::{self, McpConnection},
     provider::{self, Kind, NativeCommand, Request},
     session_groups::{self, WorkItem},
@@ -57,6 +58,12 @@ pub(crate) trait Outside: Send + Sync {
     ) -> Option<String>;
     fn git_status(&self, cwd: &Path) -> Result<Snapshot, String>;
     fn github_star(&self) -> StarStatus;
+    fn inbox_list(
+        &self,
+        service: &inbox::Service,
+        projects: &[PathBuf],
+        state: &inbox::ViewState,
+    ) -> inbox::Snapshot;
     /// Runs the provider CLI's browser sign-in for one account and waits for it.
     fn sign_in(&self, kind: Kind, profile: &Profile, cancel: Arc<AtomicBool>)
     -> Result<(), String>;
@@ -143,6 +150,14 @@ impl Outside for Live {
     fn github_star(&self) -> StarStatus {
         github_star::status_blocking()
     }
+    fn inbox_list(
+        &self,
+        service: &inbox::Service,
+        projects: &[PathBuf],
+        state: &inbox::ViewState,
+    ) -> inbox::Snapshot {
+        service.list(projects, state)
+    }
     fn sign_in(
         &self,
         kind: Kind,
@@ -189,6 +204,9 @@ pub(crate) fn live(cx: &App) -> bool {
 pub(crate) mod fake {
     use super::*;
 
+    pub(crate) type InboxList =
+        Arc<dyn Fn(&[PathBuf], &inbox::ViewState) -> inbox::Snapshot + Send + Sync>;
+
     /// Answers from memory what `Live` asks of the machine.
     #[derive(Default)]
     pub(crate) struct Fake {
@@ -201,6 +219,7 @@ pub(crate) mod fake {
         pub commands: Vec<NativeCommand>,
         /// What a sign-in answers; `None` means it succeeds.
         pub sign_in_error: Option<String>,
+        pub inbox_list: Option<InboxList>,
         /// The seam methods asked so far, in order.
         pub asked: std::sync::Mutex<Vec<&'static str>>,
     }
@@ -282,6 +301,18 @@ pub(crate) mod fake {
         }
         fn github_star(&self) -> StarStatus {
             StarStatus::Unavailable
+        }
+        fn inbox_list(
+            &self,
+            _: &inbox::Service,
+            projects: &[PathBuf],
+            state: &inbox::ViewState,
+        ) -> inbox::Snapshot {
+            self.ask("inbox_list");
+            self.inbox_list
+                .as_ref()
+                .map(|list| list(projects, state))
+                .unwrap_or_default()
         }
         fn sign_in(&self, _: Kind, _: &Profile, _: Arc<AtomicBool>) -> Result<(), String> {
             self.ask("sign_in");

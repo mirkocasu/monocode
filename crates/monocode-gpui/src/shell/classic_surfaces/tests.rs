@@ -1061,3 +1061,29 @@ fn inbox_notifies_redraw_the_chrome_only_when_its_marks_change(cx: &mut TestAppC
     }
     assert_eq!(redraws.load(std::sync::atomic::Ordering::Relaxed), 0);
 }
+
+#[gpui::test]
+fn open_inbox_does_not_start_provider_refresh_without_outside(cx: &mut TestAppContext) {
+    let (window, _) = setup(cx, true, false);
+    let inbox = window
+        .update(cx, |shell, window, cx| {
+            shell.open_inbox(window, cx);
+            shell.inbox.clone().unwrap()
+        })
+        .unwrap();
+    assert!(
+        !inbox.read_with(cx, |inbox, _| inbox.is_loading()),
+        "initial open_inbox must not start a provider fetch without outside"
+    );
+    cx.run_until_parked();
+    assert!(!inbox.read_with(cx, |inbox, _| inbox.is_loading()));
+    window
+        .update(cx, |shell, window, cx| shell.open_inbox(window, cx))
+        .unwrap();
+    assert!(
+        !inbox.read_with(cx, |inbox, _| inbox.is_loading()),
+        "re-opening Inbox after load must not start a provider fetch without outside"
+    );
+    cx.run_until_parked();
+    assert!(!inbox.read_with(cx, |inbox, _| inbox.is_loading()));
+}

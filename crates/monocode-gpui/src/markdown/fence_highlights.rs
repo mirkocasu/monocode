@@ -6,7 +6,7 @@ use super::Fence;
 use crate::syntax::{HighlightRequest, HighlightedDocument, Syntax};
 use gpui::{App, SharedString, Task};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     hash::Hash,
     sync::Arc,
 };
@@ -28,11 +28,15 @@ pub(crate) struct FenceHighlights<Id> {
     ready: HashMap<Id, Ready>,
     order: VecDeque<Id>,
     bytes: usize,
+    /// Fences requested during the current render frame; never evicted while visible.
+    active: HashSet<Id>,
     /// The latest version of each fence waiting for its turn.
     wanted: HashMap<Id, Arc<Fence>>,
     queue: VecDeque<Id>,
     /// The fence being highlighted; its id is gone when its row was dropped.
     running: Option<(Option<Id>, Arc<Fence>)>,
+    #[cfg(test)]
+    started: usize,
 }
 
 impl Ready {
@@ -49,9 +53,12 @@ impl<Id> Default for FenceHighlights<Id> {
             ready: HashMap::new(),
             order: VecDeque::new(),
             bytes: 0,
+            active: HashSet::new(),
             wanted: HashMap::new(),
             queue: VecDeque::new(),
             running: None,
+            #[cfg(test)]
+            started: 0,
         }
     }
 }
@@ -60,6 +67,18 @@ impl<Id: Copy + Eq + Hash> FenceHighlights<Id> {
     #[cfg(test)]
     pub(crate) fn asked(&self) -> usize {
         self.queue.len() + usize::from(self.running.is_some()) + self.ready.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn started(&self) -> usize {
+        self.started
+    }
+
+    /// Starts a render frame: trims offscreen entries back to the budget, then
+    /// clears the set of visible fences so this frame can repopulate it.
+    pub(crate) fn begin_frame(&mut self) {
+        self.evict();
+        self.active.clear();
     }
 
     /// The colours for `fence`: the ones made for exactly its code, or for an
@@ -72,6 +91,7 @@ impl<Id: Copy + Eq + Hash> FenceHighlights<Id> {
     /// Asks for `fence` to be highlighted unless it already is, or is being.
     /// A newer version of a fence that is waiting replaces the older one.
     pub(crate) fn want(&mut self, id: Id, fence: &Arc<Fence>) {
+        self.active.insert(id);
         if self
             .ready
             .get(&id)
@@ -99,6 +119,10 @@ impl<Id: Copy + Eq + Hash> FenceHighlights<Id> {
         let id = self.queue.pop_front()?;
         let fence = self.wanted.remove(&id)?;
         self.running = Some((Some(id), fence.clone()));
+        #[cfg(test)]
+        {
+            self.started += 1;
+        }
         Some(fence)
     }
 
@@ -117,14 +141,6 @@ impl<Id: Copy + Eq + Hash> FenceHighlights<Id> {
             self.order.retain(|queued| *queued != id);
             self.bytes -= old.bytes;
         }
-        while self.order.len() >= MAX_ENTRIES || self.bytes + bytes > MAX_BYTES {
-            let Some(oldest) = self.order.pop_front() else {
-                break;
-            };
-            if let Some(evicted) = self.ready.remove(&oldest) {
-                self.bytes -= evicted.bytes;
-            }
-        }
         self.order.push_back(id);
         self.bytes += bytes;
         self.ready.insert(
@@ -137,6 +153,19 @@ impl<Id: Copy + Eq + Hash> FenceHighlights<Id> {
                 bytes,
             },
         );
+        self.evict();
+    }
+
+    fn evict(&mut self) {
+        while self.order.len() > MAX_ENTRIES || self.bytes > MAX_BYTES {
+            let Some(ix) = self.order.iter().position(|id| !self.active.contains(id)) else {
+                break;
+            };
+            let oldest = self.order.remove(ix).unwrap();
+            if let Some(evicted) = self.ready.remove(&oldest) {
+                self.bytes -= evicted.bytes;
+            }
+        }
     }
 
     pub(crate) fn bytes(&self) -> usize {
@@ -170,6 +199,10 @@ impl<Id: Copy + Eq + Hash> FenceHighlights<Id> {
             .filter_map(|(fence, wanted)| Some((id(fence)?, wanted)))
             .collect();
         self.queue = std::mem::take(&mut self.queue)
+            .into_iter()
+            .filter_map(id)
+            .collect();
+        self.active = std::mem::take(&mut self.active)
             .into_iter()
             .filter_map(id)
             .collect();
@@ -332,6 +365,7 @@ mod tests {
         let code = "let a = 1;\n".repeat(3_000);
         assert!(code.len() * 30 > MAX_BYTES);
         for n in 0..30 {
+            highlights.begin_frame();
             highlights.want(prose(10, n), &fence(&format!("{code}let n = {n};\n")));
             run(&mut highlights);
             assert!(highlights.bytes() <= MAX_BYTES);
@@ -355,5 +389,61 @@ mod tests {
         run(&mut highlights);
         assert_eq!(highlights.bytes(), 0);
         assert!(highlights.get(prose(4, 0), &big).is_none());
+    }
+
+    #[test]
+    fn visible_fences_exceeding_byte_budget_reach_a_fixed_point() {
+        let mut highlights = FenceHighlights::default();
+        let big = format!("{}\n", "a".repeat(MAX_BYTES / 2 + 10_000));
+        let a = prose(1, 0);
+        let b = prose(2, 0);
+        let fence_a = Arc::new(Fence::new("", &big));
+        let fence_b = Arc::new(Fence::new("", &big));
+        assert!(fence_a.code.len() <= MAX_BYTES);
+        assert!(fence_a.code.len() + fence_b.code.len() > MAX_BYTES);
+
+        highlights.begin_frame();
+        highlights.want(a, &fence_a);
+        highlights.want(b, &fence_b);
+        assert!(run(&mut highlights).is_some());
+
+        highlights.begin_frame();
+        highlights.want(a, &fence_a);
+        highlights.want(b, &fence_b);
+        assert!(run(&mut highlights).is_some());
+
+        highlights.begin_frame();
+        highlights.want(a, &fence_a);
+        highlights.want(b, &fence_b);
+        assert!(
+            highlights.get(a, &fence_a).is_some(),
+            "first visible fence must not be evicted by the second"
+        );
+        assert!(highlights.get(b, &fence_b).is_some());
+        assert!(
+            highlights.start().is_none(),
+            "both visible fences are ready so nothing is re-queued"
+        );
+        assert_eq!(highlights.started(), 2);
+
+        // Prepending older rows keeps active protection on the shifted ids.
+        let shifted_a = prose(6, 0);
+        let shifted_b = prose(7, 0);
+        highlights.shift(&|(row, n)| Some((row + 5, n)));
+        let offscreen = fence("let c = 3;\n");
+        highlights.want(prose(0, 0), &offscreen);
+        highlights.active.remove(&prose(0, 0));
+        assert!(run(&mut highlights).is_some());
+        assert!(highlights.get(shifted_a, &fence_a).is_some());
+        assert!(highlights.get(shifted_b, &fence_b).is_some());
+        assert!(highlights.get(prose(0, 0), &offscreen).is_none());
+
+        // Once the viewport moves on, the oversized working set trims back within budget.
+        highlights.begin_frame();
+        let small = fence("let d = 4;\n");
+        highlights.want(prose(9, 0), &small);
+        assert!(run(&mut highlights).is_some());
+        assert!(highlights.bytes() <= MAX_BYTES);
+        assert!(highlights.get(prose(9, 0), &small).is_some());
     }
 }

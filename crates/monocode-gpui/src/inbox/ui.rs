@@ -324,8 +324,6 @@ mod tests {
                         project_path: project.to_string_lossy().into_owned(),
                         ..Default::default()
                     };
-                    // Keep the list fetch queued instead of reaching real providers.
-                    inbox.list.loading = true;
                     inbox.set_snapshot(
                         Snapshot {
                             items: vec![item(1, &a), item(2, &b)],

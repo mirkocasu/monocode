@@ -794,9 +794,8 @@ impl Conversation {
                             .unwrap_or_default();
                     }
                     this.composer.set_model(settings.model.clone());
-                    this.settings = settings;
+                    this.set_settings(settings, cx);
                     this.attach_account(cx);
-                    this.sync_usage_watch(cx);
                 }
                 this.remember_session_edits(edits);
                 let pager = this.history_pager();
@@ -862,7 +861,7 @@ impl Conversation {
         }
         self.turn.set_loaded(true);
         self.composer.set_model(settings.model.clone());
-        self.settings = settings;
+        self.set_settings(settings, cx);
         self.composer
             .input()
             .update(cx, |input, cx| input.set_text(prompt, cx));
@@ -1357,7 +1356,7 @@ impl Conversation {
             return;
         }
         self.composer.set_model(settings.model.clone());
-        self.settings = settings;
+        self.set_settings(settings, cx);
         self.attach_account(cx);
         self.turn.set_loaded(true);
         self.turn.set_status("Ready");
@@ -1472,7 +1471,7 @@ impl Conversation {
         cx: &mut Context<Self>,
     ) {
         self.summary = summary;
-        self.settings = settings;
+        self.set_settings(settings, cx);
         self.composer.set_context(None);
         self.turn.set_status("Worktree deleted");
         self.refresh_git(cx);
@@ -1678,7 +1677,7 @@ impl Conversation {
         if settings.model.is_some() {
             self.composer.set_model(settings.model.clone());
         }
-        self.settings = settings;
+        self.set_settings(settings, cx);
         cx.notify();
     }
     fn save_settings(&mut self, cx: &mut Context<Self>) {
