@@ -2993,13 +2993,8 @@ impl TranscriptView {
     }
     /// Shows or clears a transient status row (such as API retry backoff)
     /// inside the active turn.
-    pub(crate) fn set_live_status(
-        &mut self,
-        status: Option<SharedString>,
-        cx: &mut Context<Self>,
-    ) {
-        let next = status
-            .filter(|text| self.streaming && !text.trim().is_empty());
+    pub(crate) fn set_live_status(&mut self, status: Option<SharedString>, cx: &mut Context<Self>) {
+        let next = status.filter(|text| self.streaming && !text.trim().is_empty());
         if self.live_status == next {
             return;
         }
@@ -3025,7 +3020,15 @@ impl TranscriptView {
         let index = self
             .rows
             .iter()
-            .rposition(|row| matches!(row.body, Body::Actions { complete: false, .. }))
+            .rposition(|row| {
+                matches!(
+                    row.body,
+                    Body::Actions {
+                        complete: false,
+                        ..
+                    }
+                )
+            })
             .unwrap_or(self.rows.len());
         self.rows.insert(
             index,
@@ -3054,7 +3057,9 @@ impl TranscriptView {
                     .line_height(px(18.))
                     .text_color(content(0.55))
                     .child(if cx.reduce_motion() {
-                        icon("refresh", 12.).text_color(content(0.45)).into_any_element()
+                        icon("refresh", 12.)
+                            .text_color(content(0.45))
+                            .into_any_element()
                     } else {
                         crate::ui::live::turning(
                             "refresh",

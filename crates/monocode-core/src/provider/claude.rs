@@ -219,7 +219,10 @@ impl Protocol {
         let frame_type = v["type"].as_str().unwrap_or("");
         // Any output or terminal frame means the retried request moved on.
         if self.claude.api_retrying
-            && !matches!(frame_type, "system" | "rate_limit_event" | "control_response")
+            && !matches!(
+                frame_type,
+                "system" | "rate_limit_event" | "control_response"
+            )
         {
             self.claude.api_retrying = false;
             if frame_type != "result" {

@@ -295,16 +295,15 @@ pub(super) fn respond(
                 answer_map.insert(q.prompt.clone(), json!(a.join(", ")));
                 // Claude Code echoes the chosen single-select option's preview
                 // back to the model as an annotation.
-                if answered
-                    && !q.multiple
-                    && let Some(chosen) = a.first()
-                    && let Some(preview) = q
-                        .options
-                        .iter()
-                        .find(|o| o.label == *chosen || o.id == *chosen)
-                        .and_then(|o| o.preview.as_deref())
-                {
-                    annotations.insert(q.prompt.clone(), json!({ "preview": preview }));
+                if answered && !q.multiple {
+                    if let Some(preview) = a.first().and_then(|chosen| {
+                        q.options
+                            .iter()
+                            .find(|o| o.label == *chosen || o.id == *chosen)
+                            .and_then(|o| o.preview.as_deref())
+                    }) {
+                        annotations.insert(q.prompt.clone(), json!({ "preview": preview }));
+                    }
                 }
             }
             input["answers"] = Value::Object(answer_map);
@@ -451,16 +450,16 @@ mod tests {
             question.items[0].options[0].preview.as_deref(),
             Some("  [ ][ ]\n  [ ][ ]")
         );
-        assert_eq!(question.items[0].options[1].preview.as_deref(), Some("[    ]"));
+        assert_eq!(
+            question.items[0].options[1].preview.as_deref(),
+            Some("[    ]")
+        );
         assert_eq!(question.items[0].options[2].preview, None);
 
         let response = answer(&mut p, &events[0], vec![vec!["List".into()]]);
         let updated = &response["response"]["response"]["updatedInput"];
         assert_eq!(updated["answers"]["Which layout?"], "List");
-        assert_eq!(
-            updated["annotations"]["Which layout?"]["preview"],
-            "[    ]"
-        );
+        assert_eq!(updated["annotations"]["Which layout?"]["preview"], "[    ]");
 
         // Multi-select questions and options without previews omit annotations.
         let mut p2 = protocol(Kind::Claude);
@@ -487,7 +486,9 @@ mod tests {
             )
             .unwrap();
         let response2 = answer(&mut p2, &events2[0], vec![vec!["Grid".into()]]);
-        assert!(response2["response"]["response"]["updatedInput"].get("annotations").is_none());
+        assert!(response2["response"]["response"]["updatedInput"]
+            .get("annotations")
+            .is_none());
     }
     #[test]
     fn omp_extension_questions_and_skips_resolve_the_provider_request() {

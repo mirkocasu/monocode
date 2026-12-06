@@ -70,7 +70,7 @@ pub(crate) fn schedule_turn_refresh(
     let task_key = key.clone();
     let task = cx.spawn(async move |cx| {
         cx.background_executor().timer(TURN_REFRESH_DEBOUNCE).await;
-        let _ = cx.update(|cx| {
+        cx.update(|cx| {
             if cx.has_global::<TurnRefreshQueue>() {
                 let queue = cx.global_mut::<TurnRefreshQueue>();
                 if queue
@@ -343,9 +343,9 @@ impl UsageFooter {
             Some(state) => {
                 !state.fetching
                     && !state.error.as_ref().is_some_and(|err| err.unavailable)
-                    && state
-                        .attempted
-                        .is_none_or(|at| now.saturating_duration_since(at) >= FOCUS_REFRESH_COOLDOWN)
+                    && state.attempted.is_none_or(|at| {
+                        now.saturating_duration_since(at) >= FOCUS_REFRESH_COOLDOWN
+                    })
             }
         };
         if due {
@@ -1627,10 +1627,9 @@ mod tests {
             crate::accounts::install(store, cx);
             let data = crate::accounts::get(cx).unwrap();
             data.update(cx, |data, _| {
-                data.set_usage_fetcher(Arc::new(move |kind, _, _| {
+                data.set_usage_fetcher(Arc::new(move |_, _, _| {
                     counter.fetch_add(1, Ordering::SeqCst);
                     Ok(Snapshot {
-                        provider: kind,
                         updated_at: monocode_core::time::now_ms() as i64,
                         ..Default::default()
                     })
@@ -1733,10 +1732,9 @@ mod tests {
             crate::accounts::install(store, cx);
             let data = crate::accounts::get(cx).unwrap();
             data.update(cx, |data, _| {
-                data.set_usage_fetcher(Arc::new(move |kind, _, _| {
+                data.set_usage_fetcher(Arc::new(move |_, _, _| {
                     counter.fetch_add(1, Ordering::SeqCst);
                     Ok(Snapshot {
-                        provider: kind,
                         updated_at: monocode_core::time::now_ms() as i64,
                         ..Default::default()
                     })
