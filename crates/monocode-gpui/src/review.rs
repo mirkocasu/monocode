@@ -759,6 +759,12 @@ impl ReviewPane {
     pub(crate) fn active_diff_view(&self) -> Option<Entity<DiffView>> {
         self.sources.get(self.state.active).map(|s| s.view.clone())
     }
+    #[cfg(test)]
+    pub(crate) fn active_files(&self) -> Option<usize> {
+        self.sources
+            .get(self.state.active)
+            .and_then(|s| s.files.as_ref().map(Vec::len))
+    }
     pub(crate) fn navigate_file(&mut self, line: usize, column: usize, cx: &mut Context<Self>) {
         if let Some(editor) = self
             .sources

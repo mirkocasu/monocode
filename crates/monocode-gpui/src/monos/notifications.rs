@@ -80,7 +80,7 @@ impl Monos {
             return false;
         };
         self.surfaces.editor.section = None;
-        self.surfaces.overview.route = None;
+        self.set_overview_route(None, cx);
         self.open(&mono, window, cx);
         true
     }

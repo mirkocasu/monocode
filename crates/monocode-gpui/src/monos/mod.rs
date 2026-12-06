@@ -898,7 +898,7 @@ impl Monos {
                                 this.surfaces.overview.activity_turn =
                                     Some(*turn as isize - base as isize);
                                 this.show_overview(cx);
-                                this.surfaces.overview.route = None;
+                                this.set_overview_route(None, cx);
                                 this.surfaces.overview.tab = OverviewTab::Activity;
                                 cx.notify();
                             }
@@ -1148,6 +1148,7 @@ impl Monos {
         if self.roster.active.as_deref() != Some(id) {
             self.save_open_file(cx);
             self.pause_changes(cx);
+            self.clear_review(cx);
             self.surfaces.overview.route = None;
             self.surfaces
                 .overview
@@ -1189,6 +1190,8 @@ impl Monos {
     pub(crate) fn close(&mut self, cx: &mut Context<Self>) {
         self.save_open_file(cx);
         self.pause_changes(cx);
+        self.clear_review(cx);
+        self.surfaces.overview.route = None;
         self.hide_html(cx);
         if self.roster.active.take().is_some() {
             self.surfaces
