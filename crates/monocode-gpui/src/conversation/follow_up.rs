@@ -472,6 +472,11 @@ impl Conversation {
         {
             return;
         }
+        // Once the agent has answered and only background work is left, which
+        // may never end (a dev server), messages queued while the agent was
+        // still working would wait behind it forever, so send them in queue order.
+        let yielded = !self.background.is_empty();
+        let steers = |m: &Message| m.steer || (yielded && m.can_steer());
         let message = self
             .follow_ups
             .requested
@@ -480,7 +485,7 @@ impl Conversation {
             .or_else(|| {
                 self.turn
                     .busy()
-                    .then(|| self.follow_ups.state.messages.iter().find(|m| m.steer))
+                    .then(|| self.follow_ups.state.messages.iter().find(|m| steers(m)))
                     .flatten()
             })
             .or_else(|| self.follow_ups.state.messages.first());
@@ -505,7 +510,7 @@ impl Conversation {
                 }
                 return;
             }
-            if !message.steer
+            if !steers(&message)
                 || !Kind::from_id(&self.summary.provider).can_steer()
                 || !message.can_steer()
                 || !self.follow_ups.ready

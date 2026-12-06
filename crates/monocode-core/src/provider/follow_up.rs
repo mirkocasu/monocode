@@ -14,6 +14,10 @@ pub(super) enum SteerWire {
     AcpNotify,
     /// A second `session/prompt`, acknowledged when the agent takes it.
     AcpPrompt,
+    /// A second `session/prompt` that supersedes the open prompt request
+    /// (Antigravity completes the previous prompt id with `end_turn` and
+    /// continues the turn under the new request id).
+    AcpReplacePrompt,
     /// OpenCode's own turn loop queues follow-ups on its server.
     OpenCode,
 }
@@ -28,6 +32,7 @@ impl Kind {
             Wire::Acp => match self {
                 Self::Cursor => Some(SteerWire::AcpNotify),
                 Self::Hermes => Some(SteerWire::AcpPrompt),
+                Self::Antigravity => Some(SteerWire::AcpReplacePrompt),
                 _ => None,
             },
             Wire::None => None,
@@ -110,6 +115,11 @@ impl Protocol {
                 stdin,
                 json!({"jsonrpc":"2.0","id":id,"method":"session/prompt","params":{"sessionId":self.acp_active_session(),"prompt":request.acp_content()?}}),
             )?,
+            SteerWire::AcpReplacePrompt => {
+                let prompt = request.acp_content()?;
+                self.acp_replace_prompt(prompt, stdin)?;
+                return Ok(vec![self.between_answers(Event::FollowUp(message))]);
+            }
             // OpenCode turns run in their own loop, never through a Protocol.
             SteerWire::OpenCode => return Ok(vec![not_ready(message)]),
         }
@@ -248,6 +258,101 @@ mod tests {
             assert_eq!(refused, !steers, "{kind:?}");
             assert_eq!(out.is_empty(), !steers, "{kind:?}");
         }
+    }
+    #[test]
+    fn antigravity_replaces_active_prompt_id_and_ignores_superseded_end_turn() {
+        assert!(Kind::Antigravity.can_steer());
+        let mut p = protocol(Kind::Antigravity);
+        p.acp_prompting("agy-session");
+        // Simulate an active prompt request with id=1.
+        let mut out = Vec::new();
+        p.acp_replace_prompt(json!([{"type":"text","text":"initial"}]), &mut out)
+            .unwrap();
+        let initial: Value = serde_json::from_slice(&out).unwrap();
+        let initial_id = initial["id"].as_u64().unwrap();
+        out.clear();
+
+        let first = Message {
+            id: "agy-1".into(),
+            text: "continue while task runs".into(),
+            ..Default::default()
+        };
+        let events = p.steer(first.clone(), &mut out).unwrap();
+        assert_eq!(events, vec![Event::FollowUp(first)]);
+        let wire1: Value = serde_json::from_slice(&out).unwrap();
+        let follow1_id = wire1["id"].as_u64().unwrap();
+        assert_eq!(follow1_id, initial_id + 1);
+        assert_eq!(wire1["method"], "session/prompt");
+        assert_eq!(wire1["params"]["sessionId"], "agy-session");
+        assert_eq!(
+            wire1["params"]["prompt"][0]["text"],
+            "continue while task runs"
+        );
+
+        // Antigravity immediately resolves the superseded initial prompt id with end_turn;
+        // the turn must stay open under follow1_id.
+        let superseded = p
+            .frame(
+                json!({"jsonrpc":"2.0","id":initial_id,"result":{"stopReason":"end_turn"}}),
+                &mut Vec::new(),
+            )
+            .unwrap();
+        assert!(superseded.is_empty());
+        assert!(!p.done);
+
+        // A second follow-up advances again and supersedes follow1_id.
+        out.clear();
+        let second = Message {
+            id: "agy-2".into(),
+            text: "another question".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            p.steer(second.clone(), &mut out).unwrap(),
+            vec![Event::FollowUp(second)]
+        );
+        let wire2: Value = serde_json::from_slice(&out).unwrap();
+        let follow2_id = wire2["id"].as_u64().unwrap();
+        assert_eq!(follow2_id, follow1_id + 1);
+        assert!(p
+            .frame(
+                json!({"jsonrpc":"2.0","id":follow1_id,"result":{"stopReason":"end_turn"}}),
+                &mut Vec::new(),
+            )
+            .unwrap()
+            .is_empty());
+        assert!(!p.done);
+
+        // A failed write leaves the active prompt id untouched so the open turn can still settle.
+        struct BrokenPipe;
+        impl Write for BrokenPipe {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        assert!(p
+            .steer(
+                Message {
+                    id: "agy-fail".into(),
+                    text: "lost".into(),
+                    ..Default::default()
+                },
+                &mut BrokenPipe,
+            )
+            .is_err());
+
+        // Only the latest active prompt's end_turn finishes the turn.
+        let done = p
+            .frame(
+                json!({"jsonrpc":"2.0","id":follow2_id,"result":{"stopReason":"end_turn"}}),
+                &mut Vec::new(),
+            )
+            .unwrap();
+        assert_eq!(done, vec![Event::Done]);
+        assert!(p.done);
     }
     #[test]
     fn a_cursor_steer_that_cannot_be_written_is_reported_and_not_resent_under_another_name() {

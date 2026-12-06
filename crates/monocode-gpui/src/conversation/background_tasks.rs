@@ -352,6 +352,94 @@ mod tests {
     }
 
     #[gpui::test]
+    fn messages_queued_while_working_send_normally_once_only_background_work_is_left(
+        cx: &mut TestAppContext,
+    ) {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let summary = store.create("claude", "/tmp").unwrap();
+        let (controls, received) = std::sync::mpsc::channel();
+        let window = cx.update(|cx| {
+            input::bind(cx);
+            cx.set_global(crate::settings::Preferences::from(
+                monocode_core::prefs_schema::Preferences {
+                    follow_up: "queue".into(),
+                    ..Default::default()
+                },
+            ));
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|cx| {
+                    let mut view = Conversation::new(summary, Database::new(store), cx);
+                    view.turn.set_loaded(true);
+                    view.summary.has_messages = true;
+                    view
+                })
+            })
+            .unwrap()
+        });
+        window
+            .update(cx, |view, _, cx| {
+                view.turn.set_busy(true);
+                view.turn.set_controls(controls);
+                view.follow_ups.set_ready_for_test(true);
+                view.enqueue_follow_up("First queued".into(), None, cx);
+                view.enqueue_follow_up("Second queued".into(), None, cx);
+                view.enqueue_follow_up("Plan next".into(), Some(input::Command::Plan), cx);
+                assert!(!view.follow_ups.messages_for_test()[0].steer);
+                assert_eq!(
+                    view.follow_up_action(false, cx).map(|a| a.label()),
+                    Some("Queue")
+                );
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(
+            received.try_recv().is_err(),
+            "queued messages wait while the agent is still working"
+        );
+
+        // Once the agent answers and only background work remains, the submit
+        // button returns to normal Send and queued plain messages deliver in order.
+        window
+            .update(cx, |view, _, cx| {
+                view.set_background(vec![task("dev", false)], cx);
+                assert_eq!(
+                    view.follow_up_action(false, cx),
+                    None,
+                    "replying while only background tasks run shows normal Send, not Steer"
+                );
+                view.pump_follow_ups(cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let control = received
+            .try_recv()
+            .expect("a queued message must not wait behind a background task");
+        let monocode_core::agent::Decision::Steer(first) = control.decision else {
+            panic!("expected immediate delivery")
+        };
+        assert_eq!(first.text, "First queued");
+
+        window
+            .update(cx, |view, _, cx| view.follow_up_delivered(&first.id, cx))
+            .unwrap();
+        cx.run_until_parked();
+        let control = received.try_recv().expect("second queued message follows");
+        let monocode_core::agent::Decision::Steer(second) = control.decision else {
+            panic!("expected immediate delivery")
+        };
+        assert_eq!(second.text, "Second queued");
+
+        window
+            .update(cx, |view, _, cx| view.follow_up_delivered(&second.id, cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert!(
+            received.try_recv().is_err(),
+            "a message with a mode change still waits for the turn to end"
+        );
+    }
+
+    #[gpui::test]
     fn a_lone_task_folds_into_the_header(cx: &mut TestAppContext) {
         let store = Store::open(Path::new(":memory:")).unwrap();
         let summary = store.create("claude", "/tmp").unwrap();

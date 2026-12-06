@@ -46,6 +46,11 @@ pub(super) struct State {
     cancelling: bool,
     background: HashMap<String, BackgroundDispatch>,
     background_poll: Option<Instant>,
+    /// Antigravity tools currently `in_progress`, plus the subset proven to be
+    /// running in the background (still running when the model speaks again).
+    active_tools: Vec<BackgroundTask>,
+    background_ids: std::collections::HashSet<String>,
+    published_background: Vec<BackgroundTask>,
     spent_effort: bool,
     probe_models: VecDeque<String>,
     probe_budget: Option<Instant>,
@@ -122,6 +127,9 @@ impl Protocol {
         self.acp.cancelling = true;
         self.acp.deadline = None;
         self.acp.background.clear();
+        self.acp.active_tools.clear();
+        self.acp.background_ids.clear();
+        self.acp.published_background.clear();
         if matches!(self.request.kind, Kind::Antigravity | Kind::Devin) {
             for (_, (wire, _, _)) in self.approvals.drain() {
                 write_json(
@@ -199,6 +207,32 @@ impl Protocol {
         .then_some(self.acp.session.as_str())
     }
 
+    /// Sends a mid-turn `session/prompt` to Antigravity, whose ACP server
+    /// immediately resolves the previous prompt id with `end_turn` and hands
+    /// turn ownership (including active background tasks) to the new id.
+    /// Advances `sequence` only after the write succeeds so an I/O failure
+    /// leaves the running turn intact.
+    pub(super) fn acp_replace_prompt(
+        &mut self,
+        prompt: Value,
+        stdin: &mut impl Write,
+    ) -> Result<(), String> {
+        let next = self.acp.sequence + 1;
+        let params = json!({"sessionId": self.acp.session, "prompt": prompt});
+        write_json(
+            stdin,
+            json!({"jsonrpc":"2.0","id":next,"method":"session/prompt","params":params}),
+        )?;
+        self.acp.sequence = next;
+        self.acp.stage = Stage::Prompt;
+        self.acp.pending_method = "session/prompt";
+        self.acp.pending_value = Value::Null;
+        self.acp.deadline = deadlines::acp_request(self.request.kind, Stage::Prompt, false, false)
+            .map(|after| Instant::now() + after);
+        self.acp.message += 1;
+        Ok(())
+    }
+
     fn acp_send(
         &mut self,
         stage: Stage,
@@ -226,6 +260,9 @@ impl Protocol {
     pub(super) fn acp_resume_warm(&mut self, stdin: &mut impl Write) -> Result<(), String> {
         self.acp.message = 0;
         self.acp.cancelling = false;
+        self.acp.active_tools.clear();
+        self.acp.background_ids.clear();
+        self.acp.published_background.clear();
         self.acp.options.clear();
         self.acp.settings_applied = false;
         self.acp.spent_effort = false;
@@ -877,6 +914,9 @@ impl Protocol {
                     self.acp.background_poll = None;
                 } else {
                     self.done = true;
+                    self.acp.active_tools.clear();
+                    self.acp.background_ids.clear();
+                    self.sync_agy_background(&mut events);
                     events.push(Event::Done);
                 }
             }
@@ -907,14 +947,24 @@ impl Protocol {
             .or_else(|| update["type"].as_str())
             .unwrap_or("");
         match kind {
-            "agent_message_chunk" | "agent_message" => self.text(
-                &format!("acp-{}", self.acp.message),
-                &content_text(&update["content"]),
-                kind == "agent_message",
-                events,
-            ),
+            "agent_message_chunk" | "agent_message" => {
+                let text = content_text(&update["content"]);
+                if !text.is_empty() {
+                    self.promote_agy_background(events);
+                }
+                self.text(
+                    &format!("acp-{}", self.acp.message),
+                    &text,
+                    kind == "agent_message",
+                    events,
+                );
+            }
             "agent_thought_chunk" | "agent_thought" => {
-                events.push(Event::Reasoning(content_text(&update["content"])))
+                let text = content_text(&update["content"]);
+                if !text.is_empty() {
+                    self.promote_agy_background(events);
+                }
+                events.push(Event::Reasoning(text));
             }
             "tool_call" | "tool_call_update" | "tool_call_content_chunk" => {
                 let tool = update
@@ -984,7 +1034,11 @@ impl Protocol {
                 {
                     call.state = ToolState::Running;
                 }
+                let running = call.state == ToolState::Running;
                 events.push(Event::Tool(call.clone()));
+                if self.request.kind == Kind::Antigravity {
+                    self.track_agy_tool(id, tool, running, events);
+                }
                 if is_new {
                     self.acp.message += 1;
                 }
@@ -1024,6 +1078,84 @@ impl Protocol {
                 events.push(Event::Status(text));
             }
             _ => {}
+        }
+    }
+    fn track_agy_tool(&mut self, id: &str, tool: &Value, running: bool, events: &mut Vec<Event>) {
+        if !running {
+            self.acp.active_tools.retain(|task| task.id != id);
+            self.acp.background_ids.remove(id);
+            self.sync_agy_background(events);
+            return;
+        }
+        let raw = tool
+            .get("rawInput")
+            .or_else(|| tool.get("raw_input"))
+            .or_else(|| tool.get("args"));
+        let name = tool["name"].as_str().unwrap_or("");
+        let agent = matches!(name, "invoke_subagent" | "run_workflow") || name.contains("subagent");
+        let command = raw
+            .and_then(|v| v["CommandLine"].as_str().or_else(|| v["command"].as_str()))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let description = raw
+            .and_then(|v| {
+                v["toolSummary"]
+                    .as_str()
+                    .or_else(|| v["Role"].as_str())
+                    .or_else(|| v["Description"].as_str())
+            })
+            .or_else(|| tool["title"].as_str())
+            .or_else(|| (!name.is_empty()).then_some(name))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Background task")
+            .to_owned();
+        if let Some(existing) = self.acp.active_tools.iter_mut().find(|task| task.id == id) {
+            if !description.is_empty() && description != "Background task" {
+                existing.description = description;
+            }
+            if command.is_some() {
+                existing.command = command;
+            }
+            existing.agent |= agent;
+            self.sync_agy_background(events);
+        } else {
+            self.acp.active_tools.push(BackgroundTask {
+                id: id.into(),
+                description,
+                agent,
+                command,
+                started_at: crate::time::now_ms(),
+            });
+        }
+    }
+    fn promote_agy_background(&mut self, events: &mut Vec<Event>) {
+        if self.request.kind != Kind::Antigravity || self.acp.active_tools.is_empty() {
+            return;
+        }
+        for task in &self.acp.active_tools {
+            self.acp.background_ids.insert(task.id.clone());
+        }
+        self.sync_agy_background(events);
+    }
+    fn sync_agy_background(&mut self, events: &mut Vec<Event>) {
+        if self.request.kind != Kind::Antigravity {
+            return;
+        }
+        let waiting: Vec<BackgroundTask> = if self.done {
+            Vec::new()
+        } else {
+            self.acp
+                .active_tools
+                .iter()
+                .filter(|task| self.acp.background_ids.contains(&task.id))
+                .cloned()
+                .collect()
+        };
+        if waiting != self.acp.published_background {
+            self.acp.published_background = waiting.clone();
+            events.push(Event::Background(waiting));
         }
     }
     fn acp_background(&mut self, stdin: &mut impl Write) -> Result<Vec<Event>, String> {
@@ -1764,5 +1896,87 @@ mod tests {
             assert!(events.is_empty());
             assert_eq!(last(&mut out)["result"]["outcome"]["optionId"], "no");
         }
+    }
+    #[test]
+    fn antigravity_publishes_background_tasks_only_when_model_continues_with_running_tools() {
+        let (mut p, _) = prompting(protocol(Kind::Antigravity));
+        let bg = |events: &[Event]| {
+            events.iter().rev().find_map(|event| match event {
+                Event::Background(tasks) => Some(tasks.clone()),
+                _ => None,
+            })
+        };
+
+        // Synchronous tool: text before tool_call, then tool completes, then text after.
+        let before = p
+            .frame(
+                json!({"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"BEFORE"}}}}),
+                &mut Vec::new(),
+            )
+            .unwrap();
+        assert!(bg(&before).is_none());
+        let sync_start = p
+            .frame(
+                json!({"method":"session/update","params":{"sessionId":"s","update":{
+                    "sessionUpdate":"tool_call","toolCallId":"sync-1","name":"run_command",
+                    "status":"in_progress","kind":"execute","title":"echo hi",
+                    "rawInput":{"CommandLine":"echo hi","WaitMsBeforeAsync":5000,"toolSummary":"Sync echo"}
+                }}}),
+                &mut Vec::new(),
+            )
+            .unwrap();
+        assert!(bg(&sync_start).is_none());
+        let sync_done = p
+            .frame(
+                json!({"method":"session/update","params":{"sessionId":"s","update":{
+                    "sessionUpdate":"tool_call_update","toolCallId":"sync-1","status":"completed"
+                }}}),
+                &mut Vec::new(),
+            )
+            .unwrap();
+        assert!(bg(&sync_done).is_none());
+        let after = p
+            .frame(
+                json!({"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"AFTER"}}}}),
+                &mut Vec::new(),
+            )
+            .unwrap();
+        assert!(bg(&after).is_none());
+
+        // Backgrounded tool: stays in_progress while the model speaks again.
+        let bg_start = p
+            .frame(
+                json!({"method":"session/update","params":{"sessionId":"s","update":{
+                    "sessionUpdate":"tool_call","toolCallId":"bg-1","name":"run_command",
+                    "status":"in_progress","kind":"execute","title":"sleep 10",
+                    "rawInput":{"CommandLine":"sleep 10 && echo ok","WaitMsBeforeAsync":500,"toolSummary":"Run background build"}
+                }}}),
+                &mut Vec::new(),
+            )
+            .unwrap();
+        assert!(bg(&bg_start).is_none());
+        let yielded = p
+            .frame(
+                json!({"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Started in background"}}}}),
+                &mut Vec::new(),
+            )
+            .unwrap();
+        let tasks = bg(&yielded).expect("background task should publish once model speaks");
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].id, "bg-1");
+        assert_eq!(tasks[0].description, "Run background build");
+        assert_eq!(tasks[0].command.as_deref(), Some("sleep 10 && echo ok"));
+        assert!(!tasks[0].agent);
+
+        // When the background tool finishes, the shelf clears.
+        let finished = p
+            .frame(
+                json!({"method":"session/update","params":{"sessionId":"s","update":{
+                    "sessionUpdate":"tool_call_update","toolCallId":"bg-1","status":"completed"
+                }}}),
+                &mut Vec::new(),
+            )
+            .unwrap();
+        assert_eq!(bg(&finished), Some(Vec::new()));
     }
 }
