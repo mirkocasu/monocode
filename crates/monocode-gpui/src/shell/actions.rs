@@ -120,28 +120,16 @@ impl Shell {
             .map(|a| {
                 MenuAction::new(SharedString::from(format!("run:{}", a.id)), a.name.clone())
                     .icon(a.icon())
+                    .trailing(
+                        SharedString::from(format!("edit:{}", a.id)),
+                        "pencil-edit-02",
+                        format!("Edit {}", a.name),
+                    )
                     .into()
             })
             .collect();
         if !actions.is_empty() {
             items.push(MenuItem::Separator);
-            items.push(
-                MenuAction::new("edit", "Edit action")
-                    .icon("pencil-edit-02")
-                    .submenu(
-                        actions
-                            .iter()
-                            .map(|a| {
-                                MenuAction::new(
-                                    SharedString::from(format!("edit:{}", a.id)),
-                                    a.name.clone(),
-                                )
-                                .icon(a.icon())
-                            })
-                            .collect(),
-                    )
-                    .into(),
-            );
         }
         items.push(MenuAction::new("add", "Add action").icon("add-01").into());
         items
@@ -649,5 +637,42 @@ mod tests {
         let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
         visual.run_until_parked();
         assert!(visual.debug_bounds("action-delete").is_some());
+    }
+
+    #[gpui::test]
+    fn actions_menu_puts_inline_edit_pencil_on_each_row(cx: &mut gpui::TestAppContext) {
+        let (window, _, _) = crate::shell::tests::window(cx);
+        window
+            .update(cx, |shell, _, _| {
+                let project = shell.workspace.project.clone();
+                shell.workspace.actions.insert(
+                    project,
+                    vec![crate::workspace::ProjectAction {
+                        id: "build".into(),
+                        name: "Build".into(),
+                        command: "cargo build".into(),
+                        icon: "play".into(),
+                    }],
+                );
+                let items = shell.actions_menu();
+                assert_eq!(items.len(), 3);
+                let crate::popover::MenuItem::Action(run) = &items[0] else {
+                    panic!("expected run action");
+                };
+                assert_eq!(run.id.as_ref(), "run:build");
+                let trailing = run
+                    .trailing
+                    .as_ref()
+                    .expect("inline pencil trailing button");
+                assert_eq!(trailing.id.as_ref(), "edit:build");
+                assert_eq!(trailing.icon, "pencil-edit-02");
+                assert_eq!(trailing.label.as_ref(), "Edit Build");
+                assert!(matches!(items[1], crate::popover::MenuItem::Separator));
+                let crate::popover::MenuItem::Action(add) = &items[2] else {
+                    panic!("expected add action");
+                };
+                assert_eq!(add.id.as_ref(), "add");
+            })
+            .unwrap();
     }
 }
