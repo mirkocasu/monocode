@@ -4560,4 +4560,67 @@ mod menu_tests {
             })
             .unwrap();
     }
+
+    #[gpui::test]
+    fn resolved_claude_alias_update_keeps_catalog_name_and_beside_effort_pill(
+        cx: &mut TestAppContext,
+    ) {
+        let window = conversation(cx);
+        window
+            .update(cx, |view, _, cx| {
+                view.summary.provider = "claude".into();
+                view.composer.set_model(None);
+                view.accounts.set_catalog_for_test(vec![Model {
+                    id: "opus".into(),
+                    name: "Claude Opus (Custom)".into(),
+                    alias_target: Some("claude-opus-5-5".into()),
+                    efforts: vec!["low".into(), "high".into(), "max".into()],
+                    default_effort: Some("high".into()),
+                    fast: false,
+                    thinking: false,
+                    default: true,
+                    tiers: Vec::new(),
+                    controls: Vec::new(),
+                }]);
+                let mut rows = monocode_core::transcript::Transcript::default();
+                rows.begin_prompt(RowRole::User, Some(100), "Hi");
+                rows.begin(RowRole::Assistant);
+                view.transcript.update(cx, |t, cx| {
+                    t.patch(0, rows.rows, cx);
+                    t.streaming(true, cx);
+                });
+                let mut run = Run {
+                    generation: view.turn.submission_generation(),
+                    source_provider: "claude".into(),
+                    source_account: view.settings.account.id.clone(),
+                    worktree_message: String::new(),
+                    model_id: None,
+                };
+                view.apply_update(
+                    crate::runtime::Update {
+                        model: Some("claude-opus-5-5".into()),
+                        ..Default::default()
+                    },
+                    &mut run,
+                    cx,
+                );
+                assert_eq!(
+                    view.model_info().map(|m| m.id.as_str()),
+                    Some("opus"),
+                    "resolved concrete Claude id must still resolve its alias catalog row"
+                );
+                assert!(
+                    !view.model_controls(cx).is_empty(),
+                    "Beside effort pill must stay visible after Event::Model resolves alias"
+                );
+                assert_eq!(view.trigger_effort_label().as_deref(), Some("High"));
+                let turns = view.transcript.read(cx).window_turns();
+                assert_eq!(
+                    turns.values().next().map(|info| info.model.as_str()),
+                    Some("Opus (Custom)"),
+                    "transcript identity must use the matched alias catalog display name"
+                );
+            })
+            .unwrap();
+    }
 }
