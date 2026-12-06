@@ -327,7 +327,7 @@ impl Conversation {
             } else {
                 "\n\n"
             };
-            input.set_text(format!("{draft}{separator}{}\n\n", text.trim()), cx);
+            input.replace_all(format!("{draft}{separator}{}\n\n", text.trim()), cx);
         });
         true
     }
