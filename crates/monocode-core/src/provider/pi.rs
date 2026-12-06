@@ -39,6 +39,12 @@ pub(super) struct State {
     /// Each tool's arguments as merged so far, so an update that repeats
     /// them does not parse and print the input again.
     pub(super) args: HashMap<String, Value>,
+    /// `pi-subagents` async runs launched in the background and not yet
+    /// reported done by `subagent-notify`.
+    background_runs: std::collections::HashSet<String>,
+    /// Whether Pi/omp is inside an agent loop (`agent_start` .. `agent_settled`),
+    /// including a notification-triggered turn outside any MonoCode turn.
+    agent_running: bool,
 }
 
 fn omp_user_extensions_dir(binary: &Path, env: &HashMap<String, String>) -> Option<PathBuf> {
@@ -341,9 +347,13 @@ impl Protocol {
     pub(super) fn pi_start(&mut self, stdin: &mut impl Write) -> Result<(), String> {
         let generation = self.pi.generation + 1;
         let v2_negotiated = self.pi.v2_negotiated;
+        let background_runs = std::mem::take(&mut self.pi.background_runs);
+        let agent_running = self.pi.agent_running;
         self.pi = State {
             generation,
             v2_negotiated,
+            background_runs,
+            agent_running,
             ..State::default()
         };
         if self.operation == Operation::Commands {
@@ -416,8 +426,49 @@ impl Protocol {
             self.pi_fast(stdin)
         }
     }
+    pub(super) fn pi_has_background_work(&self) -> bool {
+        self.request.kind.is_pi()
+            && (!self.pi.background_runs.is_empty() || self.pi.agent_running)
+    }
+    /// Observe frames emitted by a parked Pi/omp process while background
+    /// subagents are running so `background_runs` and `agent_running` stay
+    /// accurate and the process can settle once all runs and triggered turns end.
+    pub(super) fn pi_observe_background(&mut self, v: &Value) {
+        match v["type"].as_str().unwrap_or("") {
+            "agent_start" => self.pi.agent_running = true,
+            "agent_settled" => self.pi.agent_running = false,
+            "agent_end"
+                if v["willRetry"] != true
+                    && v["isTerminal"] != false
+                    && (self.request.kind == Kind::Omp || v["isTerminal"] == true) =>
+            {
+                self.pi.agent_running = false;
+            }
+            "message_start" => {
+                for run_id in pi_finished_run_ids(&v["message"]) {
+                    self.pi.background_runs.remove(&run_id);
+                }
+            }
+            "tool_execution_end"
+                if v["isError"] != true
+                    && v["isCancelled"] != true
+                    && v["isCanceled"] != true =>
+            {
+                if v["toolName"]
+                    .as_str()
+                    .is_some_and(is_subagent_tool)
+                {
+                    if let Some(run_id) = pi_background_run_id(&v["result"]) {
+                        self.pi.background_runs.insert(run_id);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
     fn pi_settle(&mut self, stdin: &mut impl Write) -> Result<(), String> {
         self.pi.finishing = true;
+        self.pi.agent_running = false;
         // A provider may finish before its prompt acknowledgement arrives.
         self.pi.deadlines.remove("native-prompt");
         self.pi_send("native-stats", json!({"type":"get_session_stats"}), stdin)
@@ -692,6 +743,11 @@ impl Protocol {
         match kind {
             "message_start" | "message_end" if v["message"]["role"] == "custom" => {
                 let message = &v["message"];
+                if kind == "message_start" {
+                    for run_id in pi_finished_run_ids(message) {
+                        self.pi.background_runs.remove(&run_id);
+                    }
+                }
                 let custom_type = message["customType"]
                     .as_str()
                     .filter(|value| !value.trim().is_empty())
@@ -849,11 +905,18 @@ impl Protocol {
                 }
                 if kind == "tool_execution_end" {
                     self.pi.args.remove(id);
-                    tool.state = if v["isCancelled"] == true || v["isCanceled"] == true {
+                    let cancelled = v["isCancelled"] == true || v["isCanceled"] == true;
+                    let errored = v["isError"] == true;
+                    tool.state = if cancelled {
                         ToolState::Cancelled
-                    } else if v["isError"] == true {
+                    } else if errored {
                         ToolState::Failed
                     } else {
+                        if is_subagent_tool(&tool.name) {
+                            if let Some(run_id) = pi_background_run_id(&v["result"]) {
+                                self.pi.background_runs.insert(run_id);
+                            }
+                        }
                         ToolState::Completed
                     };
                 }
@@ -918,6 +981,7 @@ impl Protocol {
                 }
             }
             "agent_start" => {
+                self.pi.agent_running = true;
                 self.pi.awaiting_settle = None;
             }
             "auto_retry_start" => {
@@ -948,6 +1012,7 @@ impl Protocol {
                 self.pi.awaiting_settle = None;
             }
             "agent_settled" if !self.pi.finishing => {
+                self.pi.agent_running = false;
                 self.pi.awaiting_settle = None;
                 self.pi_settle(stdin)?;
             }
@@ -1035,6 +1100,40 @@ impl Protocol {
 /// Pi's thinking levels are the common ladder with `off` in place of `none`.
 fn is_thinking_level(level: &str) -> bool {
     level == "off" || Effort::parse(level).is_some_and(|effort| effort != Effort::None)
+}
+fn is_subagent_tool(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "agent" | "task" | "subagent"
+    )
+}
+/// The run a `pi-subagents` tool call left running in the background.
+/// Management calls (`mode: "management"`) do not launch a background run.
+fn pi_background_run_id(result: &Value) -> Option<String> {
+    let details = result.get("details")?.as_object()?;
+    if details.get("mode").and_then(Value::as_str) == Some("management") {
+        return None;
+    }
+    details
+        .get("asyncId")
+        .and_then(Value::as_str)
+        .filter(|id| !id.trim().is_empty())
+        .map(str::to_owned)
+}
+/// Runs a `pi-subagents` completion notice reports as finished.
+fn pi_finished_run_ids(message: &Value) -> Vec<String> {
+    if message["role"] != "custom" || message["customType"] != "subagent-notify" {
+        return Vec::new();
+    }
+    message["details"]["runs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|run| [run["runId"].as_str(), run["workflowRunId"].as_str()])
+        .flatten()
+        .filter(|id| !id.trim().is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 fn custom_message_text(content: &Value) -> String {
     if let Some(text) = content.as_str() {
@@ -1467,5 +1566,46 @@ mod tests {
             args.windows(2).any(|w| w[0] == "-e" && w[1] == expected_ext),
             "{args:?}"
         );
+    }
+
+    #[test]
+    fn pi_tracks_background_subagent_runs_and_clears_them_on_notify() {
+        let mut p = protocol(Kind::Pi);
+        let mut out = Vec::new();
+        assert!(!p.pi_has_background_work());
+        // Management calls do not start background runs.
+        p.frame(
+            json!({"type":"tool_execution_start","toolCallId":"m1","toolName":"subagent","args":{"action":"status"}}),
+            &mut out,
+        )
+        .unwrap();
+        p.frame(
+            json!({"type":"tool_execution_end","toolCallId":"m1","toolName":"subagent","isError":false,"result":{"details":{"mode":"management","asyncId":"mgmt-1"}}}),
+            &mut out,
+        )
+        .unwrap();
+        assert!(!p.pi_has_background_work());
+        // Async subagent launch records asyncId.
+        p.frame(
+            json!({"type":"tool_execution_start","toolCallId":"s1","toolName":"subagent","args":{"async":true}}),
+            &mut out,
+        )
+        .unwrap();
+        p.frame(
+            json!({"type":"tool_execution_end","toolCallId":"s1","toolName":"subagent","isError":false,"result":{"details":{"asyncId":"run-42"}}}),
+            &mut out,
+        )
+        .unwrap();
+        assert!(p.pi_has_background_work());
+        // Warm next turn preserves pending background run tracking.
+        p.pi_start(&mut out).unwrap();
+        assert!(p.pi_has_background_work());
+        // subagent-notify clears the completed runId.
+        p.frame(
+            json!({"type":"message_start","message":{"role":"custom","customType":"subagent-notify","display":false,"content":"done","details":{"runs":[{"runId":"run-42"}]}}}),
+            &mut out,
+        )
+        .unwrap();
+        assert!(!p.pi_has_background_work());
     }
 }
