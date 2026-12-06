@@ -85,7 +85,7 @@ impl Outside for Live {
         provider::resolve(kind)
     }
     fn skills(&self, cwd: &str, disabled: Option<Vec<String>>) -> Vec<DiscoveredSkill> {
-        skills::list_skills(cwd.into(), disabled).unwrap_or_default()
+        skills::list_skills_with_codex_plugins(cwd.into(), disabled).unwrap_or_default()
     }
     fn mcp_discover(
         &self,

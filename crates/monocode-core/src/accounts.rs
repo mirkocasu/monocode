@@ -193,12 +193,18 @@ impl Profile {
         }
         match kind {
             Kind::Claude => {
+                if let Some(home) = crate::util::env::home() {
+                    sync_global_skills(&dir, &home.join(".claude/skills"));
+                }
                 command.env("CLAUDE_CONFIG_DIR", &dir).env(
                     "CLAUDE_SECURESTORAGE_CONFIG_DIR",
                     claude_credential_selector(Some(&dir)),
                 );
             }
             Kind::Codex => {
+                if let Some(global) = default_codex_skills_dir() {
+                    sync_global_skills(&dir, &global);
+                }
                 command.env("CODEX_HOME", &dir);
             }
             _ => {}
@@ -236,6 +242,83 @@ impl Profile {
 fn env_dir_with(var: &str, env: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
     env(var).filter(|v| !v.is_empty()).map(PathBuf::from)
 }
+
+fn default_codex_skills_dir() -> Option<PathBuf> {
+    env_dir_with("CODEX_HOME", |var| std::env::var_os(var))
+        .or_else(|| crate::util::env::home().map(|home| home.join(".codex")))
+        .map(|dir| dir.join("skills"))
+}
+
+/// Expose global skills (`~/.claude/skills` or `~/.codex/skills`) inside an
+/// isolated secondary provider account folder via per-entry symlinks so the
+/// spawned CLI discovers global skills without sharing credentials or
+/// clobbering account-specific skills or Codex's `.system` directory.
+#[cfg(unix)]
+fn sync_global_skills(account_dir: &Path, global_skills: &Path) {
+    if !global_skills.is_dir() {
+        return;
+    }
+    let target_dir = account_dir.join("skills");
+    if let (Ok(global_canon), Ok(target_canon)) = (
+        std::fs::canonicalize(global_skills),
+        std::fs::canonicalize(&target_dir),
+    ) {
+        if global_canon == target_canon {
+            return;
+        }
+    }
+    match std::fs::symlink_metadata(&target_dir) {
+        Ok(meta) if meta.file_type().is_symlink() => return,
+        Ok(meta) if !meta.is_dir() => return,
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if std::fs::create_dir_all(&target_dir).is_err() {
+                return;
+            }
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&target_dir, std::fs::Permissions::from_mode(0o700));
+        }
+        Err(_) => return,
+    }
+    // Remove stale symlinks that used to point into `global_skills`.
+    if let Ok(entries) = std::fs::read_dir(&target_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !meta.file_type().is_symlink() {
+                continue;
+            }
+            let Ok(target) = std::fs::read_link(&path) else {
+                continue;
+            };
+            if target.starts_with(global_skills) && !target.exists() {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+    let Ok(entries) = std::fs::read_dir(global_skills) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        // Skip dotfiles (`.DS_Store`) and Codex's managed `.system` directory.
+        if name.to_string_lossy().starts_with('.') {
+            continue;
+        }
+        let dest = target_dir.join(&name);
+        if matches!(
+            std::fs::symlink_metadata(&dest),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound
+        ) {
+            let _ = std::os::unix::fs::symlink(entry.path(), &dest);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn sync_global_skills(_account_dir: &Path, _global_skills: &Path) {}
 
 /// The `CLAUDE_SECURESTORAGE_CONFIG_DIR` value a Claude profile launches with,
 /// and the selector usage reads its credentials by. Claude treats an empty
@@ -489,4 +572,67 @@ impl Book {
 fn project_key(project: &str) -> String {
     let project = project.trim();
     crate::util::paths::path_key(if project.is_empty() { "~" } else { project })
+}
+
+#[cfg(all(test, unix))]
+mod global_skills_tests {
+    use super::*;
+
+    #[test]
+    fn secondary_account_symlinks_global_skills_without_clobbering_local_or_deleting_originals() {
+        let temp = tempfile::tempdir().unwrap();
+        let global_skills = temp.path().join("global-claude/skills");
+        let account_root = temp.path().join("data");
+        let profile = Profile {
+            id: "work".into(),
+            root: Some(account_root.clone()),
+        };
+        let account_dir = profile.directory(Kind::Claude).unwrap().unwrap();
+        std::fs::create_dir_all(&account_dir).unwrap();
+
+        // Global skills + hidden .system entry that must be skipped.
+        std::fs::create_dir_all(global_skills.join("deploy")).unwrap();
+        std::fs::write(global_skills.join("deploy/SKILL.md"), "global deploy").unwrap();
+        std::fs::create_dir_all(global_skills.join("shared")).unwrap();
+        std::fs::write(global_skills.join("shared/SKILL.md"), "global shared").unwrap();
+        std::fs::create_dir_all(global_skills.join(".system")).unwrap();
+        std::fs::write(global_skills.join(".system/SKILL.md"), "system").unwrap();
+
+        // Account-local skill with the same name as `shared` must stay untouched.
+        std::fs::create_dir_all(account_dir.join("skills/shared")).unwrap();
+        std::fs::write(account_dir.join("skills/shared/SKILL.md"), "account local").unwrap();
+
+        sync_global_skills(&account_dir, &global_skills);
+
+        assert_eq!(
+            std::fs::read_to_string(account_dir.join("skills/deploy/SKILL.md")).unwrap(),
+            "global deploy"
+        );
+        assert_eq!(
+            std::fs::read_to_string(account_dir.join("skills/shared/SKILL.md")).unwrap(),
+            "account local",
+            "account-local skill must not be overwritten"
+        );
+        assert!(
+            !account_dir.join("skills/.system").exists(),
+            "hidden/system directories must not be linked"
+        );
+
+        // Removing a global skill cleans up its stale symlink on next sync.
+        std::fs::remove_dir_all(global_skills.join("deploy")).unwrap();
+        sync_global_skills(&account_dir, &global_skills);
+        assert!(std::fs::symlink_metadata(account_dir.join("skills/deploy")).is_err());
+
+        // Re-link another global skill and ensure deleting the account directory
+        // leaves the global skill files intact.
+        std::fs::create_dir_all(global_skills.join("lint")).unwrap();
+        std::fs::write(global_skills.join("lint/SKILL.md"), "global lint").unwrap();
+        sync_global_skills(&account_dir, &global_skills);
+        assert!(account_dir.join("skills/lint/SKILL.md").exists());
+        std::fs::remove_dir_all(&account_dir).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(global_skills.join("lint/SKILL.md")).unwrap(),
+            "global lint"
+        );
+    }
 }
