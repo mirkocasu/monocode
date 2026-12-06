@@ -4259,6 +4259,11 @@ impl Shell {
                     view.update(cx, |v, cx| v.toggle_recent_models(window, cx));
                 }
             }))
+            .on_action(cx.listener(|this, _: &ChangeEffort, window, cx| {
+                if let Some(view) = this.shortcut_conversation(cx) {
+                    view.update(cx, |v, cx| v.toggle_effort_menu(window, cx));
+                }
+            }))
             .on_action(cx.listener(|this, _: &DismissMenu, window, cx| {
                 if this.cancel_project_rail_drag(cx) || this.cancel_space_drag(cx) {
                     return;

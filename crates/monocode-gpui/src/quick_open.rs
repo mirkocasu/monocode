@@ -13,6 +13,7 @@ pub(crate) enum Command {
     New,
     Project,
     Model,
+    Effort,
     Settings,
     Sidebar,
     Panel,
@@ -38,6 +39,11 @@ const COMMANDS: &[(Command, &str, Option<&commands::Command>)] = &[
         Command::Model,
         "Switch model",
         Some(&commands::SWITCH_MODEL),
+    ),
+    (
+        Command::Effort,
+        "Change effort",
+        Some(&commands::CHANGE_EFFORT),
     ),
     (
         Command::Settings,

@@ -66,6 +66,9 @@ impl State {
     pub(super) fn setting_anchor(&self, ix: usize) -> Option<&AnchorSlot> {
         self.setting_anchors.get(ix)
     }
+    pub(super) fn clear_setting_anchors(&mut self) {
+        self.setting_anchors.clear();
+    }
     #[cfg(test)]
     pub(super) fn set_context_for_test(&mut self, mono: Option<monocode_core::agent::MonoContext>) {
         self.context = mono;
@@ -902,6 +905,12 @@ impl Conversation {
             .into_any_element()
     }
 
+    /// Selects a catalog model, as discovery would.
+    #[cfg(test)]
+    pub(crate) fn use_catalog_model(&mut self, model: monocode_core::catalog::Model) {
+        self.composer.set_model(Some(model.id.clone()));
+        self.accounts.set_catalog_for_test(vec![model]);
+    }
     /// Whether the model list and a composer menu are open.
     #[cfg(test)]
     pub(crate) fn mono_menus_open(&self) -> (bool, bool) {

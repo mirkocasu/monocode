@@ -1946,9 +1946,7 @@ impl Conversation {
     /// as separate pills.
     fn trigger_effort_label(&self) -> Option<SharedString> {
         if let Some(model) = self.model_info() {
-            if let Some(control) = model.controls.iter().find(|control| {
-                !model_control_toggle(control) && control::is_effort_control(&control.id)
-            }) {
+            if let Some((_, control)) = effort_control(model) {
                 let selected = self
                     .settings
                     .model_settings
@@ -2475,6 +2473,29 @@ impl Conversation {
     pub(crate) fn toggle_recent_models(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.mono.close_models();
         self.toggle_menu(ComposerMenu::Recent, window, cx);
+    }
+    /// `App: Change Effort` (Cmd+/): toggles the effort pill's menu, or the
+    /// provider's effort control when the model has no efforts of its own.
+    pub(crate) fn toggle_effort_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(model) = self.model_info() else {
+            return;
+        };
+        // Open whichever control the trigger's effort label shows.
+        let ix = if let Some((ix, _)) = effort_control(model) {
+            ix + 1
+        } else if !model.efforts.is_empty() {
+            0
+        } else {
+            return;
+        };
+        let beside = crate::settings::Preferences::model_controls_in(cx)
+            == crate::settings::ModelControls::Beside;
+        // Without the pills their anchors are stale, so open at the model trigger.
+        if !self.mono.is_active() && !beside {
+            self.mono.clear_setting_anchors();
+        }
+        self.mono.close_models();
+        self.toggle_menu(ComposerMenu::Setting(ix), window, cx);
     }
     /// Right-clicking the model trigger opens the recent models over any menu.
     fn open_recent_models(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3159,6 +3180,16 @@ fn perf_prompt(cx: &mut Context<Conversation>) {
         .ok();
     })
     .detach();
+}
+
+/// The provider control that stands in for effort, as the trigger shows it
+/// and `App: Change Effort` opens it.
+fn effort_control(model: &Model) -> Option<(usize, &catalog::ModelControl)> {
+    model
+        .controls
+        .iter()
+        .enumerate()
+        .find(|(_, control)| !model_control_toggle(control) && control::is_effort_control(&control.id))
 }
 
 fn model_control_toggle(control: &catalog::ModelControl) -> bool {
@@ -4556,6 +4587,91 @@ mod menu_tests {
         window
             .update(visual, |c, _, _| assert!(!c.composer.menu_open()))
             .unwrap();
+        // App: Change Effort toggles the effort menu, and picking sets it.
+        window
+            .update(visual, |c, _, cx| {
+                c.use_catalog_model(Model {
+                    alias_target: None,
+                    id: "gpt-6-luna".into(),
+                    name: "GPT-6-luna".into(),
+                    efforts: vec!["low".into(), "high".into()],
+                    default_effort: Some("low".into()),
+                    fast: false,
+                    thinking: false,
+                    default: true,
+                    tiers: Vec::new(),
+                    controls: Vec::new(),
+                });
+                cx.notify();
+            })
+            .unwrap();
+        window
+            .update(visual, |c, w, cx| c.toggle_effort_menu(w, cx))
+            .unwrap();
+        window
+            .update(visual, |c, _, cx| {
+                assert!(c.menu_is(ComposerMenu::Setting(0)));
+                c.menu_choice("effort:high", cx);
+                assert_eq!(c.selected_effort(), Some("high"));
+            })
+            .unwrap();
+        window
+            .update(visual, |c, w, cx| c.toggle_effort_menu(w, cx))
+            .unwrap();
+        window
+            .update(visual, |c, _, _| assert!(!c.composer.menu_open()))
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn change_effort_opens_the_provider_control_the_trigger_shows(cx: &mut TestAppContext) {
+        let window = conversation(cx);
+        let control = |id: &str, choices: &[&str]| catalog::ModelControl {
+            id: id.into(),
+            name: id.into(),
+            current: choices[0].into(),
+            choices: choices
+                .iter()
+                .map(|c| (c.to_string(), c.to_string()))
+                .collect(),
+        };
+        for id in ["thinking", "variant"] {
+            window
+                .update(cx, |view, _, cx| {
+                    view.summary.provider = "opencode".into();
+                    view.settings.effort = None;
+                    view.composer.close_menu();
+                    view.use_catalog_model(Model {
+                        alias_target: None,
+                        id: "custom".into(),
+                        name: "Custom".into(),
+                        efforts: Vec::new(),
+                        default_effort: None,
+                        fast: false,
+                        thinking: false,
+                        default: true,
+                        tiers: Vec::new(),
+                        controls: vec![
+                            control("thinking", &["true", "false"]),
+                            control(id, &["low", "high"]),
+                        ],
+                    });
+                    cx.set_global(crate::settings::Preferences::default());
+                    assert_eq!(view.trigger_effort_label().as_deref(), Some("low"));
+                })
+                .unwrap();
+            window
+                .update(cx, |view, window, cx| view.toggle_effort_menu(window, cx))
+                .unwrap();
+            window
+                .update(cx, |view, _, _| {
+                    assert!(
+                        view.menu_is(ComposerMenu::Setting(2)),
+                        "{id} control opens from App: Change Effort"
+                    );
+                })
+                .unwrap();
+        }
     }
 
     #[gpui::test]
