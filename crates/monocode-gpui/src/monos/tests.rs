@@ -386,7 +386,7 @@ fn setup(cx: &mut TestAppContext) -> Setup {
 fn hold_runs(m: &mut Monos) {
     m.scheduler.run_hooks = scheduler::RunHooks {
         dispatch: |_, _, _| false,
-        inbox: |_, _| Box::pin(async { Vec::new() }),
+        inbox: Some(|_, _| Box::pin(async { Vec::new() })),
     };
 }
 /// The Mono's chat as the store has it while the chat isn't loaded.
@@ -1707,7 +1707,7 @@ fn a_heartbeat_waiting_for_the_inbox_holds_up_no_habit(cx: &mut TestAppContext) 
     assert_ne!(other, s.id);
     s.manager.update(cx, |m, cx| {
         hold_runs(m);
-        m.scheduler.run_hooks.inbox = |_, _| Box::pin(std::future::pending());
+        m.scheduler.run_hooks.inbox = Some(|_, _| Box::pin(std::future::pending()));
         // Only the first Mono beats; the second one has a habit due.
         m.roster.get_mut(&other).unwrap().heartbeat_minutes = 0;
         m.check_habits(later, cx);
@@ -4116,5 +4116,303 @@ fn contributions_for_skips_landed_check_outside_live(cx: &mut TestAppContext) {
         assert_eq!(day.commits, 1);
         assert_eq!(day.opened, 1);
         assert_eq!(merged_today, 0);
+    });
+}
+
+#[gpui::test]
+fn open_pull_request_cards_are_not_polled_without_live_outside(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    cx.run_until_parked();
+    s.manager.update(cx, |m, cx| {
+        let chat = m.roster.chats[&s.id].clone();
+        let card =
+            json!({"id": "pr-card", "type": "pr", "repo": "o/r", "number": 7, "state": "OPEN"});
+        chat.update(cx, |v, cx| {
+            v.mono_post(RowRole::MonoCard, card.to_string(), cx)
+        })
+        .unwrap();
+        m.refresh_cards(cx);
+        assert!(
+            !m.cards.refresh.contains_key("pr-card"),
+            "open PR cards must not poll gh outside live mode"
+        );
+    });
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn heartbeat_skips_inbox_fetch_without_live_outside(cx: &mut TestAppContext) {
+    use monocode_core::mono::heartbeat;
+    let s = setup(cx);
+    let now = monocode_core::time::now_ms();
+    let later = now + 2 * heartbeat::IDLE_MS;
+    let seeded = now - 1_000;
+    heartbeat::update(&s.root, &s.id, |state| state.last_run_at = seeded).unwrap();
+    let left = s
+        .store
+        .lock()
+        .unwrap()
+        .create("codex", &s.project)
+        .unwrap()
+        .id;
+    let mut rows = monocode_core::transcript::Transcript::default();
+    rows.begin(monocode_core::transcript::Role::User);
+    rows.append("lets do option B");
+    s.store
+        .lock()
+        .unwrap()
+        .write_rows(left, 0, &rows.rows)
+        .unwrap();
+    s.manager.update(cx, |m, cx| {
+        m.scheduler.run_hooks.dispatch = |_, _, _| false;
+        assert!(m.scheduler.run_hooks.inbox.is_none());
+        m.check_habits(later, cx);
+    });
+    cx.run_until_parked();
+    let state = heartbeat::load(&s.root, &s.id).unwrap();
+    assert_eq!(state.last_run_at, later);
+    assert_eq!(
+        state.inbox_since(),
+        seeded,
+        "non-live heartbeat must skip default inbox fetch and leave inbox cursor at seeded"
+    );
+    s.manager.read_with(cx, |m, _| {
+        assert!(m.error.is_none(), "{:?}", m.error);
+        assert!(
+            m.scheduler.active_run.is_some(),
+            "heartbeat still runs with local session leads"
+        );
+    });
+}
+
+#[gpui::test]
+fn mono_change_review_tracks_visibility_and_releases_on_exit_and_delete(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let repo_dir = s.root.join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    let repo = repo_dir.to_string_lossy().into_owned();
+    assert!(
+        isolated_git(&["init", "-q", &repo])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let file = repo_dir.join("note.txt");
+    std::fs::write(&file, "v1\n").unwrap();
+    assert!(
+        isolated_git(&["-C", &repo, "add", "note.txt"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        isolated_git(&[
+            "-C",
+            &repo,
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-q",
+            "-m",
+            "init",
+        ])
+        .status()
+        .unwrap()
+        .success()
+    );
+    std::fs::write(&file, "v1\nv2\n").unwrap();
+
+    let visual = &mut gpui::VisualTestContext::from_window(s.window.into(), cx);
+    s.manager.update(visual, |m, cx| {
+        m.surfaces.editor.section = None;
+        m.roster.get_mut(&s.id).unwrap().projects = vec![repo.clone()];
+        m.select_overview(OverviewTab::Changes, cx);
+    });
+    visual.run_until_parked();
+    visual.refresh().unwrap();
+
+    // Open All Changes: ReviewPane must become visible and actually load files.
+    let changes = s
+        .manager
+        .read_with(visual, |m, _| {
+            m.surfaces.project_changes.surface_changes(&repo)
+        })
+        .expect("changes surface created");
+    changes.update(visual, |_, cx| {
+        cx.emit(crate::changes::ChangesEvent::OpenDiff {
+            cwd: repo.clone(),
+            path: None,
+            staged: false,
+        });
+    });
+    visual.run_until_parked();
+    visual.refresh().unwrap();
+
+    let review = s.manager.read_with(visual, |m, cx| {
+        assert_eq!(m.surfaces.overview.route, Some(Route::Review));
+        let review = m
+            .surfaces
+            .overview
+            .review
+            .clone()
+            .expect("review pane opened");
+        assert!(
+            review.read(cx).visible(),
+            "ReviewPane must be visible when Route::Review opens"
+        );
+        assert_eq!(
+            review.read(cx).active_files(),
+            Some(1),
+            "ReviewPane must load modified files instead of sticking on spinner"
+        );
+        review
+    });
+
+    // Back button leaves Route::Review and hides the ReviewPane.
+    let back = visual.debug_bounds("mono-page-back").unwrap().center();
+    visual.simulate_click(back, Default::default());
+    visual.run_until_parked();
+    visual.refresh().unwrap();
+    s.manager.read_with(visual, |m, cx| {
+        assert!(m.surfaces.overview.route.is_none());
+        assert!(
+            !review.read(cx).visible(),
+            "leaving Route::Review via Back must hide ReviewPane"
+        );
+    });
+
+    // Single-file diff in default Editor mode must also make its embedded FileEditor visible.
+    changes.update(visual, |_, cx| {
+        cx.emit(crate::changes::ChangesEvent::OpenDiff {
+            cwd: repo.clone(),
+            path: Some(file.to_string_lossy().into_owned()),
+            staged: false,
+        });
+    });
+    visual.run_until_parked();
+    visual.refresh().unwrap();
+    let editor = review.read_with(visual, |r, cx| {
+        assert!(r.visible());
+        let editor = r.active_editor().expect("single-file diff opens editor");
+        assert!(
+            editor.read(cx).is_visible(),
+            "embedded FileEditor must become visible with ReviewPane"
+        );
+        editor
+    });
+
+    // Switching Overview tab away from Changes hides ReviewPane and its FileEditor.
+    s.manager
+        .update(visual, |m, cx| m.select_overview(OverviewTab::Overview, cx));
+    visual.run_until_parked();
+    visual.refresh().unwrap();
+    s.manager.read_with(visual, |m, cx| {
+        assert!(m.surfaces.overview.route.is_none());
+        assert!(!review.read(cx).visible());
+        assert!(!editor.read(cx).is_visible());
+    });
+
+    // Reopen review, then close/reopen the right details panel.
+    s.manager
+        .update(visual, |m, cx| m.select_overview(OverviewTab::Changes, cx));
+    visual.run_until_parked();
+    visual.refresh().unwrap();
+    let changes = s
+        .manager
+        .read_with(visual, |m, _| {
+            m.surfaces.project_changes.surface_changes(&repo)
+        })
+        .unwrap();
+    changes.update(visual, |_, cx| {
+        cx.emit(crate::changes::ChangesEvent::OpenDiff {
+            cwd: repo.clone(),
+            path: None,
+            staged: false,
+        });
+    });
+    visual.run_until_parked();
+    visual.refresh().unwrap();
+    assert!(review.read_with(visual, |r, _| r.visible()));
+
+    s.window
+        .update(visual, |shell, window, cx| {
+            shell.close_mono_overview(window, cx)
+        })
+        .unwrap();
+    visual.run_until_parked();
+    visual.refresh().unwrap();
+    assert!(
+        !review.read_with(visual, |r, _| r.visible()),
+        "closing details panel must hide ReviewPane"
+    );
+    s.manager
+        .update(visual, |_, cx| cx.emit(ShowDetails(s.id.clone())));
+    visual.run_until_parked();
+    visual.refresh().unwrap();
+    assert!(
+        review.read_with(visual, |r, _| r.visible()),
+        "reopening details panel on Route::Review must restore ReviewPane visibility"
+    );
+
+    // Closing the Mono hides and clears overview.review and route.
+    s.manager.update(visual, |m, cx| m.close(cx));
+    visual.run_until_parked();
+    s.manager.read_with(visual, |m, cx| {
+        assert!(!review.read(cx).visible());
+        assert!(m.surfaces.overview.review.is_none());
+        assert!(m.surfaces.overview.route.is_none());
+    });
+
+    // Reopen Mono, open review again, then delete the active Mono: must stop watching and drop review.
+    s.window
+        .update(visual, |_, window, cx| {
+            s.manager.update(cx, |m, cx| {
+                m.open(&s.id, window, cx);
+                m.select_overview(OverviewTab::Changes, cx);
+            });
+        })
+        .unwrap();
+    visual.run_until_parked();
+    visual.refresh().unwrap();
+    let changes = s
+        .manager
+        .read_with(visual, |m, _| {
+            m.surfaces.project_changes.surface_changes(&repo)
+        })
+        .unwrap();
+    changes.update(visual, |_, cx| {
+        cx.emit(crate::changes::ChangesEvent::OpenDiff {
+            cwd: repo.clone(),
+            path: None,
+            staged: false,
+        });
+    });
+    visual.run_until_parked();
+    visual.refresh().unwrap();
+    let deleted_review = s
+        .manager
+        .read_with(visual, |m, _| m.surfaces.overview.review.clone())
+        .expect("review reopened");
+    assert!(deleted_review.read_with(visual, |r, _| r.visible()));
+    s.manager.update(visual, |m, cx| m.remove_mono(&s.id, cx));
+    visual.run_until_parked();
+    s.manager.read_with(visual, |m, cx| {
+        assert!(
+            !deleted_review.read(cx).visible(),
+            "deleting active Mono must hide its ReviewPane"
+        );
+        assert!(
+            m.surfaces.overview.review.is_none(),
+            "deleting active Mono must clear overview.review"
+        );
+        assert!(
+            m.surfaces.overview.route.is_none(),
+            "deleting active Mono must clear overview.route"
+        );
+        assert!(!m.surfaces.project_changes.watching());
+        assert!(m.surfaces.project_changes.surface_roots().is_empty());
     });
 }

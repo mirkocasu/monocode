@@ -357,6 +357,59 @@ impl Monos {
         .detach();
     }
 
+    pub(super) fn hide_review(&mut self, cx: &mut Context<Self>) {
+        if let Some(review) = &self.surfaces.overview.review {
+            review.update(cx, |view, cx| view.set_visible(false, cx));
+        }
+    }
+
+    pub(super) fn clear_review(&mut self, cx: &mut Context<Self>) {
+        if let Some(review) = self.surfaces.overview.review.take() {
+            review.update(cx, |view, cx| view.set_visible(false, cx));
+        }
+    }
+
+    pub(super) fn set_overview_route(&mut self, route: Option<Route>, cx: &mut Context<Self>) {
+        let was_review = self.surfaces.overview.route == Some(Route::Review);
+        self.surfaces.overview.route = route;
+        if was_review && self.surfaces.overview.route != Some(Route::Review) {
+            self.hide_review(cx);
+        }
+    }
+
+    /// Stops watching git and releases any open review pane for a Mono being removed.
+    pub(super) fn stop_changes_for_mono(&mut self, id: &str, cx: &mut Context<Self>) {
+        let mut to_hide = Vec::new();
+        for ((mono, _), surface) in &mut self.surfaces.project_changes.surfaces {
+            if mono != id {
+                continue;
+            }
+            if surface.enabled {
+                surface.enabled = false;
+                surface.git.update(cx, |v, _| v.stop_watching());
+                surface.changes.update(cx, |v, cx| v.set_enabled(false, cx));
+            }
+            if let Some(review) = &surface.review {
+                to_hide.push(review.clone());
+            }
+        }
+        for review in to_hide {
+            if self
+                .surfaces
+                .overview
+                .review
+                .as_ref()
+                .is_some_and(|open| open.entity_id() == review.entity_id())
+            {
+                self.surfaces.overview.review = None;
+                if self.surfaces.overview.route == Some(Route::Review) {
+                    self.surfaces.overview.route = None;
+                }
+            }
+            review.update(cx, |view, cx| view.set_visible(false, cx));
+        }
+    }
+
     /// Stops watching git while nothing shows the Changes tab.
     pub(crate) fn pause_changes(&mut self, cx: &mut Context<Self>) {
         for surface in self.surfaces.project_changes.surfaces.values_mut() {
@@ -366,6 +419,7 @@ impl Monos {
                 surface.changes.update(cx, |v, cx| v.set_enabled(false, cx));
             }
         }
+        self.hide_review(cx);
     }
 
     pub(super) fn ensure_changes(
@@ -384,13 +438,12 @@ impl Monos {
             .flat_map(|p| &p.checkouts)
             .map(|c| c.root.as_str())
             .collect();
-        let shown = self
-            .surfaces
-            .overview
-            .review
-            .as_ref()
+        let shown = (self.surfaces.overview.route == Some(Route::Review))
+            .then_some(self.surfaces.overview.review.as_ref())
+            .flatten()
             .map(Entity::entity_id);
         let app: &App = cx;
+        let mut dropped = Vec::new();
         self.surfaces
             .project_changes
             .surfaces
@@ -399,11 +452,38 @@ impl Monos {
                     .review
                     .as_ref()
                     .is_some_and(|review| Some(review.entity_id()) == shown);
-                m != &mono.id
+                let keep = m != &mono.id
                     || selected.as_ref() == Some(r)
                     || roots.contains(r.as_str())
-                        && (reviewed || surface.changes.read(app).holds_work(app))
+                        && (reviewed || surface.changes.read(app).holds_work(app));
+                if !keep {
+                    dropped.push((
+                        surface.enabled.then(|| surface.git.clone()),
+                        surface.review.clone(),
+                    ));
+                }
+                keep
             });
+        for (git, review) in dropped {
+            if let Some(git) = git {
+                git.update(cx, |v, _| v.stop_watching());
+            }
+            if let Some(review) = review {
+                if self
+                    .surfaces
+                    .overview
+                    .review
+                    .as_ref()
+                    .is_some_and(|open| open.entity_id() == review.entity_id())
+                {
+                    self.surfaces.overview.review = None;
+                    if self.surfaces.overview.route == Some(Route::Review) {
+                        self.surfaces.overview.route = None;
+                    }
+                }
+                review.update(cx, |view, cx| view.set_visible(false, cx));
+            }
+        }
         let Some(root) = selected else {
             self.pause_changes(cx);
             return;
@@ -484,6 +564,12 @@ impl Monos {
             surface.changes.update(cx, |v, cx| v.set_enabled(true, cx));
             surface.git.update(cx, |v, cx| v.set_polling(true, cx));
         }
+        if self.surfaces.overview.route == Some(Route::Review)
+            && let Some(review) = self.surfaces.overview.review.clone()
+            && !review.read(cx).visible()
+        {
+            review.update(cx, |view, cx| view.set_visible(true, cx));
+        }
     }
 
     fn open_change_review(
@@ -521,15 +607,18 @@ impl Monos {
                         crate::review::ReviewEvent::Empty => {
                             if let Some(surface) =
                                 this.surfaces.project_changes.surfaces.get_mut(&review_key)
+                                && let Some(review) = surface.review.take()
                             {
-                                surface.review = None;
+                                review.update(cx, |view, cx| view.set_visible(false, cx));
                             }
                             if this.roster.active.as_ref() == Some(&review_key.0)
                                 && this.surfaces.project_changes.selected.get(&review_key.0)
                                     == Some(&review_key.1)
                             {
-                                this.surfaces.overview.review = None;
-                                this.surfaces.overview.route = None;
+                                this.clear_review(cx);
+                                if this.surfaces.overview.route == Some(Route::Review) {
+                                    this.surfaces.overview.route = None;
+                                }
                             }
                         }
                         crate::review::ReviewEvent::Comment(text) => {
@@ -548,6 +637,11 @@ impl Monos {
                 ._subscriptions
                 .push(event);
         }
+        if let Some(previous) = self.surfaces.overview.review.as_ref()
+            && previous.entity_id() != review.entity_id()
+        {
+            previous.update(cx, |view, cx| view.set_visible(false, cx));
+        }
         review.update(cx, |view, cx| {
             view.open(
                 crate::review::ReviewTab::Changes {
@@ -556,7 +650,8 @@ impl Monos {
                     staged: Some(staged),
                 },
                 cx,
-            )
+            );
+            view.set_visible(true, cx);
         });
         self.surfaces
             .project_changes

@@ -166,6 +166,8 @@ struct HostFixture {
     rename_at: Arc<std::sync::atomic::AtomicUsize>,
     /// While set, the host refuses every sync.
     refusing: Arc<AtomicBool>,
+    snapshot: Arc<Mutex<serde_json::Value>>,
+    sync_by_revision: Arc<Mutex<std::collections::HashMap<Option<u64>, serde_json::Value>>>,
 }
 impl HostFixture {
     fn new(running: bool, saved_draft: bool) -> Self {
@@ -197,8 +199,11 @@ impl HostFixture {
         let renames = rename_at.clone();
         let refusing = Arc::new(AtomicBool::new(false));
         let refuses = refusing.clone();
+        let snapshot_state = Arc::new(Mutex::new(snapshot));
+        let server_snapshot = snapshot_state.clone();
+        let sync_by_revision = Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let server_by_revision = sync_by_revision.clone();
         let server = std::thread::spawn(move || {
-            let mut snapshot = snapshot;
             let mut syncs = 0;
             while !done.load(Ordering::Relaxed) {
                 let (mut stream, _) = listener.accept().expect("host accept");
@@ -230,21 +235,29 @@ impl HostFixture {
                     "environment.describe" => descriptor.clone(),
                     "sessions.sync" => {
                         syncs += 1;
-                        let renamed = renames.load(Ordering::Relaxed);
-                        if renamed > 0 && syncs >= renamed {
-                            snapshot["session"]["title"] = json!("Named by the host");
+                        let asked_revision = request["params"]["revision"].as_u64();
+                        if let Some(response) =
+                            server_by_revision.lock().unwrap().remove(&asked_revision)
+                        {
+                            json!({"kind": "snapshot", "value": response})
+                        } else {
+                            let mut snapshot = server_snapshot.lock().unwrap();
+                            let renamed = renames.load(Ordering::Relaxed);
+                            if renamed > 0 && syncs >= renamed {
+                                snapshot["session"]["title"] = json!("Named by the host");
+                            }
+                            if running && syncs > idles.load(Ordering::Relaxed) {
+                                snapshot["status"] = json!("idle");
+                                snapshot["runId"] = serde_json::Value::Null;
+                                snapshot["revision"] = json!(2);
+                            }
+                            json!({"kind": "snapshot", "value": snapshot.clone()})
                         }
-                        if running && syncs > idles.load(Ordering::Relaxed) {
-                            snapshot["status"] = json!("idle");
-                            snapshot["runId"] = serde_json::Value::Null;
-                            snapshot["revision"] = json!(2);
-                        }
-                        json!({"kind": "snapshot", "value": snapshot})
                     }
                     "commands.dispatch" => {
                         let command = &request["params"];
                         // A host's snapshot reaches the revision it receipted.
-                        snapshot["revision"] = json!(2);
+                        server_snapshot.lock().unwrap()["revision"] = json!(2);
                         json!({"commandId": command["commandId"], "sessionId": "host-session", "revision": 2})
                     }
                     _ => json!({}),
@@ -281,7 +294,20 @@ impl HostFixture {
             idle_after,
             rename_at,
             refusing,
+            snapshot: snapshot_state,
+            sync_by_revision,
         }
+    }
+    fn set_blocks(&self, revision: u64, blocks: serde_json::Value) {
+        let mut snapshot = self.snapshot.lock().unwrap();
+        snapshot["revision"] = json!(revision);
+        snapshot["session"]["blocks"] = blocks;
+    }
+    fn reply_for_revision(&self, asked: Option<u64>, revision: u64, blocks: serde_json::Value) {
+        let mut next = self.snapshot.lock().unwrap().clone();
+        next["revision"] = json!(revision);
+        next["session"]["blocks"] = blocks;
+        self.sync_by_revision.lock().unwrap().insert(asked, next);
     }
     fn conversation(&self, cx: &mut TestAppContext) -> Entity<Conversation> {
         cx.update(|cx| {
@@ -302,8 +328,7 @@ impl HostFixture {
             let view = view.read(cx);
             assert!(
                 view.turn.loaded()
-                    && (!settled
-                        || (!view.turn.busy() && !view.remote_state.refreshing_for_test())),
+                    && (!settled || (!view.turn.busy() && !view.remote_state.refreshing())),
                 "remote conversation did not settle: {}",
                 view.turn.status()
             )
@@ -688,6 +713,247 @@ fn a_bound_remote_conversation_refuses_a_provider_switch_before_it_has_a_provide
         assert_eq!(
             view.turn.status(),
             "Start a new remote conversation to change provider"
+        );
+    });
+}
+
+fn transcript_row(role: &str, text: &str) -> monocode_core::transcript::Row {
+    monocode_core::transcript::Row {
+        role: role.into(),
+        text: text.into(),
+        first: true,
+        sent_at: None,
+        action: None,
+    }
+}
+
+fn message_blocks(pairs: &[(&str, &str)]) -> serde_json::Value {
+    json!(
+        pairs
+            .iter()
+            .enumerate()
+            .map(|(ix, (role, text))| json!({
+                "id": format!("block-{ix}"),
+                "role": role,
+                "text": text,
+            }))
+            .collect::<Vec<_>>()
+    )
+}
+
+#[gpui::test]
+fn in_flight_remote_refresh_ignores_concurrent_turn_and_generation_changes(
+    cx: &mut TestAppContext,
+) {
+    let host = HostFixture::new(false, false);
+    host.set_blocks(1, message_blocks(&[("user", "Q1"), ("assistant", "A1")]));
+    let view = host.conversation(cx);
+    host.wait(&view, cx, true);
+    // Remote user blocks project a companion attachments metadata row alongside the prompt.
+    view.read_with(cx, |view, cx| {
+        assert_eq!(view.transcript.read(cx).source_rows().len(), 3);
+    });
+
+    // Advance host to rev 2 (6 rows) so the poll returns history = Some(6 rows).
+    host.set_blocks(
+        2,
+        message_blocks(&[
+            ("user", "Q1"),
+            ("assistant", "A1"),
+            ("user", "Q2"),
+            ("assistant", "A2"),
+        ]),
+    );
+    view.update(cx, |view, cx| view.poll_remote(cx));
+
+    // A new turn starts while the refresh is in flight and grows the transcript to 8 rows.
+    view.update(cx, |view, cx| {
+        view.turn.begin();
+        view.transcript.update(cx, |t, cx| {
+            t.patch(
+                3,
+                vec![
+                    transcript_row("user", "Q2"),
+                    transcript_row("assistant", "A2"),
+                    transcript_row("user", "Q3"),
+                    transcript_row("assistant", "A3"),
+                    transcript_row("assistant", "A3 tail"),
+                ],
+                cx,
+            );
+        });
+    });
+
+    // The earlier refresh resolves with 6 rows; it must not truncate the active turn's 8 rows.
+    cx.run_until_parked();
+    view.update(cx, |view, cx| {
+        assert_eq!(view.transcript.read(cx).source_rows().len(), 8);
+        view.transcript.update(cx, |t, cx| {
+            t.patch(7, vec![transcript_row("assistant", "A3 streamed")], cx);
+        });
+        assert_eq!(
+            view.transcript.read(cx).source_rows()[7].text,
+            "A3 streamed"
+        );
+        view.turn.finish_turn();
+    });
+
+    // Even after the turn has finished (busy == false), a stale refresh from an earlier
+    // submission generation must still be ignored.
+    host.set_blocks(
+        3,
+        message_blocks(&[
+            ("user", "Q1"),
+            ("assistant", "A1"),
+            ("user", "Q2"),
+            ("assistant", "A2"),
+            ("user", "Q3"),
+            ("assistant", "A3 streamed"),
+        ]),
+    );
+    host.poll(&view, cx);
+    host.set_blocks(
+        4,
+        message_blocks(&[("user", "Stale"), ("assistant", "Old")]),
+    );
+    view.update(cx, |view, cx| {
+        view.poll_remote(cx);
+        view.turn.begin();
+        view.turn.finish_turn();
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |view, cx| {
+        assert_eq!(view.transcript.read(cx).source_rows().len(), 9);
+        assert_eq!(
+            view.transcript.read(cx).source_rows()[8].text,
+            "A3 streamed"
+        );
+    });
+
+    // A newer refresh started after finish_refresh() supersedes an older in-flight refresh,
+    // regardless of which background HTTP response arrives first.
+    host.set_blocks(
+        5,
+        message_blocks(&[
+            ("user", "Q1"),
+            ("assistant", "A1"),
+            ("user", "Q2"),
+            ("assistant", "A2"),
+            ("user", "Q3"),
+            ("assistant", "A3 streamed"),
+        ]),
+    );
+    host.poll(&view, cx);
+    let changes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = changes.clone();
+    let _sub = cx.update(|cx| {
+        cx.subscribe(&view, move |_, _: &SessionChanged, _| {
+            counted.fetch_add(1, Ordering::Relaxed);
+        })
+    });
+    // Refresh #1 holds rev 5 and asks with revision=5; refresh #2 starts with snapshot=None
+    // and asks with revision=None.
+    host.reply_for_revision(
+        Some(5),
+        6,
+        message_blocks(&[("user", "Older"), ("assistant", "One")]),
+    );
+    host.reply_for_revision(
+        None,
+        7,
+        message_blocks(&[
+            ("user", "Q1"),
+            ("assistant", "A1"),
+            ("user", "Q2"),
+            ("assistant", "A2"),
+            ("user", "Q3"),
+            ("assistant", "Final"),
+        ]),
+    );
+    view.update(cx, |view, cx| {
+        view.refresh_remote_snapshot(cx);
+        view.remote_state.finish_refresh();
+        view.refresh_remote_snapshot(cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        changes.load(Ordering::Relaxed),
+        1,
+        "only the superseding refresh publishes"
+    );
+    view.read_with(cx, |view, cx| {
+        assert!(!view.remote_state.refreshing());
+        assert_eq!(view.transcript.read(cx).source_rows().len(), 9);
+        assert_eq!(view.transcript.read(cx).source_rows()[8].text, "Final");
+    });
+}
+
+#[gpui::test]
+fn unload_history_during_non_initial_remote_poll_never_leaves_chat_blank(cx: &mut TestAppContext) {
+    let host = HostFixture::new(false, false);
+    host.set_blocks(
+        1,
+        message_blocks(&[("user", "Saved question"), ("assistant", "Saved answer")]),
+    );
+    let view = host.conversation(cx);
+    host.wait(&view, cx, true);
+    view.update(cx, |view, cx| {
+        view.composer
+            .input()
+            .update(cx, |input, cx| input.set_text(String::new(), cx));
+        view.transcript.update(cx, |t, cx| t.visible(false, cx));
+        assert_eq!(view.transcript.read(cx).source_rows().len(), 3);
+    });
+
+    // Non-initial poll with unchanged revision (history == None): unload_history must not
+    // suspend the transcript mid-refresh and leave reopening blank.
+    view.update(cx, |view, cx| {
+        view.poll_remote(cx);
+        assert!(!view.turn.loading());
+        assert!(!view.unload_history(cx));
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |view, cx| {
+        assert!(!view.turn.history_unloaded());
+        assert_eq!(view.transcript.read(cx).source_rows().len(), 3);
+    });
+
+    // Once the poll settles, unload_history succeeds and load() restores the transcript.
+    view.update(cx, |view, cx| {
+        assert!(view.unload_history(cx));
+        assert!(view.turn.history_unloaded());
+        assert!(view.transcript.read(cx).source_rows().is_empty());
+        assert!(view.remote_state.snapshot_for_test().is_none());
+        view.load(cx);
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |view, cx| {
+        assert!(!view.turn.history_unloaded());
+        assert_eq!(view.transcript.read(cx).source_rows().len(), 3);
+    });
+
+    // Defensive check: even if history is already unloaded when an unchanged poll resolves
+    // with history == None, it must not clear history_unloaded or restore snapshot.
+    view.update(cx, |view, cx| {
+        view.poll_remote(cx);
+        assert!(view.transcript.update(cx, |t, cx| t.suspend_history(cx)));
+        view.turn.set_history_unloaded(true);
+        view.release_remote_snapshot();
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |view, cx| {
+        assert!(view.turn.history_unloaded());
+        assert!(view.remote_state.snapshot_for_test().is_none());
+        assert!(view.transcript.read(cx).source_rows().is_empty());
+    });
+    view.update(cx, |view, cx| view.load(cx));
+    cx.run_until_parked();
+    view.read_with(cx, |view, cx| {
+        assert!(!view.turn.history_unloaded());
+        assert_eq!(view.transcript.read(cx).source_rows().len(), 3);
+        assert_eq!(
+            view.transcript.read(cx).source_rows()[2].text,
+            "Saved answer"
         );
     });
 }

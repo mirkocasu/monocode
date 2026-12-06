@@ -9,6 +9,7 @@ use std::sync::Arc;
 #[derive(Default)]
 pub(super) struct State {
     client: Option<Arc<monocode_core::remote::Connections>>,
+    refresh_generation: u64,
     refreshing: bool,
     pending: bool,
     online: bool,
@@ -39,12 +40,24 @@ impl State {
     pub(super) fn supports(&self, capability: &str) -> bool {
         self.capabilities.contains(capability)
     }
-    pub(super) fn finish_refresh(&mut self) {
-        self.refreshing = false;
-    }
-    #[cfg(test)]
-    pub(super) fn refreshing_for_test(&self) -> bool {
+    pub(super) fn refreshing(&self) -> bool {
         self.refreshing
+    }
+    fn begin_refresh(&mut self) -> u64 {
+        self.refresh_generation = self.refresh_generation.wrapping_add(1);
+        self.refreshing = true;
+        self.refresh_generation
+    }
+    fn finish_current_refresh(&mut self, generation: u64) -> bool {
+        if !self.refreshing || self.refresh_generation != generation {
+            return false;
+        }
+        self.refreshing = false;
+        true
+    }
+    pub(super) fn finish_refresh(&mut self) {
+        self.refresh_generation = self.refresh_generation.wrapping_add(1);
+        self.refreshing = false;
     }
     #[cfg(test)]
     pub(super) fn snapshot_for_test(&self) -> Option<&Value> {
@@ -116,7 +129,8 @@ impl Conversation {
         if self.remote_state.refreshing || self.turn.busy() || self.turn.stopping() {
             return;
         }
-        self.remote_state.refreshing = true;
+        let refresh = self.remote_state.begin_refresh();
+        let generation = self.turn.submission_generation();
         let initial = !self.turn.loaded() || self.turn.history_unloaded();
         self.turn.set_loading(initial);
         let store = self.store.clone();
@@ -187,8 +201,18 @@ impl Conversation {
         cx.spawn(async move |this, cx| {
             let (result, snapshot) = work.await;
             let _ = this.update(cx, |this, cx| {
-                this.remote_state.refreshing = false;
-                this.turn.set_loading(false);
+                if !this.remote_state.finish_current_refresh(refresh) {
+                    return;
+                }
+                if initial {
+                    this.turn.set_loading(false);
+                }
+                if this.turn.busy()
+                    || this.turn.stopping()
+                    || this.turn.submission_generation() != generation
+                {
+                    return;
+                }
                 let mut changed = false;
                 match result {
                     Ok((remote, settings, history, descriptor)) => {
@@ -251,36 +275,40 @@ impl Conversation {
                                 view.set_turns(turns);
                                 view.install_prepared_history(history, cx);
                             });
+                            this.turn.set_history_unloaded(false);
                         }
                         this.turn.set_loaded(true);
-                        this.turn.set_history_unloaded(false);
                         // A guard message the user is reading is not the poll's to clear.
                         if initial || this.remote_state.error_status {
                             this.turn.set_status("Ready");
                             this.remote_state.error_status = false;
                         }
                         let running = snapshot.as_ref().is_some_and(|s| s["status"] == "running");
-                        if let Some(snapshot) = &snapshot
-                            && changed
-                        {
-                            this.composer.set_context(
-                                snapshot["session"]
-                                    .get("context")
-                                    .cloned()
-                                    .and_then(|context| serde_json::from_value(context).ok()),
-                            );
-                            this.install_remote_draft(snapshot, cx);
-                            this.install_remote_plans(snapshot, cx);
+                        if !this.turn.history_unloaded() {
+                            if let Some(snapshot) = &snapshot
+                                && changed
+                            {
+                                this.composer.set_context(
+                                    snapshot["session"]
+                                        .get("context")
+                                        .cloned()
+                                        .and_then(|context| serde_json::from_value(context).ok()),
+                                );
+                                this.install_remote_draft(snapshot, cx);
+                                this.install_remote_plans(snapshot, cx);
+                            }
+                            this.remote_state.snapshot = snapshot;
                         }
-                        this.remote_state.snapshot = snapshot;
                         if initial {
                             this.refresh_catalog(cx);
                             this.refresh_git(cx);
                         }
-                        if let Some((row, query)) = this.turn.take_pending_search() {
+                        if !this.turn.history_unloaded()
+                            && let Some((row, query)) = this.turn.take_pending_search()
+                        {
                             this.reveal_search(row, query, cx);
                         }
-                        if running && !this.turn.busy() && !this.turn.stopping() {
+                        if running {
                             this.launch_prompt(
                                 String::new(),
                                 Launch::remote(json!({"type":"attach"})),

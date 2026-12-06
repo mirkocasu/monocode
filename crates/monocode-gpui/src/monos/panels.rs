@@ -1054,7 +1054,7 @@ impl Monos {
         }
         if self.surfaces.overview.route.is_some() {
             self.save_open_file(cx);
-            self.surfaces.overview.route = None;
+            self.set_overview_route(None, cx);
             cx.notify();
         }
         if self.surfaces.overview.tab != tab {
@@ -1547,7 +1547,7 @@ impl Monos {
                 icon_button("mono-page-back", "Back", "chevron-left")
                     .debug_selector(|| "mono-page-back".into())
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.surfaces.overview.route = None;
+                        this.set_overview_route(None, cx);
                         cx.notify();
                     })),
             )

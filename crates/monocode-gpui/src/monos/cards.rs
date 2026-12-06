@@ -530,6 +530,7 @@ impl Monos {
             } else if value["type"] == "pr" {
                 // A merged or closed pull request no longer changes.
                 if ["MERGED", "CLOSED"].contains(&value["state"].as_str().unwrap_or_default())
+                    || !crate::outside::live(cx)
                     || self
                         .cards
                         .refresh
@@ -592,7 +593,7 @@ impl Monos {
             }
             "session" => {
                 if let Some(id) = value["sessionId"].as_i64() {
-                    self.surfaces.overview.route = Some(Route::Session(id));
+                    self.set_overview_route(Some(Route::Session(id)), cx);
                     self.show_overview(cx);
                     self.surfaces.overview.tab = OverviewTab::Sessions;
                     cx.notify();
@@ -601,7 +602,7 @@ impl Monos {
             "document" => {
                 if let Some(id) = value["documentId"].as_str() {
                     self.open_document(id, cx);
-                    self.surfaces.overview.route = Some(Route::Document(id.into()));
+                    self.set_overview_route(Some(Route::Document(id.into())), cx);
                     self.show_overview(cx);
                     self.surfaces.overview.tab = OverviewTab::Documents;
                     cx.notify();
@@ -611,10 +612,13 @@ impl Monos {
                 if value["started"] == true {
                     self.show_overview(cx);
                     self.surfaces.overview.tab = OverviewTab::Habits;
-                    self.surfaces.overview.route = Some(Route::Habit(format!(
-                        "card-{}",
-                        value["id"].as_str().unwrap_or_default()
-                    )));
+                    self.set_overview_route(
+                        Some(Route::Habit(format!(
+                            "card-{}",
+                            value["id"].as_str().unwrap_or_default()
+                        ))),
+                        cx,
+                    );
                     cx.notify();
                     return;
                 }
@@ -647,7 +651,7 @@ impl Monos {
                         );
                         self.show_overview(cx);
                         self.surfaces.overview.tab = OverviewTab::Habits;
-                        self.surfaces.overview.route = None;
+                        self.set_overview_route(None, cx);
                     }
                     Err(e) => self.error = Some(e),
                 }

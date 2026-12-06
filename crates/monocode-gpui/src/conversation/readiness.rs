@@ -26,6 +26,8 @@ blockers! {
     Status,
     Mono,
     Remote,
+    /// A remote host snapshot refresh is in flight.
+    RemoteRefreshing,
     AccountSwitch,
     PreparingWorktree,
     WorktreeRemoved,
@@ -67,6 +69,7 @@ impl Conversation {
             Blocker::Status => !self.is_ready(),
             Blocker::Mono => self.mono.is_active(),
             Blocker::Remote => self.is_remote(),
+            Blocker::RemoteRefreshing => self.remote_state.refreshing(),
             Blocker::AccountSwitch => self.accounts.is_switching(),
             Blocker::PreparingWorktree => self.turn.preparing_worktree(),
             Blocker::WorktreeRemoved => self.settings.worktree_removed,

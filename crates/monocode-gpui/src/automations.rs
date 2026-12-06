@@ -161,6 +161,7 @@ pub(crate) struct Automations {
     trigger_subscription: Option<Subscription>,
     trigger_connections: HashMap<monocode_core::inbox::Provider, bool>,
     request_generation: u64,
+    editor_generation: u64,
 }
 impl EventEmitter<Event> for Automations {}
 impl Focusable for Automations {
@@ -221,6 +222,7 @@ impl Automations {
             trigger_subscription: None,
             trigger_connections: HashMap::new(),
             request_generation: 0,
+            editor_generation: 0,
         };
         match serde_json::from_str(include_str!("automations/templates.json")) {
             Ok(templates) => this.templates = templates,
@@ -293,6 +295,7 @@ impl Automations {
         self.project_picker = None;
         self.error = None;
         self.request_generation += 1;
+        self.editor_generation += 1;
         cx.notify();
     }
     pub(crate) fn refresh(&mut self, cx: &mut Context<Self>) {
@@ -349,6 +352,7 @@ impl Automations {
                     if !self.editor.as_ref().is_some_and(|e| e.dirty) {
                         self.editor = None;
                         self.gallery = true;
+                        self.editor_generation += 1;
                     }
                 }
             }
@@ -432,6 +436,7 @@ impl Automations {
         self.refresh(cx);
     }
     fn set_editor(&mut self, draft: Automation, saved: bool, cx: &mut Context<Self>) {
+        self.editor_generation += 1;
         let name = cx.new(|cx| {
             let mut input = Input::new(cx)
                 .single_line(25.)
@@ -569,6 +574,7 @@ impl Automations {
         let Some(draft) = self.collected(cx) else {
             return;
         };
+        let generation = self.editor_generation;
         let revision = self.editor.as_ref().map_or(0, |editor| editor.revision);
         self.saving = true;
         self.error = None;
@@ -578,29 +584,37 @@ impl Automations {
             .spawn(async move { locked(&database)?.automations()?.upsert(draft) });
         cx.spawn(async move |this, cx| {
             let result = work.await;
-            let _ = this.update(cx, |this, cx| this.saved(revision, result, cx));
+            let _ = this.update(cx, |this, cx| this.saved(generation, revision, result, cx));
         })
         .detach();
         cx.notify();
     }
     /// Keeps the editor, its inputs and its focus through a save, and leaves
     /// it dirty when the user changed something while the save ran.
-    fn saved(&mut self, revision: u64, result: Result<Automation, String>, cx: &mut Context<Self>) {
+    fn saved(
+        &mut self,
+        generation: u64,
+        revision: u64,
+        result: Result<Automation, String>,
+        cx: &mut Context<Self>,
+    ) {
         self.saving = false;
         match result {
             Ok(saved) => {
-                self.selected = Some(saved.id.clone());
-                if let Some(editor) = &mut self.editor {
-                    editor.saved = true;
-                    if editor.revision == revision {
-                        editor.draft = saved;
-                        editor.dirty = false;
-                        editor.edited = false;
-                    } else {
-                        editor.draft.id = saved.id;
+                if self.editor_generation == generation {
+                    self.selected = Some(saved.id.clone());
+                    if let Some(editor) = &mut self.editor {
+                        editor.saved = true;
+                        if editor.revision == revision {
+                            editor.draft = saved;
+                            editor.dirty = false;
+                            editor.edited = false;
+                        } else {
+                            editor.draft.id = saved.id;
+                        }
                     }
+                    self.rebuild_trigger_fields(cx);
                 }
-                self.rebuild_trigger_fields(cx);
                 self.refresh(cx);
             }
             Err(error) => self.report(error),
@@ -690,6 +704,7 @@ impl Automations {
             return;
         };
         let database = self.database.clone();
+        let deleted = id.clone();
         let work = cx
             .background_executor()
             .spawn(async move { locked(&database)?.automations()?.delete(&id) });
@@ -699,10 +714,13 @@ impl Automations {
                 match result {
                     Ok(()) => {
                         this.error = None;
-                        this.editor = None;
-                        this.selected = None;
-                        this.gallery = true;
-                        this.runs.clear();
+                        if this.selected.as_deref() == Some(deleted.as_str()) {
+                            this.editor = None;
+                            this.selected = None;
+                            this.gallery = true;
+                            this.runs.clear();
+                            this.editor_generation += 1;
+                        }
                     }
                     Err(error) => this.report(error),
                 }
@@ -1533,17 +1551,18 @@ mod tests {
             .unwrap();
         window
             .update(cx, |view, _, cx| {
+                let generation = view.editor_generation;
                 let revision = view.editor.as_ref().unwrap().revision;
                 view.saving = true;
                 view.editor.as_mut().unwrap().edit();
-                view.saved(revision, Ok(saved[0].clone()), cx);
+                view.saved(generation, revision, Ok(saved[0].clone()), cx);
                 let editor = view.editor.as_ref().unwrap();
                 assert_eq!(editor.name, name);
                 assert_eq!(editor.prompt, prompt);
                 assert!(editor.dirty, "the later edit is not saved yet");
 
                 let revision = editor.revision;
-                view.saved(revision, Ok(saved[0].clone()), cx);
+                view.saved(generation, revision, Ok(saved[0].clone()), cx);
                 let editor = view.editor.as_ref().unwrap();
                 assert_eq!(editor.name, name);
                 assert!(!editor.dirty && !editor.edited);
@@ -1600,6 +1619,128 @@ mod tests {
                 let editor = view.editor.as_ref().expect("draft editor opened");
                 assert_ne!(editor.draft.harness, "codex");
                 assert_eq!(editor.draft.harness, "claude");
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn switching_editors_during_save_or_delete_keeps_the_open_editor_intact(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, saved) = open(cx);
+        let a_id = saved[0].id.clone();
+        let b_id = saved[1].id.clone();
+        let database = window
+            .read_with(cx, |view, _| view.database.clone())
+            .unwrap();
+
+        // 1) Save A, then immediately switch to B before A's background upsert completes.
+        window
+            .update(cx, |view, _, cx| {
+                view.select(a_id.clone(), cx);
+                let name = view.editor.as_ref().unwrap().name.clone();
+                name.update(cx, |input, cx| {
+                    input.set_text("Nightly review updated".into(), cx)
+                });
+                view.save(cx);
+                view.select(b_id.clone(), cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        window
+            .update(cx, |view, _, cx| {
+                assert_eq!(
+                    view.selected.as_deref(),
+                    Some(b_id.as_str()),
+                    "A's save completion must not hijack selection back from B"
+                );
+                let editor = view.editor.as_ref().expect("B editor stays open");
+                assert_eq!(
+                    editor.draft.id, b_id,
+                    "A's save completion must not graft A's id onto B's draft"
+                );
+                assert_eq!(editor.name.read(cx).text(), "Weekly digest");
+                // Saving B now must update B without overwriting A in SQLite.
+                let name = editor.name.clone();
+                name.update(cx, |input, cx| {
+                    input.set_text("Weekly digest updated".into(), cx)
+                });
+                view.save(cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        let rows = locked(&database)
+            .unwrap()
+            .automations()
+            .unwrap()
+            .list()
+            .unwrap();
+        assert_eq!(
+            rows.iter().find(|a| a.id == a_id).map(|a| a.name.as_str()),
+            Some("Nightly review updated"),
+            "saving B must not overwrite A"
+        );
+        assert_eq!(
+            rows.iter().find(|a| a.id == b_id).map(|a| a.name.as_str()),
+            Some("Weekly digest updated")
+        );
+
+        // 2) Save a template, then return to gallery before the async save finishes.
+        window
+            .update(cx, |view, _, cx| {
+                view.begin(
+                    Some(Template {
+                        id: "tpl".into(),
+                        category: "Code".into(),
+                        popular: false,
+                        icon: "sparkles".into(),
+                        name: "Template job".into(),
+                        description: "desc".into(),
+                        prompt: "Run checks".into(),
+                        trigger: AutomationTrigger::new("time", "weekdays"),
+                    }),
+                    cx,
+                );
+                view.save(cx);
+                view.show_gallery(cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        window
+            .read_with(cx, |view, _| {
+                assert!(view.gallery, "stale template save must not leave gallery");
+                assert!(view.selected.is_none());
+                assert!(view.editor.is_none());
+                assert_eq!(view.automations.len(), 3);
+            })
+            .unwrap();
+
+        // 3) Delete A, then immediately switch to B before A's background delete finishes.
+        window
+            .update(cx, |view, _, cx| {
+                view.select(a_id.clone(), cx);
+                view.delete(cx);
+                view.select(b_id.clone(), cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        window
+            .read_with(cx, |view, _| {
+                assert_eq!(
+                    view.selected.as_deref(),
+                    Some(b_id.as_str()),
+                    "deleting A must not clear B's open editor"
+                );
+                assert!(!view.gallery);
+                assert_eq!(
+                    view.editor.as_ref().map(|e| e.draft.id.as_str()),
+                    Some(b_id.as_str())
+                );
+                assert!(!view.automations.iter().any(|a| a.id == a_id));
             })
             .unwrap();
     }

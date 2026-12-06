@@ -312,6 +312,7 @@ impl Monos {
             self.forget_document(&document);
         }
         self.roster.inflight.remove(id);
+        self.stop_changes_for_mono(id, cx);
         self.surfaces.forget_mono(id);
         let files = format!("{id}:");
         self.surfaces
@@ -325,6 +326,13 @@ impl Monos {
         });
         self.roster.data.monos.retain(|m| m.id != id);
         if self.roster.active.as_deref() == Some(id) {
+            self.pause_changes(cx);
+            self.clear_review(cx);
+            self.surfaces.overview.route = None;
+            self.surfaces
+                .overview
+                .details
+                .update(cx, |details, cx| details.reset(cx));
             self.roster.active = None;
         }
         let store = self.store.clone();

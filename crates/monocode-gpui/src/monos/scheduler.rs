@@ -154,13 +154,13 @@ fn claim_habit(
 #[derive(Clone, Copy)]
 pub(super) struct RunHooks {
     pub(super) dispatch: fn(&mut Conversation, &Message, &mut Context<Conversation>) -> bool,
-    pub(super) inbox: fn(&Database, &Mono) -> InboxFetch,
+    pub(super) inbox: Option<fn(&Database, &Mono) -> InboxFetch>,
 }
 impl Default for RunHooks {
     fn default() -> Self {
         Self {
             dispatch: Conversation::mono_dispatch,
-            inbox: fetch_inbox,
+            inbox: None,
         }
     }
 }
@@ -1805,7 +1805,9 @@ impl Monos {
         self.scheduler.beating = true;
         let store = self.store.clone();
         let root = self.root.clone();
-        let fetch = self.scheduler.run_hooks.inbox;
+        let fetch = self.scheduler.run_hooks.inbox.or_else(|| {
+            crate::outside::live(cx).then_some(fetch_inbox as fn(&Database, &Mono) -> InboxFetch)
+        });
         cx.spawn(async move |this, cx| {
             let result = async {
                 for beat in beats {
@@ -1830,14 +1832,17 @@ impl Monos {
                         .flatten();
                     let (items, through) = match shown {
                         Some(shown) => shown,
-                        None => {
-                            let fetched = cx.background_executor().spawn(fetch(&store, &mono));
-                            let deadline = cx.background_executor().timer(INBOX_DEADLINE);
-                            match crate::schedule::within(fetched, deadline).await {
-                                Some(items) => (items, now),
-                                None => (Vec::new(), since),
+                        None => match fetch {
+                            Some(fetch) => {
+                                let fetched = cx.background_executor().spawn(fetch(&store, &mono));
+                                let deadline = cx.background_executor().timer(INBOX_DEADLINE);
+                                match crate::schedule::within(fetched, deadline).await {
+                                    Some(items) => (items, now),
+                                    None => (Vec::new(), since),
+                                }
                             }
-                        }
+                            None => (Vec::new(), since),
+                        },
                     };
                     let root = root.clone();
                     let id = mono.id.clone();
