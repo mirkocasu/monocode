@@ -11,8 +11,9 @@ use crate::util::paths::normalize;
 use keys::TAB_GROUP_PREFIX;
 use serde_json::{json, Map, Value};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashSet},
     path::Path,
+    sync::OnceLock,
 };
 
 /// The Tauri desktop app's bundle identifier, which names the folders its
@@ -40,23 +41,28 @@ pub fn monocode_database() -> std::path::PathBuf {
 
 #[derive(Clone, Debug, Default)]
 pub struct DesktopPreferences {
-    values: BTreeMap<String, String>,
-    /// Every value that holds JSON, parsed once when loaded.
-    parsed: HashMap<String, Value>,
+    values: BTreeMap<String, Entry>,
     available: bool,
+}
+
+/// A stored value, parsed as JSON the first time it is read as JSON: most
+/// entries are never read that way, and some are large.
+#[derive(Clone, Debug)]
+struct Entry {
+    raw: String,
+    parsed: OnceLock<Option<Value>>,
 }
 
 impl DesktopPreferences {
     fn new(values: BTreeMap<String, String>, available: bool) -> Self {
-        let parsed = values
-            .iter()
-            .filter_map(|(key, value)| Some((key.clone(), serde_json::from_str(value).ok()?)))
+        let values = values
+            .into_iter()
+            .map(|(key, raw)| {
+                let parsed = OnceLock::new();
+                (key, Entry { raw, parsed })
+            })
             .collect();
-        Self {
-            values,
-            parsed,
-            available,
-        }
+        Self { values, available }
     }
 
     /// A snapshot of the desktop's localStorage entries, as it stored them.
@@ -67,7 +73,7 @@ impl DesktopPreferences {
     pub(crate) fn entries(&self) -> impl Iterator<Item = (&str, &str)> {
         self.values
             .iter()
-            .map(|(key, value)| (key.as_str(), value.as_str()))
+            .map(|(key, entry)| (key.as_str(), entry.raw.as_str()))
     }
 
     #[cfg(test)]
@@ -101,10 +107,14 @@ impl DesktopPreferences {
         self.available
     }
     pub fn get(&self, key: &str) -> Option<&str> {
-        self.values.get(key).map(String::as_str)
+        self.values.get(key).map(|entry| entry.raw.as_str())
     }
     pub fn json(&self, key: &str) -> Option<&Value> {
-        self.parsed.get(key)
+        let entry = self.values.get(key)?;
+        entry
+            .parsed
+            .get_or_init(|| serde_json::from_str(&entry.raw).ok())
+            .as_ref()
     }
 
     /// The desktop app's own record of what the user has seen in linked
@@ -670,17 +680,26 @@ mod tests {
     }
 
     #[test]
-    fn json_values_are_parsed_once_when_loaded() {
+    fn json_values_are_parsed_once_and_only_when_read() {
         let preferences = prefs(&[
             ("monocode.recentProjects", json!([{"path": "/code/a"}])),
             ("monocode.changesView", json!("tree")),
         ]);
+        let parsed = |preferences: &DesktopPreferences| {
+            preferences
+                .values
+                .values()
+                .filter(|entry| entry.parsed.get().is_some())
+                .count()
+        };
+        assert_eq!(parsed(&preferences), 0);
         let first = preferences.json("monocode.recentProjects").unwrap();
         assert!(std::ptr::eq(
             first,
             preferences.json("monocode.recentProjects").unwrap()
         ));
         assert_eq!(preferences.get("monocode.changesView"), Some("\"tree\""));
+        assert_eq!(parsed(&preferences), 1);
         assert!(
             DesktopPreferences::new(BTreeMap::from([("plain".into(), "beside".into())]), true)
                 .json("plain")

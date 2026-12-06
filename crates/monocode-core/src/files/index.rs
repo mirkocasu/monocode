@@ -12,7 +12,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex, OnceLock,
+        Arc, Condvar, Mutex, OnceLock,
     },
     time::{Duration, Instant},
 };
@@ -20,6 +20,9 @@ const MAX_PROJECT_FILES: usize = 20_000;
 const MAX_WALK_DIRS: usize = 4_000;
 const MAX_CACHED_ROOTS: usize = 24;
 const INDEX_TTL: Duration = Duration::from_secs(30);
+/// How often a search waiting for another build of its root checks whether it
+/// was superseded.
+const GATE_CANCEL_POLL: Duration = Duration::from_millis(20);
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
@@ -280,8 +283,64 @@ fn index_cache() -> &'static Mutex<IndexCache> {
     CACHE.get_or_init(Default::default)
 }
 
-fn gate(key: &str) -> Arc<Mutex<()>> {
-    static GATES: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
+/// One index build per root at a time. Unlike a plain mutex, a waiter can
+/// leave as soon as its search is cancelled.
+#[derive(Default)]
+struct GateState {
+    busy: bool,
+    #[cfg(test)]
+    waiters: usize,
+}
+
+#[derive(Default)]
+struct Gate {
+    state: Mutex<GateState>,
+    freed: Condvar,
+}
+
+struct Turn<'a>(&'a Gate);
+
+impl Gate {
+    fn enter(&self, cancel: Option<&AtomicBool>) -> Option<Turn<'_>> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if cancel.is_some_and(|token| token.load(Ordering::Acquire)) {
+                return None;
+            }
+            if !state.busy {
+                state.busy = true;
+                return Some(Turn(self));
+            }
+            #[cfg(test)]
+            {
+                state.waiters += 1;
+            }
+            state = match cancel {
+                Some(_) => {
+                    self.freed
+                        .wait_timeout(state, GATE_CANCEL_POLL)
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0
+                }
+                None => self.freed.wait(state).unwrap_or_else(|e| e.into_inner()),
+            };
+            #[cfg(test)]
+            {
+                state.waiters -= 1;
+            }
+        }
+    }
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        self.0.state.lock().unwrap_or_else(|e| e.into_inner()).busy = false;
+        self.0.freed.notify_all();
+    }
+}
+
+fn gate(key: &str) -> Arc<Gate> {
+    static GATES: OnceLock<Mutex<HashMap<String, Arc<Gate>>>> = OnceLock::new();
     let mut gates = GATES
         .get_or_init(Default::default)
         .lock()
@@ -329,7 +388,9 @@ pub fn project_index(cwd: &str, cancel: Option<&AtomicBool>) -> Result<Arc<Proje
         return Ok(cached);
     }
     let gate = gate(&key);
-    let _turn = gate.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(_turn) = gate.enter(cancel) else {
+        return Ok(Arc::new(ProjectIndex::empty(cwd)));
+    };
     for attempt in 0..2 {
         if cancel.is_some_and(|token| token.load(Ordering::Acquire)) {
             return Ok(Arc::new(ProjectIndex::empty(cwd)));
@@ -823,5 +884,31 @@ mod tests {
         let refreshed = project_index(root_str, None).unwrap();
         assert!(!Arc::ptr_eq(&first, &refreshed));
         assert!(refreshed.files().iter().any(|f| f.relative() == "added.rs"));
+    }
+
+    #[test]
+    fn a_cancelled_search_stops_waiting_for_another_build_of_its_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_str().unwrap().to_owned();
+        let gate = gate(&cache_key(&root));
+        let building = gate.enter(None).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (done, finished) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn({
+            let cancel = cancel.clone();
+            move || done.send(project_index(&root, Some(&cancel)).unwrap())
+        });
+        // Wait until the search is actually parked on the gate, past its
+        // pre-wait cancel checks.
+        while gate.state.lock().unwrap().waiters == 0 {
+            std::thread::yield_now();
+        }
+        cancel.store(true, Ordering::Release);
+        let index = finished
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the cancelled search waits for the build it no longer needs");
+        assert!(index.is_empty());
+        drop(building);
+        waiter.join().unwrap().unwrap();
     }
 }

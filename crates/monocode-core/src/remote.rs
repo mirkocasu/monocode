@@ -34,8 +34,27 @@ pub struct Connections {
 }
 
 struct Cached {
-    stamp: Option<(std::time::SystemTime, u64)>,
+    stamp: Option<Stamp>,
     machines: Arc<Vec<StoredMachine>>,
+}
+
+/// Inode and status-change time tell an atomic replace or in-place rewrite
+/// apart from the previous file even when size and modification time match.
+#[cfg(unix)]
+type Identity = (u64, i64, i64);
+#[cfg(not(unix))]
+type Identity = ();
+type Stamp = (std::time::SystemTime, u64, Identity);
+
+fn stamp(meta: &std::fs::Metadata) -> Option<Stamp> {
+    #[cfg(unix)]
+    let identity = {
+        use std::os::unix::fs::MetadataExt;
+        (meta.ino(), meta.ctime(), meta.ctime_nsec())
+    };
+    #[cfg(not(unix))]
+    let identity = ();
+    Some((meta.modified().ok()?, meta.len(), identity))
 }
 
 impl Connections {
@@ -63,9 +82,7 @@ impl Connections {
             .lock()
             .map_err(|_| "Connection store is locked")?;
         let path = self.store_path();
-        let stamp = std::fs::metadata(&path)
-            .ok()
-            .and_then(|meta| Some((meta.modified().ok()?, meta.len())));
+        let stamp = std::fs::metadata(&path).ok().as_ref().and_then(stamp);
         let mut cache = self
             .machines
             .lock()
@@ -767,6 +784,32 @@ mod tests {
             .connect("".into(), "http://127.0.0.1:9".into(), "a".repeat(43))
             .unwrap_err();
         assert!(Arc::ptr_eq(&changed, &connections.machines().unwrap()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_same_size_replace_within_one_mtime_tick_is_read_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("remote-machines.json");
+        let record = |name: &str| {
+            format!(
+                r#"[{{"id":"old","name":"{name}","endpoint":"https://host.example","environmentId":"env","token":"private"}}]"#
+            )
+        };
+        std::fs::write(&path, record("first")).unwrap();
+        let connections = Connections::new(dir.path());
+        assert_eq!(connections.list().unwrap()[0].name, "first");
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let staged = dir.path().join("staged.json");
+        std::fs::write(&staged, record("other")).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&staged)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        std::fs::rename(&staged, &path).unwrap();
+        assert_eq!(connections.list().unwrap()[0].name, "other");
     }
 
     #[test]

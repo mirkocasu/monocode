@@ -413,6 +413,32 @@ fn original_desktop_schema_opens_without_schema_or_history_migration() {
 }
 
 #[test]
+fn original_desktop_schema_keeps_queued_follow_ups_in_the_sidecar() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("monocode.db");
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch(desktop_contract::tests::original_desktop_schema())
+        .unwrap();
+    conn.execute("INSERT INTO sessions VALUES('old-string-id','/project','codex','codex:old','{}','supervised','Old title','thread','[]',1,2)",[]).unwrap();
+    let store = Store::open(&path).unwrap();
+    let session = store.sessions().unwrap().pop().unwrap().id;
+    let mut state = crate::follow_up::State::default();
+    for (revision, text) in [(1, "First"), (2, "Second")] {
+        state.revision = revision;
+        state.messages.push(crate::follow_up::Message {
+            id: format!("q{revision}"),
+            text: text.into(),
+            ..Default::default()
+        });
+        store.save_follow_ups(session, &state).unwrap();
+    }
+    let saved: crate::follow_up::State =
+        parse(&store.setting(&keys::follow_up(session)).unwrap().unwrap()).unwrap();
+    assert_eq!(saved.revision, 2);
+    assert_eq!(saved.messages.len(), 2);
+}
+
+#[test]
 fn indexed_blocks_follow_the_desktop_turn_search_and_draft_rules() {
     let store = Store::open(Path::new(":memory:")).unwrap();
     let (id, original) = saved(&store, json!([]));
@@ -1899,6 +1925,74 @@ fn streaming_tail_flush_skips_prefix_reparse_and_remerge() {
     assert_eq!(store.shared.full_block_parses.get(), 0);
     assert_eq!(store.shared.merged_blocks_count.get(), 1);
     assert_eq!(store.load(session).unwrap().rows, t.rows);
+}
+
+#[test]
+fn block_cache_keeps_encoded_histories_within_a_byte_budget() {
+    let store = Store::open(Path::new(":memory:")).unwrap();
+    let big = "x".repeat(MAX_BLOCK_CACHE_BYTES / 3);
+    let mut sessions = Vec::new();
+    for _ in 0..3 {
+        let id = store.create("codex", "/project").unwrap().id;
+        let mut t = Transcript::default();
+        t.begin(Role::User);
+        t.append("Prompt");
+        t.begin(Role::Assistant);
+        t.append(&big);
+        store.write_rows(id, 0, &t.rows).unwrap();
+        sessions.push((id, t));
+    }
+    {
+        let cache = store.shared.block_cache.borrow();
+        assert_eq!(cache.order, [sessions[1].0, sessions[2].0]);
+        assert!(cache.bytes <= MAX_BLOCK_CACHE_BYTES);
+        let newest = &cache.entries[&sessions[2].0];
+        let original = store.persisted_session_id(sessions[2].0).unwrap();
+        let raw: String = store
+            .conn
+            .query_row(
+                "SELECT blocks_json FROM sessions WHERE id=?1",
+                [original],
+                |r| r.get(0),
+            )
+            .unwrap();
+        // One encoded copy of the history, without a parsed tree beside it.
+        assert!(newest.stored_as(&raw));
+        assert!(newest.bytes() < raw.len());
+    }
+
+    // An evicted history still takes a streamed write, from a full read.
+    let (id, mut t) = sessions.swap_remove(0);
+    let tail = t.begin(Role::Assistant);
+    t.append("More");
+    store.shared.full_block_parses.set(0);
+    store.write_rows(id, tail, &t.rows[tail..]).unwrap();
+    assert_eq!(store.shared.full_block_parses.get(), 1);
+    assert_eq!(store.load(id).unwrap().rows, t.rows);
+    let cache = store.shared.block_cache.borrow();
+    assert_eq!(cache.order.last(), Some(&id));
+    assert!(cache.order.len() == 1 || cache.bytes <= MAX_BLOCK_CACHE_BYTES);
+}
+
+#[test]
+fn block_cache_skips_a_history_stored_in_another_format() {
+    let store = Store::open(Path::new(":memory:")).unwrap();
+    let id = store.create("codex", "/project").unwrap().id;
+    let original = store.persisted_session_id(id).unwrap();
+    store
+        .conn
+        .execute(
+            "UPDATE sessions SET blocks_json=?2 WHERE id=?1",
+            params![original, r#"[ {"id":"u","role":"user","text":"Prompt"} ]"#],
+        )
+        .unwrap();
+    let mut t = store.load(id).unwrap();
+    assert!(store.shared.block_cache.borrow().entries.is_empty());
+    let tail = t.begin(Role::Assistant);
+    t.append("Answer");
+    store.write_rows(id, tail, &t.rows[tail..]).unwrap();
+    assert_eq!(store.load(id).unwrap().rows, t.rows);
+    assert!(store.shared.block_cache.borrow().entries.contains_key(&id));
 }
 
 #[test]
