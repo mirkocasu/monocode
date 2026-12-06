@@ -495,6 +495,7 @@ fn run_turn_using(
             }
         }
         let mono_session = launch.mono.is_some();
+        settings.access = kind.supported_access(settings.access);
         let request = Request {
             owner: Some(summary.id),
             kind,

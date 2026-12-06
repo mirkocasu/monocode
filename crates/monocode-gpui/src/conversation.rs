@@ -1766,8 +1766,10 @@ impl Conversation {
             eprintln!("native settings session={} action={id}", self.summary.id);
         }
         if let Some(mode) = id.strip_prefix("access:") {
-            self.settings.access = AccessMode::from_id(mode);
-            remember_access(self.settings.access, cx);
+            let mode =
+                Kind::from_id(&self.summary.provider).supported_access(AccessMode::from_id(mode));
+            self.settings.access = mode;
+            remember_access(mode, cx);
         } else if let Some(effort) = id.strip_prefix("effort:") {
             self.set_effort_choice(effort, cx);
         } else if let Some(tier) = id.strip_prefix("tier:") {
@@ -4684,6 +4686,68 @@ mod menu_tests {
                 let remote_item = operator_action(view, window, cx);
                 assert!(remote_item.disabled);
                 assert!(!remote_item.checked);
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn access_menu_and_pill_hide_unsupported_auto_and_step_down_cleanly(cx: &mut TestAppContext) {
+        let window = conversation(cx);
+        window
+            .update(cx, |view, _, cx| {
+                let ids_and_checked = |view: &Conversation| -> Vec<(String, bool)> {
+                    view.mono_access_options()
+                        .into_iter()
+                        .filter_map(|item| match item {
+                            MenuItem::Action(action) => Some((action.id.to_string(), action.checked)),
+                            _ => None,
+                        })
+                        .collect()
+                };
+
+                view.summary.provider = "claude".into();
+                view.settings.access = AccessMode::Auto;
+                assert_eq!(view.supported_access(), AccessMode::Auto);
+                assert!(
+                    ids_and_checked(view)
+                        .iter()
+                        .any(|(id, checked)| id == "access:auto" && *checked),
+                    "Claude offers Auto and checks it"
+                );
+
+                // Switching to Cursor hides Auto and steps display/check down to Auto-accept edits,
+                // while keeping the saved preference untouched if the user switches back.
+                view.summary.provider = "cursor".into();
+                assert_eq!(view.supported_access(), AccessMode::AutoAcceptEdits);
+                let cursor = ids_and_checked(view);
+                assert!(
+                    !cursor.iter().any(|(id, _)| id == "access:auto"),
+                    "Cursor must hide Auto"
+                );
+                assert!(
+                    cursor
+                        .iter()
+                        .any(|(id, checked)| id == "access:auto-accept-edits" && *checked),
+                    "Cursor checks stepped-down Auto-accept edits"
+                );
+                assert_eq!(view.settings.access, AccessMode::Auto);
+
+                // Pi exposes only Read-only and Supervised, stepping Auto down to Supervised.
+                view.summary.provider = "pi".into();
+                assert_eq!(view.supported_access(), AccessMode::Supervised);
+                let pi = ids_and_checked(view);
+                assert_eq!(
+                    pi,
+                    vec![
+                        ("access:read-only".into(), false),
+                        ("access:supervised".into(), true),
+                    ]
+                );
+
+                // Directly invoking an unsupported mode clamps to the provider's supported access.
+                view.summary.provider = "opencode".into();
+                view.menu_choice("access:auto", cx);
+                assert_eq!(view.settings.access, AccessMode::AutoAcceptEdits);
             })
             .unwrap();
     }

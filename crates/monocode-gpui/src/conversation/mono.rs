@@ -500,15 +500,28 @@ impl Conversation {
         .detach();
         Ok(())
     }
+    /// The access mode a turn runs with. The saved mode stays the user's
+    /// choice; when the current provider does not offer it, show (and run with)
+    /// the closest preceding mode it supports.
+    pub(crate) fn supported_access(&self) -> AccessMode {
+        Kind::from_id(&self.summary.provider).supported_access(self.settings.access)
+    }
     pub(crate) fn mono_access_options(&self) -> Vec<MenuItem> {
         let provider = Kind::from_id(&self.summary.provider);
+        let access = self.supported_access();
+        let offered = provider.access_modes();
         let mut items: Vec<MenuItem> = AccessMode::ALL
             .into_iter()
+            .filter(|mode| {
+                *mode == AccessMode::ReadOnly
+                    || offered.contains(mode)
+                    || (offered.is_empty() && *mode == AccessMode::Supervised)
+            })
             .map(|mode| {
                 let action = MenuAction::new(format!("access:{}", mode.id()), mode.label())
                     .icon(mode.icon())
                     .description(provider.access_hint(mode))
-                    .checked(self.settings.access == mode);
+                    .checked(access == mode);
                 MenuItem::from(if mode == AccessMode::FullAccess {
                     action.icon_color(crate::ui::tinted(crate::ui::WARNING, 0.9))
                 } else {
@@ -526,6 +539,7 @@ impl Conversation {
         mode: monocode_core::agent::AccessMode,
         cx: &mut Context<Self>,
     ) {
+        let mode = Kind::from_id(&self.summary.provider).supported_access(mode);
         self.settings.access = mode;
         crate::pickers::remember_access(mode, cx);
         self.save_settings(cx);

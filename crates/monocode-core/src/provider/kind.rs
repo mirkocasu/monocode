@@ -258,6 +258,7 @@ const PI: Facts = Facts {
     skills_dir: Some(".pi/skills"),
     update_feed: Some(UpdateFeed::Npm("@earendil-works/pi-coding-agent")),
     update_args: Some(&["update", "--self"]),
+    access_modes: false,
     visual_tools: VisualTools::Missing,
     cli_aliases: &["pi-coding-agent"],
     ..BASE
@@ -274,6 +275,7 @@ const OMP: Facts = Facts {
     triage_models: PI.triage_models,
     skills_dir: Some(".omp/skills"),
     own_slash_commands: true,
+    access_modes: false,
     visual_tools: VisualTools::Missing,
     ..BASE
 };
@@ -392,6 +394,39 @@ impl Kind {
             .into_iter()
             .find(|kind| kind.id() == name || kind.facts().cli_aliases.contains(&name))
     }
+    /// Approval modes this provider honors, in picker order. Read-only sits
+    /// outside them. Pi, omp and fx have no approval levels.
+    pub fn access_modes(self) -> &'static [crate::agent::AccessMode] {
+        use crate::agent::AccessMode::*;
+        const WITH_AUTO: &[crate::agent::AccessMode] =
+            &[Supervised, AutoAcceptEdits, Auto, FullAccess];
+        const WITHOUT_AUTO: &[crate::agent::AccessMode] =
+            &[Supervised, AutoAcceptEdits, FullAccess];
+        match self {
+            Self::Claude | Self::Codex | Self::Devin | Self::Grok => WITH_AUTO,
+            Self::Cursor | Self::OpenCode | Self::Antigravity | Self::Hermes => WITHOUT_AUTO,
+            Self::Pi | Self::Omp | Self::Fx | Self::Unknown => &[],
+        }
+    }
+    /// The access mode a turn runs with. Saved choices stay untouched; when
+    /// this provider does not offer `access`, step down to the closest offered
+    /// mode before it (Full access -> Auto -> Auto-accept edits -> Supervised).
+    /// Read-only always applies.
+    pub fn supported_access(self, access: crate::agent::AccessMode) -> crate::agent::AccessMode {
+        use crate::agent::AccessMode::*;
+        if access == ReadOnly {
+            return ReadOnly;
+        }
+        const ORDER: &[crate::agent::AccessMode] = &[Supervised, AutoAcceptEdits, Auto, FullAccess];
+        let offered = self.access_modes();
+        ORDER
+            .iter()
+            .rev()
+            .skip_while(|mode| **mode != access)
+            .find(|mode| offered.contains(mode))
+            .copied()
+            .unwrap_or(Supervised)
+    }
     /// The access mode's hint for this provider, which differs where the
     /// provider decides for itself what to confirm.
     pub fn access_hint(self, mode: crate::agent::AccessMode) -> &'static str {
@@ -493,7 +528,10 @@ mod tests {
             [Kind::Fx, Kind::Hermes, Kind::Antigravity]
         );
         assert_eq!(without(|f| f.attachments), [Kind::Fx]);
-        assert_eq!(without(|f| f.access_modes), [Kind::Fx]);
+        assert_eq!(
+            without(|f| f.access_modes),
+            [Kind::Pi, Kind::Omp, Kind::Fx]
+        );
         let own: Vec<_> = Kind::ALL
             .into_iter()
             .filter(|kind| kind.facts().own_slash_commands)
@@ -577,5 +615,58 @@ mod tests {
             Kind::Codex.unavailable_hint(),
             "Codex CLI not found. Install it, or restart MonoCode if it is already installed."
         );
+    }
+
+    #[test]
+    fn access_modes_hide_auto_where_the_provider_does_not_support_it() {
+        use crate::agent::AccessMode::*;
+        for kind in [Kind::Claude, Kind::Codex, Kind::Devin, Kind::Grok] {
+            assert_eq!(
+                kind.access_modes(),
+                [Supervised, AutoAcceptEdits, Auto, FullAccess],
+                "{kind:?} should offer Auto"
+            );
+        }
+        for kind in [
+            Kind::Cursor,
+            Kind::OpenCode,
+            Kind::Antigravity,
+            Kind::Hermes,
+        ] {
+            assert_eq!(
+                kind.access_modes(),
+                [Supervised, AutoAcceptEdits, FullAccess],
+                "{kind:?} must hide Auto"
+            );
+        }
+        for kind in [Kind::Pi, Kind::Omp, Kind::Fx, Kind::Unknown] {
+            assert!(
+                kind.access_modes().is_empty(),
+                "{kind:?} has no approval modes"
+            );
+        }
+    }
+
+    #[test]
+    fn unsupported_access_steps_down_to_the_closest_offered_mode() {
+        use crate::agent::AccessMode::*;
+        for kind in [
+            Kind::Cursor,
+            Kind::OpenCode,
+            Kind::Antigravity,
+            Kind::Hermes,
+        ] {
+            assert_eq!(kind.supported_access(Auto), AutoAcceptEdits, "{kind:?}");
+            assert_eq!(kind.supported_access(FullAccess), FullAccess, "{kind:?}");
+            assert_eq!(kind.supported_access(ReadOnly), ReadOnly, "{kind:?}");
+        }
+        for kind in [Kind::Pi, Kind::Omp, Kind::Fx] {
+            assert_eq!(kind.supported_access(FullAccess), Supervised, "{kind:?}");
+            assert_eq!(kind.supported_access(Auto), Supervised, "{kind:?}");
+            assert_eq!(kind.supported_access(ReadOnly), ReadOnly, "{kind:?}");
+        }
+        for kind in [Kind::Claude, Kind::Codex, Kind::Devin, Kind::Grok] {
+            assert_eq!(kind.supported_access(Auto), Auto, "{kind:?}");
+        }
     }
 }
