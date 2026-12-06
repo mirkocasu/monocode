@@ -495,24 +495,34 @@ fn main() {
                     // Off the launch path: it lists every conversation folder.
                     let cleanup = db.clone();
                     let data_dir = services::data_dir(cx);
-                    let images = monocode_core::project_appearance::referenced_images(
-                        workspace.project_appearance.values(),
-                        workspace.preferences.chat_background.as_deref(),
-                    );
+                    let shell = cx.new(|cx| {
+                        shell::Shell::new_with_metadata(
+                            db,
+                            sessions,
+                            workspace,
+                            sidebar_metadata,
+                            services,
+                            window,
+                            cx,
+                        )
+                    });
+                    let images = shell.read(cx).referenced_images(cx);
                     window.on_next_frame(move |_, cx| {
                         cx.background_executor()
                             .spawn(async move {
                                 // First: `images` is the launch state, and the
                                 // sweeps below can take seconds, time enough to
                                 // import a new logo.
-                                for folder in [
-                                    project_settings::PROJECT_IMAGES,
-                                    project_settings::GLOBAL_BACKGROUNDS,
-                                ] {
-                                    monocode_core::project_appearance::sweep_images(
-                                        &data_dir.join(folder),
-                                        &images,
-                                    );
+                                if let Some(images) = images {
+                                    for folder in [
+                                        project_settings::PROJECT_IMAGES,
+                                        project_settings::GLOBAL_BACKGROUNDS,
+                                    ] {
+                                        monocode_core::project_appearance::sweep_images(
+                                            &data_dir.join(folder),
+                                            &images,
+                                        );
+                                    }
                                 }
                                 let result = cleanup.sweep_thread_dirs();
                                 if let Err(error) = result {
@@ -525,17 +535,6 @@ fn main() {
                                 }
                             })
                             .detach();
-                    });
-                    let shell = cx.new(|cx| {
-                        shell::Shell::new_with_metadata(
-                            db,
-                            sessions,
-                            workspace,
-                            sidebar_metadata,
-                            services,
-                            window,
-                            cx,
-                        )
                     });
                     shell.update(cx, |shell, cx| shell.focus_active(window, cx));
                     #[cfg(target_os = "macos")]

@@ -29,6 +29,9 @@ impl Writes {
 /// Mono identities, active selection, live chat entities and message delivery state.
 pub(super) struct State {
     pub(super) data: Roster,
+    /// False if loading the persisted roster failed, so image sweeps do not
+    /// delete Mono backgrounds they could not read.
+    pub(super) loaded: bool,
     pub(super) active: Option<String>,
     pub(super) chats: HashMap<String, Entity<Conversation>>,
     /// What each open chat's events drive, dropped with the chat.
@@ -48,7 +51,7 @@ pub(super) struct State {
 }
 
 impl State {
-    pub(super) fn new(data: Roster, active: Option<String>) -> Self {
+    pub(super) fn new(data: Roster, active: Option<String>, loaded: bool) -> Self {
         let persisted_messages = data
             .monos
             .iter()
@@ -56,6 +59,7 @@ impl State {
             .collect();
         Self {
             data,
+            loaded,
             active,
             chats: HashMap::new(),
             chat_observations: HashMap::new(),

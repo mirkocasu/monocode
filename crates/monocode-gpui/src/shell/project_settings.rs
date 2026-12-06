@@ -20,6 +20,8 @@ use monocode_core::project_appearance::{
     Background, Effect, ProjectAppearance, Scope, referenced_images, sweep_images,
 };
 use std::borrow::Cow;
+use std::collections::HashSet;
+use std::ffi::OsString;
 
 /// A project dialog from the project menu: its background or theme colors.
 pub(super) struct OpenBackground {
@@ -139,13 +141,38 @@ impl Shell {
         }
         cx.notify();
     }
-    /// Deletes the logo and background copies no appearance and no Settings
-    /// background names any more. Returns how many it removed.
-    pub(super) fn sweep_project_images(&self, cx: &mut Context<Self>) -> gpui::Task<usize> {
-        let keep = referenced_images(
+    /// File names of every imported logo and background referenced by project
+    /// appearances, the global chat background, or a Mono. Returns `None` if
+    /// the Mono roster failed to load, so callers skip sweeping rather than
+    /// deleting Mono backgrounds they could not read.
+    pub(crate) fn referenced_images(&self, cx: &App) -> Option<HashSet<OsString>> {
+        let monos = self.monos.as_ref()?.read(cx);
+        if !monos.roster_loaded() {
+            return None;
+        }
+        let other = self
+            .workspace
+            .preferences
+            .chat_background
+            .as_deref()
+            .into_iter()
+            .chain(
+                monos
+                    .monos()
+                    .iter()
+                    .filter_map(|mono| mono.background.as_ref().map(|b| b.path.as_str())),
+            );
+        Some(referenced_images(
             self.appearances.read(cx).all().values(),
-            self.workspace.preferences.chat_background.as_deref(),
-        );
+            other,
+        ))
+    }
+    /// Deletes the logo and background copies no appearance, Mono background,
+    /// or Settings background names any more. Returns how many it removed.
+    pub(super) fn sweep_project_images(&self, cx: &mut Context<Self>) -> gpui::Task<usize> {
+        let Some(keep) = self.referenced_images(cx) else {
+            return gpui::Task::ready(0);
+        };
         let data = crate::services::data_dir(cx);
         cx.background_executor().spawn(async move {
             [PROJECT_IMAGES, GLOBAL_BACKGROUNDS]
@@ -571,6 +598,124 @@ mod tests {
             assert!(std::path::Path::new(kept).exists(), "{kept}");
             std::fs::remove_file(kept).unwrap();
         }
+    }
+
+    #[gpui::test]
+    fn sweep_project_images_keeps_mono_backgrounds(cx: &mut gpui::TestAppContext) {
+        let dir = crate::shell::scratch_dir::ScratchDir::new("mono-bg-sweep");
+        let db = monocode_core::store::Store::open(&dir.join("monocode.db")).unwrap();
+        let images_dir = dir.join(PROJECT_IMAGES);
+        std::fs::create_dir_all(&images_dir).unwrap();
+        let mono_bg = images_dir
+            .join(format!(
+                "background-{}.png",
+                monocode_core::util::ids::new_id()
+            ))
+            .to_string_lossy()
+            .into_owned();
+        let stale = images_dir
+            .join(format!(
+                "background-{}.png",
+                monocode_core::util::ids::new_id()
+            ))
+            .to_string_lossy()
+            .into_owned();
+        std::fs::write(&mono_bg, b"png").unwrap();
+        std::fs::write(&stale, b"png").unwrap();
+
+        let mut roster = monocode_core::mono::Roster::default();
+        roster.create(vec!["/work/monocode".into()]);
+        roster.monos[0].background = Some(Background {
+            path: mono_bg.clone(),
+            ..Default::default()
+        });
+        roster.save(&db).unwrap();
+
+        let store = crate::store::Database::new(db);
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |window, cx| {
+                cx.new(|cx| {
+                    Shell::new(store, Vec::new(), "/work/monocode".into(), None, window, cx)
+                })
+            })
+            .unwrap()
+        });
+        let removed = std::rc::Rc::new(std::cell::Cell::new(None));
+        let out = removed.clone();
+        let task = window
+            .update(cx, |shell, _, cx| shell.sweep_project_images(cx))
+            .unwrap();
+        cx.spawn(async move |_| out.set(Some(task.await))).detach();
+        cx.run_until_parked();
+
+        assert_eq!(
+            removed.get(),
+            Some(1),
+            "only the unreferenced image is deleted"
+        );
+        assert!(
+            std::path::Path::new(&mono_bg).exists(),
+            "the Mono background must survive sweep_project_images"
+        );
+        assert!(!std::path::Path::new(&stale).exists());
+
+        // The launch sweep in main.rs uses the same keep set.
+        let keep = window
+            .read_with(cx, |shell, cx| shell.referenced_images(cx))
+            .unwrap()
+            .expect("roster loaded");
+        let stale_launch = images_dir
+            .join(format!(
+                "background-{}.png",
+                monocode_core::util::ids::new_id()
+            ))
+            .to_string_lossy()
+            .into_owned();
+        std::fs::write(&stale_launch, b"png").unwrap();
+        assert_eq!(sweep_images(&images_dir, &keep), 1);
+        assert!(std::path::Path::new(&mono_bg).exists());
+        assert!(!std::path::Path::new(&stale_launch).exists());
+
+        // If the persisted Mono roster fails to parse, sweeping is skipped so
+        // unreadable Mono backgrounds are never deleted.
+        let broken_dir = crate::shell::scratch_dir::ScratchDir::new("mono-bg-sweep-broken");
+        let broken_db = monocode_core::store::Store::open(&broken_dir.join("monocode.db")).unwrap();
+        broken_db.save_setting("mono-roster", "{not json").unwrap();
+        let broken_images = broken_dir.join(PROJECT_IMAGES);
+        std::fs::create_dir_all(&broken_images).unwrap();
+        let protected = broken_images.join("background-protected.png");
+        std::fs::write(&protected, b"png").unwrap();
+        let broken_store = crate::store::Database::new(broken_db);
+        let broken_window = cx.update(|cx| {
+            cx.open_window(Default::default(), |window, cx| {
+                cx.new(|cx| {
+                    Shell::new(
+                        broken_store,
+                        Vec::new(),
+                        "/work/monocode".into(),
+                        None,
+                        window,
+                        cx,
+                    )
+                })
+            })
+            .unwrap()
+        });
+        assert!(
+            broken_window
+                .read_with(cx, |shell, cx| shell.referenced_images(cx))
+                .unwrap()
+                .is_none()
+        );
+        let broken_removed = std::rc::Rc::new(std::cell::Cell::new(None));
+        let out = broken_removed.clone();
+        let task = broken_window
+            .update(cx, |shell, _, cx| shell.sweep_project_images(cx))
+            .unwrap();
+        cx.spawn(async move |_| out.set(Some(task.await))).detach();
+        cx.run_until_parked();
+        assert_eq!(broken_removed.get(), Some(0));
+        assert!(protected.exists());
     }
 
     #[test]
