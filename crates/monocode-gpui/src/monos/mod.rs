@@ -45,7 +45,67 @@ use monocode_core::{
     provider::Kind,
 };
 use panels::{Field, OverviewTab, Route, SettingsSection};
-use std::{path::PathBuf, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
+/// Safe deterministic filename for a Mono document opened in the workspace:
+/// strips path separators and `..`, keeps `.html` for HTML documents and `.md`
+/// otherwise, and disambiguates duplicate titles by a short hash of the id.
+fn document_workspace_filename(document: &mono::Document) -> String {
+    let mut slug = String::new();
+    let mut last_dash = false;
+    for ch in document.title.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            last_dash = false;
+            if slug.len() >= 48 {
+                break;
+            }
+        } else if !slug.is_empty() && !last_dash {
+            slug.push('-');
+            last_dash = true;
+        }
+    }
+    let slug = slug.trim_matches('-');
+    let slug = if slug.is_empty() { "document" } else { slug };
+    let hash = monocode_core::util::ids::content_hash(&document.id);
+    let suffix = &hash[..hash.len().min(8)];
+    let ext = if document.kind == "html" { "html" } else { "md" };
+    format!("{slug}-{suffix}.{ext}")
+}
+
+/// Writes `document` inside `<mono_dir>/documents/` while strictly enforcing
+/// `#1141` `allowed_roots` (refusing symlinks or targets outside the Mono's roots).
+fn materialize_mono_document(
+    mono_dir: &Path,
+    allowed_roots: &[PathBuf],
+    document: &mono::Document,
+) -> Result<PathBuf, String> {
+    if std::fs::symlink_metadata(mono_dir).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Err("Refused to write Mono document through a symlinked directory.".into());
+    }
+    let dir = mono_dir.join("documents");
+    if std::fs::symlink_metadata(&dir).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Err("Refused to write Mono document through a symlinked directory.".into());
+    }
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("Could not prepare document folder: {e}"))?;
+    if monocode_core::files::path_within_roots(&dir, allowed_roots).is_none() {
+        return Err("Mono document folder is outside this Mono's allowed roots.".into());
+    }
+    let path = dir.join(document_workspace_filename(document));
+    if std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Err("Refused to overwrite a symlinked Mono document file.".into());
+    }
+    monocode_core::util::fsx::write_private(&path, document.body.as_bytes())
+        .map_err(|e| format!("Could not write Mono document: {e}"))?;
+    if monocode_core::files::path_within_roots(&path, allowed_roots).is_none() {
+        return Err("Mono document resolved outside this Mono's allowed roots.".into());
+    }
+    Ok(path)
+}
+
 /// What changed in the Monos, so the shell runs only the matching sync.
 pub(crate) enum Changed {
     /// The roster: which Monos and chats exist, and what they are set to.
@@ -170,6 +230,53 @@ impl Monos {
     pub(crate) fn set_error(&mut self, error: String, cx: &mut Context<Self>) {
         self.error = Some(error);
         cx.notify();
+    }
+    /// Materializes a Mono document inside this Mono's own data directory
+    /// (respecting `#1141` allowed link roots) and opens it full-width in the
+    /// workspace as a standalone file tab (`#987`).
+    pub(super) fn open_document_in_workspace(
+        &mut self,
+        document: mono::Document,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(mono) = self.current() else {
+            return;
+        };
+        let mono_id = mono.id.clone();
+        let mono_dir = self.root.join(&mono_id);
+        let allowed_roots = mono.allowed_link_roots(&self.root);
+        let owner = self.owner.clone();
+        let handle = self
+            .parent_window
+            .unwrap_or_else(|| window.window_handle());
+        let activate = self
+            .parent_window
+            .is_some_and(|parent| parent != window.window_handle());
+        let work = cx
+            .background_executor()
+            .spawn(async move { materialize_mono_document(&mono_dir, &allowed_roots, &document) });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(path) => {
+                    let target = path.to_string_lossy().into_owned();
+                    let app: &mut App = cx;
+                    app.defer(move |cx| {
+                        let _ = handle.update(cx, |_, window, cx| {
+                            let _ = owner.update(cx, |owner, cx| {
+                                owner.open_mono_path_link(&mono_id, &target, activate, window, cx)
+                            });
+                        });
+                    });
+                }
+                Err(error) => {
+                    this.error = Some(error);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
     pub(crate) fn details_view(&self) -> Entity<overview::Overview> {
         self.surfaces.overview.details.clone()

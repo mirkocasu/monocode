@@ -1696,6 +1696,25 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.mono_active(cx)
+            && self.workspace.active.is_none_or(|id| {
+                !matches!(
+                    self.workspace.pane_kind(id),
+                    crate::workspace::PaneKind::Session | crate::workspace::PaneKind::Review
+                )
+            })
+        {
+            if let Some(session) = self
+                .order
+                .iter()
+                .copied()
+                .find(|id| self.sessions.contains(*id) && !self.deleting.contains(id))
+            {
+                self.workspace.open(session);
+            } else {
+                self.ensure_project_session(window, cx);
+            }
+        }
         self.open_review(crate::review::ReviewTab::File { cwd, path }, window, cx);
         // Monos render above the session pane tree. Give its file
         // an independent visible tab using the normal navigation
