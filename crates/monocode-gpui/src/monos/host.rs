@@ -853,16 +853,17 @@ impl Monos {
                 let caller = call.session;
                 let request = call.request_id.clone();
                 let projects = mono.projects.clone();
+                let legacy = mono.legacy_project_hint().map(str::to_owned);
                 self.call_work(call,target.clone(),move|store|{
                     let value=match action{
-                        Action::SoulRead=>json!(files::read(&root,&target,None,"SOUL.md")?),
-                        Action::SoulUpdate=>{let body=input.get("text").and_then(Value::as_str).filter(|t|t.len()<=128*1024).ok_or("Provide text")?;let expected=text(&input,"expectedHash",128)?;json!({"hash":files::save(&root,&target,None,"SOUL.md",body,Some(&expected))?})},
-                        Action::MemoryRead=>json!(memory::read(&root,&target,input.get("topic").and_then(Value::as_str))?),
-                        Action::MemorySearch=>json!(memory::search(&root,&target,&text(&input,"query",4000)?,input.get("since").and_then(Value::as_str))?),
-                        Action::MemoryAdd|Action::MemoryReplace|Action::MemoryRemove=>{let entry=if action==Action::MemoryRemove{None}else{Some(memory::entry(&text(&input,"fact",4000)?,&memory::date(),input.get("until").and_then(Value::as_str))?)};let find=input.get("find").and_then(Value::as_str).unwrap_or_default();let hash=memory::edit(&root,&target,input.get("topic").and_then(Value::as_str),|old|if action==Action::MemoryAdd{Ok(memory::add(old,entry.as_deref().unwrap()))}else{memory::replace(old,find,entry.as_deref(),&memory::date())})?;json!({"hash":hash})},
-                        Action::HabitsList=>json!(habits::load(&root,&target)?),
-                        Action::HabitsAdd=>{let schedule:habits::Schedule=serde_json::from_value(input.get("schedule").cloned().ok_or("Provide schedule")?).map_err(|e|e.to_string())?;let name=input.get("name").and_then(Value::as_str).ok_or("Provide name")?;let h=Habit::new(name.into(),text(&input,"instructions",habits::INSTRUCTIONS_MAX)?,schedule,now_ms())?;habits::update(&root,&target,|all|{all.push(h.clone());Ok(())})?;json!(h)},
-                        Action::HabitsUpdate|Action::HabitsRun|Action::HabitsRemove=>{let id=text(&input,"id",128)?;habits::update(&root,&target,|all|{let index=all.iter().position(|h|h.id==id).ok_or("Habit not found")?;if action==Action::HabitsRemove{all.remove(index);return Ok(json!({"removed":true}));}let h=&mut all[index];if action==Action::HabitsRun{h.run_requested=true;}else{if let Some(name)=input.get("name").and_then(Value::as_str){h.name=habits::valid_name(name)?;}
+                        Action::SoulRead=>json!(files::read(&root,&target,legacy.as_deref(),"SOUL.md")?),
+                        Action::SoulUpdate=>{let body=input.get("text").and_then(Value::as_str).filter(|t|t.len()<=128*1024).ok_or("Provide text")?;let expected=text(&input,"expectedHash",128)?;json!({"hash":files::save(&root,&target,legacy.as_deref(),"SOUL.md",body,Some(&expected))?})},
+                        Action::MemoryRead=>json!(memory::read_for(&root,&target,legacy.as_deref(),input.get("topic").and_then(Value::as_str))?),
+                        Action::MemorySearch=>json!(memory::search_for(&root,&target,legacy.as_deref(),&text(&input,"query",4000)?,input.get("since").and_then(Value::as_str))?),
+                        Action::MemoryAdd|Action::MemoryReplace|Action::MemoryRemove=>{let entry=if action==Action::MemoryRemove{None}else{Some(memory::entry(&text(&input,"fact",4000)?,&memory::date(),input.get("until").and_then(Value::as_str))?)};let find=input.get("find").and_then(Value::as_str).unwrap_or_default();let hash=memory::edit_for(&root,&target,legacy.as_deref(),input.get("topic").and_then(Value::as_str),|old|if action==Action::MemoryAdd{Ok(memory::add(old,entry.as_deref().unwrap()))}else{memory::replace(old,find,entry.as_deref(),&memory::date())})?;json!({"hash":hash})},
+                        Action::HabitsList=>json!(habits::load_for(&root,&target,legacy.as_deref())?),
+                        Action::HabitsAdd=>{let schedule:habits::Schedule=serde_json::from_value(input.get("schedule").cloned().ok_or("Provide schedule")?).map_err(|e|e.to_string())?;let name=input.get("name").and_then(Value::as_str).ok_or("Provide name")?;let h=Habit::new(name.into(),text(&input,"instructions",habits::INSTRUCTIONS_MAX)?,schedule,now_ms())?;habits::update_for(&root,&target,legacy.as_deref(),|all|{all.push(h.clone());Ok(())})?;json!(h)},
+                        Action::HabitsUpdate|Action::HabitsRun|Action::HabitsRemove=>{let id=text(&input,"id",128)?;habits::update_for(&root,&target,legacy.as_deref(),|all|{let index=all.iter().position(|h|h.id==id).ok_or("Habit not found")?;if action==Action::HabitsRemove{all.remove(index);return Ok(json!({"removed":true}));}let h=&mut all[index];if action==Action::HabitsRun{h.run_requested=true;}else{if let Some(name)=input.get("name").and_then(Value::as_str){h.name=habits::valid_name(name)?;}
 if let Some(instructions)=input.get("instructions").and_then(Value::as_str){h.instructions=habits::valid_instructions(instructions)?.into();}
 if let Some(schedule)=input.get("schedule"){h.schedule=serde_json::from_value(schedule.clone()).map_err(|e|e.to_string())?;h.schedule.validate()?;h.next_run_at=h.schedule.next(now_ms())?;}
 if let Some(enabled)=input.get("enabled").and_then(Value::as_bool){h.enabled=enabled;if enabled{h.next_run_at=h.schedule.next(now_ms())?;}}}Ok(json!(h))})?},
@@ -993,7 +994,10 @@ if let Some(enabled)=input.get("enabled").and_then(Value::as_bool){h.enabled=ena
                 let report=work.await;
                 let _=this.update(cx,|this,cx|{
                     this.host.completion_work.remove(&(id.clone(),group));
-                    if let Some(mono)=this.roster.get_mut(&id){for launch in &mut mono.launches{if launch.origin==group{launch.completed=true;}}}
+                    let Some(mono)=this.roster.get_mut(&id) else {
+                        return;
+                    };
+                    for launch in &mut mono.launches{if launch.origin==group{launch.completed=true;}}
                     let message=format!("[Delegated work completed]\nAll sessions in this group have stopped. Inspect their results and give an integrated update.\n\n{report}");
                     let source=group.session;
                     if let Some(run)=this.scheduler.running.get_mut(&source){run.mailbox.push(message);this.save(cx);this.habit_changed(source,cx);}else{this.enqueue(&id,message,Vec::new(),true,cx);this.ensure_chat(&id,cx);}

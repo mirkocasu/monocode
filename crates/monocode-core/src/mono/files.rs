@@ -24,7 +24,10 @@ use std::sync::Mutex;
 use crate::util::ids::content_hash;
 use serde::{Deserialize, Serialize};
 
+/// Where Monos live under the app data folder.
+pub const MONOS_DIR: &str = "monos";
 /// Where Monos lived before they had their name; moved on first use.
+pub const LEGACY_DIR: &str = "agents";
 const INDEX_FILE: &str = "index.json";
 const SOUL_FILE: &str = "SOUL.md";
 const MEMORY_FILE: &str = "MEMORY.md";
@@ -181,17 +184,151 @@ fn valid_id(id: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
 }
 
+/// Resolves `<data_dir>/monos`, renaming a legacy `<data_dir>/agents` root into
+/// place first when `monos/` does not exist yet.
+pub fn resolve_root(data_dir: &Path) -> Result<PathBuf, String> {
+    let root = data_dir.join(MONOS_DIR);
+    let _guard = INDEX_LOCK.lock().map_err(|e| e.to_string())?;
+    ensure_legacy_root_locked(&root)?;
+    Ok(root)
+}
+
+fn sibling_agents_root(root: &Path) -> Option<PathBuf> {
+    (root.file_name().and_then(|name| name.to_str()) == Some(MONOS_DIR))
+        .then(|| root.parent().map(|parent| parent.join(LEGACY_DIR)))
+        .flatten()
+}
+
+fn has_legacy_root_content(legacy: &Path) -> bool {
+    if !legacy.is_dir() {
+        return false;
+    }
+    if legacy.join(INDEX_FILE).is_file() {
+        return true;
+    }
+    std::fs::read_dir(legacy)
+        .ok()
+        .is_some_and(|mut entries| entries.any(|entry| entry.ok().is_some_and(|e| e.path().is_dir())))
+}
+
+/// Moves a sibling `agents/` root to `monos/` before anything creates `monos/`.
+fn ensure_legacy_root_locked(root: &Path) -> Result<(), String> {
+    if root.exists() {
+        return Ok(());
+    }
+    let Some(legacy) = sibling_agents_root(root) else {
+        return Ok(());
+    };
+    if has_legacy_root_content(&legacy) {
+        std::fs::rename(&legacy, root).map_err(|e| format!("{}: {e}", root.display()))?;
+    }
+    Ok(())
+}
+
+/// True when `dir` holds only empty/default files created before adoption ran.
+/// Any custom soul, non-empty memory, topic note, habit, or unknown file marks
+/// it as containing user content so recovery never overwrites it.
+fn is_known_defaults_only(dir: &Path) -> Result<bool, String> {
+    let entries = std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("{}: {e}", dir.display()))?;
+        let file_type = entry
+            .file_type()
+            .map_err(|e| format!("{}: {e}", entry.path().display()))?;
+        if file_type.is_symlink() {
+            return Ok(false);
+        }
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            return Ok(false);
+        };
+        let path = entry.path();
+        match name {
+            MEMORY_DIR if file_type.is_dir() => {
+                let mut inner =
+                    std::fs::read_dir(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+                if inner.next().is_some() {
+                    return Ok(false);
+                }
+            }
+            MEMORY_FILE if file_type.is_file() => {
+                let text = read_optional(&path)?.unwrap_or_default();
+                if !text.trim().is_empty() {
+                    return Ok(false);
+                }
+            }
+            SOUL_FILE if file_type.is_file() => {
+                let text = read_optional(&path)?.unwrap_or_default();
+                let trimmed = text.trim();
+                if !trimmed.is_empty() && trimmed != super::DEFAULT_SOUL.trim() {
+                    return Ok(false);
+                }
+            }
+            HABITS_FILE if file_type.is_file() => {
+                let text = read_optional(&path)?.unwrap_or_default();
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    let parsed = serde_json::from_str::<Vec<serde_json::Value>>(trimmed);
+                    if !matches!(parsed, Ok(items) if items.is_empty()) {
+                        return Ok(false);
+                    }
+                }
+            }
+            HEARTBEAT_FILE if file_type.is_file() => {
+                let text = read_optional(&path)?.unwrap_or_default();
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    let parsed = serde_json::from_str::<super::heartbeat::State>(trimmed);
+                    if !matches!(parsed, Ok(state) if state.recent.is_empty()) {
+                        return Ok(false);
+                    }
+                }
+            }
+            _ => return Ok(false),
+        }
+    }
+    Ok(true)
+}
+
+/// Moves `legacy` into `dir`, recovering a split destination that only holds
+/// known defaults and refusing to overwrite conflicting user content.
+fn move_legacy_into(root: &Path, legacy: &Path, dir: &Path) -> Result<(), String> {
+    if !legacy.is_dir() || legacy == dir {
+        return Ok(());
+    }
+    if !dir.exists() {
+        std::fs::create_dir_all(root).map_err(|e| format!("{}: {e}", root.display()))?;
+        return std::fs::rename(legacy, dir).map_err(|e| format!("{}: {e}", dir.display()));
+    }
+    if !is_known_defaults_only(dir)? {
+        return Err(format!(
+            "Conflicting Mono folders: both {} and {} contain saved files",
+            dir.display(),
+            legacy.display()
+        ));
+    }
+    let backup = root.join(format!(
+        ".defaults-backup-{}",
+        crate::util::ids::new_id()
+    ));
+    std::fs::rename(dir, &backup).map_err(|e| format!("{}: {e}", dir.display()))?;
+    if let Err(error) = std::fs::rename(legacy, dir) {
+        let _ = std::fs::rename(&backup, dir);
+        return Err(format!("{}: {error}", dir.display()));
+    }
+    let _ = std::fs::remove_dir_all(&backup);
+    Ok(())
+}
+
 /// The Mono's folder, created with an empty memory on first use. A Mono that
 /// was a project's own takes over that project's folder the first time.
 fn agent_dir(root: &Path, mono: &str, legacy_project: Option<&str>) -> Result<PathBuf, String> {
     if !valid_id(mono) {
         return Err("Not a Mono id".into());
     }
-    std::fs::create_dir_all(root).map_err(|e| format!("{}: {e}", root.display()))?;
     let dir = root.join(mono);
-    if let Some(project) = legacy_project.filter(|project| !project.trim().is_empty()) {
-        adopt_legacy_folder(root, &dir, project)?;
-    }
+    adopt_legacy_folder(root, &dir, mono, legacy_project)?;
+    std::fs::create_dir_all(root).map_err(|e| format!("{}: {e}", root.display()))?;
     std::fs::create_dir_all(dir.join(MEMORY_DIR)).map_err(|e| format!("{}: {e}", dir.display()))?;
     let memory = dir.join(MEMORY_FILE);
     if !memory.exists() {
@@ -201,27 +338,51 @@ fn agent_dir(root: &Path, mono: &str, legacy_project: Option<&str>) -> Result<Pa
 }
 
 /// Moves the folder the project's Mono had to `dir`, once, and drops it from
-/// the index so no other Mono can take it too.
-fn adopt_legacy_folder(root: &Path, dir: &Path, project: &str) -> Result<(), String> {
+/// the index so no other Mono can take it too. Also resolves a sibling legacy
+/// `agents/` root before creating `monos/`.
+fn adopt_legacy_folder(
+    root: &Path,
+    dir: &Path,
+    mono: &str,
+    legacy_project: Option<&str>,
+) -> Result<(), String> {
     let _guard = INDEX_LOCK.lock().map_err(|e| e.to_string())?;
-    let mut index = read_index(root)?;
-    let Some(position) = index
-        .agents
-        .iter()
-        .position(|entry| valid_id(&entry.id) && entry.projects.iter().any(|key| key == project))
-    else {
-        return Ok(());
-    };
-    let entry = index.agents.remove(position);
-    let legacy = root.join(&entry.id);
-    if !dir.exists() && legacy.is_dir() && legacy != dir {
-        std::fs::rename(&legacy, dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    ensure_legacy_root_locked(root)?;
+    let sibling = sibling_agents_root(root).filter(|path| path.is_dir());
+    if let Some(project) = legacy_project.filter(|project| !project.trim().is_empty()) {
+        let project_key = crate::util::paths::path_key(project);
+        let index_roots = std::iter::once(root)
+            .chain(sibling.as_deref())
+            .filter(|candidate| candidate.join(INDEX_FILE).is_file());
+        for index_root in index_roots {
+            let mut index = read_index(index_root)?;
+            let Some(position) = index.agents.iter().position(|entry| {
+                valid_id(&entry.id)
+                    && entry
+                        .projects
+                        .iter()
+                        .any(|key| key == project || crate::util::paths::path_key(key) == project_key)
+            }) else {
+                continue;
+            };
+            let legacy = index_root.join(&index.agents[position].id);
+            move_legacy_into(root, &legacy, dir)?;
+            index.agents.remove(position);
+            let text = serde_json::to_string_pretty(&index).map_err(|e| e.to_string())?;
+            let path = index_root.join(INDEX_FILE);
+            let temp = index_root.join("index.json.tmp");
+            std::fs::write(&temp, text).map_err(|e| format!("{}: {e}", temp.display()))?;
+            std::fs::rename(&temp, &path).map_err(|e| format!("{}: {e}", path.display()))?;
+            return Ok(());
+        }
     }
-    let text = serde_json::to_string_pretty(&index).map_err(|e| e.to_string())?;
-    let path = root.join(INDEX_FILE);
-    let temp = root.join("index.json.tmp");
-    std::fs::write(&temp, text).map_err(|e| format!("{}: {e}", temp.display()))?;
-    std::fs::rename(&temp, &path).map_err(|e| format!("{}: {e}", path.display()))
+    if let Some(legacy_root) = sibling {
+        let legacy = legacy_root.join(mono);
+        if legacy.is_dir() {
+            move_legacy_into(root, &legacy, dir)?;
+        }
+    }
+    Ok(())
 }
 
 pub fn load(root: &Path, mono: &str, legacy_project: Option<&str>) -> Result<AgentFiles, String> {
@@ -239,6 +400,32 @@ pub fn load(root: &Path, mono: &str, legacy_project: Option<&str>) -> Result<Age
         memory_path: memory_path.to_string_lossy().into_owned(),
         topics: topics(&dir),
         dir: dir.to_string_lossy().into_owned(),
+    })
+}
+
+/// Reads `relative` without creating the Mono folder or default files if they
+/// do not exist yet, after resolving any legacy `agents/` adoption first.
+pub fn read_existing(
+    root: &Path,
+    mono: &str,
+    legacy_project: Option<&str>,
+    relative: &str,
+) -> Result<AgentFile, String> {
+    if !valid_id(mono) {
+        return Err("Not a Mono id".into());
+    }
+    let _guard = FILES_LOCK.lock().map_err(|e| e.to_string())?;
+    let dir = root.join(mono);
+    adopt_legacy_folder(root, &dir, mono, legacy_project)?;
+    let path = resolve_file(&dir, relative)?;
+    let text = if dir.is_dir() {
+        read_optional(&path)?
+    } else {
+        None
+    };
+    Ok(AgentFile {
+        hash: content_hash(text.as_deref().unwrap_or("")),
+        text,
     })
 }
 
@@ -456,5 +643,110 @@ mod tests {
                 "{path}"
             );
         }
+    }
+
+    #[test]
+    fn adopts_legacy_agents_root_and_project_entry_on_first_load() {
+        let data = temp_root();
+        let agents = data.path().join(LEGACY_DIR);
+        let old = agents.join("old-desktop-id");
+        std::fs::create_dir_all(old.join(MEMORY_DIR)).unwrap();
+        std::fs::write(old.join(MEMORY_FILE), "- desktop fact").unwrap();
+        std::fs::write(
+            old.join(HABITS_FILE),
+            r#"[{"id":"h1","name":"Morning digest","instructions":"Summarize","schedule":{"scheduleKind":"daily","time":"09:00"}}]"#,
+        )
+        .unwrap();
+        std::fs::write(
+            agents.join(INDEX_FILE),
+            r#"{"agents":[{"id":"old-desktop-id","projects":["/code/app"]}]}"#,
+        )
+        .unwrap();
+
+        let root = data.path().join(MONOS_DIR);
+        let mono = super::super::Mono {
+            id: "native-id".into(),
+            projects: vec!["/code/app".into()],
+            legacy_project: Some("/code/app".into()),
+            ..Default::default()
+        };
+        let loaded = super::super::load_files(&root, &mono).unwrap();
+        assert_eq!(loaded.memory, "- desktop fact");
+        assert!(root.is_dir(), "agents/ moved to monos/");
+        assert!(!agents.exists(), "legacy agents/ root was moved");
+        assert!(!root.join("old-desktop-id").exists());
+        let habits = super::super::habits::load_for(&root, &mono.id, mono.legacy_project_hint()).unwrap();
+        assert_eq!(habits.len(), 1);
+        assert_eq!(habits[0].name, "Morning digest");
+    }
+
+    #[test]
+    fn idle_scan_skips_writes_and_recovers_default_only_split_destination() {
+        let data = temp_root();
+        let root = data.path().join(MONOS_DIR);
+        // Idle read on an unopened Mono creates nothing on disk.
+        let empty = super::super::habits::load_for(&root, "fresh-mono", None).unwrap();
+        assert!(empty.is_empty());
+        assert!(!root.join("fresh-mono").exists());
+
+        // Split state: destination has only known defaults while legacy folder
+        // still sits under agents/ with real user memory and habits.
+        let agents = data.path().join(LEGACY_DIR);
+        let old = agents.join("legacy-1");
+        std::fs::create_dir_all(old.join(MEMORY_DIR)).unwrap();
+        std::fs::write(old.join(MEMORY_FILE), "- preserved memory").unwrap();
+        std::fs::write(
+            old.join(HABITS_FILE),
+            r#"[{"id":"h1","name":"Legacy habit","instructions":"Check","schedule":{"scheduleKind":"daily","time":"09:00"}}]"#,
+        )
+        .unwrap();
+        std::fs::write(
+            agents.join(INDEX_FILE),
+            r#"{"agents":[{"id":"legacy-1","projects":["/code/split"]}]}"#,
+        )
+        .unwrap();
+
+        let dest = root.join("split-mono");
+        std::fs::create_dir_all(dest.join(MEMORY_DIR)).unwrap();
+        std::fs::write(dest.join(MEMORY_FILE), "").unwrap();
+        std::fs::write(dest.join(SOUL_FILE), super::super::DEFAULT_SOUL).unwrap();
+        std::fs::write(dest.join(HABITS_FILE), "[]\n").unwrap();
+
+        let recovered = load(&root, "split-mono", Some("/code/split")).unwrap();
+        assert_eq!(recovered.memory, "- preserved memory");
+        assert!(!old.exists());
+        let habits = super::super::habits::load_for(&root, "split-mono", Some("/code/split")).unwrap();
+        assert_eq!(habits.len(), 1);
+        assert_eq!(habits[0].name, "Legacy habit");
+    }
+
+    #[test]
+    fn split_destination_with_user_content_reports_conflict_and_keeps_both() {
+        let data = temp_root();
+        let root = data.path().join(MONOS_DIR);
+        let agents = data.path().join(LEGACY_DIR);
+        let old = agents.join("legacy-conflict");
+        std::fs::create_dir_all(old.join(MEMORY_DIR)).unwrap();
+        std::fs::write(old.join(MEMORY_FILE), "- legacy memory").unwrap();
+        std::fs::write(
+            agents.join(INDEX_FILE),
+            r#"{"agents":[{"id":"legacy-conflict","projects":["/code/conflict"]}]}"#,
+        )
+        .unwrap();
+
+        let dest = root.join("conflict-mono");
+        std::fs::create_dir_all(dest.join(MEMORY_DIR)).unwrap();
+        std::fs::write(dest.join(MEMORY_FILE), "- newer user memory").unwrap();
+
+        let error = load(&root, "conflict-mono", Some("/code/conflict")).unwrap_err();
+        assert!(error.contains("Conflicting Mono folders"), "{error}");
+        assert_eq!(
+            std::fs::read_to_string(old.join(MEMORY_FILE)).unwrap(),
+            "- legacy memory"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dest.join(MEMORY_FILE)).unwrap(),
+            "- newer user memory"
+        );
     }
 }

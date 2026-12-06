@@ -588,6 +588,178 @@ fn a_run_for_a_removed_mono_leaves_the_scheduler_free(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn starting_a_habit_from_a_card_adopts_legacy_agents_folder(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    let data = crate::shell::scratch_dir::ScratchDir::new("mono-card-adopt");
+    let agents = data.join("agents");
+    let old = agents.join("old-card-mono");
+    std::fs::create_dir_all(old.join("memory")).unwrap();
+    std::fs::write(old.join("MEMORY.md"), "- old note").unwrap();
+    std::fs::write(
+        old.join("habits.json"),
+        r#"[{"id":"existing","name":"Existing habit","instructions":"Check","schedule":{"scheduleKind":"daily","time":"09:00"}}]"#,
+    )
+    .unwrap();
+    std::fs::write(
+        agents.join("index.json"),
+        format!(r#"{{"agents":[{{"id":"old-card-mono","projects":[{:?}]}}]}}"#, s.project),
+    )
+    .unwrap();
+    let root = data.join("monos");
+    let card_mono = "migrated-card-mono".to_string();
+    s.manager.update(cx, |m, cx| {
+        m.root = root.clone();
+        m.roster.data.monos.push(Mono {
+            id: card_mono.clone(),
+            projects: vec![s.project.clone()],
+            legacy_project: Some(s.project.clone()),
+            ..Default::default()
+        });
+        // Start a habit from a card before ever opening the migrated Mono.
+        m.card_action(
+            &card_mono,
+            &json!({
+                "type": "habit",
+                "id": "suggested-1",
+                "name": "Card habit",
+                "instructions": "Run checks",
+                "schedule": {"scheduleKind": "daily", "time": "10:00"}
+            }),
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    assert!(!agents.exists(), "legacy agents/ root was adopted");
+    let habits = habits::load_for(&root, &card_mono, Some(&s.project)).unwrap();
+    let names: Vec<_> = habits.iter().map(|h| h.name.as_str()).collect();
+    assert_eq!(names, vec!["Existing habit", "Card habit"]);
+    let files = mono::files::load(&root, &card_mono, Some(&s.project)).unwrap();
+    assert_eq!(files.memory, "- old note");
+}
+
+#[gpui::test]
+fn deleting_a_mono_waiting_on_a_child_releases_the_scheduler_for_other_monos(
+    cx: &mut TestAppContext,
+) {
+    let s = setup(cx);
+    let second = "second-mono".to_string();
+    let now = monocode_core::time::now_ms();
+    s.manager.update(cx, |m, cx| {
+        hold_runs(m);
+        let mut h1 = Habit::new(
+            "First".into(),
+            "Start child".into(),
+            habits::Schedule::default(),
+            now,
+        )
+        .unwrap();
+        h1.run_requested = true;
+        habits::update(&m.root, &s.id, |all| {
+            all.push(h1.clone());
+            Ok(())
+        })
+        .unwrap();
+        m.roster.data.monos.push(Mono {
+            id: second.clone(),
+            projects: vec![s.project.clone()],
+            ..Default::default()
+        });
+        let mut h2 = Habit::new(
+            "Second".into(),
+            "Run next".into(),
+            habits::Schedule::default(),
+            now,
+        )
+        .unwrap();
+        h2.run_requested = true;
+        habits::update(&m.root, &second, |all| {
+            all.push(h2.clone());
+            Ok(())
+        })
+        .unwrap();
+        m.check_habits(now, cx);
+    });
+    cx.run_until_parked();
+    // Parent habit run is active; attach a child launch with notifyOnComplete so
+    // habit_changed keeps the run waiting for its child.
+    let run_session = s.manager.read_with(cx, |m, _| {
+        m.scheduler.active_run.expect("first habit is active")
+    });
+    let child = s
+        .store
+        .lock()
+        .unwrap()
+        .create("codex", &s.project)
+        .unwrap()
+        .id;
+    s.manager.update(cx, |m, cx| {
+        m.roster.get_mut(&s.id).unwrap().launches.push(mono::Launch {
+            session_id: child,
+            cwd: s.project.clone(),
+            title: "Child".into(),
+            harness: "codex".into(),
+            model: None,
+            origin: mono::Origin {
+                session: run_session,
+                turn: 1,
+            },
+            notify_on_complete: true,
+            completed: false,
+            dismissed: false,
+        });
+        m.habit_changed(run_session, cx);
+        assert_eq!(
+            m.scheduler.active_run,
+            Some(run_session),
+            "waiting for child holds the slot"
+        );
+        // Deleting the Mono must detach the wait and release the scheduler slot.
+        m.remove_mono(&s.id, cx);
+        assert_eq!(m.scheduler.active_run, None);
+        assert!(m.scheduler.running.is_empty());
+        // Now the second Mono's habit must run instead of staying queued.
+        m.check_habits(now, cx);
+    });
+    cx.run_until_parked();
+    s.manager.read_with(cx, |m, _| {
+        let active = m
+            .scheduler
+            .active_run
+            .expect("second Mono's habit acquired the slot");
+        assert_eq!(m.scheduler.running[&active].mono, second);
+    });
+}
+
+#[gpui::test]
+fn deleting_a_mono_during_async_run_creation_discards_the_session_and_frees_slot(
+    cx: &mut TestAppContext,
+) {
+    let s = setup(cx);
+    let before_sessions = s.store.lock().unwrap().sessions().unwrap().len();
+    s.manager.update(cx, |m, cx| {
+        hold_runs(m);
+        m.start_heartbeat(&s.id, "Check for follow-ups".into(), cx);
+        assert_eq!(m.scheduler.active_run, Some(-1));
+        // Delete the Mono before the background session creation finishes.
+        m.remove_mono(&s.id, cx);
+        assert_eq!(
+            m.scheduler.active_run, None,
+            "slot is freed immediately on deletion"
+        );
+    });
+    cx.run_until_parked();
+    s.manager.read_with(cx, |m, _| {
+        assert_eq!(m.scheduler.active_run, None);
+        assert!(m.scheduler.running.is_empty());
+    });
+    assert_eq!(
+        s.store.lock().unwrap().sessions().unwrap().len(),
+        before_sessions,
+        "the orphaned session was discarded"
+    );
+}
+
+#[gpui::test]
 fn heartbeat_candidates_share_one_skip_set(cx: &mut TestAppContext) {
     let s = setup(cx);
     s.manager.update(cx, |m, cx| {

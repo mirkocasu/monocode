@@ -46,7 +46,10 @@ fn is_zero(value: &u64) -> bool {
 /// The state is a cursor and a list of recent proposals: one that cannot be
 /// read starts over, as on a first launch, rather than stopping heartbeats.
 pub fn load(root: &Path, id: &str) -> Result<State, String> {
-    let file = files::read(root, id, None, "heartbeat.json")?;
+    load_for(root, id, None)
+}
+pub fn load_for(root: &Path, id: &str, legacy_project: Option<&str>) -> Result<State, String> {
+    let file = files::read_existing(root, id, legacy_project, "heartbeat.json")?;
     Ok(file
         .text
         .as_deref()
@@ -54,8 +57,16 @@ pub fn load(root: &Path, id: &str) -> Result<State, String> {
         .unwrap_or_default())
 }
 pub fn update<T>(root: &Path, id: &str, change: impl Fn(&mut State) -> T) -> Result<T, String> {
+    update_for(root, id, None, change)
+}
+pub fn update_for<T>(
+    root: &Path,
+    id: &str,
+    legacy_project: Option<&str>,
+    change: impl Fn(&mut State) -> T,
+) -> Result<T, String> {
     for _ in 0..5 {
-        let file = files::read(root, id, None, "heartbeat.json")?;
+        let file = files::read_existing(root, id, legacy_project, "heartbeat.json")?;
         let mut state: State = file
             .text
             .as_deref()
@@ -63,7 +74,14 @@ pub fn update<T>(root: &Path, id: &str, change: impl Fn(&mut State) -> T) -> Res
             .unwrap_or_default();
         let result = change(&mut state);
         let text = serde_json::to_string_pretty(&state).map_err(|e| e.to_string())? + "\n";
-        match files::save(root, id, None, "heartbeat.json", &text, Some(&file.hash)) {
+        match files::save(
+            root,
+            id,
+            legacy_project,
+            "heartbeat.json",
+            &text,
+            Some(&file.hash),
+        ) {
             Ok(_) => return Ok(result),
             Err(files::SaveError::Conflict) => continue,
             Err(e) => return Err(e.into()),

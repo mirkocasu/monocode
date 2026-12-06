@@ -37,10 +37,11 @@ impl Monos {
             return gpui::Task::ready(self.build_mobile_profile(id, &views, &habits, cx));
         }
         let root = self.root.clone();
+        let legacy = self.legacy_project(id);
         let target = id.to_owned();
         let load = cx
             .background_executor()
-            .spawn(async move { habits::load(&root, &target).unwrap_or_default() });
+            .spawn(async move { habits::load_for(&root, &target, legacy.as_deref()).unwrap_or_default() });
         let id = id.to_owned();
         cx.spawn(async move |this, cx| {
             let habits = load.await;

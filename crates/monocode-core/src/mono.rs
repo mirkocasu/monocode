@@ -69,6 +69,10 @@ pub struct Mono {
     /// The model and effort for sessions it starts without naming any.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subsessions: Option<Subsessions>,
+    /// Desktop project key whose legacy `agents/` folder this Mono should adopt
+    /// on first file access.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy_project: Option<String>,
 }
 
 /// What a Mono's sessions start with when it names no provider, model or
@@ -139,10 +143,17 @@ impl Default for Mono {
             seen_rows: 0,
             heartbeat_minutes: heartbeat::DEFAULT_MINUTES,
             subsessions: None,
+            legacy_project: None,
         }
     }
 }
 impl Mono {
+    pub fn legacy_project_hint(&self) -> Option<&str> {
+        self.legacy_project
+            .as_deref()
+            .map(str::trim)
+            .filter(|project| !project.is_empty())
+    }
     pub fn label(&self) -> String {
         if !self.name.trim().is_empty() {
             return self.name.clone();
@@ -511,13 +522,14 @@ impl Roster {
 }
 
 pub fn load_files(root: &Path, mono: &Mono) -> Result<files::AgentFiles, String> {
-    let mut files = files::load(root, &mono.id, None)?;
+    let legacy = mono.legacy_project_hint();
+    let mut files = files::load(root, &mono.id, legacy)?;
     if files.soul.is_none() {
         let soul = DEFAULT_SOUL;
         match files::save(
             root,
             &mono.id,
-            None,
+            legacy,
             "SOUL.md",
             soul,
             Some(&files.soul_hash),
@@ -526,7 +538,7 @@ pub fn load_files(root: &Path, mono: &Mono) -> Result<files::AgentFiles, String>
                 files.soul = Some(soul.into());
                 files.soul_hash = hash;
             }
-            Err(files::SaveError::Conflict) => files = files::load(root, &mono.id, None)?,
+            Err(files::SaveError::Conflict) => files = files::load(root, &mono.id, legacy)?,
             Err(error) => return Err(error.into()),
         }
     }

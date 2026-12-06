@@ -637,10 +637,11 @@ impl Monos {
                         habit.id = format!("card-{}", value["id"].as_str().unwrap_or_default());
                         let root = self.root.clone();
                         let id = mono.to_string();
+                        let legacy = self.legacy_project(&id);
                         self.file_work(
                             id.clone(),
                             move || {
-                                habits::update(&root, &id, |all| {
+                                habits::update_for(&root, &id, legacy.as_deref(), |all| {
                                     if !all.iter().any(|h| h.id == habit.id) {
                                         all.push(habit.clone());
                                     }

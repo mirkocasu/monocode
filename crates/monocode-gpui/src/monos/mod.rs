@@ -1233,6 +1233,11 @@ impl Monos {
         window.focus(&self.surfaces.editor.focus, cx);
         self.changed(cx);
     }
+    pub(super) fn legacy_project(&self, id: &str) -> Option<String> {
+        self.roster
+            .get(id)
+            .and_then(|mono| mono.legacy_project_hint().map(str::to_owned))
+    }
     fn reload_files(&mut self, id: &str, cx: &mut Context<Self>) {
         if self.roster.active.as_deref() != Some(id) {
             return;
@@ -1245,10 +1250,9 @@ impl Monos {
         let root = self.root.clone();
         let id = id.to_string();
         let work = cx.background_executor().spawn(async move {
-            Ok::<_, String>((
-                mono::load_files(&root, &mono)?,
-                habits::load(&root, &mono.id)?,
-            ))
+            let files = mono::load_files(&root, &mono)?;
+            let habits = habits::load_for(&root, &mono.id, mono.legacy_project_hint())?;
+            Ok::<_, String>((files, habits))
         });
         cx.spawn(async move |this, cx| {
             let result = work.await;

@@ -14,6 +14,7 @@ const IDENTITY_FIELDS: &[&str] = &[
     "showStartedSessionsInSidebar",
     "useSidebarFolders",
     "background",
+    "legacyProject",
 ];
 
 impl Roster {
@@ -172,6 +173,12 @@ fn desktop_mono(store: &Store, value: &Value, backgrounds: Option<&Value>) -> Op
             .and_then(Value::as_bool)
             .unwrap_or(false),
         background,
+        legacy_project: value
+            .get("legacyProject")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|project| !project.is_empty())
+            .map(str::to_owned),
         ..Default::default()
     };
     mono.normalize();
@@ -241,7 +248,8 @@ mod tests {
             &store,
             &json!({
                 "id":"mono-original", "sessionId":original, "name":"Big Boss", "mascot":"ghost",
-                "color":"hsl(330 70% 62%)", "projects":["/project"], "useSidebarFolders":true
+                "color":"hsl(330 70% 62%)", "projects":["/project"], "useSidebarFolders":true,
+                "legacyProject":"/project"
             }),
             None,
         )
@@ -252,6 +260,7 @@ mod tests {
         assert_eq!(mono.mascot, "ghost");
         assert_eq!(mono.color, 0xe25a9e);
         assert!(mono.use_sidebar_folders);
+        assert_eq!(mono.legacy_project.as_deref(), Some("/project"));
         assert_eq!(
             store
                 .persisted_session_id(mono.session_id.unwrap())

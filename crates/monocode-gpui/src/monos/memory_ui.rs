@@ -404,8 +404,9 @@ impl Monos {
         if !self.surfaces.editor.memory_pending.insert(key.clone()) {
             return;
         }
-        let (root, id, key, original) = (
+        let (root, legacy, id, key, original) = (
             self.root.clone(),
+            self.legacy_project(id),
             id.to_string(),
             key.clone(),
             original.map(str::to_owned),
@@ -413,7 +414,7 @@ impl Monos {
         let (target, content) = (id.clone(), text.clone());
         let edited = original.clone();
         let work = cx.background_executor().spawn(async move {
-            memory::edit(&root, &target, None, |memory| {
+            memory::edit_for(&root, &target, legacy.as_deref(), None, |memory| {
                 if let Some(original) = &edited {
                     memory::edit_line(memory, original, Some(&content))
                 } else {
@@ -465,11 +466,16 @@ impl Monos {
         let Some(id) = self.roster.active.clone() else {
             return;
         };
-        let (root, target, original) = (self.root.clone(), id.clone(), original.to_string());
+        let (root, legacy, target, original) = (
+            self.root.clone(),
+            self.legacy_project(&id),
+            id.clone(),
+            original.to_string(),
+        );
         self.file_work(
             id,
             move || {
-                memory::edit(&root, &target, None, |text| {
+                memory::edit_for(&root, &target, legacy.as_deref(), None, |text| {
                     memory::edit_line(text, &original, replacement.as_deref())
                 })
                 .map(|_| ())
