@@ -27,8 +27,10 @@ use gpui::{
 use monocode_core::{provider::Kind, store::Session, util::paths::basename};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    time::Duration,
+    time::{Duration, Instant},
 };
+
+const LINKED_POLL_INTERVAL: Duration = Duration::from_secs(60);
 
 #[cfg(test)]
 #[derive(Default)]
@@ -52,6 +54,7 @@ pub(super) struct State {
     linked: HashMap<i64, (Entity<LinkedActivity>, Subscription)>,
     linked_seen_ready: bool,
     linked_poll_active: bool,
+    linked_last_poll: Option<Instant>,
     linked_revisions: HashMap<String, i64>,
     linked_primed: bool,
     linked_started_at: u64,
@@ -91,6 +94,7 @@ impl State {
             linked: HashMap::new(),
             linked_seen_ready: false,
             linked_poll_active: false,
+            linked_last_poll: None,
             linked_revisions: HashMap::new(),
             linked_primed: false,
             linked_started_at: monocode_core::time::now_ms(),
@@ -399,13 +403,27 @@ impl Shell {
         schedule::wake(deadline_job, cx);
         let github_job = schedule::every(
             cx,
-            Duration::from_secs(60),
+            LINKED_POLL_INTERVAL,
             Rule::Always,
             |this: &mut Self, _, cx| {
-                this.poll_linked_activity(cx);
                 let active = this.has_linked_sessions(cx);
                 this.notification_state.linked_poll_active = active;
-                if active { Next::Every } else { Next::Idle }
+                if !active {
+                    return Next::Idle;
+                }
+                let now = cx.background_executor().now();
+                if let Some(wait) = this
+                    .notification_state
+                    .linked_last_poll
+                    .map(|at| (at + LINKED_POLL_INTERVAL).saturating_duration_since(now))
+                    .filter(|wait| !wait.is_zero())
+                {
+                    return Next::After(wait);
+                }
+                if this.poll_linked_activity(cx) {
+                    this.notification_state.linked_last_poll = Some(now);
+                }
+                Next::After(LINKED_POLL_INTERVAL)
             },
         );
         self.notification_state.github_job = Some(github_job);
@@ -427,6 +445,7 @@ impl Shell {
         if self.notification_state.linked_seen_ready && !self.notification_state.linked_poll_active
         {
             self.notification_state.linked_poll_active = true;
+            self.notification_state.linked_last_poll = None;
             self.wake_linked_activity(cx);
         }
     }
@@ -1253,9 +1272,9 @@ impl Shell {
                 .any(|view| github_activity::has_linked_item(view.read(cx).summary()))
     }
 
-    fn poll_linked_activity(&mut self, cx: &mut Context<Self>) {
+    fn poll_linked_activity(&mut self, cx: &mut Context<Self>) -> bool {
         if !self.notification_state.linked_seen_ready || !self.has_linked_sessions(cx) {
-            return;
+            return false;
         }
         let mut sessions: HashMap<i64, Session> = self
             .sessions
@@ -1270,7 +1289,7 @@ impl Shell {
             }
         }
         if sessions.is_empty() {
-            return;
+            return false;
         }
         #[cfg(test)]
         {
@@ -1279,6 +1298,7 @@ impl Shell {
         self.notification_state.github.update(cx, |feed, cx| {
             feed.poll(sessions.into_values().collect(), cx)
         });
+        true
     }
 
     pub(super) fn finish_linked_cleanup(
@@ -2006,6 +2026,121 @@ mod tests {
                     Some("/work/habit-wt")
                 );
                 assert!(shell.folder_picker.is_some());
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn linked_activity_visibility_flips_respect_60s_cooldown(cx: &mut TestAppContext) {
+        let (window, a, _) = crate::shell::tests::window(cx);
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+
+        let item = monocode_core::session_groups::WorkItem {
+            kind: "pr".into(),
+            repo: "org/repo".into(),
+            number: 17,
+            url: "https://github.com/org/repo/pull/17".into(),
+        };
+        window
+            .update(visual, |shell, _, cx| {
+                shell.notification_state.linked_seen_ready = true;
+                shell.notification_state.probe.linked_polls = 0;
+                if let Some(summary) = shell.sessions.summary_mut(a) {
+                    summary.work_item = Some(item.clone());
+                }
+                let chat = shell.sessions[&a].clone();
+                chat.update(cx, |chat, cx| {
+                    chat.set_work_item(Some(item.clone()));
+                    cx.emit(crate::conversation::SessionChanged::Summary);
+                });
+            })
+            .unwrap();
+        visual.run_until_parked();
+        window
+            .read_with(visual, |shell, _| {
+                assert_eq!(shell.notification_state.probe.linked_polls, 1);
+            })
+            .unwrap();
+
+        // Repeated hide/show transitions within 60s must not trigger extra polls.
+        for vis in [
+            gpui::WindowVisibility::Hidden,
+            gpui::WindowVisibility::Visible,
+            gpui::WindowVisibility::Hidden,
+            gpui::WindowVisibility::Visible,
+        ] {
+            cx.executor().advance_clock(Duration::from_secs(5));
+            visual.simulate_visibility_change(vis);
+            visual.run_until_parked();
+            window
+                .read_with(visual, |shell, _| {
+                    assert_eq!(
+                        shell.notification_state.probe.linked_polls, 1,
+                        "visibility flip within 60s cooldown must not re-poll"
+                    );
+                })
+                .unwrap();
+        }
+
+        // At 59s total elapsed, still no second poll.
+        cx.executor().advance_clock(Duration::from_secs(39));
+        visual.run_until_parked();
+        window
+            .read_with(visual, |shell, _| {
+                assert_eq!(shell.notification_state.probe.linked_polls, 1);
+            })
+            .unwrap();
+
+        // Once 60s has elapsed, the scheduled poll fires.
+        cx.executor().advance_clock(Duration::from_secs(2));
+        visual.run_until_parked();
+        window
+            .read_with(visual, |shell, _| {
+                assert_eq!(shell.notification_state.probe.linked_polls, 2);
+            })
+            .unwrap();
+
+        // Idling when unlinked and then linking a new session within 60s wakes immediately.
+        window
+            .update(visual, |shell, _, cx| {
+                if let Some(summary) = shell.sessions.summary_mut(a) {
+                    summary.work_item = None;
+                }
+                let chat = shell.sessions[&a].clone();
+                chat.update(cx, |chat, _| chat.set_work_item(None));
+            })
+            .unwrap();
+        cx.executor().advance_clock(Duration::from_secs(5));
+        visual.simulate_visibility_change(gpui::WindowVisibility::Hidden);
+        visual.run_until_parked();
+        window
+            .read_with(visual, |shell, _| {
+                assert!(!shell.notification_state.linked_poll_active);
+                assert_eq!(shell.notification_state.probe.linked_polls, 2);
+            })
+            .unwrap();
+
+        cx.executor().advance_clock(Duration::from_secs(5));
+        window
+            .update(visual, |shell, _, cx| {
+                if let Some(summary) = shell.sessions.summary_mut(a) {
+                    summary.work_item = Some(item.clone());
+                }
+                let chat = shell.sessions[&a].clone();
+                chat.update(cx, |chat, cx| {
+                    chat.set_work_item(Some(item));
+                    cx.emit(crate::conversation::SessionChanged::Summary);
+                });
+            })
+            .unwrap();
+        visual.run_until_parked();
+        window
+            .read_with(visual, |shell, _| {
+                assert_eq!(
+                    shell.notification_state.probe.linked_polls, 3,
+                    "a newly linked session waking from idle must poll immediately"
+                );
             })
             .unwrap();
     }
