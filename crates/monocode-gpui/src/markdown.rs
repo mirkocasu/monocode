@@ -35,6 +35,92 @@ pub(crate) struct LinkMenu {
     pub base: Option<String>,
 }
 
+/// A `#heading` link, for the view showing the document to scroll to.
+#[derive(Clone, Debug, PartialEq, gpui::Action)]
+#[action(namespace = markdown, no_json)]
+pub(crate) struct OpenAnchor(pub String);
+
+/// GitHub's heading anchor: lowercase, spaces as hyphens, other punctuation
+/// dropped. Repeated headings take `-1`, `-2`… in `heading_anchor_index`.
+pub(crate) fn heading_slug(text: &str) -> String {
+    text.trim()
+        .to_lowercase()
+        .chars()
+        .filter_map(|c| match c {
+            ' ' => Some('-'),
+            '-' | '_' => Some(c),
+            c if c.is_alphanumeric() => Some(c),
+            _ => None,
+        })
+        .collect()
+}
+
+fn percent_decode(raw: &str) -> String {
+    if !raw.contains('%') {
+        return raw.to_owned();
+    }
+    let bytes = raw.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] == b'%'
+            && at + 2 < bytes.len()
+            && let Ok(hex) = std::str::from_utf8(&bytes[at + 1..at + 3])
+            && let Ok(byte) = u8::from_str_radix(hex, 16)
+        {
+            decoded.push(byte);
+            at += 3;
+        } else {
+            decoded.push(bytes[at]);
+            at += 1;
+        }
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
+/// Finds the first row whose heading slug matches `anchor`, skipping
+/// continuation rows and avoiding collisions when an earlier heading already
+/// claimed `<base>-1`.
+pub(crate) fn heading_anchor_index<'a>(
+    rows: impl IntoIterator<Item = Option<&'a MarkdownRow>>,
+    anchor: &str,
+) -> Option<usize> {
+    let wanted = percent_decode(anchor).to_lowercase();
+    if wanted.is_empty() {
+        return None;
+    }
+    let mut used = std::collections::HashSet::<String>::new();
+    for (ix, row) in rows.into_iter().enumerate() {
+        let Some(md) = row else {
+            continue;
+        };
+        let Part::Text { runs, heading } = &md.part else {
+            continue;
+        };
+        if *heading == 0 || md.continued {
+            continue;
+        }
+        let text: String = runs.iter().map(|run| run.text.as_str()).collect();
+        let base = heading_slug(&text);
+        let slug = if used.insert(base.clone()) {
+            base
+        } else {
+            let mut n = 1usize;
+            loop {
+                let candidate = format!("{base}-{n}");
+                if used.insert(candidate.clone()) {
+                    break candidate;
+                }
+                n += 1;
+            }
+        };
+        if slug == wanted {
+            return Some(ix);
+        }
+    }
+    None
+}
+
 #[derive(Default)]
 struct PendingLinkMenu {
     seq: u64,
@@ -954,6 +1040,12 @@ pub(crate) fn resolve_file_links_with(row: &mut MarkdownRow, links: &FileLinks) 
 }
 
 fn open_link(url: &str, window: &mut Window, cx: &mut App) {
+    if let Some(anchor) = url.strip_prefix('#') {
+        if !anchor.is_empty() {
+            window.dispatch_action(Box::new(OpenAnchor(anchor.into())), cx);
+        }
+        return;
+    }
     match link_kind(url) {
         LinkKind::Web => cx.open_url(url),
         LinkKind::File => {
@@ -1574,6 +1666,22 @@ mod inline_tests {
                 .any(|row| matches!(&row.part, Part::Text { runs, .. }
             if runs.iter().any(|run| run.style.code && run.text == "src/main.rs")))
         );
+    }
+
+    #[test]
+    fn heading_anchor_index_handles_percent_encoding_first_row_and_collisions() {
+        let rows = text_rows(
+            "# Café Setup\n\n## Notes 1\n\n## Notes\n\n## Notes\n",
+            None,
+            false,
+        );
+        let refs = || rows.iter().map(Some);
+        assert_eq!(heading_anchor_index(refs(), "caf%C3%A9-setup"), Some(0));
+        assert_eq!(heading_anchor_index(refs(), "notes-1"), Some(1));
+        assert_eq!(heading_anchor_index(refs(), "notes"), Some(2));
+        // Second "## Notes" skips already-used "notes-1" and resolves to "notes-2".
+        assert_eq!(heading_anchor_index(refs(), "notes-2"), Some(3));
+        assert_eq!(heading_anchor_index(refs(), ""), None);
     }
 }
 

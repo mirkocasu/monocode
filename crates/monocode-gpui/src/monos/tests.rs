@@ -5634,3 +5634,29 @@ fn a_long_failure_keeps_retry_and_discard_on_screen(cx: &mut TestAppContext) {
         assert!(bounds.bottom() <= text.top());
     }
 }
+
+#[gpui::test]
+fn the_sidebar_lists_monos_that_do_not_work_on_the_open_project(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    s.window
+        .update(cx, |shell, _, cx| {
+            assert!(!shell.workspace.layout_mode().is_classic());
+            s.manager.update(cx, |m, cx| {
+                m.surfaces.editor.section = None;
+                m.close(cx);
+                let mono = m.roster.get_mut(&s.id).unwrap();
+                mono.projects = vec!["/somewhere/else".into()];
+                cx.notify();
+            });
+        })
+        .unwrap();
+    let visual = &mut gpui::VisualTestContext::from_window(s.window.into(), cx);
+    visual.run_until_parked();
+    visual.refresh().unwrap();
+    let row: &'static str = Box::leak(format!("mono-rail-{}", s.id).into_boxed_str());
+    assert!(
+        visual.debug_bounds(row).is_some(),
+        "an existing Mono stays listed whichever project is open"
+    );
+}

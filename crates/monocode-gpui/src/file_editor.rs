@@ -1463,6 +1463,15 @@ impl gpui::Render for FileEditor {
             .on_action(cx.listener(|this, _: &FindNext, _, cx| this.step_match(false, cx)))
             .on_action(cx.listener(|this, _: &FindPrevious, _, cx| this.step_match(true, cx)))
             .on_action(cx.listener(|this, _: &DismissSearch, w, cx| this.dismiss_search(w, cx)))
+            .on_action(cx.listener(
+                |this, anchor: &crate::markdown::OpenAnchor, _, cx| {
+                    if let Some(page) = &this.markdown
+                        && page.update(cx, |page, cx| page.scroll_to_anchor(&anchor.0, cx))
+                    {
+                        cx.stop_propagation();
+                    }
+                },
+            ))
             .child(self.path_header(controls, cx))
             .when(self.show_diff && ready && !self.preview, |d| {
                 d.child(self.diff_toolbar(cx))

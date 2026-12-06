@@ -50,6 +50,20 @@ impl Page {
         }
     }
 
+    /// Scrolls to the heading named by a `#anchor` link.
+    pub(crate) fn scroll_to_anchor(&mut self, anchor: &str, cx: &mut Context<Self>) -> bool {
+        let Some(ix) = heading_anchor_index(self.rows.iter().map(Arc::as_ref).map(Some), anchor)
+        else {
+            return false;
+        };
+        self.list.scroll_to(gpui::ListOffset {
+            item_ix: ix,
+            offset_in_item: px(0.),
+        });
+        cx.notify();
+        true
+    }
+
     fn pump_highlights(&mut self, cx: &mut Context<Self>) {
         let Some(fence) = self.highlights.start() else {
             return;
@@ -156,6 +170,11 @@ impl Render for Page {
             .min_h_0()
             .min_w_0()
             .overflow_hidden()
+            .on_action(cx.listener(|this, anchor: &OpenAnchor, _, cx| {
+                if this.scroll_to_anchor(&anchor.0, cx) {
+                    cx.stop_propagation();
+                }
+            }))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|this, _, window, cx| {
@@ -309,5 +328,60 @@ mod tests {
                 assert!(page.highlights.bytes() > crate::memory_policy::FENCE_BYTES);
             })
             .unwrap();
+    }
+
+    #[gpui::test]
+    fn heading_links_scroll_a_page_to_their_section(cx: &mut TestAppContext) {
+        let filler = "Filler paragraph that pushes the section below the fold.\n\n".repeat(40);
+        let text = format!(
+            "[Jump](#second-part)\n\n## Notes\n\n{filler}## Notes\n\n{filler}## Second part\n\nTarget.\n\n{filler}"
+        );
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|_| Page::new(&text, None))
+            })
+            .unwrap()
+        });
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        visual.simulate_resize(gpui::size(px(500.), px(500.)));
+        visual.run_until_parked();
+        let scroll_top = |visual: &mut VisualTestContext| {
+            window
+                .read_with(visual, |page, _| page.list.logical_scroll_top().item_ix)
+                .unwrap()
+        };
+        let second = window
+            .read_with(visual, |page, _| {
+                heading_anchor_index(page.rows.iter().map(Arc::as_ref).map(Some), "second-part")
+                    .unwrap()
+            })
+            .unwrap();
+        let notes_second = window
+            .read_with(visual, |page, _| {
+                heading_anchor_index(page.rows.iter().map(Arc::as_ref).map(Some), "notes-1")
+                    .unwrap()
+            })
+            .unwrap();
+        assert_eq!(scroll_top(visual), 0);
+        window
+            .update(visual, |page, _, cx| {
+                assert!(page.scroll_to_anchor("second-part", cx));
+            })
+            .unwrap();
+        visual.run_until_parked();
+        assert_eq!(scroll_top(visual), second);
+        window
+            .update(visual, |page, _, cx| {
+                assert!(page.scroll_to_anchor("notes-1", cx));
+            })
+            .unwrap();
+        visual.run_until_parked();
+        assert_eq!(scroll_top(visual), notes_second);
+        window
+            .update(visual, |page, _, cx| {
+                assert!(!page.scroll_to_anchor("missing", cx));
+            })
+            .unwrap();
+        assert_eq!(scroll_top(visual), notes_second);
     }
 }
