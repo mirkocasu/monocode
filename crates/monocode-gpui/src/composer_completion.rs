@@ -69,6 +69,7 @@ pub(crate) enum Builtin {
     Stage,
     Commit,
     Visualize,
+    Pr,
     Model,
 }
 
@@ -86,6 +87,7 @@ impl Builtin {
             Self::Stage => "stage",
             Self::Commit => "commit",
             Self::Visualize => "visualize",
+            Self::Pr => "pr",
             Self::Model => "model",
         }
     }
@@ -232,6 +234,15 @@ const BUILTINS: &[Entry] = &[
             Builtin::Visualize,
             "Visualize",
             "Create an inline visual of this topic or a specific request",
+        )
+    },
+    Entry {
+        reserved: false,
+        yields: true,
+        ..entry(
+            Builtin::Pr,
+            "Open pull request",
+            "Push this branch and open a GitHub pull request",
         )
     },
     Entry {
@@ -1511,6 +1522,7 @@ mod tests {
                         "/stage",
                         "/commit",
                         "/visualize",
+                        "/pr",
                         "/model",
                         "/alpha",
                         "/zebra",

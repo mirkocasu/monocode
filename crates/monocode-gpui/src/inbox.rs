@@ -23,7 +23,7 @@ use crate::{
 };
 use detail::Tab;
 use gpui::{
-    App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, KeyBinding,
+    App, AppContext, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable, KeyBinding,
     ListAlignment, ListState, MouseButton, Role, Subscription, Window, div, prelude::*, px,
 };
 use list::poll_due;
@@ -36,6 +36,51 @@ use std::{
 use ui::error;
 
 gpui::actions!(inbox, [Dismiss]);
+
+/// Ask the shell to show a work-item link in the Inbox.
+#[derive(Clone, Debug, PartialEq, gpui::Action)]
+#[action(namespace = inbox_link, no_json)]
+pub(crate) struct OpenWorkLink(pub String);
+
+/// A click on a link to a work item: the Inbox shows it when this window has
+/// one, otherwise (or with Cmd) the browser does.
+pub(crate) fn follow_link(url: &str, event: &ClickEvent, window: &mut Window, cx: &mut App) {
+    if event.modifiers().secondary() || !open_in_inbox(url, window, cx) {
+        cx.open_url(url);
+    }
+}
+
+/// Hand `url` to this window's shell. False when the window has no inbox to
+/// show it in, such as a window that is not the main one.
+pub(crate) fn open_in_inbox(url: &str, window: &mut Window, cx: &mut App) -> bool {
+    let action = OpenWorkLink(url.into());
+    if !window.is_action_available(&action, cx) {
+        return false;
+    }
+    window.dispatch_action(Box::new(action), cx);
+    true
+}
+
+/// For code that has no window in hand: the first window with an inbox shows
+/// the link once the current update has finished, or the browser does.
+pub(crate) fn open_link_later(url: &str, cx: &mut App) {
+    let url = url.to_owned();
+    cx.defer(move |cx| {
+        let mut windows = cx.windows();
+        if let Some(active) = cx.active_window() {
+            windows.retain(|window| *window != active);
+            windows.insert(0, active);
+        }
+        let shown = windows.into_iter().any(|window| {
+            window
+                .update(cx, |_, window, cx| open_in_inbox(&url, window, cx))
+                .unwrap_or(false)
+        });
+        if !shown {
+            cx.open_url(&url);
+        }
+    });
+}
 
 /// Escape steps back one level: the connection dialog, a confirmation, open
 /// menus, then the Inbox itself.
@@ -325,12 +370,18 @@ impl Inbox {
             list: list::State {
                 state,
                 snapshot: Snapshot::default(),
+                authors: vec![],
                 unread: 0,
                 item_index: HashMap::new(),
                 rows: Vec::new(),
                 linked: vec![],
                 search,
                 selected: None,
+                pinned: None,
+                auto_selected: false,
+                back: vec![],
+                link_notice: None,
+                link_request: 0,
                 loading: false,
                 error: None,
                 filters_open: false,
@@ -409,6 +460,7 @@ impl Inbox {
             projects.push(cwd.clone());
         }
         if self.projects != projects || self.service.cwd != cwd {
+            self.cancel_link();
             let switched = self.service.cwd != cwd;
             if switched {
                 self.list.state.scope_to(&projects, &cwd);
@@ -429,7 +481,7 @@ impl Inbox {
                     if self.active
                         && let Some(key) = self.first_visible_key(cx)
                     {
-                        self.select(key, cx);
+                        self.auto_select(key, cx);
                     }
                 }
             }
@@ -446,7 +498,7 @@ impl Inbox {
             if let Some(item) = self.item() {
                 self.mark_seen(&item, cx);
             } else if let Some(key) = self.first_visible_key(cx) {
-                self.select(key, cx);
+                self.auto_select(key, cx);
             }
         }
         cx.notify();
@@ -573,7 +625,9 @@ impl gpui::Render for Inbox {
             )
             .when_some(self.list.error.clone(), |d, text| d.child(error(text)))
             .when_some(self.sessions_error.clone(), |d, text| d.child(error(text)))
-            .when(self.list.filters_open, |d| d.child(self.filters_menu(cx)))
+            .when(self.list.filters_open, |d| {
+                d.child(self.filters_menu(window, cx))
+            })
             .when(self.connections.menu_open, |d| {
                 d.child(self.connection_menu(cx))
             })
@@ -1790,5 +1844,349 @@ mod tests {
                 assert!(inbox.list.snapshot.errors.is_empty());
             })
             .unwrap();
+    }
+
+    struct LinkShell {
+        opened: Vec<String>,
+        focus: gpui::FocusHandle,
+    }
+    impl gpui::Render for LinkShell {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .track_focus(&self.focus)
+                .on_action(cx.listener(|this, event: &OpenWorkLink, _, cx| {
+                    this.opened.push(event.0.clone());
+                    cx.notify();
+                }))
+                .child("shell")
+        }
+    }
+
+    #[gpui::test]
+    fn work_links_reach_the_shell_from_a_window_and_from_code_without_one(cx: &mut TestAppContext) {
+        let window = cx.update(|cx| {
+            cx.open_window(gpui::WindowOptions::default(), |_, cx| {
+                cx.new(|cx| LinkShell {
+                    opened: vec![],
+                    focus: cx.focus_handle(),
+                })
+            })
+            .unwrap()
+        });
+        window
+            .update(cx, |shell, window, cx| window.focus(&shell.focus, cx))
+            .unwrap();
+        window.update(cx, |_, _, cx| cx.notify()).unwrap();
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        let shown = window
+            .update(cx, |_, window, cx| {
+                open_in_inbox("https://github.com/acme/app/pull/1", window, cx)
+            })
+            .unwrap();
+        assert!(shown, "the shell's handler makes the action available");
+        cx.update(|cx| open_link_later("https://github.com/acme/app/pull/2", cx));
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, _, _| {
+                assert_eq!(
+                    shell.opened,
+                    [
+                        "https://github.com/acme/app/pull/1",
+                        "https://github.com/acme/app/pull/2"
+                    ]
+                )
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn a_window_without_a_shell_leaves_work_links_to_the_browser(cx: &mut TestAppContext) {
+        struct Bare;
+        impl gpui::Render for Bare {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child("bare")
+            }
+        }
+        let window = cx.update(|cx| {
+            cx.open_window(gpui::WindowOptions::default(), |_, cx| cx.new(|_| Bare))
+                .unwrap()
+        });
+        window.update(cx, |_, _, cx| cx.notify()).unwrap();
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        let shown = window
+            .update(cx, |_, window, cx| {
+                open_in_inbox("https://github.com/acme/app/pull/1", window, cx)
+            })
+            .unwrap();
+        assert!(!shown);
+    }
+
+    fn github_pr(number: i64) -> Item {
+        Item {
+            provider: Provider::GitHub,
+            kind: "pr".into(),
+            repo: "acme/app".into(),
+            number,
+            ..Default::default()
+        }
+    }
+
+    #[gpui::test]
+    fn following_a_listed_link_selects_it_and_back_returns(cx: &mut TestAppContext) {
+        let window = open(cx);
+        cx.run_until_parked();
+        window
+            .update(cx, |inbox, _, cx| {
+                let (first, second) = (github_pr(1), github_pr(2));
+                inbox.set_snapshot(
+                    Snapshot {
+                        items: vec![first.clone(), second.clone()],
+                        ..Default::default()
+                    },
+                    cx,
+                );
+                inbox.list.selected = Some(first.key());
+                assert!(inbox.open_url("https://github.com/Acme/App/pull/2", cx));
+                assert_eq!(inbox.list.selected, Some(second.key()));
+                assert!(inbox.list.pinned.is_none(), "listed items are not pinned");
+                assert_eq!(inbox.list.back.len(), 1);
+                inbox.go_back(cx);
+                assert_eq!(inbox.list.selected, Some(first.key()));
+                assert!(inbox.list.back.is_empty());
+                assert!(inbox.open_url("https://github.com/acme/app/pull/2", cx));
+                inbox.select(first.key(), cx);
+                assert!(inbox.list.back.is_empty(), "a rail pick starts a new trail");
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn linear_links_open_listed_issues_and_other_urls_stay_with_the_browser(
+        cx: &mut TestAppContext,
+    ) {
+        let window = open(cx);
+        cx.run_until_parked();
+        window
+            .update(cx, |inbox, _, cx| {
+                let issue = Item {
+                    provider: Provider::Linear,
+                    kind: "linear".into(),
+                    repo: "ENG".into(),
+                    identifier: "ENG-42".into(),
+                    number: 42,
+                    url: "https://linear.app/acme/issue/ENG-42/fix".into(),
+                    ..Default::default()
+                };
+                inbox.set_snapshot(
+                    Snapshot {
+                        items: vec![issue.clone()],
+                        ..Default::default()
+                    },
+                    cx,
+                );
+                assert!(inbox.can_open("https://linear.app/acme/issue/eng-42"));
+                assert!(!inbox.can_open("https://example.com/page"));
+                assert!(!inbox.open_url("https://example.com/page", cx));
+                assert!(inbox.open_url("https://linear.app/acme/issue/eng-42", cx));
+                assert_eq!(inbox.list.selected, Some(issue.key()));
+                assert_eq!(inbox.list.state.source, Provider::Linear);
+                assert!(
+                    inbox.list.back.is_empty(),
+                    "the fixture's selection was not an item"
+                );
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn a_followed_item_outside_the_list_leads_the_rail_until_another_row_is_picked(
+        cx: &mut TestAppContext,
+    ) {
+        let window = open(cx);
+        cx.run_until_parked();
+        window
+            .update(cx, |inbox, _, cx| {
+                let listed = github_pr(1);
+                let linked = github_pr(9);
+                inbox.set_snapshot(
+                    Snapshot {
+                        items: vec![listed.clone()],
+                        ..Default::default()
+                    },
+                    cx,
+                );
+                inbox.list.selected = Some(listed.key());
+                inbox.go_to(linked.clone(), Tab::Summary, cx);
+                assert_eq!(inbox.item().map(|item| item.number), Some(9));
+                assert_eq!(
+                    inbox.list.pinned.as_ref().map(Item::key),
+                    Some(linked.key())
+                );
+                inbox.select(listed.key(), cx);
+                assert!(inbox.list.pinned.is_none());
+                assert_eq!(inbox.item().map(|item| item.number), Some(1));
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn an_action_on_a_pinned_item_outside_the_list_updates_the_shown_item(cx: &mut TestAppContext) {
+        let window = open(cx);
+        cx.run_until_parked();
+        window
+            .update(cx, |inbox, _, cx| {
+                let listed = github_pr(1);
+                let linked = Item {
+                    state: "open".into(),
+                    ..github_pr(9)
+                };
+                inbox.set_snapshot(
+                    Snapshot {
+                        items: vec![listed.clone()],
+                        ..Default::default()
+                    },
+                    cx,
+                );
+                inbox.go_to(linked.clone(), Tab::Summary, cx);
+                assert_eq!(
+                    inbox.list.pinned.as_ref().map(Item::key),
+                    Some(linked.key())
+                );
+                let closed = Item {
+                    state: "closed".into(),
+                    ..linked.clone()
+                };
+                inbox.replace_item(&linked.key(), closed);
+                assert_eq!(inbox.item().map(|item| item.state), Some("closed".into()));
+                assert_eq!(
+                    inbox.list.snapshot.items,
+                    vec![listed],
+                    "the list is untouched"
+                );
+            })
+            .unwrap();
+    }
+
+    fn pending_lookup(
+        inbox: &mut Inbox,
+        cx: &mut Context<Inbox>,
+    ) -> async_channel::Sender<Result<Item, String>> {
+        let (send, receive) = async_channel::bounded(1);
+        let task = cx.background_executor().spawn(async move {
+            receive
+                .recv()
+                .await
+                .unwrap_or_else(|error| Err(error.to_string()))
+        });
+        inbox.cancel_link();
+        inbox.await_link(
+            "https://github.com/acme/app/pull/99".into(),
+            "acme/app#99".into(),
+            Tab::Summary,
+            task,
+            cx,
+        );
+        send
+    }
+
+    fn selection_after_a_late_lookup(
+        cx: &mut TestAppContext,
+        act: impl FnOnce(&mut Inbox, &mut Context<Inbox>),
+    ) -> Option<String> {
+        let window = open(cx);
+        cx.run_until_parked();
+        let send = window
+            .update(cx, |inbox, _, cx| {
+                inbox.list.loading = true;
+                inbox.set_snapshot(
+                    Snapshot {
+                        items: vec![github_pr(1), github_pr(2)],
+                        ..Default::default()
+                    },
+                    cx,
+                );
+                inbox.list.selected = Some(github_pr(1).key());
+                assert!(inbox.open_url("https://github.com/acme/app/pull/2", cx));
+                let send = pending_lookup(inbox, cx);
+                act(inbox, cx);
+                send
+            })
+            .unwrap();
+        send.try_send(Ok(github_pr(99))).unwrap();
+        cx.run_until_parked();
+        window
+            .read_with(cx, |inbox, _| inbox.list.selected.clone())
+            .unwrap()
+    }
+
+    #[gpui::test]
+    fn a_late_link_lookup_does_not_replace_a_newer_selection(cx: &mut TestAppContext) {
+        let linked = Some(github_pr(99).key());
+        assert_eq!(selection_after_a_late_lookup(cx, |_, _| {}), linked);
+        let picked =
+            selection_after_a_late_lookup(cx, |inbox, cx| inbox.select(github_pr(1).key(), cx));
+        assert_eq!(picked, Some(github_pr(1).key()), "a rail pick");
+        let reselected =
+            selection_after_a_late_lookup(cx, |inbox, cx| inbox.select(github_pr(2).key(), cx));
+        assert_eq!(
+            reselected,
+            Some(github_pr(2).key()),
+            "the row already shown"
+        );
+        let known = selection_after_a_late_lookup(cx, |inbox, cx| {
+            assert!(inbox.open_url("https://github.com/acme/app/pull/1", cx));
+        });
+        assert_eq!(known, Some(github_pr(1).key()), "a listed link");
+        let back = selection_after_a_late_lookup(cx, |inbox, cx| inbox.go_back(cx));
+        assert_eq!(back, Some(github_pr(1).key()), "back");
+        let source = selection_after_a_late_lookup(cx, |inbox, cx| {
+            inbox.change_source(Provider::Linear, cx)
+        });
+        assert_ne!(source, linked, "another source");
+        let project = selection_after_a_late_lookup(cx, |inbox, cx| {
+            inbox.set_context(vec![], PathBuf::from("/private/tmp/inbox-other"), cx)
+        });
+        assert_ne!(project, linked, "another project");
+    }
+
+    #[gpui::test]
+    fn an_automatic_row_pick_leaves_a_loading_link_to_arrive(cx: &mut TestAppContext) {
+        let linked = selection_after_a_late_lookup(cx, |inbox, cx| {
+            inbox.list.selected = None;
+            inbox.auto_select(github_pr(1).key(), cx);
+        });
+        assert_eq!(linked, Some(github_pr(99).key()));
+    }
+
+    #[gpui::test]
+    fn a_failed_link_lookup_shows_its_notice_on_an_empty_inbox(cx: &mut TestAppContext) {
+        let window = open(cx);
+        cx.run_until_parked();
+        let send = window
+            .update(cx, |inbox, _, cx| {
+                assert!(inbox.list.snapshot.items.is_empty() && inbox.list.selected.is_none());
+                pending_lookup(inbox, cx)
+            })
+            .unwrap();
+        send.try_send(Err("Could not resolve acme/app#99".into()))
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .read_with(cx, |inbox, _| {
+                assert!(matches!(
+                    inbox.list.link_notice,
+                    Some(list::LinkNotice::Failed { .. })
+                ))
+            })
+            .unwrap();
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.refresh().unwrap();
+        assert!(
+            visual.debug_bounds("inbox-link-browser").is_some(),
+            "the browser fallback is drawn"
+        );
     }
 }

@@ -1400,6 +1400,7 @@ mod tests {
                         updated_at: String::new(),
                         labels: Vec::new(),
                         assignees: Vec::new(),
+                        author: Default::default(),
                         draft: false,
                         repo: "org/repo".into(),
                         team_id: String::new(),

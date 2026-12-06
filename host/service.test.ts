@@ -10,6 +10,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import {
+  ensureLinuxLinger,
   launchAgent,
   startDetached,
   systemdBooted,
@@ -33,6 +34,56 @@ it("keeps paths and environment content from injecting service configuration", (
   expect(unit).toContain("%%folder");
   expect(unit).toContain("$$name");
   expect(unit).toContain("KillMode=control-group");
+});
+
+it("runs the LaunchAgent without launchd's background resource limits", () => {
+  const plist = launchAgent(
+    {
+      directory: "/Users/a/.monocode-host",
+      port: 3774,
+      executable: "/runtime/node",
+      entry: "/runtime/host.mjs",
+    },
+    "/bin",
+  );
+  expect(plist).toContain("<key>ProcessType</key><string>Interactive</string>");
+});
+
+it("skips loginctl enable-linger when Linux lingering is already enabled (#577)", async () => {
+  const calls: string[][] = [];
+  await ensureLinuxLinger("developer", async (command, args) => {
+    calls.push([command, ...args]);
+    if (args[0] === "show-user") return { stdout: "yes\n" };
+    throw new Error("Could not enable linger: Access denied");
+  });
+  expect(calls).toEqual([
+    ["loginctl", "show-user", "developer", "--property=Linger", "--value"],
+  ]);
+});
+
+it("enables Linux lingering when disabled and surfaces recovery command on polkit denial (#577)", async () => {
+  const enabledCalls: string[][] = [];
+  let linger = "no\n";
+  await ensureLinuxLinger("developer", async (command, args) => {
+    enabledCalls.push([command, ...args]);
+    if (args[0] === "enable-linger") {
+      linger = "yes\n";
+      return { stdout: "" };
+    }
+    return { stdout: linger };
+  });
+  expect(enabledCalls).toEqual([
+    ["loginctl", "show-user", "developer", "--property=Linger", "--value"],
+    ["loginctl", "enable-linger", "developer", "--no-ask-password"],
+    ["loginctl", "show-user", "developer", "--property=Linger", "--value"],
+  ]);
+
+  await expect(
+    ensureLinuxLinger("developer", async (_command, args) => {
+      if (args[0] === "show-user") return { stdout: "no\n" };
+      throw new Error("Could not enable linger: Access denied");
+    }),
+  ).rejects.toThrow("sudo loginctl enable-linger developer");
 });
 
 it.skipIf(process.platform === "win32").each(["darwin", "linux"] as const)(
