@@ -455,7 +455,8 @@ impl SettingsView {
         cx: &mut Context<Self>,
         change: impl Fn(&mut Self, String, &mut Context<Self>) + Clone + 'static,
     ) -> AnyElement {
-        let open = self.select.open == Some(id);
+        let enabled = !options.is_empty();
+        let open = enabled && self.select.open == Some(id);
         let slot: AnchorSlot = self
             .select
             .anchors
@@ -495,7 +496,11 @@ impl SettingsView {
                     .id(SharedString::from(format!("select-{id}")))
                     .debug_selector(move || format!("settings-select-{id}"))
                     .role(Role::ComboBox)
-                    .aria_label(format!("{label}: {trigger_label}"))
+                    .aria_label(if enabled {
+                        format!("{label}: {trigger_label}")
+                    } else {
+                        format!("{label}: {trigger_label}. No choices available.")
+                    })
                     .aria_expanded(open)
                     .relative()
                     .w_full()
@@ -512,8 +517,10 @@ impl SettingsView {
                     .text_size(px(12.))
                     .line_height(px(16.))
                     .text_color(content(1.))
-                    .cursor_pointer()
-                    .hover(|s| s.border_color(content(0.2)))
+                    .when(enabled, |d| {
+                        d.cursor_pointer().hover(|s| s.border_color(content(0.2)))
+                    })
+                    .when(!enabled, |d| d.opacity(0.5))
                     .child(slot.probe())
                     .child(
                         div()
@@ -544,28 +551,30 @@ impl SettingsView {
                                 ))
                             }),
                     )
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        if this.select.open == Some(id) {
-                            this.select.open = None;
-                        } else {
-                            this.select.open = Some(id);
-                            this.select.active = selected.unwrap_or(0);
-                            this.select.scroll.scroll_to_item(this.select.active);
-                            this.select.query.clear();
-                            if searchable {
-                                this.select
-                                    .filter
-                                    .update(cx, |i, cx| i.set_text(String::new(), cx));
-                                window.focus(
-                                    &gpui::Focusable::focus_handle(&this.select.filter, cx),
-                                    cx,
-                                );
+                    .when(enabled, |d| {
+                        d.on_click(cx.listener(move |this, _, window, cx| {
+                            if this.select.open == Some(id) {
+                                this.select.open = None;
                             } else {
-                                window.focus(&this.select.focus, cx);
+                                this.select.open = Some(id);
+                                this.select.active = selected.unwrap_or(0);
+                                this.select.scroll.scroll_to_item(this.select.active);
+                                this.select.query.clear();
+                                if searchable {
+                                    this.select
+                                        .filter
+                                        .update(cx, |i, cx| i.set_text(String::new(), cx));
+                                    window.focus(
+                                        &gpui::Focusable::focus_handle(&this.select.filter, cx),
+                                        cx,
+                                    );
+                                } else {
+                                    window.focus(&this.select.focus, cx);
+                                }
                             }
-                        }
-                        cx.notify();
-                    })),
+                            cx.notify();
+                        }))
+                    }),
             )
             .when(open, |d| {
                 let active = self.select.active;

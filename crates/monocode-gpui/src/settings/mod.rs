@@ -8,6 +8,7 @@ mod model;
 mod notification_preferences;
 mod pages;
 mod preferences;
+mod provider_models;
 mod skill_document;
 pub(crate) mod slider;
 pub(crate) use crate::theme::{PALETTES, preset_tint};
@@ -398,6 +399,9 @@ impl SettingsView {
         self.discovery.discovered.clear();
         self.discovery.discovering = None;
         self.discovery.task = None;
+        for catalog in self.providers.models.values_mut() {
+            catalog.stale = true;
+        }
         self.mcp.health = None;
         self.mcp.health_cache = None;
         self.mcp.accounts = pages::mcp_profiles(cx, &self.discovery.selected_project);
@@ -450,6 +454,11 @@ impl SettingsView {
                 this.discovery.discovered.insert(part);
                 this.discovery.discovering = None;
                 match part {
+                    data::Part::Binaries => {
+                        if this.section == Section::Providers {
+                            this.load_all_provider_models(cx);
+                        }
+                    }
                     data::Part::Skills => this.skills.documents.clear(),
                     data::Part::Mcp => this.mcp_health(cx),
                     _ => {}
@@ -461,6 +470,15 @@ impl SettingsView {
     pub(crate) fn set_context(&mut self, ctx: SettingsContext, cx: &mut Context<Self>) {
         if self.ctx != ctx {
             let remote_changed = self.ctx.remote != ctx.remote;
+            if self.ctx.catalogs != ctx.catalogs {
+                for kind in monocode_core::provider::Kind::ALL {
+                    if self.ctx.catalogs.get(kind.id()) != ctx.catalogs.get(kind.id())
+                        && let Some(catalog) = self.providers.models.get_mut(&kind)
+                    {
+                        catalog.stale = true;
+                    }
+                }
+            }
             self.ctx = ctx;
             self.mobile_context_changed(cx);
             if remote_changed {

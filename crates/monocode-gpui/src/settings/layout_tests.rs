@@ -950,3 +950,338 @@ fn the_providers_page_keeps_its_usage_countdowns_ticking(cx: &mut TestAppContext
         })
         .unwrap();
 }
+
+#[gpui::test]
+fn provider_models_load_without_open_chats_via_outside(cx: &mut TestAppContext) {
+    use monocode_core::{catalog::Model, provider::Kind};
+    let model = Model {
+        alias_target: None,
+        id: "gpt-5-codex".into(),
+        name: "GPT-5 Codex".into(),
+        efforts: Vec::new(),
+        default_effort: None,
+        fast: false,
+        thinking: false,
+        default: true,
+        tiers: Vec::new(),
+        controls: Vec::new(),
+    };
+    cx.update(|cx| {
+        crate::outside::install(
+            std::sync::Arc::new(crate::outside::fake::Fake {
+                models: vec![model],
+                missing: Kind::ALL
+                    .into_iter()
+                    .filter(|kind| *kind != Kind::Codex)
+                    .collect(),
+                ..Default::default()
+            }),
+            cx,
+        );
+    });
+    let window = window(Section::Providers, cx);
+    let visual = &mut VisualTestContext::from_window(window.into(), cx);
+    window
+        .update(visual, |view, _, cx| {
+            assert!(
+                view.ctx.catalogs.is_empty(),
+                "no open chats provide catalogs"
+            );
+            view.discovery.reads_machine = true;
+            view.refresh(cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    window
+        .update(visual, |view, _, _| {
+            assert_eq!(
+                view.provider_models_for(Kind::Codex),
+                vec![("gpt-5-codex".into(), "GPT-5 Codex".into())]
+            );
+            assert!(!view.providers.models[&Kind::Codex].loading);
+            assert!(view.providers.models[&Kind::Codex].error.is_none());
+        })
+        .unwrap();
+    let trigger = visual
+        .debug_bounds("settings-select-codex")
+        .expect("installed provider shows model selector without open chats");
+    visual.simulate_click(trigger.center(), Default::default());
+    visual.run_until_parked();
+    let option = visual
+        .debug_bounds("settings-option-codex-0")
+        .expect("loaded model choice opens from the dropdown");
+    visual.simulate_click(option.center(), Default::default());
+    visual.run_until_parked();
+    window
+        .update(visual, |view, _, _| {
+            assert_eq!(
+                view.prefs.default_models.get("codex").map(String::as_str),
+                Some("gpt-5-codex")
+            );
+        })
+        .unwrap();
+}
+
+#[gpui::test]
+fn provider_model_errors_and_empty_results_offer_retry_and_ignore_stale_results(
+    cx: &mut TestAppContext,
+) {
+    use monocode_core::provider::Kind;
+    let window = window(Section::Providers, cx);
+    let visual = &mut VisualTestContext::from_window(window.into(), cx);
+    let old_generation = window
+        .update(visual, |view, _, cx| {
+            view.discovery
+                .data
+                .binaries
+                .push((Kind::Codex, Some("/fixture/codex".into())));
+            view.load_provider_models(Kind::Codex, false, cx);
+            let generation = view.providers.models[&Kind::Codex].generation;
+            view.provider_models_finished(
+                Kind::Codex,
+                generation,
+                Err("Sign in required".into()),
+                cx,
+            );
+            generation
+        })
+        .unwrap();
+    visual.run_until_parked();
+    assert!(
+        visual.debug_bounds("settings-retry-models-codex").is_some(),
+        "a failed model load offers Retry"
+    );
+    // An empty disabled trigger must not open a blank popover on click.
+    let trigger = visual.debug_bounds("settings-select-codex").unwrap();
+    visual.simulate_click(trigger.center(), Default::default());
+    visual.run_until_parked();
+    window
+        .update(visual, |view, _, _| {
+            assert!(view.select.open.is_none());
+        })
+        .unwrap();
+
+    // Clicking Retry bumps generation; a stale completion from the previous run is ignored.
+    let retry = visual.debug_bounds("settings-retry-models-codex").unwrap();
+    visual.simulate_click(retry.center(), Default::default());
+    visual.run_until_parked();
+    window
+        .update(visual, |view, _, cx| {
+            let current = view.providers.models[&Kind::Codex].generation;
+            assert!(current > old_generation);
+            view.provider_models_finished(
+                Kind::Codex,
+                old_generation,
+                Ok(vec![("stale".into(), "Stale".into())]),
+                cx,
+            );
+            assert!(
+                view.providers.models[&Kind::Codex].loading,
+                "stale result must be ignored"
+            );
+            assert!(view.providers.models[&Kind::Codex].models.is_empty());
+            view.provider_models_finished(
+                Kind::Codex,
+                current,
+                Ok(vec![("fresh".into(), "Fresh".into())]),
+                cx,
+            );
+            assert!(!view.providers.models[&Kind::Codex].loading);
+            assert_eq!(
+                view.providers.models[&Kind::Codex].models,
+                vec![("fresh".into(), "Fresh".into())]
+            );
+        })
+        .unwrap();
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("settings-retry-models-codex").is_none());
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn saving_cli_path_configures_cli_invalidates_cache_and_reloads_models_from_new_cli(
+    cx: &mut TestAppContext,
+) {
+    use crate::outside::Outside;
+    use monocode_core::{accounts::Profile, catalog, provider::Kind};
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, atomic::AtomicBool};
+
+    struct ResetCli(Kind);
+    impl Drop for ResetCli {
+        fn drop(&mut self) {
+            monocode_core::cli::configure(&HashMap::new());
+            catalog::invalidate_all(self.0);
+        }
+    }
+
+    struct FxCliOutside {
+        inner: crate::outside::fake::Fake,
+    }
+    impl Outside for FxCliOutside {
+        fn models(&self, kind: Kind, account: &Profile) -> Result<Vec<catalog::Model>, String> {
+            if kind == Kind::Fx {
+                catalog::models_for_blocking(kind, account)
+            } else {
+                self.inner.models(kind, account)
+            }
+        }
+        fn remote_models(
+            &self,
+            project: &str,
+            kind: Kind,
+        ) -> Result<Vec<catalog::Model>, String> {
+            self.inner.remote_models(project, kind)
+        }
+        fn remote_catalog(&self, project: &str) -> Result<catalog::RemoteCatalog, String> {
+            self.inner.remote_catalog(project)
+        }
+        fn binary(&self, kind: Kind) -> Option<PathBuf> {
+            if kind == Kind::Fx {
+                monocode_core::provider::resolve(kind)
+            } else {
+                None
+            }
+        }
+        fn skills(
+            &self,
+            cwd: &str,
+            disabled: Option<Vec<String>>,
+        ) -> Vec<monocode_core::skills::DiscoveredSkill> {
+            self.inner.skills(cwd, disabled)
+        }
+        fn mcp_discover(
+            &self,
+            cwd: &str,
+            accounts: &monocode_core::mcp::Accounts,
+        ) -> Result<Vec<monocode_core::mcp::McpConnection>, String> {
+            self.inner.mcp_discover(cwd, accounts)
+        }
+        fn commands(
+            &self,
+            kind: Kind,
+            cwd: &Path,
+            cancel: Arc<AtomicBool>,
+        ) -> Result<Vec<monocode_core::provider::NativeCommand>, String> {
+            self.inner.commands(kind, cwd, cancel)
+        }
+        fn title(
+            &self,
+            text: monocode_core::session_title::TextModel,
+            cwd: &Path,
+            message: &str,
+            cancel: Arc<AtomicBool>,
+        ) -> Option<monocode_core::session_title::GeneratedTitle> {
+            self.inner.title(text, cwd, message, cancel)
+        }
+        fn work_item(
+            &self,
+            message: &str,
+            cwd: &Path,
+            hint: Option<&monocode_core::session_title::WorkItemHint>,
+        ) -> Option<monocode_core::session_groups::WorkItem> {
+            self.inner.work_item(message, cwd, hint)
+        }
+        fn worktree_branch(
+            &self,
+            text: monocode_core::session_title::TextModel,
+            cwd: &Path,
+            message: &str,
+            cancel: Arc<AtomicBool>,
+        ) -> Option<String> {
+            self.inner.worktree_branch(text, cwd, message, cancel)
+        }
+        fn git_status(&self, cwd: &Path) -> Result<monocode_core::git::Snapshot, String> {
+            self.inner.git_status(cwd)
+        }
+        fn github_star(&self) -> monocode_core::github_star::StarStatus {
+            self.inner.github_star()
+        }
+        fn inbox_list(
+            &self,
+            service: &monocode_core::inbox::Service,
+            projects: &[PathBuf],
+            state: &monocode_core::inbox::ViewState,
+        ) -> monocode_core::inbox::Snapshot {
+            self.inner.inbox_list(service, projects, state)
+        }
+        fn sign_in(
+            &self,
+            kind: Kind,
+            profile: &Profile,
+            cancel: Arc<AtomicBool>,
+        ) -> Result<(), String> {
+            self.inner.sign_in(kind, profile, cancel)
+        }
+    }
+
+    let _reset = ResetCli(Kind::Fx);
+    let dir = crate::shell::scratch_dir::ScratchDir::new("settings-cli-save");
+    let write_cli = |name: &str, model_id: &str, model_name: &str| {
+        let path = dir.join(name);
+        let script = format!(
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"fx 1.0.0\"; exit 0; fi\necho '[{{\"id\":\"{model_id}\",\"name\":\"{model_name}\"}}]'\n"
+        );
+        std::fs::write(&path, script).unwrap();
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&path, perms).unwrap();
+        path
+    };
+    let cli_one = write_cli("fx-one", "fx-alpha", "FX Alpha");
+    let cli_two = write_cli("fx-two", "fx-beta", "FX Beta");
+
+    cx.update(|cx| {
+        crate::outside::install(
+            Arc::new(FxCliOutside {
+                inner: crate::outside::fake::Fake::default(),
+            }),
+            cx,
+        );
+    });
+    let window = window(Section::Providers, cx);
+    window
+        .update(cx, |view, _, _| {
+            view.discovery.reads_machine = true;
+        })
+        .unwrap();
+
+    let save_path = |cx: &mut TestAppContext, cli: &Path| {
+        window
+            .update(cx, |view, w, cx| {
+                view.open_management(super::management::Target::Cli(Kind::Fx), w, cx);
+                let editor = view.management.editor.as_ref().unwrap();
+                editor
+                    .name
+                    .update(cx, |input, cx| input.set_text(cli.to_string_lossy().into_owned(), cx));
+                view.inspect_cli(Kind::Fx, true, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+    };
+
+    save_path(cx, &cli_one);
+    assert_eq!(monocode_core::cli::configured(Kind::Fx), Some(cli_one.clone()));
+    window
+        .update(cx, |view, _, _| {
+            assert_eq!(
+                view.provider_models_for(Kind::Fx),
+                vec![("fx-alpha".into(), "FX Alpha".into())]
+            );
+        })
+        .unwrap();
+
+    // Switching to a second fake CLI through the actual Save/refresh flow must
+    // apply cli::configure, invalidate the core catalog cache, and load the new models.
+    save_path(cx, &cli_two);
+    assert_eq!(monocode_core::cli::configured(Kind::Fx), Some(cli_two.clone()));
+    window
+        .update(cx, |view, _, _| {
+            assert_eq!(
+                view.provider_models_for(Kind::Fx),
+                vec![("fx-beta".into(), "FX Beta".into())]
+            );
+        })
+        .unwrap();
+}
