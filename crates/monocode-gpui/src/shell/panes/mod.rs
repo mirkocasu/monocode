@@ -814,7 +814,7 @@ impl Shell {
     }
     /// The panes [`Self::workspace_body`] draws: none while a page or a Mono
     /// covers the workspace.
-    fn session_surfaces(&self, now: std::time::Instant, cx: &App) -> Vec<i64> {
+    pub(super) fn session_surfaces(&self, now: std::time::Instant, cx: &App) -> Vec<i64> {
         if self.workspace_covered(cx) {
             return Vec::new();
         }
