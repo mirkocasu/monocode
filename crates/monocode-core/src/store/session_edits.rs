@@ -49,23 +49,25 @@ impl Store {
     /// Adds `paths` to the saved set. It only grows, so two writers racing
     /// each other cannot lose a path.
     pub fn add_session_edits(&self, session: i64, paths: &[String]) -> Result<(), String> {
-        self.writer()?;
-        let existing = self
-            .setting(&keys::session_edits(session))?
-            .and_then(|saved| serde_json::from_str::<Vec<String>>(&saved).ok());
-        let existed = existing.is_some();
-        let mut saved = existing.unwrap_or_default();
-        let known = saved.len();
-        for path in paths {
-            if !saved.contains(path) {
-                saved.push(path.clone());
+        self.update_setting(&keys::session_edits(session), |raw| {
+            let (existing, mut saved) = match raw
+                .as_deref()
+                .and_then(|saved| serde_json::from_str::<Vec<String>>(saved).ok())
+            {
+                Some(saved) => (raw, saved),
+                None => (None, Vec::new()),
+            };
+            let known = saved.len();
+            for path in paths {
+                if !saved.contains(path) {
+                    saved.push(path.clone());
+                }
             }
-        }
-        if existed && saved.len() == known {
-            return Ok(());
-        }
-        let saved = serde_json::to_string(&saved).map_err(|e| e.to_string())?;
-        self.save_setting(&keys::session_edits(session), &saved)
+            if let Some(raw) = existing.filter(|_| saved.len() == known) {
+                return Ok(raw);
+            }
+            serde_json::to_string(&saved).map_err(|e| e.to_string())
+        })
     }
 }
 
@@ -156,5 +158,90 @@ mod tests {
         assert_eq!(store.session_edits(other).unwrap(), None);
         store.add_session_edits(other, &[]).unwrap();
         assert_eq!(store.session_edits(other).unwrap(), Some(Vec::new()));
+    }
+
+    #[test]
+    fn concurrent_add_session_edits_keeps_paths_committed_by_another_writer() {
+        use std::cell::{Cell, RefCell};
+        use std::rc::Rc;
+
+        thread_local! {
+            static ON_BUSY: RefCell<Option<Box<dyn FnMut() -> bool>>> = RefCell::new(None);
+        }
+        fn on_busy(_retries: i32) -> bool {
+            ON_BUSY.with(|slot| slot.borrow_mut().as_mut().is_some_and(|hook| hook()))
+        }
+        struct ResetBusy;
+        impl Drop for ResetBusy {
+            fn drop(&mut self) {
+                ON_BUSY.with(|slot| *slot.borrow_mut() = None);
+            }
+        }
+        let _reset = ResetBusy;
+
+        let run_racing = |one: &Store,
+                          path: &Path,
+                          session: i64,
+                          other_json: &str,
+                          action: &dyn Fn(&Store) -> Result<(), String>| {
+            let other = Store::open(path).unwrap();
+            other.native_db().execute_batch("BEGIN IMMEDIATE").unwrap();
+            let key = keys::session_edits(session);
+            let value = other_json.to_owned();
+            let fired = Rc::new(Cell::new(false));
+            let fired_hook = fired.clone();
+            let mut other = Some(other);
+            ON_BUSY.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    let Some(other) = other.take() else {
+                        return false;
+                    };
+                    other.save_setting(&key, &value).unwrap();
+                    other.native_db().execute_batch("COMMIT").unwrap();
+                    fired_hook.set(true);
+                    true
+                }));
+            });
+            one.native_db().busy_handler(Some(on_busy)).unwrap();
+            let result = action(one);
+            one.native_db().busy_handler(None).unwrap();
+            ON_BUSY.with(|slot| *slot.borrow_mut() = None);
+            result.unwrap();
+            assert!(
+                fired.get(),
+                "expected writer to contend on the sidecar lock"
+            );
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("monocode.db");
+        let one = Store::open(&path).unwrap();
+        let id = one.create("codex", "/project").unwrap().id;
+        run_racing(&one, &path, id, r#"["/p/other.rs"]"#, &|store| {
+            store.add_session_edits(id, &["/p/mine.rs".into()])
+        });
+        assert_eq!(
+            one.session_edits(id).unwrap(),
+            Some(vec!["/p/other.rs".to_owned(), "/p/mine.rs".to_owned()])
+        );
+
+        let backfill = one.create("codex", "/project").unwrap().id;
+        run_racing(&one, &path, backfill, r#"["/p/live.rs"]"#, &|store| {
+            store.add_session_edits(backfill, &[])
+        });
+        assert_eq!(
+            one.session_edits(backfill).unwrap(),
+            Some(vec!["/p/live.rs".to_owned()])
+        );
+
+        let wal = dir.path().join("monocode.db.gpui.sqlite3-wal");
+        let bytes = std::fs::metadata(&wal).unwrap().len();
+        one.add_session_edits(id, &["/p/mine.rs".into()]).unwrap();
+        assert_eq!(std::fs::metadata(&wal).unwrap().len(), bytes);
+
+        one.save_setting(&keys::session_edits(backfill), "{bad")
+            .unwrap();
+        one.add_session_edits(backfill, &[]).unwrap();
+        assert_eq!(one.session_edits(backfill).unwrap(), Some(Vec::new()));
     }
 }
