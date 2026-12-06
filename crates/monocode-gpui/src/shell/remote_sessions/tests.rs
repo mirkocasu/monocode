@@ -597,3 +597,168 @@ fn a_failed_edit_after_an_accepted_one_puts_back_what_the_host_took() {
     );
     assert_eq!(edits.failed(unpin), [(1, RemoteEdit::Pinned(true))]);
 }
+
+#[gpui::test]
+fn remote_poll_idles_when_local_and_wakes_for_remote_project_or_chat(cx: &mut TestAppContext) {
+    let host = FakeHost::new(vec![host_row("chat", "Existing remote")]);
+    let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+    let project = store
+        .remember_remote_project(
+            &host.environment,
+            &json!({"id":"p","cwd":"/host/ws","name":"WS"}),
+        )
+        .unwrap();
+    let values = host.state.lock().unwrap().rows.clone();
+    let remote_chat = store
+        .register_remote_summary(&project, &values[0])
+        .unwrap()
+        .id;
+    let local_chat = store.create("codex", "/work/local").unwrap().id;
+    let summaries = store.sessions().unwrap();
+    let mut state = Workspace::default();
+    state.add_project("/work/local");
+    state.add_project(&project.key);
+    state.open(local_chat);
+    // Keep the remote project focused on Notes so select_project exercises the
+    // shell's remote poller against `host` without opening an active remote
+    // chat against process-wide default connections.
+    let remote_scope = format!(
+        "{}\0{}",
+        monocode_core::util::paths::path_key(&project.key),
+        monocode_core::util::paths::path_key(&project.key),
+    );
+    state.remember_title_tab(
+        remote_scope,
+        crate::workspace::TitleTab::App(crate::workspace::AppView::Notes),
+    );
+    let saved = serde_json::to_string(&state).unwrap();
+    let store = Database::new(store);
+    let client = host.client.clone();
+    let window = cx.update(|cx| {
+        cx.open_window(Default::default(), |window, cx| {
+            cx.new(|cx| {
+                let mut shell = Shell::new(
+                    store,
+                    summaries,
+                    "/work/local".into(),
+                    Some(saved),
+                    window,
+                    cx,
+                );
+                shell.remote = client;
+                shell
+            })
+        })
+        .unwrap()
+    });
+    cx.run_until_parked();
+
+    // First 3 s beat sees a local workspace with no live remote views and goes idle.
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(3));
+    cx.run_until_parked();
+    let after_first = window
+        .read_with(cx, |shell, _| shell.remote_poll_ticks)
+        .unwrap();
+    assert_eq!(after_first, 1);
+
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(30));
+    cx.run_until_parked();
+    assert_eq!(
+        window
+            .read_with(cx, |shell, _| shell.remote_poll_ticks)
+            .unwrap(),
+        after_first,
+        "local project with no live remote chats must not keep waking every 3 s"
+    );
+    assert_eq!(host.sent("sessions.list"), 0);
+
+    // Switching to a remote project wakes the poller and resumes its 3 s cadence.
+    window
+        .update(cx, |shell, window, cx| {
+            shell.select_project(project.key.clone(), window, cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let after_switch = window
+        .read_with(cx, |shell, _| shell.remote_poll_ticks)
+        .unwrap();
+    assert!(
+        after_switch > after_first,
+        "switching to a remote project wakes remote_poll"
+    );
+    assert!(host.sent("sessions.list") >= 1);
+
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(3));
+    cx.run_until_parked();
+    let after_remote_tick = window
+        .read_with(cx, |shell, _| shell.remote_poll_ticks)
+        .unwrap();
+    assert!(
+        after_remote_tick > after_switch,
+        "remote project keeps polling every 3 s"
+    );
+
+    // Returning to a local project lets the poller go idle again.
+    window
+        .update(cx, |shell, window, cx| {
+            shell.select_project("/work/local".into(), window, cx);
+        })
+        .unwrap();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(3));
+    cx.run_until_parked();
+    let after_back_local = window
+        .read_with(cx, |shell, _| shell.remote_poll_ticks)
+        .unwrap();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(30));
+    cx.run_until_parked();
+    assert_eq!(
+        window
+            .read_with(cx, |shell, _| shell.remote_poll_ticks)
+            .unwrap(),
+        after_back_local,
+        "returning to a local project with no live remote chats idles again"
+    );
+
+    // Materializing a remote chat while on a local project wakes the poller again.
+    window
+        .update(cx, |shell, _, cx| {
+            assert!(shell.ensure_session(remote_chat, cx).is_some());
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let after_remote_chat = window
+        .read_with(cx, |shell, _| shell.remote_poll_ticks)
+        .unwrap();
+    assert!(
+        after_remote_chat > after_back_local,
+        "opening or restoring a remote chat wakes remote_poll"
+    );
+
+    // Evicting the last live remote view lets the poller idle again.
+    window
+        .update(cx, |shell, _, cx| {
+            assert!(shell.sessions.evict_view(remote_chat, cx));
+        })
+        .unwrap();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(3));
+    cx.run_until_parked();
+    let after_evict = window
+        .read_with(cx, |shell, _| shell.remote_poll_ticks)
+        .unwrap();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(30));
+    cx.run_until_parked();
+    assert_eq!(
+        window
+            .read_with(cx, |shell, _| shell.remote_poll_ticks)
+            .unwrap(),
+        after_evict,
+        "evicting the last live remote view idles remote_poll again"
+    );
+}

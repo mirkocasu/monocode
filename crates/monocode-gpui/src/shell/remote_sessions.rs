@@ -187,6 +187,19 @@ impl Shell {
             });
         }
     }
+    pub(super) fn needs_remote_poll(&self, cx: &gpui::App) -> bool {
+        is_remote_path(&self.workspace.project)
+            || self
+                .sessions
+                .live_views()
+                .any(|(_, view)| view.read(cx).is_remote())
+    }
+    pub(super) fn ensure_remote_polling(&mut self, cx: &mut Context<Self>) {
+        if !self.remote_poll_active && self.needs_remote_poll(cx) {
+            self.remote_poll_active = true;
+            crate::schedule::wake(self.remote_poll_job, cx);
+        }
+    }
     /// One beat of the remote clock. Nothing is fetched for a window nobody can
     /// see; the next beat after it comes back catches up.
     pub(super) fn remote_poll(&mut self, visible: bool, cx: &mut Context<Self>) {

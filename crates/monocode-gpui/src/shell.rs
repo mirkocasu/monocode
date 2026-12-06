@@ -309,6 +309,10 @@ pub(crate) struct Shell {
     appearances: Entity<crate::appearances::Appearances>,
     remote_project_picker: Option<remote_projects::Open>,
     remote_refreshing: bool,
+    remote_poll_job: schedule::JobId,
+    remote_poll_active: bool,
+    #[cfg(test)]
+    remote_poll_ticks: usize,
     sessions: session_loading::SessionRegistry,
     history_clock: u64,
     live_agents_expanded: bool,
@@ -465,11 +469,20 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Self {
         let remote = services.remote;
-        schedule::every(
+        let remote_poll_job = schedule::every(
             cx,
             std::time::Duration::from_secs(3),
             Rule::Visible,
             |this: &mut Self, tick, cx| {
+                #[cfg(test)]
+                {
+                    this.remote_poll_ticks += 1;
+                }
+                if !this.needs_remote_poll(cx) {
+                    this.remote_poll_active = false;
+                    return Next::Idle;
+                }
+                this.remote_poll_active = true;
                 this.remote_poll(tick.visibility.is_visible(), cx);
                 Next::Every
             },
@@ -623,6 +636,10 @@ impl Shell {
             remote,
             remote_project_picker: None,
             remote_refreshing: false,
+            remote_poll_job,
+            remote_poll_active: true,
+            #[cfg(test)]
+            remote_poll_ticks: 0,
             sessions,
             history_clock: 0,
             live_agents_expanded: false,
@@ -990,6 +1007,7 @@ impl Shell {
         self.observe_orchestration(&view, id, cx, &mut subscriptions);
         self.observe_session_folders(&view, id, cx, &mut subscriptions);
         self.sessions.wire_view(id, view, marks, subscriptions);
+        self.ensure_remote_polling(cx);
         self.refresh_session_mark(id, cx);
         self.arm_mobile_watches_for_session(id, cx);
         if !self.order.contains(&id) {
@@ -1927,6 +1945,7 @@ impl Shell {
         self.workspace.normalize_title_order();
         self.sync_classic_sidebar_tab();
         self.sync_git(cx);
+        self.ensure_remote_polling(cx);
         self.update_chat_visibility(cx);
         self.update_usage_provider(cx);
         self.sync_right_panel(cx);
@@ -2304,6 +2323,7 @@ impl Shell {
             monos.update(cx, |m, cx| m.close(cx));
         }
         self.workspace.project = path.clone();
+        self.ensure_remote_polling(cx);
         self.workspace.active = None;
         self.reveal_space(&path);
         self.workspace.collapsed.remove(&path);

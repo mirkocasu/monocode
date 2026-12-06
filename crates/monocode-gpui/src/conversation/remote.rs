@@ -80,7 +80,7 @@ impl State {
     }
 }
 impl Conversation {
-    pub(super) fn is_remote(&self) -> bool {
+    pub(crate) fn is_remote(&self) -> bool {
         is_remote_path(&self.summary.cwd)
     }
     pub(crate) fn remote_connection_error(&mut self, error: &str, cx: &mut Context<Self>) {
