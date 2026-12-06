@@ -65,6 +65,8 @@ impl Adapter for Linear<'_> {
             return Ok(Listing {
                 items: vec![],
                 options,
+                partial: vec![],
+                capped: false,
             });
         }
         let filter = issue_filter(
@@ -76,14 +78,24 @@ impl Adapter for Linear<'_> {
                 &visible
             },
         );
-        let data = graphql_with_token(
-            &token,
-            ISSUES_QUERY,
-            json!({ "first": request.limit.clamp(1, 100), "filter": filter }),
-        )?;
+        let limit = request.limit.clamp(1, super::MAX_FETCH_LIMIT) as usize;
+        let items = fetch_linear_issues(limit, |first, after| {
+            graphql_with_token(
+                &token,
+                ISSUES_QUERY,
+                json!({
+                    "first": first,
+                    "after": after,
+                    "filter": filter,
+                }),
+            )
+        })?;
+        let capped = items.len() >= limit;
         Ok(Listing {
-            items: parse_linear_issues(&data)?,
+            items,
             options,
+            partial: vec![],
+            capped,
         })
     }
 
@@ -162,6 +174,47 @@ fn fetch_linear_teams(
     Ok(teams)
 }
 
+fn fetch_linear_issues(
+    limit: usize,
+    mut fetch: impl FnMut(usize, Option<&str>) -> Result<Value, String>,
+) -> Result<Vec<Item>, String> {
+    let mut issues = Vec::new();
+    let mut after: Option<String> = None;
+    let mut seen_cursors = std::collections::HashSet::new();
+    loop {
+        let remaining = limit.saturating_sub(issues.len());
+        if remaining == 0 {
+            break;
+        }
+        let data = fetch(remaining.min(super::PAGE_SIZE as usize), after.as_deref())?;
+        issues.extend(parse_linear_issues(&data)?);
+        match next_cursor(&data) {
+            Some(cursor) if issues.len() < limit => {
+                if !seen_cursors.insert(cursor.clone()) {
+                    return Err("Linear issue pagination did not advance".into());
+                }
+                after = Some(cursor);
+            }
+            _ => break,
+        }
+    }
+    issues.truncate(limit);
+    Ok(issues)
+}
+
+/// The cursor for the next page of `issues`, when there is one.
+fn next_cursor(data: &Value) -> Option<String> {
+    let page = data.pointer("/issues/pageInfo")?;
+    if !page.get("hasNextPage").and_then(Value::as_bool)? {
+        return None;
+    }
+    page.get("endCursor")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|cursor| !cursor.is_empty())
+        .map(str::to_owned)
+}
+
 const VIEWER_QUERY: &str = "query { viewer { id } }";
 const TEAMS_QUERY: &str = r#"
 query InboxTeams($after: String) {
@@ -172,8 +225,9 @@ query InboxTeams($after: String) {
 }
 "#;
 const ISSUES_QUERY: &str = r#"
-query InboxIssues($first: Int!, $filter: IssueFilter) {
-  issues(first: $first, filter: $filter, orderBy: updatedAt) {
+query InboxIssues($first: Int!, $after: String, $filter: IssueFilter) {
+  issues(first: $first, after: $after, filter: $filter, orderBy: updatedAt) {
+    pageInfo { hasNextPage endCursor }
     nodes {
       id
       identifier
@@ -718,5 +772,63 @@ mod tests {
         );
         assert_eq!(first.replies.len(), 1);
         assert_eq!(first.replies[0].author, "ada");
+    }
+
+    #[test]
+    fn the_next_page_is_followed_only_while_linear_reports_one_and_advances() {
+        let more = json!({ "issues": { "pageInfo": { "hasNextPage": true, "endCursor": "abc" } } });
+        assert_eq!(next_cursor(&more).as_deref(), Some("abc"));
+        let last =
+            json!({ "issues": { "pageInfo": { "hasNextPage": false, "endCursor": "abc" } } });
+        assert_eq!(next_cursor(&last), None);
+        assert_eq!(next_cursor(&json!({ "issues": { "nodes": [] } })), None);
+        let empty = json!({ "issues": { "pageInfo": { "hasNextPage": true, "endCursor": "" } } });
+        assert_eq!(next_cursor(&empty), None, "a missing cursor must not loop");
+
+        let node = |id: &str, num: i64| {
+            json!({
+                "id": id,
+                "identifier": format!("MON-{num}"),
+                "number": num,
+                "title": id,
+                "url": format!("https://linear.app/x/issue/MON-{num}"),
+                "updatedAt": "2026-10-01T10:00:00Z",
+                "state": { "name": "Todo", "type": "unstarted" },
+                "team": { "id": "t1", "key": "MON", "name": "Monocode" }
+            })
+        };
+        let mut cursors = Vec::new();
+        let items = fetch_linear_issues(5, |_, after| {
+            cursors.push(after.map(str::to_string));
+            match after {
+                None => Ok(json!({
+                    "issues": {
+                        "pageInfo": { "hasNextPage": true, "endCursor": "c1" },
+                        "nodes": [node("i1", 1)]
+                    }
+                })),
+                Some("c1") => Ok(json!({
+                    "issues": {
+                        "pageInfo": { "hasNextPage": false, "endCursor": "c2" },
+                        "nodes": [node("i2", 2)]
+                    }
+                })),
+                other => panic!("unexpected cursor {other:?}"),
+            }
+        })
+        .unwrap();
+        assert_eq!(cursors, vec![None, Some("c1".to_string())]);
+        assert_eq!(items.len(), 2);
+
+        let err = fetch_linear_issues(5, |_, _| {
+            Ok(json!({
+                "issues": {
+                    "pageInfo": { "hasNextPage": true, "endCursor": "stuck" },
+                    "nodes": [node("i1", 1)]
+                }
+            }))
+        })
+        .unwrap_err();
+        assert!(err.contains("did not advance"), "{err}");
     }
 }

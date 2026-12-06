@@ -1,7 +1,9 @@
 //! What every provider implements, and the helpers the adapters share. An
 //! adapter returns the shared Inbox types directly, so a field a provider
 //! stops filling is a compile error here, not an empty value in the list.
-use super::{Checks, Details, Diff, Item, OptionRow, Provider, Status, Thread, ViewState};
+use super::{
+    Checks, Details, Diff, Item, OptionRow, PartialFailure, Provider, Status, Thread, ViewState,
+};
 use serde::{de::DeserializeOwned, Serialize};
 use std::{
     collections::HashMap,
@@ -24,6 +26,10 @@ pub(super) struct Listing {
     pub items: Vec<Item>,
     /// The teams or projects the user can hide, for the providers that have them.
     pub options: Vec<OptionRow>,
+    /// Repositories whose fetch failed while other repositories succeeded.
+    pub partial: Vec<PartialFailure>,
+    /// True when at least one request filled `request.limit`.
+    pub capped: bool,
 }
 
 pub struct Credentials {
@@ -254,8 +260,11 @@ pub(super) fn list_by_repo(
     if request.state.filters.assigned_to_me && provider.lists_todos() {
         let checkouts = repo_checkouts(request.projects, request.cwd, discover);
         let mut items = Vec::new();
+        let mut capped = false;
         for kind in ["issue", "pr"] {
-            for mut item in todos(kind)? {
+            let rows = todos(kind)?;
+            capped |= rows.len() as u32 >= request.limit;
+            for mut item in rows {
                 item.provider = provider;
                 item.project_path = checkout_of(&item.repo, &checkouts)
                     .map(|project| project.to_string_lossy().into_owned())
@@ -266,6 +275,8 @@ pub(super) fn list_by_repo(
         return Ok(Listing {
             items,
             options: vec![],
+            partial: vec![],
+            capped,
         });
     }
     let hidden: std::collections::HashSet<String> = request
@@ -278,23 +289,48 @@ pub(super) fn list_by_repo(
     let visible_projects: Vec<PathBuf> = request
         .projects
         .iter()
-        .filter(|project| !hidden.contains(&crate::util::paths::path_key(&project.to_string_lossy())))
+        .filter(|project| {
+            !hidden.contains(&crate::util::paths::path_key(&project.to_string_lossy()))
+        })
         .cloned()
         .collect();
     let checkouts = repo_checkouts(&visible_projects, request.cwd, discover);
     let mut items = Vec::new();
+    let mut partial = Vec::new();
+    let mut capped = false;
+    let mut succeeded = 0usize;
     for (project, repo) in checkouts {
         for kind in ["issue", "pr"] {
-            for mut item in fetch(project, &repo, kind)? {
+            let rows = match fetch(project, &repo, kind) {
+                Ok(rows) => rows,
+                Err(error) => {
+                    partial.push(PartialFailure {
+                        repo: repo.clone(),
+                        kind: kind.into(),
+                        error,
+                    });
+                    continue;
+                }
+            };
+            succeeded += 1;
+            capped |= rows.len() as u32 >= request.limit;
+            for mut item in rows {
                 item.provider = provider;
                 item.project_path = project.to_string_lossy().into_owned();
                 items.push(item);
             }
         }
     }
+    if succeeded == 0 {
+        if let Some(failure) = partial.first() {
+            return Err(failure.error.clone());
+        }
+    }
     Ok(Listing {
         items,
         options: vec![],
+        partial,
+        capped,
     })
 }
 
@@ -495,5 +531,117 @@ mod tests {
                 ("acme/app".to_string(), "pr".to_string()),
             ]
         );
+    }
+
+    fn rows(repo: &str, kind: &str, count: i64) -> Vec<Item> {
+        (1..=count)
+            .map(|number| Item {
+                provider: Provider::GitHub,
+                repo: repo.into(),
+                kind: kind.into(),
+                number,
+                ..Default::default()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_failing_repository_keeps_the_rest_of_its_provider() {
+        let project = PathBuf::from("/work/app");
+        let projects = [project.clone()];
+        let state = ViewState::default();
+        let request = ListRequest {
+            projects: &projects,
+            cwd: &project,
+            state: &state,
+            limit: 100,
+        };
+        let listing = list_by_repo(
+            Provider::GitHub,
+            &request,
+            |_| Some(vec!["acme/app".into(), "acme/upstream".into()]),
+            |_, repo, kind| {
+                if repo == "acme/upstream" && kind == "issue" {
+                    Err("the repository has disabled issues".into())
+                } else {
+                    Ok(rows(repo, kind, 2))
+                }
+            },
+            |_| Ok(vec![]),
+        )
+        .unwrap();
+        assert_eq!(listing.items.len(), 6, "every other request still counts");
+        assert_eq!(
+            listing.partial,
+            vec![PartialFailure {
+                repo: "acme/upstream".into(),
+                kind: "issue".into(),
+                error: "the repository has disabled issues".into(),
+            }]
+        );
+        assert!(!listing.capped);
+        assert!(listing
+            .items
+            .iter()
+            .all(|item| item.project_path == "/work/app"));
+    }
+
+    #[test]
+    fn a_provider_where_every_request_fails_is_an_error() {
+        let project = PathBuf::from("/work/app");
+        let projects = [project.clone()];
+        let state = ViewState::default();
+        let request = ListRequest {
+            projects: &projects,
+            cwd: &project,
+            state: &state,
+            limit: 100,
+        };
+        let error = list_by_repo(
+            Provider::GitHub,
+            &request,
+            |_| Some(vec!["acme/app".into()]),
+            |_, _, _| Err("rate limited".into()),
+            |_| Ok(vec![]),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(error, "rate limited");
+    }
+
+    #[test]
+    fn a_full_request_marks_the_provider_as_capped() {
+        let project = PathBuf::from("/work/app");
+        let projects = [project.clone()];
+        let state = ViewState::default();
+        let full = list_by_repo(
+            Provider::GitHub,
+            &ListRequest {
+                projects: &projects,
+                cwd: &project,
+                state: &state,
+                limit: 3,
+            },
+            |_| Some(vec!["acme/app".into()]),
+            |_, repo, kind| Ok(rows(repo, kind, if kind == "pr" { 3 } else { 1 })),
+            |_| Ok(vec![]),
+        )
+        .unwrap();
+        assert!(full.capped, "the pull request list filled the limit");
+
+        let short = list_by_repo(
+            Provider::GitHub,
+            &ListRequest {
+                projects: &projects,
+                cwd: &project,
+                state: &state,
+                limit: 4,
+            },
+            |_| Some(vec!["acme/app".into()]),
+            |_, repo, kind| Ok(rows(repo, kind, if kind == "pr" { 3 } else { 1 })),
+            |_| Ok(vec![]),
+        )
+        .unwrap();
+        assert!(!short.capped, "everything fit under the limit");
     }
 }

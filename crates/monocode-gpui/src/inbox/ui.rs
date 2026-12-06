@@ -144,6 +144,32 @@ pub(super) fn message(text: impl Into<SharedString>) -> Div {
         .text_color(content(0.5))
         .child(text.into())
 }
+/// A warning above the list that the rows below it may be incomplete.
+pub(super) fn notice(text: impl Into<SharedString>) -> Div {
+    message(text)
+        .text_size(px(11.))
+        .line_height(px(16.))
+        .text_color(rgb(0xf59e0b))
+}
+/// Names the repositories a provider could not fetch, with the first reason.
+pub(super) fn partial_summary(label: &str, failures: &[model::PartialFailure]) -> String {
+    let mut repos = failures
+        .iter()
+        .map(|failure| failure.repo.as_str())
+        .collect::<Vec<_>>();
+    repos.dedup();
+    let shown = repos.iter().take(3).copied().collect::<Vec<_>>().join(", ");
+    let more = repos.len().saturating_sub(3);
+    format!(
+        "Couldn't load {label} items from {shown}{}: {}",
+        if more > 0 {
+            format!(" and {more} more")
+        } else {
+            String::new()
+        },
+        failures[0].error
+    )
+}
 pub(super) fn error(text: impl Into<SharedString>) -> Div {
     message(text).text_color(rgb(crate::ui::DANGER))
 }

@@ -101,6 +101,7 @@ fn merge_loaded_state(
     if edited.list_width {
         loaded.list_width = current.list_width;
     }
+    loaded.fetch_limit = loaded.fetch_limit.max(current.fetch_limit);
     loaded.seen.seeded |= current.seen.seeded;
     loaded.seen.pruned_through = loaded.seen.pruned_through.max(current.seen.pruned_through);
     for (key, &at) in &current.seen.items {
@@ -635,6 +636,63 @@ mod tests {
                 checks: false,
             }),
             "a closed Inbox refreshes every five minutes"
+        );
+    }
+
+    #[test]
+    fn a_partial_failure_names_the_repositories_and_keeps_stale_rows_including_azure_boards() {
+        let failure = |repo: &str, kind: &str, error: &str| model::PartialFailure {
+            repo: repo.into(),
+            kind: kind.into(),
+            error: error.into(),
+        };
+        assert_eq!(
+            ui::partial_summary(
+                "GitHub",
+                &[failure("acme/up", "issue", "issues are disabled")]
+            ),
+            "Couldn't load GitHub items from acme/up: issues are disabled"
+        );
+        let many = ["a/1", "a/2", "a/3", "a/4", "a/5"]
+            .map(|repo| failure(repo, "issue", "rate limited"))
+            .to_vec();
+        assert_eq!(
+            ui::partial_summary("GitHub", &many),
+            "Couldn't load GitHub items from a/1, a/2, a/3 and 2 more: rate limited"
+        );
+
+        let mut gh_failed = item("github", 1, "2026-01-01T00:00:00Z");
+        gh_failed.kind = "issue".into();
+        gh_failed.repo = "acme/up".into();
+        let mut gh_fresh = item("github", 2, "2026-01-02T00:00:00Z");
+        gh_fresh.kind = "pr".into();
+        gh_fresh.repo = "acme/app".into();
+        let mut ado_board = item("azuredevops", 10, "2026-01-01T00:00:00Z");
+        ado_board.kind = "issue".into();
+        ado_board.repo = "Team".into();
+        let previous = Snapshot {
+            items: vec![gh_failed.clone(), ado_board.clone()],
+            ..Default::default()
+        };
+        let mut fresh = Snapshot {
+            items: vec![gh_fresh.clone()],
+            ..Default::default()
+        };
+        fresh.partial.insert(
+            Provider::GitHub,
+            vec![failure("acme/up", "issue", "denied")],
+        );
+        fresh.partial.insert(
+            Provider::AzureDevOps,
+            vec![failure("Team/App", "issue", "timeout")],
+        );
+        let merged = merge(&previous, fresh);
+        let keys: Vec<String> = merged.items.iter().map(Item::key).collect();
+        assert!(keys.contains(&gh_fresh.key()));
+        assert!(keys.contains(&gh_failed.key()));
+        assert!(
+            keys.contains(&ado_board.key()),
+            "Azure Boards items keyed by project survive a project/repo partial failure"
         );
     }
 
