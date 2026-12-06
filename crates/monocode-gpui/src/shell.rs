@@ -263,6 +263,13 @@ enum ResizeTarget {
         index: usize,
     },
 }
+/// Per-session remembered focus between the chat composer and the docked terminal (`#1237`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SessionFocus {
+    Composer,
+    Terminal,
+}
+
 /// Below this a chat column stops being comfortable to read.
 const MIN_CHAT_WIDTH: f32 = 420.;
 
@@ -410,6 +417,7 @@ pub(crate) struct Shell {
     /// A session review card's Review, opened beside its pane next frame.
     pending_review: Option<(i64, crate::review::ReviewTab)>,
     pending_composer_focus: Option<i64>,
+    session_focus: HashMap<i64, SessionFocus>,
     review_focused: bool,
     review_drag: bool,
     pane_drag: Option<PaneDrag>,
@@ -722,6 +730,7 @@ impl Shell {
             review_slide: None,
             pending_review: None,
             pending_composer_focus: None,
+            session_focus: HashMap::new(),
             review_focused: false,
             review_drag: false,
             pane_drag: None,
@@ -2091,6 +2100,26 @@ impl Shell {
             });
         }
     }
+    pub(super) fn remember_session_focus(&mut self, window: &Window, cx: &App) {
+        let Some(id) = self.active_session() else {
+            return;
+        };
+        if self.dock_focused(window, cx).is_some() {
+            self.session_focus.insert(id, SessionFocus::Terminal);
+        } else if self
+            .sessions
+            .view(id)
+            .is_some_and(|view| view.read(cx).composer_focus(cx).contains_focused(window, cx))
+        {
+            self.session_focus.insert(id, SessionFocus::Composer);
+        }
+    }
+    pub(super) fn clear_session_terminal_focus(&mut self, id: i64) {
+        let session = self.workspace.session_for_pane(id);
+        if self.session_focus.get(&session) == Some(&SessionFocus::Terminal) {
+            self.session_focus.insert(session, SessionFocus::Composer);
+        }
+    }
     pub(crate) fn focus_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.keep_visible_idle_agents(cx);
         if let Some(search) = &self.app_search {
@@ -2114,11 +2143,19 @@ impl Shell {
             review.update(cx, |r, cx| r.focus_active(window, cx));
             return;
         }
-        if let Some(view) = self.active_session().and_then(|id| self.sessions.view(id)) {
-            window.focus(&view.read(cx).composer_focus(cx), cx);
-        } else {
-            window.focus(&self.focus, cx);
+        if let Some(id) = self.active_session() {
+            if self.session_focus.get(&id) == Some(&SessionFocus::Terminal)
+                && self.dock_terminal_visible(cx)
+            {
+                self.focus_terminal(window, cx);
+                return;
+            }
+            if let Some(view) = self.sessions.view(id) {
+                window.focus(&view.read(cx).composer_focus(cx), cx);
+                return;
+            }
         }
+        window.focus(&self.focus, cx);
     }
     pub(crate) fn open(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
         if self.open_side_pane(id, window, cx) {
@@ -2179,6 +2216,7 @@ impl Shell {
         if self.open_side_pane(id, window, cx) {
             return;
         }
+        self.remember_session_focus(window, cx);
         if let Some(monos) = &self.monos {
             monos.update(cx, |m, cx| m.close(cx));
         }
@@ -3866,6 +3904,7 @@ impl Shell {
             && let Some(view) = self.sessions.view(id)
         {
             self.review_focused = false;
+            self.clear_session_terminal_focus(id);
             window.focus(&view.read(cx).composer_focus(cx), cx);
         }
         if let Some(m) = &self.monos {

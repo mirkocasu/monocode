@@ -53,8 +53,9 @@ impl Conversation {
                 approval_button("approval-deny", "Deny")
                     .text_color(content(0.5))
                     .hover(|s| s.bg(content(0.08)).text_color(content(0.9)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_click(cx.listener(move |this, _, window, cx| {
                         this.decide_notification_request(&deny_id, Decision::Deny, cx);
+                        window.focus(&this.composer_focus(cx), cx);
                     })),
             )
             .when(approval.can_remember, |d| {
@@ -62,8 +63,9 @@ impl Conversation {
                     approval_button("approval-session", "Allow for this session")
                         .bg(content(0.06))
                         .hover(|s| s.bg(content(0.1)))
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .on_click(cx.listener(move |this, _, window, cx| {
                             this.decide_notification_request(&session_id, Decision::Session, cx);
+                            window.focus(&this.composer_focus(cx), cx);
                         })),
                 )
             })
@@ -73,8 +75,9 @@ impl Conversation {
                     .text_color(ink)
                     .font_weight(gpui::FontWeight::MEDIUM)
                     .hover(move |s| s.bg(content(0.85)).text_color(ink))
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_click(cx.listener(move |this, _, window, cx| {
                         this.decide_notification_request(&allow_id, Decision::Allow, cx);
+                        window.focus(&this.composer_focus(cx), cx);
                     })),
             );
         // The question and its answers share one row; any detail follows below.
@@ -140,7 +143,10 @@ fn approval_button(id: &'static str, label: &'static str) -> gpui::Stateful<gpui
         .items_center()
         .text_size(px(12.))
         .child(label)
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+            window.prevent_default();
+            cx.stop_propagation();
+        })
 }
 
 #[cfg(test)]
@@ -314,5 +320,45 @@ mod tests {
         window
             .read_with(visual, |view, _| assert!(!view.turn.has_approvals()))
             .unwrap();
+    }
+
+    #[gpui::test]
+    fn approval_actions_restore_composer_focus(cx: &mut TestAppContext) {
+        let window = conversation(cx);
+        let (send, _receive) = std::sync::mpsc::channel();
+        window
+            .update(cx, |view, _, cx| {
+                view.turn.set_control_for_test(send);
+                view.turn.push_approval(request("allow", true));
+                view.turn.push_approval(request("session", true));
+                view.turn.push_approval(request("deny", false));
+                view.approval_ui
+                    .motion
+                    .advance_for_test(Duration::from_secs(1));
+                cx.notify();
+            })
+            .unwrap();
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        visual.refresh().unwrap();
+
+        for button in ["approval-allow", "approval-session", "approval-deny"] {
+            window
+                .update(visual, |view, w, cx| {
+                    w.blur(cx);
+                    assert!(!view.composer_focus(cx).is_focused(w));
+                })
+                .unwrap();
+            let bounds = visual.debug_bounds(button).unwrap();
+            visual.simulate_click(bounds.center(), Default::default());
+            visual.refresh().unwrap();
+            window
+                .update(visual, |view, w, cx| {
+                    assert!(
+                        view.composer_focus(cx).is_focused(w),
+                        "{button} must restore focus to the composer"
+                    );
+                })
+                .unwrap();
+        }
     }
 }
