@@ -17,6 +17,7 @@
 > - File panes that stay with the session they were opened in.
 > - Images that keep their zoom and position when the file changes on disk.
 > - File links in chat that open even when the agent wrote them relative to another folder, or by file name alone.
+> - **Monocode Native untangle (`crates/monocode-gpui` and `crates/monocode-core`)**: architectural cleanup, shared wakeup scheduling and filesystem-driven Git refreshes, lower streaming draw cost and idle CPU, bounded caches and memory policy, bug fixes, and expanded test coverage.
 >
 > This fork publishes no binaries. To build Monocode Native from source, run `node scripts/build-native.mjs`. The `main` branch mirrors upstream.
 
