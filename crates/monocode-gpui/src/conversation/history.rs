@@ -37,10 +37,12 @@ impl Conversation {
     }
     pub(super) fn enqueue_restored_prompt(&mut self, prompt: String, cx: &mut Context<Self>) {
         // The accepted prompt predates this composer draft. Queue it without
-        // taking any files the user attached while history was restoring.
-        let attachments = self.composer.take_attachment_paths();
+        // taking any files or warning the user left in the composer while
+        // history was restoring.
+        let (attachments, attachment_error) = self.composer.stash_attachments();
         self.enqueue_follow_up(prompt, self.turn_mode(), cx);
-        self.composer.attachments_mut().paths = attachments;
+        self.composer
+            .restore_attachments(attachments, attachment_error);
     }
     pub(crate) fn history_loaded(&self) -> bool {
         self.turn.history_loaded()
@@ -328,7 +330,12 @@ mod tests {
                 .attachments_mut()
                 .paths
                 .push("/tmp/new-draft.png".into());
+            chat.composer.attachments_mut().error = Some("Draft warning".into());
             chat.enqueue_restored_prompt("Accepted prompt".into(), cx);
+            assert_eq!(
+                chat.composer.attachments().error.as_deref(),
+                Some("Draft warning")
+            );
             assert_eq!(chat.composer.input().read(cx).text(), "New draft");
             assert_eq!(
                 chat.composer.attachments().paths,

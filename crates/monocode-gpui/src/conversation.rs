@@ -1036,10 +1036,10 @@ impl Conversation {
     ) -> Launched {
         if self.turn.stopping() && launch.is_queueable() {
             let mode = launch.mode.unwrap_or_else(|| self.turn_mode());
-            let composer = self.composer.take_attachment_paths();
+            let (composer, composer_error) = self.composer.stash_attachments();
             self.composer.attachments_mut().paths = launch.request.attachments;
             self.enqueue_follow_up(prompt, mode, cx);
-            self.composer.attachments_mut().paths = composer;
+            self.composer.restore_attachments(composer, composer_error);
             self.continue_with_last_follow_up();
             return Launched::Deferred;
         }
