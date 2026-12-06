@@ -340,6 +340,11 @@ impl Conversation {
     pub(crate) fn is_busy(&self) -> bool {
         self.turn.busy()
     }
+    /// Distinguish a provider default from settings that have yet to load.
+    pub(crate) fn model_for_app_list(&self) -> Option<Option<&str>> {
+        let model = self.settings.model.as_deref();
+        (self.turn.loaded() || self.settings.revision != 0 || model.is_some()).then_some(model)
+    }
     pub(crate) fn app_read_only(&self) -> bool {
         self.turn.app_read_only()
     }
@@ -1699,8 +1704,9 @@ impl Conversation {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos() as u64;
-        let mut settings = self.settings.clone();
-        settings.model = self.composer.model_cloned();
+        // App tools can clone the live settings before the save reaches disk.
+        self.settings.model = self.composer.model_cloned();
+        let settings = self.settings.clone();
         let id = self.summary.id;
         let provider = self.summary.provider.clone();
         let remote = self.is_remote();
