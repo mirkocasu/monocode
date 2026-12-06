@@ -193,12 +193,10 @@ impl Profile {
         }
         match kind {
             Kind::Claude => {
-                command
-                    .env("CLAUDE_CONFIG_DIR", &dir)
-                    .env(
-                        "CLAUDE_SECURESTORAGE_CONFIG_DIR",
-                        claude_credential_selector(Some(&dir)),
-                    );
+                command.env("CLAUDE_CONFIG_DIR", &dir).env(
+                    "CLAUDE_SECURESTORAGE_CONFIG_DIR",
+                    claude_credential_selector(Some(&dir)),
+                );
             }
             Kind::Codex => {
                 command.env("CODEX_HOME", &dir);
@@ -274,11 +272,7 @@ pub(crate) fn legacy_claude_config_dir(provider_session_id: Option<&str>) -> Opt
     legacy_transcript_dir(provider_session_id?, &default, inherited)
 }
 
-fn legacy_transcript_dir(
-    session_id: &str,
-    default: &Path,
-    inherited: PathBuf,
-) -> Option<PathBuf> {
+fn legacy_transcript_dir(session_id: &str, default: &Path, inherited: PathBuf) -> Option<PathBuf> {
     (find_claude_transcript(default, session_id).is_none()
         && find_claude_transcript(&inherited, session_id).is_some())
     .then_some(inherited)

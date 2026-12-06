@@ -502,6 +502,7 @@ impl SettingsView {
             path: path.clone(),
             scope: "user".into(),
             provider: "agents".into(),
+            origin: None,
         }];
         self.skills.preview = Some(path);
         self.skills.preview_text = Some(Ok(skill_document::DocumentData::new(body.to_owned())));

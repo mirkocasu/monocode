@@ -78,6 +78,7 @@ fn skills_document_has_its_own_full_height_pane_and_compact_actions(cx: &mut Tes
                     path: path.clone(),
                     scope: "project".into(),
                     provider: "agents".into(),
+                    origin: None,
                 }]));
             view.skills.preview = Some(path);
             view.skills.preview_text = Some(Ok(skill_document::DocumentData::new(format!(
@@ -443,6 +444,7 @@ fn a_found_page_does_not_wait_on_another_pages_discovery(cx: &mut TestAppContext
                     path: "/project/.agents/skills/review/SKILL.md".into(),
                     scope: "project".into(),
                     provider: "agents".into(),
+                    origin: None,
                 }]));
             view.discovery.discovered.insert(data::Part::Skills);
             view.select_section(Section::Providers, cx);
@@ -596,6 +598,7 @@ fn the_skills_filter_runs_once_per_query_and_list(cx: &mut TestAppContext) {
         path: format!("/project/.agents/skills/{name}/SKILL.md").into(),
         scope: "project".into(),
         provider: "agents".into(),
+        origin: None,
     };
     window
         .update(cx, |view, _, _| {

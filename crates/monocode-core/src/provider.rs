@@ -1254,10 +1254,9 @@ fn run_operation_once(
                     {
                         return Err(AttemptError::RecoverableClaudeResume);
                     }
-                    return Err(format!(
-                        "Provider exited before completing the turn. {stderr}"
-                    )
-                    .into());
+                    return Err(
+                        format!("Provider exited before completing the turn. {stderr}").into(),
+                    );
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
@@ -2298,14 +2297,18 @@ for line in sys.stdin:
         request.provider_id = Some("warm-sess".into());
 
         let mut first_text = String::new();
-        run(request.clone(), Arc::new(AtomicBool::new(false)), |events| {
-            for event in events {
-                if let Event::Text(delta) = event {
-                    first_text.push_str(&delta);
+        run(
+            request.clone(),
+            Arc::new(AtomicBool::new(false)),
+            |events| {
+                for event in events {
+                    if let Event::Text(delta) = event {
+                        first_text.push_str(&delta);
+                    }
                 }
-            }
-            Ok(())
-        })
+                Ok(())
+            },
+        )
         .unwrap();
         assert_eq!(first_text, "First");
 

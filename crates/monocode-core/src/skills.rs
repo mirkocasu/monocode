@@ -397,8 +397,9 @@ fn claude_synced_plugin_roots(
             .get("defaultEnabled")
             .and_then(|value| value.as_bool())
             .unwrap_or(true);
-        let enabled = claude_plugin_setting(home, project, managed_settings, &format!("{name}@synced"))
-            .unwrap_or(default_enabled);
+        let enabled =
+            claude_plugin_setting(home, project, managed_settings, &format!("{name}@synced"))
+                .unwrap_or(default_enabled);
         if enabled {
             roots.push((dir.join("skills"), name));
         }

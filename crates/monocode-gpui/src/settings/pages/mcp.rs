@@ -466,7 +466,11 @@ impl SettingsView {
     }
     fn mcp_login_card(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let login = self.mcp.login.as_ref()?;
-        let title = format!("Signing in to {} ({})", login.server, login.provider.label());
+        let title = format!(
+            "Signing in to {} ({})",
+            login.server,
+            login.provider.label()
+        );
         let status = login.status.clone();
         let auth_url = login.auth_url.clone();
         let submit_error = login.submit_error.clone();
@@ -594,9 +598,9 @@ impl SettingsView {
         let accounts = crate::accounts::mcp_accounts(cx, &cwd);
         let provider = server.provider;
         let name = server.name.clone();
-        let work = cx
-            .background_executor()
-            .spawn(async move { monocode_core::mcp::start_login(&cwd, &accounts, provider, &name) });
+        let work = cx.background_executor().spawn(async move {
+            monocode_core::mcp::start_login(&cwd, &accounts, provider, &name)
+        });
         cx.spawn(async move |this, cx| {
             let started = work.await;
             let _ = this.update(cx, |this, cx| {
@@ -706,13 +710,7 @@ impl SettingsView {
         let expected = cwd.clone();
         let accounts = crate::accounts::mcp_accounts(cx, &cwd);
         let work = cx.background_executor().spawn(async move {
-            monocode_core::mcp::remove(
-                &cwd,
-                &accounts,
-                server.provider,
-                server.scope,
-                &server.name,
-            )
+            monocode_core::mcp::remove(&cwd, &accounts, server.provider, server.scope, &server.name)
         });
         cx.spawn(async move |this, cx| {
             let result = work.await;
@@ -736,10 +734,7 @@ impl SettingsView {
 /// Compact display label for an OAuth authorization URL (host + path only,
 /// keeping state/challenge query parameters out of the visual preview).
 fn display_url_preview(raw: &str) -> String {
-    let Ok(parsed) = monocode_core::mcp::preview_auth_url(raw) else {
-        return "Authorization link ready".into();
-    };
-    parsed
+    monocode_core::mcp::preview_auth_url(raw).unwrap_or_else(|| "Authorization link ready".into())
 }
 
 #[cfg(test)]
@@ -749,12 +744,11 @@ mod tests {
     #[test]
     fn display_url_preview_hides_query_parameters() {
         assert_eq!(
-            display_url_preview("https://auth.atlassian.com/authorize?state=secret&code_challenge=xyz"),
+            display_url_preview(
+                "https://auth.atlassian.com/authorize?state=secret&code_challenge=xyz"
+            ),
             "auth.atlassian.com/authorize"
         );
-        assert_eq!(
-            display_url_preview("not a url"),
-            "Authorization link ready"
-        );
+        assert_eq!(display_url_preview("not a url"), "Authorization link ready");
     }
 }

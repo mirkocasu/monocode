@@ -657,11 +657,11 @@ impl Protocol {
             .activities
             .claude_task_tools
             .iter()
-            .filter_map(|(task_id, owner)| {
-                (owner == tool_use_id
-                    && (is_error || !self.activities.claude_background.contains_key(task_id)))
-                .then(|| task_id.clone())
+            .filter(|(task_id, owner)| {
+                *owner == tool_use_id
+                    && (is_error || !self.activities.claude_background.contains_key(*task_id))
             })
+            .map(|(task_id, _)| task_id.clone())
             .collect();
         for task_id in matching {
             self.activities.claude_task_tools.remove(&task_id);

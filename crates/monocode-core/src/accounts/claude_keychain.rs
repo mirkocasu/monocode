@@ -188,7 +188,10 @@ mod tests {
 
     #[test]
     fn classify_lookup_distinguishes_item_not_found_from_errors() {
-        assert_eq!(classify_lookup(true, Some(0), false, b"secret"), Ok(Some("secret".into())));
+        assert_eq!(
+            classify_lookup(true, Some(0), false, b"secret"),
+            Ok(Some("secret".into()))
+        );
         assert_eq!(classify_lookup(true, Some(0), true, b"secret"), Err(()));
         assert_eq!(classify_lookup(false, Some(44), false, b""), Ok(None));
         assert_eq!(classify_lookup(false, Some(36), false, b""), Err(()));

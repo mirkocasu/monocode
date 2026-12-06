@@ -370,7 +370,13 @@ fn read_pty_stream(
         }
     }
     if !raw_buf.trim().is_empty() {
-        record_line(&raw_buf, &mut lines, &mut last_url, &mut last_status, events);
+        record_line(
+            &raw_buf,
+            &mut lines,
+            &mut last_url,
+            &mut last_status,
+            events,
+        );
     }
     lines
 }
@@ -454,9 +460,9 @@ fn start_login_command(
                         .map(|line| strip_ansi(line).trim().to_owned())
                         .filter(|line| !line.is_empty())
                         .collect();
-                    let _ = event_tx.send_blocking(LoginEvent::Completed(Err(
-                        format_login_error(&lines, provider, &name),
-                    )));
+                    let _ = event_tx.send_blocking(LoginEvent::Completed(Err(format_login_error(
+                        &lines, provider, &name,
+                    ))));
                 }
             }
             Err(crate::util::run::Failure::TimedOut) => {
@@ -466,9 +472,8 @@ fn start_login_command(
                 ))));
             }
             Err(crate::util::run::Failure::Cancelled) => {
-                let _ = event_tx.send_blocking(LoginEvent::Completed(Err(
-                    "MCP sign-in cancelled.".into(),
-                )));
+                let _ = event_tx
+                    .send_blocking(LoginEvent::Completed(Err("MCP sign-in cancelled.".into())));
             }
             Err(failure) => {
                 let _ = event_tx.send_blocking(LoginEvent::Completed(Err(failure.to_string())));
@@ -575,9 +580,7 @@ pub(crate) fn extract_auth_url(raw: &str) -> Option<String> {
     // Never treat a loopback callback/redirect URL (which may be echoed back
     // when pasted by the user and carry an OAuth `code=`) as an authorization
     // URL to open.
-    candidates
-        .into_iter()
-        .find(|url| !is_loopback_url(url))
+    candidates.into_iter().find(|url| !is_loopback_url(url))
 }
 
 fn clean_https_url(candidate: &str) -> Option<String> {
@@ -593,17 +596,17 @@ fn clean_https_url(candidate: &str) -> Option<String> {
 
 /// Safe UI preview for an `https://` authorization URL: host + path without
 /// query parameters or fragments.
-pub fn preview_auth_url(raw: &str) -> Result<String, ()> {
-    let parsed = url::Url::parse(raw).map_err(|_| ())?;
+pub fn preview_auth_url(raw: &str) -> Option<String> {
+    let parsed = url::Url::parse(raw).ok()?;
     if parsed.scheme() != "https" {
-        return Err(());
+        return None;
     }
-    let host = parsed.host_str().ok_or(())?;
+    let host = parsed.host_str()?;
     let path = parsed.path().trim_end_matches('/');
     if path.is_empty() {
-        Ok(host.to_owned())
+        Some(host.to_owned())
     } else {
-        Ok(format!("{host}{path}"))
+        Some(format!("{host}{path}"))
     }
 }
 
@@ -658,7 +661,8 @@ mod tests {
 
     #[test]
     fn strip_ansi_removes_csi_and_osc_sequences() {
-        let raw = "\x1b[32mStarting\x1b[0m \x1b]8;;https://auth.example.test/go\x07link\x1b]8;;\x07 done";
+        let raw =
+            "\x1b[32mStarting\x1b[0m \x1b]8;;https://auth.example.test/go\x07link\x1b]8;;\x07 done";
         assert_eq!(strip_ansi(raw), "Starting link done");
     }
 
@@ -692,7 +696,10 @@ mod tests {
         ];
         let message = format_login_error(&lines, Provider::Claude, "atlassian");
         assert!(!message.contains("Starting authentication"), "{message}");
-        assert!(message.contains("OAuth token exchange rejected"), "{message}");
+        assert!(
+            message.contains("OAuth token exchange rejected"),
+            "{message}"
+        );
     }
 
     #[cfg(unix)]
