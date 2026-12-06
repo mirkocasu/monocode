@@ -11,6 +11,12 @@ pub(super) struct State {
     /// Newly generated `--session-id` held until Claude initializes so a failed
     /// startup never persists a poisoned session id.
     pub pending_session_id: Option<String>,
+    /// Mid-turn steered user messages sent before the current query emitted its
+    /// `result`; each arms the follow-up window when the earlier result arrives.
+    pub pending_steers: usize,
+    /// A backgrounded task sent its `task_notification` before the parent turn
+    /// emitted `result`; arm the self-wake window when that `result` arrives.
+    pub background_notified: bool,
     pub usage_limit: Option<crate::usage::Limit>,
     pub resume_at: Option<Instant>,
     pub message: usize,
@@ -138,6 +144,7 @@ impl Protocol {
         if starts_message && self.claude.result_seen {
             self.claude.result_seen = false;
             self.claude.resume_at = None;
+            self.claude.background_notified = false;
             self.end_answer();
         }
         Ok(None)
@@ -416,8 +423,27 @@ impl Protocol {
                 if v["is_error"] == true {
                     let error = v["result"]
                         .as_str()
+                        .filter(|s| !s.trim().is_empty())
                         .map(str::to_owned)
-                        .unwrap_or_else(|| v["errors"].to_string());
+                        .or_else(|| {
+                            v["errors"]
+                                .as_array()
+                                .map(|errors| {
+                                    errors
+                                        .iter()
+                                        .filter_map(Value::as_str)
+                                        .collect::<Vec<_>>()
+                                        .join("; ")
+                                })
+                                .filter(|s| !s.trim().is_empty())
+                        })
+                        .or_else(|| {
+                            v["terminal_reason"]
+                                .as_str()
+                                .filter(|s| !s.trim().is_empty())
+                                .map(str::to_owned)
+                        })
+                        .unwrap_or_else(|| "Claude Code returned an error".into());
                     return Err(self.claude_error(&error, &v));
                 }
                 self.initialized = true;
@@ -434,13 +460,21 @@ impl Protocol {
                     );
                 }
                 self.claude.result_seen = true;
+                if self.claude.pending_steers > 0 {
+                    self.claude.pending_steers -= 1;
+                    self.claude.resume_at = Some(Instant::now() + deadlines::CLAUDE_SELF_WAKE);
+                } else if std::mem::take(&mut self.claude.background_notified) {
+                    self.claude.resume_at = Some(Instant::now() + deadlines::CLAUDE_SELF_WAKE);
+                }
                 if self.activities.claude_background.is_empty()
                     && self.activities.claude_pending.is_empty()
                     && self.claude.resume_at.is_none()
                 {
                     events.push(Event::Done);
                     self.done = true;
-                } else {
+                } else if !self.activities.claude_background.is_empty()
+                    || !self.activities.claude_pending.is_empty()
+                {
                     events.push(Event::Status("Waiting for background tasks…".into()));
                 }
             }
@@ -831,5 +865,24 @@ mod tests {
             used: Some(50_000),
             window: None
         }));
+    }
+
+    #[test]
+    fn error_result_with_success_subtype_and_terminal_reason_fails_turn() {
+        let mut claude = claude_protocol();
+        let err = claude
+            .frame(
+                json!({
+                    "type": "result",
+                    "subtype": "success",
+                    "is_error": true,
+                    "terminal_reason": "api_error",
+                    "result": ""
+                }),
+                &mut Vec::new(),
+            )
+            .unwrap_err();
+        assert_eq!(err, "api_error");
+        assert!(!claude.done);
     }
 }

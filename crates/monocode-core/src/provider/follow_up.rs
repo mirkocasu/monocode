@@ -86,6 +86,16 @@ impl Protocol {
                     stdin,
                     json!({"type":"user","session_id":"","parent_tool_use_id":null,"message":{"role":"user","content":request.claude_content()?}}),
                 )?;
+                if self.claude.result_seen {
+                    // The earlier query already ended (for example, yielded on
+                    // background work); keep the turn open for this new query.
+                    self.claude.result_seen = false;
+                    self.claude.resume_at = None;
+                } else {
+                    // The earlier query is still running and may emit its own
+                    // `result` before Claude starts answering this follow-up.
+                    self.claude.pending_steers += 1;
+                }
                 return Ok(vec![self.between_answers(Event::FollowUp(message))]);
             }
             SteerWire::Pi => {
@@ -497,5 +507,98 @@ for line in sys.stdin:
         .unwrap();
         assert!(delivered);
         assert_eq!(output, "BeforeAfter");
+    }
+
+    #[test]
+    fn claude_steer_during_streaming_keeps_turn_open_until_steered_result() {
+        let mut p = protocol(Kind::Claude);
+        let mut out = Vec::new();
+        let message = Message {
+            id: "steer-1".into(),
+            text: "focus on tests".into(),
+            ..Default::default()
+        };
+        let follow = p.steer(message.clone(), &mut out).unwrap();
+        assert_eq!(follow, vec![Event::FollowUp(message)]);
+        assert_eq!(p.claude.pending_steers, 1);
+
+        // Original query finishes first; turn must stay open for the steered query.
+        let first = p
+            .frame(
+                json!({"type":"result","subtype":"success","num_turns":1,"result":"Initial"}),
+                &mut out,
+            )
+            .unwrap();
+        assert!(!first.contains(&Event::Done));
+        assert!(!p.done);
+        assert!(p.claude.resume_at.is_some());
+
+        // Steered query starts and finishes.
+        let reply = p
+            .frame(
+                json!({"type":"assistant","message":{"content":[{"type":"text","text":"Steered reply"}]}}),
+                &mut out,
+            )
+            .unwrap();
+        assert!(reply.contains(&Event::Text("Steered reply".into())));
+        assert!(!p.claude.result_seen);
+        assert!(p.claude.resume_at.is_none());
+
+        let second = p
+            .frame(
+                json!({"type":"result","subtype":"success","num_turns":1,"result":"Steered reply"}),
+                &mut out,
+            )
+            .unwrap();
+        assert!(second.contains(&Event::Done));
+        assert!(p.done);
+    }
+
+    #[test]
+    fn claude_steer_while_yielded_on_background_clears_result_seen_and_waits_for_steered_result() {
+        let mut p = protocol(Kind::Claude);
+        let mut out = Vec::new();
+        p.frame(
+            json!({"type":"system","subtype":"task_started","task_id":"bg","description":"Build","task_type":"local_bash","is_backgrounded":true}),
+            &mut out,
+        )
+        .unwrap();
+        p.frame(
+            json!({"type":"result","subtype":"success","num_turns":1,"result":"Running"}),
+            &mut out,
+        )
+        .unwrap();
+        assert!(p.claude.result_seen && !p.done);
+
+        // Steer while yielded on background work.
+        let message = Message {
+            id: "steer-bg".into(),
+            text: "check status".into(),
+            ..Default::default()
+        };
+        p.steer(message, &mut out).unwrap();
+        assert!(!p.claude.result_seen);
+        assert!(p.claude.resume_at.is_none());
+
+        // Background task finishes before Claude answers the steer; lifecycle
+        // tick must NOT close the turn prematurely.
+        p.frame(
+            json!({"type":"system","subtype":"task_updated","task_id":"bg","patch":{"status":"completed"}}),
+            &mut out,
+        )
+        .unwrap();
+        let tick = p.lifecycle_tick(Instant::now(), &mut out).unwrap();
+        assert!(!tick.contains(&Event::Done));
+        assert!(!p.done);
+
+        // Only the steered query's result finishes the turn.
+        let done = p
+            .frame(
+                json!({"type":"result","subtype":"success","num_turns":1,"result":"All green"}),
+                &mut out,
+            )
+            .unwrap();
+        assert!(done.contains(&Event::Done));
+        assert!(p.done);
     }
 }

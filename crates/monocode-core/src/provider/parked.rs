@@ -520,7 +520,8 @@ pub(super) fn take(key: &str) -> Option<Warm> {
 pub(super) fn settle_cancelled(mut wire: Wire, mut protocol: Protocol) {
     if LIMIT.load(Ordering::Relaxed) == 0
         || (protocol.request.kind == Kind::Codex && protocol.codex.active_turn.is_none())
-        || (protocol.request.kind == Kind::Claude && !protocol.claude.prompt_sent)
+        || (protocol.request.kind == Kind::Claude
+            && (!protocol.claude.prompt_sent || protocol.claude.pending_steers > 0))
         || (protocol.request.kind.is_acp() && protocol.acp_active_session().is_none())
     {
         return;

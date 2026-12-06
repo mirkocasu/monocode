@@ -1001,7 +1001,27 @@ fn run_operation_once(
         matches!(operation, Operation::Turn | Operation::Compact) && !request.turn.text_only;
     let cached = eligible
         .then(|| parked::take(&parked::key(&request)))
-        .flatten();
+        .flatten()
+        .and_then(|warm| match warm {
+            parked::Warm::Stdio(wire, cached) => {
+                if request.kind == Kind::Claude {
+                    // Discard any stale frames that arrived while the Claude
+                    // child sat idle in the warm pool (for example, a late
+                    // result from a steered or woken turn) so they can never
+                    // complete the new turn prematurely. If the pipe already
+                    // closed, drop the dead process and cold-spawn cleanly.
+                    loop {
+                        match wire.rx.try_recv() {
+                            Ok(_) => continue,
+                            Err(mpsc::TryRecvError::Empty) => break,
+                            Err(mpsc::TryRecvError::Disconnected) => return None,
+                        }
+                    }
+                }
+                Some(parked::Warm::Stdio(wire, cached))
+            }
+            other => Some(other),
+        });
     let (mut wire, mut protocol, warm) = if let Some(parked::Warm::Stdio(wire, cached)) = cached {
         let mut protocol = Protocol::new(request);
         protocol.acp = cached.acp;
@@ -1117,6 +1137,16 @@ fn run_operation_once(
             }
             match rx.recv_timeout(pending.wait()) {
                 Ok(Ok(line)) => {
+                    // Cancellation can arrive while blocked in recv_timeout.
+                    // Interrupt BEFORE passing the incoming frame to protocol
+                    // so a arriving init/control_response cannot write a
+                    // cancelled prompt to stdin.
+                    if cancel.load(Ordering::Relaxed) && !interrupted {
+                        interrupted = true;
+                        if let lifecycle::Stop::Return = protocol.interrupt(&mut stdin)? {
+                            return Err(STOPPED.to_owned().into());
+                        }
+                    }
                     let value: Value = match serde_json::from_slice(&line) {
                         Ok(value) => value,
                         // Some CLIs print startup banners before their NDJSON stream.
@@ -1282,6 +1312,7 @@ fn run_operation_once(
     {
         parked::settle_cancelled(wire, protocol);
     } else if eligible
+        && !(protocol.request.kind == Kind::Claude && protocol.claude.pending_steers > 0)
         && ((result.is_ok() && !cancel.load(Ordering::Relaxed))
             || (stop_confirmed && protocol.request.kind.reusable_after_stop()))
     {
@@ -2197,5 +2228,100 @@ for line in sys.stdin:
         assert_eq!(err, "auth expired");
         assert!(out.is_empty(), "must not send prompt on init error");
         assert!(!p.initialized);
+    }
+
+    #[test]
+    fn claude_cancel_during_init_wait_does_not_write_prompt() {
+        let (_tmp, mut request) = fixture(
+            r#"#!/usr/bin/env python3
+import json, pathlib, sys, time
+log = pathlib.Path(sys.argv[0]).with_suffix('.frames')
+for line in sys.stdin:
+    frame = json.loads(line)
+    with log.open('a') as f:
+        f.write(json.dumps(frame) + '\n')
+    if frame.get('type') == 'control_request' and frame.get('request', {}).get('subtype') == 'initialize':
+        time.sleep(0.15)
+        print(json.dumps({'type': 'control_response', 'response': {'subtype': 'success', 'request_id': frame['request_id']}}), flush=True)
+    elif frame.get('type') == 'control_request' and frame.get('request', {}).get('subtype') == 'interrupt':
+        break
+"#,
+        );
+        request.kind = Kind::Claude;
+        let log_path = request.binary.with_extension("frames");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = cancel.clone();
+        let trigger = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(60));
+            cancel_bg.store(true, Ordering::Relaxed);
+        });
+        let err = run(request, cancel, |_| Ok(())).unwrap_err();
+        trigger.join().unwrap();
+        assert_eq!(err, STOPPED);
+        let frames: Vec<Value> = std::fs::read_to_string(log_path)
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert!(
+            !frames.iter().any(|frame| frame["type"] == "user"),
+            "cancelled turn must never write user prompt: {frames:?}"
+        );
+    }
+
+    #[test]
+    fn claude_warm_reuse_drains_stale_buffered_result_before_next_turn() {
+        parked::configure(4);
+        let (_tmp, mut request) = fixture(
+            r#"#!/usr/bin/env python3
+import json, sys, time
+turn = 0
+for line in sys.stdin:
+    frame = json.loads(line)
+    if frame.get('type') == 'control_request' and frame.get('request', {}).get('subtype') == 'initialize':
+        print(json.dumps({'type': 'control_response', 'response': {'subtype': 'success', 'request_id': frame['request_id']}}), flush=True)
+    elif frame.get('type') == 'user':
+        turn += 1
+        if turn == 1:
+            print(json.dumps({'type': 'assistant', 'session_id': 'warm-sess', 'message': {'content': [{'type': 'text', 'text': 'First'}]}}), flush=True)
+            print(json.dumps({'type': 'result', 'subtype': 'success', 'num_turns': 1, 'session_id': 'warm-sess', 'result': 'First'}), flush=True)
+            # Emit a stale stray result right after the turn finishes so it sits
+            # buffered in wire.rx while parked.
+            print(json.dumps({'type': 'result', 'subtype': 'success', 'num_turns': 1, 'session_id': 'warm-sess', 'result': 'Stale'}), flush=True)
+        else:
+            print(json.dumps({'type': 'assistant', 'session_id': 'warm-sess', 'message': {'content': [{'type': 'text', 'text': 'Second'}]}}), flush=True)
+            print(json.dumps({'type': 'result', 'subtype': 'success', 'num_turns': 1, 'session_id': 'warm-sess', 'result': 'Second'}), flush=True)
+            break
+"#,
+        );
+        request.kind = Kind::Claude;
+        request.provider_id = Some("warm-sess".into());
+
+        let mut first_text = String::new();
+        run(request.clone(), Arc::new(AtomicBool::new(false)), |events| {
+            for event in events {
+                if let Event::Text(delta) = event {
+                    first_text.push_str(&delta);
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(first_text, "First");
+
+        // Give the stdout reader thread a moment to buffer the stale result.
+        thread::sleep(Duration::from_millis(50));
+
+        let mut second_text = String::new();
+        run(request, Arc::new(AtomicBool::new(false)), |events| {
+            for event in events {
+                if let Event::Text(delta) = event {
+                    second_text.push_str(&delta);
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(second_text, "Second");
     }
 }

@@ -520,10 +520,19 @@ impl Protocol {
                     let background = self.activities.claude_background.remove(id).is_some();
                     let pending = self.activities.claude_pending.remove(id);
                     self.activities.claude_task_tools.remove(id);
-                    if (background || pending) && self.claude.result_seen {
-                        // Claude may wake itself after a background result; wait
-                        // out the self-wake window for that follow-up.
-                        self.claude.resume_at = Some(Instant::now() + deadlines::CLAUDE_SELF_WAKE);
+                    if background || pending {
+                        if self.claude.result_seen {
+                            // Claude may wake itself after a background result;
+                            // wait out the self-wake window for that follow-up.
+                            self.claude.resume_at =
+                                Some(Instant::now() + deadlines::CLAUDE_SELF_WAKE);
+                        } else if background {
+                            // A fast background task completed before the
+                            // parent result; arm the self-wake window when that
+                            // result arrives so Claude's follow-up keeps turn
+                            // ownership.
+                            self.claude.background_notified = true;
+                        }
                     }
                 }
             }
@@ -1217,5 +1226,51 @@ mod tests {
             .unwrap();
         assert!(!events.contains(&Event::Done));
         assert!(!p.done);
+    }
+
+    #[test]
+    fn claude_fast_background_task_notifying_before_result_arms_self_wake_window() {
+        let mut p = protocol(Kind::Claude);
+        p.frame(
+            json!({"type":"system","subtype":"task_started","task_id":"fast_bg",
+                "description":"Fast check","task_type":"local_bash","is_backgrounded":true}),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        // Fast background task completes and notifies BEFORE parent result arrives.
+        p.frame(
+            json!({"type":"system","subtype":"task_notification","task_id":"fast_bg",
+                "status":"completed","summary":"AUDIT_DONE"}),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        assert!(p.claude.background_notified);
+
+        // Parent result arrives: turn stays open for Claude's self-wake follow-up.
+        let first = p
+            .frame(
+                json!({"type":"result","subtype":"success","num_turns":1,"result":"Started"}),
+                &mut Vec::new(),
+            )
+            .unwrap();
+        assert!(!first.contains(&Event::Done));
+        assert!(!p.done);
+        assert!(p.claude.resume_at.is_some());
+
+        // Claude wakes up and finishes the follow-up.
+        p.frame(
+            json!({"type":"system","subtype":"init","session_id":"sess-1"}),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        assert!(!p.claude.result_seen);
+        let second = p
+            .frame(
+                json!({"type":"result","subtype":"success","num_turns":1,"result":"Saw AUDIT_DONE"}),
+                &mut Vec::new(),
+            )
+            .unwrap();
+        assert!(second.contains(&Event::Done));
+        assert!(p.done);
     }
 }
