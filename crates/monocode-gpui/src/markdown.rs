@@ -1483,17 +1483,21 @@ mod inline_tests {
 
     #[test]
     fn touched_files_resolve_bare_filenames_without_rewriting_explicit_paths() {
-        let touched = vec![std::path::PathBuf::from("/Users/me/agents/sales/notes/NOTES.md")];
+        let touched = vec![std::path::PathBuf::from(
+            "/Users/me/agents/sales/notes/NOTES.md",
+        )];
         let links = FileLinks::Base {
             base: "/repo".into(),
             touched: touched.clone().into(),
         };
-        let mut chip_row = parse_full("Updated `NOTES.md:12` and [Notes](NOTES.md) and `/repo/NOTES.md` and `main.rs`.")
-            .blocks
-            .into_iter()
-            .flat_map(|b| rows(&b.block))
-            .next()
-            .unwrap();
+        let mut chip_row = parse_full(
+            "Updated `NOTES.md:12` and [Notes](NOTES.md) and `/repo/NOTES.md` and `main.rs`.",
+        )
+        .blocks
+        .into_iter()
+        .flat_map(|b| rows(&b.block))
+        .next()
+        .unwrap();
         resolve_file_links_with(&mut chip_row, &links);
         let Part::Text { runs, .. } = &chip_row.part else {
             panic!("expected text row");
@@ -1506,7 +1510,10 @@ mod inline_tests {
         assert_eq!(
             linked,
             vec![
-                ("NOTES.md:12", Some("/Users/me/agents/sales/notes/NOTES.md:12:1")),
+                (
+                    "NOTES.md:12",
+                    Some("/Users/me/agents/sales/notes/NOTES.md:12:1")
+                ),
                 ("Notes", Some("/Users/me/agents/sales/notes/NOTES.md")),
                 ("/repo/NOTES.md", Some("/repo/NOTES.md")),
                 ("main.rs", Some("/repo/main.rs")),

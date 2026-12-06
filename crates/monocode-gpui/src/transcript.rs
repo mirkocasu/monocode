@@ -3009,10 +3009,6 @@ impl TranscriptView {
         let panels: HashSet<_> = self.agent_panels.animate().into_iter().collect();
         if !self.motions.is_empty() || !panels.is_empty() {
             self.phase_layouts.clear();
-        let touched = crate::link_menu::session_touched_paths(&self.source);
-        if self.touched_files.as_ref() != touched.as_slice() {
-            self.touched_files = touched.into();
-        }
             for (ix, row) in self.rows.iter().enumerate() {
                 if self.motions.contains_key(&row.key) || panels.contains(&row.key.at) {
                     self.list.remeasure_items(ix..ix + 1);

@@ -39,9 +39,9 @@ impl Monos {
         let root = self.root.clone();
         let legacy = self.legacy_project(id);
         let target = id.to_owned();
-        let load = cx
-            .background_executor()
-            .spawn(async move { habits::load_for(&root, &target, legacy.as_deref()).unwrap_or_default() });
+        let load = cx.background_executor().spawn(async move {
+            habits::load_for(&root, &target, legacy.as_deref()).unwrap_or_default()
+        });
         let id = id.to_owned();
         cx.spawn(async move |this, cx| {
             let habits = load.await;

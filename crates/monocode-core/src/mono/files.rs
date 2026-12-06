@@ -206,9 +206,9 @@ fn has_legacy_root_content(legacy: &Path) -> bool {
     if legacy.join(INDEX_FILE).is_file() {
         return true;
     }
-    std::fs::read_dir(legacy)
-        .ok()
-        .is_some_and(|mut entries| entries.any(|entry| entry.ok().is_some_and(|e| e.path().is_dir())))
+    std::fs::read_dir(legacy).ok().is_some_and(|mut entries| {
+        entries.any(|entry| entry.ok().is_some_and(|e| e.path().is_dir()))
+    })
 }
 
 /// Moves a sibling `agents/` root to `monos/` before anything creates `monos/`.
@@ -307,10 +307,7 @@ fn move_legacy_into(root: &Path, legacy: &Path, dir: &Path) -> Result<(), String
             legacy.display()
         ));
     }
-    let backup = root.join(format!(
-        ".defaults-backup-{}",
-        crate::util::ids::new_id()
-    ));
+    let backup = root.join(format!(".defaults-backup-{}", crate::util::ids::new_id()));
     std::fs::rename(dir, &backup).map_err(|e| format!("{}: {e}", dir.display()))?;
     if let Err(error) = std::fs::rename(legacy, dir) {
         let _ = std::fs::rename(&backup, dir);
@@ -358,10 +355,9 @@ fn adopt_legacy_folder(
             let mut index = read_index(index_root)?;
             let Some(position) = index.agents.iter().position(|entry| {
                 valid_id(&entry.id)
-                    && entry
-                        .projects
-                        .iter()
-                        .any(|key| key == project || crate::util::paths::path_key(key) == project_key)
+                    && entry.projects.iter().any(|key| {
+                        key == project || crate::util::paths::path_key(key) == project_key
+                    })
             }) else {
                 continue;
             };
@@ -675,7 +671,8 @@ mod tests {
         assert!(root.is_dir(), "agents/ moved to monos/");
         assert!(!agents.exists(), "legacy agents/ root was moved");
         assert!(!root.join("old-desktop-id").exists());
-        let habits = super::super::habits::load_for(&root, &mono.id, mono.legacy_project_hint()).unwrap();
+        let habits =
+            super::super::habits::load_for(&root, &mono.id, mono.legacy_project_hint()).unwrap();
         assert_eq!(habits.len(), 1);
         assert_eq!(habits[0].name, "Morning digest");
     }
@@ -715,7 +712,8 @@ mod tests {
         let recovered = load(&root, "split-mono", Some("/code/split")).unwrap();
         assert_eq!(recovered.memory, "- preserved memory");
         assert!(!old.exists());
-        let habits = super::super::habits::load_for(&root, "split-mono", Some("/code/split")).unwrap();
+        let habits =
+            super::super::habits::load_for(&root, "split-mono", Some("/code/split")).unwrap();
         assert_eq!(habits.len(), 1);
         assert_eq!(habits[0].name, "Legacy habit");
     }

@@ -70,7 +70,10 @@ pub(crate) fn work_follows(source: &[Row], after: usize, end: usize, internal: b
 /// (`#888`) or followed before any other prose by a background tool row (`#1147`).
 pub(crate) fn is_yielded_reply(source: &[Row], at: usize, limit: usize) -> bool {
     let limit = limit.min(source.len());
-    if source.get(at).is_none_or(|row| row.role != RowRole::Assistant) {
+    if source
+        .get(at)
+        .is_none_or(|row| row.role != RowRole::Assistant)
+    {
         return false;
     }
     if source[at].is_yielded() {

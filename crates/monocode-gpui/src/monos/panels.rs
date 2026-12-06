@@ -1643,14 +1643,14 @@ impl Monos {
                     html.into_any_element()
                 } else if document.kind == "visual" {
                     // The same native dither visual the chat shows, on its own page.
-                    let unchanged = self
-                        .surfaces
-                        .docs
-                        .visual_meta
-                        .get(&id)
-                        .is_some_and(|(created, body)| {
-                            *created == document.created_at && body == &document.body
-                        });
+                    let unchanged =
+                        self.surfaces
+                            .docs
+                            .visual_meta
+                            .get(&id)
+                            .is_some_and(|(created, body)| {
+                                *created == document.created_at && body == &document.body
+                            });
                     let visual = if unchanged {
                         self.surfaces.docs.visuals.touch(&id)
                     } else {

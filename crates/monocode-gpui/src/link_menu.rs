@@ -86,9 +86,8 @@ pub(crate) fn session_touched_paths(rows: &[Row]) -> Vec<PathBuf> {
 
 fn decode_file_link(raw: &str) -> (String, Option<(usize, usize)>) {
     let trimmed = raw.trim();
-    let (file, location) = crate::file_editor::split_location(
-        trimmed.strip_prefix("file://").unwrap_or(trimmed),
-    );
+    let (file, location) =
+        crate::file_editor::split_location(trimmed.strip_prefix("file://").unwrap_or(trimmed));
     if !trimmed.starts_with("file://") {
         return (file.to_owned(), location);
     }
@@ -125,6 +124,8 @@ fn clean_absolute(path: &Path) -> PathBuf {
     clean
 }
 
+pub(crate) type ResolvedMonoLink = (PathBuf, PathBuf, Option<(usize, usize)>);
+
 /// Resolves a file link clicked in a Mono chat strictly within `allowed_roots`
 /// (`#1141`), coordinating bare-filename touched-file resolution (`#986`).
 /// Returns `(matched_root, resolved_path, location)` or a user-facing refusal.
@@ -134,7 +135,7 @@ pub(crate) fn resolve_mono_link(
     projects: &[PathBuf],
     allowed_roots: &[PathBuf],
     rows: &[Row],
-) -> Result<(PathBuf, PathBuf, Option<(usize, usize)>), String> {
+) -> Result<ResolvedMonoLink, String> {
     if allowed_roots.is_empty() {
         return Err("This link is outside this Mono’s assigned projects.".into());
     }
@@ -872,8 +873,13 @@ mod tests {
         // Touched file in unauthorized Project B must NOT resolve by bare name or absolute path.
         assert!(resolve_mono_link("secret.rs", &projects, &allowed, &rows).is_err());
         assert!(
-            resolve_mono_link(&forbidden_file.to_string_lossy(), &projects, &allowed, &rows)
-                .is_err()
+            resolve_mono_link(
+                &forbidden_file.to_string_lossy(),
+                &projects,
+                &allowed,
+                &rows
+            )
+            .is_err()
         );
         // Home file, other Mono's SOUL.md, traversal, and symlink escape must all be blocked.
         assert!(

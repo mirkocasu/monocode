@@ -618,7 +618,7 @@ mod tests {
         let cwd = Some(Path::new("/Users/me"));
 
         assert_eq!(
-            resolve_touched_file("NOTES.md", cwd, &[notes.clone()]),
+            resolve_touched_file("NOTES.md", cwd, std::slice::from_ref(&notes)),
             Some(notes.clone())
         );
         assert_eq!(
@@ -626,7 +626,7 @@ mod tests {
             Some(notes.clone())
         );
         assert_eq!(
-            resolve_touched_file("notes/NOTES.md#L10", cwd, &[notes.clone()]),
+            resolve_touched_file("notes/NOTES.md#L10", cwd, std::slice::from_ref(&notes)),
             Some(notes.clone())
         );
         // Duplicate entries for the same file still resolve uniquely.
@@ -641,28 +641,32 @@ mod tests {
         );
         // Partial segment suffix must not match.
         assert_eq!(
-            resolve_touched_file("OTES.md", cwd, &[notes.clone()]),
+            resolve_touched_file("OTES.md", cwd, std::slice::from_ref(&notes)),
             None
         );
         assert_eq!(
-            resolve_touched_file("sales/NOTES.md", cwd, &[notes.clone()]),
+            resolve_touched_file("sales/NOTES.md", cwd, std::slice::from_ref(&notes)),
             None
         );
         // Explicit roots, traversal, and remote cwds are untouched.
         assert_eq!(
-            resolve_touched_file("/Users/me/NOTES.md", cwd, &[notes.clone()]),
+            resolve_touched_file("/Users/me/NOTES.md", cwd, std::slice::from_ref(&notes)),
             None
         );
         assert_eq!(
-            resolve_touched_file("~/NOTES.md", cwd, &[notes.clone()]),
+            resolve_touched_file("~/NOTES.md", cwd, std::slice::from_ref(&notes)),
             None
         );
         assert_eq!(
-            resolve_touched_file("file:///Users/me/NOTES.md", cwd, &[notes.clone()]),
+            resolve_touched_file(
+                "file:///Users/me/NOTES.md",
+                cwd,
+                std::slice::from_ref(&notes)
+            ),
             None
         );
         assert_eq!(
-            resolve_touched_file("../NOTES.md", cwd, &[notes.clone()]),
+            resolve_touched_file("../NOTES.md", cwd, std::slice::from_ref(&notes)),
             None
         );
         assert_eq!(
@@ -672,7 +676,11 @@ mod tests {
         // Windows paths compare ASCII case-insensitively.
         let win = PathBuf::from("C:/Users/me/agents/sales/notes/NOTES.md");
         assert_eq!(
-            resolve_touched_file("notes.md", Some(Path::new("C:/Users/me")), &[win.clone()]),
+            resolve_touched_file(
+                "notes.md",
+                Some(Path::new("C:/Users/me")),
+                std::slice::from_ref(&win)
+            ),
             Some(win)
         );
     }
@@ -714,7 +722,12 @@ mod tests {
             "must never search or return files from an unassigned project"
         );
         assert_eq!(
-            locate_link_within(Path::new("../project-b/forbidden.rs"), &bases, &hints, &allowed),
+            locate_link_within(
+                Path::new("../project-b/forbidden.rs"),
+                &bases,
+                &hints,
+                &allowed
+            ),
             None
         );
     }

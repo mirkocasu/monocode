@@ -230,11 +230,7 @@ impl<K: CacheKey> RenderCache<K> {
         };
         self.begin_frame_with_links(&links, search);
     }
-    pub fn begin_frame_with_links(
-        &mut self,
-        links: &FileLinks,
-        search: &Option<(usize, String)>,
-    ) {
+    pub fn begin_frame_with_links(&mut self, links: &FileLinks, search: &Option<(usize, String)>) {
         let same_search = match (&self.search, search) {
             (Some(old), Some((at, query))) => old.at == *at && old.query == *query,
             (None, None) => true,

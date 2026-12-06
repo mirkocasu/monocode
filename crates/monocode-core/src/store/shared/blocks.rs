@@ -908,7 +908,8 @@ mod agent_tests {
     }
     #[test]
     fn yielded_assistant_flag_round_trips_without_touching_monocode_action() {
-        let desktop = json!({"id":"ans","role":"assistant","text":"Here is the order.","yielded":true});
+        let desktop =
+            json!({"id":"ans","role":"assistant","text":"Here is the order.","yielded":true});
         let rows = project(std::slice::from_ref(&desktop)).unwrap();
         assert_eq!(rows.len(), 1);
         assert!(rows[0].is_yielded());

@@ -198,11 +198,7 @@ pub fn valid_instructions(instructions: &str) -> Result<&str, String> {
 pub fn load(root: &Path, id: &str) -> Result<Vec<Habit>, String> {
     load_for(root, id, None)
 }
-pub fn load_for(
-    root: &Path,
-    id: &str,
-    legacy_project: Option<&str>,
-) -> Result<Vec<Habit>, String> {
+pub fn load_for(root: &Path, id: &str, legacy_project: Option<&str>) -> Result<Vec<Habit>, String> {
     let file = files::read_existing(root, id, legacy_project, "habits.json")?;
     Ok(parse(file.text.as_deref())?.habits)
 }
