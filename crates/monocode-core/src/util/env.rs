@@ -371,13 +371,88 @@ fn apply_login_shell_vars(
     }
 }
 
-fn which_in_path(path: &str, name: &str) -> Option<PathBuf> {
+pub(crate) fn which_in_path(path: &str, name: &str) -> Option<PathBuf> {
     std::env::split_paths(std::ffi::OsStr::new(path)).find_map(|dir| {
         if dir.as_os_str().is_empty() {
             return None;
         }
         existing_binary(dir.join(name))
     })
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) const TASKPOLICY: &str = "/usr/sbin/taskpolicy";
+
+/// Resolves a bare program against the command's `PATH` and wraps it in `nice`
+/// (plus `taskpolicy -d throttle` on macOS) so Rust std uses `posix_spawn`
+/// instead of falling back to `fork()` because of a bare program name with a
+/// custom `PATH` or a `pre_exec` scheduling hook.
+#[cfg(unix)]
+pub(crate) fn wrap_background_command(command: Command) -> Command {
+    use std::ffi::OsStr;
+
+    let program = command.get_program().to_os_string();
+    let mut path_override: Option<Option<OsString>> = None;
+    for (key, value) in command.get_envs() {
+        if key == OsStr::new("PATH") {
+            path_override = Some(value.map(OsStr::to_os_string));
+        }
+    }
+    let effective_path = match path_override {
+        Some(Some(path)) => path.to_string_lossy().into_owned(),
+        Some(None) => String::new(),
+        None => std::env::var("PATH").unwrap_or_default(),
+    };
+
+    let program_path = Path::new(&program);
+    let resolved = if program_path.is_absolute() {
+        is_executable_file(program_path).then(|| program_path.to_path_buf())
+    } else if program.to_string_lossy().contains('/') {
+        let candidate = match command.get_current_dir() {
+            Some(dir) => dir.join(program_path),
+            None => program_path.to_path_buf(),
+        };
+        is_executable_file(&candidate).then(|| program_path.to_path_buf())
+    } else {
+        program
+            .to_str()
+            .and_then(|name| which_in_path(&effective_path, name))
+    };
+
+    let Some(resolved) = resolved else {
+        return command;
+    };
+
+    let nice = which_in_path(&effective_path, "nice")
+        .or_else(|| which_in_path(&cached_gui_search_path(), "nice"));
+    let mut wrapped = match nice {
+        Some(nice) => {
+            let mut cmd = Command::new(nice);
+            cmd.args(["-n", "10"]);
+            #[cfg(target_os = "macos")]
+            if Path::new(TASKPOLICY).is_file() {
+                cmd.args([TASKPOLICY, "-d", "throttle"]);
+            }
+            cmd.arg(&resolved);
+            cmd
+        }
+        None => Command::new(&resolved),
+    };
+    wrapped.args(command.get_args());
+    if let Some(dir) = command.get_current_dir() {
+        wrapped.current_dir(dir);
+    }
+    for (key, value) in command.get_envs() {
+        match value {
+            Some(value) => {
+                wrapped.env(key, value);
+            }
+            None => {
+                wrapped.env_remove(key);
+            }
+        }
+    }
+    wrapped
 }
 
 fn existing_binary(path: PathBuf) -> Option<PathBuf> {
@@ -854,5 +929,45 @@ mod tests {
         assert!(!applied.contains_key("PWD"));
         assert!(!applied.contains_key("SHLVL"));
         assert!(!applied.contains_key("MONOCODE_HARNESS_PARENT"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wrap_background_command_uses_full_paths_and_nice_wrapper() {
+        use std::ffi::OsStr;
+        let path = cached_gui_search_path();
+        let git = which_in_path(&path, "git").expect("git on PATH");
+        let mut raw = Command::new("git");
+        raw.env("PATH", &path).args(["--version"]);
+        let wrapped = wrap_background_command(raw);
+        let program = Path::new(wrapped.get_program());
+        assert!(program.is_absolute(), "{program:?}");
+        assert!(program.ends_with("nice"), "{program:?}");
+        let args: Vec<&OsStr> = wrapped.get_args().collect();
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            args,
+            ["-n", "10", TASKPOLICY, "-d", "throttle"]
+                .map(OsStr::new)
+                .into_iter()
+                .chain([git.as_os_str(), OsStr::new("--version")])
+                .collect::<Vec<_>>()
+        );
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(
+            args,
+            [
+                OsStr::new("-n"),
+                OsStr::new("10"),
+                git.as_os_str(),
+                OsStr::new("--version")
+            ]
+        );
+
+        let missing = Command::new("monocode-definitely-missing-binary-1030");
+        assert_eq!(
+            wrap_background_command(missing).get_program(),
+            "monocode-definitely-missing-binary-1030"
+        );
     }
 }
