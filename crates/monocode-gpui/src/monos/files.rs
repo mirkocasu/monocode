@@ -353,7 +353,8 @@ impl Monos {
             .get(id)
             .map(|m| m.documents.iter().map(|d| d.id.clone()).collect::<Vec<_>>());
         for document in documents.into_iter().flatten() {
-            self.forget_document(&document);
+            self.surfaces.docs.work.documents.remove(&document);
+            self.forget_document_readers(&document);
         }
         self.roster.inflight.remove(id);
         self.stop_changes_for_mono(id, cx);
@@ -378,6 +379,7 @@ impl Monos {
                 .details
                 .update(cx, |details, cx| details.reset(cx));
             self.roster.active = None;
+            self.forget_readers();
         }
         let store = self.store.clone();
         let mono = id.to_owned();

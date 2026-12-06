@@ -1078,7 +1078,17 @@ impl TranscriptView {
         // A document reads from its top. Chat's tail-follow would open it
         // scrolled to the end and keep it pinned there on every rebuild.
         view.list.set_follow_mode(FollowMode::Normal);
-        view.patch(
+        view.set_document_text(text, cx);
+        view.list.scroll_to(ListOffset {
+            item_ix: 0,
+            offset_in_item: px(0.),
+        });
+        view
+    }
+    /// Replace a document's text in place, keeping its scroll position, focus
+    /// and any selection whose rendered text is unchanged.
+    pub(crate) fn set_document_text(&mut self, text: String, cx: &mut Context<Self>) {
+        self.patch(
             0,
             vec![Row {
                 role: RowRole::Assistant,
@@ -1089,11 +1099,6 @@ impl TranscriptView {
             }],
             cx,
         );
-        view.list.scroll_to(ListOffset {
-            item_ix: 0,
-            offset_in_item: px(0.),
-        });
-        view
     }
     pub(crate) fn file_link_base(&self) -> Option<&str> {
         self.file_link_base.as_deref()
@@ -3292,6 +3297,23 @@ impl TranscriptView {
         cx.notify();
     }
     fn rebuild_rows(&mut self, start: usize, cx: &mut Context<Self>) {
+        // A selection is row keys and byte offsets. Rebuilt rows can put
+        // different text at those coordinates (an edited body, or a stream
+        // whose next delta reparses the paragraph), so keep the selection,
+        // and its open menu, only while it still reads the same text.
+        let selected = self
+            .selection
+            .has_range()
+            .then(|| self.selected_text())
+            .flatten();
+        self.rebuild_rows_unchecked(start, cx);
+        if let Some(selected) = selected
+            && self.selected_text().as_deref() != Some(selected.as_str())
+        {
+            self.selection.clear();
+        }
+    }
+    fn rebuild_rows_unchecked(&mut self, start: usize, cx: &mut Context<Self>) {
         #[cfg(test)]
         {
             self.rebuild_passes += 1;
@@ -4868,6 +4890,7 @@ impl TranscriptView {
             return div().into_any_element();
         };
         let is_mono = self.mode.is_mono();
+        let is_document = self.mode.is_document_like();
         let fold_work = self.fold_work;
         let chat_layout = self.mode.is_chat_layout();
         let user = message.role == RowRole::User;
@@ -5322,7 +5345,10 @@ impl TranscriptView {
                             markdown::Tone::Normal
                         },
                         self.indexed.reveals.get(&message_start).map(|r| &r.fades),
-                        if reasoning {
+                        // Chat keeps thinking out of selections; a document
+                        // (the activity view) is all reading, so its
+                        // reasoning selects like its code blocks do.
+                        if reasoning && !is_document {
                             None
                         } else {
                             self.text_selection(row.key, message_start, !user && !error, cx)
@@ -5346,6 +5372,10 @@ impl TranscriptView {
                 .when(is_mono, |d| {
                     let key = row.key;
                     d.debug_selector(move || format!("mono-prose-{key}"))
+                })
+                .when(is_document, |d| {
+                    let key = row.key;
+                    d.debug_selector(move || format!("document-prose-{key}"))
                 })
                 .into_any_element()
             }

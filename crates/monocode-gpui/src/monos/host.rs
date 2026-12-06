@@ -183,7 +183,9 @@ impl Monos {
                                     None => m.documents.push(document.clone()),
                                 }
                             }
-                            this.forget_document(&id);
+                            // Reload the written body if open; the reader only
+                            // rebuilds when its body or creation time changed.
+                            this.surfaces.docs.work.documents.remove(&id);
                             if this.roster.active.as_deref() == Some(mono_id.as_str())
                                 && this.surfaces.overview.route == Some(Route::Document(id.clone()))
                             {

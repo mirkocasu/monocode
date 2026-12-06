@@ -19,10 +19,23 @@ use std::{
     time::Instant,
 };
 
-/// The step list of the Activity tab: its Mono and turn offset, a fingerprint
-/// of the rows it shows, and the view drawing them.
+/// How many readers of each kind stay cached; only one is on screen at a time.
+pub(super) const MAX_READERS: usize = 8;
+
+/// An open reader with the document incarnation and body it was built from.
+pub(super) struct Reader<T> {
+    pub(super) created_at: u64,
+    pub(super) body: String,
+    pub(super) view: Entity<T>,
+}
+
+pub(super) type Readers<T> = HashMap<String, Reader<T>>;
+
+/// The step list of the Activity tab: its Mono, chat entity, turn offset, a
+/// fingerprint of the rows it shows, and the view drawing them.
 pub(super) struct Activity {
     pub(super) mono: String,
+    pub(super) chat: EntityId,
     pub(super) turn: isize,
     pub(super) key: u64,
     pub(super) view: Entity<crate::transcript::TranscriptView>,
@@ -92,10 +105,15 @@ impl EditorState {
 /// Document view caches (markdown, legacy HTML and native visuals) and work metadata cache.
 pub(super) struct DocumentsState {
     pub(super) work: work::Cache,
-    pub(super) markdown: HashMap<String, Entity<crate::transcript::TranscriptView>>,
-    pub(super) html: HashMap<String, Entity<Html>>,
+    /// Open readers, each with the body it was built from. A reader is only
+    /// rebuilt when its own body or creation time changes, so background
+    /// refreshes of a Mono's work keep its selection, scroll position and focus.
+    pub(super) markdown: Readers<crate::transcript::TranscriptView>,
+    pub(super) html: Readers<Html>,
     /// Native visuals the Mono published in its chat, opened as documents.
     pub(super) visuals: crate::visuals::pool::VisualPool<String>,
+    /// Incarnation (`created_at`, `body`) for cached visual documents.
+    pub(super) visual_meta: HashMap<String, (u64, String)>,
 }
 
 /// Popovers, context menus, background dialog and anchor slots.
@@ -183,6 +201,7 @@ impl State {
                 markdown: HashMap::new(),
                 html: HashMap::new(),
                 visuals: crate::visuals::pool::VisualPool::new(crate::visuals::pool::RETAINED),
+                visual_meta: HashMap::new(),
             },
             overlays: OverlaysState {
                 notice_region,

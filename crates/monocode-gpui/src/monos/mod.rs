@@ -341,8 +341,8 @@ impl Monos {
         }
     }
     pub(crate) fn hide_html(&self, cx: &App) {
-        for view in self.surfaces.docs.html.values() {
-            view.read(cx).hide();
+        for reader in self.surfaces.docs.html.values() {
+            reader.view.read(cx).hide();
         }
     }
     pub(crate) fn sidebar_preferences(
@@ -1158,8 +1158,9 @@ impl Monos {
                 .editor
                 .retain_fields(|k| matches!(k, Field::File(_)));
             self.surfaces.editor.files = None;
-            self.surfaces.overview.activity = None;
             self.surfaces.overview.activity_turn = None;
+            // Readers belong to the Mono they were opened in.
+            self.forget_readers();
             self.surfaces.editor.memory_adding = false;
             self.surfaces.editor.memory_edit = None;
             self.surfaces.editor.section = None;
