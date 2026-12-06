@@ -23,6 +23,8 @@ pub(super) struct State {
     /// Streaming tool id and its partial input JSON, by content block index.
     pub tools: HashMap<u64, (String, PartialObject)>,
     pub blocks: super::shown::Blocks,
+    /// A `system/api_retry` status is currently showing for the active request.
+    pub api_retrying: bool,
 }
 
 /// A JSON object that arrives in pieces. It notices where the object closes
@@ -154,6 +156,11 @@ impl Protocol {
         if v["type"] != "system" {
             return;
         }
+        if let Some(status) = api_retry_status_text(v) {
+            self.claude.api_retrying = true;
+            events.push(Event::Status(status));
+            return;
+        }
         if v["subtype"] == "init" {
             self.follow_up_ready = true;
             if v["parent_tool_use_id"].is_null() {
@@ -209,7 +216,20 @@ impl Protocol {
         if let Some(model) = v["model"].as_str().filter(|_| v["type"] == "system") {
             events.push(Event::Model(model.into()));
         }
-        match v["type"].as_str().unwrap_or("") {
+        let frame_type = v["type"].as_str().unwrap_or("");
+        // Any output or terminal frame means the retried request moved on.
+        if self.claude.api_retrying
+            && !matches!(
+                frame_type,
+                "system" | "rate_limit_event" | "control_response"
+            )
+        {
+            self.claude.api_retrying = false;
+            if frame_type != "result" {
+                events.push(Event::Status("Working…".into()));
+            }
+        }
+        match frame_type {
             "rate_limit_event" if v["parent_tool_use_id"].is_null() => {
                 self.claude.usage_limit =
                     crate::usage::Limit::from_claude_info(&v["rate_limit_info"]);
@@ -515,6 +535,43 @@ impl Protocol {
             _ => {}
         }
         Ok(events)
+    }
+}
+
+/// Claude Code retries a failed API request itself (dropped connection, rate
+/// limit, overload) and reports each attempt as `system/api_retry`. Without a
+/// live status for it, minutes of backoff read as a hung turn.
+fn api_retry_status_text(v: &Value) -> Option<String> {
+    if v["type"] != "system" || v["subtype"] != "api_retry" {
+        return None;
+    }
+    let attempt = v["attempt"].as_u64()?;
+    let max = v["max_retries"].as_u64()?;
+    let reason = api_retry_reason(v);
+    let delay = v["retry_delay_ms"]
+        .as_u64()
+        .filter(|ms| *ms > 0)
+        .map(crate::time::elapsed);
+    Some(match delay {
+        Some(delay) => format!("{reason} · retrying ({attempt}/{max}) in {delay}…"),
+        None => format!("{reason} · retrying ({attempt}/{max})…"),
+    })
+}
+
+fn api_retry_reason(v: &Value) -> String {
+    let status = v["error_status"].as_u64();
+    if v["no_response"].as_bool() == Some(true) {
+        return "No response from the API".into();
+    }
+    if v["error"] == "overloaded" || status == Some(529) {
+        return "API overloaded".into();
+    }
+    if v["error"] == "rate_limit" || status == Some(429) {
+        return "Rate limited".into();
+    }
+    match status {
+        None => "Connection error".into(),
+        Some(code) => format!("API error {code}"),
     }
 }
 
@@ -935,5 +992,155 @@ mod tests {
             _ => None,
         });
         assert_eq!(metrics.unwrap().api_duration_ms, None);
+    }
+
+    #[test]
+    fn api_retry_status_text_names_reason_attempt_and_optional_delay() {
+        let retry = |extra: Value| {
+            let mut frame = json!({
+                "type": "system",
+                "subtype": "api_retry",
+                "attempt": 7,
+                "max_retries": 10
+            });
+            if let Some(map) = extra.as_object() {
+                for (k, v) in map {
+                    frame[k] = v.clone();
+                }
+            }
+            api_retry_status_text(&frame)
+        };
+        assert_eq!(
+            retry(json!({"error_status": null})).as_deref(),
+            Some("Connection error · retrying (7/10)…")
+        );
+        assert_eq!(
+            retry(json!({"error": "overloaded", "error_status": 529})).as_deref(),
+            Some("API overloaded · retrying (7/10)…")
+        );
+        assert_eq!(
+            retry(json!({"error_status": 429})).as_deref(),
+            Some("Rate limited · retrying (7/10)…")
+        );
+        assert_eq!(
+            retry(json!({"no_response": true})).as_deref(),
+            Some("No response from the API · retrying (7/10)…")
+        );
+        assert_eq!(
+            retry(json!({"error_status": 500})).as_deref(),
+            Some("API error 500 · retrying (7/10)…")
+        );
+        assert_eq!(
+            retry(json!({"error_status": 529, "retry_delay_ms": 4_000})).as_deref(),
+            Some("API overloaded · retrying (7/10) in 4s…")
+        );
+        assert_eq!(
+            api_retry_status_text(&json!({"type": "system", "subtype": "status", "attempt": 1})),
+            None
+        );
+        assert_eq!(
+            api_retry_status_text(&json!({"type": "system", "subtype": "api_retry", "attempt": 1})),
+            None
+        );
+    }
+
+    #[test]
+    fn api_retry_emits_live_status_and_clears_once_output_resumes() {
+        let mut claude = claude_protocol();
+        let mut collected = Vec::new();
+        for attempt in [1, 2] {
+            collected.extend(
+                claude
+                    .frame(
+                        json!({
+                            "type": "system",
+                            "subtype": "api_retry",
+                            "session_id": "sess_1",
+                            "attempt": attempt,
+                            "max_retries": 10,
+                            "error_status": null
+                        }),
+                        &mut Vec::new(),
+                    )
+                    .unwrap(),
+            );
+        }
+        // Rate limit telemetry while retrying must not clear the retry status.
+        collected.extend(
+            claude
+                .frame(
+                    json!({
+                        "type": "rate_limit_event",
+                        "rate_limit_info": {"status": "allowed"}
+                    }),
+                    &mut Vec::new(),
+                )
+                .unwrap(),
+        );
+        assert!(claude.claude.api_retrying);
+        // First assistant output clears the retry status exactly once.
+        collected.extend(
+            claude
+                .frame(
+                    json!({
+                        "type": "assistant",
+                        "session_id": "sess_1",
+                        "message": {"content": [{"type": "text", "text": "Back online."}]}
+                    }),
+                    &mut Vec::new(),
+                )
+                .unwrap(),
+        );
+        assert!(!claude.claude.api_retrying);
+        // Subsequent output does not emit another clear status.
+        collected.extend(
+            claude
+                .frame(
+                    json!({
+                        "type": "assistant",
+                        "session_id": "sess_1",
+                        "message": {"content": [{"type": "text", "text": " Still going."}]}
+                    }),
+                    &mut Vec::new(),
+                )
+                .unwrap(),
+        );
+        let statuses: Vec<&str> = collected
+            .iter()
+            .filter_map(|event| match event {
+                Event::Status(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            statuses,
+            vec![
+                "Connection error · retrying (1/10)…",
+                "Connection error · retrying (2/10)…",
+                "Working…",
+            ]
+        );
+
+        // Ending a turn directly from retrying clears api_retrying cleanly.
+        claude
+            .frame(
+                json!({
+                    "type": "system",
+                    "subtype": "api_retry",
+                    "attempt": 1,
+                    "max_retries": 3,
+                    "error_status": 529
+                }),
+                &mut Vec::new(),
+            )
+            .unwrap();
+        assert!(claude.claude.api_retrying);
+        claude
+            .frame(
+                json!({"type": "result", "subtype": "success", "result": "Done"}),
+                &mut Vec::new(),
+            )
+            .unwrap();
+        assert!(!claude.claude.api_retrying);
     }
 }

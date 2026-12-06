@@ -631,7 +631,10 @@ impl Workspace {
     pub fn set_right_panel_width(&mut self, width: f32) {
         if width.is_finite() {
             self.right_panel_width = width
-                .clamp(crate::right_panel::WIDTH_MIN, crate::right_panel::WIDTH_MAX)
+                .clamp(
+                    crate::right_panel::WIDTH_MIN,
+                    crate::right_panel::WIDTH_CEILING,
+                )
                 .round();
         }
     }
@@ -872,7 +875,10 @@ impl Workspace {
             .clamp(SIDEBAR_WIDTH_MIN, SIDEBAR_WIDTH_MAX);
         self.right_panel_width = self
             .right_panel_width
-            .clamp(crate::right_panel::WIDTH_MIN, crate::right_panel::WIDTH_MAX)
+            .clamp(
+                crate::right_panel::WIDTH_MIN,
+                crate::right_panel::WIDTH_CEILING,
+            )
             .round();
         self.right_panel_tabs = crate::right_panel::RightTab::normalize(&self.right_panel_tabs);
     }

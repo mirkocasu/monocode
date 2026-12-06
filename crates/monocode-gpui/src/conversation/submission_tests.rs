@@ -448,6 +448,7 @@ fn question() -> monocode_core::agent::Question {
                 id: "a".into(),
                 label: "First".into(),
                 description: String::new(),
+                preview: None,
             }],
         }],
     }

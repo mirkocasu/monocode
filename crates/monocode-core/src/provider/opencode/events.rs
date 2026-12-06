@@ -946,6 +946,7 @@ fn question(ui: &str, raw: &Value, form: bool) -> Question {
                         id: label.into(),
                         label: label.into(),
                         description: option["description"].as_str().unwrap_or("").into(),
+                        preview: QuestionOption::normalize_preview(option["preview"].as_str()),
                     })
                 })
                 .collect();
@@ -955,6 +956,7 @@ fn question(ui: &str, raw: &Value, form: bool) -> Question {
                         id: value.into(),
                         label: value.into(),
                         description: String::new(),
+                        preview: None,
                     })
                     .to_vec();
             }

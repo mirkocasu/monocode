@@ -297,10 +297,29 @@ impl QuestionCard {
         cx.notify();
     }
 
+    /// Preview text for the highlighted (or selected / initial) option.
+    fn preview(&self, ix: usize) -> Option<&str> {
+        let item = self.request.items.get(ix)?;
+        if ix == self.step
+            && let Some(highlighted) = self.highlighted
+        {
+            return item
+                .options
+                .get(highlighted)
+                .and_then(|option| option.preview.as_deref());
+        }
+        item.options
+            .iter()
+            .find(|option| self.selected[ix].contains(&option.label) && option.preview.is_some())
+            .or_else(|| item.options.first())
+            .and_then(|option| option.preview.as_deref())
+    }
+
     /// Question `ix` as a page; the outgoing page keeps painting without listeners.
     fn page(&self, ix: usize, live: bool, cx: &mut Context<Self>) -> AnyElement {
         let item = &self.request.items[ix];
         let multiple = item.multiple;
+        let preview = self.preview(ix).map(str::to_owned);
         let options = item.options.iter().enumerate().map(|(oi, option)| {
             let label = option.label.clone();
             let selected = self.selected[ix].contains(&label);
@@ -372,7 +391,13 @@ impl QuestionCard {
                             )
                         })
                         .when(live, |d| {
-                            d.on_click(cx.listener(move |this, _, _, cx| this.choose(ix, oi, cx)))
+                            d.on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                                if *hovered && this.step == ix && this.highlighted != Some(oi) {
+                                    this.highlighted = Some(oi);
+                                    cx.notify();
+                                }
+                            }))
+                            .on_click(cx.listener(move |this, _, _, cx| this.choose(ix, oi, cx)))
                         }),
                 )
         });
@@ -408,6 +433,28 @@ impl QuestionCard {
                         )
                     }),
             )
+            .when_some(preview, |d, preview| {
+                d.child(
+                    div()
+                        .id(("question-preview", ix))
+                        .debug_selector(move || format!("question-preview-{ix}"))
+                        .mx(px(14.))
+                        .mb(px(8.))
+                        .max_h(px(192.))
+                        .overflow_y_scroll()
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(content(0.1))
+                        .bg(content(0.04))
+                        .px(px(10.))
+                        .py(px(8.))
+                        .font_family(crate::fonts::mono())
+                        .text_size(px(11.5))
+                        .line_height(px(16.))
+                        .text_color(content(0.78))
+                        .child(preview),
+                )
+            })
             .when(!item.options.is_empty(), |d| {
                 d.child(
                     div()
@@ -840,6 +887,13 @@ mod tests {
             id: label.to_lowercase(),
             label: label.into(),
             description: String::new(),
+            preview: None,
+        }
+    }
+    fn option_with_preview(label: &str, preview: &str) -> QuestionOption {
+        QuestionOption {
+            preview: Some(preview.into()),
+            ..option(label)
         }
     }
     fn card(cx: &mut TestAppContext) -> (gpui::WindowHandle<QuestionCard>, Replies, Subscription) {
@@ -942,5 +996,82 @@ mod tests {
         click(visual, "question-skip");
         click(visual, "question-skip");
         assert_eq!(*replies.borrow(), vec![None]);
+    }
+    #[gpui::test]
+    fn option_preview_follows_highlighted_option_and_hides_when_absent(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let request = Question {
+            id: "r-preview".into(),
+            title: "Layout".into(),
+            auto_resolve_at: None,
+            items: vec![QuestionItem {
+                id: "layout".into(),
+                prompt: "Which layout?".into(),
+                multiple: false,
+                allow_custom: false,
+                options: vec![
+                    option_with_preview("Grid", "[ ][ ]"),
+                    option_with_preview("List", "[    ]"),
+                    option("None"),
+                ],
+            }],
+        };
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|cx| QuestionCard::new(request, cx))
+            })
+            .unwrap()
+        });
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        visual.refresh().unwrap();
+
+        // Initially shows the first option's preview.
+        window
+            .update(visual, |card, window, cx| {
+                window.focus(&card.focus, cx);
+                assert_eq!(card.preview(0), Some("[ ][ ]"));
+            })
+            .unwrap();
+        assert!(visual.debug_bounds("question-preview-0").is_some());
+
+        // ArrowDown highlights Grid (0), then List (1), then None (2).
+        visual.simulate_keystrokes("down");
+        visual.refresh().unwrap();
+        window
+            .update(visual, |card, _, _| {
+                assert_eq!(card.highlighted, Some(0));
+                assert_eq!(card.preview(0), Some("[ ][ ]"));
+            })
+            .unwrap();
+
+        visual.simulate_keystrokes("down");
+        visual.refresh().unwrap();
+        window
+            .update(visual, |card, _, _| {
+                assert_eq!(card.highlighted, Some(1));
+                assert_eq!(card.preview(0), Some("[    ]"));
+            })
+            .unwrap();
+        assert!(visual.debug_bounds("question-preview-0").is_some());
+
+        visual.simulate_keystrokes("down");
+        visual.refresh().unwrap();
+        window
+            .update(visual, |card, _, _| {
+                assert_eq!(card.highlighted, Some(2));
+                assert_eq!(card.preview(0), None);
+            })
+            .unwrap();
+        assert!(visual.debug_bounds("question-preview-0").is_none());
+    }
+    #[gpui::test]
+    fn renders_no_preview_when_no_option_has_one(cx: &mut TestAppContext) {
+        let (window, _replies, _events) = card(cx);
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        visual.refresh().unwrap();
+        window
+            .update(visual, |card, _, _| assert_eq!(card.preview(0), None))
+            .unwrap();
+        assert!(visual.debug_bounds("question-preview-0").is_none());
     }
 }

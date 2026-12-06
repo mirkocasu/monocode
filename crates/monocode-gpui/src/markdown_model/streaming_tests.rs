@@ -26,6 +26,9 @@ fn appends_and_display_repairs_match_full_parses_at_every_character() {
         "# Title\nIntro `code` line\n## Next\nmore `x` and <b here\n\n<span",
         "- a\n- b `c`\n- d **e\n\n[r]: /u\n\n[r] *x",
         "> q `a`\n> **b\n\nend [l](http://x",
+        "see https://a.com/a_b?x=1&y=2, www.a.com and me@a.com.\n\nnext",
+        "see https://github.com/x/y/blob/main/__init__.py and **bold https://a.com/x**y** end",
+        "*a https://x.com/*b* c* me@a.__b__.com https://a.com/_x and more_\n\n|h|\n|-|\n|https://a.com/x&amp;|y|",
     ];
     for source in samples {
         let mut parser = MarkdownParser::default();

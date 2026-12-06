@@ -15,10 +15,12 @@ use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 mod code;
 mod command;
 mod context_menu;
+mod history;
 mod mention;
 mod spelling;
 use crate::file_editor::analysis::Edit;
 pub(crate) use command::{Command, CommandRemoved};
+use history::EditKind;
 use mention::{DisplayLayout, MentionIcon};
 
 const MAX_BYTES: usize = 64 * 1024;
@@ -129,8 +131,6 @@ pub fn bind(cx: &mut App) {
         "ctrl"
     };
     cx.bind_keys([
-        KeyBinding::new(&format!("{modifier}-z"), Undo, Some("CodeEditor")),
-        KeyBinding::new(&format!("{modifier}-shift-z"), Redo, Some("CodeEditor")),
         KeyBinding::new("ctrl-space", Complete, Some("CodeEditor")),
         KeyBinding::new("cmd-alt-[", FoldCode, Some("CodeEditor")),
         KeyBinding::new("cmd-alt-]", UnfoldCode, Some("CodeEditor")),
@@ -143,6 +143,8 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("shift-tab", Outdent, Some("CodeEditor")),
     ]);
     cx.bind_keys([
+        KeyBinding::new(&format!("{modifier}-z"), Undo, Some("Composer")),
+        KeyBinding::new(&format!("{modifier}-shift-z"), Redo, Some("Composer")),
         KeyBinding::new(&format!("{modifier}-a"), SelectAll, Some("Composer")),
         KeyBinding::new(&format!("{modifier}-c"), Copy, Some("Composer")),
         KeyBinding::new(&format!("{modifier}-v"), Paste, Some("Composer")),
@@ -198,6 +200,7 @@ pub fn bind(cx: &mut App) {
         ]);
     } else {
         cx.bind_keys([
+            KeyBinding::new("ctrl-y", Redo, Some("Composer")),
             KeyBinding::new("ctrl-home", DocumentStart, Some("Composer")),
             KeyBinding::new("ctrl-end", DocumentEnd, Some("Composer")),
             KeyBinding::new("ctrl-shift-home", SelectDocumentStart, Some("Composer")),
@@ -242,6 +245,10 @@ pub fn bind(cx: &mut App) {
 pub struct Input {
     context_menu: Option<context_menu::EditingMenu>,
     code: Option<code::Code>,
+    history: history::History,
+    /// Set by editing actions so `edit()` knows how to group the step and what
+    /// caret undo should put back instead of any temporary selection.
+    edit_kind: Option<(EditKind, Option<usize>)>,
     focus: FocusHandle,
     height: f32,
     single_line: bool,
@@ -293,11 +300,16 @@ impl Input {
     /// Keep authentication text out of drawing, accessibility and clipboard.
     pub(crate) fn set_secret(&mut self, secret: bool) {
         self.secret = secret;
+        if secret {
+            self.history.clear();
+        }
     }
     pub fn new(cx: &mut Context<Self>) -> Self {
         Self {
             context_menu: None,
             code: None,
+            history: Default::default(),
+            edit_kind: None,
             focus: cx.focus_handle(),
             height: MIN_HEIGHT,
             single_line: false,
@@ -482,6 +494,7 @@ impl Input {
         self.reveal_code();
         self.selection = range;
         self.reversed = false;
+        self.history.break_run();
         cx.notify();
     }
     pub fn take(&mut self, cx: &mut Context<Self>) -> Option<String> {
@@ -489,7 +502,8 @@ impl Input {
             return None;
         }
         let text = self.content.to_string();
-        self.replace_all("".into());
+        self.history.clear();
+        self.swap_content("".into());
         self.selection = 0..0;
         self.scroll_x = px(0.);
         self.scroll_y = px(0.);
@@ -508,7 +522,10 @@ impl Input {
         }
         yields
     }
+    /// Load text the person did not type, such as another item's value.
+    /// Undo starts over; use [`Self::replace_all`] to keep it.
     pub(crate) fn set_text(&mut self, text: String, cx: &mut Context<Self>) {
+        self.history.clear();
         self.load_text(text);
         cx.emit(Changed);
         cx.notify();
@@ -516,13 +533,14 @@ impl Input {
     /// Sets the text without emitting [`Changed`], for a value that comes
     /// from the model the field edits rather than from the user.
     pub(crate) fn set_text_silently(&mut self, text: String, cx: &mut Context<Self>) {
+        self.history.clear();
         self.load_text(text);
         cx.notify();
     }
     fn load_text(&mut self, text: String) {
         self.manual_scroll = false;
         self.reveal_pending = self.reveal_in_parent;
-        self.replace_all(text.into());
+        self.swap_content(text.into());
         self.selection = self.content.len()..self.content.len();
         self.scroll_x = px(0.);
         self.scroll_y = px(0.);
@@ -648,9 +666,18 @@ impl Input {
         let offset = self.clip_offset(offset);
         self.selection = offset..offset;
         self.reversed = false;
+        // Typing after a move is a new step, even back at the same offset.
+        self.history.break_run();
         cx.notify();
     }
     fn select_to(&mut self, offset: usize, cx: &mut Context<Self>) {
+        // Typing after the selection moves is a new step, as after a caret move.
+        self.history.break_run();
+        self.extend_selection_to(offset, cx);
+    }
+    /// Backspace, Delete and bulk-delete actions select what they remove. That
+    /// temporary selection is part of the edit, not a user selection move.
+    fn extend_selection_to(&mut self, offset: usize, cx: &mut Context<Self>) {
         self.manual_scroll = false;
         self.reveal_pending = self.reveal_in_parent;
         self.reveal_code();
@@ -919,25 +946,29 @@ impl Input {
     }
     fn delete_word_left(&mut self, _: &DeleteWordLeft, w: &mut Window, cx: &mut Context<Self>) {
         if self.selection.is_empty() {
-            self.select_to(self.previous_word(), cx);
+            self.edit_kind = Some((EditKind::Other, Some(self.cursor())));
+            self.extend_selection_to(self.previous_word(), cx);
         }
         self.replace_text_in_range(None, "", w, cx);
     }
     fn delete_word_right(&mut self, _: &DeleteWordRight, w: &mut Window, cx: &mut Context<Self>) {
         if self.selection.is_empty() {
-            self.select_to(self.next_word(), cx);
+            self.edit_kind = Some((EditKind::Other, Some(self.cursor())));
+            self.extend_selection_to(self.next_word(), cx);
         }
         self.replace_text_in_range(None, "", w, cx);
     }
     fn delete_to_home(&mut self, _: &DeleteToHome, w: &mut Window, cx: &mut Context<Self>) {
         if self.selection.is_empty() {
-            self.select_to(self.line_edge(false), cx);
+            self.edit_kind = Some((EditKind::Other, Some(self.cursor())));
+            self.extend_selection_to(self.line_edge(false), cx);
         }
         self.replace_text_in_range(None, "", w, cx);
     }
     fn delete_to_end(&mut self, _: &DeleteToEnd, w: &mut Window, cx: &mut Context<Self>) {
         if self.selection.is_empty() {
-            self.select_to(self.line_edge(true), cx);
+            self.edit_kind = Some((EditKind::Other, Some(self.cursor())));
+            self.extend_selection_to(self.line_edge(true), cx);
         }
         self.replace_text_in_range(None, "", w, cx);
     }
@@ -951,13 +982,15 @@ impl Input {
             return;
         }
         if self.selection.is_empty() {
-            self.select_to(self.prev(self.cursor()), cx);
+            self.edit_kind = Some((EditKind::Deleting, Some(self.cursor())));
+            self.extend_selection_to(self.prev(self.cursor()), cx);
         }
         self.replace_text_in_range(None, "", w, cx);
     }
     fn delete(&mut self, _: &Delete, w: &mut Window, cx: &mut Context<Self>) {
         if self.selection.is_empty() {
-            self.select_to(self.next(self.cursor()), cx);
+            self.edit_kind = Some((EditKind::Deleting, Some(self.cursor())));
+            self.extend_selection_to(self.next(self.cursor()), cx);
         }
         self.replace_text_in_range(None, "", w, cx);
     }
@@ -1001,6 +1034,8 @@ impl Input {
     }
     fn paste(&mut self, _: &Paste, w: &mut Window, cx: &mut Context<Self>) {
         if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
+            // A pasted character is not part of a typing run.
+            self.edit_kind = Some((EditKind::Other, None));
             self.replace_text_in_range(None, &text.replace("\r\n", "\n"), w, cx);
         }
     }
@@ -1253,6 +1288,7 @@ impl EntityInputHandler for Input {
         cx: &mut Context<Self>,
     ) {
         if self.read_only {
+            self.edit_kind = None;
             return;
         }
         self.manual_scroll = false;
@@ -1286,6 +1322,9 @@ impl EntityInputHandler for Input {
                 corrected = Some(format!("{value}{text}"));
             }
         }
+        if corrected.is_some() {
+            self.edit_kind = Some((EditKind::Other, None));
+        }
         self.edit(r, corrected.as_deref().unwrap_or(text), Caret::End, cx);
     }
     fn replace_and_mark_text_in_range(
@@ -1297,6 +1336,7 @@ impl EntityInputHandler for Input {
         cx: &mut Context<Self>,
     ) {
         if self.read_only {
+            self.edit_kind = None;
             return;
         }
         self.manual_scroll = false;
@@ -1345,6 +1385,7 @@ impl Input {
         caret: Caret,
         cx: &mut Context<Self>,
     ) -> bool {
+        let edit_kind = self.edit_kind.take();
         let range = self.clip_range(range);
         let previous_command = self
             .inline_commands
@@ -1362,7 +1403,6 @@ impl Input {
             );
             normalized = limit_utf16(&normalized, remaining);
         }
-        self.record_undo();
         let limit = if self.code.is_some() {
             monocode_core::files::document::MAX_TEXT_BYTES
         } else {
@@ -1372,6 +1412,37 @@ impl Input {
             &normalized,
             limit.saturating_sub(self.content.len() - range.len()),
         );
+        if !range.is_empty() || !text.is_empty() {
+            match &caret {
+                Caret::Marked(_) => {
+                    self.record_undo(EditKind::Other, &range, range.start, cx);
+                }
+                Caret::At(at) => {
+                    let target = range.start + (*at).min(text.len());
+                    self.record_undo(EditKind::Other, &range, target, cx);
+                }
+                Caret::End => {
+                    let kind = match edit_kind {
+                        Some((kind, saved_caret)) => {
+                            // Undo puts the caret back, not the temporary
+                            // selection Backspace/Delete/DeleteWord makes.
+                            if let Some(saved_caret) = saved_caret {
+                                self.selection = saved_caret..saved_caret;
+                            }
+                            kind
+                        }
+                        None if range.is_empty()
+                            && !text.contains('\n')
+                            && text.graphemes(true).count() == 1 =>
+                        {
+                            EditKind::Typing
+                        }
+                        None => EditKind::Other,
+                    };
+                    self.record_undo(kind, &range, range.start + text.len(), cx);
+                }
+            }
+        }
         self.map_code_folds(&range, text.len());
         // A rewrite of the whole buffer (format, replace) usually changes a
         // few rows; the rest keep their colours and measured heights.
@@ -1419,8 +1490,8 @@ impl Input {
         cx.notify();
         true
     }
-    /// Replaces the whole text, as loading a document or a draft does.
-    fn replace_all(&mut self, text: SharedString) {
+    /// Replaces the whole text, as loading a document, a draft or a history snapshot does.
+    fn swap_content(&mut self, text: SharedString) {
         self.clear_folds();
         let previous = std::mem::replace(&mut self.content, text);
         self.revision += 1;
@@ -2089,8 +2160,8 @@ mod native_input_tests {
                 assert!(!input.selecting);
             })
             .unwrap();
-        // Cut is first, Copy second. Exercise the real menu's keyboard path.
-        cx.simulate_keystrokes(window.into(), "down enter");
+        // Undo (enabled), Redo (disabled/skipped), Cut, then Copy. Exercise the real menu's keyboard path.
+        cx.simulate_keystrokes(window.into(), "down down enter");
         cx.run_until_parked();
         window
             .update(cx, |input, w, cx| {
@@ -2114,7 +2185,7 @@ mod native_input_tests {
             })
             .unwrap();
         cx.refresh().unwrap();
-        cx.simulate_keystrokes(window.into(), "down down enter");
+        cx.simulate_keystrokes(window.into(), "down down down enter");
         cx.run_until_parked();
         window
             .update(cx, |input, w, _| {

@@ -2,6 +2,7 @@ mod accounts;
 mod actions;
 mod app_commands;
 mod app_views;
+mod archive_undo;
 mod automation_runs;
 mod classic_surfaces;
 mod github_star;
@@ -143,7 +144,14 @@ pub(crate) fn bind_keys(cx: &mut App) {
     session_groups::bind(cx);
     session_folders::bind(cx);
     let context = Some("Workspace");
+    let modifier = if cfg!(target_os = "macos") {
+        "cmd"
+    } else {
+        "ctrl"
+    };
     cx.bind_keys([
+        // Text fields take Undo first; it reaches the shell only when they pass.
+        KeyBinding::new(&format!("{modifier}-z"), crate::input::Undo, context),
         KeyBinding::new("escape", DismissMenu, context),
         KeyBinding::new("tab", FocusNext, context),
         KeyBinding::new("shift-tab", FocusPrevious, context),
@@ -306,6 +314,9 @@ pub(crate) struct Shell {
     /// The narrowest right panel whose header holds the corner's tools
     /// beside client-drawn window controls.
     right_panel_min: f32,
+    /// What the window's other columns took as of this render: the card's
+    /// inset, the project rail and the session sidebar.
+    right_panel_beside: f32,
     #[cfg(target_os = "linux")]
     client_decorations: bool,
     tabs_frame: Entity<Chrome>,
@@ -332,6 +343,7 @@ pub(crate) struct Shell {
     quick: crate::quick_composer::Controller,
     archiving: HashSet<i64>,
     archive_shortcut_held: bool,
+    archive_undo: Option<archive_undo::ArchiveUndo>,
     /// Editors offered by a project's "Open in editor"; `None` while scanning.
     external_editors: Option<Vec<monocode_core::external_editor::ExternalEditor>>,
     groups: HashMap<String, monocode_core::session_groups::Groups>,
@@ -636,6 +648,7 @@ impl Shell {
             fullscreen: false,
             window_controls: 0.,
             right_panel_min: crate::right_panel::WIDTH_MIN,
+            right_panel_beside: 0.,
             #[cfg(target_os = "linux")]
             client_decorations: false,
             tabs_frame,
@@ -658,6 +671,7 @@ impl Shell {
             quick: Default::default(),
             archiving: HashSet::new(),
             archive_shortcut_held: false,
+            archive_undo: None,
             external_editors: None,
             groups,
             reminders,
@@ -1138,6 +1152,10 @@ impl Shell {
         else {
             return;
         };
+        self.set_archived(id, archived, false, cx);
+    }
+    /// `reopen` brings the thread back into a tab once it is unarchived.
+    fn set_archived(&mut self, id: i64, archived: bool, reopen: bool, cx: &mut Context<Self>) {
         if !self.archiving.insert(id) {
             return;
         }
@@ -1176,12 +1194,16 @@ impl Shell {
                         {
                             this.ensure_linked_polling(cx);
                         }
-                        if archived && this.workspace.tab_of(id).is_some() {
+                        let had_tab = this.workspace.tab_of(id).is_some();
+                        if archived && had_tab {
                             this.close_pane(id, window, cx);
+                        } else if reopen {
+                            this.open(id, window, cx);
                         } else {
                             this.invalidate_chrome(cx);
                             cx.notify();
                         }
+                        this.remember_archive(id, archived, had_tab, window, cx);
                     }
                     Err(error) => {
                         this.finish_linked_cleanup(id, false, cx);
@@ -1826,6 +1848,8 @@ impl Shell {
         if !self.session_sidebar_available(cx) {
             return;
         }
+        // Callers fit right after changing the layout, before the next render.
+        self.refresh_right_panel_beside(cx);
         if self.workspace.sidebar_visible {
             if self.narrowest_chat(true, cx) < MIN_CHAT_WIDTH {
                 self.set_sidebar_visible(false, cx);
@@ -1851,6 +1875,7 @@ impl Shell {
         {
             return;
         }
+        self.refresh_right_panel_beside(cx);
         let room = (
             self.narrowest_chat(false, cx).round() as i32,
             self.session_sidebar_available(cx),
@@ -1885,10 +1910,7 @@ impl Shell {
                     (self.viewport_width * 0.5).clamp(min, crate::workspace::SIDEBAR_WIDTH_MAX),
                 )
             }
-            ResizeTarget::RightPanel => {
-                let (min, max) = (self.right_panel_min, crate::right_panel::WIDTH_MAX);
-                (min, max.min((self.viewport_width * 0.5).floor()).max(min))
-            }
+            ResizeTarget::RightPanel => (self.right_panel_min, self.right_panel_max()),
             ResizeTarget::Dock(project) => {
                 let dock = self.workspace.dock(project)?;
                 dock.side
@@ -2795,8 +2817,34 @@ impl Shell {
     /// The panel's width as drawn: the user's width, widened while Windows'
     /// controls need room beside the corner's tools. The stored width stays
     /// as the user set it, so closing a Mono gives it back.
+    /// It also narrows to what the window has room for, so the main area
+    /// keeps `MIN_CHAT_WIDTH`; widening the window gives the width back.
     pub(super) fn right_panel_width(&self) -> f32 {
-        self.workspace.right_panel_width().max(self.right_panel_min)
+        self.workspace
+            .right_panel_width()
+            .min(self.right_panel_max())
+            .max(self.right_panel_min)
+    }
+    /// Measures what the window's other columns take: the card's inset and
+    /// border, as `narrowest_chat` counts them, the project rail, and the
+    /// sidebar at its settled width so its slide never resizes the panel
+    /// frame by frame.
+    fn refresh_right_panel_beside(&mut self, cx: &App) {
+        let sidebar = if self.workspace.sidebar_visible && self.session_sidebar_available(cx) {
+            self.workspace.sidebar_width()
+        } else {
+            0.
+        };
+        self.right_panel_beside = 10. + self.project_rail_drawn_width() + sidebar;
+    }
+    /// The widest the panel may be in this window.
+    fn right_panel_max(&self) -> f32 {
+        crate::right_panel::max_width(
+            self.viewport_width,
+            self.right_panel_beside,
+            MIN_CHAT_WIDTH,
+            self.right_panel_min,
+        )
     }
     /// Client-decorated Linux: the bar ends left of the window controls.
     fn titlebar_controls_space(&self, bar: AnyElement, window: &Window) -> AnyElement {
@@ -3937,6 +3985,7 @@ impl Shell {
             self.render_passes += 1;
         }
         self.read_window_facts(window, cx);
+        self.refresh_right_panel_beside(cx);
         // State settled while drawing gets no notify, so it syncs after the frame.
         let mut settled = false;
         if let Some((id, tab)) = self.pending_review.take()
@@ -4026,6 +4075,11 @@ impl Shell {
             .on_action(cx.listener(|this, _: &ArchiveSession, window, cx| {
                 this.archive_active_session(window, cx)
             }))
+            .on_action(
+                cx.listener(|this, _: &crate::input::Undo, window, cx| {
+                    this.undo_archive(window, cx)
+                }),
+            )
             .on_action(
                 cx.listener(|this, open: &crate::image_lightbox::Open, window, cx| {
                     let view = cx.new(|cx| {
@@ -4226,6 +4280,11 @@ impl Shell {
             .on_action(cx.listener(|this, _: &SwitchModel, window, cx| {
                 if let Some(view) = this.shortcut_conversation(cx) {
                     view.update(cx, |v, cx| v.toggle_recent_models(window, cx));
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ChangeEffort, window, cx| {
+                if let Some(view) = this.shortcut_conversation(cx) {
+                    view.update(cx, |v, cx| v.toggle_effort_menu(window, cx));
                 }
             }))
             .on_action(cx.listener(|this, _: &DismissMenu, window, cx| {
@@ -5942,6 +6001,144 @@ mod tests {
     }
 
     #[gpui::test]
+    fn right_panel_grows_with_a_wide_window_and_narrows_when_it_shrinks(cx: &mut TestAppContext) {
+        let (window, _, _) = window(cx);
+        cx.update(|cx| cx.set_reduce_motion(true));
+        cx.simulate_window_resize(window.into(), gpui::size(px(3440.), px(1440.)));
+        window
+            .update(cx, |shell, w, cx| {
+                shell.focus_active(w, cx);
+                shell.toggle_right_panel(w, cx);
+            })
+            .unwrap();
+        let cx = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+        let main_min = |cx: &mut gpui::VisualTestContext| {
+            window
+                .update(cx, |shell, _, _| {
+                    shell.viewport_width - shell.right_panel_beside - shell.right_panel_width()
+                })
+                .unwrap()
+        };
+        // Dragging the edge far left stops well past the old 640px cap, at
+        // 60% of an ultrawide window.
+        let start = cx
+            .debug_bounds("titlebar-right-panel-resize")
+            .unwrap()
+            .center();
+        let end = gpui::point(px(10.), start.y);
+        cx.simulate_event(MouseDownEvent {
+            position: start,
+            button: MouseButton::Left,
+            click_count: 1,
+            first_mouse: false,
+            modifiers: Default::default(),
+        });
+        cx.simulate_mouse_move(end, Some(MouseButton::Left), Default::default());
+        cx.simulate_event(gpui::MouseUpEvent {
+            position: end,
+            button: MouseButton::Left,
+            click_count: 1,
+            modifiers: Default::default(),
+        });
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, _, _| {
+                assert_eq!(
+                    shell.workspace.right_panel_width(),
+                    (3440. * 0.6_f32).floor()
+                );
+                assert!(shell.right_resize.is_none());
+            })
+            .unwrap();
+        assert_eq!(
+            cx.debug_bounds("right-panel-frame").unwrap().size.width,
+            px((3440. * 0.6_f32).floor())
+        );
+        assert!(main_min(cx) >= MIN_CHAT_WIDTH);
+        // A smaller window draws it narrower, keeping the chat's room, and
+        // the stored width comes back when the window widens again.
+        for viewport in [1440., 1100., 3440.] {
+            cx.simulate_resize(gpui::size(px(viewport), px(900.)));
+            cx.run_until_parked();
+            let (stored, drawn) = window
+                .update(cx, |shell, _, _| {
+                    (
+                        shell.workspace.right_panel_width(),
+                        shell.right_panel_width(),
+                    )
+                })
+                .unwrap();
+            assert_eq!(stored, (3440. * 0.6_f32).floor());
+            assert_eq!(
+                cx.debug_bounds("right-panel-frame").unwrap().size.width,
+                px(drawn)
+            );
+            assert!(main_min(cx) >= MIN_CHAT_WIDTH, "{viewport}: {drawn}");
+            if viewport < 3440. {
+                assert!(drawn < stored);
+            } else {
+                assert_eq!(drawn, stored);
+            }
+        }
+        // Double-clicking the edge still resets to the default width.
+        let handle = cx
+            .debug_bounds("titlebar-right-panel-resize")
+            .unwrap()
+            .center();
+        cx.simulate_event(MouseDownEvent {
+            position: handle,
+            button: MouseButton::Left,
+            click_count: 2,
+            first_mouse: false,
+            modifiers: Default::default(),
+        });
+        cx.simulate_event(gpui::MouseUpEvent {
+            position: handle,
+            button: MouseButton::Left,
+            click_count: 2,
+            modifiers: Default::default(),
+        });
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, _, _| {
+                assert_eq!(
+                    shell.workspace.right_panel_width(),
+                    crate::right_panel::WIDTH_DEFAULT
+                )
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn fitting_the_sidebar_measures_the_layout_it_was_called_for(cx: &mut TestAppContext) {
+        let (window, _, _) = window(cx);
+        cx.update(|cx| cx.set_reduce_motion(true));
+        cx.simulate_window_resize(window.into(), gpui::size(px(1440.), px(900.)));
+        window
+            .update(cx, |shell, w, cx| {
+                shell.focus_active(w, cx);
+                shell.toggle_right_panel(w, cx);
+                shell.workspace.set_right_panel_width(2000.);
+            })
+            .unwrap();
+        let cx = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, _, cx| {
+                assert!(shell.right_panel_shown(cx));
+                assert!(shell.workspace.sidebar_visible);
+                // A wider sidebar, fitted before any render: the panel narrows
+                // to make room rather than squeezing the sidebar out.
+                shell.workspace.set_sidebar_width(400.);
+                shell.fit_sidebar(cx);
+                assert!(shell.workspace.sidebar_visible);
+                assert!(shell.narrowest_chat(true, cx) >= MIN_CHAT_WIDTH);
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
     fn panel_tab_switches_and_animated_reversals_keep_shortcuts_live(cx: &mut TestAppContext) {
         let (window, _, _) = window(cx);
         cx.update(|cx| {
@@ -6707,11 +6904,7 @@ mod tests {
         assert!(main_open.right() < main.right());
         // Open, the tools start at the panel's left edge as it is resized;
         // the toggle stays at the window's right edge.
-        for width in [
-            crate::right_panel::WIDTH_MIN,
-            420.,
-            crate::right_panel::WIDTH_MAX,
-        ] {
+        for width in [crate::right_panel::WIDTH_MIN, 420., 640.] {
             window
                 .update(cx, |shell, _, cx| {
                     shell.workspace.set_right_panel_width(width);
