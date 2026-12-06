@@ -813,24 +813,7 @@ impl Monos {
             .child(graph(days, accent_color(), Motion::since(shown)));
 
         // Today's numbers: code from contributions, work from the Mono.
-        let lines = div()
-            .flex()
-            .items_end()
-            .gap_1p5()
-            .text_size(px(20.))
-            .line_height(px(26.))
-            .font_weight(FontWeight::SEMIBOLD)
-            .font_features(tabular())
-            .child(
-                div()
-                    .text_color(crate::theme::diff_foreground(true))
-                    .child(format!("+{}", format_integer(today_stats.additions as i64))),
-            )
-            .child(
-                div()
-                    .text_color(crate::theme::diff_foreground(false))
-                    .child(format!("−{}", format_integer(today_stats.deletions as i64))),
-            );
+        let lines = today_lines_figure(today_stats.additions, today_stats.deletions);
         let today_tiles = section("Today")
             .child(
                 div()
@@ -1401,4 +1384,63 @@ mod tests {
         assert_eq!(run(&[1, 2, 3, 0]), 3);
         assert_eq!(run(&[1, 0, 0]), 0);
     }
+
+    #[gpui::test]
+    fn today_lines_changed_wraps_within_narrow_tile(cx: &mut gpui::TestAppContext) {
+        struct Fixture;
+        impl gpui::Render for Fixture {
+            fn render(
+                &mut self,
+                _: &mut gpui::Window,
+                _: &mut gpui::Context<Self>,
+            ) -> impl gpui::IntoElement {
+                div()
+                    .debug_selector(|| "today-lines-tile".into())
+                    .w(px(120.))
+                    .child(today_lines_figure(123_456, 987_654))
+            }
+        }
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| cx.new(|_| Fixture))
+                .unwrap()
+        });
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+        let tile = visual.debug_bounds("today-lines-tile").unwrap();
+        let added = visual.debug_bounds("today-lines-added").unwrap();
+        let removed = visual.debug_bounds("today-lines-removed").unwrap();
+        assert!(
+            added.right() <= tile.right() && removed.right() <= tile.right(),
+            "lines changed {added:?}/{removed:?} overflowed tile {tile:?}"
+        );
+        assert!(
+            removed.top() >= added.bottom(),
+            "deletions {removed:?} should wrap onto the next line below additions {added:?}"
+        );
+    }
+}
+
+fn today_lines_figure(additions: u32, deletions: u32) -> gpui::Div {
+    div()
+        .flex()
+        .flex_wrap()
+        .items_end()
+        .gap_1p5()
+        .text_size(px(20.))
+        .line_height(px(26.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .font_features(tabular())
+        .child(
+            div()
+                .debug_selector(|| "today-lines-added".into())
+                .text_color(crate::theme::diff_foreground(true))
+                .child(format!("+{}", format_integer(additions as i64))),
+        )
+        .child(
+            div()
+                .debug_selector(|| "today-lines-removed".into())
+                .text_color(crate::theme::diff_foreground(false))
+                .child(format!("−{}", format_integer(deletions as i64))),
+        )
 }
