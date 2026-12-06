@@ -173,6 +173,7 @@ pub(super) struct MediaPreview {
     modified: Option<std::time::SystemTime>,
     zoom: Option<f32>,
     copied: Feedback<()>,
+    copied_path: Feedback<()>,
     bounds: AnchorSlot,
     scroll: ScrollHandle,
     pointer: Option<Point<gpui::Pixels>>,
@@ -257,6 +258,7 @@ impl MediaPreview {
             modified: None,
             zoom: None,
             copied: Feedback::default(),
+            copied_path: Feedback::default(),
             bounds: Default::default(),
             scroll: Default::default(),
             pointer: None,
@@ -853,10 +855,21 @@ impl MediaPreview {
                                 })),
                         )
                     })
-                    .child(file_actions::copy_path_button(
-                        "copy-video-path",
-                        self.path.clone(),
-                    )),
+                    .child(
+                        file_actions::copy_path_button(
+                            "copy-video-path",
+                            self.copied_path.is_shown(&()),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(this.path.clone()));
+                            this.copied_path.flash(
+                                (),
+                                Duration::from_millis(1500),
+                                |this| &mut this.copied_path,
+                                cx,
+                            );
+                        })),
+                    ),
             )
             .into_any_element()
     }
