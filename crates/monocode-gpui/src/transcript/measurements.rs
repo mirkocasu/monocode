@@ -413,7 +413,8 @@ pub(super) fn same_content(a: &UiRow, b: &UiRow) -> bool {
                     && kind == other_kind
                     && active == other_active
             }
-            (Body::Plain(text), Body::Plain(other)) => text == other,
+            (Body::Plain(text), Body::Plain(other))
+            | (Body::LiveStatus(text), Body::LiveStatus(other)) => text == other,
             (
                 Body::WorkLine { turn, expandable },
                 Body::WorkLine {

@@ -167,7 +167,11 @@ impl Conversation {
             }
         }
         if !stopping || finished {
+            let live_status = (!stopping && !finished && is_live_transcript_status(&update.status))
+                .then(|| SharedString::from(update.status.clone()));
             this.turn.set_status(update.status);
+            this.transcript
+                .update(cx, |v, cx| v.set_live_status(live_status, cx));
         }
         if let Some(tasks) = update.background.filter(|_| !stopping) {
             this.set_background(tasks, cx);
@@ -303,6 +307,19 @@ impl Conversation {
             cx.notify();
         }
     }
+}
+
+fn is_live_transcript_status(status: &str) -> bool {
+    !status.trim().is_empty()
+        && !matches!(
+            status,
+            "Working…"
+                | "Thinking…"
+                | "Ready"
+                | "Waiting for approval"
+                | "Waiting for your answer"
+                | "Compacting context…"
+        )
 }
 
 fn carries_only_transcript(update: &Update) -> bool {

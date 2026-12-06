@@ -19,6 +19,7 @@ pub(crate) enum Slot {
     Document(usize),
     /// A launched session's card after a Mono run, by its order in the run.
     Launch(usize),
+    LiveStatus,
     Actions,
     Draft,
 }
@@ -39,6 +40,8 @@ impl RowKey {
     }
     /// The saved draft shows no source row, so its `at` never equals one.
     pub(crate) const DRAFT: Self = Self::new(usize::MAX, Slot::Draft);
+    /// The transient live status row belongs to no source row.
+    pub(crate) const LIVE_STATUS: Self = Self::new(usize::MAX - 1, Slot::LiveStatus);
 
     pub(crate) fn is_first_prose(self) -> bool {
         self.slot == Slot::Prose(0)
@@ -54,7 +57,7 @@ impl RowKey {
     /// The key after the source rows are renumbered by `f`; `None` when its
     /// row is gone. The saved draft belongs to no source row.
     pub(crate) fn renumbered(self, f: impl Fn(usize) -> Option<usize>) -> Option<Self> {
-        if self.slot == Slot::Draft {
+        if matches!(self.slot, Slot::Draft | Slot::LiveStatus) {
             return Some(self);
         }
         Some(Self::new(f(self.at)?, self.slot))

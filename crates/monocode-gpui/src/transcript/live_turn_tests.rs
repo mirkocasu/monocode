@@ -306,3 +306,71 @@ fn internal_mono_placeholder_keeps_its_day_separator(cx: &mut TestAppContext) {
         .unwrap();
     render(window, cx);
 }
+
+#[gpui::test]
+fn live_status_row_updates_in_place_and_clears_on_output_or_finish(cx: &mut TestAppContext) {
+    let window = open(cx, Layout::Chat);
+    window
+        .update(cx, |view, _, cx| {
+            view.identity("claude", "Claude Sonnet");
+            view.patch(0, earlier(), cx);
+            view.streaming(true, cx);
+            view.patch(2, vec![row("user", "Retry please")], cx);
+            view.set_live_status(Some("Connection error · retrying (1/10)…".into()), cx);
+            let live_rows: Vec<_> = view
+                .rows
+                .iter()
+                .filter_map(|r| match &r.body {
+                    Body::LiveStatus(text) => Some(text.to_string()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(live_rows, vec!["Connection error · retrying (1/10)…"]);
+
+            // Subsequent retry updates the single row in place.
+            view.set_live_status(Some("Connection error · retrying (2/10) in 4s…".into()), cx);
+            let live_rows: Vec<_> = view
+                .rows
+                .iter()
+                .filter_map(|r| match &r.body {
+                    Body::LiveStatus(text) => Some(text.to_string()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(live_rows, vec!["Connection error · retrying (2/10) in 4s…"]);
+        })
+        .unwrap();
+    render(window, cx);
+    {
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        assert!(
+            visual.debug_bounds("transcript-live-status").is_some(),
+            "live retry status row must render while retrying"
+        );
+    }
+
+    // Clearing the status removes the row; ending the turn also clears it.
+    window
+        .update(cx, |view, _, cx| {
+            view.set_live_status(None, cx);
+            assert!(
+                view.rows
+                    .iter()
+                    .all(|r| !matches!(r.body, Body::LiveStatus(_)))
+            );
+            view.set_live_status(Some("API overloaded · retrying (1/5)…".into()), cx);
+            assert!(
+                view.rows
+                    .iter()
+                    .any(|r| matches!(r.body, Body::LiveStatus(_)))
+            );
+            view.streaming(false, cx);
+            assert!(
+                view.rows
+                    .iter()
+                    .all(|r| !matches!(r.body, Body::LiveStatus(_)))
+            );
+        })
+        .unwrap();
+    render(window, cx);
+}
