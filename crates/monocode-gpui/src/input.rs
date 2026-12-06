@@ -106,6 +106,7 @@ pub fn bind(cx: &mut App) {
     )]);
     cx.bind_keys([
         KeyBinding::new("backspace", Backspace, Some("Composer")),
+        KeyBinding::new("shift-backspace", Backspace, Some("Composer")),
         KeyBinding::new("delete", Delete, Some("Composer")),
         KeyBinding::new("left", Left, Some("Composer")),
         KeyBinding::new("right", Right, Some("Composer")),
@@ -162,6 +163,11 @@ pub fn bind(cx: &mut App) {
             KeyBinding::new("cmd-down", DocumentEnd, Some("Composer")),
             KeyBinding::new("cmd-shift-up", SelectDocumentStart, Some("Composer")),
             KeyBinding::new("cmd-shift-down", SelectDocumentEnd, Some("Composer")),
+            KeyBinding::new("ctrl-backspace", Backspace, Some("Composer")),
+            KeyBinding::new("ctrl-shift-backspace", Backspace, Some("Composer")),
+            KeyBinding::new("alt-shift-backspace", DeleteWordLeft, Some("Composer")),
+            KeyBinding::new("ctrl-alt-shift-backspace", DeleteWordLeft, Some("Composer")),
+            KeyBinding::new("cmd-shift-backspace", DeleteToHome, Some("Composer")),
             KeyBinding::new("cmd-backspace", DeleteToHome, Some("Composer")),
             KeyBinding::new("cmd-delete", DeleteToEnd, Some("Composer")),
         ]);
@@ -2620,6 +2626,36 @@ mod native_input_tests {
             assert_eq!(selected(&input, cx), "e\u{301}🙂");
             cx.simulate_input(window.into(), "X");
             assert_eq!(input.read_with(cx, |i, _| i.text().to_string()), "café X");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    fn modified_backspace_deletes_as_a_macos_text_view_does(cx: &mut TestAppContext) {
+        let window = field(cx, false);
+        let input = window.root(cx).unwrap();
+        // Each row is the text NSTextView leaves for the same key from the given caret.
+        for (caret, key, expected) in [
+            (5, "shift-backspace", "one wo\nthree four"),
+            (5, "ctrl-backspace", "one wo\nthree four"),
+            (5, "ctrl-shift-backspace", "one wo\nthree four"),
+            (5, "alt-shift-backspace", "one wo\nthree four"),
+            (5, "ctrl-alt-shift-backspace", "one wo\nthree four"),
+            (5, "cmd-shift-backspace", "wo\nthree four"),
+            (6, "alt-shift-backspace", "one o\nthree four"),
+            (6, "ctrl-alt-shift-backspace", "one o\nthree four"),
+        ] {
+            replace(window, "one two\nthree four", cx);
+            window
+                .update(cx, |i, _, cx| i.select_range(caret..caret, cx))
+                .unwrap();
+            cx.refresh().unwrap();
+            cx.simulate_keystrokes(window.into(), key);
+            assert_eq!(
+                input.read_with(cx, |i, _| i.content.to_string()),
+                expected,
+                "{key} @ {caret}"
+            );
         }
     }
 
