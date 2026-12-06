@@ -157,6 +157,8 @@ pub(crate) struct Terminal {
     /// A foreground lookup is still running.
     looking: bool,
     foreground_cache: ForegroundCache,
+    #[cfg(test)]
+    foreground_polls: usize,
 }
 impl EventEmitter<TerminalEvent> for Terminal {}
 impl Focusable for Terminal {
@@ -368,6 +370,8 @@ impl Terminal {
             poll,
             looking: false,
             foreground_cache: ForegroundCache::default(),
+            #[cfg(test)]
+            foreground_polls: 0,
         }
     }
 
@@ -459,7 +463,15 @@ impl Terminal {
     pub(crate) fn is_visible(&self) -> bool {
         self.visible
     }
+    #[cfg(test)]
+    pub(crate) fn foreground_polls(&self) -> usize {
+        self.foreground_polls
+    }
     fn poll_foreground(&mut self, _: schedule::Tick, cx: &mut Context<Self>) -> Next {
+        #[cfg(test)]
+        {
+            self.foreground_polls += 1;
+        }
         if self.exited {
             return Next::Done;
         }

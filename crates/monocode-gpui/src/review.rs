@@ -286,9 +286,6 @@ pub(crate) struct ReviewPane {
     /// Search results share one replaceable file tab until it is pinned or edited.
     preview_path: Option<String>,
     visible: bool,
-    /// Open, but absent from the window's frame: its editors stay hidden
-    /// whatever reloads in the meantime.
-    unmounted: bool,
     closed: bool,
     deferred: bool,
     /// The deferred body fades from its first rendered frame.
@@ -404,7 +401,6 @@ impl ReviewPane {
             sources: Vec::new(),
             preview_path: None,
             visible: false,
-            unmounted: false,
             closed: false,
             deferred: false,
             revealed: None,
@@ -759,6 +755,10 @@ impl ReviewPane {
             .get(self.state.active)
             .and_then(|s| s.editor.clone())
     }
+    #[cfg(test)]
+    pub(crate) fn active_diff_view(&self) -> Option<Entity<DiffView>> {
+        self.sources.get(self.state.active).map(|s| s.view.clone())
+    }
     pub(crate) fn navigate_file(&mut self, line: usize, column: usize, cx: &mut Context<Self>) {
         if let Some(editor) = self
             .sources
@@ -858,7 +858,6 @@ impl ReviewPane {
     pub(crate) fn state(&self) -> &ReviewState {
         &self.state
     }
-    #[cfg(test)]
     pub(crate) fn visible(&self) -> bool {
         self.visible
     }
@@ -901,9 +900,6 @@ impl ReviewPane {
         }
         let was = self.visible;
         self.visible = visible;
-        if visible {
-            self.unmounted = false;
-        }
         if !visible && was {
             for source in &mut self.sources {
                 source.cancel();
@@ -926,17 +922,6 @@ impl ReviewPane {
             self.load_active(cx);
         } else {
             self.sync_foreign(cx);
-        }
-    }
-    /// The pane left the window's frame while staying open. Its editors stop
-    /// polling and release what only a visible file needs; the next frame
-    /// that mounts the pane shows them again through `set_visible`.
-    pub(crate) fn hide_editors(&mut self, cx: &mut Context<Self>) {
-        self.unmounted = true;
-        for source in &self.sources {
-            if let Some(editor) = &source.editor {
-                editor.update(cx, |editor, cx| editor.set_visible(false, cx));
-            }
         }
     }
     pub(crate) fn cache_closed(&mut self, cx: &mut Context<Self>) {
@@ -973,16 +958,19 @@ impl ReviewPane {
         }
     }
     fn sync_foreign(&mut self, cx: &mut Context<Self>) {
-        let wanted = match self.sources.get(self.state.active).map(|s| &s.tab) {
-            Some(ReviewTab::Changes { cwd, .. })
-                if self.visible
-                    && checkout(cwd).is_some()
-                    && path_key(self.git.read(cx).project()) != path_key(cwd) =>
-            {
-                Some(cwd.clone())
-            }
-            _ => None,
-        };
+        let wanted = self
+            .sources
+            .get(self.state.active)
+            .filter(|source| self.visible && !(source.editor_mode && source.editor.is_some()))
+            .and_then(|source| match &source.tab {
+                ReviewTab::Changes { cwd, .. }
+                    if checkout(cwd).is_some()
+                        && path_key(self.git.read(cx).project()) != path_key(cwd) =>
+                {
+                    Some(cwd.clone())
+                }
+                _ => None,
+            });
         if wanted.as_deref().map(path_key) == self.foreign.as_ref().map(|(cwd, ..)| path_key(cwd)) {
             return;
         }
@@ -1023,10 +1011,7 @@ impl ReviewPane {
             if let Some(editor) = &source.editor {
                 editor.update(cx, |e, cx| {
                     e.set_visible(
-                        source.editor_mode
-                            && self.visible
-                            && !self.unmounted
-                            && ix == self.state.active,
+                        source.editor_mode && self.visible && ix == self.state.active,
                         cx,
                     )
                 });

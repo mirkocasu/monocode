@@ -1323,6 +1323,7 @@ impl Shell {
             Some((cwd, kind)) => (cwd, Some(kind)),
             None => (self.working_copy().to_owned(), None),
         };
+        self.hide_offscreen_reviews(cx);
         self.git.update(cx, |git, cx| git.set_project(project, cx));
         if let (Some(panel), Some(kind)) = (&self.right_panel, provider) {
             let changes = panel.read(cx).changes.clone();
@@ -1913,13 +1914,12 @@ impl Shell {
     }
     /// The shared status reads changes as they come while the window has
     /// focus and no Mono covers the sessions. Review panes reading another
-    /// checkout follow the window too.
+    /// checkout follow the same rule.
     pub(super) fn sync_git_polling(&mut self, cx: &mut Context<Self>) {
         let shown = self.window_active && !self.mono_active(cx);
         self.git.update(cx, |git, cx| git.set_polling(shown, cx));
-        let active = self.window_active;
         for review in self.reviews.values() {
-            review.update(cx, |review, cx| review.set_window_active(active, cx));
+            review.update(cx, |review, cx| review.set_window_active(shown, cx));
         }
     }
     fn resume_git(&mut self, cx: &mut Context<Self>) {
@@ -8681,6 +8681,232 @@ mod tests {
         cx.update(|window, _| window.activate_window());
         cx.run_until_parked();
         assert_eq!(polling(cx), (true, true));
+    }
+
+    #[gpui::test]
+    fn hidden_reviews_stop_foreign_polling_and_skip_git_reloads(cx: &mut TestAppContext) {
+        let init_repo = |label: &str, file: &str| {
+            let dir = scratch_dir::ScratchDir::new(label);
+            let run = |args: &[&str]| {
+                let output = std::process::Command::new("git")
+                    .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .args([
+                        "-c",
+                        "user.name=Test",
+                        "-c",
+                        "user.email=test@example.com",
+                        "-c",
+                        "commit.gpgsign=false",
+                    ])
+                    .args(args)
+                    .current_dir(&*dir)
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            };
+            run(&["init"]);
+            std::fs::write(dir.join(file), "base\n").unwrap();
+            run(&["add", "."]);
+            run(&["commit", "-m", "base"]);
+            std::fs::write(dir.join(file), "edit1\n").unwrap();
+            dir
+        };
+        let repo_a = init_repo("hidden-review-a", "a.txt");
+        let repo_b = init_repo("hidden-review-b", "b.txt");
+        let cwd_a = repo_a.to_string_lossy().into_owned();
+        let cwd_b = repo_b.to_string_lossy().into_owned();
+
+        let (window, a, b) = window(cx);
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let cx = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+
+        // Point both sessions at repo_a so switching between them keeps shell.git on repo_a.
+        let review_foreign = window
+            .update(cx, |shell, w, cx| {
+                for id in [a, b] {
+                    if let Some(summary) = shell.sessions.summary_mut(id) {
+                        summary.cwd = cwd_a.clone();
+                    }
+                    if let Some(chat) = shell.sessions.view(id).cloned() {
+                        chat.update(cx, |chat, _| chat.summary_mut().cwd = cwd_a.clone());
+                    }
+                }
+                shell.workspace.add_project(&cwd_a);
+                shell.workspace.project = cwd_a.clone();
+                shell.open(a, w, cx);
+                shell.open_review(
+                    crate::review::ReviewTab::Changes {
+                        cwd: cwd_b.clone(),
+                        path: None,
+                        staged: None,
+                    },
+                    w,
+                    cx,
+                );
+                shell.reviews[&a].clone()
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(review_foreign.read_with(cx, |r, _| r.visible()));
+        let foreign = review_foreign
+            .read_with(cx, |r, _| r.foreign_git())
+            .expect("foreign checkout spawns its own ProjectGit while shown");
+        assert!(foreign.read_with(cx, |g, _| g.polling()));
+
+        // Hiding the tab drops its foreign ProjectGit and marks it invisible.
+        window
+            .update(cx, |shell, w, cx| shell.open(b, w, cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert!(
+            !review_foreign.read_with(cx, |r, _| r.visible()),
+            "an off-screen review pane must be marked invisible"
+        );
+        assert!(
+            review_foreign.read_with(cx, |r, _| r.foreign_git().is_none()),
+            "an off-screen review pane must stop foreign ProjectGit polling"
+        );
+
+        // Returning restores visibility and polling; opening a Mono pauses both.
+        window
+            .update(cx, |shell, w, cx| shell.open(a, w, cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert!(review_foreign.read_with(cx, |r, _| r.visible()));
+        assert!(
+            review_foreign
+                .read_with(cx, |r, _| r.foreign_git())
+                .is_some_and(|git| git.read_with(cx, |g, _| g.polling()))
+        );
+        window
+            .update(cx, |shell, w, cx| {
+                shell
+                    .mono_manager()
+                    .update(cx, |m, cx| m.create(Vec::new(), w, cx));
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, _, cx| {
+                assert!(shell.mono_active(cx));
+                assert!(!shell.git.read(cx).polling());
+                assert!(!review_foreign.read(cx).visible());
+                assert!(review_foreign.read(cx).foreign_git().is_none());
+                // Even if made visible while covered by a Mono, sync_git_polling
+                // must have paused its foreign polling.
+                review_foreign.update(cx, |r, cx| r.set_visible(true, cx));
+                let foreign = review_foreign
+                    .read(cx)
+                    .foreign_git()
+                    .expect("visible foreign tab recreates foreign ProjectGit");
+                assert!(
+                    !foreign.read(cx).polling(),
+                    "foreign ProjectGit must stay paused under an active Mono"
+                );
+                review_foreign.update(cx, |r, cx| r.set_visible(false, cx));
+            })
+            .unwrap();
+
+        // Now verify a hidden shared-repo Changes tab skips GitChanged reloads
+        // and does not spawn a foreign ProjectGit on project switches, then
+        // catches up when shown again.
+        let view = window
+            .update(cx, |shell, w, cx| {
+                shell.open(a, w, cx);
+                shell.open_review(
+                    crate::review::ReviewTab::Changes {
+                        cwd: cwd_a.clone(),
+                        path: None,
+                        staged: None,
+                    },
+                    w,
+                    cx,
+                );
+                shell.reviews[&a].read(cx).active_diff_view().unwrap()
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(review_foreign.read_with(cx, |r, _| r.visible()));
+        assert!(review_foreign.read_with(cx, |r, _| r.foreign_git().is_none()));
+        assert_eq!(view.read_with(cx, |v, _| v.totals), Some((1, 1)));
+
+        let rebuilds = std::rc::Rc::new(std::cell::Cell::new(0));
+        let _counting = cx.update(|_, cx| {
+            let rebuilds = rebuilds.clone();
+            cx.observe(&view, move |_, _| rebuilds.set(rebuilds.get() + 1))
+        });
+
+        window
+            .update(cx, |shell, w, cx| shell.open(b, w, cx))
+            .unwrap();
+        cx.run_until_parked();
+        rebuilds.set(0);
+
+        std::fs::write(repo_a.join("extra.txt"), "added1\nadded2\n").unwrap();
+        window
+            .update(cx, |shell, _, cx| {
+                shell.git.update(cx, |g, cx| g.reload(cx));
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            rebuilds.get(),
+            0,
+            "GitChanged must not reload or rebuild diffs for hidden review panes"
+        );
+        assert_eq!(view.read_with(cx, |v, _| v.totals), Some((1, 1)));
+
+        window
+            .update(cx, |shell, _, cx| {
+                shell
+                    .git
+                    .update(cx, |g, cx| g.set_project(cwd_b.clone(), cx));
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(
+            review_foreign.read_with(cx, |r, _| r.foreign_git().is_none()),
+            "switching projects must not spawn a foreign ProjectGit for a hidden review pane"
+        );
+        assert_eq!(rebuilds.get(), 0);
+
+        window
+            .update(cx, |shell, w, cx| shell.open(a, w, cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert!(review_foreign.read_with(cx, |r, _| r.visible()));
+        assert!(rebuilds.get() > 0);
+        assert_eq!(
+            view.read_with(cx, |v, _| v.totals),
+            Some((3, 1)),
+            "returning to the tab loads changes that happened while it was hidden"
+        );
+
+        // Switching directly from a visible Changes tab to a session in another
+        // project must hide the review before GitChanged { project: true } runs.
+        rebuilds.set(0);
+        window
+            .update(cx, |shell, w, cx| {
+                if let Some(summary) = shell.sessions.summary_mut(b) {
+                    summary.cwd = cwd_b.clone();
+                }
+                if let Some(chat) = shell.sessions.view(b).cloned() {
+                    chat.update(cx, |chat, _| chat.summary_mut().cwd = cwd_b.clone());
+                }
+                shell.open(b, w, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(!review_foreign.read_with(cx, |r, _| r.visible()));
+        assert!(review_foreign.read_with(cx, |r, _| r.foreign_git().is_none()));
+        assert_eq!(rebuilds.get(), 0);
     }
 
     #[gpui::test]

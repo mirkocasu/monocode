@@ -1818,13 +1818,9 @@ mod tests {
         visual.run_until_parked();
 
         window
-            .update(visual, |shell, _, cx| {
+            .update(visual, |shell, _, _| {
                 shell.notification_state.linked_seen_ready = true;
                 shell.notification_state.probe.linked_polls = 0;
-                shell
-                    .notification_state
-                    .github
-                    .update(cx, |feed, _| feed.pause_fetch_for_test());
             })
             .unwrap();
         cx.executor().advance_clock(Duration::from_secs(65));
@@ -1889,10 +1885,6 @@ mod tests {
         window
             .update(visual, |shell, _, cx| {
                 shell.notification_state.linked_seen_ready = true;
-                shell
-                    .notification_state
-                    .github
-                    .update(cx, |feed, _| feed.pause_fetch_for_test());
                 if let Some(summary) = shell.sessions.summary_mut(a) {
                     summary.work_item = Some(item.clone());
                 }
@@ -1936,6 +1928,44 @@ mod tests {
             .update(visual, |shell, _, _| {
                 assert_eq!(shell.notification_state.probe.linked_polls, 1);
                 assert!(!shell.notification_state.linked_poll_active);
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn linked_activity_does_not_fetch_without_live_outside(cx: &mut TestAppContext) {
+        let (window, a, _) = crate::shell::tests::window(cx);
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+
+        let item = monocode_core::session_groups::WorkItem {
+            kind: "pr".into(),
+            repo: "acme/app".into(),
+            number: 42,
+            url: "https://github.com/acme/app/pull/42".into(),
+        };
+        window
+            .update(visual, |shell, _, cx| {
+                shell.notification_state.linked_seen_ready = true;
+                shell.notification_state.probe.linked_polls = 0;
+                if let Some(summary) = shell.sessions.summary_mut(a) {
+                    summary.work_item = Some(item.clone());
+                }
+                let chat = shell.sessions[&a].clone();
+                chat.update(cx, |chat, _| chat.set_work_item(Some(item)));
+                shell.poll_linked_activity(cx);
+                assert_eq!(shell.notification_state.probe.linked_polls, 1);
+                assert!(
+                    !shell.notification_state.github.read(cx).is_checking(),
+                    "poll_linked_activity must not spawn gh outside live mode"
+                );
+            })
+            .unwrap();
+        visual.run_until_parked();
+        window
+            .update(visual, |shell, _, cx| {
+                assert!(!shell.notification_state.github.read(cx).is_checking());
+                assert!(!shell.notification_state.linked_primed);
             })
             .unwrap();
     }

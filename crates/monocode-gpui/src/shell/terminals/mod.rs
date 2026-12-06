@@ -36,13 +36,23 @@ pub(super) enum Placement {
     Title,
 }
 
+#[derive(PartialEq, Eq)]
+struct Shown {
+    project: String,
+    app_view: bool,
+    dock: Vec<EntityId>,
+    on_screen: Option<EntityId>,
+    panes: Vec<EntityId>,
+    panes_on_screen: Vec<EntityId>,
+}
+
 #[derive(Default)]
 pub(super) struct Terminals {
     /// Live terminals of each project's dock.
     dock: HashMap<DockTerminalId, Entity<Terminal>>,
-    /// The project, app view, terminals and drawn terminal the docks last
-    /// showed, see `sync_terminals`.
-    shown: Option<(String, bool, Vec<EntityId>, Option<EntityId>)>,
+    /// The project, app view, terminals and drawn terminals last synced, see
+    /// `sync_terminals`.
+    shown: Option<Shown>,
     /// Live shells of `workspace.terminal_panes`, spawned when first shown.
     panes: HashMap<i64, Entity<Terminal>>,
     /// A project's dock sliding open (toward 1) or shut (toward 0).
@@ -567,38 +577,69 @@ impl Shell {
             .flatten()
             .map(|terminal| terminal.entity_id())
     }
-    /// Terminals show while their project's dock does; the dock's tabs of a
-    /// restored project start their shells once it is shown.
+    /// Terminals show while their project's dock does, and terminal panes
+    /// while drawn; the dock's tabs of a restored project start their shells
+    /// once it is shown.
     pub(super) fn sync_terminals(&mut self, cx: &mut Context<Self>) {
         self.start_shown_terminals(cx);
         let project = self.workspace.project.clone();
         // Touching a terminal redraws the window on its output, so they are
         // only touched when what they show changes.
         let on_screen = self.terminal_on_screen(cx);
-        let shown = (
-            project.clone(),
-            self.app_view_open(),
-            self.terminals
-                .dock
-                .values()
-                .map(|terminal| terminal.entity_id())
-                .collect::<Vec<_>>(),
+        let mut dock: Vec<EntityId> = self
+            .terminals
+            .dock
+            .values()
+            .map(|terminal| terminal.entity_id())
+            .collect();
+        dock.sort_unstable();
+        let mut panes: Vec<EntityId> = self
+            .terminals
+            .panes
+            .values()
+            .map(|terminal| terminal.entity_id())
+            .collect();
+        panes.sort_unstable();
+        let mut panes_on_screen: Vec<EntityId> = if self.terminals.panes.is_empty() {
+            Vec::new()
+        } else {
+            let now = crate::motion::now(cx);
+            self.session_surfaces(now, cx)
+                .into_iter()
+                .filter_map(|id| self.terminals.panes.get(&id).map(Entity::entity_id))
+                .collect()
+        };
+        panes_on_screen.sort_unstable();
+        panes_on_screen.dedup();
+        let shown = Shown {
+            project: project.clone(),
+            app_view: self.app_view_open(),
+            dock,
             on_screen,
-        );
+            panes,
+            panes_on_screen,
+        };
         if self.terminals.shown.as_ref() == Some(&shown) {
             return;
         }
         for (path, dock) in self.workspace.docks_iter() {
-            let shown = path == project && !self.app_view_open();
+            let visible = path == project && !self.app_view_open();
             for entry in dock.entries() {
                 if let Some(terminal) = self.terminals.dock.get(&entry.id) {
                     let drawn = on_screen == Some(terminal.entity_id());
                     terminal.update(cx, |t, cx| {
-                        t.set_visible(shown, cx);
+                        t.set_visible(visible, cx);
                         t.set_on_screen(drawn, cx);
                     });
                 }
             }
+        }
+        for terminal in self.terminals.panes.values() {
+            let drawn = shown.panes_on_screen.contains(&terminal.entity_id());
+            terminal.update(cx, |t, cx| {
+                t.set_visible(drawn, cx);
+                t.set_on_screen(drawn, cx);
+            });
         }
         self.terminals.shown = Some(shown);
     }
@@ -1197,5 +1238,211 @@ mod tests {
             drawn, 1,
             "of the shells it starts, only the active tab is drawn"
         );
+    }
+
+    #[gpui::test]
+    fn hidden_terminal_panes_stop_polling_and_redrawing_until_shown(cx: &mut TestAppContext) {
+        use std::time::Duration;
+        let (window, _, owner) = window(cx);
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let passes = |cx: &mut TestAppContext| {
+            window
+                .read_with(cx, |shell, _| shell.render_passes)
+                .unwrap()
+        };
+        let state = |terminal: &Entity<Terminal>, cx: &mut TestAppContext| {
+            terminal.read_with(cx, |t, _| (t.is_visible(), t.is_on_screen()))
+        };
+        let polls = |terminal: &Entity<Terminal>, cx: &mut TestAppContext| {
+            terminal.read_with(cx, |t, _| t.foreground_polls())
+        };
+
+        // Title-bar terminal tab stays in the strip when another tab is active.
+        let (title_pane, title_term) = window
+            .update(cx, |shell, w, cx| {
+                shell.workspace.preferences.set_terminal_placement("title");
+                shell.open(owner, w, cx);
+                shell.new_title_terminal(w, cx);
+                let pane = shell.workspace.active.unwrap();
+                (pane, shell.terminals.panes[&pane].clone())
+            })
+            .unwrap();
+        frames(cx, 2);
+        assert_eq!(state(&title_term, cx), (true, true));
+        let initial_polls = polls(&title_term, cx);
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        assert!(
+            polls(&title_term, cx) > initial_polls,
+            "a shown terminal pane polls its foreground process"
+        );
+
+        // Switching to another tab keeps the pane listed in tabs_frame, yet
+        // hides it: output draws nothing and 1 Hz polling parks idle.
+        window
+            .update(cx, |shell, w, cx| shell.open(owner, w, cx))
+            .unwrap();
+        frames(cx, 2);
+        assert_eq!(state(&title_term, cx), (false, false));
+        cx.update(|_| {});
+        let before = passes(cx);
+        title_term.update(cx, |t, cx| t.output_arrived(cx));
+        cx.run_until_parked();
+        assert_eq!(
+            passes(cx),
+            before,
+            "hidden title-bar terminal output draws nothing"
+        );
+        // One beat lets poll_foreground observe !visible and park Next::Idle.
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        let after_idle = polls(&title_term, cx);
+        cx.executor().advance_clock(Duration::from_secs(5));
+        cx.run_until_parked();
+        assert_eq!(
+            polls(&title_term, cx),
+            after_idle,
+            "hidden terminal pane stops 1 Hz foreground polling"
+        );
+
+        // Returning to the terminal tab repaints once and wakes polling.
+        window
+            .update(cx, |shell, w, cx| {
+                shell.open_terminal_pane(title_pane, w, cx)
+            })
+            .unwrap();
+        frames(cx, 2);
+        assert_eq!(state(&title_term, cx), (true, true));
+        assert!(
+            polls(&title_term, cx) > after_idle,
+            "showing the terminal pane wakes foreground polling"
+        );
+        cx.update(|_| {});
+        let shown = passes(cx);
+        assert!(shown > before);
+        title_term.update(cx, |t, cx| t.output_arrived(cx));
+        cx.run_until_parked();
+        assert!(passes(cx) > shown, "a shown terminal pane still redraws");
+
+        // Split terminal pane stays live when sibling chat focuses, pauses
+        // under Inbox, Settings, and Mono, and resumes when uncovered.
+        let split_term = window
+            .update(cx, |shell, w, cx| {
+                shell.open(owner, w, cx);
+                shell.split_title_terminal(w, cx);
+                let pane = shell.workspace.active.unwrap();
+                shell.terminals.panes[&pane].clone()
+            })
+            .unwrap();
+        frames(cx, 2);
+        assert_eq!(state(&split_term, cx), (true, true));
+        assert_eq!(state(&title_term, cx), (false, false));
+
+        window
+            .update(cx, |shell, w, cx| shell.focus_pane(owner, w, cx))
+            .unwrap();
+        frames(cx, 2);
+        assert_eq!(
+            state(&split_term, cx),
+            (true, true),
+            "a split terminal pane stays on screen while its sibling chat has focus"
+        );
+
+        window
+            .update(cx, |shell, w, cx| shell.open_inbox(w, cx))
+            .unwrap();
+        frames(cx, 2);
+        assert_eq!(state(&split_term, cx), (false, false));
+        cx.update(|_| {});
+        let under_inbox = passes(cx);
+        split_term.update(cx, |t, cx| t.output_arrived(cx));
+        cx.run_until_parked();
+        assert_eq!(
+            passes(cx),
+            under_inbox,
+            "terminal pane covered by Inbox draws nothing"
+        );
+
+        window
+            .update(cx, |shell, w, cx| {
+                shell.close_app_view(w, cx);
+                shell.open_settings(Section::General, w, cx);
+            })
+            .unwrap();
+        frames(cx, 2);
+        assert_eq!(state(&split_term, cx), (false, false));
+
+        window
+            .update(cx, |shell, w, cx| {
+                shell.close_settings(w, cx);
+                shell.update_preferences(cx, |p| p.monos = true);
+                let project = shell.workspace.project.clone();
+                shell.mono_manager().update(cx, |monos, cx| {
+                    let id = monos.create_test_mono(vec![project]).id.clone();
+                    monos.open(&id, w, cx);
+                });
+            })
+            .unwrap();
+        frames(cx, 2);
+        assert_eq!(state(&split_term, cx), (false, false));
+        cx.update(|_| {});
+        let under_mono = passes(cx);
+        split_term.update(cx, |t, cx| t.output_arrived(cx));
+        cx.run_until_parked();
+        assert_eq!(
+            passes(cx),
+            under_mono,
+            "terminal pane covered by a Mono draws nothing"
+        );
+
+        // Leaving the Mono brings the split terminal back on screen.
+        window
+            .update(cx, |shell, w, cx| shell.open(owner, w, cx))
+            .unwrap();
+        frames(cx, 2);
+        assert_eq!(state(&split_term, cx), (true, true));
+
+        // A dock terminal moved into a pane is also synced when hidden.
+        let moved_term = window
+            .update(cx, |shell, w, cx| {
+                let project = shell.workspace.project.clone();
+                let term = shell.add_dock_terminal(&project, project.clone(), true, cx);
+                let pos = shell.visible_tabs(cx).len();
+                shell.drop_dock_terminal(0, None, Some(pos), w, cx);
+                term
+            })
+            .unwrap();
+        frames(cx, 2);
+        assert_eq!(state(&moved_term, cx), (true, true));
+        assert_eq!(state(&split_term, cx), (false, false));
+        window
+            .update(cx, |shell, w, cx| shell.open(owner, w, cx))
+            .unwrap();
+        frames(cx, 2);
+        assert_eq!(state(&moved_term, cx), (false, false));
+
+        // A restored pane spawned during render also pauses once hidden or
+        // when switching projects.
+        window
+            .update(cx, |shell, w, cx| {
+                shell.open_terminal_pane(title_pane, w, cx);
+                shell.terminals.panes.remove(&title_pane);
+            })
+            .unwrap();
+        frames(cx, 2);
+        let restored_term = window
+            .read_with(cx, |shell, _| shell.terminals.panes[&title_pane].clone())
+            .unwrap();
+        assert_eq!(state(&restored_term, cx), (true, true));
+        window
+            .update(cx, |shell, w, cx| {
+                shell.workspace.add_project("/work/other-project");
+                shell.select_project("/work/other-project".into(), w, cx);
+            })
+            .unwrap();
+        frames(cx, 2);
+        assert_eq!(state(&restored_term, cx), (false, false));
+        assert_eq!(state(&split_term, cx), (false, false));
+        assert_eq!(state(&moved_term, cx), (false, false));
     }
 }

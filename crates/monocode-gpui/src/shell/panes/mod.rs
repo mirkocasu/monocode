@@ -805,16 +805,34 @@ impl Shell {
                 r.set_deferred(deferred, cx);
             });
         }
-        for id in self.shown_reviews.difference(&shown) {
-            if let Some(review) = self.reviews.get(id) {
-                review.update(cx, |review, cx| review.hide_editors(cx));
+        for (id, review) in &self.reviews {
+            if !shown.contains(id) && review.read(cx).visible() {
+                review.update(cx, |review, cx| review.set_visible(false, cx));
             }
         }
         self.shown_reviews = shown;
     }
+    /// Marks review panes absent from the current session surfaces invisible
+    /// before switching `self.git`'s project, so off-screen panes do not spawn
+    /// foreign checkouts or reload diffs on `GitChanged`.
+    pub(super) fn hide_offscreen_reviews(&mut self, cx: &mut Context<Self>) {
+        if self.reviews.is_empty() {
+            return;
+        }
+        let shown: HashSet<i64> = self
+            .session_surfaces(crate::motion::now(cx), cx)
+            .into_iter()
+            .collect();
+        for (id, review) in &self.reviews {
+            if !shown.contains(id) && review.read(cx).visible() {
+                review.update(cx, |review, cx| review.set_visible(false, cx));
+            }
+        }
+        self.shown_reviews.retain(|id| shown.contains(id));
+    }
     /// The panes [`Self::workspace_body`] draws: none while a page or a Mono
     /// covers the workspace.
-    fn session_surfaces(&self, now: std::time::Instant, cx: &App) -> Vec<i64> {
+    pub(super) fn session_surfaces(&self, now: std::time::Instant, cx: &App) -> Vec<i64> {
         if self.workspace_covered(cx) {
             return Vec::new();
         }
