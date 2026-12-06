@@ -2260,7 +2260,7 @@ fn extract_output_id(output: &str, raw_output: Option<&Value>, keys: &[&str]) ->
     for key in keys {
         if let Some(rest) = output.split(key).nth(1) {
             let candidate = rest
-                .trim_start_matches(|c: char| matches!(c, ':' | '=' | '"' | '\'' | ' '))
+                .trim_start_matches([':', '=', '"', '\'', ' '])
                 .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_'))
                 .next()
                 .unwrap_or("");
