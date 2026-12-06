@@ -10,9 +10,7 @@ use gpui::{
 };
 use monocode_core::resources::{self, OwnedProcess, Pressure, Sample};
 use std::{
-    cell::Cell,
     collections::{HashMap, HashSet},
-    rc::Rc,
     time::{Duration, Instant},
 };
 
@@ -68,7 +66,6 @@ impl ResourceMonitor {
     pub(crate) fn new(cx: &mut Context<Self>) -> Self {
         if crate::outside::live(cx) {
             let mut last_poll: Option<Instant> = None;
-            let sampling = Rc::new(Cell::new(false));
             schedule::every(cx, POLL, Rule::Active, move |this: &mut Self, _, cx| {
                 let lateness = crate::hang_watchdog::take_lateness(cx);
                 let now = Instant::now();
@@ -78,25 +75,7 @@ impl ResourceMonitor {
                 let since = last_poll
                     .replace(now)
                     .filter(|since| now.duration_since(*since) < POLL * 2);
-                let Some(since) = since else {
-                    this.pressure.pause();
-                    return Next::Every;
-                };
-                if sampling.replace(true) {
-                    return Next::Every;
-                }
-                let stall_share = (lateness.as_secs_f64()
-                    / now.duration_since(since).as_secs_f64().max(f64::EPSILON))
-                .min(1.);
-                let usage = cx.background_executor().spawn(async { resources::usage() });
-                let done = sampling.clone();
-                cx.spawn(async move |this, cx| {
-                    let usage = usage.await;
-                    done.set(false);
-                    let sample = Sample { usage, stall_share };
-                    let _ = this.update(cx, |this, cx| this.observe(sample, now, cx));
-                })
-                .detach();
+                this.poll(since, now, lateness, cx);
                 Next::Every
             });
         }
@@ -117,6 +96,25 @@ impl ResourceMonitor {
             scroll: ScrollHandle::new(),
             refresh: None,
         }
+    }
+    /// Samples the machine, a few microseconds of system calls, and the
+    /// main thread's lateness since the previous poll.
+    fn poll(
+        &mut self,
+        since: Option<Instant>,
+        now: Instant,
+        lateness: Duration,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(since) = since else {
+            self.pressure.pause();
+            return;
+        };
+        let stall_share = (lateness.as_secs_f64()
+            / now.duration_since(since).as_secs_f64().max(f64::EPSILON))
+        .min(1.);
+        let usage = resources::usage();
+        self.observe(Sample { usage, stall_share }, now, cx);
     }
     fn observe(&mut self, sample: Sample, now: Instant, cx: &mut Context<Self>) {
         let before = (self.pressure.active, self.pressure.reasons.clone());
@@ -857,6 +855,26 @@ mod tests {
                 "work that will not leave times out"
             );
         });
+    }
+
+    #[gpui::test]
+    fn a_poll_observes_its_sample_without_a_task_hop(cx: &mut gpui::TestAppContext) {
+        let monitor = cx.new(ResourceMonitor::new);
+        cx.run_until_parked();
+        let start = Instant::now();
+        monitor.update(cx, |monitor, cx| {
+            monitor.poll(None, start, Duration::ZERO, cx);
+            // The main thread stalled through every poll after the first.
+            for s in 1..=3 {
+                let since = start + POLL * (s - 1);
+                monitor.poll(Some(since), start + POLL * s, POLL, cx);
+            }
+            assert!(monitor.chip_shown(), "each sample counted as it was taken");
+        });
+        assert!(
+            !cx.executor().tick(),
+            "nothing is left to wake the main thread for"
+        );
     }
 
     #[gpui::test]

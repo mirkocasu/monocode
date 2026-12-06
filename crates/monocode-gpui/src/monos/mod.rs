@@ -152,6 +152,9 @@ impl Monos {
     pub(crate) fn monos(&self) -> &[Mono] {
         &self.roster.data.monos
     }
+    pub(crate) fn roster_loaded(&self) -> bool {
+        self.roster.loaded
+    }
     pub(crate) fn has_monos(&self) -> bool {
         !self.roster.data.monos.is_empty()
     }
@@ -409,8 +412,8 @@ impl Monos {
             store,
             root,
             prefs,
-            error: roster_error,
-            roster: roster::State::new(roster, None),
+            error: roster_error.clone(),
+            roster: roster::State::new(roster, None, roster_error.is_none()),
             scheduler: scheduler::State::default(),
             host: host::State::new(bridge, None),
             cards: cards::State::default(),

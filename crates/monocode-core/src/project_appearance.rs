@@ -260,13 +260,14 @@ pub fn import_image(
     Ok(path.to_string_lossy().into_owned())
 }
 
-/// The file names of the images `appearances` and the global background use.
-/// Names rather than paths: `import_image` names each copy by its content, and
-/// the data folder a saved path starts with can be spelled differently on
-/// another launch (`--monocode-db`, a moved or symlinked folder).
+/// The file names of the images `appearances` and any `other_paths` (such as
+/// the global background or Mono backgrounds) use. Names rather than paths:
+/// `import_image` names each copy by its content, and the data folder a saved
+/// path starts with can be spelled differently on another launch
+/// (`--monocode-db`, a moved or symlinked folder).
 pub fn referenced_images<'a>(
     appearances: impl IntoIterator<Item = &'a ProjectAppearance>,
-    global_background: Option<&'a str>,
+    other_paths: impl IntoIterator<Item = &'a str>,
 ) -> HashSet<OsString> {
     appearances
         .into_iter()
@@ -274,7 +275,7 @@ pub fn referenced_images<'a>(
             let background = appearance.background.as_ref().map(|b| b.path.as_str());
             appearance.logo.as_deref().into_iter().chain(background)
         })
-        .chain(global_background)
+        .chain(other_paths)
         .filter_map(|path| Path::new(path).file_name().map(OsStr::to_os_string))
         .collect()
 }
@@ -548,6 +549,7 @@ mod tests {
         let new_logo = make("b.png", "/work/a", true, 20);
         let background = make("c.png", "/work/b", false, 30);
         let global = make("d.png", "global", false, 40);
+        let mono_bg = make("m.png", "mono:1", false, 45);
         let replaced = make("e.png", "/work/b", false, 50);
         let unrelated = dir.path().join("images/notes.txt");
         std::fs::write(&unrelated, "keep").unwrap();
@@ -564,14 +566,14 @@ mod tests {
                 ..Default::default()
             },
         ];
-        let keep = referenced_images(&appearances, Some(&global));
+        let keep = referenced_images(&appearances, [global.as_str(), mono_bg.as_str()]);
 
         assert_eq!(sweep_images(&dir.path().join("images"), &keep), 2);
 
         for gone in [&old_logo, &replaced] {
             assert!(!Path::new(gone).exists(), "{gone}");
         }
-        for kept in [&new_logo, &background, &global] {
+        for kept in [&new_logo, &background, &global, &mono_bg] {
             assert!(Path::new(kept).exists(), "{kept}");
         }
         assert!(unrelated.exists());

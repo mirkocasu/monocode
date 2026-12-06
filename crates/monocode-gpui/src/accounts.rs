@@ -315,6 +315,8 @@ pub(crate) struct AccountData {
     pub(super) usage: HashMap<Key, Cached>,
     watches: HashMap<Key, Arc<AtomicUsize>>,
     watched_stamps: HashMap<Key, TimeStamp>,
+    visible_job: crate::schedule::JobId,
+    visible_job_active: bool,
     limited_count: Arc<AtomicUsize>,
     limited_job: Option<crate::schedule::JobId>,
     pub(super) reset_actions: HashMap<Key, resets::ResetAction>,
@@ -331,6 +333,8 @@ pub(crate) struct AccountData {
     identity_fetcher: Option<IdentityFetcher>,
     #[cfg(test)]
     pub(crate) provider_loads: usize,
+    #[cfg(test)]
+    visible_ticks: usize,
 }
 impl EventEmitter<AccountEvent> for AccountData {}
 impl EventEmitter<UsageTick> for AccountData {}
@@ -363,13 +367,19 @@ impl AccountData {
         identity_fetcher: Option<IdentityFetcher>,
         cx: &mut Context<Self>,
     ) -> Self {
-        crate::schedule::every(
+        let visible_job = crate::schedule::every(
             cx,
             USAGE_CLOCK_INTERVAL,
             crate::schedule::Rule::Visible,
             |this: &mut Self, _, cx| {
-                this.tick_visible(cx);
-                crate::schedule::Next::Every
+                #[cfg(test)]
+                {
+                    this.visible_ticks += 1;
+                }
+                this.visible_job_active = true;
+                let next = this.tick_visible(cx);
+                this.visible_job_active = next != crate::schedule::Next::Idle;
+                next
             },
         );
         let limited_count = Arc::new(AtomicUsize::new(0));
@@ -392,6 +402,8 @@ impl AccountData {
             usage: HashMap::new(),
             watches: HashMap::new(),
             watched_stamps: HashMap::new(),
+            visible_job,
+            visible_job_active: true,
             limited_count,
             limited_job,
             reset_actions: HashMap::new(),
@@ -408,6 +420,8 @@ impl AccountData {
             identity_fetcher,
             #[cfg(test)]
             provider_loads: 0,
+            #[cfg(test)]
+            visible_ticks: 0,
         };
         this.rebuild_lists();
         this
@@ -427,6 +441,7 @@ impl AccountData {
     pub(crate) fn set_usage_entry(&mut self, key: Key, snapshot: Snapshot, cx: &mut Context<Self>) {
         self.usage.entry(key).or_default().complete(Ok(snapshot));
         self.refresh_watched_stamps();
+        self.wake_visible_job(cx);
         cx.notify();
     }
 
@@ -520,7 +535,22 @@ impl AccountData {
         self.watched_stamps = self.collect_watched_stamps(now_ms);
     }
 
-    fn tick_visible(&mut self, cx: &mut Context<Self>) {
+    fn needs_visible_tick(&self) -> bool {
+        self.watches
+            .values()
+            .any(|count| count.load(Ordering::Relaxed) > 0)
+            || !self.usage.is_empty()
+            || !self.reset_actions.is_empty()
+    }
+
+    pub(super) fn wake_visible_job(&mut self, cx: &mut App) {
+        if !self.visible_job_active && self.needs_visible_tick() {
+            self.visible_job_active = true;
+            crate::schedule::wake(self.visible_job, cx);
+        }
+    }
+
+    fn tick_visible(&mut self, cx: &mut Context<Self>) -> crate::schedule::Next {
         let watched = self.active_watches();
         for key in watched {
             self.refresh(key, false, cx);
@@ -542,9 +572,14 @@ impl AccountData {
             self.watched_stamps = stamps;
             cx.notify();
         }
+        if self.needs_visible_tick() {
+            crate::schedule::Next::Every
+        } else {
+            crate::schedule::Next::Idle
+        }
     }
 
-    pub(crate) fn watch_key(&mut self, key: Key) -> UsageWatch {
+    pub(crate) fn watch_key(&mut self, key: Key, cx: &mut App) -> UsageWatch {
         let count = self
             .watches
             .entry(key)
@@ -552,6 +587,7 @@ impl AccountData {
             .clone();
         count.fetch_add(1, Ordering::Relaxed);
         self.refresh_watched_stamps();
+        self.wake_visible_job(cx);
         UsageWatch { count }
     }
 
@@ -764,6 +800,7 @@ impl AccountData {
         state.fetching = true;
         state.attempted = Some(now_inst);
         let generation = state.generation;
+        self.wake_visible_job(cx);
         let request = key.clone();
         let work = cx.background_executor().spawn(async move {
             fetcher(request.kind, &request.profile, request.model().as_deref())
@@ -2086,7 +2123,7 @@ mod tests {
                 fetch_count.fetch_add(1, Ordering::SeqCst);
                 Ok(Snapshot::default())
             }));
-            let watch = data.watch_key(Key::new(Kind::Codex, Profile::default(), None));
+            let watch = data.watch_key(Key::new(Kind::Codex, Profile::default(), None), cx);
             data.refresh_account(Kind::Codex, accounts::DEFAULT, None, true, cx);
             watch
         });
@@ -2281,5 +2318,107 @@ mod tests {
         assert_eq!(active_remaining.shown, 5.);
         assert!((active_remaining.fraction() - 0.05).abs() < 1e-6);
         assert_eq!(active_remaining.short_label(), "5% left");
+    }
+
+    #[gpui::test]
+    fn visible_usage_clock_idles_when_unused_and_wakes_on_watch_or_refresh(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let store =
+            Database::new(monocode_core::store::Store::open(Path::new(":memory:")).unwrap());
+        cx.update(|cx| install(store, cx));
+        let data = cx.update(|cx| get(cx).unwrap());
+        // Open a bare visible window (no UsageFooter) so Rule::Visible jobs can run.
+        let _window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| cx.new(|_| gpui::Empty))
+                .unwrap()
+        });
+        cx.run_until_parked();
+
+        // First 30 s beat sees nothing watched or cached and goes idle.
+        cx.executor().advance_clock(USAGE_CLOCK_INTERVAL);
+        cx.run_until_parked();
+        let after_first = data.read_with(cx, |data, _| data.visible_ticks);
+        assert_eq!(after_first, 1);
+
+        cx.executor().advance_clock(USAGE_CLOCK_INTERVAL * 5);
+        cx.run_until_parked();
+        assert_eq!(
+            data.read_with(cx, |data, _| data.visible_ticks),
+            after_first,
+            "idle usage clock must not wake every 30 s when nothing is watched or cached"
+        );
+
+        let fetches = Arc::new(AtomicUsize::new(0));
+        let fetch_count = fetches.clone();
+        let codex_key = Key::new(Kind::Codex, Profile::default(), None);
+        let watch = data.update(cx, |data, cx| {
+            data.set_usage_fetcher(Arc::new(move |_, _, _| {
+                fetch_count.fetch_add(1, Ordering::SeqCst);
+                Ok(Snapshot::default())
+            }));
+            data.watch_key(codex_key.clone(), cx)
+        });
+        cx.run_until_parked();
+        let after_watch = data.read_with(cx, |data, _| data.visible_ticks);
+        assert!(
+            after_watch > after_first,
+            "watching a key wakes the idle usage clock"
+        );
+        assert_eq!(fetches.load(Ordering::SeqCst), 1);
+
+        cx.executor().advance_clock(USAGE_CLOCK_INTERVAL);
+        cx.run_until_parked();
+        let after_cadence = data.read_with(cx, |data, _| data.visible_ticks);
+        assert!(
+            after_cadence > after_watch,
+            "watched key keeps the 30 s usage clock ticking"
+        );
+
+        // Dropping the watch keeps the clock alive only until the unwatched entry expires.
+        drop(watch);
+        cx.executor()
+            .advance_clock(UNWATCHED_TTL + USAGE_CLOCK_INTERVAL);
+        cx.run_until_parked();
+        data.read_with(cx, |data, _| {
+            assert!(
+                data.usage_state(Kind::Codex, accounts::DEFAULT, None)
+                    .is_none(),
+                "unwatched entry is pruned once UNWATCHED_TTL passes"
+            );
+        });
+        let after_prune = data.read_with(cx, |data, _| data.visible_ticks);
+        cx.executor().advance_clock(USAGE_CLOCK_INTERVAL * 5);
+        cx.run_until_parked();
+        assert_eq!(
+            data.read_with(cx, |data, _| data.visible_ticks),
+            after_prune,
+            "usage clock returns to idle once watches and cached entries are empty"
+        );
+
+        // An unwatched refresh while idle wakes the clock so UNWATCHED_TTL pruning still runs.
+        data.update(cx, |data, cx| {
+            data.refresh_account(Kind::Claude, accounts::DEFAULT, None, true, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(fetches.load(Ordering::SeqCst), 2);
+        cx.executor()
+            .advance_clock(UNWATCHED_TTL + USAGE_CLOCK_INTERVAL);
+        cx.run_until_parked();
+        data.read_with(cx, |data, _| {
+            assert!(
+                data.usage_state(Kind::Claude, accounts::DEFAULT, None)
+                    .is_none(),
+                "unwatched refresh entry is pruned after waking the idle clock"
+            );
+        });
+        let after_unwatched_prune = data.read_with(cx, |data, _| data.visible_ticks);
+        cx.executor().advance_clock(USAGE_CLOCK_INTERVAL * 5);
+        cx.run_until_parked();
+        assert_eq!(
+            data.read_with(cx, |data, _| data.visible_ticks),
+            after_unwatched_prune,
+            "usage clock returns to idle after pruning the unwatched refresh entry"
+        );
     }
 }

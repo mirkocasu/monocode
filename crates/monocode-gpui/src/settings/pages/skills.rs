@@ -777,12 +777,17 @@ impl SettingsView {
                             .child(label)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if let Some(path) = this.skills.preview.clone() {
-                                    if value {
-                                        this.skills.source_paths.insert(path);
+                                    let changed = if value {
+                                        this.skills.source_paths.insert(path.clone())
                                     } else {
-                                        this.skills.source_paths.remove(&path);
+                                        this.skills.source_paths.remove(&path)
+                                    };
+                                    if changed {
+                                        cx.emit(crate::settings::SettingsEvent::SkillSourceMode(
+                                            path, value,
+                                        ));
+                                        cx.notify();
                                     }
-                                    cx.notify();
                                 }
                             }))
                     }),
