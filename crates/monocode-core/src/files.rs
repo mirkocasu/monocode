@@ -648,6 +648,19 @@ mod tests {
             .any(|n| n == name)
     }
 
+    fn init_repo(root: &Path) {
+        let git = |args: &[&str]| {
+            assert!(crate::util::git::git(root).isolated().args(args).succeeds());
+        };
+        git(&["init", "-q"]);
+        git(&["config", "core.excludesFile", ""]);
+        git(&[
+            "config",
+            "core.hooksPath",
+            root.join(".git/hooks").to_str().unwrap(),
+        ]);
+    }
+
     #[test]
     fn split_stem_ext_keeps_dotfiles_whole() {
         assert_eq!(split_stem_ext("foo.ts"), ("foo", ".ts"));
@@ -855,7 +868,7 @@ mod tests {
     fn list_dir_marks_ignored_with_git_semantics() {
         let dir = tmp();
         let dir = dir.path();
-        assert!(crate::util::git::git(dir).args(["init", "-q"]).succeeds());
+        init_repo(dir);
         std::fs::write(
             dir.join(".gitignore"),
             "*.zzlog\n!keep.zzlog\n/zz-dist\nzz-build/\nnested/*.zztmp\n",
@@ -878,6 +891,51 @@ mod tests {
         assert!(!is_ignored(dir, "zz-build"));
         assert!(is_ignored(&dir.join("nested"), "x.zztmp"));
         assert!(!is_ignored(&dir.join("nested"), "x.txt"));
+    }
+
+    #[test]
+    fn test_repo_ignores_global_excludes_and_hooks() {
+        let temp = tmp();
+        let ignore = temp.path().join("global-ignore");
+        let bad_hooks = temp.path().join("bad-hooks");
+        let global_config = temp.path().join("global-gitconfig");
+        std::fs::write(&ignore, "*.txt\n").unwrap();
+        std::fs::create_dir(&bad_hooks).unwrap();
+        let git_path = |p: &Path| p.to_string_lossy().replace('\\', "/");
+        std::fs::write(
+            &global_config,
+            format!(
+                "[core]\n\texcludesFile = {}\n\thooksPath = {}\n",
+                git_path(&ignore),
+                git_path(&bad_hooks),
+            ),
+        )
+        .unwrap();
+        let root = temp.path().join("repo");
+        std::fs::create_dir(&root).unwrap();
+        init_repo(&root);
+        std::fs::create_dir_all(root.join("nested")).unwrap();
+        std::fs::write(root.join("nested").join("x.txt"), "x\n").unwrap();
+
+        let output = crate::util::git::git(&root.join("nested"))
+            .env("GIT_CONFIG_GLOBAL", &global_config)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .default_pathspecs()
+            .args(["check-ignore", "--stdin", "-z"])
+            .input(b"x.txt\0".to_vec())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(CHECK_IGNORE_NONE_MATCHED));
+        assert!(output.stdout.is_empty());
+        assert_eq!(
+            crate::util::git::git(&root)
+                .env("GIT_CONFIG_GLOBAL", &global_config)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(["config", "core.hooksPath"])
+                .value()
+                .as_deref(),
+            Some(root.join(".git/hooks").to_str().unwrap())
+        );
     }
 
     #[test]

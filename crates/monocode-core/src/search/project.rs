@@ -450,13 +450,19 @@ mod tests {
         }
     }
     fn git(root: &Path, args: &[&str]) {
-        assert!(std::process::Command::new("git")
-            .current_dir(root)
-            .args(args)
-            .output()
-            .unwrap()
-            .status
-            .success());
+        assert!(crate::util::git::git(root).isolated().args(args).succeeds());
+    }
+    fn init_repo(root: &Path) {
+        git(root, &["init", "--quiet"]);
+        git(root, &["config", "core.excludesFile", ""]);
+        git(
+            root,
+            &[
+                "config",
+                "core.hooksPath",
+                root.join(".git/hooks").to_str().unwrap(),
+            ],
+        );
     }
     #[test]
     fn fallback_finds_literal_content_and_unicode_columns_and_skips_binary() {
@@ -484,7 +490,7 @@ mod tests {
     #[test]
     fn git_search_honors_filters_and_never_parses_partial_records_at_cap() {
         let dir = tempfile::tempdir().unwrap();
-        git(dir.path(), &["init", "--quiet"]);
+        init_repo(dir.path());
         std::fs::write(dir.path().join("many.txt"), "needle\n".repeat(2000)).unwrap();
         std::fs::write(dir.path().join("other.rs"), "needle\n").unwrap();
         git(dir.path(), &["add", "."]);
@@ -547,7 +553,7 @@ mod tests {
     #[test]
     fn git_search_skips_binary_matches_and_finds_untracked_files() {
         let dir = tempfile::tempdir().unwrap();
-        git(dir.path(), &["init", "--quiet"]);
+        init_repo(dir.path());
         std::fs::write(dir.path().join("asset.bin"), b"needle\0binary").unwrap();
         std::fs::write(dir.path().join("tracked.rs"), "let needle = 1;\n").unwrap();
         git(dir.path(), &["add", "."]);
@@ -563,7 +569,7 @@ mod tests {
     fn regex_search_finds_columns_with_the_highlight_regex_with_or_without_git() {
         let plain = tempfile::tempdir().unwrap();
         let repo = tempfile::tempdir().unwrap();
-        git(repo.path(), &["init", "--quiet"]);
+        init_repo(repo.path());
         for dir in [plain.path(), repo.path()] {
             std::fs::write(dir.join("a.txt"), "version: v12 and v3\nnone here\n").unwrap();
         }
@@ -585,7 +591,7 @@ mod tests {
     fn include_filters_match_the_same_files_with_or_without_git() {
         let plain = tempfile::tempdir().unwrap();
         let repo = tempfile::tempdir().unwrap();
-        git(repo.path(), &["init", "--quiet"]);
+        init_repo(repo.path());
         let files = [
             "a.rs",
             "x.rsx",
@@ -630,12 +636,65 @@ mod tests {
     #[test]
     fn one_search_compiles_its_matcher_once() {
         let dir = tempfile::tempdir().unwrap();
-        git(dir.path(), &["init", "--quiet"]);
+        init_repo(dir.path());
         std::fs::write(dir.path().join("many.txt"), "a needle\n".repeat(50)).unwrap();
         git(dir.path(), &["add", "."]);
         let before = crate::search::compiled();
         let result = search_project(dir.path(), &options("needle"), &AtomicBool::new(false));
         assert_eq!(result.unwrap().matches.len(), 50);
         assert_eq!(crate::search::compiled() - before, 1);
+    }
+    #[test]
+    fn test_repo_ignores_global_excludes_and_hooks() {
+        let temp = tempfile::tempdir().unwrap();
+        let ignore = temp.path().join("global-ignore");
+        let bad_hooks = temp.path().join("bad-hooks");
+        let global_config = temp.path().join("global-gitconfig");
+        std::fs::write(&ignore, "*.rs\n").unwrap();
+        std::fs::create_dir(&bad_hooks).unwrap();
+        let git_path = |p: &Path| p.to_string_lossy().replace('\\', "/");
+        std::fs::write(
+            &global_config,
+            format!(
+                "[core]\n\texcludesFile = {}\n\thooksPath = {}\n",
+                git_path(&ignore),
+                git_path(&bad_hooks),
+            ),
+        )
+        .unwrap();
+        let root = temp.path().join("repo");
+        std::fs::create_dir(&root).unwrap();
+        init_repo(&root);
+        std::fs::write(root.join("new.rs"), "fn needle() {}\n").unwrap();
+
+        let found = crate::util::git::git(&root)
+            .env("GIT_CONFIG_GLOBAL", &global_config)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .default_pathspecs()
+            .args([
+                "grep",
+                "-z",
+                "-n",
+                "-I",
+                "--untracked",
+                "-F",
+                "-e",
+                "needle",
+            ])
+            .text()
+            .unwrap_or_default();
+        assert!(
+            found.contains("new.rs"),
+            "global excludesFile hid test fixture: {found:?}"
+        );
+        assert_eq!(
+            crate::util::git::git(&root)
+                .env("GIT_CONFIG_GLOBAL", &global_config)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(["config", "core.hooksPath"])
+                .value()
+                .as_deref(),
+            Some(root.join(".git/hooks").to_str().unwrap())
+        );
     }
 }
