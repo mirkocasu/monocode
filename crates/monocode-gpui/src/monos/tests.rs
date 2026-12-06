@@ -4046,3 +4046,75 @@ fn monos_of_an_in_memory_store_share_one_folder_under_the_data_dir(cx: &mut Test
     first.read_with(cx, |monos, _| assert_eq!(monos.root, expected));
     second.read_with(cx, |monos, _| assert_eq!(monos.root, expected));
 }
+
+#[gpui::test]
+fn contributions_for_skips_landed_check_outside_live(cx: &mut TestAppContext) {
+    use monocode_core::contributions::{Contribution, Kind};
+
+    let db = Store::open(std::path::Path::new(":memory:")).unwrap();
+    let session = db.create("codex", "/nonexistent-checkout").unwrap().id;
+    let today = chrono::Local::now().date_naive();
+    let now = monocode_core::time::now_ms();
+    db.record_contribution(
+        &Contribution {
+            session,
+            kind: Kind::Commit,
+            reference: "abc1234".into(),
+            at: now,
+            additions: 5,
+            deletions: 1,
+        },
+        false,
+    )
+    .unwrap();
+    db.record_contribution(
+        &Contribution {
+            session,
+            kind: Kind::Opened,
+            reference: "acme/app#42".into(),
+            at: now,
+            additions: 0,
+            deletions: 0,
+        },
+        false,
+    )
+    .unwrap();
+    let store = crate::store::Database::new(db);
+    let monos = cx.new(|cx| {
+        Monos::new(
+            store,
+            gpui::WeakEntity::new_invalid(),
+            crate::settings::Preferences::default(),
+            None,
+            crate::ui::AnchorSlot::default(),
+            cx,
+        )
+    });
+    let mono = Mono {
+        id: "mono-r2-13".into(),
+        session_id: Some(session),
+        name: "Checker".into(),
+        ..Default::default()
+    };
+    monos.update(cx, |m, cx| {
+        let _ = m.contributions_for(&mono, today, cx);
+    });
+    cx.run_until_parked();
+    monos.update(cx, |m, cx| {
+        let loaded = m
+            .surfaces
+            .overview
+            .contributions
+            .get(&mono.id)
+            .expect("contributions loaded");
+        assert!(
+            loaded.landed_checked.is_none(),
+            "non-live tests must not run check_landed / gh pr view"
+        );
+        let (days, merged_today) = m.contributions_for(&mono, today, cx);
+        let day = days.last().unwrap();
+        assert_eq!(day.commits, 1);
+        assert_eq!(day.opened, 1);
+        assert_eq!(merged_today, 0);
+    });
+}

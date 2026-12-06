@@ -68,7 +68,7 @@ pub(super) struct Loaded {
     days: Arc<Vec<Day>>,
     /// Pull requests merged today, by the Mono or after it opened them.
     merged_today: usize,
-    landed_checked: Instant,
+    pub(super) landed_checked: Option<Instant>,
 }
 
 /// Every day from the graph's first Sunday through `today`, with what was
@@ -593,7 +593,11 @@ impl Monos {
                 .contributions_loading
                 .insert(mono.id.clone())
         {
-            let landed = loaded.is_none_or(|l| l.landed_checked.elapsed() > LANDED_EVERY);
+            let landed = crate::outside::live(cx)
+                && loaded.is_none_or(|l| {
+                    l.landed_checked
+                        .is_none_or(|at| at.elapsed() > LANDED_EVERY)
+                });
             let mut sessions: Vec<i64> = mono.session_id.into_iter().collect();
             sessions.extend(mono.launches.iter().map(|l| l.session_id));
             sessions.extend(mono.habit_sessions.iter().copied());
@@ -623,9 +627,14 @@ impl Monos {
                 let (days, merged_today, landed) = work.await;
                 let _ = this.update(cx, |this, cx| {
                     this.surfaces.overview.contributions_loading.remove(&id);
-                    let landed_checked = match this.surfaces.overview.contributions.get(&id) {
-                        Some(old) if !landed => old.landed_checked,
-                        _ => Instant::now(),
+                    let landed_checked = if landed {
+                        Some(Instant::now())
+                    } else {
+                        this.surfaces
+                            .overview
+                            .contributions
+                            .get(&id)
+                            .and_then(|old| old.landed_checked)
                     };
                     this.surfaces.overview.contributions.insert(
                         id,
