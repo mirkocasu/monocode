@@ -6,6 +6,9 @@ import type { View } from "react-native";
 
 const runtime = vi.hoisted(() => ({
   os: "android",
+  scheme: "dark",
+  nativeGlass: false,
+  glass: {} as { isInteractive?: boolean; style?: unknown[] },
   blur: {} as {
     blurTarget?: unknown;
     blurMethod?: string;
@@ -20,8 +23,11 @@ vi.mock("expo-blur", () => ({
   },
 }));
 vi.mock("expo-glass-effect", () => ({
-  isLiquidGlassAvailable: () => false,
-  GlassView: () => null,
+  isLiquidGlassAvailable: () => runtime.nativeGlass,
+  GlassView: (props: typeof runtime.glass) => {
+    runtime.glass = props;
+    return null;
+  },
 }));
 vi.mock("expo-haptics", () => ({ impactAsync: vi.fn() }));
 vi.mock("expo-linear-gradient", () => ({
@@ -36,6 +42,9 @@ vi.mock("react-native", () => ({
     },
   },
   StyleSheet: { hairlineWidth: 1 },
+  View: ({ style }: { style: object[] }) => (
+    <div data-tint style={Object.assign({}, ...style)} />
+  ),
   Pressable: () => null,
 }));
 vi.mock("react-native-reanimated", () => ({
@@ -47,20 +56,57 @@ vi.mock("react-native-reanimated", () => ({
   useAnimatedStyle: () => ({}),
 }));
 vi.mock("@/ui/theme", () => ({
-  useScheme: () => "dark",
+  useScheme: () => runtime.scheme,
   withAlpha: (color: string, alpha: number) => `${color}:${alpha}`,
   themedStyles: (fn: (colors: { surface: string }) => object) => () =>
     fn({ surface: "surface" }),
 }));
 let root: ReturnType<typeof createRoot>;
+let container: HTMLDivElement;
 beforeEach(() => {
   (
     globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }
   ).IS_REACT_ACT_ENVIRONMENT = true;
   runtime.os = "android";
-  root = createRoot(document.createElement("div"));
+  runtime.scheme = "dark";
+  runtime.nativeGlass = false;
+  container = document.createElement("div");
+  root = createRoot(container);
 });
 afterEach(() => act(() => root.unmount()));
+it("uses soft white for Android light-mode surfaces, with and without a blur target", () => {
+  runtime.scheme = "light";
+  act(() => root.render(<LiquidView>Settings</LiquidView>));
+  expect(
+    (container.querySelector("[data-tint]") as HTMLElement).style.backgroundColor,
+  ).toBe("rgba(255, 255, 255, 0.88)");
+  expect(container.querySelector("[data-tint]")?.nextSibling?.textContent).toBe(
+    "Settings",
+  );
+  act(() =>
+    root.render(
+      <GlassBlurTarget value={createRef<View>()}>
+        <LiquidView>Project</LiquidView>
+      </GlassBlurTarget>,
+    ),
+  );
+  expect(
+    (container.querySelector("[data-tint]") as HTMLElement).style.backgroundColor,
+  ).toBe("rgba(255, 255, 255, 0.88)");
+  runtime.os = "ios";
+  act(() => root.render(<LiquidView>Project</LiquidView>));
+  expect(runtime.blur.style).not.toContainEqual({
+    backgroundColor: "rgba(255,255,255,0.88)",
+  });
+  expect(container.querySelector("[data-tint]")).toBeNull();
+});
+it("keeps an explicitly supplied surface tint", () => {
+  runtime.scheme = "light";
+  act(() => root.render(<LiquidView tintColor="pink">Project</LiquidView>));
+  expect(
+    (container.querySelector("[data-tint]") as HTMLElement).style.backgroundColor,
+  ).toBe("pink");
+});
 it("enables Android blur against an explicit target and lightens the surface overlay", () => {
   const target = createRef<View>();
   act(() =>
@@ -103,4 +149,23 @@ it("preserves the untargeted fallback and iOS blur settings", () => {
   );
   expect(runtime.blur.blurMethod).toBeUndefined();
   expect(runtime.blur.blurTarget).toBeUndefined();
+});
+
+const clipped = (style: unknown[] = []) =>
+  style.flat().some((part) => (part as { overflow?: string } | null)?.overflow === "hidden");
+
+it("leaves interactive native glass unclipped so it can stretch past its frame", () => {
+  runtime.os = "ios";
+  runtime.nativeGlass = true;
+  act(() => root.render(<LiquidView interactive><span>Search</span></LiquidView>));
+  expect(runtime.glass.isInteractive).toBe(true);
+  expect(clipped(runtime.glass.style)).toBe(false);
+});
+
+it("keeps still native glass clipped to its frame", () => {
+  runtime.os = "ios";
+  runtime.nativeGlass = true;
+  act(() => root.render(<LiquidView><span>Title</span></LiquidView>));
+  expect(runtime.glass.isInteractive).toBe(false);
+  expect(clipped(runtime.glass.style)).toBe(true);
 });

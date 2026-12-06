@@ -12,6 +12,8 @@ const desktop = vi.hoisted(() => ({
   startSession: vi.fn(),
   sendMessage: vi.fn(),
   offline: false,
+  sessionBranch: "main",
+  pushedIn: true,
   page: "chat",
   focused: true,
   os: "ios",
@@ -164,7 +166,7 @@ vi.mock("@/features/mascots/ProjectMascot", () => ({
 }));
 vi.mock("@/features/models/sessionChoice", () => ({
   useSessionChoice: (_project: Project, sessionId?: string) => ({
-    session: sessionId ? { id: sessionId, branch: "main" } : undefined,
+    session: sessionId ? { id: sessionId, branch: desktop.sessionBranch } : undefined,
     accounts: {},
   }),
   useForgetChoiceOnLeave: () => {},
@@ -179,13 +181,22 @@ vi.mock("@/features/sessions/Composer", () => ({
   Composer: ({
     workspace,
     active,
+    projectId,
+    worktreePath,
     onSend,
   }: {
     workspace?: ReactNode;
     active?: boolean;
+    projectId?: string;
+    worktreePath?: string;
     onSend: (text: string, attachments: never[]) => Promise<void>;
   }) => (
-    <section data-composer data-active={String(active)}>
+    <section
+      data-composer
+      data-active={String(active)}
+      data-project={projectId}
+      data-worktree={worktreePath}
+    >
       {workspace}
       <button onClick={() => void onSend("Build the app", [])}>Send</button>
     </section>
@@ -345,7 +356,7 @@ vi.mock("@/ui/theme", () => {
   };
 });
 vi.mock("@/ui/usePushedIn", () => ({
-  usePushedIn: () => true,
+  usePushedIn: () => desktop.pushedIn,
   usePushStarted: () => true,
 }));
 
@@ -390,6 +401,8 @@ describe("new session composer workspace", () => {
     desktop.startSession.mockReset().mockResolvedValue("started-session");
     desktop.sendMessage.mockReset().mockResolvedValue(undefined);
     desktop.offline = false;
+    desktop.sessionBranch = "main";
+    desktop.pushedIn = true;
     desktop.page = "chat";
     desktop.focused = true;
     desktop.os = "ios";
@@ -440,14 +453,39 @@ describe("new session composer workspace", () => {
     expect(active()).toBe("false");
   });
 
-  it("keeps circular Android project/settings controls after switching projects", () => {
+  it("defers root preloading until an existing session finishes pushing in", () => {
+    desktop.pushedIn = false;
+    render("existing-session");
+    expect(container.querySelector("[data-composer]")!.hasAttribute("data-project")).toBe(false);
+    desktop.pushedIn = true;
+    render("existing-session");
+    expect(container.querySelector("[data-composer]")!.getAttribute("data-project")).toBe(project.id);
+  });
+  it("preloads roots on the empty-session page without waiting for a session push", () => {
+    desktop.pushedIn = false;
+    render();
+    expect(container.querySelector("[data-composer]")!.getAttribute("data-project")).toBe(project.id);
+  });
+  it("keeps session mentions enabled when a saved branch no longer matches the checkout", () => {
+    desktop.sessionBranch = "old-feature-branch";
+    render("existing-session");
+    expect(container.querySelector("[data-composer]")!.getAttribute("data-project")).toBe(project.id);
+  });
+  it("scopes session mentions to the matching worktree when present", () => {
+    desktop.sessionBranch = desktop.existing.name;
+    render("existing-session");
+    expect(container.querySelector("[data-composer]")!.getAttribute("data-worktree")).toBe(desktop.existing.path);
+  });
+
+  it("keeps the circular Android drawer button after switching projects", () => {
     desktop.os = "android";
     render();
     // The drawer's button, where the project switcher was.
-    for (const label of ["Projects and monos", "Settings"]) {
-      expect(button(label).style.borderRadius).toBe("22px");
-      expect(button(label).hasAttribute("data-glass")).toBe(true);
-    }
+    expect(button("Projects and monos").style.borderRadius).toBe("22px");
+    expect(button("Projects and monos").hasAttribute("data-glass")).toBe(true);
+    // Settings lives in the drawer, not on the project's header.
+    expect(container.querySelector('[aria-label="Settings"]')).toBeNull();
+    expect(desktop.header.headerRight).toBeUndefined();
     act(() =>
       root.render(
         <ProjectScreen
@@ -457,7 +495,7 @@ describe("new session composer workspace", () => {
       ),
     );
     expect(button("Projects and monos").style.borderRadius).toBe("22px");
-    expect(button("Settings").hasAttribute("data-glass")).toBe(true);
+    expect(button("Projects and monos").hasAttribute("data-glass")).toBe(true);
     expect(desktop.header.headerTitleAlign).toBe("center");
   });
 
@@ -546,6 +584,8 @@ describe("new session composer workspace", () => {
     click("Current checkout");
     expect(container.querySelector('[aria-label="New worktree"]')).toBeNull();
     desktop.offline = false;
+    desktop.sessionBranch = "main";
+    desktop.pushedIn = true;
     desktop.page = "chat";
     desktop.focused = true;
     render("existing-session");
