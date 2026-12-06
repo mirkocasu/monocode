@@ -20,7 +20,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -60,16 +60,22 @@ pub(crate) fn mcp_accounts(cx: &App, project: &str) -> monocode_core::mcp::Accou
     }
 }
 
-fn load_from_store(store: &Database) -> (Option<PathBuf>, Book, Option<String>) {
+fn load_from_store(
+    store: &Database,
+    book_version: Option<&AtomicU64>,
+) -> (Option<PathBuf>, Book, Option<String>, u64) {
     match locked(store) {
         Ok(s) => {
             let dir = s.data_dir().map(Path::to_path_buf);
             match s.provider_accounts() {
-                Ok(book) => (dir, book, None),
-                Err(err) => (dir, Book::default(), Some(err)),
+                Ok(book) => {
+                    let version = book_version.map_or(0, |v| v.fetch_add(1, Ordering::SeqCst) + 1);
+                    (dir, book, None, version)
+                }
+                Err(err) => (dir, Book::default(), Some(err), 0),
             }
         }
-        Err(err) => (None, Book::default(), Some(err)),
+        Err(err) => (None, Book::default(), Some(err), 0),
     }
 }
 
@@ -77,7 +83,7 @@ pub(crate) fn install(store: Database, cx: &mut App) {
     if cx.try_global::<Shared>().is_some() {
         return;
     }
-    let (root, book, load_error) = load_from_store(&store);
+    let (root, book, load_error, _) = load_from_store(&store, None);
     let root = root.or_else(|| {
         load_error
             .is_none()
@@ -325,6 +331,8 @@ pub(crate) struct AccountData {
     identity_retry_after: HashMap<(Kind, String), Instant>,
     identity_generation: HashMap<(Kind, String), u64>,
     store: Database,
+    book_version: Arc<AtomicU64>,
+    applied_book_version: u64,
     load_error: Option<String>,
     pub(super) error: Option<String>,
     pub(super) working: bool,
@@ -412,6 +420,8 @@ impl AccountData {
             identity_retry_after: HashMap::new(),
             identity_generation: HashMap::new(),
             store,
+            book_version: Arc::new(AtomicU64::new(0)),
+            applied_book_version: 0,
             load_error,
             error: None,
             working: false,
@@ -473,6 +483,21 @@ impl AccountData {
     #[cfg(test)]
     pub(crate) fn replace_book_for_test(&mut self, book: Book, cx: &mut Context<Self>) {
         self.apply_loaded_book(book, None, cx);
+    }
+
+    fn apply_versioned_book(
+        &mut self,
+        book: Book,
+        version: u64,
+        announced: Option<(Kind, &str)>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if version <= self.applied_book_version {
+            return false;
+        }
+        self.applied_book_version = version;
+        self.apply_loaded_book(book, announced, cx);
+        true
     }
 
     /// `announced` is an account the caller already emitted `Removing` for.
@@ -846,11 +871,12 @@ impl AccountData {
 
     pub(crate) fn reload(&mut self, cx: &mut Context<Self>) {
         let store = self.store.clone();
+        let book_version = self.book_version.clone();
         let work = cx
             .background_executor()
-            .spawn(async move { load_from_store(&store) });
+            .spawn(async move { load_from_store(&store, Some(&book_version)) });
         cx.spawn(async move |this, cx| {
-            let (dir, book, err) = work.await;
+            let (dir, book, err, version) = work.await;
             let _ = this.update(cx, |this, cx| {
                 if dir.is_some() {
                     this.root = dir;
@@ -863,7 +889,7 @@ impl AccountData {
                     None => {
                         this.load_error = None;
                         this.error = None;
-                        this.apply_loaded_book(book, None, cx);
+                        this.apply_versioned_book(book, version, None, cx);
                         cx.emit(AccountEvent::Updated);
                     }
                 }
@@ -960,28 +986,32 @@ impl AccountData {
         self.working = true;
         self.error = None;
         let store = self.store.clone();
+        let book_version = self.book_version.clone();
         let work = cx.background_executor().spawn(async move {
             let store = locked(&store)?;
             let mut book = store.provider_accounts()?;
             edit(&mut book)?;
             store.save_provider_accounts(&book)?;
-            Ok::<_, String>(book)
+            let version = book_version.fetch_add(1, Ordering::SeqCst) + 1;
+            Ok::<_, String>((book, version))
         });
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
                 this.working = false;
                 match result {
-                    Ok(book) => {
-                        let added: Vec<_> = book
-                            .accounts
-                            .iter()
-                            .filter(|a| !this.book.exists(Kind::from_id(&a.provider), &a.id))
-                            .cloned()
-                            .collect();
-                        this.apply_loaded_book(book, None, cx);
-                        for account in added {
-                            this.invalidate(Kind::from_id(&account.provider), &account.id, cx);
+                    Ok((book, version)) => {
+                        if version > this.applied_book_version {
+                            let added: Vec<_> = book
+                                .accounts
+                                .iter()
+                                .filter(|a| !this.book.exists(Kind::from_id(&a.provider), &a.id))
+                                .cloned()
+                                .collect();
+                            this.apply_versioned_book(book, version, None, cx);
+                            for account in added {
+                                this.invalidate(Kind::from_id(&account.provider), &account.id, cx);
+                            }
                         }
                         if let Some(event) = on_saved {
                             cx.emit(event);
@@ -1139,6 +1169,7 @@ impl AccountData {
         self.error = None;
         let profile = self.profile(&account.id);
         let store = self.store.clone();
+        let book_version = self.book_version.clone();
         let id = account.id.clone();
         let cancelled = request.clone();
         let added = account.clone();
@@ -1153,7 +1184,8 @@ impl AccountData {
                     book.accounts.push(account);
                 }
                 store.save_provider_accounts(&book)?;
-                Ok::<_, String>(Some(book))
+                let version = book_version.fetch_add(1, Ordering::SeqCst) + 1;
+                Ok::<_, String>(Some((book, version)))
             })();
             if let Err(error) = save {
                 let _ = profile.remove_credentials(kind);
@@ -1164,21 +1196,26 @@ impl AccountData {
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
-                this.working = false;
                 let still_active = this.signin.as_ref().is_some_and(|s| {
                     Arc::ptr_eq(&s.cancel, &request) && !s.cancel.load(Ordering::Relaxed)
                 });
+                if still_active {
+                    this.working = false;
+                }
                 match result {
-                    Ok(None) => {}
-                    Ok(Some(book)) if request.load(Ordering::Relaxed) => {
+                    Ok(None) => {
+                        if still_active {
+                            cx.notify();
+                        }
+                    }
+                    Ok(Some(_)) if !still_active => {
                         // Cancelled after the save began: the credentials went
                         // with the cancel, so the account must not stay.
-                        this.apply_loaded_book(book, None, cx);
-                        this.remove_account(added, cx);
+                        this.rollback_cancelled_add(kind, added, cx);
                     }
-                    Ok(Some(book)) => {
-                        this.apply_loaded_book(book, None, cx);
-                        if still_active && let Some(signin) = &mut this.signin {
+                    Ok(Some((book, version))) => {
+                        this.apply_versioned_book(book, version, None, cx);
+                        if let Some(signin) = &mut this.signin {
                             signin.complete = true;
                             signin.adding = None;
                             signin.error = None;
@@ -1186,20 +1223,59 @@ impl AccountData {
                         this.invalidate(kind, &id, cx);
                         cx.emit(AccountEvent::Updated);
                         cx.emit(AccountEvent::Authenticated(kind, id));
+                        cx.notify();
                     }
                     Err(error) => {
-                        this.error = Some(error.clone());
-                        if let Some(signin) = &mut this.signin {
-                            signin.complete = false;
-                            signin.error = Some(error);
+                        if still_active {
+                            this.error = Some(error.clone());
+                            if let Some(signin) = &mut this.signin {
+                                signin.complete = false;
+                                signin.error = Some(error);
+                            }
+                            cx.notify();
                         }
                     }
                 }
-                cx.notify();
             });
         })
         .detach();
         cx.notify();
+    }
+
+    fn rollback_cancelled_add(&mut self, kind: Kind, account: Account, cx: &mut Context<Self>) {
+        if account.is_default() {
+            return;
+        }
+        let profile = self.profile(&account.id);
+        let store = self.store.clone();
+        let book_version = self.book_version.clone();
+        let account_id = account.id;
+        let work_id = account_id.clone();
+        let work = cx.background_executor().spawn(async move {
+            accounts::stop_processes(kind, &profile);
+            let _ = profile.remove_credentials(kind);
+            let store = locked(&store)?;
+            let mut book = store.provider_accounts()?;
+            if book.exists(kind, &work_id) {
+                book.remove(kind, &work_id)?;
+                store.save_provider_accounts(&book)?;
+            }
+            let version = book_version.fetch_add(1, Ordering::SeqCst) + 1;
+            Ok::<_, String>((book, version))
+        });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Ok((book, version)) = result {
+                    let applied = this.apply_versioned_book(book, version, None, cx);
+                    this.prune_account(kind, &account_id);
+                    if applied {
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     fn invalidate(&mut self, kind: Kind, id: &str, cx: &mut Context<Self>) {
@@ -1241,6 +1317,7 @@ impl AccountData {
         self.error = None;
         cx.emit(AccountEvent::Removing(kind, account.id.clone()));
         let store = self.store.clone();
+        let book_version = self.book_version.clone();
         let account_id = account.id.clone();
         let work = cx.background_executor().spawn(async move {
             accounts::stop_processes(kind, &profile);
@@ -1251,15 +1328,16 @@ impl AccountData {
                 book.remove(kind, &account_id)?;
             }
             store.save_provider_accounts(&book)?;
-            Ok::<_, String>(book)
+            let version = book_version.fetch_add(1, Ordering::SeqCst) + 1;
+            Ok::<_, String>((book, version))
         });
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
                 this.working = false;
                 match result {
-                    Ok(book) => {
-                        this.apply_loaded_book(book, Some((kind, &account.id)), cx);
+                    Ok((book, version)) => {
+                        this.apply_versioned_book(book, version, Some((kind, &account.id)), cx);
                         this.prune_account(kind, &account.id);
                         cx.emit(AccountEvent::Updated);
                     }
@@ -2044,6 +2122,218 @@ mod tests {
         data.update(cx, |data, cx| data.cancel_auth(cx));
         cx.run_until_parked();
         assert_not_added(cx, &store, &data, &account);
+    }
+
+    #[gpui::test]
+    fn cancelled_add_completion_does_not_clobber_next_signin_or_error_state(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (_dir, store, data, account_a) = add_account_in_flight(cx);
+        let updated = Arc::new(AtomicUsize::new(0));
+        let updated_count = updated.clone();
+        cx.update(|cx| {
+            cx.subscribe(&data, move |_, event: &AccountEvent, _| {
+                if matches!(event, AccountEvent::Updated) {
+                    updated_count.fetch_add(1, Ordering::SeqCst);
+                }
+            })
+            .detach();
+        });
+
+        // 1. Cancel A before its background save runs, then start adding B.
+        let account_b = Account {
+            id: "account-next-b".into(),
+            provider: "codex".into(),
+            label: "Next B".into(),
+        };
+        data.update(cx, |data, cx| {
+            data.cancel_auth(cx);
+            assert!(data.start_auth(Kind::Codex, &account_b.id, Some(account_b.clone()), cx));
+        });
+        cx.run_until_parked();
+        data.read_with(cx, |data, _| {
+            assert!(
+                data.working(),
+                "cancelled pre-save completion must not clear the next sign-in's working lock"
+            );
+            assert!(data.error().is_none());
+            assert!(!data.exists(Kind::Codex, &account_a.id));
+            let signin = data.signin.as_ref().expect("next sign-in must stay active");
+            assert_eq!(signin.profile.id, account_b.id);
+            assert!(!signin.complete);
+            assert!(signin.error.is_none());
+        });
+
+        // 2. Finish saving C in the background, cancel C, and immediately start adding D.
+        let account_c = Account {
+            id: "account-cancelled-c".into(),
+            provider: "codex".into(),
+            label: "Cancelled C".into(),
+        };
+        let account_d = Account {
+            id: "account-next-d".into(),
+            provider: "codex".into(),
+            label: "Next D".into(),
+        };
+        data.update(cx, |data, cx| {
+            data.cancel_auth(cx);
+            let cancel = Arc::new(AtomicBool::new(false));
+            data.signin = Some(SignIn {
+                kind: Kind::Codex,
+                profile: data.profile(&account_c.id),
+                cancel: cancel.clone(),
+                complete: false,
+                error: None,
+                adding: Some(account_c.clone()),
+            });
+            data.finish_add_account(Kind::Codex, account_c.clone(), cancel, cx);
+        });
+        while cx.dispatcher.tick(true) {}
+        assert!(
+            locked(&store)
+                .unwrap()
+                .provider_accounts()
+                .unwrap()
+                .exists(Kind::Codex, &account_c.id),
+            "C finished saving before cancel"
+        );
+        let updated_before_c_cancel = updated.load(Ordering::SeqCst);
+        data.update(cx, |data, cx| {
+            data.cancel_auth(cx);
+            assert!(data.start_auth(Kind::Codex, &account_d.id, Some(account_d.clone()), cx));
+        });
+        cx.run_until_parked();
+        data.read_with(cx, |data, _| {
+            assert!(
+                data.working(),
+                "cancelled post-save rollback must not clear the next sign-in's working lock"
+            );
+            assert!(data.error().is_none());
+            assert!(!data.exists(Kind::Codex, &account_c.id));
+            let signin = data.signin.as_ref().expect("sign-in D must stay active");
+            assert_eq!(signin.profile.id, account_d.id);
+            assert!(!signin.complete);
+            assert!(signin.error.is_none());
+        });
+        assert_eq!(
+            updated.load(Ordering::SeqCst),
+            updated_before_c_cancel,
+            "rolling back a cancelled add must not emit Updated and dismiss an active editor"
+        );
+        assert!(
+            !locked(&store)
+                .unwrap()
+                .provider_accounts()
+                .unwrap()
+                .exists(Kind::Codex, &account_c.id),
+            "cancelled post-save add C must still be rolled back while D is signing in"
+        );
+
+        // Let D finish saving and verify it lands cleanly.
+        data.update(cx, |data, cx| {
+            let cancel = data.signin.as_ref().unwrap().cancel.clone();
+            data.finish_add_account(Kind::Codex, account_d.clone(), cancel, cx);
+        });
+        cx.run_until_parked();
+        data.read_with(cx, |data, _| {
+            assert!(!data.working());
+            assert!(data.exists(Kind::Codex, &account_d.id));
+            assert!(!data.exists(Kind::Codex, &account_c.id));
+            assert!(
+                data.signin
+                    .as_ref()
+                    .is_some_and(|s| s.complete && s.error.is_none())
+            );
+        });
+        assert!(
+            locked(&store)
+                .unwrap()
+                .provider_accounts()
+                .unwrap()
+                .exists(Kind::Codex, &account_d.id)
+        );
+
+        // 3. Corrupt the store so E's save fails in the background, then cancel E.
+        locked(&store)
+            .unwrap()
+            .save_setting("provider-accounts", "not-json")
+            .unwrap();
+        let account_e = Account {
+            id: "account-cancelled-err-e".into(),
+            provider: "codex".into(),
+            label: "Cancelled Err E".into(),
+        };
+        data.update(cx, |data, cx| {
+            data.cancel_auth(cx);
+            let cancel = Arc::new(AtomicBool::new(false));
+            data.signin = Some(SignIn {
+                kind: Kind::Codex,
+                profile: data.profile(&account_e.id),
+                cancel: cancel.clone(),
+                complete: false,
+                error: None,
+                adding: Some(account_e.clone()),
+            });
+            data.finish_add_account(Kind::Codex, account_e.clone(), cancel, cx);
+        });
+        while cx.dispatcher.tick(true) {}
+        data.update(cx, |data, cx| data.cancel_auth(cx));
+        cx.run_until_parked();
+        data.read_with(cx, |data, _| {
+            assert!(!data.working());
+            assert!(
+                data.error().is_none(),
+                "a cancelled add-account whose save fails must not surface an error banner"
+            );
+            assert!(data.signin.is_none());
+        });
+
+        // 4. Same failed save for F, cancelled and immediately followed by starting G.
+        let account_f = Account {
+            id: "account-cancelled-err-f".into(),
+            provider: "codex".into(),
+            label: "Cancelled Err F".into(),
+        };
+        let account_g = Account {
+            id: "account-next-g".into(),
+            provider: "codex".into(),
+            label: "Next G".into(),
+        };
+        data.update(cx, |data, cx| {
+            let cancel = Arc::new(AtomicBool::new(false));
+            data.signin = Some(SignIn {
+                kind: Kind::Codex,
+                profile: data.profile(&account_f.id),
+                cancel: cancel.clone(),
+                complete: false,
+                error: None,
+                adding: Some(account_f.clone()),
+            });
+            data.finish_add_account(Kind::Codex, account_f.clone(), cancel, cx);
+        });
+        while cx.dispatcher.tick(true) {}
+        data.update(cx, |data, cx| {
+            data.cancel_auth(cx);
+            assert!(data.start_auth(Kind::Codex, &account_g.id, Some(account_g.clone()), cx));
+        });
+        cx.run_until_parked();
+        data.read_with(cx, |data, _| {
+            assert!(
+                data.working(),
+                "failed cancelled add must not clear the next sign-in's working lock"
+            );
+            assert!(
+                data.error().is_none(),
+                "failed cancelled add must not overwrite AccountData::error"
+            );
+            let signin = data.signin.as_ref().expect("sign-in G must stay active");
+            assert_eq!(signin.profile.id, account_g.id);
+            assert!(!signin.complete);
+            assert!(
+                signin.error.is_none(),
+                "failed cancelled add must not mark the next sign-in as failed"
+            );
+        });
     }
 
     #[gpui::test]
