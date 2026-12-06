@@ -68,6 +68,7 @@ mod phase_tile;
 mod pickers;
 mod popover;
 mod project_background;
+mod project_picker;
 mod project_search;
 mod project_settings;
 mod project_tabs;

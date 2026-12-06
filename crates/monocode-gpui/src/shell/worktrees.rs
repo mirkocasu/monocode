@@ -2,10 +2,13 @@
 //! conversations keep their execution directory and running provider process.
 use super::Shell;
 use crate::popover::Flyout;
+use crate::store::locked;
 use crate::worktree_switcher::{Event, TabSession, WorktreeFocus, WorktreeSwitcher};
 use gpui::prelude::*;
 use gpui::{App, Context, Subscription, Window};
-use monocode_core::files::path_key;
+use monocode_core::files::{is_equal_or_inside, path_key};
+use monocode_core::util::paths::is_remote_path;
+use std::path::Path;
 
 impl Shell {
     pub(super) fn working_copy(&self) -> &str {
@@ -211,6 +214,256 @@ impl Shell {
                 session.restore_worktree(path, focus.and_then(|f| f.branch.clone()), cx);
             });
         }
+    }
+
+    fn session_worktree_removed(&self, id: i64, cx: &App) -> bool {
+        self.sessions
+            .view(id)
+            .is_some_and(|v| v.read(cx).settings().worktree_removed)
+            || self
+                .sessions
+                .details(id)
+                .is_some_and(|d| d.worktree_removed)
+    }
+
+    /// The non-main worktree bound to `id`, if it has not already been removed.
+    fn session_bound_worktree<'a>(&'a self, id: i64, cx: &'a App) -> Option<&'a str> {
+        let summary = self.sessions.summary(id)?;
+        if is_remote_path(&summary.cwd) || self.session_worktree_removed(id, cx) {
+            return None;
+        }
+        let wt = self.sessions.worktree(id).flatten().or_else(|| {
+            self.sessions
+                .view(id)
+                .and_then(|v| v.read(cx).settings().worktree_cwd.as_deref())
+        })?;
+        (path_key(wt) != path_key(&summary.cwd)).then_some(wt)
+    }
+
+    /// Whether `session_id` is the only session (open, closed, or previously
+    /// archived with `worktree_removed = false`) still bound to `worktree_path`.
+    pub(super) fn worktree_only_used_by(
+        &self,
+        worktree_path: &str,
+        session_id: i64,
+        cx: &App,
+    ) -> bool {
+        !self.sessions.summary_ids().any(|other| {
+            if other == session_id
+                || self.deleting.contains(&other)
+                || self.session_worktree_removed(other, cx)
+            {
+                return false;
+            }
+            let working_copy = self.session_working_copy(other, cx);
+            !working_copy.is_empty() && is_equal_or_inside(working_copy, worktree_path)
+        })
+    }
+
+    /// When archiving `id` would leave its non-main worktree with no sessions,
+    /// returns `(project_cwd, worktree_path)` to check against Git.
+    pub(super) fn unused_worktree_for_archive(
+        &self,
+        id: i64,
+        cx: &App,
+    ) -> Option<(String, String)> {
+        let summary = self.sessions.summary(id)?;
+        if summary.archived {
+            return None;
+        }
+        let wt = self.session_bound_worktree(id, cx)?;
+        self.worktree_only_used_by(wt, id, cx)
+            .then(|| (summary.cwd.clone(), wt.to_owned()))
+    }
+
+    /// Checks whether `wt_path` is a removable non-main branch worktree; if so,
+    /// asks whether to delete it alongside archiving `id`. Any failed lookup
+    /// falls back to a normal one-click archive without offering disk cleanup.
+    pub(super) fn archive_with_worktree_check(
+        &mut self,
+        id: i64,
+        cwd: String,
+        wt_path: String,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.archiving.insert(id) {
+            return;
+        }
+        self.close_preview(cx);
+        let check_cwd = cwd.clone();
+        let check_path = wt_path.clone();
+        let check = cx.background_executor().spawn(async move {
+            monocode_core::worktree_management::check_blocking(
+                Path::new(&check_cwd),
+                Path::new(&check_path),
+            )
+        });
+        cx.spawn(async move |this, cx| {
+            let tree = match check.await {
+                Ok(tree) => tree,
+                Err(_) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.archiving.remove(&id);
+                        this.set_archived(id, true, false, cx);
+                    });
+                    return;
+                }
+            };
+            let prompt = this.update_in(cx, |this, window, cx| {
+                let still_unarchived = this
+                    .sessions
+                    .summary(id)
+                    .is_some_and(|summary| !summary.archived);
+                if !still_unarchived {
+                    this.archiving.remove(&id);
+                    return None;
+                }
+                if !this.worktree_only_used_by(&wt_path, id, cx) {
+                    this.archiving.remove(&id);
+                    this.set_archived(id, true, false, cx);
+                    return None;
+                }
+                let title = this
+                    .session_metadata(id, cx)
+                    .map_or_else(|| "this session".into(), |m| m.display_title());
+                let branch = tree.branch.as_deref().unwrap_or("");
+                let detail = format!(
+                    "“{title}” is the last session using worktree “{branch}” ({wt_path}). \
+                     Deleting the unused worktree keeps its branch and commits, and the \
+                     archived transcript stays readable."
+                );
+                Some(window.prompt(
+                    gpui::PromptLevel::Warning,
+                    "Archive session?",
+                    Some(&detail),
+                    &["Archive", "Archive & Delete Worktree", "Cancel"],
+                    cx,
+                ))
+            });
+            let Ok(Some(prompt)) = prompt else {
+                return;
+            };
+            match prompt.await {
+                Ok(0) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.archiving.remove(&id);
+                        this.set_archived(id, true, false, cx);
+                    });
+                }
+                Ok(1) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.archive_and_remove_worktree(id, cwd, wt_path, cx);
+                    });
+                }
+                _ => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.archiving.remove(&id);
+                        this.invalidate_chrome(cx);
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
+        self.invalidate_chrome(cx);
+    }
+
+    fn archive_and_remove_worktree(
+        &mut self,
+        id: i64,
+        cwd: String,
+        wt_path: String,
+        cx: &mut Context<Self>,
+    ) {
+        let store = self.store.clone();
+        let archive_store = store.clone();
+        let archive_work = cx
+            .background_executor()
+            .spawn(async move { archive_store.remote().set_archived(id, true) });
+        cx.spawn(async move |this, cx| {
+            if let Err(error) = archive_work.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.archiving.remove(&id);
+                    this.finish_linked_cleanup(id, false, cx);
+                    this.error = Some(format!("Could not update archive: {error}"));
+                    this.invalidate_chrome(cx);
+                    cx.notify();
+                });
+                return;
+            }
+            let proceed = this.update_in(cx, |this, window, cx| {
+                // Keep the archived session detached rather than offering an undo
+                // toast while its worktree is being removed from disk.
+                this.apply_archived_state(id, true, false, false, window, cx);
+                if this.terminal_inside(&wt_path, cx) {
+                    return Err("Close the terminals using this worktree first.".to_owned());
+                }
+                if !this.worktree_only_used_by(&wt_path, id, cx) {
+                    return Err("Another session is using this worktree.".to_owned());
+                }
+                Ok(())
+            });
+            match proceed {
+                Ok(Ok(())) => {}
+                Ok(Err(reason)) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.archiving.remove(&id);
+                        this.error = Some(format!(
+                            "The session was archived. Its worktree was kept: {reason} \
+                             You can manage it in Settings → Worktrees."
+                        ));
+                        this.invalidate_chrome(cx);
+                        cx.notify();
+                    });
+                    return;
+                }
+                Err(_) => return,
+            }
+            store.flush_writes().await;
+            let worker_path = wt_path.clone();
+            let remove_work = cx.background_executor().spawn(async move {
+                let snapshot = monocode_core::git::snapshot(Path::new(&cwd))?;
+                let main = snapshot
+                    .worktrees
+                    .first()
+                    .ok_or("No main working copy found")?;
+                monocode_core::worktree_management::remove_blocking(
+                    Path::new(&main.path),
+                    Path::new(&worker_path),
+                )?;
+                locked(&store)?.detach_worktree(&worker_path, &main.path)
+            });
+            let result = remove_work.await;
+            let _ = this.update(cx, |this, cx| {
+                this.archiving.remove(&id);
+                match result {
+                    Ok(detached) => {
+                        for (summary, settings) in detached {
+                            let sid = summary.id;
+                            this.sessions.register_summary(summary.clone());
+                            this.sessions
+                                .set_worktree(sid, settings.worktree_cwd.clone());
+                            if let Some(view) = this.sessions.view(sid).cloned() {
+                                view.update(cx, |v, cx| v.worktree_deleted(summary, settings, cx));
+                            }
+                        }
+                        this.worktree_focus
+                            .retain(|_, focus| !is_equal_or_inside(&focus.path, &wt_path));
+                        this.sync_git(cx);
+                        this.sync_settings(cx);
+                    }
+                    Err(error) => {
+                        this.error = Some(format!(
+                            "The session was archived. Its worktree was kept: {error}. \
+                             You can manage it in Settings → Worktrees."
+                        ));
+                    }
+                }
+                this.invalidate_chrome(cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 }
 
@@ -526,5 +779,249 @@ mod tests {
                 assert_eq!(shell.workspace.active, Some(main_session));
             })
             .unwrap();
+    }
+
+    fn git_ok(cwd: &Path, args: &[&str]) -> bool {
+        std::process::Command::new("git")
+            .current_dir(cwd)
+            .args(args)
+            .output()
+            .is_ok_and(|out| out.status.success())
+    }
+
+    fn init_git_repo() -> crate::shell::scratch_dir::ScratchDir {
+        let dir = crate::shell::scratch_dir::ScratchDir::new("archive-worktree");
+        let run = |args: &[&str]| assert!(git_ok(&dir, args), "git {args:?} failed");
+        run(&["init", "-q"]);
+        run(&["symbolic-ref", "HEAD", "refs/heads/main"]);
+        run(&["config", "commit.gpgsign", "false"]);
+        run(&["config", "user.email", "fixture@example.invalid"]);
+        run(&["config", "user.name", "Fixture"]);
+        std::fs::write(dir.join("README.md"), "hello").unwrap();
+        run(&["add", "README.md"]);
+        run(&["commit", "-m", "Initial"]);
+        dir
+    }
+
+    #[gpui::test]
+    fn archive_last_session_in_non_main_worktree_offers_and_deletes_worktree_keeping_transcript(
+        cx: &mut TestAppContext,
+    ) {
+        let repo = init_git_repo();
+        let project = repo.to_string_lossy().to_string();
+        let tree =
+            monocode_core::git::create_project_worktree(&repo, "archive-cleanup", None, false)
+                .unwrap();
+        let wt_path = tree.path.clone();
+        assert!(Path::new(&wt_path).exists());
+
+        let (window, _, _) = window(cx);
+        window
+            .update(cx, |shell, w, cx| {
+                shell.workspace.add_project(&project);
+                shell.select_project(project.clone(), w, cx);
+                shell.select_worktree(
+                    Some(WorktreeFocus {
+                        path: wt_path.clone(),
+                        branch: Some("archive-cleanup".into()),
+                    }),
+                    w,
+                    cx,
+                );
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        let active = window
+            .update(cx, |shell, _, cx| {
+                let id = shell.workspace.active.expect("worktree session created");
+                assert_eq!(shell.session_working_copy(id, cx), wt_path);
+                shell.toggle_archive(id, cx);
+                id
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.simulate_prompt_answer("Archive & Delete Worktree");
+        cx.run_until_parked();
+
+        window
+            .update(cx, |shell, _, cx| {
+                assert!(shell.error.is_none(), "unexpected error: {:?}", shell.error);
+                assert!(
+                    !Path::new(&wt_path).exists(),
+                    "unused non-main worktree should be deleted from disk"
+                );
+                assert!(
+                    git_ok(
+                        &repo,
+                        &["show-ref", "--verify", "refs/heads/archive-cleanup"]
+                    ),
+                    "git branch must be kept"
+                );
+                let summary = shell.sessions.summary(active).expect("transcript kept");
+                assert!(summary.archived);
+                assert!(shell.sessions[&active].read(cx).settings().worktree_removed);
+                assert!(
+                    shell.archive_undo.is_none(),
+                    "undo toast should not offer unarchive after worktree deletion"
+                );
+                let saved = locked(&shell.store)
+                    .unwrap()
+                    .agent_settings(active)
+                    .unwrap()
+                    .unwrap();
+                assert!(saved.worktree_removed);
+            })
+            .unwrap();
+        let _ = std::fs::remove_dir(monocode_core::git::worktrees_root(&repo));
+    }
+
+    #[gpui::test]
+    fn archive_last_session_in_non_main_worktree_can_keep_worktree_or_cancel(
+        cx: &mut TestAppContext,
+    ) {
+        let repo = init_git_repo();
+        let project = repo.to_string_lossy().to_string();
+        let tree = monocode_core::git::create_project_worktree(&repo, "archive-keep", None, false)
+            .unwrap();
+        let wt_path = tree.path.clone();
+
+        let (window, _, _) = window(cx);
+        window
+            .update(cx, |shell, w, cx| {
+                shell.workspace.add_project(&project);
+                shell.select_project(project.clone(), w, cx);
+                shell.select_worktree(
+                    Some(WorktreeFocus {
+                        path: wt_path.clone(),
+                        branch: Some("archive-keep".into()),
+                    }),
+                    w,
+                    cx,
+                );
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        let active = window
+            .update(cx, |shell, _, cx| {
+                let id = shell.workspace.active.expect("worktree session created");
+                shell.toggle_archive(id, cx);
+                id
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.simulate_prompt_answer("Cancel");
+        cx.run_until_parked();
+
+        window
+            .update(cx, |shell, _, cx| {
+                assert!(!shell.sessions.summary(active).unwrap().archived);
+                assert!(Path::new(&wt_path).exists());
+                shell.toggle_archive(active, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.simulate_prompt_answer("Archive");
+        cx.run_until_parked();
+
+        window
+            .update(cx, |shell, _, _| {
+                assert!(shell.sessions.summary(active).unwrap().archived);
+                assert!(
+                    Path::new(&wt_path).exists(),
+                    "choosing Archive keeps the worktree on disk"
+                );
+                assert!(
+                    shell.archive_undo.is_some(),
+                    "keeping the worktree preserves the 8s archive undo toast"
+                );
+            })
+            .unwrap();
+
+        let _ = monocode_core::worktree_management::remove_blocking(&repo, Path::new(&wt_path));
+        let _ = std::fs::remove_dir(monocode_core::git::worktrees_root(&repo));
+    }
+
+    #[gpui::test]
+    fn archive_skips_worktree_prompt_when_another_session_uses_it_or_on_main_worktree(
+        cx: &mut TestAppContext,
+    ) {
+        let repo = init_git_repo();
+        let project = repo.to_string_lossy().to_string();
+        let tree =
+            monocode_core::git::create_project_worktree(&repo, "archive-shared", None, false)
+                .unwrap();
+        let wt_path = tree.path.clone();
+
+        let (window, _, _) = window(cx);
+        window
+            .update(cx, |shell, w, cx| {
+                shell.workspace.add_project(&project);
+                shell.select_project(project.clone(), w, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let main_session = window
+            .update(cx, |shell, w, cx| {
+                let main_id = shell.workspace.active.expect("main session created");
+                shell.select_worktree(
+                    Some(WorktreeFocus {
+                        path: wt_path.clone(),
+                        branch: Some("archive-shared".into()),
+                    }),
+                    w,
+                    cx,
+                );
+                main_id
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let first_wt = window
+            .update(cx, |shell, _, cx| {
+                let id = shell.workspace.active.expect("first worktree session");
+                shell.create(Kind::Claude, cx);
+                id
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let second_wt = window
+            .update(cx, |shell, _, cx| {
+                let id = shell.workspace.active.expect("second worktree session");
+                assert_ne!(id, first_wt);
+                assert_eq!(shell.session_working_copy(first_wt, cx), wt_path);
+                assert_eq!(shell.session_working_copy(id, cx), wt_path);
+                // Archiving `first_wt` while `second_wt` still uses `wt_path` must not prompt.
+                assert!(shell.unused_worktree_for_archive(first_wt, cx).is_none());
+                shell.toggle_archive(first_wt, cx);
+                id
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, _, cx| {
+                assert!(shell.sessions.summary(first_wt).unwrap().archived);
+                assert!(!shell.sessions.summary(second_wt).unwrap().archived);
+                assert!(Path::new(&wt_path).exists());
+                assert!(shell.archive_undo.is_some());
+                // Archiving a session on the main worktree must not prompt either.
+                assert!(
+                    shell
+                        .unused_worktree_for_archive(main_session, cx)
+                        .is_none()
+                );
+                shell.toggle_archive(main_session, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, _, _| {
+                assert!(shell.sessions.summary(main_session).unwrap().archived);
+                assert!(shell.archive_undo.is_some());
+            })
+            .unwrap();
+
+        let _ = monocode_core::worktree_management::remove_blocking(&repo, Path::new(&wt_path));
+        let _ = std::fs::remove_dir(monocode_core::git::worktrees_root(&repo));
     }
 }

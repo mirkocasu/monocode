@@ -62,26 +62,47 @@ pref_enum!(TerminalPlacement { Bottom => "bottom", Panel => "panel", Title => "t
 
 /// The schema as a GPUI global; the orphan rule keeps `Global` off the
 /// core type.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(transparent)]
-pub(crate) struct Preferences(prefs_schema::Preferences);
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct Preferences {
+    #[serde(flatten)]
+    schema: prefs_schema::Preferences,
+    /// Notices to paired phones wait until this Mac has sat idle, or locked.
+    pub phone_alerts_when_away: bool,
+    /// How long the Mac sits idle before it counts as away, in minutes.
+    pub phone_away_minutes: u32,
+}
+
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            schema: prefs_schema::Preferences::default(),
+            phone_alerts_when_away: true,
+            phone_away_minutes: 3,
+        }
+    }
+}
 
 impl From<prefs_schema::Preferences> for Preferences {
     fn from(schema: prefs_schema::Preferences) -> Self {
-        Self(schema)
+        Self {
+            schema,
+            phone_alerts_when_away: true,
+            phone_away_minutes: 3,
+        }
     }
 }
 
 impl Deref for Preferences {
     type Target = prefs_schema::Preferences;
     fn deref(&self) -> &Self::Target {
-        &self.0
+        &self.schema
     }
 }
 
 impl DerefMut for Preferences {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
+        &mut self.schema
     }
 }
 
@@ -376,5 +397,20 @@ mod tests {
             assert!(!Preferences::update(cx, |_| {}));
             assert!(Preferences::update(cx, |p| p.sounds = false));
         });
+    }
+
+    #[test]
+    fn phone_presence_preferences_round_trip_and_default_on_legacy_json() {
+        let legacy: Preferences = serde_json::from_str(r#"{"sounds":false}"#).unwrap();
+        assert!(!legacy.sounds);
+        assert!(legacy.phone_alerts_when_away);
+        assert_eq!(legacy.phone_away_minutes, 3);
+
+        let mut custom = Preferences::default();
+        custom.phone_alerts_when_away = false;
+        custom.phone_away_minutes = 10;
+        let json = serde_json::to_string(&custom).unwrap();
+        let restored: Preferences = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored, custom);
     }
 }
