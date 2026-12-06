@@ -524,6 +524,8 @@ fn probe(kind: Kind, account: &crate::accounts::Profile) -> Result<Vec<Model>, S
         devin::catalog_models(&value)
     } else if matches!(kind.wire(), Wire::Acp | Wire::OpenCode) {
         acp_models(&value)
+    } else if kind == Kind::Pi {
+        scope_to_enabled(pi_models(kind, &value), &pi_enabled_models())
     } else if kind.is_pi() {
         pi_models(kind, &value)
     } else if kind == Kind::Claude {
@@ -862,6 +864,75 @@ fn pi_models(kind: Kind, value: &Value) -> Vec<Model> {
     models.sort_by(|a, b| a.name.cmp(&b.name));
     models
 }
+fn pi_agent_dir() -> Option<std::path::PathBuf> {
+    if let Some(value) = std::env::var_os("PI_CODING_AGENT_DIR").filter(|v| !v.is_empty()) {
+        let path = std::path::PathBuf::from(value);
+        if let Ok(suffix) = path.strip_prefix("~") {
+            return crate::util::env::home().map(|h| h.join(suffix));
+        }
+        return path.is_absolute().then_some(path);
+    }
+    crate::util::env::home().map(|h| h.join(".pi/agent"))
+}
+/// The `enabledModels` scope saved with Pi's `/models`. Pi's RPC lists every
+/// authenticated model, while its own picker opens on this scope; omp already
+/// applies it before answering.
+fn pi_enabled_models() -> Vec<String> {
+    pi_agent_dir()
+        .and_then(|dir| std::fs::read_to_string(dir.join("settings.json")).ok())
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|settings| {
+            settings["enabledModels"].as_array().map(|patterns| {
+                patterns
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+        })
+        .unwrap_or_default()
+}
+/// Keep the models a scope names. No scope, or one that names nothing
+/// installed, keeps the whole catalog, as Pi does.
+fn scope_to_enabled(models: Vec<Model>, patterns: &[String]) -> Vec<Model> {
+    if patterns.is_empty() {
+        return models;
+    }
+    let scoped: Vec<_> = models
+        .iter()
+        .filter(|model| patterns.iter().any(|p| pi_scope_matches(p, &model.id)))
+        .cloned()
+        .collect();
+    if scoped.is_empty() {
+        models
+    } else {
+        scoped
+    }
+}
+/// Pi's scope rules: an optional `:thinking` level is ignored; globs match
+/// `provider/id` or the bare id; anything else is an exact, case-insensitive
+/// `provider/id` or bare id.
+fn pi_scope_matches(pattern: &str, id: &str) -> bool {
+    let pattern = pattern.trim();
+    let pattern = match pattern.rsplit_once(':') {
+        Some((head, "off" | "minimal" | "low" | "medium" | "high" | "xhigh")) => head,
+        _ => pattern,
+    };
+    let bare = id.split_once('/').map_or(id, |(_, model)| model);
+    if !pattern.contains(['*', '?']) {
+        return pattern.eq_ignore_ascii_case(id) || pattern.eq_ignore_ascii_case(bare);
+    }
+    let mut glob = String::from("(?i)^");
+    for c in pattern.chars() {
+        match c {
+            '*' => glob.push_str("[^/]*"),
+            '?' => glob.push_str("[^/]"),
+            c => glob.push_str(&regex::escape(&c.to_string())),
+        }
+    }
+    glob.push('$');
+    regex::Regex::new(&glob).is_ok_and(|glob| glob.is_match(id) || glob.is_match(bare))
+}
 
 fn send(out: &mut impl Write, v: Value) -> Result<(), String> {
     writeln!(out, "{v}")
@@ -874,7 +945,17 @@ pub fn codex_request_blocking(
     method: &str,
     params: Value,
 ) -> Result<Value, String> {
-    query_provider(Kind::Codex, method, params, account).map(|value| value["result"].clone())
+    query_provider_in_cwd(Kind::Codex, method, params, account, None)
+        .map(|value| value["result"].clone())
+}
+pub(crate) fn codex_request_in_cwd_blocking(
+    account: &crate::accounts::Profile,
+    cwd: &std::path::Path,
+    method: &str,
+    params: Value,
+) -> Result<Value, String> {
+    query_provider_in_cwd(Kind::Codex, method, params, account, Some(cwd))
+        .map(|value| value["result"].clone())
 }
 fn query_provider(
     kind: Kind,
@@ -882,9 +963,21 @@ fn query_provider(
     params: Value,
     account: &crate::accounts::Profile,
 ) -> Result<Value, String> {
+    query_provider_in_cwd(kind, method, params, account, None)
+}
+fn query_provider_in_cwd(
+    kind: Kind,
+    method: &str,
+    params: Value,
+    account: &crate::accounts::Profile,
+    cwd: Option<&std::path::Path>,
+) -> Result<Value, String> {
     let binary =
         provider::resolve(kind).ok_or_else(|| format!("{} CLI not installed", kind.label()))?;
     let mut run = Run::gui(binary);
+    if let Some(dir) = cwd.filter(|dir| dir.is_dir()) {
+        run.command_mut().current_dir(dir);
+    }
     account.apply(kind, run.command_mut())?;
     let run = if kind == Kind::Codex {
         run.arg("app-server")
@@ -1052,6 +1145,42 @@ fn query_provider(
 mod tests {
     use super::*;
 
+    #[test]
+    fn pi_catalog_follows_the_enabled_models_scope() {
+        let rows = pi_models(
+            Kind::Pi,
+            &json!({"models":[
+                {"provider":"openai-codex","id":"gpt-6-sol","name":"Sol"},
+                {"provider":"openai-codex","id":"gpt-5.5","name":"5.5"},
+                {"provider":"zai-coding-cn","id":"glm-5.3","name":"GLM"},
+                {"provider":"github-copilot","id":"claude-sonnet-5","name":"Sonnet"},
+                {"provider":"stepfun","id":"step-5-preview","name":"Step"}
+            ]}),
+        );
+        let ids = |patterns: &[&str]| {
+            let patterns: Vec<String> = patterns.iter().map(|p| p.to_string()).collect();
+            scope_to_enabled(rows.clone(), &patterns)
+                .into_iter()
+                .map(|m| m.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&[]).len(), 5, "no scope keeps every model");
+        assert_eq!(
+            ids(&["OpenAI-Codex/GPT-6-Sol", "glm-5.3:high", "github-copilot/*"]),
+            [
+                "zai-coding-cn/glm-5.3",
+                "openai-codex/gpt-6-sol",
+                "github-copilot/claude-sonnet-5",
+            ]
+        );
+        assert_eq!(ids(&["*sonnet*"]), ["github-copilot/claude-sonnet-5"]);
+        assert_eq!(ids(&["gpt-?.5"]), ["openai-codex/gpt-5.5"]);
+        assert_eq!(
+            ids(&["missing/model"]).len(),
+            5,
+            "a scope naming nothing installed falls back to the full list"
+        );
+    }
     #[test]
     fn cached_catalogs_are_account_scoped_and_invalidated_together() {
         let account = crate::accounts::Profile {

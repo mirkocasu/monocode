@@ -131,9 +131,22 @@ pub struct Row {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action: Option<String>,
 }
+const YIELDED_ACTION: &str = "yielded";
+
 impl Row {
     pub fn is_prompt(&self) -> bool {
         matches!(self.role, Role::User | Role::MonoSystem)
+    }
+    /// Whether this assistant message was yielded while background work kept
+    /// running, so later tool work never folds it away.
+    pub fn is_yielded(&self) -> bool {
+        self.role == Role::Assistant && self.action.as_deref() == Some(YIELDED_ACTION)
+    }
+    /// Mark this assistant message as yielded before background work resumed.
+    pub fn mark_yielded(&mut self) {
+        if self.role == Role::Assistant {
+            self.action = Some(YIELDED_ACTION.into());
+        }
     }
 }
 

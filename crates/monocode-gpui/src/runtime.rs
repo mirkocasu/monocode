@@ -30,6 +30,7 @@ mod visual_discovery;
 #[cfg(all(test, unix))]
 mod visual_tests;
 use persistence::PendingSave;
+pub(crate) use persistence::{recover_kept, show_kept};
 pub(crate) use update::{End, Update, coalesce};
 
 /// Runs a turn's worker, which blocks for the whole turn, on a thread of its
@@ -64,6 +65,28 @@ fn publish(
         return Err(provider::STOPPED.into());
     }
     tx.send_blocking(update).map_err(|_| WINDOW_CLOSED.into())
+}
+
+/// Quitting is process-wide and one-way, so a test that quits runs alone in a
+/// fresh copy of the test binary. True in that copy; the parent checks its result.
+#[cfg(test)]
+pub(crate) fn runs_alone(test: &str) -> bool {
+    const ALONE: &str = "MONOCODE_QUIT_TEST_ALONE";
+    if std::env::var_os(ALONE).is_some() {
+        return true;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--nocapture"])
+        .env(ALONE, "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    false
 }
 
 #[allow(
@@ -110,6 +133,7 @@ fn run_turn_using(
         mut settings,
         mut launch,
     } = input;
+    let _registration = monocode_core::process::register_turn(cancel.clone());
     if settings.account.root.is_none() && settings.account.id != monocode_core::accounts::DEFAULT {
         settings.account.root = locked(&store)
             .ok()
@@ -139,11 +163,29 @@ fn run_turn_using(
         .unwrap_or_default();
     let mut usage_limit = None;
     let result = (|| {
+        // Launched just before the quit, this turn would only be cancelled, and
+        // saving its prompt would mark the message delivered. Leave it queued.
+        if launch.mono_message_id.is_some() && monocode_core::process::shutting_down() {
+            return Err(provider::STOPPED.into());
+        }
         if let Some(reason) = locked(&store)?.edit_recovery_reason(summary.id)? {
             return Err(reason);
         }
         if settings.worktree_removed {
             return Err("Select a branch or worktree to continue this conversation.".into());
+        }
+        if !monocode_core::util::paths::is_remote_path(&summary.cwd)
+            && let Some(wt) = settings.worktree_cwd.as_deref()
+            && !std::path::Path::new(wt).is_dir()
+        {
+            if std::path::Path::new(&summary.cwd).is_dir() {
+                let mut persisted = settings.clone();
+                persisted.worktree_removed = true;
+                let _ = locked(&store).and_then(|s| s.save_agent_settings(summary.id, &persisted));
+            }
+            return Err(format!(
+                "Worktree directory is missing ({wt}). Select a branch or worktree to continue."
+            ));
         }
         if settings.account.id != monocode_core::accounts::DEFAULT
             && !locked(&store)?
@@ -154,6 +196,13 @@ fn run_turn_using(
                 "This provider account was removed. Choose another account to continue.".into(),
             );
         }
+        // A turn that couldn't be saved must land before this one starts from
+        // the history without it, and writes over its rows.
+        persistence::save_kept(&store, summary.id).map_err(|error| {
+            format!(
+                "This conversation's last reply isn't saved yet: {error}. Free some disk space, then try again."
+            )
+        })?;
         transcript = store.remote().load(summary.id)?;
         history_loaded = true;
         turn_start = transcript.rows.len();
@@ -458,6 +507,8 @@ fn run_turn_using(
                 prompt = discovery.prepend(prompt);
             }
         }
+        let mono_session = launch.mono.is_some();
+        settings.access = kind.supported_access(settings.access);
         let request = Request {
             owner: Some(summary.id),
             kind,
@@ -474,6 +525,7 @@ fn run_turn_using(
             turn: launch,
         };
         let mut tool_rows = std::collections::HashMap::new();
+        let mut provider_done = false;
         let result = provider::run_with_controls(
             request,
             cancel.clone(),
@@ -728,9 +780,29 @@ fn run_turn_using(
                             boundary = true;
                         }
                         Event::Status(text) => status = text,
-                        Event::Background(tasks) => background = Some(tasks),
+                        Event::Background(tasks) => {
+                            if !tasks.is_empty()
+                                && let Some(at) = mark_yielded_answer(&mut transcript)
+                            {
+                                start = start.min(at);
+                                pending.changed(at);
+                            }
+                            if mono_session
+                                && let Some(at) =
+                                    background_rows(&mut transcript, &mut tool_rows, &tasks)?
+                            {
+                                start = start.min(at);
+                                pending.changed(at);
+                            }
+                            background = Some(tasks);
+                        }
                         Event::UsageLimited(limit) => usage_limit = Some(limit),
                         Event::Done => {
+                            if let Some(at) = settle_background(&mut transcript, &tool_rows, &[])? {
+                                start = start.min(at);
+                                pending.changed(at);
+                            }
+                            provider_done = true;
                             status = "Ready".into();
                             boundary = true;
                         }
@@ -744,7 +816,7 @@ fn run_turn_using(
                 }
                 let now = std::time::Instant::now();
                 let publication_result = (|| {
-                    if pending.due(boundary, now) {
+                    if pending.due(boundary, now) && !(provider_done && publications.is_empty()) {
                         pending.flush(&store, summary.id, &transcript, &context, now)?;
                     }
                     publish(
@@ -800,7 +872,11 @@ fn run_turn_using(
         }
         result
     })();
-    let cancelled = cancel.load(Ordering::Relaxed)
+    // A provider killed or cancelled by the quit was interrupted, not failed.
+    // A turn that completed while the app was quitting is simply done.
+    let quitting = monocode_core::process::shutting_down() && result.is_err();
+    let cancelled = quitting
+        || cancel.load(Ordering::Relaxed)
         || result
             .as_ref()
             .is_err_and(|error| provider::is_stopped(error));
@@ -847,7 +923,9 @@ fn run_turn_using(
                 monocode_core::tool::ToolState::Failed
             };
             if tool.output.is_empty() {
-                tool.output = if cancelled {
+                tool.output = if quitting {
+                    monocode_core::process::INTERRUPTED_BY_QUIT.into()
+                } else if cancelled {
                     "Cancelled".into()
                 } else {
                     result
@@ -873,6 +951,21 @@ fn run_turn_using(
             .capture(&session, cwd, &edited_paths(&transcript.rows[turn_start..]))
             .and_then(|()| store.finish_turn(&session, cwd, id));
     }
+    // Rows the store refused stay in memory and in a journal until a later
+    // save succeeds; the UI already shows them.
+    let keep_turn = |transcript: &Transcript| {
+        let unsaved = persistence::Unsaved {
+            session: summary.id,
+            start: turn_start,
+            rows: transcript.rows[turn_start..].to_vec(),
+        };
+        if persistence::keep(&store, unsaved) {
+            "The reply is kept and saves once there's room"
+        } else {
+            "The reply is kept until Monocode quits and saves once there's room"
+        }
+    };
+    let mut kept_unsaved = false;
     let (start, rows, mut status, mut end) = if !history_loaded {
         // A rejected preflight has no row baseline. Writing an error at row 0
         // would replace a real conversation's first saved message.
@@ -898,7 +991,10 @@ fn run_turn_using(
             std::time::Instant::now(),
         ) {
             Ok(()) => error,
-            Err(storage) => format!("{error} · Saving failed: {storage}"),
+            Err(storage) => format!(
+                "{error} · Saving failed: {storage} · {}",
+                keep_turn(&transcript)
+            ),
         };
         (start, transcript.rows[start..].to_vec(), error, End::Failed)
     } else {
@@ -912,16 +1008,18 @@ fn run_turn_using(
             &context,
             std::time::Instant::now(),
         );
-        let (status, end) = match saved {
-            Ok(()) => ("Ready".into(), End::Ready),
-            Err(error) => (format!("Saving failed: {error}"), End::Failed),
+        let (start, status, end) = match saved {
+            Ok(()) => (final_start, "Ready".into(), End::Ready),
+            Err(error) => {
+                kept_unsaved = true;
+                (
+                    final_start.min(turn_start),
+                    format!("Saving failed: {error} · {}", keep_turn(&transcript)),
+                    End::Failed,
+                )
+            }
         };
-        (
-            final_start,
-            transcript.rows[final_start..].to_vec(),
-            status,
-            end,
-        )
+        (start, transcript.rows[start..].to_vec(), status, end)
     };
     // Settle provenance in storage before notifying the view, including when
     // its window has closed or the provider was cancelled.
@@ -950,6 +1048,7 @@ fn run_turn_using(
         provider_id,
         usage_limit: if cancelled { None } else { usage_limit },
         handoff,
+        kept_unsaved,
         end: Some(end),
         ..Update::rows(start, &rows, status)
     });
@@ -1078,5 +1177,358 @@ mod publish_tests {
             Err(provider::STOPPED.to_string())
         );
         assert!(rx.try_recv().is_err());
+    }
+}
+
+/// The agent yielded while background work still runs, so the message it left
+/// off with is its answer. Rows for that work may already sit under it. Marked
+/// here because a later yield on the same task gets no new row to show it, as
+/// when the user writes in while the turn waits.
+fn mark_yielded_answer(transcript: &mut Transcript) -> Option<usize> {
+    let mut end = transcript.rows.len();
+    while end > 0 {
+        let start = (0..end)
+            .rev()
+            .find(|&i| transcript.rows[i].first)
+            .unwrap_or(0);
+        let role = &transcript.rows[start].role;
+        if *role == RowRole::Tool
+            && tool_call(&transcript.rows, start).is_some_and(|call| call.is_background())
+        {
+            end = start;
+            continue;
+        }
+        if *role == RowRole::System {
+            end = start;
+            continue;
+        }
+        if *role != RowRole::Assistant || transcript.rows[start].is_yielded() {
+            return None;
+        }
+        let has_text = transcript.rows[start..end]
+            .iter()
+            .any(|row| !row.text.trim().is_empty());
+        if !has_text {
+            return None;
+        }
+        transcript.rows[start].mark_yielded();
+        return Some(start);
+    }
+    None
+}
+
+/// showBackgroundRows: a command a Mono left running when it yielded gets a
+/// row after that reply, as the desktop app saves it, so the transcript keeps
+/// the reply in view. Returns the first changed row.
+fn background_rows(
+    transcript: &mut Transcript,
+    tool_rows: &mut std::collections::HashMap<String, usize>,
+    tasks: &[provider::BackgroundTask],
+) -> Result<Option<usize>, String> {
+    // The list also clears when Claude picks the thread back up, which says
+    // nothing about the commands themselves. Done settles what remains.
+    if tasks.is_empty() {
+        return Ok(None);
+    }
+    let listed: Vec<String> = tasks
+        .iter()
+        .map(|task| format!("{}{}", monocode_core::tool::BACKGROUND, task.id))
+        .collect();
+    let mut changed = settle_background(transcript, tool_rows, &listed)?;
+    for (task, id) in tasks.iter().zip(&listed) {
+        // A subagent already has a row of its own.
+        if task.agent || tool_rows.contains_key(id) {
+            continue;
+        }
+        let name = if task.command.is_some() {
+            "Bash"
+        } else {
+            "Background task"
+        };
+        let mut call = monocode_core::tool::ToolCall::new(id, name);
+        call.input = match &task.command {
+            Some(command) => serde_json::json!({ "command": command }),
+            None => serde_json::json!({ "description": task.description }),
+        }
+        .to_string();
+        call.display = Some(serde_json::json!({ "background": true }));
+        let at = transcript.begin_tool(&call);
+        tool_rows.insert(id.clone(), at);
+        changed = Some(changed.map_or(at, |first: usize| first.min(at)));
+    }
+    Ok(changed)
+}
+
+/// Finishes the background rows of commands that are no longer running.
+fn settle_background(
+    transcript: &mut Transcript,
+    tool_rows: &std::collections::HashMap<String, usize>,
+    running: &[String],
+) -> Result<Option<usize>, String> {
+    let mut changed = None;
+    for (id, &at) in tool_rows {
+        if !id.starts_with(monocode_core::tool::BACKGROUND) || running.contains(id) {
+            continue;
+        }
+        let Some(mut call) = tool_call(&transcript.rows, at) else {
+            continue;
+        };
+        if call.state != monocode_core::tool::ToolState::Running {
+            continue;
+        }
+        call.state = monocode_core::tool::ToolState::Completed;
+        set_tool_call(&mut transcript.rows, at, &call);
+        changed = Some(changed.map_or(at, |first: usize| first.min(at)));
+    }
+    Ok(changed)
+}
+
+#[cfg(test)]
+mod background_row_tests {
+    use super::*;
+    use monocode_core::tool::{ToolCall, ToolState};
+
+    fn task(id: &str, command: Option<&str>, agent: bool) -> provider::BackgroundTask {
+        provider::BackgroundTask {
+            id: id.into(),
+            description: format!("Task {id}"),
+            agent,
+            command: command.map(str::to_owned),
+            started_at: 0,
+        }
+    }
+    fn call(transcript: &Transcript, at: usize) -> ToolCall {
+        tool_call(&transcript.rows, at).unwrap()
+    }
+
+    #[test]
+    fn a_yield_leaves_rows_after_the_reply_that_settle_once_their_commands_finish() {
+        let mut transcript = Transcript::default();
+        transcript.begin(RowRole::Assistant);
+        transcript.append("Waiting for the worker.");
+        let mut rows = std::collections::HashMap::new();
+        let tasks = [
+            task("wait", Some("sleep 300"), false),
+            task("review", None, true),
+        ];
+        assert_eq!(
+            background_rows(&mut transcript, &mut rows, &tasks).unwrap(),
+            Some(1)
+        );
+        assert_eq!(transcript.rows.len(), 2, "a subagent keeps its own row");
+        let wait = call(&transcript, 1);
+        assert!(wait.is_background());
+        assert_eq!(wait.id, "background:wait");
+        assert_eq!(wait.state, ToolState::Running);
+        assert!(wait.input.contains("sleep 300"));
+
+        // Claude picking the thread back up clears the list; the command may still run.
+        assert_eq!(
+            background_rows(&mut transcript, &mut rows, &[]).unwrap(),
+            None
+        );
+        assert_eq!(transcript.rows.len(), 2);
+        assert_eq!(call(&transcript, 1).state, ToolState::Running);
+
+        transcript.begin(RowRole::Assistant);
+        transcript.append("The first batch finished.");
+        let next = [task("wait-2", Some("sleep 300"), false)];
+        assert_eq!(
+            background_rows(&mut transcript, &mut rows, &next).unwrap(),
+            Some(1),
+            "the finished command settles as the next one starts"
+        );
+        assert_eq!(call(&transcript, 1).state, ToolState::Completed);
+        assert_eq!(transcript.rows[3].role, RowRole::Tool);
+        assert_eq!(call(&transcript, 3).id, "background:wait-2");
+
+        assert_eq!(
+            settle_background(&mut transcript, &rows, &[]).unwrap(),
+            Some(3)
+        );
+        assert_eq!(call(&transcript, 3).state, ToolState::Completed);
+        assert_eq!(
+            settle_background(&mut transcript, &rows, &[]).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn mark_yielded_answer_marks_each_yielded_reply_and_respects_barriers() {
+        let mut transcript = Transcript::default();
+        transcript.begin(RowRole::User);
+        transcript.append("build it");
+        let first = transcript.begin(RowRole::Assistant);
+        transcript.append("Still compiling.");
+        let mut bg = ToolCall::new("background:task", "Bash");
+        bg.display = Some(serde_json::json!({"background": true}));
+        transcript.begin_tool(&bg);
+        transcript.begin(RowRole::System);
+        transcript.append("Waiting.");
+        assert_eq!(mark_yielded_answer(&mut transcript), Some(first));
+        assert!(transcript.rows[first].is_yielded());
+        assert_eq!(
+            mark_yielded_answer(&mut transcript),
+            None,
+            "already marked answer is not dirtied again"
+        );
+
+        // User writes in while the task is still running; second reply has no new bg row.
+        transcript.begin(RowRole::User);
+        transcript.append("what next?");
+        let second = transcript.begin(RowRole::Assistant);
+        transcript.append("Here is the order.");
+        assert_eq!(mark_yielded_answer(&mut transcript), Some(second));
+        assert!(transcript.rows[second].is_yielded());
+
+        // Barriers (user, error, interjection) prevent marking an earlier assistant message.
+        for barrier in [RowRole::User, RowRole::Error, RowRole::Interjection] {
+            let mut guarded = Transcript::default();
+            guarded.begin(RowRole::Assistant);
+            guarded.append("The answer.");
+            guarded.begin(barrier);
+            guarded.append("Barrier");
+            assert_eq!(mark_yielded_answer(&mut guarded), None);
+            assert!(!guarded.rows[0].is_yielded());
+        }
+    }
+}
+
+#[cfg(test)]
+mod quit_tests {
+    use super::*;
+    use monocode_core::store::Store;
+
+    #[test]
+    fn a_message_launched_as_the_app_quits_stays_queued_and_undelivered() {
+        if !runs_alone(
+            "runtime::quit_tests::a_message_launched_as_the_app_quits_stays_queued_and_undelivered",
+        ) {
+            return;
+        }
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let summary = store.create("codex", "/tmp").unwrap();
+        let id = summary.id;
+        let mut initial = Transcript::default();
+        initial.begin(RowRole::User);
+        initial.append("Earlier");
+        store.write_rows(id, 0, &initial.rows).unwrap();
+        let db = Database::new(store);
+        let (tx, rx) = async_channel::bounded(4);
+        let (_control, controls) = std::sync::mpsc::channel();
+        monocode_core::process::shutdown_all();
+        run_turn(
+            summary,
+            "Next".into(),
+            Settings::default(),
+            TurnRequest {
+                mono_message_id: Some("queued".into()),
+                ..Default::default()
+            },
+            controls,
+            db.clone(),
+            Arc::new(AtomicBool::new(false)),
+            tx,
+            |_| None,
+        );
+        let store = locked(&db).unwrap();
+        assert_eq!(
+            store
+                .setting(&format!("mono-delivered:{id}:queued"))
+                .unwrap(),
+            None
+        );
+        assert_eq!(store.load(id).unwrap().rows, initial.rows);
+        let result = rx.try_recv().unwrap();
+        assert!(result.finished());
+        assert_eq!(result.status, "Ready");
+        assert!(result.delivered.is_none());
+    }
+
+    #[test]
+    fn a_turn_failing_after_quit_is_interrupted_not_failed() {
+        if !runs_alone("runtime::quit_tests::a_turn_failing_after_quit_is_interrupted_not_failed") {
+            return;
+        }
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let summary = store.create("codex", "/tmp").unwrap();
+        let id = summary.id;
+        let db = Database::new(store);
+        let (tx, rx) = async_channel::bounded(8);
+        let (_control, controls) = std::sync::mpsc::channel();
+        monocode_core::process::shutdown_all();
+        let cancel = Arc::new(AtomicBool::new(false));
+        run_turn(
+            summary,
+            "Build it".into(),
+            Settings::default(),
+            TurnRequest::default(),
+            controls,
+            db.clone(),
+            cancel.clone(),
+            tx,
+            |_| None,
+        );
+        assert!(
+            cancel.load(Ordering::SeqCst),
+            "register_turn must immediately cancel a turn started during shutdown"
+        );
+        let mut updates = Vec::new();
+        while let Ok(update) = rx.try_recv() {
+            updates.push(update);
+        }
+        let final_update = updates.last().expect("final update");
+        assert!(final_update.finished());
+        assert_eq!(final_update.end, Some(End::Ready));
+        let rows = locked(&db).unwrap().load(id).unwrap().rows;
+        assert!(
+            !rows.iter().any(|row| row.role == RowRole::Error),
+            "a turn cut short by quit must not record a failure row"
+        );
+    }
+
+    #[test]
+    fn missing_worktree_preflight_marks_worktree_removed_and_avoids_os_error_2() {
+        let project = crate::shell::scratch_dir::ScratchDir::new("missing-worktree-preflight");
+        let project_cwd = project.to_string_lossy().into_owned();
+        let missing_wt = project
+            .join("deleted-worktree")
+            .to_string_lossy()
+            .into_owned();
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let summary = store.create("claude", &project_cwd).unwrap();
+        let id = summary.id;
+        let db = Database::new(store);
+        let (tx, rx) = async_channel::bounded(4);
+        let (_control, controls) = std::sync::mpsc::channel();
+        run_turn(
+            summary,
+            "Continue".into(),
+            Settings {
+                worktree_cwd: Some(missing_wt.clone()),
+                ..Default::default()
+            },
+            TurnRequest::default(),
+            controls,
+            db.clone(),
+            Arc::new(AtomicBool::new(false)),
+            tx,
+            |_| Some(std::path::PathBuf::from("/usr/bin/true")),
+        );
+        let update = rx.try_recv().unwrap();
+        assert!(update.finished());
+        assert_eq!(update.end, Some(End::Failed));
+        assert!(
+            update.status.contains("Worktree directory is missing"),
+            "unexpected status: {}",
+            update.status
+        );
+        let saved = locked(&db)
+            .unwrap()
+            .agent_settings(id)
+            .unwrap()
+            .expect("settings persisted");
+        assert!(saved.worktree_removed);
+        assert!(locked(&db).unwrap().load(id).unwrap().rows.is_empty());
     }
 }

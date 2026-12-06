@@ -1,10 +1,11 @@
 //! The user's environment as a terminal sees it: the home folder, the XDG
 //! config folder and the PATH for child processes. A Finder-launched app
 //! inherits launchd's bare environment, so these fill in what a login shell has.
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 #[cfg(not(windows))]
 use std::{process::Stdio, sync::mpsc};
@@ -12,8 +13,13 @@ use std::{process::Stdio, sync::mpsc};
 #[cfg(not(windows))]
 const LOGIN_SHELL_TIMEOUT: Duration = Duration::from_secs(5);
 const LOGIN_SHELL_RETRY: Duration = Duration::from_secs(30);
+#[cfg(any(not(windows), test))]
+const ENV_ZERO_MARKER: &str = "__MONOCODE_ENV_0__";
+#[cfg(any(not(windows), test))]
+const ENV_LINE_MARKER: &str = "__MONOCODE_ENV_LINES__";
 
 static LOGIN_SHELL: Mutex<LoginShell> = Mutex::new(LoginShell::new());
+static LOGIN_SHELL_READY: Condvar = Condvar::new();
 
 /// The home folder: the platform's variable first, empty values skipped, then
 /// the Windows drive pair, then the passwd entry.
@@ -143,47 +149,74 @@ pub fn resolve_gui_binary(name: &str) -> Option<PathBuf> {
 
 /// The PATH a login terminal would have, for the processes the app starts.
 pub fn gui_search_path() -> String {
-    gui_search_path_from(login_shell_path(), home(), std::env::var("PATH").ok())
+    let login_path = login_shell_env().and_then(|mut env| env.remove("PATH"));
+    gui_search_path_from(login_path, home(), std::env::var("PATH").ok())
 }
 
-/// The first read waits for the login shell. A retry after a failure runs on
-/// its own thread: some callers are on the UI thread, and a shell that timed
-/// out once is likely to time out again.
-fn login_shell_path() -> Option<String> {
-    let mut shell = LOGIN_SHELL.lock().ok()?;
-    match shell.next(Instant::now()) {
-        Read::Known(path) => path,
+/// The next lookup reads the login shell again. A version manager that put a
+/// versioned directory on PATH has a new one after an upgrade.
+pub(crate) fn forget_login_shell_env() {
+    if let Ok(mut shell) = LOGIN_SHELL.lock() {
+        shell.forget();
+    }
+}
+
+/// The first read waits for the login shell without holding `LOGIN_SHELL`
+/// across the subprocess. A retry after a failure runs on its own thread:
+/// some callers are on the UI thread, and a shell that timed out once is
+/// likely to time out again.
+fn login_shell_env() -> Option<HashMap<String, String>> {
+    let action = {
+        let mut shell = LOGIN_SHELL.lock().ok()?;
+        match shell.next(Instant::now()) {
+            Read::Known(env) => return env,
+            Read::Wait => {
+                while shell.loading {
+                    shell = LOGIN_SHELL_READY.wait(shell).ok()?;
+                }
+                return shell.env.clone();
+            }
+            action => action,
+        }
+    };
+    match action {
         Read::Now => {
-            let result = load_login_shell_path();
-            shell.finish(Instant::now(), result)
+            let result = load_login_shell_env();
+            let env = if let Ok(mut shell) = LOGIN_SHELL.lock() {
+                shell.finish(Instant::now(), result)
+            } else {
+                None
+            };
+            LOGIN_SHELL_READY.notify_all();
+            env
         }
         Read::Background => {
-            drop(shell);
             let retry = std::thread::Builder::new()
-                .name("login-shell-path".into())
-                .spawn(|| finish_login_shell_read(load_login_shell_path()));
+                .name("login-shell-env".into())
+                .spawn(|| finish_login_shell_read(load_login_shell_env()));
             if let Err(error) = retry {
                 finish_login_shell_read(Err(format!("no thread to read it: {error}")));
             }
             None
         }
+        Read::Known(_) | Read::Wait => unreachable!(),
     }
 }
 
-fn finish_login_shell_read(result: Result<String, String>) {
+fn finish_login_shell_read(result: Result<HashMap<String, String>, String>) {
     if let Ok(mut shell) = LOGIN_SHELL.lock() {
         shell.finish(Instant::now(), result);
     }
+    LOGIN_SHELL_READY.notify_all();
 }
 
 /// `gui_search_path` without ever starting the login shell: its PATH is used
 /// only when something already read it.
 pub fn cached_gui_search_path() -> String {
-    // `try_lock`, not `lock`: a first read holds the lock while the shell runs.
     let login = LOGIN_SHELL
         .try_lock()
         .ok()
-        .and_then(|shell| shell.path.clone());
+        .and_then(|shell| shell.env.as_ref().and_then(|env| env.get("PATH")).cloned());
     gui_search_path_from(login, home(), std::env::var("PATH").ok())
 }
 
@@ -237,43 +270,186 @@ fn gui_search_path_from(
         .into_owned()
 }
 
-/// Login-shell PATH, HOME/USER/SHELL from passwd, and a UTF-8 locale.
+/// Login-shell environment (PATH plus AWS/Bedrock/cloud/proxy and other user
+/// exports missing from Finder/Dock/desktop launches), HOME/USER/SHELL from
+/// passwd, and a UTF-8 locale.
 pub fn apply_gui_env(cmd: &mut Command) {
-    cmd.env("PATH", gui_search_path());
+    let login_env = login_shell_env();
+    let login_path = login_env.as_ref().and_then(|env| env.get("PATH")).cloned();
+    if let Some(env) = &login_env {
+        apply_login_shell_vars(cmd, env, |key| std::env::var_os(key).is_some());
+    }
+    let has = |key: &str| {
+        std::env::var_os(key).is_some()
+            || login_env
+                .as_ref()
+                .is_some_and(|env| !should_skip_login_env_var(key) && env.contains_key(key))
+    };
+    cmd.env(
+        "PATH",
+        gui_search_path_from(login_path, home(), std::env::var("PATH").ok()),
+    );
     if let Some(id) = passwd_identity() {
-        if std::env::var_os("HOME").is_none() {
+        if !has("HOME") {
             cmd.env("HOME", &id.home);
         }
-        if std::env::var_os("USER").is_none() {
+        if !has("USER") {
             cmd.env("USER", &id.user);
             cmd.env("LOGNAME", &id.user);
         }
-        if std::env::var_os("SHELL").is_none() && !id.shell.is_empty() {
+        if !has("SHELL") && !id.shell.is_empty() {
             cmd.env("SHELL", &id.shell);
         }
     } else if let Some(home) = home() {
-        cmd.env("HOME", &home);
-        if std::env::var_os("USERPROFILE").is_none() {
+        if !has("HOME") {
+            cmd.env("HOME", &home);
+        }
+        if !has("USERPROFILE") {
             cmd.env("USERPROFILE", &home);
         }
-        if std::env::var_os("USER").is_none() {
+        if !has("USER") {
             if let Ok(username) = std::env::var("USERNAME") {
                 cmd.env("USER", username);
             }
         }
     }
-    if std::env::var_os("LANG").is_none() && std::env::var_os("LC_ALL").is_none() {
+    if !has("LANG") && !has("LC_ALL") {
         cmd.env("LANG", "en_US.UTF-8");
     }
 }
 
-fn which_in_path(path: &str, name: &str) -> Option<PathBuf> {
+fn should_skip_login_env_var(key: &str) -> bool {
+    matches!(
+        key,
+        "PATH"
+            | "PWD"
+            | "OLDPWD"
+            | "SHLVL"
+            | "_"
+            | "LINES"
+            | "COLUMNS"
+            | "TERM"
+            | "TERM_PROGRAM"
+            | "TERM_PROGRAM_VERSION"
+            | "TERM_SESSION_ID"
+            | "ITERM_SESSION_ID"
+            | "ITERM_PROFILE"
+            | "TMPDIR"
+            | "SECURITYSESSIONID"
+            | "Apple_PubSub_Socket_Render"
+            | "MONOCODE_HARNESS_PARENT"
+            | "GIT_DIR"
+            | "GIT_WORK_TREE"
+            | "GIT_COMMON_DIR"
+            | "GIT_INDEX_FILE"
+            | "GIT_LITERAL_PATHSPECS"
+            | "GIT_TERMINAL_PROMPT"
+            | "GIT_OPTIONAL_LOCKS"
+            | "PS1"
+            | "PS2"
+            | "RPS1"
+            | "PROMPT"
+            | "ZSH_EXECUTION_STRING"
+            | "BASH_EXECUTION_STRING"
+            | "HISTFILE"
+            | "HISTSIZE"
+    )
+}
+
+fn apply_login_shell_vars(
+    cmd: &mut Command,
+    login_env: &HashMap<String, String>,
+    inherited_has: impl Fn(&str) -> bool,
+) {
+    for (key, value) in login_env {
+        if !should_skip_login_env_var(key) && !inherited_has(key) {
+            cmd.env(key, value);
+        }
+    }
+}
+
+pub(crate) fn which_in_path(path: &str, name: &str) -> Option<PathBuf> {
     std::env::split_paths(std::ffi::OsStr::new(path)).find_map(|dir| {
         if dir.as_os_str().is_empty() {
             return None;
         }
         existing_binary(dir.join(name))
     })
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) const TASKPOLICY: &str = "/usr/sbin/taskpolicy";
+
+/// Resolves a bare program against the command's `PATH` and wraps it in `nice`
+/// (plus `taskpolicy -d throttle` on macOS) so Rust std uses `posix_spawn`
+/// instead of falling back to `fork()` because of a bare program name with a
+/// custom `PATH` or a `pre_exec` scheduling hook.
+#[cfg(unix)]
+pub(crate) fn wrap_background_command(command: Command) -> Command {
+    use std::ffi::OsStr;
+
+    let program = command.get_program().to_os_string();
+    let mut path_override: Option<Option<OsString>> = None;
+    for (key, value) in command.get_envs() {
+        if key == OsStr::new("PATH") {
+            path_override = Some(value.map(OsStr::to_os_string));
+        }
+    }
+    let effective_path = match path_override {
+        Some(Some(path)) => path.to_string_lossy().into_owned(),
+        Some(None) => String::new(),
+        None => std::env::var("PATH").unwrap_or_default(),
+    };
+
+    let program_path = Path::new(&program);
+    let resolved = if program_path.is_absolute() {
+        is_executable_file(program_path).then(|| program_path.to_path_buf())
+    } else if program.to_string_lossy().contains('/') {
+        let candidate = match command.get_current_dir() {
+            Some(dir) => dir.join(program_path),
+            None => program_path.to_path_buf(),
+        };
+        is_executable_file(&candidate).then(|| program_path.to_path_buf())
+    } else {
+        program
+            .to_str()
+            .and_then(|name| which_in_path(&effective_path, name))
+    };
+
+    let Some(resolved) = resolved else {
+        return command;
+    };
+
+    let nice = which_in_path(&effective_path, "nice")
+        .or_else(|| which_in_path(&cached_gui_search_path(), "nice"));
+    let mut wrapped = match nice {
+        Some(nice) => {
+            let mut cmd = Command::new(nice);
+            cmd.args(["-n", "10"]);
+            #[cfg(target_os = "macos")]
+            if Path::new(TASKPOLICY).is_file() {
+                cmd.args([TASKPOLICY, "-d", "throttle"]);
+            }
+            cmd.arg(&resolved);
+            cmd
+        }
+        None => Command::new(&resolved),
+    };
+    wrapped.args(command.get_args());
+    if let Some(dir) = command.get_current_dir() {
+        wrapped.current_dir(dir);
+    }
+    for (key, value) in command.get_envs() {
+        match value {
+            Some(value) => {
+                wrapped.env(key, value);
+            }
+            None => {
+                wrapped.env_remove(key);
+            }
+        }
+    }
+    wrapped
 }
 
 fn existing_binary(path: PathBuf) -> Option<PathBuf> {
@@ -311,21 +487,23 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
-/// The login shell's PATH, read once it works. A failed or empty read is
+/// The login shell's environment, read once it works. A failed or empty read is
 /// retried after a pause that doubles with each failure.
 struct LoginShell {
-    path: Option<String>,
+    env: Option<HashMap<String, String>>,
     failures: u32,
     retry_at: Option<Instant>,
-    retrying: bool,
+    loading: bool,
 }
 
 #[derive(Debug, PartialEq)]
 enum Read {
-    /// The PATH, or `None` while a retry waits or runs.
-    Known(Option<String>),
+    /// The environment, or `None` while a retry waits or runs.
+    Known(Option<HashMap<String, String>>),
     /// Nothing has read the shell yet: read it and wait for it.
     Now,
+    /// Another thread is already running the initial read: wait for it.
+    Wait,
     /// A retry is due: read it without making the caller wait.
     Background,
 }
@@ -333,64 +511,84 @@ enum Read {
 impl LoginShell {
     const fn new() -> Self {
         Self {
-            path: None,
+            env: None,
             failures: 0,
             retry_at: None,
-            retrying: false,
+            loading: false,
         }
     }
 
     fn next(&mut self, now: Instant) -> Read {
-        if self.path.is_some() {
-            return Read::Known(self.path.clone());
+        if self.env.is_some() {
+            return Read::Known(self.env.clone());
+        }
+        if self.loading {
+            return if self.failures == 0 {
+                Read::Wait
+            } else {
+                Read::Known(None)
+            };
         }
         if self.failures == 0 {
+            self.loading = true;
             return Read::Now;
         }
-        if self.retrying || self.retry_at.is_some_and(|at| now < at) {
+        if self.retry_at.is_some_and(|at| now < at) {
             return Read::Known(None);
         }
-        self.retrying = true;
+        self.loading = true;
         Read::Background
     }
 
-    fn finish(&mut self, now: Instant, result: Result<String, String>) -> Option<String> {
-        self.retrying = false;
+    fn finish(
+        &mut self,
+        now: Instant,
+        result: Result<HashMap<String, String>, String>,
+    ) -> Option<HashMap<String, String>> {
+        self.loading = false;
         match result {
-            Ok(path) => {
-                self.path = Some(path);
-                self.path.clone()
+            Ok(env) => {
+                self.env = Some(env);
+                self.env.clone()
             }
             Err(error) => {
                 let pause = LOGIN_SHELL_RETRY * 2u32.pow(self.failures.min(5));
                 self.failures += 1;
                 self.retry_at = Some(now + pause);
                 eprintln!(
-                    "login shell PATH unavailable ({error}); retrying in {} s",
+                    "login shell environment unavailable ({error}); retrying in {} s",
                     pause.as_secs()
                 );
                 None
             }
         }
     }
+
+    fn forget(&mut self) {
+        self.env = None;
+        self.failures = 0;
+        self.retry_at = None;
+    }
 }
 
-fn load_login_shell_path() -> Result<String, String> {
+fn load_login_shell_env() -> Result<HashMap<String, String>, String> {
     #[cfg(windows)]
     {
-        std::env::var("PATH")
-            .ok()
-            .filter(|value| !value.is_empty())
-            .ok_or_else(|| "PATH is empty".to_string())
+        let env: HashMap<String, String> = std::env::vars().collect();
+        if env.get("PATH").is_some_and(|value| !value.is_empty()) {
+            Ok(env)
+        } else {
+            Err("PATH is empty".to_string())
+        }
     }
     #[cfg(not(windows))]
-    load_unix_login_shell_path()
+    load_unix_login_shell_env()
 }
 
 /// `-lic`, not `-lc`: zsh reads `.zshrc` only for interactive shells, and
-/// version managers initialize from there.
+/// version managers and cloud/SDK profiles initialize from there.
 #[cfg(not(windows))]
-fn load_unix_login_shell_path() -> Result<String, String> {
+fn load_unix_login_shell_env() -> Result<HashMap<String, String>, String> {
     let shell = std::env::var("SHELL").unwrap_or_else(|_| {
         if cfg!(target_os = "macos") {
             "/bin/zsh".into()
@@ -398,8 +596,11 @@ fn load_unix_login_shell_path() -> Result<String, String> {
             "/bin/bash".into()
         }
     });
+    let probe = format!(
+        "printf '{ENV_ZERO_MARKER}\\0'; env -0 2>/dev/null || {{ printf '{ENV_LINE_MARKER}\\n'; printenv; }}"
+    );
     let mut cmd = Command::new(&shell);
-    cmd.args(["-lic", "printenv"])
+    cmd.args(["-lic", &probe])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -428,12 +629,59 @@ fn load_unix_login_shell_path() -> Result<String, String> {
             });
         }
     };
-    String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .find_map(|line| line.strip_prefix("PATH="))
-        .filter(|value| !value.is_empty())
-        .map(str::to_string)
-        .ok_or_else(|| format!("{shell} printed no PATH"))
+    parse_login_shell_env(&output.stdout).ok_or_else(|| format!("{shell} printed no PATH"))
+}
+
+#[cfg(any(not(windows), test))]
+fn is_valid_env_key(key: &str) -> bool {
+    let mut bytes = key.bytes();
+    match bytes.next() {
+        Some(first) if first.is_ascii_alphabetic() || first == b'_' => {}
+        _ => return false,
+    }
+    bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+#[cfg(any(not(windows), test))]
+fn parse_login_shell_env(raw: &[u8]) -> Option<HashMap<String, String>> {
+    let mut env = HashMap::new();
+    let zero_marker = format!("{ENV_ZERO_MARKER}\0");
+    let line_marker = format!("{ENV_LINE_MARKER}\n");
+    if let Some(pos) = raw
+        .windows(zero_marker.len())
+        .position(|window| window == zero_marker.as_bytes())
+    {
+        let payload = &raw[pos + zero_marker.len()..];
+        if let Some(lines) = payload.strip_prefix(line_marker.as_bytes()) {
+            parse_env_lines(&String::from_utf8_lossy(lines), &mut env);
+        } else {
+            for entry in payload.split(|&byte| byte == 0) {
+                let text = String::from_utf8_lossy(entry);
+                if let Some((key, value)) = text.split_once('=') {
+                    if is_valid_env_key(key) {
+                        env.insert(key.to_owned(), value.to_owned());
+                    }
+                }
+            }
+        }
+    } else {
+        parse_env_lines(&String::from_utf8_lossy(raw), &mut env);
+    }
+    env.get("PATH")
+        .is_some_and(|value| !value.is_empty())
+        .then_some(env)
+}
+
+#[cfg(any(not(windows), test))]
+fn parse_env_lines(text: &str, env: &mut HashMap<String, String>) {
+    for line in text.lines() {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if let Some((key, value)) = line.split_once('=') {
+            if is_valid_env_key(key) {
+                env.insert(key.to_owned(), value.to_owned());
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -537,11 +785,16 @@ mod tests {
         );
     }
 
+    fn env_with_path(path: &str) -> HashMap<String, String> {
+        HashMap::from([("PATH".to_string(), path.to_string())])
+    }
+
     #[test]
     fn a_failed_login_shell_read_is_retried_later_and_a_good_one_is_kept() {
         let mut shell = LoginShell::new();
         let start = Instant::now();
         assert_eq!(shell.next(start), Read::Now);
+        assert_eq!(shell.next(start), Read::Wait);
         assert_eq!(shell.finish(start, Err("timed out".into())), None);
         assert_eq!(
             shell.next(start + Duration::from_secs(1)),
@@ -552,13 +805,19 @@ mod tests {
         let later = start + LOGIN_SHELL_RETRY;
         assert_eq!(shell.next(later), Read::Background);
         assert_eq!(
-            shell.finish(later, Ok("/login/bin".into())),
-            Some("/login/bin".to_string())
+            shell.finish(later, Ok(env_with_path("/login/bin"))),
+            Some(env_with_path("/login/bin"))
         );
         assert_eq!(
             shell.next(later + LOGIN_SHELL_RETRY * 64),
-            Read::Known(Some("/login/bin".into())),
-            "a good PATH is never read again"
+            Read::Known(Some(env_with_path("/login/bin"))),
+            "a good environment is never read again"
+        );
+        shell.forget();
+        assert_eq!(
+            shell.next(later + LOGIN_SHELL_RETRY * 64),
+            Read::Now,
+            "forgetting the cache forces the next read to reload"
         );
     }
 
@@ -589,5 +848,123 @@ mod tests {
             "the second pause is longer than the first"
         );
         assert_eq!(shell.next(second + LOGIN_SHELL_RETRY * 2), Read::Background);
+    }
+
+    #[test]
+    fn parses_nul_delimited_login_shell_env_ignoring_startup_noise() {
+        let raw = format!(
+            "Welcome to zsh!\nNOISE=bad\n{ENV_ZERO_MARKER}\0PATH=/opt/homebrew/bin:/usr/bin\0AWS_REGION=eu-west-1\0AWS_PROFILE=bedrock\0MULTILINE=line1\nline2\0BASH_FUNC_foo%%=() {{ echo hi; }}\0"
+        );
+        let env = parse_login_shell_env(raw.as_bytes()).unwrap();
+        assert_eq!(
+            env.get("PATH").map(String::as_str),
+            Some("/opt/homebrew/bin:/usr/bin")
+        );
+        assert_eq!(env.get("AWS_REGION").map(String::as_str), Some("eu-west-1"));
+        assert_eq!(env.get("AWS_PROFILE").map(String::as_str), Some("bedrock"));
+        assert_eq!(
+            env.get("MULTILINE").map(String::as_str),
+            Some("line1\nline2")
+        );
+        assert!(!env.contains_key("NOISE"));
+        assert!(!env.contains_key("BASH_FUNC_foo%%"));
+    }
+
+    #[test]
+    fn parses_line_delimited_fallback_when_env_zero_is_unavailable() {
+        let raw = format!(
+            "banner\n{ENV_ZERO_MARKER}\0{ENV_LINE_MARKER}\nPATH=/usr/local/bin\nAWS_DEFAULT_REGION=us-east-1\nCLAUDE_CODE_USE_BEDROCK=1\n"
+        );
+        let env = parse_login_shell_env(raw.as_bytes()).unwrap();
+        assert_eq!(env.get("PATH").map(String::as_str), Some("/usr/local/bin"));
+        assert_eq!(
+            env.get("AWS_DEFAULT_REGION").map(String::as_str),
+            Some("us-east-1")
+        );
+        assert_eq!(
+            env.get("CLAUDE_CODE_USE_BEDROCK").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(parse_login_shell_env(b"AWS_REGION=us-east-1\n"), None);
+    }
+
+    #[test]
+    fn login_shell_vars_populate_missing_cloud_vars_without_clobbering_inherited_or_ephemeral() {
+        let login_env = HashMap::from([
+            ("PATH".into(), "/login/bin".into()),
+            ("AWS_REGION".into(), "eu-central-1".into()),
+            ("AWS_PROFILE".into(), "work".into()),
+            ("CLAUDE_CODE_USE_BEDROCK".into(), "1".into()),
+            ("PWD".into(), "/wrong".into()),
+            ("SHLVL".into(), "2".into()),
+            ("MONOCODE_HARNESS_PARENT".into(), "99999".into()),
+        ]);
+        let mut cmd = Command::new("true");
+        apply_login_shell_vars(&mut cmd, &login_env, |key| key == "AWS_PROFILE");
+        let applied: HashMap<String, Option<String>> = cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|v| v.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert_eq!(
+            applied.get("AWS_REGION"),
+            Some(&Some("eu-central-1".to_string()))
+        );
+        assert_eq!(
+            applied.get("CLAUDE_CODE_USE_BEDROCK"),
+            Some(&Some("1".to_string()))
+        );
+        assert!(
+            !applied.contains_key("AWS_PROFILE"),
+            "inherited process env must win over login shell"
+        );
+        assert!(!applied.contains_key("PATH"));
+        assert!(!applied.contains_key("PWD"));
+        assert!(!applied.contains_key("SHLVL"));
+        assert!(!applied.contains_key("MONOCODE_HARNESS_PARENT"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wrap_background_command_uses_full_paths_and_nice_wrapper() {
+        use std::ffi::OsStr;
+        let path = cached_gui_search_path();
+        let git = which_in_path(&path, "git").expect("git on PATH");
+        let mut raw = Command::new("git");
+        raw.env("PATH", &path).args(["--version"]);
+        let wrapped = wrap_background_command(raw);
+        let program = Path::new(wrapped.get_program());
+        assert!(program.is_absolute(), "{program:?}");
+        assert!(program.ends_with("nice"), "{program:?}");
+        let args: Vec<&OsStr> = wrapped.get_args().collect();
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            args,
+            ["-n", "10", TASKPOLICY, "-d", "throttle"]
+                .map(OsStr::new)
+                .into_iter()
+                .chain([git.as_os_str(), OsStr::new("--version")])
+                .collect::<Vec<_>>()
+        );
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(
+            args,
+            [
+                OsStr::new("-n"),
+                OsStr::new("10"),
+                git.as_os_str(),
+                OsStr::new("--version")
+            ]
+        );
+
+        let missing = Command::new("monocode-definitely-missing-binary-1030");
+        assert_eq!(
+            wrap_background_command(missing).get_program(),
+            "monocode-definitely-missing-binary-1030"
+        );
     }
 }

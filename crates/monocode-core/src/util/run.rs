@@ -203,6 +203,23 @@ impl<'a> Run<'a> {
         self.run_blocking_tracked(|_| ())
     }
 
+    #[cfg(test)]
+    pub(crate) fn into_prepared_command(mut self) -> Command {
+        if self.supervised {
+            crate::process::isolate(&mut self.command);
+        } else {
+            #[cfg(unix)]
+            {
+                self.command = crate::util::env::wrap_background_command(self.command);
+            }
+            #[cfg(not(unix))]
+            {
+                crate::process::configure_child(&mut self.command);
+            }
+        }
+        self.command
+    }
+
     /// `run_blocking`, holding what `track` returns for the child's pid
     /// until the child is gone.
     pub fn run_blocking_tracked<G>(
@@ -216,6 +233,18 @@ impl<'a> Run<'a> {
                 Stdio::piped()
             }
         };
+        if self.supervised {
+            crate::process::isolate(&mut self.command);
+        } else {
+            #[cfg(unix)]
+            {
+                self.command = crate::util::env::wrap_background_command(self.command);
+            }
+            #[cfg(not(unix))]
+            {
+                crate::process::configure_child(&mut self.command);
+            }
+        }
         self.command
             .stdin(if self.input.is_some() {
                 Stdio::piped()
@@ -224,11 +253,6 @@ impl<'a> Run<'a> {
             })
             .stdout(pipe(self.stdout))
             .stderr(pipe(self.stderr));
-        if self.supervised {
-            crate::process::isolate(&mut self.command);
-        } else {
-            crate::process::configure_child(&mut self.command);
-        }
         #[cfg(test)]
         SPAWNED.with(|spawned| spawned.set(spawned.get() + 1));
         let mut child = self.command.spawn().map_err(Failure::Start)?;
@@ -646,5 +670,28 @@ mod tests {
         assert_eq!(output.complaint(), "oops");
         assert!(!output.truncated);
         assert_eq!(spawned(), before + 1);
+    }
+
+    #[test]
+    fn non_supervised_run_sets_background_priority_and_reports_missing_binary() {
+        let output = sh("ps -o nice= -p $$").run_blocking().unwrap();
+        assert!(
+            output.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let niceness: i32 = String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(niceness >= 10, "expected nice >= 10, got {niceness}");
+
+        let err = Run::new("monocode-missing-binary-run-test")
+            .run_blocking()
+            .unwrap_err();
+        assert!(
+            matches!(err, Failure::Start(ref io) if io.kind() == std::io::ErrorKind::NotFound),
+            "{err:?}"
+        );
     }
 }

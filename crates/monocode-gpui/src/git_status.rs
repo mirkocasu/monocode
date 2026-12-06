@@ -791,7 +791,8 @@ pub(crate) mod tests {
     fn a_watched_checkout_is_read_when_the_window_returns_only_if_something_changed(
         cx: &mut gpui::TestAppContext,
     ) {
-        let (git, _) = settled("/work/paused", cx);
+        let dir = crate::shell::scratch_dir::ScratchDir::new("git-paused-watch");
+        let (git, _) = settled(&dir.to_string_lossy(), cx);
         // Stands in for the watch a real window would have started.
         git.update(cx, |git, cx| {
             git.watcher = Some(cx.spawn(async move |_, _| {}));

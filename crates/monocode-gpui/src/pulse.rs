@@ -204,8 +204,9 @@ pub(crate) fn phase(period: Duration, cx: &mut App) -> f32 {
     if period.is_zero() {
         return 0.;
     }
-    let into = elapsed(cx).as_nanos() % period.as_nanos();
-    into as f32 / period.as_nanos() as f32
+    let period = period.as_nanos();
+    let into = elapsed(cx).as_nanos() % period;
+    (into as f64 / period as f64) as f32
 }
 
 #[cfg(test)]

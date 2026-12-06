@@ -281,6 +281,46 @@ impl State {
             .or_else(|| p["part"]["sessionID"].as_str())
             .unwrap_or(&self.session)
             .to_owned();
+        // External replies/cancellations from another client sharing the v2
+        // service only settle cards we are already tracking, including child
+        // sessions without forwarding their terminal events.
+        if kind == "permission.replied" {
+            let id = p["requestID"].as_str().or_else(|| p["id"].as_str());
+            let reply = p["reply"].as_str().or_else(|| p["decision"].as_str());
+            if let (Some(id), Some("once" | "always" | "reject")) = (id, reply) {
+                if let Some(ui) = self
+                    .approvals
+                    .iter()
+                    .find(|(_, pending)| pending.wire == id && pending.session == session)
+                    .map(|(ui, _)| ui.clone())
+                {
+                    self.approvals.remove(&ui);
+                    events.push(Event::ApprovalResolved(ui));
+                }
+            }
+            return Ok(events);
+        }
+        if matches!(
+            kind,
+            "question.replied" | "question.rejected" | "form.replied" | "form.cancelled"
+        ) {
+            let id = p["id"]
+                .as_str()
+                .or_else(|| p["requestID"].as_str())
+                .or_else(|| p["form"]["id"].as_str());
+            if let Some(id) = id {
+                if let Some(ui) = self
+                    .questions
+                    .iter()
+                    .find(|(_, pending)| pending.wire == id && pending.session == session)
+                    .map(|(ui, _)| ui.clone())
+                {
+                    self.questions.remove(&ui);
+                    events.push(Event::QuestionResolved(ui));
+                }
+            }
+            return Ok(events);
+        }
         let child = session != self.session;
         let interaction = matches!(kind, "permission.asked" | "question.asked" | "form.created");
         if child {
@@ -552,6 +592,7 @@ impl State {
             cache_read_tokens: tokens["cache"]["read"].as_u64().unwrap_or(0),
             cache_write_tokens: tokens["cache"]["write"].as_u64().unwrap_or(0),
             cache_hit_percent: None,
+            api_duration_ms: None,
         };
         if metrics.reported() {
             events.push(Event::Context {
@@ -1079,5 +1120,73 @@ mod tests {
         let client = Client::new(url, "/work".into(), false, None);
         assert!(!state.descendant(&client, "foreign"));
         assert!(!state.parents.contains_key("foreign"));
+    }
+
+    #[test]
+    fn external_v2_reply_and_cancel_events_resolve_pending_approvals_and_questions() {
+        let (mut state, client) = state();
+        state.parents.insert("child".into(), Some("ours".into()));
+
+        // Pending approval on a child session resolved externally.
+        let asked = state
+            .frame(
+                &client,
+                json!({"type":"permission.asked","properties":{"id":"perm-1","sessionID":"child","action":"shell"}}),
+                true,
+            )
+            .unwrap();
+        assert_eq!(asked.len(), 1);
+        let Event::Approval(approval) = &asked[0] else {
+            panic!("expected approval");
+        };
+        // Unrelated session with the same wire id must not resolve ours.
+        assert!(state
+            .frame(
+                &client,
+                json!({"type":"permission.replied","properties":{"requestID":"perm-1","sessionID":"other","reply":"once"}}),
+                true,
+            )
+            .unwrap()
+            .is_empty());
+        assert!(state.approvals.contains_key(&approval.id));
+        let resolved = state
+            .frame(
+                &client,
+                json!({"type":"permission.replied","properties":{"requestID":"perm-1","sessionID":"child","reply":"once"}}),
+                true,
+            )
+            .unwrap();
+        assert_eq!(resolved, vec![Event::ApprovalResolved(approval.id.clone())]);
+        assert!(state.approvals.is_empty());
+
+        // Pending v1 question + v2 form resolved/cancelled externally.
+        for (asked_event, resolved_event, expected_id) in [
+            (
+                json!({"type":"question.asked","properties":{"id":"q1","sessionID":"ours","questions":[{"question":"Proceed?"}]}}),
+                json!({"type":"question.replied","properties":{"requestID":"q1","sessionID":"ours"}}),
+                "opencode-question-q1",
+            ),
+            (
+                json!({"type":"question.asked","properties":{"id":"q2","sessionID":"ours","questions":[{"question":"Skip?"}]}}),
+                json!({"type":"question.rejected","properties":{"id":"q2","sessionID":"ours"}}),
+                "opencode-question-q2",
+            ),
+            (
+                json!({"type":"form.created","data":{"form":{"id":"f1","sessionID":"ours","fields":[{"key":"ok","label":"OK"}]}}}),
+                json!({"type":"form.replied","data":{"id":"f1","sessionID":"ours"}}),
+                "opencode-question-f1",
+            ),
+            (
+                json!({"type":"form.created","data":{"form":{"id":"f2","sessionID":"child","fields":[{"key":"ok","label":"OK"}]}}}),
+                json!({"type":"form.cancelled","data":{"id":"f2","sessionID":"child"}}),
+                "opencode-question-f2",
+            ),
+        ] {
+            let emitted = state.frame(&client, asked_event, true).unwrap();
+            assert!(matches!(emitted.as_slice(), [Event::Question(_)]));
+            let done = state.frame(&client, resolved_event, true).unwrap();
+            assert_eq!(done, vec![Event::QuestionResolved(expected_id.into())]);
+            assert!(state.questions.is_empty());
+        }
     }
 }

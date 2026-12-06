@@ -97,26 +97,14 @@ impl Profile {
         ))
     }
     pub(crate) fn claude_config_dir(&self) -> Result<Option<PathBuf>, String> {
-        self.claude_config_dir_with(|var| std::env::var_os(var))
-    }
-    fn claude_config_dir_with(
-        &self,
-        env: impl Fn(&str) -> Option<std::ffi::OsString>,
-    ) -> Result<Option<PathBuf>, String> {
-        Ok(self
-            .directory(Kind::Claude)?
-            .or_else(|| env_dir_with("CLAUDE_CONFIG_DIR", env)))
+        self.directory(Kind::Claude)
     }
     pub(crate) fn claude_json(&self) -> Result<PathBuf, String> {
-        self.claude_json_with(|var| std::env::var_os(var), crate::util::env::home)
+        self.claude_json_with(crate::util::env::home)
     }
-    fn claude_json_with(
-        &self,
-        env: impl Fn(&str) -> Option<std::ffi::OsString>,
-        home: impl FnOnce() -> Option<PathBuf>,
-    ) -> Result<PathBuf, String> {
+    fn claude_json_with(&self, home: impl FnOnce() -> Option<PathBuf>) -> Result<PathBuf, String> {
         let dir = self
-            .claude_config_dir_with(env)?
+            .claude_config_dir()?
             .or_else(home)
             .ok_or("Could not find the Claude Code home directory")?;
         Ok(dir.join(".claude.json"))
@@ -133,45 +121,64 @@ impl Profile {
         if let Some(dir) = self.directory(kind)? {
             return Ok(dir);
         }
-        let (var, dir) = match kind {
-            Kind::Codex => ("CODEX_HOME", ".codex"),
-            Kind::Claude => ("CLAUDE_CONFIG_DIR", ".claude"),
-            _ => return Err(format!("{} has no account home folder", kind.label())),
-        };
-        env_dir_with(var, env)
-            .or_else(|| home().map(|p| p.join(dir)))
-            .ok_or_else(|| format!("Could not find the {} home directory", kind.label()))
+        match kind {
+            Kind::Codex => env_dir_with("CODEX_HOME", env)
+                .or_else(|| home().map(|p| p.join(".codex")))
+                .ok_or_else(|| format!("Could not find the {} home directory", kind.label())),
+            // The default Claude account always means Claude's own default
+            // profile (~/.claude), never an inherited CLAUDE_CONFIG_DIR.
+            Kind::Claude => home()
+                .map(|p| p.join(".claude"))
+                .ok_or_else(|| format!("Could not find the {} home directory", kind.label())),
+            _ => Err(format!("{} has no account home folder", kind.label())),
+        }
     }
     pub fn apply(&self, kind: Kind, command: &mut Command) -> Result<(), String> {
-        self.apply_labelled(kind, command, claude_entrypoint())
+        self.apply_with_resume(kind, command, None)
+    }
+    pub(crate) fn apply_with_resume(
+        &self,
+        kind: Kind,
+        command: &mut Command,
+        resume_session_id: Option<&str>,
+    ) -> Result<(), String> {
+        self.apply_labelled(kind, command, claude_entrypoint(), resume_session_id)
     }
     fn apply_labelled(
         &self,
         kind: Kind,
         command: &mut Command,
         label_entrypoint: bool,
+        resume_session_id: Option<&str>,
     ) -> Result<(), String> {
-        if kind == Kind::Claude && label_entrypoint {
-            command.env("CLAUDE_CODE_ENTRYPOINT", "monocode");
+        if kind == Kind::Claude {
+            // MonoCode may be launched from inside a Claude Code session, and
+            // inherited markers cause a spawned Claude CLI to refuse nested
+            // startup before reading stdin.
+            command
+                .env_remove("CLAUDECODE")
+                .env_remove("CLAUDE_CODE_SSE_PORT");
+            if label_entrypoint {
+                command.env("CLAUDE_CODE_ENTRYPOINT", "monocode");
+            } else {
+                command.env_remove("CLAUDE_CODE_ENTRYPOINT");
+            }
         }
         let Some(dir) = self.directory(kind)? else {
+            if kind == Kind::Claude {
+                apply_default_claude_profile(command, resume_session_id);
+            }
             return Ok(());
         };
         // The account's folder replaces the CLI's own, and credentials in the
         // environment would sign it in as someone else.
-        let (homes, credentials): (&[&str], &[&str]) = match kind {
-            Kind::Claude => (
-                &["CLAUDE_CONFIG_DIR", "CLAUDE_SECURESTORAGE_CONFIG_DIR"],
-                &[
-                    "ANTHROPIC_API_KEY",
-                    "ANTHROPIC_AUTH_TOKEN",
-                    "CLAUDE_CODE_OAUTH_TOKEN",
-                ],
-            ),
-            Kind::Codex => (
-                &["CODEX_HOME"],
-                &["OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN"],
-            ),
+        let credentials: &[&str] = match kind {
+            Kind::Claude => &[
+                "ANTHROPIC_API_KEY",
+                "ANTHROPIC_AUTH_TOKEN",
+                "CLAUDE_CODE_OAUTH_TOKEN",
+            ],
+            Kind::Codex => &["OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN"],
             _ => {
                 return Err("Provider account profiles are not supported for this provider".into())
             }
@@ -184,8 +191,23 @@ impl Profile {
             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
                 .map_err(|e| e.to_string())?;
         }
-        for var in homes {
-            command.env(var, &dir);
+        match kind {
+            Kind::Claude => {
+                if let Some(home) = crate::util::env::home() {
+                    sync_global_skills(&dir, &home.join(".claude/skills"));
+                }
+                command.env("CLAUDE_CONFIG_DIR", &dir).env(
+                    "CLAUDE_SECURESTORAGE_CONFIG_DIR",
+                    claude_credential_selector(Some(&dir)),
+                );
+            }
+            Kind::Codex => {
+                if let Some(global) = default_codex_skills_dir() {
+                    sync_global_skills(&dir, &global);
+                }
+                command.env("CODEX_HOME", &dir);
+            }
+            _ => {}
         }
         for var in credentials {
             command.env_remove(var);
@@ -219,6 +241,147 @@ impl Profile {
 
 fn env_dir_with(var: &str, env: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
     env(var).filter(|v| !v.is_empty()).map(PathBuf::from)
+}
+
+fn default_codex_skills_dir() -> Option<PathBuf> {
+    env_dir_with("CODEX_HOME", |var| std::env::var_os(var))
+        .or_else(|| crate::util::env::home().map(|home| home.join(".codex")))
+        .map(|dir| dir.join("skills"))
+}
+
+/// Expose global skills (`~/.claude/skills` or `~/.codex/skills`) inside an
+/// isolated secondary provider account folder via per-entry symlinks so the
+/// spawned CLI discovers global skills without sharing credentials or
+/// clobbering account-specific skills or Codex's `.system` directory.
+#[cfg(unix)]
+fn sync_global_skills(account_dir: &Path, global_skills: &Path) {
+    if !global_skills.is_dir() {
+        return;
+    }
+    let target_dir = account_dir.join("skills");
+    if let (Ok(global_canon), Ok(target_canon)) = (
+        std::fs::canonicalize(global_skills),
+        std::fs::canonicalize(&target_dir),
+    ) {
+        if global_canon == target_canon {
+            return;
+        }
+    }
+    match std::fs::symlink_metadata(&target_dir) {
+        Ok(meta) if meta.file_type().is_symlink() => return,
+        Ok(meta) if !meta.is_dir() => return,
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if std::fs::create_dir_all(&target_dir).is_err() {
+                return;
+            }
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&target_dir, std::fs::Permissions::from_mode(0o700));
+        }
+        Err(_) => return,
+    }
+    // Remove stale symlinks that used to point into `global_skills`.
+    if let Ok(entries) = std::fs::read_dir(&target_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !meta.file_type().is_symlink() {
+                continue;
+            }
+            let Ok(target) = std::fs::read_link(&path) else {
+                continue;
+            };
+            if target.starts_with(global_skills) && !target.exists() {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+    let Ok(entries) = std::fs::read_dir(global_skills) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        // Skip dotfiles (`.DS_Store`) and Codex's managed `.system` directory.
+        if name.to_string_lossy().starts_with('.') {
+            continue;
+        }
+        let dest = target_dir.join(&name);
+        if matches!(
+            std::fs::symlink_metadata(&dest),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound
+        ) {
+            let _ = std::os::unix::fs::symlink(entry.path(), &dest);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn sync_global_skills(_account_dir: &Path, _global_skills: &Path) {}
+
+/// The `CLAUDE_SECURESTORAGE_CONFIG_DIR` value a Claude profile launches with,
+/// and the selector usage reads its credentials by. Claude treats an empty
+/// value as its default, unsuffixed Keychain store even when
+/// `CLAUDE_CONFIG_DIR` is set.
+pub(crate) fn claude_credential_selector(config_dir: Option<&Path>) -> &std::ffi::OsStr {
+    config_dir.map_or(std::ffi::OsStr::new(""), Path::as_os_str)
+}
+
+/// The default account is Claude's own default profile. A selector inherited
+/// from a launching terminal must not move its sign-in or turns away from the
+/// default credential store that usage reads.
+fn apply_default_claude_profile(command: &mut Command, resume_session_id: Option<&str>) {
+    command.env(
+        "CLAUDE_SECURESTORAGE_CONFIG_DIR",
+        claude_credential_selector(None),
+    );
+    match legacy_claude_config_dir(resume_session_id) {
+        Some(dir) => {
+            command.env("CLAUDE_CONFIG_DIR", dir);
+        }
+        None => {
+            command.env_remove("CLAUDE_CONFIG_DIR");
+        }
+    }
+}
+
+/// Earlier builds passed an inherited `CLAUDE_CONFIG_DIR` through to the
+/// default account, so a conversation whose transcript only exists there keeps
+/// running under that directory instead of the default one.
+pub(crate) fn legacy_claude_config_dir(provider_session_id: Option<&str>) -> Option<PathBuf> {
+    let inherited = env_dir_with("CLAUDE_CONFIG_DIR", |var| std::env::var_os(var))?;
+    let default = crate::util::env::home()?.join(".claude");
+    legacy_transcript_dir(provider_session_id?, &default, inherited)
+}
+
+fn legacy_transcript_dir(session_id: &str, default: &Path, inherited: PathBuf) -> Option<PathBuf> {
+    (find_claude_transcript(default, session_id).is_none()
+        && find_claude_transcript(&inherited, session_id).is_some())
+    .then_some(inherited)
+}
+
+fn is_claude_session_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+}
+
+/// Claude keeps each conversation at `projects/<project>/<session id>.jsonl`
+/// under its config directory.
+fn find_claude_transcript(config_dir: &Path, session_id: &str) -> Option<PathBuf> {
+    if !is_claude_session_id(session_id) {
+        return None;
+    }
+    let transcript_name = format!("{session_id}.jsonl");
+    std::fs::read_dir(config_dir.join("projects"))
+        .ok()?
+        .flatten()
+        .find_map(|project| {
+            let candidate = project.path().join(&transcript_name);
+            candidate.is_file().then_some(candidate)
+        })
 }
 
 pub fn supports_profiles(kind: Kind) -> bool {
@@ -409,4 +572,67 @@ impl Book {
 fn project_key(project: &str) -> String {
     let project = project.trim();
     crate::util::paths::path_key(if project.is_empty() { "~" } else { project })
+}
+
+#[cfg(all(test, unix))]
+mod global_skills_tests {
+    use super::*;
+
+    #[test]
+    fn secondary_account_symlinks_global_skills_without_clobbering_local_or_deleting_originals() {
+        let temp = tempfile::tempdir().unwrap();
+        let global_skills = temp.path().join("global-claude/skills");
+        let account_root = temp.path().join("data");
+        let profile = Profile {
+            id: "work".into(),
+            root: Some(account_root.clone()),
+        };
+        let account_dir = profile.directory(Kind::Claude).unwrap().unwrap();
+        std::fs::create_dir_all(&account_dir).unwrap();
+
+        // Global skills + hidden .system entry that must be skipped.
+        std::fs::create_dir_all(global_skills.join("deploy")).unwrap();
+        std::fs::write(global_skills.join("deploy/SKILL.md"), "global deploy").unwrap();
+        std::fs::create_dir_all(global_skills.join("shared")).unwrap();
+        std::fs::write(global_skills.join("shared/SKILL.md"), "global shared").unwrap();
+        std::fs::create_dir_all(global_skills.join(".system")).unwrap();
+        std::fs::write(global_skills.join(".system/SKILL.md"), "system").unwrap();
+
+        // Account-local skill with the same name as `shared` must stay untouched.
+        std::fs::create_dir_all(account_dir.join("skills/shared")).unwrap();
+        std::fs::write(account_dir.join("skills/shared/SKILL.md"), "account local").unwrap();
+
+        sync_global_skills(&account_dir, &global_skills);
+
+        assert_eq!(
+            std::fs::read_to_string(account_dir.join("skills/deploy/SKILL.md")).unwrap(),
+            "global deploy"
+        );
+        assert_eq!(
+            std::fs::read_to_string(account_dir.join("skills/shared/SKILL.md")).unwrap(),
+            "account local",
+            "account-local skill must not be overwritten"
+        );
+        assert!(
+            !account_dir.join("skills/.system").exists(),
+            "hidden/system directories must not be linked"
+        );
+
+        // Removing a global skill cleans up its stale symlink on next sync.
+        std::fs::remove_dir_all(global_skills.join("deploy")).unwrap();
+        sync_global_skills(&account_dir, &global_skills);
+        assert!(std::fs::symlink_metadata(account_dir.join("skills/deploy")).is_err());
+
+        // Re-link another global skill and ensure deleting the account directory
+        // leaves the global skill files intact.
+        std::fs::create_dir_all(global_skills.join("lint")).unwrap();
+        std::fs::write(global_skills.join("lint/SKILL.md"), "global lint").unwrap();
+        sync_global_skills(&account_dir, &global_skills);
+        assert!(account_dir.join("skills/lint/SKILL.md").exists());
+        std::fs::remove_dir_all(&account_dir).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(global_skills.join("lint/SKILL.md")).unwrap(),
+            "global lint"
+        );
+    }
 }

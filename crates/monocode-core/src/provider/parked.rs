@@ -41,6 +41,8 @@ pub(super) struct Wire {
     pub stdin: Input,
     pub rx: mpsc::Receiver<Result<Vec<u8>, String>>,
     pub tail: Arc<Mutex<Vec<u8>>>,
+    /// Closes as soon as `stderr_reader` reaches EOF, bounding exit waits.
+    pub stderr_done: mpsc::Receiver<()>,
     reader: Option<thread::JoinHandle<()>>,
     stderr_reader: Option<thread::JoinHandle<()>>,
     writer: Option<thread::JoinHandle<()>>,
@@ -94,6 +96,7 @@ impl Wire {
         });
         let tail = Arc::new(Mutex::new(Vec::new()));
         let stderr_tail = tail.clone();
+        let (stderr_drained, stderr_done) = mpsc::channel::<()>();
         let stderr_reader = thread::spawn(move || {
             let mut reader = BufReader::new(stderr);
             let mut chunk = [0; 4096];
@@ -106,6 +109,7 @@ impl Wire {
                 let excess = tail.len().saturating_sub(8192);
                 tail.drain(..excess);
             }
+            drop(stderr_drained);
         });
         Ok(Self {
             child,
@@ -114,6 +118,7 @@ impl Wire {
             },
             rx,
             tail,
+            stderr_done,
             reader: Some(reader),
             stderr_reader: Some(stderr_reader),
             writer: Some(writer),
@@ -121,6 +126,17 @@ impl Wire {
             _account: Some(account),
         })
     }
+}
+
+/// Wait up to `timeout` for `stderr_reader` to reach EOF, then return the
+/// captured stderr tail. Returns immediately once the child closes stderr.
+pub(super) fn drain_stderr(
+    done: &mpsc::Receiver<()>,
+    tail: &Arc<Mutex<Vec<u8>>>,
+    timeout: Duration,
+) -> String {
+    let _ = done.recv_timeout(timeout);
+    String::from_utf8_lossy(&tail.lock().unwrap()).into_owned()
 }
 impl Drop for Wire {
     /// Close stdin and let the provider exit on its own before any signal, on
@@ -195,6 +211,7 @@ pub(super) fn key(request: &Request) -> String {
     let TurnRequest {
         remote_action: _,
         text_only,
+        text_deadline: _,
         prepared_prompt: _,
         turn_model: _,
         disable_claude_hooks,
@@ -247,6 +264,12 @@ pub(super) fn key(request: &Request) -> String {
 /// How long an idle provider process stays warm, and how long a stopped one
 /// may take to settle before it is retired.
 pub(super) const IDLE_EXPIRY: Duration = Duration::from_secs(180);
+/// Hard ceiling for keeping a Pi/omp process alive solely for background
+/// subagent runs, so a stuck runner cannot pin a process indefinitely.
+const BACKGROUND_CEILING: Duration = Duration::from_secs(30 * 60);
+/// Brief grace window after the last `subagent-notify` clears `background_runs`
+/// so a notification-triggered `agent_start` is observed before idling.
+const BACKGROUND_SETTLE_GRACE: Duration = Duration::from_millis(250);
 static LIMIT: AtomicUsize = AtomicUsize::new(0);
 
 /// A warm process: a stdio provider with its protocol state, or an OpenCode
@@ -301,6 +324,13 @@ impl Binding {
     }
 }
 
+struct BackgroundWatch {
+    key: String,
+    binding: Binding,
+    token: u64,
+    reclaim: mpsc::Sender<mpsc::Sender<Warm>>,
+}
+
 /// One idle policy for every warm process: one budget, one expiry and one
 /// timer thread, which sleeps until the next expiry and exits when the pool
 /// is empty.
@@ -312,6 +342,9 @@ struct Pool {
     /// Stopped processes still draining their cancelled turn. Forgetting a
     /// binding removes its registration, so the drain never parks it.
     settling: Vec<(Binding, u64)>,
+    /// Pi/omp processes kept alive while background subagents are still
+    /// running so `wire.rx` stays drained and child runners survive idle expiry.
+    background: Vec<BackgroundWatch>,
     settle_sequence: u64,
     timer: bool,
     dirty: bool,
@@ -346,6 +379,7 @@ impl Pool {
     }
     fn remove(&mut self, matches: impl Fn(&Binding) -> bool) -> Vec<Entry> {
         self.settling.retain(|(binding, _)| !matches(binding));
+        self.background.retain(|watch| !matches(&watch.binding));
         let mut retired = Vec::new();
         let mut index = 0;
         while index < self.entries.len() {
@@ -436,15 +470,15 @@ pub fn keep(ids: Vec<i64>) {
 /// A stdio provider process at the end of its turn, reusable for the next turn
 /// with the same launch `key`.
 pub(super) fn park(wire: Wire, protocol: Protocol) {
+    if protocol.pi_has_background_work() && protocol.request.provider_id.is_some() {
+        watch_background(wire, protocol, BACKGROUND_CEILING, BACKGROUND_SETTLE_GRACE);
+        return;
+    }
     if let Some(entry) = parked(wire, protocol) {
         lock().insert(entry);
     }
 }
-fn parked(wire: Wire, mut protocol: Protocol) -> Option<Entry> {
-    if LIMIT.load(Ordering::Relaxed) == 0 || protocol.request.provider_id.is_none() {
-        return None;
-    }
-    let key = key(&protocol.request);
+fn scrub_for_park(wire: &Wire, protocol: &mut Protocol) {
     protocol.shown.clear();
     protocol.tools.clear();
     protocol.active_compaction = None;
@@ -454,6 +488,13 @@ fn parked(wire: Wire, mut protocol: Protocol) -> Option<Entry> {
     protocol.request.prompt.clear();
     protocol.request.turn.attachments.clear();
     process::attribute(wire.child.id(), None);
+}
+fn parked(wire: Wire, mut protocol: Protocol) -> Option<Entry> {
+    if LIMIT.load(Ordering::Relaxed) == 0 || protocol.request.provider_id.is_none() {
+        return None;
+    }
+    let key = key(&protocol.request);
+    scrub_for_park(&wire, &mut protocol);
     Some(Entry {
         binding: Binding::request(&protocol.request),
         owner: protocol.request.owner,
@@ -461,6 +502,86 @@ fn parked(wire: Wire, mut protocol: Protocol) -> Option<Entry> {
         key,
         at: Instant::now(),
     })
+}
+fn watch_background(mut wire: Wire, mut protocol: Protocol, ceiling: Duration, grace: Duration) {
+    let key = key(&protocol.request);
+    let binding = Binding::request(&protocol.request);
+    scrub_for_park(&wire, &mut protocol);
+    let (reclaim_tx, reclaim_rx) = mpsc::channel::<mpsc::Sender<Warm>>();
+    let token = {
+        let mut pool = lock();
+        pool.settle_sequence += 1;
+        let token = pool.settle_sequence;
+        pool.background.push(BackgroundWatch {
+            key,
+            binding,
+            token,
+            reclaim: reclaim_tx,
+        });
+        token
+    };
+    let active = move || lock().background.iter().any(|watch| watch.token == token);
+    thread::spawn(move || {
+        let started = Instant::now();
+        let mut quiet_since: Option<Instant> = None;
+        let settled = loop {
+            if let Ok(reply) = reclaim_rx.try_recv() {
+                let owner = protocol.request.owner;
+                process::attribute(wire.child.id(), owner);
+                let _ = reply.send(Warm::Stdio(wire, Box::new(protocol)));
+                return;
+            }
+            if started.elapsed() >= ceiling || !active() {
+                break false;
+            }
+            match wire.rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(Ok(bytes)) => {
+                    if let Ok(value) = serde_json::from_slice::<Value>(&bytes) {
+                        protocol.pi_observe_background(&value);
+                        // Unattended extension dialogs must not deadlock a background turn.
+                        if value["type"] == "extension_ui_request"
+                            && matches!(
+                                value["method"].as_str(),
+                                Some("confirm" | "select" | "input" | "editor")
+                            )
+                        {
+                            let _ = write_json(
+                                &mut wire.stdin,
+                                json!({"type":"extension_ui_response","id":value["id"],"cancelled":true}),
+                            );
+                        }
+                    }
+                }
+                Ok(Err(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => break false,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if !matches!(wire.child.try_wait(), Ok(None)) {
+                        break false;
+                    }
+                }
+            }
+            if protocol.pi_has_background_work() {
+                quiet_since = None;
+            } else {
+                let since = *quiet_since.get_or_insert_with(Instant::now);
+                if since.elapsed() >= grace {
+                    break true;
+                }
+            }
+        };
+        let entry = settled.then(|| parked(wire, protocol)).flatten();
+        let mut pool = lock();
+        let Some(index) = pool
+            .background
+            .iter()
+            .position(|watch| watch.token == token)
+        else {
+            return;
+        };
+        pool.background.remove(index);
+        if let Some(entry) = entry {
+            pool.insert(entry);
+        }
+    });
 }
 pub(super) fn park_server(server: super::opencode::Server, request: &Request, session: &str) {
     if LIMIT.load(Ordering::Relaxed) == 0 {
@@ -482,6 +603,21 @@ pub(super) fn park_server(server: super::opencode::Server, request: &Request, se
     lock().insert(entry);
 }
 pub(super) fn take(key: &str) -> Option<Warm> {
+    let background = {
+        let mut pool = lock();
+        pool.background
+            .iter()
+            .position(|watch| watch.key == key)
+            .map(|index| pool.background.remove(index))
+    };
+    if let Some(watch) = background {
+        let (tx, rx) = mpsc::channel();
+        if watch.reclaim.send(tx).is_ok() {
+            if let Ok(warm) = rx.recv_timeout(Duration::from_secs(2)) {
+                return Some(warm);
+            }
+        }
+    }
     if LIMIT.load(Ordering::Relaxed) == 0 {
         return None;
     }
@@ -504,7 +640,8 @@ pub(super) fn take(key: &str) -> Option<Warm> {
 pub(super) fn settle_cancelled(mut wire: Wire, mut protocol: Protocol) {
     if LIMIT.load(Ordering::Relaxed) == 0
         || (protocol.request.kind == Kind::Codex && protocol.codex.active_turn.is_none())
-        || (protocol.request.kind == Kind::Claude && !protocol.claude.prompt_sent)
+        || (protocol.request.kind == Kind::Claude
+            && (!protocol.claude.prompt_sent || protocol.claude.pending_steers > 0))
         || (protocol.request.kind.is_acp() && protocol.acp_active_session().is_none())
     {
         return;
@@ -1006,5 +1143,114 @@ for line in sys.stdin:
         );
         retire(vec![entry]);
         configure(0);
+    }
+
+    #[test]
+    fn pi_with_background_subagents_stays_alive_drains_notify_and_reclaims() {
+        if !alone("pi_with_background_subagents_stays_alive_drains_notify_and_reclaims") {
+            return;
+        }
+        // Even with idle_agents == 0, an active background subagent keeps the Pi
+        // process alive and drains stdout until subagent-notify + triggered turn settle.
+        configure(0);
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("fake-pi-bg");
+        std::fs::write(
+            &script,
+            concat!(
+                "#!/bin/sh\n",
+                "sleep 0.08\n",
+                "echo '{\"type\":\"message_start\",\"message\":{\"role\":\"custom\",\"customType\":\"subagent-notify\",\"display\":false,\"details\":{\"runs\":[{\"runId\":\"bg-1\"}]}}}'\n",
+                "echo '{\"type\":\"agent_start\"}'\n",
+                "sleep 0.08\n",
+                "echo '{\"type\":\"agent_settled\"}'\n",
+                "sleep 30\n",
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let request = Request {
+            owner: None,
+            kind: Kind::Pi,
+            binary: script,
+            cwd: dir.path().into(),
+            prompt: String::new(),
+            provider_id: Some("pi-bg-session".into()),
+            model: None,
+            settings: Default::default(),
+            turn: Default::default(),
+        };
+        let mut command = Command::new(&request.binary);
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let wire = Wire::spawn(&mut command, &request).unwrap();
+        let mut protocol = Protocol::new(request.clone());
+        let mut out = Vec::new();
+        protocol
+            .frame(
+                json!({"type":"tool_execution_start","toolCallId":"s1","toolName":"subagent","args":{"async":true}}),
+                &mut out,
+            )
+            .unwrap();
+        protocol
+            .frame(
+                json!({"type":"tool_execution_end","toolCallId":"s1","toolName":"subagent","isError":false,"result":{"details":{"asyncId":"bg-1"}}}),
+                &mut out,
+            )
+            .unwrap();
+        assert!(protocol.pi_has_background_work());
+        // Park with LIMIT == 1 so once the triggered turn settles, it moves into Pool.entries.
+        configure(1);
+        let warm_key = key(&request);
+        park(wire, protocol);
+        assert!(
+            lock().background.iter().any(|w| w.key == warm_key),
+            "process with background run should be watched instead of idling"
+        );
+        // Wait for subagent-notify -> agent_start -> agent_settled -> grace -> Pool.entries.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if lock().entries.iter().any(|e| e.key == warm_key) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        let warm = take(&warm_key).expect("settled background process should park into pool");
+        let Warm::Stdio(_, settled_protocol) = warm else {
+            panic!("expected stdio warm process");
+        };
+        assert!(!settled_protocol.pi_has_background_work());
+
+        // Also verify a background-watched process can be reclaimed immediately by take().
+        let mut command = Command::new("/bin/cat");
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let wire = Wire::spawn(&mut command, &request).unwrap();
+        let mut protocol = Protocol::new(request.clone());
+        protocol
+            .frame(
+                json!({"type":"tool_execution_start","toolCallId":"s2","toolName":"subagent","args":{"async":true}}),
+                &mut out,
+            )
+            .unwrap();
+        protocol
+            .frame(
+                json!({"type":"tool_execution_end","toolCallId":"s2","toolName":"subagent","isError":false,"result":{"details":{"asyncId":"bg-2"}}}),
+                &mut out,
+            )
+            .unwrap();
+        configure(0);
+        park(wire, protocol);
+        let reclaimed = take(&warm_key).expect("active background process should be reclaimable");
+        let Warm::Stdio(_, reclaimed_protocol) = reclaimed else {
+            panic!("expected stdio warm process");
+        };
+        assert!(reclaimed_protocol.pi_has_background_work());
+        lock().entries.clear();
+        lock().background.clear();
     }
 }

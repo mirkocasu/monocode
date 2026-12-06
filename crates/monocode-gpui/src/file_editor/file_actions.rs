@@ -2,7 +2,7 @@
 //! editor offers them for a file it cannot show. Only a local file can be
 //! opened or revealed.
 use super::*;
-use gpui::{ClipboardItem, Div, Stateful};
+use gpui::{Div, Stateful};
 
 pub(super) fn button(id: &'static str, label: &'static str) -> Stateful<Div> {
     div()
@@ -51,10 +51,8 @@ pub(crate) fn reveal(path: &std::path::Path, cx: &App) -> Task<Result<(), String
         .spawn(async move { monocode_core::files::reveal_path(&path) })
 }
 
-pub(super) fn copy_path_button(id: &'static str, path: String) -> Stateful<Div> {
-    button(id, "Copy path")
-        .bg(content(0.1))
-        .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(path.clone())))
+pub(super) fn copy_path_button(id: &'static str, copied: bool) -> Stateful<Div> {
+    button(id, if copied { "Copied" } else { "Copy path" }).bg(content(0.1))
 }
 
 #[cfg(test)]

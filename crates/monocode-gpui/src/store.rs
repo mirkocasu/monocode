@@ -117,6 +117,10 @@ impl Database {
         self.inner.data_dir.as_deref()
     }
 
+    pub(crate) fn database_path(&self) -> &Path {
+        &self.inner.path
+    }
+
     pub(crate) fn remote(&self) -> monocode_core::remote::sessions::RemoteSessions {
         monocode_core::remote::sessions::RemoteSessions::new(self.inner.store.clone())
     }

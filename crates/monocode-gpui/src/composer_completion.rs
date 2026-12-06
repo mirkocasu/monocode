@@ -69,6 +69,7 @@ pub(crate) enum Builtin {
     Stage,
     Commit,
     Visualize,
+    Model,
 }
 
 impl Builtin {
@@ -85,6 +86,7 @@ impl Builtin {
             Self::Stage => "stage",
             Self::Commit => "commit",
             Self::Visualize => "visualize",
+            Self::Model => "model",
         }
     }
 
@@ -231,6 +233,12 @@ const BUILTINS: &[Entry] = &[
             "Visualize",
             "Create an inline visual of this topic or a specific request",
         )
+    },
+    Entry {
+        mode: true,
+        reserved: false,
+        yields: true,
+        ..entry(Builtin::Model, "Model", "Switch provider or model")
     },
 ];
 
@@ -475,8 +483,15 @@ impl Completion {
         self.skills
             .iter()
             .map(|skill| skill.name.as_str())
-            .chain(self.native_commands.iter().map(|c| c.invocation.as_str()))
+            .chain(self.native_commands.iter().flat_map(|c| {
+                std::iter::once(c.invocation.as_str())
+                    .chain(std::iter::once(c.name.as_str()))
+                    .chain(c.aliases.iter().map(String::as_str))
+            }))
             .any(|command| command.trim_start_matches('/').eq_ignore_ascii_case(name))
+    }
+    pub(crate) fn is_loaded(&self) -> bool {
+        self.loaded.is_some()
     }
     pub(crate) fn open_mcp(&mut self, cx: &mut Context<Self>) {
         let content = &self.input.read(cx).text();
@@ -893,6 +908,11 @@ impl Completion {
                     // Only the bare slash menu uses the fixed command order.
                     let priority = if token.query.is_empty() {
                         100 - order as i64
+                    } else if name
+                        .get(..token.query.len())
+                        .is_some_and(|head| head.eq_ignore_ascii_case(&token.query))
+                    {
+                        150
                     } else {
                         100
                     };
@@ -957,7 +977,10 @@ impl Completion {
                         Choice {
                             label: skill.name.trim_start_matches('/').into(),
                             detail: if skill.description.is_empty() {
-                                format!("{} · {}", skill.scope, skill.source)
+                                match skill.origin {
+                                    Some(origin) => format!("{} · {}", skill.source, origin),
+                                    None => format!("{} · {}", skill.scope, skill.source),
+                                }
                             } else {
                                 skill.description.clone()
                             },
@@ -1014,6 +1037,20 @@ impl Completion {
                 self.load(cx);
             }
             self.rank(cx);
+            cx.notify();
+            return;
+        }
+        if choice.mode == Some(Builtin::Model) {
+            self.mcp_open = false;
+            let mut range = token.range;
+            if self.input.read(cx).text()[range.end..].starts_with(' ') {
+                range.end += 1;
+            }
+            self.input.update(cx, |input, cx| {
+                input.replace_completion(range, "", window, cx)
+            });
+            self.token = None;
+            cx.emit(ModePicked(Builtin::Model));
             cx.notify();
             return;
         }
@@ -1374,6 +1411,7 @@ mod tests {
                 path: "/fake/review/SKILL.md".into(),
                 scope: "user".into(),
                 source: "claude".into(),
+                origin: None,
             }],
             commands: vec![command("fake-command")],
             ..Default::default()
@@ -1429,6 +1467,7 @@ mod tests {
                         path: format!("/skills/{name}/SKILL.md"),
                         scope: "project".into(),
                         source: "codex".into(),
+                        origin: None,
                     })
                     .collect();
                 view.input
@@ -1453,6 +1492,7 @@ mod tests {
                         "/stage",
                         "/commit",
                         "/visualize",
+                        "/model",
                         "/alpha",
                         "/zebra",
                     ]
@@ -1640,6 +1680,7 @@ mod tests {
                     path: "/skills/commit/SKILL.md".into(),
                     scope: "project".into(),
                     source: "claude".into(),
+                    origin: None,
                 }];
                 assert!(view.has_user_command("Commit"));
                 assert!(!view.has_user_command("stage"));
@@ -1929,5 +1970,48 @@ mod tests {
             })
             .unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    fn slash_picker_labels_plugin_and_synced_skills_by_origin(cx: &mut TestAppContext) {
+        let window = window(cx);
+        window
+            .update(cx, |view, _, cx| {
+                view.skills = vec![
+                    DiscoveredSkill {
+                        name: "eng:open-pr".into(),
+                        description: String::new(),
+                        path: "/home/test/.claude/plugins/synced/org_u/eng/skills/open-pr/SKILL.md"
+                            .into(),
+                        scope: "user".into(),
+                        source: "claude".into(),
+                        origin: Some("plugin"),
+                    },
+                    DiscoveredSkill {
+                        name: "anthropic-skills:pdf".into(),
+                        description: String::new(),
+                        path: "/home/test/.claude/skills/synced/org_u/pdf/SKILL.md".into(),
+                        scope: "user".into(),
+                        source: "claude".into(),
+                        origin: Some("synced"),
+                    },
+                ];
+                view.input
+                    .update(cx, |input, cx| input.set_text("/".into(), cx));
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, _| {
+                let detail = |insertion: &str| {
+                    view.choices
+                        .iter()
+                        .find(|choice| choice.insertion == insertion)
+                        .map(|choice| choice.detail.as_str())
+                };
+                assert_eq!(detail("/eng:open-pr"), Some("claude · plugin"));
+                assert_eq!(detail("/anthropic-skills:pdf"), Some("claude · synced"));
+            })
+            .unwrap();
     }
 }

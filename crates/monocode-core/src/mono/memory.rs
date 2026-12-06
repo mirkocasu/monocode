@@ -194,18 +194,35 @@ pub fn fit(text: &str, keep: Option<&str>, day: &str) -> (String, Vec<String>) {
     (join(&rows), moved)
 }
 pub fn read(root: &Path, id: &str, topic_name: Option<&str>) -> Result<files::AgentFile, String> {
+    read_for(root, id, None, topic_name)
+}
+pub fn read_for(
+    root: &Path,
+    id: &str,
+    legacy_project: Option<&str>,
+    topic_name: Option<&str>,
+) -> Result<files::AgentFile, String> {
     if topic_name == Some("archive") {
-        return files::read(root, id, None, "memory/archive.md");
+        return files::read_existing(root, id, legacy_project, "memory/archive.md");
     }
     let path = topic_name
         .map(|t| topic(t).map(|t| format!("memory/{t}.md")))
         .transpose()?
         .unwrap_or_else(|| "MEMORY.md".into());
-    files::read(root, id, None, &path)
+    files::read_existing(root, id, legacy_project, &path)
 }
 pub fn edit(
     root: &Path,
     id: &str,
+    topic_name: Option<&str>,
+    change: impl Fn(&str) -> Result<String, String>,
+) -> Result<String, String> {
+    edit_for(root, id, None, topic_name, change)
+}
+pub fn edit_for(
+    root: &Path,
+    id: &str,
+    legacy_project: Option<&str>,
     topic_name: Option<&str>,
     change: impl Fn(&str) -> Result<String, String>,
 ) -> Result<String, String> {
@@ -214,7 +231,7 @@ pub fn edit(
         .transpose()?
         .unwrap_or_else(|| "MEMORY.md".into());
     for _ in 0..5 {
-        let file = files::read(root, id, None, &path)?;
+        let file = files::read_existing(root, id, legacy_project, &path)?;
         let old = file.text.as_deref().unwrap_or_default();
         let changed = change(old)?;
         let (text, moved) = if topic_name.is_none() {
@@ -227,7 +244,7 @@ pub fn edit(
             (changed, Vec::new())
         };
         if !moved.is_empty() {
-            let archive = files::read(root, id, None, "memory/archive.md")?;
+            let archive = files::read_existing(root, id, legacy_project, "memory/archive.md")?;
             let mut rows = lines(archive.text.as_deref().unwrap_or("# Archive\n"));
             for line in moved {
                 let line = format!("{line} · moved {}", date());
@@ -238,13 +255,13 @@ pub fn edit(
             files::save(
                 root,
                 id,
-                None,
+                legacy_project,
                 "memory/archive.md",
                 &join(&rows),
                 Some(&archive.hash),
             )?;
         }
-        match files::save(root, id, None, &path, &text, Some(&file.hash)) {
+        match files::save(root, id, legacy_project, &path, &text, Some(&file.hash)) {
             Ok(hash) => return Ok(hash),
             Err(files::SaveError::Conflict) => continue,
             Err(e) => return Err(e.into()),
@@ -259,6 +276,15 @@ pub struct Hit {
     pub date: Option<String>,
 }
 pub fn search(root: &Path, id: &str, query: &str, since: Option<&str>) -> Result<Vec<Hit>, String> {
+    search_for(root, id, None, query, since)
+}
+pub fn search_for(
+    root: &Path,
+    id: &str,
+    legacy_project: Option<&str>,
+    query: &str,
+    since: Option<&str>,
+) -> Result<Vec<Hit>, String> {
     let words:Vec<_>=query.to_lowercase().split(|c:char|!c.is_alphanumeric()&&!"_.-".contains(c)).filter(|w|w.len()>=3&&!"the and for are was were with that this what when where which who how why did does have has had you your our not but can will from into about there their them then than just any all its".split_whitespace().any(|stop|stop==*w)).map(str::to_owned).collect();
     if words.is_empty() {
         return Err("Use a few specific words to search memory".into());
@@ -293,12 +319,14 @@ pub fn search(root: &Path, id: &str, query: &str, since: Option<&str>) -> Result
             }
         })
         .transpose()?;
-    let loaded = files::load(root, id, None)?;
+    let loaded = files::load(root, id, legacy_project)?;
     let mut paths = vec!["MEMORY.md".into(), "memory/archive.md".into()];
     paths.extend(loaded.topics.iter().map(|t| format!("memory/{t}.md")));
     let mut hits = Vec::new();
     for file in paths {
-        let text = files::read(root, id, None, &file)?.text.unwrap_or_default();
+        let text = files::read_existing(root, id, legacy_project, &file)?
+            .text
+            .unwrap_or_default();
         for line in text.lines() {
             let lower = line.to_lowercase();
             if line.contains("~~") || !words.iter().all(|w| lower.contains(w)) {

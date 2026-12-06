@@ -136,10 +136,10 @@ impl Conversation {
             || self.settings.pending_provider_switch.is_some()
             || self.follow_ups.has_active_queue()
         {
-            let composer = self.composer.take_attachment_paths();
+            let (composer, composer_error) = self.composer.stash_attachments();
             self.composer.attachments_mut().paths = attachments;
             self.enqueue_follow_up(prompt, None, cx);
-            self.composer.attachments_mut().paths = composer;
+            self.composer.restore_attachments(composer, composer_error);
             if !self.turn.busy() {
                 self.pump_follow_ups(cx);
             }

@@ -204,6 +204,13 @@ fn placeholder(index: Option<&DiffIndex>, error: Option<&str>) -> Option<String>
         _ => None,
     }
 }
+/// Shown above the kept snapshot when a refresh fails after a previous read
+/// succeeded (a failed initial read is already shown by [`placeholder`]).
+fn refresh_error(index: Option<&DiffIndex>, error: Option<&str>) -> Option<String> {
+    index
+        .and(error)
+        .map(|error| format!("Git status failed: {error}"))
+}
 fn sync_status_label(index: &DiffIndex) -> String {
     let plural = |n: i64| if n == 1 { "" } else { "s" };
     if index.ahead > 0 && index.behind > 0 {
@@ -455,7 +462,10 @@ impl Changes {
         let files = index.map_or(&[][..], |i| &i.files[..]);
         (
             (0..files.len()).filter(|&i| files[i].staged).collect(),
-            (0..files.len()).filter(|&i| files[i].unstaged).collect(),
+            // A tracked change in neither section would count but never show.
+            (0..files.len())
+                .filter(|&i| files[i].unstaged || !files[i].staged)
+                .collect(),
         )
     }
     fn rebuild(&mut self, cx: &mut Context<Self>) {
@@ -1482,7 +1492,7 @@ impl Changes {
                     .iter()
                     .filter(|f| match kind {
                         Kind2::Staged => f.staged,
-                        Kind2::Unstaged => f.unstaged,
+                        Kind2::Unstaged => f.unstaged || !f.staged,
                     })
                     .count();
                 let tree = self.view == ChangesView::Tree;
@@ -1887,6 +1897,7 @@ impl Render for Changes {
         let git = self.git.read(cx);
         let failed = index.is_none() && git.error().is_some();
         let empty = placeholder(index.as_deref(), git.error());
+        let stale_error = refresh_error(index.as_deref(), git.error());
         let count = self.lines.len();
         let entity = cx.entity();
         let menu = self.menu.as_ref().map(|open| {
@@ -1907,6 +1918,31 @@ impl Render for Changes {
             .overflow_hidden()
             .child(self.header(cx))
             .child(self.commit_box(cx))
+            .when_some(stale_error, |d, text| {
+                d.child(
+                    div()
+                        .id("changes-refresh-error")
+                        .role(Role::Alert)
+                        .px_3()
+                        .py_2()
+                        .border_b_1()
+                        .border_color(content(0.08))
+                        .text_size(px(11.))
+                        .text_color(gpui::rgb(0xf87171))
+                        .child(text)
+                        .child(
+                            div()
+                                .id("retry-refresh-changes")
+                                .mt_1()
+                                .cursor_pointer()
+                                .text_color(content(0.8))
+                                .child("Retry")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.git.update(cx, |git, cx| git.reload(cx))
+                                })),
+                        ),
+                )
+            })
             .map(|d| match empty {
                 Some(text) => d.child(
                     div().py_1().child(
@@ -2318,9 +2354,26 @@ mod tests {
         };
         assert_eq!(placeholder(Some(&listed), Some("stale error")), None);
         assert_eq!(
+            refresh_error(Some(&listed), Some("stale error")).as_deref(),
+            Some("Git status failed: stale error")
+        );
+        assert_eq!(refresh_error(None, Some("initial error")), None);
+        assert_eq!(refresh_error(Some(&listed), None), None);
+        assert_eq!(
             placeholder(Some(&DiffIndex::default()), None).as_deref(),
             Some("No uncommitted changes")
         );
+        let unflagged = DiffIndex {
+            files: vec![ChangedFile {
+                staged: false,
+                unstaged: false,
+                ..f("orphan.rs", "modified")
+            }],
+            ..Default::default()
+        };
+        let (staged, unstaged) = Changes::staged_unstaged(Some(&unflagged));
+        assert!(staged.is_empty());
+        assert_eq!(unstaged, vec![0]);
     }
     #[test]
     fn tree_nests_sorts_and_rolls_status_up() {

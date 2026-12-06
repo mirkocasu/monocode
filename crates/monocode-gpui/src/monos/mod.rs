@@ -45,7 +45,70 @@ use monocode_core::{
     provider::Kind,
 };
 use panels::{Field, OverviewTab, Route, SettingsSection};
-use std::{path::PathBuf, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
+/// Safe deterministic filename for a Mono document opened in the workspace:
+/// strips path separators and `..`, keeps `.html` for HTML documents and `.md`
+/// otherwise, and disambiguates duplicate titles by a short hash of the id.
+fn document_workspace_filename(document: &mono::Document) -> String {
+    let mut slug = String::new();
+    let mut last_dash = false;
+    for ch in document.title.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            last_dash = false;
+            if slug.len() >= 48 {
+                break;
+            }
+        } else if !slug.is_empty() && !last_dash {
+            slug.push('-');
+            last_dash = true;
+        }
+    }
+    let slug = slug.trim_matches('-');
+    let slug = if slug.is_empty() { "document" } else { slug };
+    let hash = monocode_core::util::ids::content_hash(&document.id);
+    let suffix = &hash[..hash.len().min(8)];
+    let ext = if document.kind == "html" {
+        "html"
+    } else {
+        "md"
+    };
+    format!("{slug}-{suffix}.{ext}")
+}
+
+/// Writes `document` inside `<mono_dir>/documents/` while strictly enforcing
+/// `#1141` `allowed_roots` (refusing symlinks or targets outside the Mono's roots).
+fn materialize_mono_document(
+    mono_dir: &Path,
+    allowed_roots: &[PathBuf],
+    document: &mono::Document,
+) -> Result<PathBuf, String> {
+    if std::fs::symlink_metadata(mono_dir).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Err("Refused to write Mono document through a symlinked directory.".into());
+    }
+    let dir = mono_dir.join("documents");
+    if std::fs::symlink_metadata(&dir).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Err("Refused to write Mono document through a symlinked directory.".into());
+    }
+    std::fs::create_dir_all(&dir).map_err(|e| format!("Could not prepare document folder: {e}"))?;
+    if monocode_core::files::path_within_roots(&dir, allowed_roots).is_none() {
+        return Err("Mono document folder is outside this Mono's allowed roots.".into());
+    }
+    let path = dir.join(document_workspace_filename(document));
+    if std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Err("Refused to overwrite a symlinked Mono document file.".into());
+    }
+    monocode_core::util::fsx::write_private(&path, document.body.as_bytes())
+        .map_err(|e| format!("Could not write Mono document: {e}"))?;
+    if monocode_core::files::path_within_roots(&path, allowed_roots).is_none() {
+        return Err("Mono document resolved outside this Mono's allowed roots.".into());
+    }
+    Ok(path)
+}
+
 /// What changed in the Monos, so the shell runs only the matching sync.
 pub(crate) enum Changed {
     /// The roster: which Monos and chats exist, and what they are set to.
@@ -139,6 +202,82 @@ impl Monos {
     }
     pub(crate) fn is_active(&self, id: &str) -> bool {
         self.roster.active.as_deref() == Some(id)
+    }
+    /// Projects, allowed link roots, and hint rows for resolving a file link
+    /// clicked in Mono `id`'s chat (`#1141`, `#986`, `#1405`).
+    pub(crate) fn mono_link_context(
+        &self,
+        id: &str,
+        cx: &App,
+    ) -> Option<(
+        Vec<PathBuf>,
+        Vec<PathBuf>,
+        Vec<monocode_core::transcript::Row>,
+    )> {
+        let mono = self.roster.get(id)?;
+        let projects = mono
+            .projects
+            .iter()
+            .filter(|p| !p.trim().is_empty())
+            .map(|p| monocode_core::util::env::expand_home(std::path::Path::new(p.trim())))
+            .collect();
+        let allowed_roots = mono.allowed_link_roots(&self.root);
+        let rows = self
+            .roster
+            .chats
+            .get(id)
+            .map(|chat| chat.read(cx).transcript().read(cx).link_hint_rows())
+            .unwrap_or_default();
+        Some((projects, allowed_roots, rows))
+    }
+    pub(crate) fn set_error(&mut self, error: String, cx: &mut Context<Self>) {
+        self.error = Some(error);
+        cx.notify();
+    }
+    /// Materializes a Mono document inside this Mono's own data directory
+    /// (respecting `#1141` allowed link roots) and opens it full-width in the
+    /// workspace as a standalone file tab (`#987`).
+    pub(super) fn open_document_in_workspace(
+        &mut self,
+        document: mono::Document,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(mono) = self.current() else {
+            return;
+        };
+        let mono_id = mono.id.clone();
+        let mono_dir = self.root.join(&mono_id);
+        let allowed_roots = mono.allowed_link_roots(&self.root);
+        let owner = self.owner.clone();
+        let handle = self.parent_window.unwrap_or_else(|| window.window_handle());
+        let activate = self
+            .parent_window
+            .is_some_and(|parent| parent != window.window_handle());
+        let work = cx
+            .background_executor()
+            .spawn(async move { materialize_mono_document(&mono_dir, &allowed_roots, &document) });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(path) => {
+                    let target = path.to_string_lossy().into_owned();
+                    let app: &mut App = cx;
+                    app.defer(move |cx| {
+                        let _ = handle.update(cx, |_, window, cx| {
+                            let _ = owner.update(cx, |owner, cx| {
+                                owner.open_mono_path_link(&mono_id, &target, activate, window, cx)
+                            });
+                        });
+                    });
+                }
+                Err(error) => {
+                    this.error = Some(error);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
     pub(crate) fn details_view(&self) -> Entity<overview::Overview> {
         self.surfaces.overview.details.clone()
@@ -288,6 +427,35 @@ impl Monos {
         self.parent_window = Some(window.window_handle());
         self.sync_status(cx);
     }
+    #[cfg(any(target_os = "macos", test))]
+    fn status_menu_quit_hook() -> fn(&mut App) {
+        crate::quit
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    fn run_status_action(&mut self, id: &str, cx: &mut Context<Self>) {
+        if id == "quit" {
+            Self::status_menu_quit_hook()(cx);
+        } else if id == "composer" {
+            // The composer is its own panel: the workspace window
+            // stays where it is.
+            #[cfg(all(target_os = "macos", not(test)))]
+            if let Some(handle) = self.parent_window {
+                let owner = self.owner.clone();
+                let app: &mut App = cx;
+                app.defer(move |cx| {
+                    let _ = handle.update(cx, |_, window, cx| {
+                        let _ = owner.update(cx, |o, cx| o.mono_quick_compose(window, cx));
+                    });
+                });
+            }
+        } else if self.roster.get(id).is_some() {
+            // Only the floating chat opens; the workspace keeps
+            // whichever Mono or session it was showing.
+            self.open_floating(id.into(), cx);
+        }
+    }
+
     fn sync_status(&mut self, _cx: &mut Context<Self>) {
         #[cfg(test)]
         {
@@ -306,26 +474,7 @@ impl Monos {
             let app = std::cell::RefCell::new(_cx.to_async());
             let run = std::rc::Rc::new(move |id: &str| {
                 let _ = entity.update(&mut *app.borrow_mut(), |this, cx| {
-                    if id == "quit" {
-                        cx.quit();
-                    } else if id == "composer" {
-                        // The composer is its own panel: the workspace window
-                        // stays where it is.
-                        if let Some(handle) = this.parent_window {
-                            let owner = this.owner.clone();
-                            let app: &mut App = cx;
-                            app.defer(move |cx| {
-                                let _ = handle.update(cx, |_, window, cx| {
-                                    let _ =
-                                        owner.update(cx, |o, cx| o.mono_quick_compose(window, cx));
-                                });
-                            });
-                        }
-                    } else if this.roster.get(id).is_some() {
-                        // Only the floating chat opens; the workspace keeps
-                        // whichever Mono or session it was showing.
-                        this.open_floating(id.into(), cx);
-                    }
+                    this.run_status_action(id, cx);
                 });
             });
             let monos = self
@@ -341,8 +490,8 @@ impl Monos {
         }
     }
     pub(crate) fn hide_html(&self, cx: &App) {
-        for view in self.surfaces.docs.html.values() {
-            view.read(cx).hide();
+        for reader in self.surfaces.docs.html.values() {
+            reader.view.read(cx).hide();
         }
     }
     pub(crate) fn sidebar_preferences(
@@ -376,7 +525,7 @@ impl Monos {
         cx: &mut Context<Self>,
     ) -> Self {
         let root = crate::services::data_dir(cx).join("monos");
-        let (roster, roster_error, session_filters) = match store.read(|db| {
+        let (mut roster, roster_error, session_filters) = match store.read(|db| {
             let (roster, roster_error) = match Roster::load(db) {
                 Ok(roster) => (roster, None),
                 Err(error) => (Roster::default(), Some(error)),
@@ -392,6 +541,12 @@ impl Monos {
             Ok(loaded) => loaded,
             Err(error) => (Roster::default(), Some(error), Default::default()),
         };
+        // An older build saved whole replies and provider errors here.
+        for message in roster.monos.iter_mut().flat_map(|m| m.outbox.iter_mut()) {
+            if let Some(error) = &mut message.error {
+                *error = crate::conversation::mono_short_error(error);
+            }
+        }
         let (bridge, rx) = if !crate::outside::live(cx) {
             (None, None)
         } else {
@@ -492,6 +647,14 @@ impl Monos {
             .details
             .update(cx, |view, cx| view.set_original_chrome(original, cx));
         cx.notify();
+    }
+    /// A floating panel can show a chat while the workspace stays inactive.
+    pub(crate) fn floating_shows_session(&self, id: i64, cx: &App) -> bool {
+        self.roster.data.monos.iter().any(|mono| {
+            self.open_chat(&mono.id)
+                .is_some_and(|chat| chat.read(cx).summary().id == id)
+                && self.floating_shows(&mono.id, cx)
+        })
     }
     /// The session the details panel shows as a page, if any.
     pub(crate) fn routed_session(&self) -> Option<i64> {
@@ -955,8 +1118,10 @@ impl Monos {
         if let Some(mono) = self.roster.get_mut(source) {
             if remove {
                 mono.outbox.retain(|m| m.id != id);
+                self.roster.retried.remove(id);
             } else if let Some(message) = mono.outbox.iter_mut().find(|m| m.id == id) {
                 message.error = None;
+                self.roster.retried.insert(id.into());
             }
         }
         self.save(cx);
@@ -1079,16 +1244,26 @@ impl Monos {
             return;
         };
         let busy = view.read(cx).is_busy();
+        // A failed message waits for Retry or Discard; the messages behind it
+        // still go out in order. A sendable message that isn't saved yet holds
+        // the rest back, so nothing overtakes it.
         let Some(message) = self
             .roster
             .get(id)
-            .and_then(|m| m.outbox.iter().find(|message| !busy || !message.internal))
+            .and_then(|m| {
+                m.outbox.iter().find(|message| {
+                    message.error.is_none()
+                        && (!busy
+                            || !(message.internal || self.roster.retried.contains(&message.id)))
+                })
+            })
             .cloned()
-            .filter(|m| m.error.is_none() && self.roster.persisted_messages.contains(&m.id))
+            .filter(|m| self.roster.persisted_messages.contains(&m.id))
         else {
             return;
         };
         if view.update(cx, |v, cx| v.mono_dispatch(&message, cx)) && !busy {
+            self.roster.retried.remove(&message.id);
             self.roster.inflight.insert(id.into(), message);
         }
     }
@@ -1118,8 +1293,14 @@ impl Monos {
         }
         if finished {
             if let Some(mut sent) = self.roster.inflight.remove(id) {
-                let (ok, status) = self.roster.chats[id].read(cx).external_outcome(cx);
-                if !ok && !status.starts_with("Stopped") {
+                // The reply is already in this chat's transcript; the queue
+                // card only needs the reason the turn failed.
+                let chat = self.roster.chats[id].read(cx);
+                let (ok, status) = chat.external_status();
+                let status = crate::conversation::mono_short_error(&status);
+                // A turn that ran and only waits for room to save is done:
+                // Retry would run its prompt again.
+                if !ok && !chat.reply_kept_unsaved() && !status.starts_with("Stopped") {
                     if let Some(mono) = self.roster.get_mut(id) {
                         if let Some(queued) = mono.outbox.iter_mut().find(|m| m.id == sent.id) {
                             queued.error = Some(status);
@@ -1158,8 +1339,9 @@ impl Monos {
                 .editor
                 .retain_fields(|k| matches!(k, Field::File(_)));
             self.surfaces.editor.files = None;
-            self.surfaces.overview.activity = None;
             self.surfaces.overview.activity_turn = None;
+            // Readers belong to the Mono they were opened in.
+            self.forget_readers();
             self.surfaces.editor.memory_adding = false;
             self.surfaces.editor.memory_edit = None;
             self.surfaces.editor.section = None;
@@ -1233,6 +1415,11 @@ impl Monos {
         window.focus(&self.surfaces.editor.focus, cx);
         self.changed(cx);
     }
+    pub(super) fn legacy_project(&self, id: &str) -> Option<String> {
+        self.roster
+            .get(id)
+            .and_then(|mono| mono.legacy_project_hint().map(str::to_owned))
+    }
     fn reload_files(&mut self, id: &str, cx: &mut Context<Self>) {
         if self.roster.active.as_deref() != Some(id) {
             return;
@@ -1245,10 +1432,9 @@ impl Monos {
         let root = self.root.clone();
         let id = id.to_string();
         let work = cx.background_executor().spawn(async move {
-            Ok::<_, String>((
-                mono::load_files(&root, &mono)?,
-                habits::load(&root, &mono.id)?,
-            ))
+            let files = mono::load_files(&root, &mono)?;
+            let habits = habits::load_for(&root, &mono.id, mono.legacy_project_hint())?;
+            Ok::<_, String>((files, habits))
         });
         cx.spawn(async move |this, cx| {
             let result = work.await;
@@ -1269,11 +1455,12 @@ impl Monos {
         })
         .detach();
     }
+    /// Every Mono, whichever project is open: hiding the ones that don't list
+    /// it lost existing Monos. A new Mono still starts on `project`.
     pub(crate) fn rail(&mut self, project: Option<String>, cx: &mut Context<Self>) -> AnyElement {
         self.rail_impl(project, false, false, cx)
     }
-    /// Original navigation lists every Mono, before the projects; the inset
-    /// layout continues to list only the current project's Monos.
+    /// Original navigation lists every Mono, before the projects.
     pub(crate) fn project_navigation_rail(
         &mut self,
         compact: bool,
@@ -1291,14 +1478,7 @@ impl Monos {
         if !self.prefs.monos {
             return div().into_any_element();
         }
-        let roster: Vec<_> = self
-            .roster
-            .data
-            .monos
-            .iter()
-            .filter(|m| project.as_ref().is_none_or(|p| m.works_on(p)))
-            .cloned()
-            .collect();
+        let roster = self.roster.data.monos.clone();
         self.surfaces.rail.ids = roster.iter().map(|m| m.id.clone()).collect();
         for mono in &roster {
             self.surfaces

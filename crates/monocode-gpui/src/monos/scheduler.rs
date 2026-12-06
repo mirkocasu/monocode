@@ -56,6 +56,9 @@ pub(super) struct State {
     pub(super) ui: HabitUi,
     pub(super) running: HashMap<i64, RunningHabit>,
     pub(super) active_run: Option<i64>,
+    /// Generation and Mono id of an asynchronous `start_run` reservation (`active_run == Some(-1)`).
+    pub(super) starting: Option<(u64, String)>,
+    pub(super) run_token: u64,
     /// Habit settlements whose habits.json write hasn't landed yet.
     pub(super) finishing: usize,
     pub(super) run_hooks: RunHooks,
@@ -137,17 +140,22 @@ fn schedule_pass(all: &mut [Habit], now: u64, recover: bool) -> Result<Pass, Str
 fn claim_habit(
     root: &std::path::Path,
     id: &str,
+    legacy_project: Option<&str>,
     now: u64,
     recover: bool,
 ) -> Result<Option<Habit>, String> {
-    if !schedule_pass(&mut habits::load(root, id)?, now, recover)?.changed {
+    if !schedule_pass(
+        &mut habits::load_for(root, id, legacy_project)?,
+        now,
+        recover,
+    )?
+    .changed
+    {
         return Ok(None);
     }
-    habits::update(
-        root,
-        id,
-        |all| Ok(schedule_pass(all, now, recover)?.claimed),
-    )
+    habits::update_for(root, id, legacy_project, |all| {
+        Ok(schedule_pass(all, now, recover)?.claimed)
+    })
 }
 /// How a habit or heartbeat run reaches outside the app. Tests swap these so
 /// a run neither starts a provider turn nor asks the inbox providers.
@@ -200,10 +208,11 @@ fn gather_heartbeat(
     now: u64,
 ) -> Result<Option<Gathered>, String> {
     let mono = &beat.mono;
-    let state = heartbeat::load(root, &mono.id)?;
+    let legacy = mono.legacy_project_hint();
+    let state = heartbeat::load_for(root, &mono.id, legacy)?;
     if state.last_run_at == 0 {
         // Enabling heartbeats or a first launch is not inactivity.
-        heartbeat::update(root, &mono.id, |s| s.last_run_at = now)?;
+        heartbeat::update_for(root, &mono.id, legacy, |s| s.last_run_at = now)?;
         return Ok(None);
     }
     let Some((rows, idle, notes)) = store.read(|db| {
@@ -221,7 +230,7 @@ fn gather_heartbeat(
             .transpose()?
             .unwrap_or_default();
         if activity > state.last_run_at {
-            heartbeat::update(root, &mono.id, |s| s.quiet_streak = 0)?;
+            heartbeat::update_for(root, &mono.id, legacy, |s| s.quiet_streak = 0)?;
         }
         let all = db.sessions()?;
         let since = state.last_run_at;
@@ -279,7 +288,9 @@ fn compose_heartbeat(
         notes,
     } = gathered;
     let since = state.last_run_at;
-    heartbeat::update(root, &mono.id, |s| s.advance(now, through))?;
+    heartbeat::update_for(root, &mono.id, mono.legacy_project_hint(), |s| {
+        s.advance(now, through)
+    })?;
     let inbox = heartbeat::changed_inbox(inbox, &mono.projects, state.inbox_since(), now);
     let files = mono::load_files(root, mono)?;
     let standing = files
@@ -732,12 +743,13 @@ impl Monos {
             return;
         };
         let root = self.root.clone();
+        let legacy = self.legacy_project(&mono);
         let target = mono.clone();
         let id = id.to_string();
         self.file_work(
             mono,
             move || {
-                habits::update(&root, &target, |all| {
+                habits::update_for(&root, &target, legacy.as_deref(), |all| {
                     let h = all
                         .iter_mut()
                         .find(|h| h.id == id)
@@ -1461,10 +1473,11 @@ impl Monos {
         self.scheduler.ui.saving = true;
         self.scheduler.ui.error = None;
         let root = self.root.clone();
+        let legacy = self.legacy_project(&mono);
         let target = mono.clone();
         let revision = self.scheduler.ui.revision;
         let work = cx.background_executor().spawn(async move {
-            habits::update(&root, &target, |all| {
+            habits::update_for(&root, &target, legacy.as_deref(), |all| {
                 all.push(habit.clone());
                 Ok(())
             })
@@ -1512,13 +1525,14 @@ impl Monos {
             return;
         };
         let root = self.root.clone();
+        let legacy = self.legacy_project(&mono);
         let target = mono.clone();
         let id = id.to_string();
         if let Some(h) = self.scheduler.habits.iter_mut().find(|h| h.id == id) {
             h.run_requested = true;
         }
         let work = cx.background_executor().spawn(async move {
-            habits::update(&root, &target, |all| {
+            habits::update_for(&root, &target, legacy.as_deref(), |all| {
                 all.iter_mut()
                     .find(|h| h.id == id)
                     .ok_or("Habit not found")?
@@ -1545,11 +1559,12 @@ impl Monos {
             return;
         };
         let root = self.root.clone();
+        let legacy = self.legacy_project(&mono);
         let target = mono.clone();
         let id = id.to_string();
         let removed = id.clone();
         let work = cx.background_executor().spawn(async move {
-            habits::update(&root, &target, |all| {
+            habits::update_for(&root, &target, legacy.as_deref(), |all| {
                 all.retain(|h| h.id != id);
                 Ok(())
             })
@@ -1750,7 +1765,7 @@ impl Monos {
             .data
             .monos
             .iter()
-            .map(|m| m.id.clone())
+            .map(|m| (m.id.clone(), m.legacy_project_hint().map(str::to_owned)))
             .collect();
         if ids.is_empty() {
             self.heartbeat(now, cx);
@@ -1764,8 +1779,8 @@ impl Monos {
         let root = self.root.clone();
         let recover = !self.scheduler.recovered;
         let work = cx.background_executor().spawn(async move {
-            for id in ids {
-                if let Some(habit) = claim_habit(&root, &id, now, recover)? {
+            for (id, legacy) in ids {
+                if let Some(habit) = claim_habit(&root, &id, legacy.as_deref(), now, recover)? {
                     return Ok::<_, String>(Some((id, habit)));
                 }
             }
@@ -1778,7 +1793,11 @@ impl Monos {
                 // A claim returns before the later Monos were recovered.
                 this.scheduler.recovered |= recover && matches!(result, Ok(None));
                 match result {
-                    Ok(Some((id, habit))) => this.start_habit(&id, habit, cx),
+                    Ok(Some((id, habit))) => {
+                        if this.roster.get(&id).is_some() {
+                            this.start_habit(&id, habit, cx);
+                        }
+                    }
                     Ok(None) => this.heartbeat(now, cx),
                     Err(e) => {
                         this.error = Some(e);
@@ -1918,12 +1937,15 @@ impl Monos {
         let Some(mono) = self.roster.get(id).cloned() else {
             return;
         };
+        self.scheduler.run_token = self.scheduler.run_token.wrapping_add(1);
+        let token = self.scheduler.run_token;
+        self.scheduler.starting = Some((token, id.to_string()));
         self.scheduler.active_run = Some(-1);
         self.ensure_chat(id, cx);
         // A chat that isn't loaded yet still has its settings in the store.
         let live = self.roster.chats.get(id).map(|v| {
             let v = v.read(cx);
-            (v.summary().provider.clone(), v.settings().clone())
+            (v.summary().provider.clone(), v.mono_launch_settings())
         });
         let default_provider = self
             .prefs
@@ -1971,12 +1993,39 @@ impl Monos {
             }
             Ok::<_, String>((s, mono, inherited))
         });
+        let cleanup_store = self.store.clone();
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
+                let owns_slot = this
+                    .scheduler
+                    .starting
+                    .as_ref()
+                    .is_some_and(|(t, _)| *t == token);
+                if owns_slot {
+                    this.scheduler.starting = None;
+                }
+                if !owns_slot || this.roster.get(&target).is_none() {
+                    if owns_slot && this.scheduler.active_run == Some(-1) {
+                        this.scheduler.active_run = None;
+                    }
+                    if let Ok((summary, _, _)) = result {
+                        let session = summary.id;
+                        let cleanup = cx.background_executor().spawn(async move {
+                            let recordings = locked(&cleanup_store)?.delete(session)?;
+                            recordings.forget();
+                            Ok(())
+                        });
+                        this.surface(cleanup, cx);
+                    }
+                    this.changed(cx);
+                    return;
+                }
                 match result {
                     Err(e) => {
-                        this.scheduler.active_run = None;
+                        if this.scheduler.active_run == Some(-1) {
+                            this.scheduler.active_run = None;
+                        }
                         this.error = Some(e);
                         if let Some(habit) = habit_id {
                             this.release_habit(target, habit, cx);
@@ -2123,10 +2172,11 @@ impl Monos {
         } else {
             let remembered = report.clone();
             let quiet = ok && report.is_none();
+            let legacy = self.legacy_project(&id);
             self.file_work(
                 id.clone(),
                 move || {
-                    heartbeat::update(&root, &id, |state| {
+                    heartbeat::update_for(&root, &id, legacy.as_deref(), |state| {
                         if let Some(report) = &remembered {
                             state.remember(report);
                             state.quiet_streak = 0;
@@ -2171,11 +2221,12 @@ impl Monos {
         cx: &mut Context<Self>,
     ) {
         let root = self.root.clone();
+        let legacy = self.legacy_project(&mono);
         self.scheduler.finishing += 1;
         let work = cx.background_executor().spawn({
             let mono = mono.clone();
             async move {
-                habits::update(&root, &mono, |all| {
+                habits::update_for(&root, &mono, legacy.as_deref(), |all| {
                     if let Some(h) = all.iter_mut().find(|h| h.id == habit) {
                         settle(h);
                     }

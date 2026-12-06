@@ -300,11 +300,15 @@ fn project_content(block: &Value) -> Result<Vec<Row>, String> {
         .as_u64()
         .or(block["startedAt"].as_u64())
         .or(block["monoHabit"]["at"].as_u64());
-    t.rows[0].action = match block.get("monocodeAction") {
-        Some(value) => value.as_str().map(str::to_owned),
-        None if t.rows[0].role == Role::User => legacy_git_action(text).map(str::to_owned),
-        None => None,
-    };
+    if t.rows[0].role == Role::Assistant && block["yielded"] == true {
+        t.rows[0].mark_yielded();
+    } else {
+        t.rows[0].action = match block.get("monocodeAction") {
+            Some(value) => value.as_str().map(str::to_owned),
+            None if t.rows[0].role == Role::User => legacy_git_action(text).map(str::to_owned),
+            None => None,
+        };
+    }
     Ok(t.rows)
 }
 fn metadata_row(role: Role, value: &Value) -> Row {
@@ -489,6 +493,10 @@ fn update(old: Option<&Value>, rows: &[Row]) -> Result<Value, String> {
         if let Some(display) = &call.display {
             block["tool"]["nativePresentation"] = display.clone();
         }
+        if call.is_background() {
+            // The desktop transcript keeps the reply a Mono yielded with by this flag.
+            block["tool"]["background"] = json!(true);
+        }
         if previous
             .as_ref()
             .is_none_or(|p| p.name != call.name || p.input != call.input)
@@ -557,7 +565,9 @@ fn update(old: Option<&Value>, rows: &[Row]) -> Result<Value, String> {
             block["sentAt"] = json!(at);
         }
     }
-    if let Some(action) = &rows[0].action {
+    if rows[0].is_yielded() {
+        block["yielded"] = json!(true);
+    } else if let Some(action) = &rows[0].action {
         if old.is_none() || old.and_then(|old| old["monocodeAction"].as_str()) != Some(action) {
             block["monocodeAction"] = json!(action);
         }
@@ -565,9 +575,16 @@ fn update(old: Option<&Value>, rows: &[Row]) -> Result<Value, String> {
         // Explicit null keeps a newly typed prompt that matches a legacy pill
         // label from being mistaken for a pre-upgrade pill turn on reload.
         block["monocodeAction"] = Value::Null;
-    } else if old.is_some_and(|old| old.get("monocodeAction").is_some()) {
-        if let Some(object) = block.as_object_mut() {
-            object.remove("monocodeAction");
+    } else {
+        if old.is_some_and(|old| old.get("monocodeAction").is_some()) {
+            if let Some(object) = block.as_object_mut() {
+                object.remove("monocodeAction");
+            }
+        }
+        if *role == Role::Assistant && old.is_some_and(|old| old.get("yielded").is_some()) {
+            if let Some(object) = block.as_object_mut() {
+                object.remove("yielded");
+            }
         }
     }
     Ok(block)
@@ -868,6 +885,51 @@ mod agent_tests {
             panic!()
         };
         assert_eq!(run.steps[0].state, Some(ToolState::Failed));
+    }
+    #[test]
+    fn background_rows_keep_the_desktop_flag_both_ways() {
+        let desktop = json!({"id":"wait","role":"tool","text":"sleep 300","tool":{"callId":"background:task-1","kind":"execute","title":"sleep 300","status":"completed","background":true}});
+        assert!(tool(&desktop).is_background());
+        assert!(!tool(&json!({"id":"read","role":"tool","text":"Read","tool":{"callId":"toolu_1","kind":"read","status":"completed"}})).is_background());
+
+        let mut call = ToolCall::new("background:dev", "Bash");
+        call.input = json!({"command":"npm run dev"}).to_string();
+        let row = Row {
+            role: Role::Tool,
+            text: serde_json::to_string(&call).unwrap(),
+            first: true,
+            sent_at: None,
+            action: None,
+        };
+        let saved = merge(&[], 0, &[row]).unwrap();
+        assert_eq!(saved[0]["tool"]["background"], true);
+        assert_eq!(saved[0]["tool"]["callId"], "background:dev");
+        assert!(tool(&saved[0]).is_background());
+    }
+    #[test]
+    fn yielded_assistant_flag_round_trips_without_touching_monocode_action() {
+        let desktop =
+            json!({"id":"ans","role":"assistant","text":"Here is the order.","yielded":true});
+        let rows = project(std::slice::from_ref(&desktop)).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].is_yielded());
+        let saved = merge(&[], 0, &rows).unwrap();
+        assert_eq!(saved[0]["yielded"], true);
+        assert!(saved[0].get("monocodeAction").is_none());
+
+        let mut reply = Row {
+            role: Role::Assistant,
+            text: "Still compiling.".into(),
+            first: true,
+            sent_at: None,
+            action: None,
+        };
+        reply.mark_yielded();
+        let saved = merge(&[], 0, &[reply]).unwrap();
+        assert_eq!(saved[0]["yielded"], true);
+        assert!(saved[0].get("monocodeAction").is_none());
+        let loaded = project(&saved).unwrap();
+        assert!(loaded[0].is_yielded());
     }
 }
 

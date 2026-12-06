@@ -158,9 +158,53 @@ impl Shell {
     }
     fn spawn_terminal(&mut self, cwd: String, cx: &mut Context<Self>) -> Entity<Terminal> {
         let terminal = cx.new(|cx| Terminal::new(cwd, cx));
-        cx.subscribe(&terminal, |_, _, _: &TerminalEvent, cx| cx.notify())
-            .detach();
+        cx.subscribe(&terminal, |_, terminal, event: &TerminalEvent, cx| {
+            if matches!(event, TerminalEvent::ExitedCleanly) {
+                // `exit` closes its tab, as in other terminals.
+                cx.spawn(async move |this, cx| {
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        this.close_exited_terminal(&terminal, window, cx)
+                    });
+                })
+                .detach();
+            }
+            cx.notify();
+        })
+        .detach();
         terminal
+    }
+    fn close_exited_terminal(
+        &mut self,
+        terminal: &Entity<Terminal>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let dock_hit = self.workspace.docks_iter().find_map(|(project, dock)| {
+            let ix = dock
+                .entries()
+                .iter()
+                .position(|entry| self.terminals.dock.get(&entry.id) == Some(terminal))?;
+            Some((project.to_owned(), ix, dock.entries().len() == 1))
+        });
+        if let Some((project, ix, last)) = dock_hit {
+            let panel = project == self.workspace.project
+                && self.terminal_placement(cx) == Placement::Panel
+                && self.panel_terminal_shown(cx);
+            self.remove_terminal(&project, ix, window, cx);
+            // The panel makes a fresh shell when it opens again.
+            if panel && last {
+                self.set_right_panel_open(false, window, cx);
+            }
+            return;
+        }
+        if let Some(pane) = self
+            .terminals
+            .panes
+            .iter()
+            .find_map(|(&pane, t)| (t == terminal).then_some(pane))
+        {
+            self.close_pane(pane, window, cx);
+        }
     }
     /// A fresh shell in `cwd` as the last tab of `project`'s dock, which
     /// `open` shows.
@@ -251,8 +295,25 @@ impl Shell {
                     .is_some_and(|t| t.focus_handle(cx).contains_focused(window, cx))
             })
     }
-    pub(super) fn focus_terminal(&self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn dock_terminal_visible(&self, cx: &App) -> bool {
+        let project = &self.workspace.project;
+        if self.active_dock_terminal(project).is_none() {
+            return false;
+        }
+        match self.terminal_placement(cx) {
+            Placement::Panel => self.panel_terminal_shown(cx),
+            Placement::Dock => self
+                .workspace
+                .dock(project)
+                .is_some_and(|dock| dock.open && !dock.is_empty()),
+            Placement::Title => false,
+        }
+    }
+    pub(super) fn focus_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(terminal) = self.active_dock_terminal(&self.workspace.project) {
+            if let Some(id) = self.active_session() {
+                self.session_focus.insert(id, super::SessionFocus::Terminal);
+            }
             let focus = terminal.focus_handle(cx);
             window.focus(&focus, cx);
         }
@@ -364,6 +425,9 @@ impl Shell {
         match self.terminal_placement(cx) {
             Placement::Title => self.new_title_terminal(window, cx),
             Placement::Panel if self.panel_terminal_shown(cx) => {
+                if let Some(id) = self.active_session() {
+                    self.clear_session_terminal_focus(id);
+                }
                 self.set_right_panel_open(false, window, cx)
             }
             Placement::Panel => self.show_panel_terminal(window, cx),
@@ -403,6 +467,9 @@ impl Shell {
             self.ensure_terminals(&project, cx);
             self.focus_terminal(window, cx);
         } else if self.dock_focused(window, cx).is_some() {
+            if let Some(id) = self.active_session() {
+                self.clear_session_terminal_focus(id);
+            }
             self.focus_active(window, cx);
         }
         self.fit_sidebar(cx);
@@ -553,7 +620,8 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let had_focus = self.dock_focused(window, cx).is_some();
+        let active_project = project == self.workspace.project;
+        let had_focus = active_project && self.dock_focused(window, cx).is_some();
         let Some(term_id) = self
             .workspace
             .dock(project)
@@ -567,12 +635,17 @@ impl Shell {
             return;
         };
         if !has_more {
-            // The last terminal closes the dock; it slides shut empty.
-            self.slide_dock(false, cx);
-            if had_focus {
-                self.focus_active(window, cx);
+            if active_project {
+                // The last terminal closes the dock; it slides shut empty.
+                self.slide_dock(false, cx);
+                if had_focus {
+                    if let Some(id) = self.active_session() {
+                        self.clear_session_terminal_focus(id);
+                    }
+                    self.focus_active(window, cx);
+                }
+                self.fit_sidebar(cx);
             }
-            self.fit_sidebar(cx);
         } else if had_focus {
             self.focus_terminal(window, cx);
         }
@@ -1710,5 +1783,132 @@ mod tests {
         assert!(cx.pending_prompt().unwrap().0.contains("\"vite\""));
         cx.simulate_prompt_answer("Cancel");
         cx.run_until_parked();
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_clean_shell_exit_closes_its_terminal_and_a_failure_keeps_it(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (window, _, _) = window(cx);
+        let (project, first, second) = window
+            .update(cx, |shell, window, cx| {
+                cx.set_reduce_motion(true);
+                shell.new_terminal(window, cx);
+                shell.new_terminal(window, cx);
+                let project = shell.workspace.project.clone();
+                let live = shell.live_terminals_for(&project);
+                (project, live[0].clone(), live[1].clone())
+            })
+            .unwrap();
+        // A non-zero status stays on screen.
+        second.update(cx, |t, cx| t.simulate_exit(1, cx));
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, _, _| {
+                assert_eq!(
+                    shell.live_terminals_for(&project),
+                    [first.clone(), second.clone()]
+                );
+                assert_eq!(shell.workspace.dock(&project).unwrap().entries().len(), 2);
+            })
+            .unwrap();
+        first.update(cx, |t, cx| t.simulate_exit(0, cx));
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, window, cx| {
+                assert_eq!(
+                    shell.live_terminals_for(&project),
+                    std::slice::from_ref(&second)
+                );
+                assert_eq!(shell.workspace.dock(&project).unwrap().entries().len(), 1);
+                assert!(shell.workspace.dock(&project).unwrap().open);
+                // The panel's only shell exiting hides the panel.
+                shell.remove_terminal(&project, 0, window, cx);
+                shell.workspace.set_classic_layout(false);
+                shell.layout_changed(cx);
+                shell.workspace.preferences.set_terminal_placement("panel");
+                shell.toggle_terminal(window, cx);
+                assert!(shell.workspace.right_panel_open);
+            })
+            .unwrap();
+        let panel = window
+            .update(cx, |shell, _, _| {
+                shell.live_terminals_for(&project)[0].clone()
+            })
+            .unwrap();
+        panel.update(cx, |t, cx| t.simulate_exit(0, cx));
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, window, cx| {
+                assert!(shell.live_terminals_for(&project).is_empty());
+                assert!(!shell.workspace.right_panel_open);
+                // A title-bar terminal pane also closes on clean exit.
+                shell.workspace.preferences.set_terminal_placement("title");
+                shell.new_title_terminal(window, cx);
+            })
+            .unwrap();
+        let (pane, pane_term) = window
+            .update(cx, |shell, _, _| {
+                let pane = shell.workspace.active.unwrap();
+                (pane, shell.terminals.panes[&pane].clone())
+            })
+            .unwrap();
+        pane_term.update(cx, |t, cx| t.simulate_exit(0, cx));
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, _, _| {
+                assert!(!shell.workspace.is_terminal_pane(pane));
+                assert!(!shell.terminals.panes.contains_key(&pane));
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn switching_sessions_remembers_composer_versus_docked_terminal_focus(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            bind_keys(cx);
+            crate::terminal::bind(cx);
+            cx.set_reduce_motion(true);
+        });
+        let (window, a, b) = crate::shell::tests::same_project_window(cx);
+        window
+            .update(cx, |shell, w, cx| {
+                shell.open(a, w, cx);
+                assert!(shell.sessions[&a].read(cx).composer_focus(cx).is_focused(w));
+                // Open and focus the docked terminal while on session a.
+                shell.toggle_terminal(w, cx);
+                assert_eq!(shell.dock_focused(w, cx), Some(0));
+
+                // Switching to session b focuses b's composer (its default).
+                shell.open(b, w, cx);
+                assert_eq!(shell.dock_focused(w, cx), None);
+                assert!(
+                    shell.sessions[&b].read(cx).composer_focus(cx).is_focused(w),
+                    "session b starts with composer focus"
+                );
+
+                // Switching back to session a restores focus to the open docked terminal.
+                shell.open(a, w, cx);
+                assert_eq!(
+                    shell.dock_focused(w, cx),
+                    Some(0),
+                    "returning to session a restores its remembered docked terminal focus"
+                );
+
+                // Switching to b restores b's composer focus.
+                shell.open(b, w, cx);
+                assert!(shell.sessions[&b].read(cx).composer_focus(cx).is_focused(w));
+
+                // Closing the dock while on b means returning to a falls back to a's composer.
+                shell.toggle_terminal(w, cx);
+                shell.open(a, w, cx);
+                assert_eq!(shell.dock_focused(w, cx), None);
+                assert!(
+                    shell.sessions[&a].read(cx).composer_focus(cx).is_focused(w),
+                    "when the dock is closed, returning to session a focuses its composer"
+                );
+            })
+            .unwrap();
     }
 }

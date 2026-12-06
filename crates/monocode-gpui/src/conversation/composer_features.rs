@@ -1,6 +1,8 @@
 use super::{ChooseFolder, Conversation, FUCHSIA_300, Launch, readiness::Blocker, tool_pill};
 use crate::{composer_completion::Builtin, input, store::locked, theme::content, ui::icon};
-use gpui::{AnyElement, Context, CursorStyle, MouseButton, Role, div, prelude::*, px};
+use gpui::{
+    AnyElement, Context, CursorStyle, Focusable, MouseButton, Role, Window, div, prelude::*, px,
+};
 use monocode_core::{
     agent::{Settings, TurnRequest},
     transcript::Role as RowRole,
@@ -59,6 +61,37 @@ impl Conversation {
     ) {
         self.composer.set_app_environment(environment);
     }
+    /// Whether Operator access is permanently on for this local thread.
+    pub(super) fn operator_enabled_in_thread(&self) -> bool {
+        !self.is_remote() && self.settings.operator_enabled
+    }
+    /// Persistent non-interactive pill shown once `/operator` has run in this thread.
+    pub(super) fn operator_pill(&self) -> Option<AnyElement> {
+        if !self.operator_enabled_in_thread() {
+            return None;
+        }
+        let color = input::Command::Operator.color();
+        Some(
+            div()
+                .id("composer-operator-pill")
+                .debug_selector(|| "composer-operator-pill".into())
+                .role(Role::Status)
+                .aria_label("Operator is on for this thread")
+                .flex_shrink_0()
+                .h(px(26.))
+                .px(px(8.))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .bg(color.opacity(0.12))
+                .text_size(px(12.))
+                .text_color(color)
+                .child(icon(input::Command::Operator.icon(), 13.).text_color(color))
+                .child("Operator")
+                .into_any_element(),
+        )
+    }
     /// The mode the next turn runs in.
     pub(super) fn turn_mode(&self) -> Option<input::Command> {
         turn_mode(&self.settings)
@@ -112,6 +145,12 @@ impl Conversation {
             cx.notify();
             return;
         }
+        if mode == input::Command::Operator
+            && self.operator_enabled_in_thread()
+            && self.mode() != Some(input::Command::Operator)
+        {
+            return;
+        }
         let selected = (self.mode() != Some(mode)).then_some(mode);
         self.set_mode(selected);
         let selected = selected.map(input::Command::name);
@@ -149,17 +188,27 @@ impl Conversation {
         }
         text
     }
-    pub(super) fn choose_attachments(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn choose_attachments(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let paths = cx.prompt_for_paths(gpui::PathPromptOptions {
             files: true,
             directories: false,
             multiple: true,
             prompt: Some("Attach files".into()),
         });
-        cx.spawn(async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = paths.await {
-                let _ = this.update(cx, |this, cx| this.add_attachments(paths, cx));
-            }
+        let before = window.focused(cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let picked = paths.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if let Ok(Ok(Some(paths))) = picked {
+                    this.add_attachments(paths, cx);
+                }
+                // Hand focus back so typing continues, unless the user moved
+                // it elsewhere (another session) while the panel was open.
+                let now = window.focused(cx);
+                if now.is_none() || now == before {
+                    window.focus(&this.composer.input().focus_handle(cx), cx);
+                }
+            });
         })
         .detach();
     }
@@ -357,6 +406,11 @@ impl Conversation {
             self.is_ready(),
             monocode_core::util::text::limit(&format!("{}\n{}", self.turn.status(), text), 12_000),
         )
+    }
+    /// `external_outcome` without the reply: for a caller that keeps the
+    /// transcript itself and only needs whether the turn succeeded, and why not.
+    pub(crate) fn external_status(&self) -> (bool, String) {
+        (self.is_ready(), self.turn.status().to_owned())
     }
     pub(crate) fn ready_for_external(&self, cx: &gpui::App) -> bool {
         !self.blocked_by(

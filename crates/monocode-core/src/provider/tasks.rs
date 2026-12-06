@@ -31,6 +31,8 @@ pub(super) struct Activities {
     pub(super) background_calls: std::collections::HashSet<String>,
     pub(super) claude_background: HashMap<String, String>,
     pub(super) claude_pending: std::collections::HashSet<String>,
+    /// `task_id -> tool_use_id` for Claude tasks that can be released by a tool result.
+    pub(super) claude_task_tools: HashMap<String, String>,
     /// Every running Claude task in start order.
     pub(super) claude_tasks: Vec<BackgroundTask>,
     /// What the UI was last told the yielded turn is waiting on.
@@ -493,16 +495,44 @@ impl Protocol {
                     self.activities.claude_background.remove(id);
                 }
                 if subtype == "task_started" {
-                    self.activities.claude_pending.insert(id.into());
+                    let tool_use_id = text(&value["tool_use_id"]);
+                    if let Some(tool_use_id) = tool_use_id {
+                        self.activities
+                            .claude_task_tools
+                            .insert(id.into(), tool_use_id.into());
+                    }
+                    // Only hold the turn open on tasks that have a release path:
+                    // backgrounded tasks release by task_id, and foreground tasks
+                    // release by tool_result via tool_use_id.
+                    if tool_use_id.is_some() || patch["is_backgrounded"] == true {
+                        self.activities.claude_pending.insert(id.into());
+                    }
                 }
                 self.track_claude_task(id, subtype, value, patch);
+                if subtype == "task_updated" && is_terminal_task_status(patch["status"].as_str()) {
+                    self.activities.claude_background.remove(id);
+                    self.activities.claude_pending.remove(id);
+                    if let Some(tool_id) = self.activities.claude_task_tools.remove(id) {
+                        self.activities.background_calls.remove(&tool_id);
+                    }
+                }
                 if subtype == "task_notification" {
                     let background = self.activities.claude_background.remove(id).is_some();
-                    self.activities.claude_pending.remove(id);
-                    if background && self.claude.result_seen {
-                        // Claude may wake itself after a background result; wait
-                        // out the self-wake window for that follow-up.
-                        self.claude.resume_at = Some(Instant::now() + deadlines::CLAUDE_SELF_WAKE);
+                    let pending = self.activities.claude_pending.remove(id);
+                    self.activities.claude_task_tools.remove(id);
+                    if background || pending {
+                        if self.claude.result_seen {
+                            // Claude may wake itself after a background result;
+                            // wait out the self-wake window for that follow-up.
+                            self.claude.resume_at =
+                                Some(Instant::now() + deadlines::CLAUDE_SELF_WAKE);
+                        } else if background {
+                            // A fast background task completed before the
+                            // parent result; arm the self-wake window when that
+                            // result arrives so Claude's follow-up keeps turn
+                            // ownership.
+                            self.claude.background_notified = true;
+                        }
                     }
                 }
             }
@@ -603,16 +633,43 @@ impl Protocol {
                         task.description = description.into();
                     }
                 }
-                let status = patch["status"].as_str().unwrap_or("").to_lowercase();
-                if matches!(
-                    status.as_str(),
-                    "completed" | "failed" | "killed" | "stopped"
-                ) {
+                if is_terminal_task_status(patch["status"].as_str()) {
                     tasks.retain(|task| task.id != id);
                 }
             }
             "task_notification" => tasks.retain(|task| task.id != id),
             _ => {}
+        }
+    }
+    /// A foreground subagent/task is finished the moment its `tool_result`
+    /// returns. Claude does not reliably send `task_notification` or
+    /// `task_updated` afterwards, so clear its pending bookkeeping here to keep
+    /// the turn from hanging in "Waiting for background tasks…".
+    ///
+    /// A non-error `tool_result` for a backgrounded task (e.g. Bash with
+    /// `run_in_background`) is only its launch receipt, so leave tasks tracked
+    /// in `claude_background` alone unless the tool call itself errored.
+    pub(super) fn clear_claude_tool_tasks(&mut self, tool_use_id: &str, is_error: bool) {
+        if is_error {
+            self.activities.background_calls.remove(tool_use_id);
+        }
+        let matching: Vec<String> = self
+            .activities
+            .claude_task_tools
+            .iter()
+            .filter(|(task_id, owner)| {
+                *owner == tool_use_id
+                    && (is_error || !self.activities.claude_background.contains_key(*task_id))
+            })
+            .map(|(task_id, _)| task_id.clone())
+            .collect();
+        for task_id in matching {
+            self.activities.claude_task_tools.remove(&task_id);
+            self.activities.claude_pending.remove(&task_id);
+            self.activities.claude_background.remove(&task_id);
+            self.activities
+                .claude_tasks
+                .retain(|task| task.id != task_id);
         }
     }
     /// Claude's full list of running tasks replaces the tracked one.
@@ -626,18 +683,31 @@ impl Protocol {
             .flatten()
             .filter(|row| row["ambient"] != true)
             .collect();
+        let live_id = |id: &str| rows.iter().any(|row| row["task_id"] == id);
+        self.activities
+            .claude_tasks
+            .retain(|task| live_id(&task.id));
+        self.activities
+            .claude_background
+            .retain(|id, _| live_id(id));
+        self.activities.claude_pending.retain(|id| live_id(id));
+        self.activities
+            .claude_task_tools
+            .retain(|id, _| live_id(id));
         let tasks = &mut self.activities.claude_tasks;
-        tasks.retain(|task| rows.iter().any(|row| row["task_id"] == task.id.as_str()));
         for row in rows {
             let Some(id) = text(&row["task_id"]) else {
                 continue;
             };
+            let description = text(&row["description"]).unwrap_or("Background task");
+            self.activities
+                .claude_background
+                .entry(id.into())
+                .or_insert_with(|| description.into());
             if !tasks.iter().any(|task| task.id == id) {
                 tasks.push(BackgroundTask {
                     id: id.into(),
-                    description: text(&row["description"])
-                        .unwrap_or("Background task")
-                        .into(),
+                    description: description.into(),
                     agent: is_agent_task(row["task_type"].as_str()),
                     command: None,
                     started_at: crate::time::now_ms(),
@@ -684,6 +754,12 @@ fn is_agent_task(task_type: Option<&str>) -> bool {
     matches!(
         task_type.map(str::to_lowercase).as_deref(),
         Some("local_agent" | "remote_agent")
+    )
+}
+fn is_terminal_task_status(status: Option<&str>) -> bool {
+    matches!(
+        status.map(str::to_lowercase).as_deref(),
+        Some("completed" | "failed" | "killed" | "stopped")
     )
 }
 fn text_content(value: &Value) -> String {
@@ -1024,5 +1100,177 @@ mod tests {
         )
         .unwrap();
         assert_eq!(tick(&mut p), Some(Vec::new()));
+        assert!(p.done);
+    }
+
+    #[test]
+    fn claude_foreground_subagent_tool_result_releases_turn_without_task_notification() {
+        let mut p = protocol(Kind::Claude);
+        p.frame(
+            json!({"type":"assistant","message":{"content":[{
+                "type":"tool_use","id":"toolu_agent","name":"Task",
+                "input":{"description":"Generate translations"}
+            }]}}),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        p.frame(
+            json!({"type":"system","subtype":"task_started","task_id":"t_agent",
+                "tool_use_id":"toolu_agent","description":"Generate translations",
+                "task_type":"local_agent"}),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        assert!(p.activities.claude_pending.contains("t_agent"));
+
+        // Foreground subagent finishes via tool_result with no task_notification.
+        p.frame(
+            json!({"type":"user","message":{"content":[{
+                "type":"tool_result","tool_use_id":"toolu_agent",
+                "content":"All locales pushed"
+            }]}}),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        assert!(p.activities.claude_pending.is_empty());
+
+        let events = p
+            .frame(
+                json!({"type":"result","subtype":"success","result":"Done."}),
+                &mut Vec::new(),
+            )
+            .unwrap();
+        assert!(events.contains(&Event::Done));
+        assert!(p.done);
+    }
+
+    #[test]
+    fn claude_foreground_task_without_tool_use_id_does_not_hang_the_turn() {
+        let mut p = protocol(Kind::Claude);
+        p.frame(
+            json!({"type":"system","subtype":"task_started","task_id":"t_orphan",
+                "description":"Generate translations","task_type":"local_agent"}),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        let events = p
+            .frame(
+                json!({"type":"result","subtype":"success","result":"Done."}),
+                &mut Vec::new(),
+            )
+            .unwrap();
+        assert!(events.contains(&Event::Done));
+        assert!(p.done);
+    }
+
+    #[test]
+    fn claude_terminal_task_updated_releases_pending_and_background_tasks() {
+        let mut p = protocol(Kind::Claude);
+        p.frame(
+            json!({"type":"system","subtype":"task_started","task_id":"bg_1",
+                "description":"Long build","task_type":"local_bash","is_backgrounded":true}),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        let events = p
+            .frame(
+                json!({"type":"result","subtype":"success","result":"Started."}),
+                &mut Vec::new(),
+            )
+            .unwrap();
+        assert!(!events.contains(&Event::Done));
+        assert!(!p.done);
+
+        p.frame(
+            json!({"type":"system","subtype":"task_updated","task_id":"bg_1",
+                "patch":{"status":"completed"}}),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        let tick_events = p.lifecycle_tick(Instant::now(), &mut Vec::new()).unwrap();
+        assert!(tick_events.contains(&Event::Done));
+        assert!(p.done);
+    }
+
+    #[test]
+    fn claude_background_bash_launch_receipt_keeps_turn_waiting() {
+        let mut p = protocol(Kind::Claude);
+        p.frame(
+            json!({"type":"assistant","message":{"content":[{
+                "type":"tool_use","id":"bash_bg","name":"Bash",
+                "input":{"command":"sleep 30","run_in_background":true}
+            }]}}),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        p.frame(
+            json!({"type":"system","subtype":"task_started","task_id":"t_bash",
+                "tool_use_id":"bash_bg","description":"Sleep",
+                "task_type":"local_bash","is_backgrounded":true}),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        p.frame(
+            json!({"type":"user","message":{"content":[{
+                "type":"tool_result","tool_use_id":"bash_bg",
+                "content":"Started in background"
+            }]}}),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        let events = p
+            .frame(
+                json!({"type":"result","subtype":"success","result":"Running in background."}),
+                &mut Vec::new(),
+            )
+            .unwrap();
+        assert!(!events.contains(&Event::Done));
+        assert!(!p.done);
+    }
+
+    #[test]
+    fn claude_fast_background_task_notifying_before_result_arms_self_wake_window() {
+        let mut p = protocol(Kind::Claude);
+        p.frame(
+            json!({"type":"system","subtype":"task_started","task_id":"fast_bg",
+                "description":"Fast check","task_type":"local_bash","is_backgrounded":true}),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        // Fast background task completes and notifies BEFORE parent result arrives.
+        p.frame(
+            json!({"type":"system","subtype":"task_notification","task_id":"fast_bg",
+                "status":"completed","summary":"AUDIT_DONE"}),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        assert!(p.claude.background_notified);
+
+        // Parent result arrives: turn stays open for Claude's self-wake follow-up.
+        let first = p
+            .frame(
+                json!({"type":"result","subtype":"success","num_turns":1,"result":"Started"}),
+                &mut Vec::new(),
+            )
+            .unwrap();
+        assert!(!first.contains(&Event::Done));
+        assert!(!p.done);
+        assert!(p.claude.resume_at.is_some());
+
+        // Claude wakes up and finishes the follow-up.
+        p.frame(
+            json!({"type":"system","subtype":"init","session_id":"sess-1"}),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        assert!(!p.claude.result_seen);
+        let second = p
+            .frame(
+                json!({"type":"result","subtype":"success","num_turns":1,"result":"Saw AUDIT_DONE"}),
+                &mut Vec::new(),
+            )
+            .unwrap();
+        assert!(second.contains(&Event::Done));
+        assert!(p.done);
     }
 }

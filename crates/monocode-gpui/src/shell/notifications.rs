@@ -62,12 +62,19 @@ pub(super) struct State {
     pub(super) whats_new: Option<(Entity<WhatsNew>, Subscription, FocusHandle)>,
     permission: Permission,
     permission_probe: Option<gpui::Task<()>>,
+    /// Badge-only authorization request, awaited to repaint an early badge.
+    badge_probe: Option<gpui::Task<()>>,
     clicks: Option<gpui::Task<()>>,
     announcements: approvals::InputAnnouncements,
     chats: BTreeMap<i64, SessionInputs>,
-    mono_chat_ids: HashSet<i64>,
+    mono_chats: HashMap<i64, Entity<Conversation>>,
+    /// True while `Monos` is calling into `Shell`, so badge/chat lookups must
+    /// not re-enter `self.monos.read(cx)`.
+    pub(super) in_mono_call: bool,
     focus_subscriptions: HashMap<i64, [Subscription; 2]>,
     responding: HashSet<i64>,
+    /// Sessions whose last turn finished and the user has not looked at yet.
+    pub(super) finished: HashSet<i64>,
     sequence: u64,
     badge: usize,
     sounds_enabled: bool,
@@ -102,12 +109,15 @@ impl State {
             whats_new: None,
             permission: Permission::Unsupported,
             permission_probe: None,
+            badge_probe: None,
             clicks: None,
             announcements: Default::default(),
             chats: BTreeMap::new(),
-            mono_chat_ids: HashSet::new(),
+            mono_chats: HashMap::new(),
+            in_mono_call: false,
             focus_subscriptions: HashMap::new(),
             responding: HashSet::new(),
+            finished: HashSet::new(),
             sequence: 0,
             badge: 0,
             sounds_enabled: workspace.preferences.sounds,
@@ -152,11 +162,21 @@ impl Shell {
             .into_any_element()
     }
     pub(super) fn refresh_notification_permission(&mut self, cx: &mut Context<Self>) {
-        let answer = platform::permission();
+        self.probe_notification_permission(platform::permission(), cx);
+    }
+
+    fn probe_notification_permission(
+        &mut self,
+        answer: async_channel::Receiver<Permission>,
+        cx: &mut Context<Self>,
+    ) {
         self.notification_state.permission_probe = Some(cx.spawn(async move |this, cx| {
             if let Ok(permission) = answer.recv().await {
                 let _ = this.update(cx, |this, cx| {
                     this.notification_state.permission = permission;
+                    // macOS drops badge writes made before the grant, and the
+                    // cached count does not change on its own: resend it.
+                    platform::set_dock_badge(this.notification_state.badge);
                     cx.notify();
                 });
             }
@@ -190,6 +210,7 @@ impl Shell {
         let chat = view.read(cx);
         if chat.responding() {
             self.notification_state.responding.insert(id);
+            self.reconcile_dock_badge(cx);
             self.sync_approval_notices(cx);
             return;
         }
@@ -215,6 +236,7 @@ impl Shell {
                     Some(crate::sound::Cue::Finished),
                     cx,
                 );
+                self.reconcile_dock_badge(cx);
             }
         }
         self.sync_approval_notices(cx);
@@ -222,8 +244,9 @@ impl Shell {
 
     pub(super) fn forget_notification_session(&mut self, id: i64, cx: &mut Context<Self>) {
         self.notification_state.responding.remove(&id);
+        self.notification_state.finished.remove(&id);
         self.notification_state.chats.remove(&id);
-        self.notification_state.mono_chat_ids.remove(&id);
+        self.notification_state.mono_chats.remove(&id);
         self.notification_state.focus_subscriptions.remove(&id);
         self.notification_state.announcements.remove_session(id);
         self.notification_state
@@ -235,7 +258,7 @@ impl Shell {
                 .linked_revisions
                 .retain(|key, _| !key.starts_with(&prefix));
         }
-        self.sync_dock_badge();
+        self.reconcile_dock_badge(cx);
         self.sync_approval_notices(cx);
         self.sync_linked_activity(cx);
         self.sync_reminder_notices(cx);
@@ -344,6 +367,7 @@ impl Shell {
                             Some(crate::sound::Cue::Finished),
                             cx,
                         );
+                        this.reconcile_dock_badge(cx);
                     }
                 },
             ));
@@ -366,9 +390,28 @@ impl Shell {
 
     pub(super) fn start_native_notifications(&mut self, cx: &mut Context<Self>) {
         platform::set_dock_badge(0);
+        // macOS 12+ ignores Dock badges until the app has been granted the
+        // badge option, which the Notifications toggle may never have asked for.
+        self.notification_state.badge_probe =
+            platform::request_badge_authorization().map(|answer| {
+                cx.spawn(async move |this, cx| {
+                    if let Ok(Permission::Granted) = answer.recv().await {
+                        let _ = this.update(cx, |this, _| {
+                            platform::set_dock_badge(this.notification_state.badge);
+                        });
+                    }
+                })
+            });
         if platform::initialize() {
             self.notification_state.permission = Permission::Prompt;
-            self.refresh_notification_permission(cx);
+            // A stored toggle means the user opted in; macOS stays undecided
+            // until the app asks, and until then banners and the badge stay off.
+            let answer = if self.workspace.preferences.notifications {
+                platform::request_permission()
+            } else {
+                platform::permission()
+            };
+            self.probe_notification_permission(answer, cx);
         }
         self.notification_state.badge = 0;
         self.sync_all_notification_inputs(cx);
@@ -494,7 +537,12 @@ impl Shell {
         self.sessions
             .view(id)
             .cloned()
-            .or_else(|| self.monos.as_ref()?.read(cx).notification_entity(id, cx))
+            .or_else(|| self.notification_state.mono_chats.get(&id).cloned())
+            .or_else(|| {
+                (!self.notification_state.in_mono_call)
+                    .then(|| self.monos.as_ref()?.read(cx).notification_entity(id, cx))
+                    .flatten()
+            })
     }
 
     fn build_chat_inputs(&self, chat: &Conversation, cx: &App) -> SessionInputs {
@@ -532,7 +580,7 @@ impl Shell {
             .announcements
             .reconcile_session(&inputs);
         self.notification_state.chats.insert(id, inputs);
-        self.sync_dock_badge();
+        self.reconcile_dock_badge(cx);
         if let Some(input) = announced {
             let summary = view.read(cx).summary().clone();
             let body = approvals::notice_body(&input);
@@ -546,12 +594,50 @@ impl Shell {
         }
     }
 
-    fn sync_dock_badge(&mut self) {
+    /// Drop completion marks the user has already seen, then push the badge:
+    /// one count per session that waits for input or finished unseen. Call it
+    /// after any event that changes either side; render is not guaranteed.
+    pub(super) fn reconcile_dock_badge(&mut self, cx: &mut Context<Self>) {
+        if self.notification_state.in_mono_call {
+            cx.spawn(async move |this, cx| {
+                let _ = this.update(cx, |this, cx| this.reconcile_dock_badge(cx));
+            })
+            .detach();
+            return;
+        }
+        let finished_ids: Vec<i64> = self.notification_state.finished.iter().copied().collect();
+        for id in finished_ids {
+            let seen = self.notification_chat(id, cx).is_some_and(|view| {
+                let chat = view.read(cx);
+                chat.responding()
+                    || chat.summary().archived
+                    || self
+                        .monos
+                        .as_ref()
+                        .is_some_and(|monos| monos.read(cx).floating_shows_session(id, cx))
+                    || (self.window_active && self.notice_session_visible(id, cx))
+            });
+            if seen {
+                self.notification_state.finished.remove(&id);
+            }
+        }
+        let finished = &self.notification_state.finished;
         let badge = delivery::dock_badge_count(
             self.notification_state
                 .chats
-                .values()
-                .map(|s| (s.session_id, !s.pending.is_empty())),
+                .iter()
+                .filter(|&(&id, _)| {
+                    self.notification_chat(id, cx)
+                        .is_none_or(|view| !view.read(cx).summary().archived)
+                })
+                .map(|(&id, inputs)| {
+                    let pending = !inputs.pending.is_empty()
+                        || self
+                            .notification_chat(id, cx)
+                            .is_some_and(|v| v.read(cx).has_pending_notification_inputs());
+                    (id, pending || finished.contains(&id))
+                })
+                .chain(finished.iter().copied().map(|id| (id, true))),
         );
         if badge != self.notification_state.badge {
             self.notification_state.badge = badge;
@@ -572,16 +658,20 @@ impl Shell {
             .as_ref()
             .map(|m| m.read(cx).all_notification_chats(cx))
             .unwrap_or_default();
-        let next_ids: HashSet<i64> = views.iter().map(|v| v.read(cx).summary().id).collect();
+        let next_chats: HashMap<i64, Entity<Conversation>> = views
+            .iter()
+            .map(|v| (v.read(cx).summary().id, v.clone()))
+            .collect();
         let stale: Vec<i64> = self
             .notification_state
-            .mono_chat_ids
-            .iter()
+            .mono_chats
+            .keys()
             .copied()
-            .filter(|id| !next_ids.contains(id) && !self.sessions.is_live(*id))
+            .filter(|id| !next_chats.contains_key(id) && !self.sessions.is_live(*id))
             .collect();
-        self.notification_state.mono_chat_ids = next_ids;
+        self.notification_state.mono_chats = next_chats;
         for id in stale {
+            self.notification_state.finished.remove(&id);
             self.notification_state.chats.remove(&id);
             self.notification_state.focus_subscriptions.remove(&id);
             self.notification_state.announcements.remove_session(id);
@@ -595,15 +685,22 @@ impl Shell {
             }
             self.update_chat_inputs(&view, cx);
         }
-        self.sync_dock_badge();
+        self.reconcile_dock_badge(cx);
         self.sync_approval_notices(cx);
     }
 
     fn chat_composer_focused(&self, id: i64, window: &Window, cx: &App) -> bool {
         let visible = self.notice_session_visible(id, cx);
         let mono_visible = self.mono_active(cx) && visible;
+        // A Mono split pane keeps its pane id in `active`, not the chat id.
+        let focused = self.workspace.active == Some(id)
+            || self
+                .workspace
+                .active
+                .and_then(|pane| self.mono_pane_chat_id(pane, cx))
+                == Some(id);
         self.window_active
-            && (self.workspace.active == Some(id) || mono_visible)
+            && (focused || mono_visible)
             && visible
             && self
                 .notification_chat(id, cx)
@@ -726,16 +823,17 @@ impl Shell {
         });
     }
 
+    /// True when the user can actually see this session's chat right now.
     pub(super) fn notice_session_visible(&self, id: i64, cx: &App) -> bool {
         if self.page_open() {
             return false;
         }
         if self.mono_active(cx) {
-            return self
-                .monos
-                .as_ref()
-                .and_then(|m| m.read(cx).active_notification_session(cx))
-                == Some(id);
+            return self.monos.as_ref().is_some_and(|monos| {
+                let monos = monos.read(cx);
+                monos.active_notification_session(cx) == Some(id)
+                    || (self.workspace.right_panel_open && monos.routed_session() == Some(id))
+            });
         }
         self.workspace.active_tab().is_some_and(|tab| {
             self.workspace
@@ -743,10 +841,29 @@ impl Shell {
                 .leaf_ids()
                 .into_iter()
                 .any(|pane| {
-                    self.workspace.session_for_pane(pane) == id
+                    (self.workspace.session_for_pane(pane) == id
+                        && self
+                            .review_state(pane, cx)
+                            .is_none_or(|review| !review.chat_hidden)
+                        || self.mono_pane_chat_id(pane, cx) == Some(id))
                         && !self.workspace.is_detached_pane(pane)
                 })
         })
+    }
+
+    /// A Mono split pane shows its Mono's chat, which `session_for_pane`
+    /// cannot map: the pane carries the Mono id, not the chat session id.
+    fn mono_pane_chat_id(&self, pane: i64, cx: &App) -> Option<i64> {
+        let mono = self.mono_pane_id(pane)?;
+        Some(
+            self.monos
+                .as_ref()?
+                .read(cx)
+                .open_chat(mono)?
+                .read(cx)
+                .summary()
+                .id,
+        )
     }
 
     pub(super) fn deliver_session_notice(
@@ -757,6 +874,9 @@ impl Shell {
         cue: Option<crate::sound::Cue>,
         cx: &mut Context<Self>,
     ) {
+        if category == "agentFinished" {
+            self.notification_state.finished.insert(summary.id);
+        }
         #[cfg(test)]
         self.notification_state.probe.delivered.push((
             summary.id,
@@ -2141,6 +2261,73 @@ mod tests {
                     shell.notification_state.probe.linked_polls, 3,
                     "a newly linked session waking from idle must poll immediately"
                 );
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn dock_badge_counts_unseen_finished_sessions_once_and_clears_when_viewed_or_archived(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, a, b) = crate::shell::tests::window(cx);
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+
+        // `b` is active, `a` is hidden. When `a` finishes, the badge counts it.
+        window
+            .update(visual, |shell, _, cx| {
+                shell.window_active = true;
+                assert_eq!(shell.workspace.active, Some(b));
+                let summary_a = shell.sessions[&a].read(cx).summary().clone();
+                shell.deliver_session_notice(&summary_a, "agentFinished", "Done", None, cx);
+                shell.reconcile_dock_badge(cx);
+                assert!(shell.notification_state.finished.contains(&a));
+                assert_eq!(shell.notification_state.badge, 1);
+
+                // Adding a pending approval on `a` still counts `a` once.
+                let chat_a = shell.sessions[&a].clone();
+                chat_a.update(cx, |chat, cx| {
+                    chat.push_approval_for_test(
+                        monocode_core::agent::Approval {
+                            id: "req-finish".into(),
+                            title: "Run tests".into(),
+                            detail: "cargo test".into(),
+                            can_remember: true,
+                        },
+                        cx,
+                    );
+                });
+            })
+            .unwrap();
+        visual.run_until_parked();
+        window
+            .read_with(visual, |shell, _| {
+                assert_eq!(shell.notification_state.badge, 1);
+            })
+            .unwrap();
+
+        // While the window is inactive, even the active session `b` finishing counts.
+        window
+            .update(visual, |shell, _, cx| {
+                shell.window_active = false;
+                let summary_b = shell.sessions[&b].read(cx).summary().clone();
+                shell.deliver_session_notice(&summary_b, "agentFinished", "Done B", None, cx);
+                shell.reconcile_dock_badge(cx);
+                assert!(shell.notification_state.finished.contains(&b));
+                assert_eq!(shell.notification_state.badge, 2);
+
+                // Activating the window clears `b` because `b` is visible; `a` stays.
+                shell.window_active = true;
+                shell.reconcile_dock_badge(cx);
+                assert!(!shell.notification_state.finished.contains(&b));
+                assert!(shell.notification_state.finished.contains(&a));
+                assert_eq!(shell.notification_state.badge, 1);
+
+                // Archiving `a` drops its badge immediately.
+                shell.sessions[&a].update(cx, |chat, _| chat.set_archived(true));
+                shell.reconcile_dock_badge(cx);
+                assert!(!shell.notification_state.finished.contains(&a));
+                assert_eq!(shell.notification_state.badge, 0);
             })
             .unwrap();
     }

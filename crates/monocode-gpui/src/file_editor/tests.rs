@@ -578,3 +578,50 @@ fn toggling_preview_mode_updates_global_without_notifying_other_editors(cx: &mut
     );
     assert!(!txt_editor.read_with(cx, |e, cx| e.input.read(cx).word_wrap()));
 }
+
+#[gpui::test]
+fn deleted_file_card_shows_copy_and_retry_feedback(cx: &mut TestAppContext) {
+    let scratch = ScratchDir::new("editor-deleted-card");
+    let path = scratch.join("deleted.txt");
+    let window = open(cx, &path);
+    let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("retry-file").is_some());
+    assert!(visual.debug_bounds("copy-file-path").is_some());
+    assert!(visual.debug_bounds("retry-file-feedback").is_none());
+
+    // Copy path writes to clipboard and shows temporary "Copied" feedback.
+    let copy_center = visual.debug_bounds("copy-file-path").unwrap().center();
+    visual.simulate_click(copy_center, Default::default());
+    visual.run_until_parked();
+    assert_eq!(
+        visual
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .as_deref(),
+        Some(path.to_string_lossy().as_ref())
+    );
+    window
+        .read_with(visual, |e, _| assert!(e.copied_path.is_shown(&())))
+        .unwrap();
+    visual.executor().advance_clock(Duration::from_millis(1600));
+    visual.run_until_parked();
+    window
+        .read_with(visual, |e, _| assert!(!e.copied_path.is_shown(&())))
+        .unwrap();
+
+    // Background poll with the same failure stays quiet; explicit Retry gives feedback.
+    window.update(visual, |e, _, cx| e.load(false, cx)).unwrap();
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("retry-file-feedback").is_none());
+
+    let retry_center = visual.debug_bounds("retry-file").unwrap().center();
+    visual.simulate_click(retry_center, Default::default());
+    visual.run_until_parked();
+    visual.refresh().unwrap();
+    assert!(visual.debug_bounds("retry-file-feedback").is_some());
+    visual.executor().advance_clock(Duration::from_millis(1600));
+    visual.run_until_parked();
+    visual.refresh().unwrap();
+    assert!(visual.debug_bounds("retry-file-feedback").is_none());
+}

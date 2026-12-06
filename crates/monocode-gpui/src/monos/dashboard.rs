@@ -62,6 +62,8 @@ const FRESH: std::time::Duration = std::time::Duration::from_secs(30);
 /// How often opened pull requests are checked on GitHub for merging.
 const LANDED_EVERY: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 
+static SCAN_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// A Mono's contributions as the Overview shows them.
 pub(super) struct Loaded {
     at: Instant,
@@ -120,57 +122,74 @@ pub(super) fn merged_on(items: &[Contribution], day: NaiveDate) -> usize {
 /// are ruled out by SQLite and never loaded.
 fn scan(store: &Database, session: i64) {
     let key = monocode_core::store::keys::contributions_scanned(session);
-    let Ok(initial) = store.read(|store| {
-        if store.setting(&key)?.is_some() {
-            return Ok(None);
-        }
-        if !store
-            .session_mentions(session, &contributions::MENTIONS)
-            .unwrap_or(true)
-        {
-            return Ok(Some(None));
-        }
-        let Some(summary) = store.mono_session(session)? else {
-            return Ok(Some(None));
+    let (rows, cwd, at, scan_id, version) = {
+        let Ok(store) = locked(store) else { return };
+        let Ok(marker) = store.setting(&key) else {
+            return;
         };
-        let rows = store.load(session)?.rows;
-        let before = store.history_before(session)?;
-        Ok(Some(Some((rows, before, summary.cwd, summary.updated_at))))
-    }) else {
-        return;
-    };
-    let Some(state) = initial else {
-        return;
-    };
-    let Some((mut rows, mut before, cwd, at)) = state else {
-        if let Ok(store) = locked(store) {
-            let _ = store.save_setting(&key, "1");
-        }
-        return;
-    };
-    while let Some(cursor) = before {
-        let Ok(page) = store.read(|store| store.load_before(session, cursor, false)) else {
-            break;
+        let Ok(version) = crate::runtime::contributions::scan_version(&store) else {
+            return;
         };
-        rows.splice(0..0, page.rows);
-        before = page.before;
-    }
+        if marker.as_deref() == Some(&version) {
+            return;
+        }
+        let scan_id = format!(
+            "scanning-{version}-{}",
+            SCAN_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        if store.save_setting(&key, &scan_id).is_err() {
+            return;
+        }
+        let Ok(mentions) = store.session_mentions(session, &contributions::MENTIONS) else {
+            return;
+        };
+        if !mentions {
+            let _ = store.complete_contribution_scan(session, &scan_id, &version);
+            return;
+        }
+        let Ok(Some(summary)) = store.mono_session(session) else {
+            return;
+        };
+        let Ok(transcript) = store.load(session) else {
+            return;
+        };
+        let mut rows = transcript.rows;
+        let Ok(mut before) = store.history_before(session) else {
+            return;
+        };
+        while let Some(cursor) = before {
+            let Ok(page) = store.load_before(session, cursor, false) else {
+                return;
+            };
+            rows.splice(0..0, page.rows);
+            before = page.before;
+        }
+        (rows, summary.cwd, summary.updated_at, scan_id, version)
+    };
     // Git runs without the store lock.
     let resolved: Vec<_> = (0..rows.len())
         .filter(|&at| rows[at].role == RowRole::Tool && rows[at].first)
         .filter(|&at| contributions::may_contribute(&message_text(&rows, at)))
         .filter_map(|at| tool_call(&rows, at))
         .flat_map(|tool| contributions::found(&tool))
-        .map(|found| {
-            let item = contributions::resolve(&found, session, std::path::Path::new(&cwd), at);
-            (item, found.amend)
-        })
+        .map(|found| contributions::resolve(&found, session, std::path::Path::new(&cwd), at))
         .collect();
     if let Ok(store) = locked(store) {
-        for (item, amend) in resolved {
-            let _ = store.record_contribution(&item, amend);
+        let mut complete = true;
+        for (item, resolved) in resolved {
+            complete &= resolved;
+            if resolved && store.record_contribution(&item).is_err() {
+                return;
+            }
         }
-        let _ = store.save_setting(&key, "1");
+        if complete
+            && crate::runtime::contributions::scan_version(&store)
+                .ok()
+                .as_deref()
+                == Some(&version)
+        {
+            let _ = store.complete_contribution_scan(session, &scan_id, &version);
+        }
     }
 }
 
@@ -198,7 +217,7 @@ fn check_landed(store: &Database, sessions: &[i64]) {
                 ..opened.clone()
             };
             if let Ok(store) = locked(store) {
-                let _ = store.record_contribution(&landed, false);
+                let _ = store.record_contribution(&landed);
             }
         }
     }
@@ -794,24 +813,7 @@ impl Monos {
             .child(graph(days, accent_color(), Motion::since(shown)));
 
         // Today's numbers: code from contributions, work from the Mono.
-        let lines = div()
-            .flex()
-            .items_end()
-            .gap_1p5()
-            .text_size(px(20.))
-            .line_height(px(26.))
-            .font_weight(FontWeight::SEMIBOLD)
-            .font_features(tabular())
-            .child(
-                div()
-                    .text_color(crate::theme::diff_foreground(true))
-                    .child(format!("+{}", format_integer(today_stats.additions as i64))),
-            )
-            .child(
-                div()
-                    .text_color(crate::theme::diff_foreground(false))
-                    .child(format!("−{}", format_integer(today_stats.deletions as i64))),
-            );
+        let lines = today_lines_figure(today_stats.additions, today_stats.deletions);
         let today_tiles = section("Today")
             .child(
                 div()
@@ -1031,6 +1033,30 @@ impl Monos {
     }
 }
 
+fn today_lines_figure(additions: u32, deletions: u32) -> gpui::Div {
+    div()
+        .flex()
+        .flex_wrap()
+        .items_end()
+        .gap_1p5()
+        .text_size(px(20.))
+        .line_height(px(26.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .font_features(tabular())
+        .child(
+            div()
+                .debug_selector(|| "today-lines-added".into())
+                .text_color(crate::theme::diff_foreground(true))
+                .child(format!("+{}", format_integer(additions as i64))),
+        )
+        .child(
+            div()
+                .debug_selector(|| "today-lines-removed".into())
+                .text_color(crate::theme::diff_foreground(false))
+                .child(format!("−{}", format_integer(deletions as i64))),
+        )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1095,14 +1121,225 @@ mod tests {
     }
 
     #[test]
+    fn contribution_writer_process() {
+        let Ok(dir) = std::env::var("MONOCODE_CONTRIBUTION_WRITER") else {
+            return;
+        };
+        let dir = std::path::Path::new(&dir);
+        let store = monocode_core::store::Store::open(&dir.join("monocode.db")).unwrap();
+        let session = store.sessions().unwrap()[0].id;
+        let key = monocode_core::store::keys::contributions_scanned(session);
+        store.save_setting(&key, "0").unwrap();
+        std::fs::write(dir.join("writer-ready"), "").unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !dir.join("writer-go").exists() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let mut rows = store.load(session).unwrap().rows;
+        let mut tool = monocode_core::tool::ToolCall::new("t", "Bash");
+        tool.input = serde_json::json!({"command":"git commit --allow-empty -m one"}).to_string();
+        tool.output = std::fs::read_to_string(dir.join("commit-output"))
+            .unwrap()
+            .into();
+        tool.state = monocode_core::tool::ToolState::Completed;
+        rows.push(monocode_core::transcript::Row {
+            role: RowRole::Tool,
+            text: serde_json::to_string(&tool).unwrap(),
+            first: true,
+            sent_at: None,
+            action: None,
+        });
+        store.write_rows(session, 0, &rows).unwrap();
+        // Simulate a writer exiting after the transcript commit, before invalidation.
+        std::process::exit(0);
+    }
+
+    #[test]
+    fn writer_exit_after_transcript_commit_cannot_hide_new_contribution() {
+        let dir = std::env::temp_dir().join(format!(
+            "monocode-scan-{}",
+            monocode_core::util::ids::new_id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let repo = dir.join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(&repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap()
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "mono@example.com"]);
+        git(&["config", "user.name", "Mono"]);
+        git(&["config", "commit.gpgsign", "false"]);
+        std::fs::write(
+            dir.join("commit-output"),
+            git(&["commit", "--allow-empty", "-m", "one"]),
+        )
+        .unwrap();
+        let id = git(&["rev-parse", "HEAD"]).trim().to_owned();
+        let db = monocode_core::store::Store::open(&dir.join("monocode.db")).unwrap();
+        let session = db.create("codex", repo.to_str().unwrap()).unwrap().id;
+        let row = monocode_core::transcript::Row {
+            role: RowRole::User,
+            text: "Prompt".into(),
+            first: true,
+            sent_at: None,
+            action: None,
+        };
+        db.write_rows(session, 0, &[row]).unwrap();
+        let store = Database::new(db);
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "monos::dashboard::tests::contribution_writer_process",
+                "--nocapture",
+            ])
+            .env("MONOCODE_CONTRIBUTION_WRITER", &dir)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !dir.join("writer-ready").exists() {
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "writer exited before its barrier"
+            );
+            assert!(
+                std::time::Instant::now() < deadline,
+                "writer did not reach its barrier"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        scan(&store, session);
+        {
+            let reader = locked(&store).unwrap();
+            let key = monocode_core::store::keys::contributions_scanned(session);
+            assert_eq!(
+                reader.setting(&key).unwrap(),
+                Some(crate::runtime::contributions::scan_version(&reader).unwrap())
+            );
+        }
+        std::fs::write(dir.join("writer-go"), "").unwrap();
+        assert!(child.wait().unwrap().success());
+        scan(&store, session);
+        let items = locked(&store)
+            .unwrap()
+            .contributions(&[session], 0)
+            .unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].reference, id);
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn unresolved_commit_is_retried_after_repository_returns() {
+        let dir = std::env::temp_dir().join(format!(
+            "monocode-test-{}",
+            monocode_core::util::ids::new_id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let repo = dir.join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(&repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap()
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "mono@example.com"]);
+        git(&["config", "user.name", "Mono"]);
+        git(&["config", "commit.gpgsign", "false"]);
+        let output = git(&["commit", "--allow-empty", "-m", "one"]);
+        let id = git(&["rev-parse", "HEAD"]).trim().to_owned();
+        let db = monocode_core::store::Store::open(&dir.join("monocode.db")).unwrap();
+        let session = db.create("codex", repo.to_str().unwrap()).unwrap().id;
+        let mut tool = monocode_core::tool::ToolCall::new("t", "Bash");
+        tool.input = serde_json::json!({"command":"git commit --allow-empty -m one"}).to_string();
+        tool.output = output.into();
+        tool.state = monocode_core::tool::ToolState::Completed;
+        let row = monocode_core::transcript::Row {
+            role: RowRole::Tool,
+            text: serde_json::to_string(&tool).unwrap(),
+            first: true,
+            sent_at: None,
+            action: None,
+        };
+        db.write_rows(session, 0, &[row]).unwrap();
+        let store = Database::new(db);
+        std::fs::rename(repo.join(".git"), repo.join(".git-hidden")).unwrap();
+        scan(&store, session);
+        assert!(
+            locked(&store)
+                .unwrap()
+                .contributions(&[session], 0)
+                .unwrap()
+                .is_empty()
+        );
+        std::fs::rename(repo.join(".git-hidden"), repo.join(".git")).unwrap();
+        scan(&store, session);
+        let items = locked(&store)
+            .unwrap()
+            .contributions(&[session], 0)
+            .unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].reference, id);
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn the_backfill_finds_what_live_recording_finds() {
         use monocode_core::{
             store::Store,
             tool::{ToolCall, ToolState},
             transcript::Row,
         };
+        let dir = std::env::temp_dir().join(format!(
+            "monocode-backfill-{}",
+            monocode_core::util::ids::new_id()
+        ));
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(&repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap()
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "mono@example.com"]);
+        git(&["config", "user.name", "Mono"]);
+        git(&["config", "commit.gpgsign", "false"]);
+        let output = git(&["commit", "--allow-empty", "-m", "x"]);
+        let id = git(&["rev-parse", "HEAD"]).trim().to_owned();
         let store = Store::open(std::path::Path::new(":memory:")).unwrap();
-        let session = store.create("codex", "/nonexistent-checkout").unwrap().id;
+        let session = store.create("codex", repo.to_str().unwrap()).unwrap().id;
         let tool = |id: &str, name: &str, input: serde_json::Value, output: &str| {
             let mut call = ToolCall::new(id, name);
             call.input = input.to_string();
@@ -1125,7 +1362,7 @@ mod tests {
                         "c1",
                         "Bash",
                         serde_json::json!({"command":"git -c core.hooksPath=x commit -m x"}),
-                        "[main 3f2a91c] x",
+                        &output,
                     ),
                     tool(
                         "c2",
@@ -1147,10 +1384,13 @@ mod tests {
             .map(|c| (c.kind, c.reference.as_str()))
             .collect();
         found.sort_by_key(|(_, reference)| *reference);
-        assert_eq!(
-            found,
-            [(Kind::Commit, "3f2a91c"), (Kind::Review, "acme/app#42@c2")]
-        );
+        let mut expected = vec![
+            (Kind::Commit, id.as_str()),
+            (Kind::Review, "acme/app#42@c2"),
+        ];
+        expected.sort_by_key(|(_, reference)| *reference);
+        assert_eq!(found, expected);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1167,5 +1407,40 @@ mod tests {
         assert_eq!(run(&[1, 0, 2, 3, 1]), 3);
         assert_eq!(run(&[1, 2, 3, 0]), 3);
         assert_eq!(run(&[1, 0, 0]), 0);
+    }
+
+    #[gpui::test]
+    fn today_lines_changed_wraps_within_narrow_tile(cx: &mut gpui::TestAppContext) {
+        struct Fixture;
+        impl gpui::Render for Fixture {
+            fn render(
+                &mut self,
+                _: &mut gpui::Window,
+                _: &mut gpui::Context<Self>,
+            ) -> impl gpui::IntoElement {
+                div()
+                    .debug_selector(|| "today-lines-tile".into())
+                    .w(px(120.))
+                    .child(today_lines_figure(123_456, 987_654))
+            }
+        }
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| cx.new(|_| Fixture))
+                .unwrap()
+        });
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+        let tile = visual.debug_bounds("today-lines-tile").unwrap();
+        let added = visual.debug_bounds("today-lines-added").unwrap();
+        let removed = visual.debug_bounds("today-lines-removed").unwrap();
+        assert!(
+            added.right() <= tile.right() && removed.right() <= tile.right(),
+            "lines changed {added:?}/{removed:?} overflowed tile {tile:?}"
+        );
+        assert!(
+            removed.top() >= added.bottom(),
+            "deletions {removed:?} should wrap onto the next line below additions {added:?}"
+        );
     }
 }

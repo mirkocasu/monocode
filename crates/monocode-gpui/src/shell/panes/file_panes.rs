@@ -339,6 +339,22 @@ impl Shell {
         self.reconcile_navigation(cx);
         cx.notify();
     }
+
+    /// `(chat_hidden, editor_focused)` for the active file pane, for cross-module tests.
+    #[cfg(test)]
+    pub(crate) fn active_file_pane_status_for_test(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<(bool, bool)> {
+        let pane = self.workspace.active?;
+        let review = self.reviews.get(&pane)?;
+        let chat_hidden = review.read(cx).state().chat_hidden;
+        let focused = review.read(cx).active_editor().is_some_and(|editor| {
+            gpui::Focusable::focus_handle(editor.read(cx), cx).contains_focused(window, cx)
+        });
+        Some((chat_hidden, focused))
+    }
 }
 
 #[cfg(test)]
@@ -366,11 +382,12 @@ mod tests {
         let folder = ScratchDir::new("mono-file-link");
         let path = folder.join("README.md").to_string_lossy().into_owned();
         std::fs::write(&path, "# Heading\nsecond line\nthird line\n").unwrap();
+        let project = folder.to_string_lossy().into_owned();
         window
             .update(cx, |shell, w, cx| {
                 shell
                     .mono_manager()
-                    .update(cx, |m, cx| m.create(Vec::new(), w, cx));
+                    .update(cx, |m, cx| m.create(vec![project], w, cx));
             })
             .unwrap();
         cx.run_until_parked();

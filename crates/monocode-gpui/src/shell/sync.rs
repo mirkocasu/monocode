@@ -25,6 +25,18 @@ pub(super) struct Probe {
 }
 
 impl Shell {
+    fn should_refocus_on_activation(&self, window: &Window, cx: &App) -> bool {
+        let focus_missing_or_root = window.focused(cx).is_none() || self.focus.is_focused(window);
+        focus_missing_or_root
+            && self.quick_open.is_none()
+            && self.image_lightbox.is_none()
+            && self.renaming.is_none()
+            && self.link_dialog.is_none()
+            && self.action_dialog.is_none()
+            && self.background_dialog.is_none()
+            && self.folder_picker.is_none()
+            && self.remote_project_picker.is_none()
+    }
     /// Installs what lives as long as the window: shortcuts, focus recovery,
     /// the close prompt and the observers that keep derived state current.
     pub(super) fn install_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -48,6 +60,7 @@ impl Shell {
                 this.window_active = window.is_window_active();
                 this.sync_git_polling(cx);
                 this.refresh_notification_permission(cx);
+                this.reconcile_dock_badge(cx);
                 if !this.window_active {
                     this.close_preview(cx);
                     this.peek_leave(cx);
@@ -56,6 +69,9 @@ impl Shell {
                     this.check_github_star(true, cx);
                     if let Some(monos) = this.monos.clone() {
                         monos.update(cx, |monos, cx| monos.refresh_changes_summary(cx));
+                    }
+                    if this.should_refocus_on_activation(window, cx) {
+                        this.focus_workspace(window, cx);
                     }
                 }
                 cx.notify();
@@ -630,5 +646,72 @@ mod tests {
             })
             .unwrap();
         assert!(dropped);
+    }
+
+    #[gpui::test]
+    fn window_activation_refocuses_active_composer_without_stealing_child_focus(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, _, active) = window(cx);
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+
+        // Losing focus to the root workspace and reactivating the window restores composer focus.
+        window
+            .update(visual, |shell, w, cx| {
+                w.focus(&shell.focus, cx);
+                assert!(shell.focus.is_focused(w));
+                assert!(
+                    !shell.sessions[&active]
+                        .read(cx)
+                        .composer_focus(cx)
+                        .is_focused(w)
+                );
+            })
+            .unwrap();
+        visual.update(|w, _| w.activate_window());
+        visual.run_until_parked();
+        window
+            .update(visual, |shell, w, cx| {
+                assert!(
+                    shell.sessions[&active]
+                        .read(cx)
+                        .composer_focus(cx)
+                        .is_focused(w),
+                    "reactivating the window restores focus to the active composer"
+                );
+            })
+            .unwrap();
+
+        // Reactivating while focus is already in a specific child (e.g. sidebar) preserves it.
+        let other = visual.update(|_, cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                gpui::AppContext::new(cx, |_| gpui::Empty)
+            })
+            .unwrap()
+        });
+        other.update(visual, |_, w, _| w.activate_window()).unwrap();
+        visual.run_until_parked();
+        window
+            .update(visual, |shell, w, cx| {
+                assert!(
+                    !shell.window_active,
+                    "window deactivated before reactivation"
+                );
+                w.focus(&shell.sidebar_focus, cx);
+                assert!(shell.sidebar_focus.is_focused(w));
+            })
+            .unwrap();
+        visual.update(|w, _| w.activate_window());
+        visual.run_until_parked();
+        window
+            .update(visual, |shell, w, _| {
+                assert!(shell.window_active);
+                assert!(
+                    shell.sidebar_focus.is_focused(w),
+                    "reactivating does not clobber an already-focused child control"
+                );
+            })
+            .unwrap();
     }
 }

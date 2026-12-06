@@ -100,6 +100,8 @@ impl Shell {
                                 view.update(cx, |v, _| v.set_archived(true));
                             }
                             this.refresh_session_mark(id, cx);
+                            // Dropping the session must drop its badge count now.
+                            this.reconcile_dock_badge(cx);
                             if this.workspace.tab_of(id).is_some() {
                                 this.close_pane(id, window, cx);
                             }
@@ -260,8 +262,8 @@ impl Shell {
                 }
                 let live = self.sessions.view(*id).map(|v| v.read(cx));
                 let model = live
-                    .and_then(|v| v.settings().model.clone())
-                    .or_else(|| self.sessions.details(*id).and_then(|m| m.model.clone()));
+                    .and_then(crate::conversation::Conversation::model_for_app_list)
+                    .unwrap_or_else(|| self.sessions.details(*id).and_then(|m| m.model.as_deref()));
                 let has_draft = live.is_some_and(|v| v.has_saved_draft() || !v.draft_is_empty(cx))
                     || self.sessions.is_draft(*id);
                 Some(json!({

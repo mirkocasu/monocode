@@ -1,7 +1,16 @@
 //! Pi/omp's NDJSON RPC. Kept separate from JSON-RPC: acknowledgements are not
 //! turn completion, and retries/compaction can outlive an individual agent_end.
 use super::*;
+use base64::Engine;
 use std::borrow::Cow;
+use std::sync::OnceLock;
+
+struct ChunkRun {
+    id: String,
+    count: usize,
+    total_bytes: usize,
+    parts: Vec<Vec<u8>>,
+}
 
 #[derive(Default)]
 pub(super) struct State {
@@ -10,6 +19,12 @@ pub(super) struct State {
     retrying: bool,
     compacting: bool,
     finishing: bool,
+    awaiting_settle: Option<Instant>,
+    was_streaming: bool,
+    waiting_ready: Option<Instant>,
+    negotiating_v2: bool,
+    v2_negotiated: bool,
+    chunks: Option<ChunkRun>,
     error: Option<String>,
     deadlines: HashMap<&'static str, Instant>,
     cancelling: bool,
@@ -24,6 +39,72 @@ pub(super) struct State {
     /// Each tool's arguments as merged so far, so an update that repeats
     /// them does not parse and print the input again.
     pub(super) args: HashMap<String, Value>,
+    /// `pi-subagents` async runs launched in the background and not yet
+    /// reported done by `subagent-notify`.
+    background_runs: std::collections::HashSet<String>,
+    /// Whether Pi/omp is inside an agent loop (`agent_start` .. `agent_settled`),
+    /// including a notification-triggered turn outside any MonoCode turn.
+    agent_running: bool,
+}
+
+fn omp_user_extensions_dir(binary: &Path, env: &HashMap<String, String>) -> Option<PathBuf> {
+    if !binary.is_file() {
+        return None;
+    }
+    let profile = env
+        .get("OMP_PROFILE")
+        .cloned()
+        .or_else(|| std::env::var("OMP_PROFILE").ok());
+    let agent_dir = env
+        .get("PI_CODING_AGENT_DIR")
+        .cloned()
+        .or_else(|| std::env::var("PI_CODING_AGENT_DIR").ok());
+    let key = (binary.to_path_buf(), profile, agent_dir);
+    type Cache = HashMap<(PathBuf, Option<String>, Option<String>), Option<PathBuf>>;
+    static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some(cached) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return cached.clone();
+    }
+    use crate::util::run::{Keep, Run};
+    let mut run = Run::gui(binary)
+        .args(["config", "path"])
+        .stdout(Keep::Head(4 * 1024))
+        .stderr(Keep::Nothing)
+        .deadline(Duration::from_secs(5))
+        .supervised();
+    run.command_mut().envs(env);
+    let resolved = run
+        .run_blocking()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+        .filter(|path| !path.is_empty())
+        .map(|path| PathBuf::from(path).join("extensions"));
+    cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, resolved.clone());
+    resolved
+}
+
+fn pi_user_extensions_dir(env: &HashMap<String, String>) -> Option<PathBuf> {
+    let base = env
+        .get("PI_CODING_AGENT_DIR")
+        .map(std::ffi::OsString::from)
+        .or_else(|| std::env::var_os("PI_CODING_AGENT_DIR"))
+        .filter(|value| !value.is_empty())
+        .and_then(|value| {
+            let path = PathBuf::from(value);
+            if let Ok(suffix) = path.strip_prefix("~") {
+                crate::util::env::home().map(|home| home.join(suffix))
+            } else {
+                path.is_absolute().then_some(path)
+            }
+        })
+        .or_else(|| crate::util::env::home().map(|home| home.join(".pi/agent")))?;
+    let dir = base.join("extensions");
+    dir.is_dir().then_some(dir)
 }
 
 pub(super) fn configure(command: &mut Command, request: &Request, operation: Operation) {
@@ -38,6 +119,23 @@ pub(super) fn configure(command: &mut Command, request: &Request, operation: Ope
         } else {
             "--no-context-files"
         });
+        // Keep plugin-registered models loadable while excluding workspace extensions.
+        let extensions = if request.kind == Kind::Omp {
+            omp_user_extensions_dir(&request.binary, &request.turn.environment)
+        } else {
+            pi_user_extensions_dir(&request.turn.environment)
+        };
+        if let Some(dir) = extensions {
+            command.arg("-e").arg(dir);
+        }
+    } else if request.kind == Kind::Omp
+        && matches!(operation, Operation::Models | Operation::Commands)
+    {
+        if let Some(dir) = omp_user_extensions_dir(&request.binary, &request.turn.environment) {
+            command.arg("--no-extensions").arg("-e").arg(dir);
+        } else if operation == Operation::Commands {
+            command.arg("--no-extensions");
+        }
     } else if access::planning(&request.settings) {
         command.args([
             "--tools",
@@ -112,6 +210,23 @@ impl Protocol {
         self.pi_send("native-abort", json!({"type":"abort"}), stdin)
     }
     pub(super) fn pi_tick(&mut self, stdin: &mut impl Write) -> Result<Vec<Event>, String> {
+        if self.operation == Operation::Models
+            && self.request.kind == Kind::Omp
+            && self
+                .pi
+                .waiting_ready
+                .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            self.pi.waiting_ready = None;
+            if !self.pi.negotiating_v2 && !self.pi.pending.values().any(|id| *id == "native-models")
+            {
+                self.pi_send(
+                    "native-models",
+                    json!({"type":"get_available_models"}),
+                    stdin,
+                )?;
+            }
+        }
         if self.operation == Operation::Models && self.request.kind == Kind::Pi {
             if self
                 .pi
@@ -136,6 +251,23 @@ impl Protocol {
                     stdin,
                 )?;
             }
+        }
+        if self.request.kind == Kind::Pi
+            && !self.pi.finishing
+            && !self.pi.retrying
+            && !self.pi.compacting
+            && self
+                .pi
+                .awaiting_settle
+                .is_some_and(|at| Instant::now() >= at)
+            && !self
+                .pi
+                .pending
+                .values()
+                .any(|id| *id == "native-idle-check")
+        {
+            self.pi.awaiting_settle = None;
+            self.pi_send("native-idle-check", json!({"type":"get_state"}), stdin)?;
         }
         let expired: Vec<_> = self
             .pi
@@ -187,6 +319,26 @@ impl Protocol {
                     Vec::new()
                 })
             }
+            "native-negotiate" => {
+                self.pi.negotiating_v2 = false;
+                self.pi.v2_negotiated = true;
+                if self.operation == Operation::Models
+                    && !self.pi.pending.values().any(|id| *id == "native-models")
+                {
+                    self.pi_send(
+                        "native-models",
+                        json!({"type":"get_available_models"}),
+                        stdin,
+                    )?;
+                }
+                Ok(Vec::new())
+            }
+            "native-idle-check" => {
+                if !self.pi.finishing {
+                    self.pi_settle(stdin)?;
+                }
+                Ok(Vec::new())
+            }
             // Stats improve the context meter, but cannot fail a completed turn.
             "native-stats" | "native-abort" => self.pi_finish(),
             _ => Err(format!("{}: {error}", self.request.kind.label())),
@@ -194,8 +346,14 @@ impl Protocol {
     }
     pub(super) fn pi_start(&mut self, stdin: &mut impl Write) -> Result<(), String> {
         let generation = self.pi.generation + 1;
+        let v2_negotiated = self.pi.v2_negotiated;
+        let background_runs = std::mem::take(&mut self.pi.background_runs);
+        let agent_running = self.pi.agent_running;
         self.pi = State {
             generation,
+            v2_negotiated,
+            background_runs,
+            agent_running,
             ..State::default()
         };
         if self.operation == Operation::Commands {
@@ -205,11 +363,18 @@ impl Protocol {
         } else if self.operation == Operation::Models {
             self.pi.catalog_started = Some(Instant::now());
             self.pi.catalog_changed = self.pi.catalog_started;
-            self.pi_send(
-                "native-models",
-                json!({"type":"get_available_models"}),
-                stdin,
-            )
+            if self.request.kind == Kind::Omp && !self.pi.v2_negotiated {
+                // Wait for omp's `ready` frame so RPC protocol v2 can be
+                // negotiated before requesting a catalog that may exceed 1 MiB.
+                self.pi.waiting_ready = Some(Instant::now() + Duration::from_secs(15));
+                Ok(())
+            } else {
+                self.pi_send(
+                    "native-models",
+                    json!({"type":"get_available_models"}),
+                    stdin,
+                )
+            }
         } else {
             self.pi_send("native-state", json!({"type":"get_state"}), stdin)
         }
@@ -225,10 +390,19 @@ impl Protocol {
         if self.operation == Operation::Compact {
             return self.pi_send("native-compact", json!({"type":"compact"}), stdin);
         }
-        self.pi_send(
-            "native-prompt", json!({"type":"prompt","message":self.request.prompt,"images":self.request.pi_images()?}),
-            stdin,
-        )
+        if let Some(command) = self
+            .request
+            .kind
+            .unsupported_slash_command(&self.request.prompt)
+        {
+            return Err(format!("/{command} is not supported in Pi RPC mode."));
+        }
+        let mut payload = json!({"type":"prompt","message":self.request.prompt,"images":self.request.pi_images()?});
+        if self.request.kind == Kind::Pi && self.pi.was_streaming {
+            self.pi.was_streaming = false;
+            payload["streamingBehavior"] = "followUp".into();
+        }
+        self.pi_send("native-prompt", payload, stdin)
     }
     fn pi_fast(&mut self, stdin: &mut impl Write) -> Result<(), String> {
         if self.request.kind == Kind::Omp {
@@ -259,19 +433,131 @@ impl Protocol {
             self.pi_fast(stdin)
         }
     }
+    pub(super) fn pi_has_background_work(&self) -> bool {
+        self.request.kind.is_pi() && (!self.pi.background_runs.is_empty() || self.pi.agent_running)
+    }
+    /// Observe frames emitted by a parked Pi/omp process while background
+    /// subagents are running so `background_runs` and `agent_running` stay
+    /// accurate and the process can settle once all runs and triggered turns end.
+    pub(super) fn pi_observe_background(&mut self, v: &Value) {
+        match v["type"].as_str().unwrap_or("") {
+            "agent_start" => self.pi.agent_running = true,
+            "agent_settled" => self.pi.agent_running = false,
+            "agent_end"
+                if v["willRetry"] != true
+                    && v["isTerminal"] != false
+                    && (self.request.kind == Kind::Omp || v["isTerminal"] == true) =>
+            {
+                self.pi.agent_running = false;
+            }
+            "message_start" => {
+                for run_id in pi_finished_run_ids(&v["message"]) {
+                    self.pi.background_runs.remove(&run_id);
+                }
+            }
+            "tool_execution_end"
+                if v["isError"] != true
+                    && v["isCancelled"] != true
+                    && v["isCanceled"] != true
+                    && v["toolName"].as_str().is_some_and(is_subagent_tool) =>
+            {
+                if let Some(run_id) = pi_background_run_id(&v["result"]) {
+                    self.pi.background_runs.insert(run_id);
+                }
+            }
+            _ => {}
+        }
+    }
     fn pi_settle(&mut self, stdin: &mut impl Write) -> Result<(), String> {
         self.pi.finishing = true;
+        self.pi.agent_running = false;
         // A provider may finish before its prompt acknowledgement arrives.
         self.pi.deadlines.remove("native-prompt");
         self.pi_send("native-stats", json!({"type":"get_session_stats"}), stdin)
     }
+    fn pi_push_chunk(&mut self, v: &Value) -> Option<Value> {
+        const MAX_CHUNKS: usize = 4096;
+        const MAX_BYTES: usize = 32 * 1024 * 1024;
+        let id = v["chunkId"].as_str()?;
+        let index = v["index"].as_u64().and_then(|n| usize::try_from(n).ok())?;
+        let count = v["count"].as_u64().and_then(|n| usize::try_from(n).ok())?;
+        let data = v["data"].as_str()?;
+        if count == 0 || count > MAX_CHUNKS || index >= count {
+            self.pi.chunks = None;
+            return None;
+        }
+        if index == 0 {
+            self.pi.chunks = Some(ChunkRun {
+                id: id.into(),
+                count,
+                total_bytes: 0,
+                parts: Vec::with_capacity(count.min(64)),
+            });
+        }
+        let decoded = match base64::engine::general_purpose::STANDARD.decode(data) {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                self.pi.chunks = None;
+                return None;
+            }
+        };
+        let run = self.pi.chunks.as_mut()?;
+        if run.id != id || run.count != count || run.parts.len() != index {
+            self.pi.chunks = None;
+            return None;
+        }
+        run.total_bytes = run.total_bytes.saturating_add(decoded.len());
+        if run.total_bytes > MAX_BYTES {
+            self.pi.chunks = None;
+            return None;
+        }
+        run.parts.push(decoded);
+        if run.parts.len() < run.count {
+            return None;
+        }
+        let run = self.pi.chunks.take()?;
+        let mut combined = Vec::with_capacity(run.total_bytes);
+        for part in run.parts {
+            combined.extend_from_slice(&part);
+        }
+        serde_json::from_slice(&combined).ok()
+    }
     pub(super) fn pi_frame(
         &mut self,
-        v: Value,
+        mut v: Value,
         stdin: &mut impl Write,
     ) -> Result<Vec<Event>, String> {
         let mut events = Vec::new();
+        if v["type"] == "rpc_chunk" {
+            let Some(assembled) = self.pi_push_chunk(&v) else {
+                return Ok(events);
+            };
+            v = assembled;
+        }
         let kind = v["type"].as_str().unwrap_or("");
+        if kind == "ready" && self.request.kind == Kind::Omp {
+            self.pi.waiting_ready = None;
+            let offers_v2 = v["supportedProtocolVersions"]
+                .as_array()
+                .is_some_and(|versions| versions.iter().any(|ver| ver.as_u64() == Some(2)));
+            if offers_v2 && !self.pi.negotiating_v2 && !self.pi.v2_negotiated {
+                self.pi.negotiating_v2 = true;
+                self.pi_send(
+                    "native-negotiate",
+                    json!({"type":"negotiate_protocol","protocolVersion":2}),
+                    stdin,
+                )?;
+            } else if self.operation == Operation::Models
+                && !self.pi.pending.values().any(|id| *id == "native-models")
+            {
+                self.pi_send(
+                    "native-models",
+                    json!({"type":"get_available_models"}),
+                    stdin,
+                )?;
+            }
+            return Ok(events);
+        }
         if kind == "response" {
             let wire = v["id"].as_str().unwrap_or("");
             if self.request.kind == Kind::Omp
@@ -300,6 +586,29 @@ impl Protocol {
                 );
             }
             match id {
+                "native-negotiate" => {
+                    self.pi.negotiating_v2 = false;
+                    self.pi.v2_negotiated = true;
+                    if self.operation == Operation::Models
+                        && !self.pi.pending.values().any(|id| *id == "native-models")
+                    {
+                        self.pi_send(
+                            "native-models",
+                            json!({"type":"get_available_models"}),
+                            stdin,
+                        )?;
+                    }
+                }
+                "native-idle-check" => {
+                    if self.pi.finishing {
+                        return Ok(events);
+                    }
+                    if v["data"]["isStreaming"] == true {
+                        self.pi.awaiting_settle = Some(Instant::now() + Duration::from_millis(500));
+                    } else if !self.pi.retrying && !self.pi.compacting {
+                        self.pi_settle(stdin)?;
+                    }
+                }
                 "native-models" => {
                     if self.request.kind == Kind::Omp {
                         self.catalog_result = Some(v["data"].clone());
@@ -359,6 +668,7 @@ impl Protocol {
                     self.done = true;
                 }
                 "native-state" => {
+                    self.pi.was_streaming = v["data"]["isStreaming"] == true;
                     if self.operation != Operation::Compact && !self.request.turn.text_only {
                         self.pi_send(
                             "native-commands", json!({"type":if self.request.kind == Kind::Omp {"get_available_commands"} else {"get_commands"}}), stdin,
@@ -431,15 +741,26 @@ impl Protocol {
             return Ok(events);
         }
         match kind {
-            "message_start" | "message_end"
-                if self.request.kind == Kind::Omp && v["message"]["role"] == "custom" =>
-            {
-                if kind == "message_start" && v["message"]["display"] == true {
-                    let message = &v["message"];
-                    let custom_type = message["customType"]
-                        .as_str()
-                        .filter(|value| !value.trim().is_empty())
-                        .unwrap_or("custom");
+            "message_start" | "message_end" if v["message"]["role"] == "custom" => {
+                let message = &v["message"];
+                if kind == "message_start" {
+                    for run_id in pi_finished_run_ids(message) {
+                        self.pi.background_runs.remove(&run_id);
+                    }
+                }
+                let custom_type = message["customType"]
+                    .as_str()
+                    .filter(|value| !value.trim().is_empty())
+                    .unwrap_or("custom");
+                // Pi/omp custom messages with `display: false` stay hidden unless
+                // they are explicit subagent completion notices (internal prompts
+                // like `subagent-delegation` must never leak into the transcript).
+                let visible = message["display"] == true
+                    || matches!(
+                        custom_type,
+                        "subagent-notify" | "subagent-incremental-child-notify"
+                    );
+                if kind == "message_start" && visible {
                     let mut text = custom_message_text(&message["content"]);
                     let mut severity = None;
                     if custom_type == "advisor" {
@@ -584,11 +905,18 @@ impl Protocol {
                 }
                 if kind == "tool_execution_end" {
                     self.pi.args.remove(id);
-                    tool.state = if v["isCancelled"] == true || v["isCanceled"] == true {
+                    let cancelled = v["isCancelled"] == true || v["isCanceled"] == true;
+                    let errored = v["isError"] == true;
+                    tool.state = if cancelled {
                         ToolState::Cancelled
-                    } else if v["isError"] == true {
+                    } else if errored {
                         ToolState::Failed
                     } else {
+                        if is_subagent_tool(&tool.name) {
+                            if let Some(run_id) = pi_background_run_id(&v["result"]) {
+                                self.pi.background_runs.insert(run_id);
+                            }
+                        }
                         ToolState::Completed
                     };
                 }
@@ -597,7 +925,7 @@ impl Protocol {
             "extension_ui_request" => {
                 let id = v["id"].to_string();
                 let method = v["method"].as_str().unwrap_or("");
-                if self.request.kind == Kind::Omp && method == "cancel" {
+                if method == "cancel" {
                     if self.questions.contains_key(&id) {
                         self.respond(
                             Control {
@@ -652,14 +980,20 @@ impl Protocol {
                     events.push(Event::Status(text.into()));
                 }
             }
+            "agent_start" => {
+                self.pi.agent_running = true;
+                self.pi.awaiting_settle = None;
+            }
             "auto_retry_start" => {
                 self.pi.retrying = true;
+                self.pi.awaiting_settle = None;
                 self.pi.error = None;
                 events.push(Event::Status("Retrying…".into()));
             }
             "auto_retry_end" => self.pi.retrying = false,
             "compaction_start" => {
                 self.pi.compacting = true;
+                self.pi.awaiting_settle = None;
                 self.compaction(None, ToolState::Running, &mut events);
             }
             "compaction_end" => {
@@ -673,15 +1007,29 @@ impl Protocol {
                 };
                 self.compaction(None, state, &mut events);
             }
-            "agent_end" if v["willRetry"] == true => self.pi.error = None,
-            "agent_settled" if !self.pi.finishing => self.pi_settle(stdin)?,
+            "agent_end" if v["willRetry"] == true => {
+                self.pi.error = None;
+                self.pi.awaiting_settle = None;
+            }
+            "agent_settled" if !self.pi.finishing => {
+                self.pi.agent_running = false;
+                self.pi.awaiting_settle = None;
+                self.pi_settle(stdin)?;
+            }
             "agent_end"
                 if !self.pi.finishing
                     && !self.pi.retrying
                     && !self.pi.compacting
                     && v["isTerminal"] != false =>
             {
-                self.pi_settle(stdin)?;
+                if self.request.kind == Kind::Pi && v["isTerminal"] != true {
+                    // Pi keeps `isStreaming = true` between `agent_end` and
+                    // `agent_settled`; wait for `agent_settled` (with a
+                    // `get_state` idle fallback for older Pi CLIs).
+                    self.pi.awaiting_settle = Some(Instant::now() + Duration::from_millis(200));
+                } else {
+                    self.pi_settle(stdin)?;
+                }
             }
             "prompt_result"
                 if self.request.kind == Kind::Omp
@@ -753,6 +1101,40 @@ impl Protocol {
 fn is_thinking_level(level: &str) -> bool {
     level == "off" || Effort::parse(level).is_some_and(|effort| effort != Effort::None)
 }
+fn is_subagent_tool(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "agent" | "task" | "subagent"
+    )
+}
+/// The run a `pi-subagents` tool call left running in the background.
+/// Management calls (`mode: "management"`) do not launch a background run.
+fn pi_background_run_id(result: &Value) -> Option<String> {
+    let details = result.get("details")?.as_object()?;
+    if details.get("mode").and_then(Value::as_str) == Some("management") {
+        return None;
+    }
+    details
+        .get("asyncId")
+        .and_then(Value::as_str)
+        .filter(|id| !id.trim().is_empty())
+        .map(str::to_owned)
+}
+/// Runs a `pi-subagents` completion notice reports as finished.
+fn pi_finished_run_ids(message: &Value) -> Vec<String> {
+    if message["role"] != "custom" || message["customType"] != "subagent-notify" {
+        return Vec::new();
+    }
+    message["details"]["runs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|run| [run["runId"].as_str(), run["workflowRunId"].as_str()])
+        .flatten()
+        .filter(|id| !id.trim().is_empty())
+        .map(str::to_owned)
+        .collect()
+}
 fn custom_message_text(content: &Value) -> String {
     if let Some(text) = content.as_str() {
         return text.into();
@@ -806,6 +1188,13 @@ mod tests {
             );
             p.frame(json!({"type":"auto_retry_end"}), &mut out).unwrap();
             p.frame(json!({"type":"agent_end"}), &mut out).unwrap();
+            if kind == Kind::Pi {
+                assert!(
+                    !String::from_utf8_lossy(&out).contains("get_session_stats"),
+                    "Pi must wait for agent_settled after agent_end without isTerminal:true"
+                );
+                p.frame(json!({"type":"agent_settled"}), &mut out).unwrap();
+            }
             assert!(String::from_utf8_lossy(&out).contains("get_session_stats"));
             assert!(!p.done);
             let events = p.frame(json!({"type":"response","id":"native-stats","success":true,"data":{"contextUsage":{"tokens":50,"contextWindow":200000}}}),&mut out).unwrap();
@@ -963,5 +1352,284 @@ mod tests {
             errored.pi.args.is_empty(),
             "pi_finish should clear args even on error"
         );
+    }
+
+    #[test]
+    fn pi_waits_while_streaming_after_agent_end_and_falls_back_when_idle() {
+        let mut p = protocol(Kind::Pi);
+        let mut out = Vec::new();
+        p.pi_start(&mut out).unwrap();
+        p.frame(
+            json!({"type":"response","id":"native-state","success":true,"data":{"sessionId":"s1","isStreaming":true}}),
+            &mut out,
+        )
+        .unwrap();
+        let sent = String::from_utf8_lossy(&out).into_owned();
+        assert!(
+            sent.contains(r#""streamingBehavior":"followUp""#),
+            "warm prompt while Pi is still streaming should pass streamingBehavior: {sent}"
+        );
+        out.clear();
+        p.frame(json!({"type":"agent_end"}), &mut out).unwrap();
+        assert!(out.is_empty(), "agent_end alone must not settle Pi early");
+        p.pi.awaiting_settle = Some(Instant::now() - Duration::from_millis(1));
+        p.pi_tick(&mut out).unwrap();
+        assert!(
+            String::from_utf8_lossy(&out).contains("native-idle-check"),
+            "expired settle grace should poll get_state for legacy Pi"
+        );
+        out.clear();
+        p.frame(
+            json!({"type":"response","id":"native-idle-check","success":true,"data":{"isStreaming":true}}),
+            &mut out,
+        )
+        .unwrap();
+        assert!(
+            out.is_empty(),
+            "must keep waiting while get_state reports isStreaming:true"
+        );
+        p.pi.awaiting_settle = Some(Instant::now() - Duration::from_millis(1));
+        p.pi_tick(&mut out).unwrap();
+        out.clear();
+        p.frame(
+            json!({"type":"response","id":"native-idle-check","success":true,"data":{"isStreaming":false}}),
+            &mut out,
+        )
+        .unwrap();
+        assert!(
+            String::from_utf8_lossy(&out).contains("get_session_stats"),
+            "legacy Pi that reports isStreaming:false settles cleanly"
+        );
+    }
+
+    #[test]
+    fn pi_renders_extension_custom_messages_and_subagent_notices_without_leaking_internal_prompts()
+    {
+        let mut p = protocol(Kind::Pi);
+        let mut out = Vec::new();
+        // Visible custom message on Pi renders as Interjection.
+        let events = p
+            .frame(
+                json!({"type":"message_start","message":{"role":"custom","customType":"my-ext","display":true,"content":"Hello from extension"}}),
+                &mut out,
+            )
+            .unwrap();
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Event::Interjection { text, custom_type, .. }
+                if text == "Hello from extension" && custom_type == "my-ext"
+        )));
+        // Allowlisted subagent notice renders even with display: false.
+        let events = p
+            .frame(
+                json!({"type":"message_start","message":{"role":"custom","customType":"subagent-notify","display":false,"content":"Subagent finished"}}),
+                &mut out,
+            )
+            .unwrap();
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Event::Interjection { text, custom_type, .. }
+                if text == "Subagent finished" && custom_type == "subagent-notify"
+        )));
+        // Internal non-allowlisted custom prompt with display: false stays hidden.
+        let events = p
+            .frame(
+                json!({"type":"message_start","message":{"role":"custom","customType":"subagent-delegation","display":false,"content":"Internal prompt"}}),
+                &mut out,
+            )
+            .unwrap();
+        assert!(events.is_empty());
+    }
+
+    #[test]
+    fn pi_handles_extension_dialog_cancel() {
+        let mut p = protocol(Kind::Pi);
+        let mut out = Vec::new();
+        let asked = p
+            .frame(
+                json!({"type":"extension_ui_request","id":"dlg-1","method":"select","title":"Pick","options":["A","B"]}),
+                &mut out,
+            )
+            .unwrap();
+        assert!(matches!(asked.as_slice(), [Event::Question(_)]));
+        let cancelled = p
+            .frame(
+                json!({"type":"extension_ui_request","id":"dlg-1","method":"cancel"}),
+                &mut out,
+            )
+            .unwrap();
+        assert_eq!(cancelled, vec![Event::QuestionResolved("\"dlg-1\"".into())]);
+    }
+
+    #[test]
+    fn omp_negotiates_rpc_v2_and_reassembles_chunked_model_catalogs() {
+        let mut p = protocol(Kind::Omp);
+        p.operation = Operation::Models;
+        let mut out = Vec::new();
+        p.pi_start(&mut out).unwrap();
+        assert!(
+            out.is_empty(),
+            "omp catalog probe should wait for ready before requesting models"
+        );
+        p.frame(
+            json!({"type":"ready","supportedProtocolVersions":[1,2]}),
+            &mut out,
+        )
+        .unwrap();
+        assert!(String::from_utf8_lossy(&out).contains("negotiate_protocol"));
+        out.clear();
+        p.frame(
+            json!({"type":"response","id":"native-negotiate","success":true,"data":{"protocolVersion":2}}),
+            &mut out,
+        )
+        .unwrap();
+        assert!(String::from_utf8_lossy(&out).contains("get_available_models"));
+        // Corrupt base64 chunk is discarded safely without poisoning the next response.
+        assert!(p
+            .frame(
+                json!({"type":"rpc_chunk","chunkId":"bad","index":0,"count":1,"data":"!!!not-base64!!!"}),
+                &mut out,
+            )
+            .unwrap()
+            .is_empty());
+        assert!(p.pi.chunks.is_none());
+        // Valid 2-part chunked catalog response reassembles cleanly.
+        let payload = json!({
+            "type": "response",
+            "id": "native-models",
+            "success": true,
+            "data": {"models": [{"provider": "openai", "id": "big-model", "name": "Big Model"}]}
+        })
+        .to_string();
+        let split = payload.len() / 2;
+        let part0 = base64::engine::general_purpose::STANDARD.encode(&payload.as_bytes()[..split]);
+        let part1 = base64::engine::general_purpose::STANDARD.encode(&payload.as_bytes()[split..]);
+        p.frame(
+            json!({"type":"rpc_chunk","chunkId":"cat-1","index":0,"count":2,"data":part0}),
+            &mut out,
+        )
+        .unwrap();
+        assert!(!p.done);
+        p.frame(
+            json!({"type":"rpc_chunk","chunkId":"cat-1","index":1,"count":2,"data":part1}),
+            &mut out,
+        )
+        .unwrap();
+        assert!(p.done);
+        assert_eq!(p.catalog_result.unwrap()["models"][0]["id"], "big-model");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn omp_isolated_jobs_keep_user_extensions_via_config_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("omp");
+        let agent_dir = dir.path().join("agent-home");
+        std::fs::write(
+            &binary,
+            format!(
+                "#!/bin/sh\nif [ \"$1 $2\" = \"config path\" ]; then echo '{}'; fi\n",
+                agent_dir.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut request = protocol(Kind::Omp).request;
+        request.binary = binary;
+        request.turn.text_only = true;
+        let mut cmd = Command::new(&request.binary);
+        configure(&mut cmd, &request, Operation::Turn);
+        let args: Vec<_> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let expected_ext = agent_dir.join("extensions").to_string_lossy().into_owned();
+        assert!(args.contains(&"--no-extensions".into()), "{args:?}");
+        assert!(
+            args.windows(2)
+                .any(|w| w[0] == "-e" && w[1] == expected_ext),
+            "expected -e {expected_ext} in {args:?}"
+        );
+        // Commands discovery in workspace also isolates workspace extensions while keeping user extensions.
+        request.turn.text_only = false;
+        let mut cmd = Command::new(&request.binary);
+        configure(&mut cmd, &request, Operation::Commands);
+        let args: Vec<_> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(args.contains(&"--no-extensions".into()), "{args:?}");
+        assert!(
+            args.windows(2)
+                .any(|w| w[0] == "-e" && w[1] == expected_ext),
+            "{args:?}"
+        );
+    }
+
+    #[test]
+    fn pi_tracks_background_subagent_runs_and_clears_them_on_notify() {
+        let mut p = protocol(Kind::Pi);
+        let mut out = Vec::new();
+        assert!(!p.pi_has_background_work());
+        // Management calls do not start background runs.
+        p.frame(
+            json!({"type":"tool_execution_start","toolCallId":"m1","toolName":"subagent","args":{"action":"status"}}),
+            &mut out,
+        )
+        .unwrap();
+        p.frame(
+            json!({"type":"tool_execution_end","toolCallId":"m1","toolName":"subagent","isError":false,"result":{"details":{"mode":"management","asyncId":"mgmt-1"}}}),
+            &mut out,
+        )
+        .unwrap();
+        assert!(!p.pi_has_background_work());
+        // Async subagent launch records asyncId.
+        p.frame(
+            json!({"type":"tool_execution_start","toolCallId":"s1","toolName":"subagent","args":{"async":true}}),
+            &mut out,
+        )
+        .unwrap();
+        p.frame(
+            json!({"type":"tool_execution_end","toolCallId":"s1","toolName":"subagent","isError":false,"result":{"details":{"asyncId":"run-42"}}}),
+            &mut out,
+        )
+        .unwrap();
+        assert!(p.pi_has_background_work());
+        // Warm next turn preserves pending background run tracking.
+        p.pi_start(&mut out).unwrap();
+        assert!(p.pi_has_background_work());
+        // subagent-notify clears the completed runId.
+        p.frame(
+            json!({"type":"message_start","message":{"role":"custom","customType":"subagent-notify","display":false,"content":"done","details":{"runs":[{"runId":"run-42"}]}}}),
+            &mut out,
+        )
+        .unwrap();
+        assert!(!p.pi_has_background_work());
+    }
+
+    #[test]
+    fn pi_prompt_rejects_unsupported_slash_commands_without_sending_to_llm() {
+        let mut p = protocol(Kind::Pi);
+        p.request.prompt = "/reload".into();
+        let mut out = Vec::new();
+        let err = p
+            .pi_prompt(&mut out)
+            .expect_err("/reload must not be sent as a literal LLM prompt");
+        assert!(err.contains("/reload"), "{err}");
+        assert!(
+            out.is_empty(),
+            "must write nothing to Pi stdin on rejection"
+        );
+
+        // Native Pi /skill:... invocations and file paths still go through cleanly.
+        p.request.prompt = "/skill:review check this".into();
+        p.pi_prompt(&mut out).unwrap();
+        assert!(String::from_utf8_lossy(&out).contains("/skill:review check this"));
+
+        out.clear();
+        p.request.prompt = "/tmp/file.rs explain".into();
+        p.pi_prompt(&mut out).unwrap();
+        assert!(String::from_utf8_lossy(&out).contains("/tmp/file.rs explain"));
     }
 }

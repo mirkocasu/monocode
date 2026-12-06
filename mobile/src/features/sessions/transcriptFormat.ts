@@ -59,6 +59,7 @@ type Metrics = {
   cacheReadTokens?: number;
   cacheWriteTokens?: number;
   cacheHitPercent?: number;
+  apiDurationMs?: number;
 };
 
 /** As the desktop's TurnMetricsBadge: whether there is anything to show. */
@@ -83,9 +84,13 @@ export function turnMetricsSheet(
   metrics: Metrics,
   elapsedMs: number | null,
 ): { highlights: MetricStat[]; tokens: MetricStat[] } {
+  const rateMs =
+    metrics.apiDurationMs != null && metrics.apiDurationMs > 0
+      ? metrics.apiDurationMs
+      : elapsedMs;
   const outputRate =
-    metrics.outputTokens != null && elapsedMs != null && elapsedMs > 0
-      ? metrics.outputTokens / (elapsedMs / 1000)
+    metrics.outputTokens != null && rateMs != null && rateMs > 0
+      ? metrics.outputTokens / (rateMs / 1000)
       : undefined;
   const elapsed = formatElapsed(elapsedMs);
   const highlights: MetricStat[] = [];

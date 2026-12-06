@@ -258,6 +258,7 @@ const PI: Facts = Facts {
     skills_dir: Some(".pi/skills"),
     update_feed: Some(UpdateFeed::Npm("@earendil-works/pi-coding-agent")),
     update_args: Some(&["update", "--self"]),
+    access_modes: false,
     visual_tools: VisualTools::Missing,
     cli_aliases: &["pi-coding-agent"],
     ..BASE
@@ -274,6 +275,7 @@ const OMP: Facts = Facts {
     triage_models: PI.triage_models,
     skills_dir: Some(".omp/skills"),
     own_slash_commands: true,
+    access_modes: false,
     visual_tools: VisualTools::Missing,
     ..BASE
 };
@@ -392,6 +394,39 @@ impl Kind {
             .into_iter()
             .find(|kind| kind.id() == name || kind.facts().cli_aliases.contains(&name))
     }
+    /// Approval modes this provider honors, in picker order. Read-only sits
+    /// outside them. Pi, omp and fx have no approval levels.
+    pub fn access_modes(self) -> &'static [crate::agent::AccessMode] {
+        use crate::agent::AccessMode::*;
+        const WITH_AUTO: &[crate::agent::AccessMode] =
+            &[Supervised, AutoAcceptEdits, Auto, FullAccess];
+        const WITHOUT_AUTO: &[crate::agent::AccessMode] =
+            &[Supervised, AutoAcceptEdits, FullAccess];
+        match self {
+            Self::Claude | Self::Codex | Self::Devin | Self::Grok => WITH_AUTO,
+            Self::Cursor | Self::OpenCode | Self::Antigravity | Self::Hermes => WITHOUT_AUTO,
+            Self::Pi | Self::Omp | Self::Fx | Self::Unknown => &[],
+        }
+    }
+    /// The access mode a turn runs with. Saved choices stay untouched; when
+    /// this provider does not offer `access`, step down to the closest offered
+    /// mode before it (Full access -> Auto -> Auto-accept edits -> Supervised).
+    /// Read-only always applies.
+    pub fn supported_access(self, access: crate::agent::AccessMode) -> crate::agent::AccessMode {
+        use crate::agent::AccessMode::*;
+        if access == ReadOnly {
+            return ReadOnly;
+        }
+        const ORDER: &[crate::agent::AccessMode] = &[Supervised, AutoAcceptEdits, Auto, FullAccess];
+        let offered = self.access_modes();
+        ORDER
+            .iter()
+            .rev()
+            .skip_while(|mode| **mode != access)
+            .find(|mode| offered.contains(mode))
+            .copied()
+            .unwrap_or(Supervised)
+    }
     /// The access mode's hint for this provider, which differs where the
     /// provider decides for itself what to confirm.
     pub fn access_hint(self, mode: crate::agent::AccessMode) -> &'static str {
@@ -420,6 +455,64 @@ impl Kind {
     }
     pub fn is_pi(self) -> bool {
         self.wire() == Wire::Pi
+    }
+    /// Leading `/command` token that this provider's RPC cannot execute directly.
+    /// For Pi, only `/skill:...` passes through raw `prompt` RPC (local skills
+    /// are expanded before reaching the transport); paths like `/tmp/file.rs`
+    /// contain `/` or `.` and return `None`.
+    pub fn unsupported_slash_command(self, text: &str) -> Option<&str> {
+        if self != Self::Pi {
+            return None;
+        }
+        let rest = text.trim_start().strip_prefix('/')?;
+        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let name = &rest[..end];
+        if name.is_empty()
+            || name.contains(['/', '.', '\\', '@'])
+            || !name.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+        {
+            return None;
+        }
+        if name.len() >= 6 && name[..6].eq_ignore_ascii_case("skill:") {
+            return None;
+        }
+        Some(name)
+    }
+    /// Built-in interactive TUI slash commands that have no RPC equivalent in
+    /// this provider (e.g. Pi's `/reload`, `/clear`, `/theme`, `/settings`).
+    pub fn is_tui_only_slash_command(self, name: &str) -> bool {
+        if self != Self::Pi {
+            return false;
+        }
+        const PI_TUI_COMMANDS: &[&str] = &[
+            "reload",
+            "clear",
+            "new",
+            "resume",
+            "export",
+            "copy",
+            "settings",
+            "theme",
+            "hotkeys",
+            "help",
+            "login",
+            "logout",
+            "quit",
+            "exit",
+            "session",
+            "tree",
+            "fork",
+            "clone",
+            "name",
+            "scoped-models",
+            "thinking",
+            "changelog",
+            "share",
+            "debug",
+        ];
+        PI_TUI_COMMANDS
+            .iter()
+            .any(|cmd| cmd.eq_ignore_ascii_case(name))
     }
     /// The "not found" copy. Only the binary's existence is checked, so the
     /// hint never mentions signing in.
@@ -493,7 +586,7 @@ mod tests {
             [Kind::Fx, Kind::Hermes, Kind::Antigravity]
         );
         assert_eq!(without(|f| f.attachments), [Kind::Fx]);
-        assert_eq!(without(|f| f.access_modes), [Kind::Fx]);
+        assert_eq!(without(|f| f.access_modes), [Kind::Pi, Kind::Omp, Kind::Fx]);
         let own: Vec<_> = Kind::ALL
             .into_iter()
             .filter(|kind| kind.facts().own_slash_commands)
@@ -577,5 +670,81 @@ mod tests {
             Kind::Codex.unavailable_hint(),
             "Codex CLI not found. Install it, or restart MonoCode if it is already installed."
         );
+    }
+
+    #[test]
+    fn access_modes_hide_auto_where_the_provider_does_not_support_it() {
+        use crate::agent::AccessMode::*;
+        for kind in [Kind::Claude, Kind::Codex, Kind::Devin, Kind::Grok] {
+            assert_eq!(
+                kind.access_modes(),
+                [Supervised, AutoAcceptEdits, Auto, FullAccess],
+                "{kind:?} should offer Auto"
+            );
+        }
+        for kind in [
+            Kind::Cursor,
+            Kind::OpenCode,
+            Kind::Antigravity,
+            Kind::Hermes,
+        ] {
+            assert_eq!(
+                kind.access_modes(),
+                [Supervised, AutoAcceptEdits, FullAccess],
+                "{kind:?} must hide Auto"
+            );
+        }
+        for kind in [Kind::Pi, Kind::Omp, Kind::Fx, Kind::Unknown] {
+            assert!(
+                kind.access_modes().is_empty(),
+                "{kind:?} has no approval modes"
+            );
+        }
+    }
+
+    #[test]
+    fn unsupported_access_steps_down_to_the_closest_offered_mode() {
+        use crate::agent::AccessMode::*;
+        for kind in [
+            Kind::Cursor,
+            Kind::OpenCode,
+            Kind::Antigravity,
+            Kind::Hermes,
+        ] {
+            assert_eq!(kind.supported_access(Auto), AutoAcceptEdits, "{kind:?}");
+            assert_eq!(kind.supported_access(FullAccess), FullAccess, "{kind:?}");
+            assert_eq!(kind.supported_access(ReadOnly), ReadOnly, "{kind:?}");
+        }
+        for kind in [Kind::Pi, Kind::Omp, Kind::Fx] {
+            assert_eq!(kind.supported_access(FullAccess), Supervised, "{kind:?}");
+            assert_eq!(kind.supported_access(Auto), Supervised, "{kind:?}");
+            assert_eq!(kind.supported_access(ReadOnly), ReadOnly, "{kind:?}");
+        }
+        for kind in [Kind::Claude, Kind::Codex, Kind::Devin, Kind::Grok] {
+            assert_eq!(kind.supported_access(Auto), Auto, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn pi_identifies_unsupported_and_tui_only_slash_commands_without_catching_paths_or_skills() {
+        assert_eq!(
+            Kind::Pi.unsupported_slash_command("/reload"),
+            Some("reload")
+        );
+        assert_eq!(
+            Kind::Pi.unsupported_slash_command("  /model opus"),
+            Some("model")
+        );
+        assert_eq!(Kind::Pi.unsupported_slash_command("/skill:review"), None);
+        assert_eq!(Kind::Pi.unsupported_slash_command("/SKILL:Review"), None);
+        assert_eq!(Kind::Pi.unsupported_slash_command("/tmp/foo.rs"), None);
+        assert_eq!(Kind::Pi.unsupported_slash_command("/etc/hosts"), None);
+        assert_eq!(Kind::Pi.unsupported_slash_command("hello /reload"), None);
+        assert_eq!(Kind::Omp.unsupported_slash_command("/reload"), None);
+        assert_eq!(Kind::Claude.unsupported_slash_command("/reload"), None);
+        assert!(Kind::Pi.is_tui_only_slash_command("reload"));
+        assert!(Kind::Pi.is_tui_only_slash_command("RELOAD"));
+        assert!(!Kind::Pi.is_tui_only_slash_command("my-custom-skill"));
+        assert!(!Kind::Omp.is_tui_only_slash_command("reload"));
     }
 }

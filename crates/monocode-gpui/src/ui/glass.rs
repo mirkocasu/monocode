@@ -1,5 +1,5 @@
 //! The frosted-glass quad every floating surface paints.
-use crate::theme::{content, floating_fill, is_light};
+use crate::theme::{content, floating_fill, is_light, pane_fill};
 use gpui::{Bounds, BoxShadow, Corners, Hsla, PaintQuad, Pixels, Window, px, rgba};
 
 /// The glass backdrop's blur, in points.
@@ -49,9 +49,22 @@ pub(crate) fn paint_glass(
 /// The corner radius of a popover card.
 pub(crate) const CARD_RADIUS: f32 = 12.;
 
-/// The default popover glass tint.
+/// Calibrated dark-mode glass scrim alpha so popovers (including the model
+/// selector) stay legible over bright desktops and content while preserving
+/// the 24 pt backdrop blur (`#864`).
+pub(crate) const DARK_GLASS_ALPHA: f32 = 0.78;
+
+/// The default popover glass tint. Light themes paint an opaque card in
+/// [`paint_glass`]; dark themes back the blur with a tinted dark surface
+/// instead of a nearly transparent white wash.
 pub(crate) fn glass_tint() -> Hsla {
-    content(0.02)
+    if is_light() {
+        content(0.02)
+    } else {
+        let mut fill = pane_fill();
+        fill.a = DARK_GLASS_ALPHA;
+        fill
+    }
 }
 
 /// The popover's two-layer drop shadow.
@@ -79,4 +92,98 @@ pub(crate) fn paint_card(bounds: Bounds<Pixels>, window: &mut Window) {
             .border_widths(px(1.))
             .border_color(content(0.1)),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::{ThemeInput, ThemeMode, configure_project};
+
+    fn configure_mode(theme: ThemeMode) {
+        configure_project(
+            &ThemeInput {
+                theme,
+                workspace_theme: "monocode",
+                accent_color: None,
+                hue: 0,
+                saturation: 0,
+                dark_lightness: 8,
+                sidebar_opacity: 85,
+                body_glass: true,
+                diff_palette: crate::theme::DiffPalette::Default,
+            },
+            None,
+            false,
+            false,
+        );
+    }
+
+    fn srgb_to_linear(channel: f32) -> f32 {
+        if channel <= 0.04045 {
+            channel / 12.92
+        } else {
+            ((channel + 0.055) / 1.055).powf(2.4)
+        }
+    }
+
+    fn relative_luminance(r: f32, g: f32, b: f32) -> f32 {
+        0.2126 * srgb_to_linear(r) + 0.7152 * srgb_to_linear(g) + 0.0722 * srgb_to_linear(b)
+    }
+
+    fn composite_over(fg: gpui::Rgba, bg: (f32, f32, f32)) -> (f32, f32, f32) {
+        let a = fg.a;
+        (
+            fg.r * a + bg.0 * (1. - a),
+            fg.g * a + bg.1 * (1. - a),
+            fg.b * a + bg.2 * (1. - a),
+        )
+    }
+
+    fn contrast_ratio(a: (f32, f32, f32), b: (f32, f32, f32)) -> f32 {
+        let la = relative_luminance(a.0, a.1, a.2);
+        let lb = relative_luminance(b.0, b.1, b.2);
+        let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[test]
+    fn dark_glass_tint_provides_readable_scrim_over_bright_backdrops() {
+        configure_mode(ThemeMode::Dark);
+        let tint = glass_tint();
+        let pane = pane_fill();
+        assert!(!is_light());
+        assert_eq!(tint.a, DARK_GLASS_ALPHA);
+        assert!(
+            tint.a >= 0.70 && tint.a < 1.0,
+            "calibrated translucent scrim"
+        );
+        assert!(
+            (tint.l - pane.l).abs() < 1e-4 && tint.l < 0.35,
+            "scrim follows dark pane surface instead of light content ink"
+        );
+
+        // Even with Inset glass (0% window backing) over a pure white desktop,
+        // primary and muted dark-mode labels stay clearly legible.
+        let white_desktop = (1., 1., 1.);
+        let surface = composite_over(tint.to_rgb(), white_desktop);
+        let primary = composite_over(content(1.).to_rgb(), surface);
+        let muted = composite_over(content(0.6).to_rgb(), surface);
+        assert!(
+            contrast_ratio(primary, surface) >= 4.5,
+            "primary text contrast over white desktop must meet WCAG AA"
+        );
+        assert!(
+            contrast_ratio(muted, surface) >= 3.0,
+            "muted picker text contrast over white desktop must remain legible"
+        );
+    }
+
+    #[test]
+    fn light_mode_keeps_opaque_floating_card_and_light_tint() {
+        configure_mode(ThemeMode::Light);
+        assert!(is_light());
+        assert_eq!(glass_tint(), content(0.02));
+        assert_eq!(floating_fill().a, 1.);
+        configure_mode(ThemeMode::Dark);
+    }
 }

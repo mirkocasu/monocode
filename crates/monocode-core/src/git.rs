@@ -4,6 +4,10 @@ pub mod naming;
 mod remote;
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+const METADATA_DEADLINE: Duration = Duration::from_secs(5);
+const QUERY_DEADLINE: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct Branch {
@@ -38,6 +42,16 @@ pub(crate) fn git(cwd: &Path, args: &[&str]) -> Result<String, String> {
     let out = crate::util::git::git(cwd)
         .default_pathspecs()
         .args(args)
+        .checked()?;
+    String::from_utf8(out).map_err(|e| e.to_string())
+}
+
+fn git_read(cwd: &Path, args: &[&str], deadline: Duration) -> Result<String, String> {
+    refuse_remote(cwd)?;
+    let out = crate::util::git::git(cwd)
+        .default_pathspecs()
+        .args(args)
+        .deadline(deadline)
         .checked()?;
     String::from_utf8(out).map_err(|e| e.to_string())
 }
@@ -128,7 +142,7 @@ pub fn session_changes(cwd: &Path, paths: &[String]) -> Result<SessionChanges, S
     if paths.is_empty() {
         return Ok(changes);
     }
-    let Ok(root) = git(cwd, &["rev-parse", "--show-toplevel"]) else {
+    let Ok(root) = git_read(cwd, &["rev-parse", "--show-toplevel"], METADATA_DEADLINE) else {
         return Ok(changes);
     };
     let root = Path::new(root.trim());
@@ -161,7 +175,7 @@ pub fn session_changes(cwd: &Path, paths: &[String]) -> Result<SessionChanges, S
         "--",
     ];
     args.extend(inside.iter().map(String::as_str));
-    let Ok(out) = git(&root, &args) else {
+    let Ok(out) = git_read(&root, &args, QUERY_DEADLINE) else {
         return Ok(changes);
     };
     for entry in crate::scm::parse_status(&out).1 {
@@ -176,8 +190,13 @@ pub fn unpushed(cwd: &Path, commit: &str) -> Result<bool, String> {
     if commit.is_empty() || commit.starts_with('-') {
         return Ok(false);
     }
-    let on_branch = git(cwd, &["symbolic-ref", "-q", "HEAD"]).is_ok()
-        && git(cwd, &["merge-base", "--is-ancestor", commit, "HEAD"]).is_ok();
+    let on_branch = git_read(cwd, &["symbolic-ref", "-q", "HEAD"], METADATA_DEADLINE).is_ok()
+        && git_read(
+            cwd,
+            &["merge-base", "--is-ancestor", commit, "HEAD"],
+            METADATA_DEADLINE,
+        )
+        .is_ok();
     Ok(on_branch && crate::scm::pushed(cwd, commit) == Some(false))
 }
 /// One file of a commit, as `git show --numstat` counts it.
@@ -193,7 +212,7 @@ pub fn commit_files(cwd: &Path, commit: &str) -> Result<Vec<CommitFile>, String>
     if commit.is_empty() || commit.starts_with('-') {
         return Err("Not a commit".into());
     }
-    let out = git(
+    let out = git_read(
         cwd,
         &[
             "show",
@@ -205,6 +224,7 @@ pub fn commit_files(cwd: &Path, commit: &str) -> Result<Vec<CommitFile>, String>
             commit,
             "--",
         ],
+        QUERY_DEADLINE,
     )?;
     Ok(crate::scm::parse_tree_changes(&out)
         .into_iter()
@@ -220,7 +240,7 @@ pub fn snapshot(cwd: &Path) -> Result<Snapshot, String> {
         return remote::snapshot(cwd);
     }
     // A linked worktree keeps its own Git directory inside the shared one.
-    let dirs = git(
+    let dirs = git_read(
         cwd,
         &[
             "rev-parse",
@@ -229,20 +249,21 @@ pub fn snapshot(cwd: &Path) -> Result<Snapshot, String> {
             "--git-dir",
             "--git-common-dir",
         ],
+        METADATA_DEADLINE,
     )?;
     let mut dirs = dirs.lines().skip(1);
     let linked = dirs.next() != dirs.next();
-    let current = git(cwd, &["symbolic-ref", "--short", "HEAD"])
+    let current = git_read(cwd, &["symbolic-ref", "--short", "HEAD"], METADATA_DEADLINE)
         .ok()
         .map(|s| s.trim().to_owned());
     let detached = current.is_none();
     let current = current.or_else(|| {
-        git(cwd, &["rev-parse", "--short", "HEAD"])
+        git_read(cwd, &["rev-parse", "--short", "HEAD"], METADATA_DEADLINE)
             .ok()
             .map(|s| s.trim().to_owned())
     });
     let trees = worktrees(cwd)?;
-    let branches = git(
+    let branches = git_read(
         cwd,
         &[
             "for-each-ref",
@@ -251,6 +272,7 @@ pub fn snapshot(cwd: &Path) -> Result<Snapshot, String> {
             "refs/heads/",
             "refs/remotes/",
         ],
+        QUERY_DEADLINE,
     )?
     .lines()
     .filter_map(|line| {
@@ -284,7 +306,13 @@ pub fn worktrees(cwd: &Path) -> Result<Vec<Worktree>, String> {
     }
     let mut trees = Vec::new();
     let mut tree = Worktree::default();
-    for field in git(cwd, &["worktree", "list", "--porcelain", "-z"])?.split('\0') {
+    for field in git_read(
+        cwd,
+        &["worktree", "list", "--porcelain", "-z"],
+        QUERY_DEADLINE,
+    )?
+    .split('\0')
+    {
         if field.is_empty() {
             if !tree.path.is_empty() {
                 tree.main = trees.is_empty();
@@ -314,7 +342,12 @@ fn valid_branch(cwd: &Path, name: &str) -> Result<(), String> {
     if name.is_empty() || name.starts_with(['-', '@']) {
         return Err("Enter a valid branch name".into());
     }
-    git(cwd, &["check-ref-format", "--branch", name]).map(|_| ())
+    git_read(
+        cwd,
+        &["check-ref-format", "--branch", name],
+        METADATA_DEADLINE,
+    )
+    .map(|_| ())
 }
 pub fn checkout(cwd: &Path, branch: &Branch) -> Result<(), String> {
     if crate::files::remote::is_remote(cwd) {

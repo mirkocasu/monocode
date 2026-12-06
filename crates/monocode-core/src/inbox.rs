@@ -23,7 +23,7 @@ use adapter::{Adapter, ListRequest};
 use chrono::{Datelike, Local, TimeZone};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
 };
 
@@ -516,6 +516,26 @@ impl Seen {
         self.items.len() != before
     }
 }
+/// Items a provider returns per request before the inbox pages for more.
+pub const PAGE_SIZE: u32 = 100;
+/// Newest items fetched per repository and kind until the user asks for more.
+pub const DEFAULT_FETCH_LIMIT: u32 = 200;
+/// The most the "Load more" action will ask a provider for per request.
+pub const MAX_FETCH_LIMIT: u32 = 1000;
+
+fn default_fetch_limit() -> u32 {
+    DEFAULT_FETCH_LIMIT
+}
+
+/// A repository (or project) whose rows could not be fetched while the rest of
+/// its provider could.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PartialFailure {
+    pub repo: String,
+    pub kind: String,
+    pub error: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ViewState {
@@ -525,6 +545,10 @@ pub struct ViewState {
     pub hidden_linear_teams: Vec<String>,
     pub hidden_jira_projects: Vec<String>,
     pub list_width: f32,
+    /// How many of the newest items each repository and kind is asked for.
+    /// "Load more" raises it for the session; it is not saved.
+    #[serde(skip, default = "default_fetch_limit")]
+    pub fetch_limit: u32,
 }
 impl Default for ViewState {
     fn default() -> Self {
@@ -535,6 +559,7 @@ impl Default for ViewState {
             hidden_linear_teams: vec![],
             hidden_jira_projects: vec![],
             list_width: 280.,
+            fetch_limit: DEFAULT_FETCH_LIMIT,
         }
     }
 }
@@ -572,17 +597,27 @@ impl ViewState {
             .collect::<Vec<_>>();
         paths.sort();
         paths.dedup();
+        let mut hidden_projects = self
+            .filters
+            .hidden_projects
+            .iter()
+            .map(|p| crate::util::paths::path_key(p))
+            .collect::<Vec<_>>();
+        hidden_projects.sort();
+        hidden_projects.dedup();
         let mut teams = self.hidden_linear_teams.clone();
         teams.sort();
         let mut jira = self.hidden_jira_projects.clone();
         jira.sort();
         format!(
-            "{}:{}:{}:{}:{}",
+            "{}:{}:{}:{}:{}:{}:{}",
             self.filters.assigned_to_me,
             self.filters.fetch_state(),
             paths.join("|"),
+            hidden_projects.join("|"),
             teams.join(","),
-            jira.join(",")
+            jira.join(","),
+            self.fetch_limit
         )
     }
     /// A saved state that cannot be read is replaced, like a missing one, by
@@ -644,6 +679,11 @@ impl ViewState {
 pub struct Snapshot {
     pub items: Vec<Item>,
     pub errors: BTreeMap<Provider, String>,
+    /// Providers that loaded, but not from every repository.
+    pub partial: BTreeMap<Provider, Vec<PartialFailure>>,
+    /// Providers where at least one request filled the fetch limit, so older
+    /// items may exist that were not fetched.
+    pub capped: BTreeSet<Provider>,
     pub connections: BTreeMap<Provider, Status>,
     pub linear_teams: Vec<OptionRow>,
     pub jira_projects: Vec<OptionRow>,
@@ -760,11 +800,7 @@ impl Service {
             projects,
             cwd: &self.cwd,
             state,
-            limit: if state.filters.fetch_state() == "all" {
-                100
-            } else {
-                40
-            },
+            limit: state.fetch_limit.clamp(1, MAX_FETCH_LIMIT),
         };
         for &provider in providers {
             let adapter = self.adapter(provider);
@@ -783,6 +819,12 @@ impl Service {
             match adapter.list(&request) {
                 Ok(listing) => {
                     snapshot.items.extend(listing.items);
+                    if listing.capped {
+                        snapshot.capped.insert(provider);
+                    }
+                    if !listing.partial.is_empty() {
+                        snapshot.partial.insert(provider, listing.partial);
+                    }
                     match provider {
                         Provider::Linear => snapshot.linear_teams = listing.options,
                         Provider::Jira => snapshot.jira_projects = listing.options,
@@ -1286,5 +1328,22 @@ mod notification_tests {
             items.iter().map(|i| i.number).collect::<Vec<_>>(),
             [3, 2, 1]
         );
+    }
+
+    #[test]
+    fn load_more_changes_the_fetch_scope_but_is_not_saved() {
+        let mut state = ViewState::default();
+        let before = state.fetch_scope(&[]);
+        assert_eq!(state.fetch_limit, DEFAULT_FETCH_LIMIT);
+        state.fetch_limit += DEFAULT_FETCH_LIMIT;
+        assert_ne!(
+            before,
+            state.fetch_scope(&[]),
+            "a bigger fetch is a new one"
+        );
+        let saved = serde_json::to_string(&state).unwrap();
+        assert!(!saved.contains("fetchLimit") && !saved.contains("fetch_limit"));
+        let restored: ViewState = serde_json::from_str(&saved).unwrap();
+        assert_eq!(restored.fetch_limit, DEFAULT_FETCH_LIMIT);
     }
 }

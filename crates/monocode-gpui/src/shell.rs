@@ -263,6 +263,13 @@ enum ResizeTarget {
         index: usize,
     },
 }
+/// Per-session remembered focus between the chat composer and the docked terminal (`#1237`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SessionFocus {
+    Composer,
+    Terminal,
+}
+
 /// Below this a chat column stops being comfortable to read.
 const MIN_CHAT_WIDTH: f32 = 420.;
 
@@ -410,6 +417,7 @@ pub(crate) struct Shell {
     /// A session review card's Review, opened beside its pane next frame.
     pending_review: Option<(i64, crate::review::ReviewTab)>,
     pending_composer_focus: Option<i64>,
+    session_focus: HashMap<i64, SessionFocus>,
     review_focused: bool,
     review_drag: bool,
     pane_drag: Option<PaneDrag>,
@@ -722,6 +730,7 @@ impl Shell {
             review_slide: None,
             pending_review: None,
             pending_composer_focus: None,
+            session_focus: HashMap::new(),
             review_focused: false,
             review_drag: false,
             pane_drag: None,
@@ -1155,6 +1164,9 @@ impl Shell {
                             });
                         }
                         this.refresh_session_mark(id, cx);
+                        // Archiving hides the session without a render here, and
+                        // the badge would keep counting it until the next event.
+                        this.reconcile_dock_badge(cx);
                         if archived {
                             this.finish_linked_cleanup(id, true, cx);
                         } else if this
@@ -1430,6 +1442,7 @@ impl Shell {
         let full = self.right_panel_width();
         let to = if open { full } else { 0. };
         self.workspace.right_panel_open = open;
+        self.reconcile_dock_badge(cx);
         if !open && let Some(monos) = &self.monos {
             monos.update(cx, |monos, cx| monos.pause_changes(cx));
         }
@@ -1683,6 +1696,25 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.mono_active(cx)
+            && self.workspace.active.is_none_or(|id| {
+                !matches!(
+                    self.workspace.pane_kind(id),
+                    crate::workspace::PaneKind::Session | crate::workspace::PaneKind::Review
+                )
+            })
+        {
+            if let Some(session) = self
+                .order
+                .iter()
+                .copied()
+                .find(|id| self.sessions.contains(*id) && !self.deleting.contains(id))
+            {
+                self.workspace.open(session);
+            } else {
+                self.ensure_project_session(window, cx);
+            }
+        }
         self.open_review(crate::review::ReviewTab::File { cwd, path }, window, cx);
         // Monos render above the session pane tree. Give its file
         // an independent visible tab using the normal navigation
@@ -1949,6 +1981,7 @@ impl Shell {
         self.update_chat_visibility(cx);
         self.update_usage_provider(cx);
         self.sync_right_panel(cx);
+        self.reconcile_dock_badge(cx);
         self.invalidate_chrome(cx);
         self.save(cx);
     }
@@ -2062,6 +2095,16 @@ impl Shell {
             .view(self.workspace.session_for_pane(active))
             .cloned()
     }
+    /// The composer the model and effort shortcuts act on: the open Mono's
+    /// chat, otherwise the active session.
+    pub(crate) fn shortcut_conversation(&self, cx: &App) -> Option<Entity<Conversation>> {
+        if self.mono_active(cx) {
+            return self.monos.as_ref()?.read(cx).workspace_chat(cx);
+        }
+        self.active_session()
+            .and_then(|id| self.sessions.view(id))
+            .cloned()
+    }
     fn update_usage_provider(&self, cx: &mut Context<Self>) {
         let view = self.active_chat(cx);
         if let Some(view) = view {
@@ -2074,6 +2117,26 @@ impl Shell {
             self.usage_footer.update(cx, |footer, cx| {
                 footer.context(kind, profile, model.as_deref(), project, session, cx)
             });
+        }
+    }
+    pub(super) fn remember_session_focus(&mut self, window: &Window, cx: &App) {
+        let Some(id) = self.active_session() else {
+            return;
+        };
+        if self.dock_focused(window, cx).is_some() {
+            self.session_focus.insert(id, SessionFocus::Terminal);
+        } else if self.sessions.view(id).is_some_and(|view| {
+            view.read(cx)
+                .composer_focus(cx)
+                .contains_focused(window, cx)
+        }) {
+            self.session_focus.insert(id, SessionFocus::Composer);
+        }
+    }
+    pub(super) fn clear_session_terminal_focus(&mut self, id: i64) {
+        let session = self.workspace.session_for_pane(id);
+        if self.session_focus.get(&session) == Some(&SessionFocus::Terminal) {
+            self.session_focus.insert(session, SessionFocus::Composer);
         }
     }
     pub(crate) fn focus_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2099,11 +2162,19 @@ impl Shell {
             review.update(cx, |r, cx| r.focus_active(window, cx));
             return;
         }
-        if let Some(view) = self.active_session().and_then(|id| self.sessions.view(id)) {
-            window.focus(&view.read(cx).composer_focus(cx), cx);
-        } else {
-            window.focus(&self.focus, cx);
+        if let Some(id) = self.active_session() {
+            if self.session_focus.get(&id) == Some(&SessionFocus::Terminal)
+                && self.dock_terminal_visible(cx)
+            {
+                self.focus_terminal(window, cx);
+                return;
+            }
+            if let Some(view) = self.sessions.view(id) {
+                window.focus(&view.read(cx).composer_focus(cx), cx);
+                return;
+            }
         }
+        window.focus(&self.focus, cx);
     }
     pub(crate) fn open(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
         if self.open_side_pane(id, window, cx) {
@@ -2164,6 +2235,7 @@ impl Shell {
         if self.open_side_pane(id, window, cx) {
             return;
         }
+        self.remember_session_focus(window, cx);
         if let Some(monos) = &self.monos {
             monos.update(cx, |m, cx| m.close(cx));
         }
@@ -3848,10 +3920,14 @@ impl Shell {
     fn render_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if let Some(id) = self.pending_composer_focus.take()
             && self.active_session() == Some(id)
-            && let Some(view) = self.sessions.view(id)
+            && let Some(focus) = self
+                .sessions
+                .view(id)
+                .map(|view| view.read(cx).composer_focus(cx))
         {
             self.review_focused = false;
-            window.focus(&view.read(cx).composer_focus(cx), cx);
+            self.clear_session_terminal_focus(id);
+            window.focus(&focus, cx);
         }
         if let Some(m) = &self.monos {
             m.read(cx).hide_html(cx);
@@ -3982,27 +4058,7 @@ impl Shell {
             }))
             .on_action(
                 cx.listener(|this, event: &crate::file_editor::OpenPath, window, cx| {
-                    let cwd = this.git.read(cx).project().to_owned();
-                    let (path, location) = crate::file_editor::file_location(&event.0, &cwd);
-                    let written = std::path::Path::new(&path);
-                    if monocode_core::files::remote::is_remote(written) || written.exists() {
-                        this.open_path(cwd, path, location, window, cx);
-                        return;
-                    }
-                    // Agents cite files relative to the folder they moved to,
-                    // or by name. Look for it among the folders the session
-                    // mentioned before opening a missing file.
-                    let (bases, rows) = this.link_context(&cwd, cx);
-                    let work = cx.background_executor().spawn(async move {
-                        crate::link_menu::existing_or_located(&path, &bases, &rows)
-                    });
-                    cx.spawn_in(window, async move |this, cx| {
-                        let path = work.await;
-                        let _ = this.update_in(cx, |this, window, cx| {
-                            this.open_path(cwd, path, location, window, cx)
-                        });
-                    })
-                    .detach();
+                    this.open_path_link(&event.0, window, cx)
                 }),
             )
             .on_action(
@@ -4168,11 +4224,7 @@ impl Shell {
                 cx.listener(|this, _: &MoveProjectForward, _, cx| this.move_current_project(1, cx)),
             )
             .on_action(cx.listener(|this, _: &SwitchModel, window, cx| {
-                if let Some(view) = this
-                    .active_session()
-                    .and_then(|id| this.sessions.view(id))
-                    .cloned()
-                {
+                if let Some(view) = this.shortcut_conversation(cx) {
                     view.update(cx, |v, cx| v.toggle_recent_models(window, cx));
                 }
             }))
@@ -7260,7 +7312,7 @@ mod tests {
             .unwrap();
         cx.run_until_parked();
     }
-    fn same_project_window(cx: &mut TestAppContext) -> (WindowHandle<Shell>, i64, i64) {
+    pub(super) fn same_project_window(cx: &mut TestAppContext) -> (WindowHandle<Shell>, i64, i64) {
         let (window, a, b) = window(cx);
         window
             .update(cx, |shell, _, cx| {

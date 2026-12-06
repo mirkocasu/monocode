@@ -80,6 +80,33 @@ pub struct State {
 }
 
 impl State {
+    /// Moves the queued message `id` to position `to`, returning whether the
+    /// order changed.
+    pub fn reorder(&mut self, id: &str, to: usize) -> bool {
+        let Some(from) = self.messages.iter().position(|m| m.id == id) else {
+            return false;
+        };
+        if to >= self.messages.len() || from == to {
+            return false;
+        }
+        let message = self.messages.remove(from);
+        self.messages.insert(to, message);
+        true
+    }
+    /// Moves the queued message `id` by `delta` slots (`-1` up, `+1` down).
+    pub fn move_by(&mut self, id: &str, delta: isize) -> bool {
+        let Some(from) = self.messages.iter().position(|m| m.id == id) else {
+            return false;
+        };
+        let Some(to) = from.checked_add_signed(delta) else {
+            return false;
+        };
+        self.reorder(id, to)
+    }
+    /// Moves the queued message `id` to the head of the queue (next to send).
+    pub fn move_to_front(&mut self, id: &str) -> bool {
+        self.reorder(id, 0)
+    }
     /// Snapshot picked files just once, as the desktop app persists queued
     /// attachment bytes. A later rename, edit or deletion of the original must
     /// not change the message the user already saved.
@@ -94,13 +121,14 @@ impl State {
         for message in self.messages.iter_mut().chain(self.draft.iter_mut()) {
             let root = composer_messages_dir(directory, session)
                 .join(crate::util::ids::content_hash(&message.id));
-            for (index, source) in message.attachments.iter_mut().enumerate() {
-                let name = source.file_name().ok_or("An attachment has no file name")?;
-                let parent = root.join(index.to_string());
-                let target = parent.join(name);
-                if *source == target {
+            for source in &mut message.attachments {
+                if source.starts_with(&root) {
                     continue;
                 }
+                let name = source.file_name().ok_or("An attachment has no file name")?;
+                let slot = crate::util::ids::content_hash(&source.to_string_lossy());
+                let parent = root.join(slot);
+                let target = parent.join(name);
                 if !target.exists() {
                     std::fs::create_dir_all(&parent).map_err(|e| e.to_string())?;
                     crate::util::fsx::copy_atomic(source, &target).map_err(|error| {
@@ -214,6 +242,80 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(&retained).unwrap(),
             "original content"
+        );
+    }
+
+    #[test]
+    fn removing_and_adding_attachments_retains_each_file_without_slot_collision() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir_a = temp.path().join("a");
+        let dir_b = temp.path().join("b");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        let first = dir_a.join("photo.png");
+        let second = dir_b.join("photo.png");
+        std::fs::write(&first, "first-bytes").unwrap();
+        std::fs::write(&second, "second-bytes").unwrap();
+        let data = temp.path().join("data");
+        let mut state = State {
+            messages: vec![Message {
+                id: "m1".into(),
+                attachments: vec![first, second.clone()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        state.retain_attachments(1, Some(&data)).unwrap();
+        // Remove the first attachment, leaving the second, and add a new file with the same name.
+        let dir_c = temp.path().join("c");
+        std::fs::create_dir_all(&dir_c).unwrap();
+        let third = dir_c.join("photo.png");
+        std::fs::write(&third, "third-bytes").unwrap();
+        state.messages[0].attachments.remove(0);
+        state.messages[0].attachments.push(third);
+        state.retain_attachments(1, Some(&data)).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&state.messages[0].attachments[0]).unwrap(),
+            "second-bytes"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&state.messages[0].attachments[1]).unwrap(),
+            "third-bytes"
+        );
+    }
+
+    #[test]
+    fn reorder_moves_messages_and_ignores_invalid_targets() {
+        let msg = |id: &str| Message {
+            id: id.into(),
+            text: id.into(),
+            ..Default::default()
+        };
+        let mut state = State {
+            messages: vec![msg("a"), msg("b"), msg("c")],
+            ..Default::default()
+        };
+        assert!(!state.move_by("a", -1));
+        assert!(!state.move_by("c", 1));
+        assert!(!state.reorder("missing", 0));
+        assert!(!state.reorder("a", 0));
+        assert!(state.move_by("c", -1));
+        assert_eq!(
+            state
+                .messages
+                .iter()
+                .map(|m| m.id.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "c", "b"]
+        );
+        assert!(state.move_to_front("b"));
+        assert_eq!(
+            state
+                .messages
+                .iter()
+                .map(|m| m.id.as_str())
+                .collect::<Vec<_>>(),
+            ["b", "a", "c"]
         );
     }
 }

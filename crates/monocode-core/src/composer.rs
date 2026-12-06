@@ -519,6 +519,7 @@ mod tests {
             path: path.to_string_lossy().into_owned(),
             scope: "project".into(),
             source: "agents".into(),
+            origin: None,
         }
     }
     #[test]

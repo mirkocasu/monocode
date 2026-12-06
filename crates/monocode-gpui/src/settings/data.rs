@@ -9,6 +9,7 @@ pub(super) struct Skill {
     pub path: PathBuf,
     pub scope: String,
     pub provider: String,
+    pub origin: Option<&'static str>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum McpStatus {
@@ -131,6 +132,7 @@ pub(super) fn discover(
                     path: PathBuf::from(s.path),
                     scope: s.scope,
                     provider: s.source,
+                    origin: s.origin,
                 })
                 .collect(),
         ),
@@ -206,6 +208,7 @@ mod tests {
             path: format!("/fake/{name}/SKILL.md"),
             scope: "user".into(),
             source: "claude".into(),
+            origin: None,
         }
     }
 

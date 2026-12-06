@@ -19,6 +19,8 @@ pub(in crate::settings) struct ProvidersState {
     pub(in crate::settings) usage: HashMap<Key, UsageWatch>,
     pub(in crate::settings) binary_anchors: RefCell<HashMap<Kind, AnchorSlot>>,
     pub(in crate::settings) scope: String,
+    pub(in crate::settings) models: HashMap<Kind, crate::settings::provider_models::Catalog>,
+    pub(in crate::settings) models_generation: u64,
 }
 
 impl ProvidersState {
@@ -29,6 +31,8 @@ impl ProvidersState {
             usage: HashMap::new(),
             binary_anchors: RefCell::default(),
             scope: "global".into(),
+            models: HashMap::new(),
+            models_generation: 0,
         }
     }
 }
@@ -164,6 +168,8 @@ impl SettingsView {
         let binaries = self.discovery.data.binaries.clone();
         let mut clis = Vec::new();
         for (index, kind) in Kind::ALL.into_iter().enumerate() {
+            self.load_provider_models(kind, false, cx);
+            let p = &self.prefs;
             let installed = binaries
                 .iter()
                 .find(|(k, _)| *k == kind)
@@ -181,12 +187,10 @@ impl SettingsView {
             let locked = scope != "global" && globally_hidden;
             let visible = !globally_hidden
                 && !project.is_some_and(|p| p.hidden.iter().any(|id| id == kind.id()));
-            let models = self
-                .ctx
-                .catalogs
-                .get(kind.id())
-                .cloned()
-                .unwrap_or_default();
+            let catalog = self.providers.models.get(&kind);
+            let loading_models = catalog.is_some_and(|catalog| catalog.loading);
+            let model_error = catalog.and_then(|catalog| catalog.error.clone());
+            let models = self.provider_models_for(kind);
             let selected_model = project
                 .and_then(|p| p.models.get(kind.id()))
                 .or(p.default_models.get(kind.id()))
@@ -274,13 +278,20 @@ impl SettingsView {
                 )
                 .into_any_element(),
             ];
-            if let Some(model) = &selected_model {
+            if installed.is_some() || selected_model.is_some() {
+                let placeholder = if loading_models {
+                    "Loading models…"
+                } else if model_error.is_some() {
+                    "Models unavailable"
+                } else {
+                    "No models available"
+                };
                 controls.insert(
                     0,
                     self.select(
                         kind.id(),
                         kind.label(),
-                        model,
+                        selected_model.as_deref().unwrap_or(placeholder),
                         models
                             .iter()
                             .map(|(id, name)| (id.clone(), SharedString::from(name.clone()), None))
@@ -302,6 +313,27 @@ impl SettingsView {
                             });
                         },
                     ),
+                );
+            }
+            if installed.is_some()
+                && !loading_models
+                && (models.is_empty() || model_error.is_some())
+            {
+                controls.insert(
+                    1,
+                    secondary_button(
+                        SharedString::from(format!("retry-models-{}", kind.id())),
+                        format!("Retry loading {} models", kind.label()),
+                        false,
+                        false,
+                    )
+                    .debug_selector(move || format!("settings-retry-models-{}", kind.id()))
+                    .child("Retry")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.load_provider_models(kind, true, cx);
+                        cx.notify();
+                    }))
+                    .into_any_element(),
                 );
             }
             if installed.is_some() {
@@ -346,6 +378,15 @@ impl SettingsView {
             }
             let description = installed
                 .map(|_| {
+                    if let Some(error) = &model_error {
+                        return format!("Could not load models: {error}");
+                    }
+                    if loading_models {
+                        return "Loading models…".into();
+                    }
+                    if models.is_empty() {
+                        return "No models available.".into();
+                    }
                     format!(
                         "{} {} available.",
                         models.len(),
@@ -370,21 +411,24 @@ impl SettingsView {
             if !installed || !monocode_core::session_title::supports(kind) {
                 continue;
             }
-            match self.ctx.catalogs.get(kind.id()).filter(|m| !m.is_empty()) {
-                Some(models) => background.extend(models.iter().map(|(id, name)| {
+            let models = self.provider_models_for(kind);
+            if !models.is_empty() {
+                background.extend(models.iter().map(|(id, name)| {
                     (
                         format!("{}:{id}", kind.id()),
                         SharedString::from(format!("{} · {name}", kind.label())),
                         Some(provider_option_icon(kind.id().into())),
                     )
-                })),
-                None => background.push((
+                }));
+            } else {
+                background.push((
                     format!("{}:", kind.id()),
                     SharedString::from(format!("{} · Default model", kind.label())),
                     Some(provider_option_icon(kind.id().into())),
-                )),
+                ));
             }
         }
+        let p = &self.prefs;
         let background_value = p
             .background_model
             .as_ref()

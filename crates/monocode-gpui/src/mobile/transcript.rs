@@ -323,6 +323,7 @@ fn turn_fingerprint(source: &Source, turn: &Turn) -> u64 {
                 m.cache_read_tokens.hash(&mut hasher);
                 m.cache_write_tokens.hash(&mut hasher);
                 m.cache_hit_percent.map(f64::to_bits).hash(&mut hasher);
+                m.api_duration_ms.hash(&mut hasher);
             } else {
                 false.hash(&mut hasher);
             }
@@ -656,11 +657,11 @@ fn phase(
         *budget = budget.saturating_sub(1);
         return json!({"id": id, "kind": kind.name(), "title": title, "steps": []});
     }
-    let title = if group.calls.is_empty() {
-        if active { "Thinking…" } else { "Thought" }.to_owned()
-    } else {
-        crate::activity::summary(&group.calls, active).0
-    };
+    let latest_thought = active
+        .then_some(group.latest_thought)
+        .flatten()
+        .map(|(from, to)| joined(&rows[from..to]));
+    let title = crate::activity::phase_header(&group.calls, active, latest_thought.as_deref()).0;
     let keep = steps.len().min(*budget);
     *budget -= keep;
     steps.drain(..steps.len() - keep);
@@ -736,19 +737,22 @@ fn agent_turn(source: &Source, turn: &Turn, live: bool) -> Value {
     let activity = phases::collect(&rows[..run.end], run.key, live && tail, |at| {
         desk::presented::read(rows, at)
     });
-    let answer = (run.key..run.end)
+    let latest_assistant = (run.key..run.end)
         .rev()
         .find(|&i| rows[i].role == RowRole::Assistant && rows[i].first);
-    let ready =
-        answer.is_some_and(|answer| !live || readable(&rows[answer..message_end(rows, answer)]));
+    let settled = !live || !tail;
+    let answer = projection::fold_answer(rows, run.key, run.end, settled, |i| {
+        !live || readable(&rows[i..message_end(rows, i)])
+    });
     let fold = answer.filter(|&answer| {
-        ready
-            && rows[run.key..answer]
-                .iter()
-                .any(|r| r.role == RowRole::Tool)
+        rows[run.key..answer]
+            .iter()
+            .any(|r| r.role == RowRole::Tool)
     });
     let active = |group: &phases::Group| {
-        live && (group.end == rows.len() || (answer == Some(group.end) && !ready))
+        live && (group.end == rows.len()
+            || (latest_assistant == Some(group.end)
+                && !readable(&rows[group.end..message_end(rows, group.end)])))
     };
 
     let mut entries = Vec::new();
@@ -882,6 +886,7 @@ fn agent_turn(source: &Source, turn: &Turn, live: bool) -> Value {
                 "cacheWriteTokens": metrics.cache_write_tokens,
             }));
             put(&mut value, "cacheHitPercent", metrics.cache_hit_percent);
+            put(&mut value, "apiDurationMs", metrics.api_duration_ms);
             out.insert("metrics".into(), Value::Object(value));
         }
     }
@@ -936,8 +941,11 @@ fn mono_turn(source: &Source, turn: &Turn, live: bool, name: &str) -> Value {
                 // As `mono_prose_hidden` does on the desktop: a
                 // direct reply keeps its opening sentence once it's whole;
                 // other prose said while working stays in the activity
-                // trail, as does all of it while the run is live.
-                let hidden = if opening {
+                // trail, as does all of it while the run is live, except a
+                // reply the Mono yielded with.
+                let hidden = if projection::is_yielded_reply(rows, at, run.end) {
+                    false
+                } else if opening {
                     run_live && end == rows.len()
                 } else {
                     run_live || steered || last_work.is_some_and(|last| last > at)
@@ -1401,6 +1409,35 @@ mod tests {
     }
 
     #[test]
+    fn live_phase_header_tracks_newest_thought_and_reverts_when_settled() {
+        let mut rows = vec![
+            row("user", "Investigate"),
+            tool(
+                "Read",
+                json!({"file_path": "/repo/a.rs"}),
+                ToolState::Completed,
+            ),
+            row("reasoning", "Reading the runbook to locate detection."),
+        ];
+        let infos = HashMap::new();
+        let live = &all(&source(&rows, &infos, true))[0];
+        assert_eq!(
+            live["items"][2]["phases"][0]["title"],
+            "Reading the runbook to locate detection."
+        );
+
+        rows.push(row("reasoning", "The tracker resets boxes at 40 m."));
+        let updated = &all(&source(&rows, &infos, true))[0];
+        assert_eq!(
+            updated["items"][2]["phases"][0]["title"],
+            "The tracker resets boxes at 40 m."
+        );
+
+        let settled = &all(&source(&rows, &infos, false))[0];
+        assert_eq!(settled["items"][2]["phases"][0]["title"], "Read a.rs");
+    }
+
+    #[test]
     fn errors_and_interjections_are_notices() {
         let note = Interjection {
             text: "Heads up".into(),
@@ -1750,5 +1787,71 @@ mod tests {
             .filter_map(|item| item["text"].as_str())
             .collect();
         assert_eq!(texts, ["All green."]);
+    }
+
+    #[test]
+    fn mono_keeps_the_replies_it_yielded_with_before_waiting_in_the_background() {
+        let wait = |id: &str| {
+            let mut call = ToolCall::new(id, "Bash");
+            call.input = json!({"command": "sleep 300"}).to_string();
+            call.state = ToolState::Completed;
+            row("tool", &serde_json::to_string(&call).unwrap())
+        };
+        let check = || {
+            tool(
+                "Bash",
+                json!({"command": "git status"}),
+                ToolState::Completed,
+            )
+        };
+        let rows = [
+            sent("user", "Run the tests", 1_000),
+            check(),
+            row("assistant", "Started; I'll report back."),
+            wait("background:wait-1"),
+            check(),
+            row("assistant", "4 of 5 passed."),
+            wait("background:wait-2"),
+            check(),
+        ];
+        let infos = HashMap::new();
+        let mut live = source(&rows, &infos, true);
+        live.mono = Some("Ada");
+        let turn = &all(&live)[0];
+        assert_eq!(types(turn), ["user", "text", "text", "header"]);
+        assert_eq!(turn["items"][1]["text"], "Started; I'll report back.");
+        assert_eq!(turn["items"][2]["text"], "4 of 5 passed.");
+
+        let mut settled = source(&rows, &infos, false);
+        settled.mono = Some("Ada");
+        let turn = &all(&settled)[0];
+        assert_eq!(types(turn), ["user", "header", "text", "text"]);
+        assert_eq!(turn["items"][2]["text"], "Started; I'll report back.");
+        assert_eq!(turn["items"][3]["text"], "4 of 5 passed.");
+    }
+
+    #[test]
+    fn settled_turn_projects_api_duration_ms_in_metrics() {
+        let rows = [row("user", "Go"), row("assistant", "Done")];
+        let mut infos = HashMap::new();
+        infos.insert(
+            1,
+            TurnInfo {
+                provider: "claude".into(),
+                model: "Opus".into(),
+                duration_ms: 30_000,
+                duration_known: true,
+                metrics: Some(monocode_core::agent::TurnMetrics {
+                    input_tokens: 1_000,
+                    output_tokens: 400,
+                    api_duration_ms: Some(4_000),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        let turn = &all(&source(&rows, &infos, false))[0];
+        assert_eq!(turn["metrics"]["outputTokens"], 400);
+        assert_eq!(turn["metrics"]["apiDurationMs"], 4_000);
     }
 }

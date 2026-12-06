@@ -12,8 +12,67 @@ enum Wire {
     Connected,
     Frame(Value),
     Ended(String),
-    Admitted(Result<Option<String>, String>),
+    Admitted(Result<Option<String>, client::PromptError>),
     Steered(crate::follow_up::Message, Result<Option<String>, String>),
+}
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct UnsubmittedKey {
+    session: String,
+    account: String,
+    cwd: PathBuf,
+}
+impl UnsubmittedKey {
+    fn new(session: &str, account: &str, cwd: &Path) -> Self {
+        Self {
+            session: session.into(),
+            account: account.into(),
+            cwd: cwd.into(),
+        }
+    }
+}
+#[derive(Default)]
+struct UnsubmittedTurns {
+    sequence: u64,
+    sessions: HashMap<UnsubmittedKey, u64>,
+}
+fn unsubmitted() -> &'static Mutex<UnsubmittedTurns> {
+    static UNSUBMITTED: OnceLock<Mutex<UnsubmittedTurns>> = OnceLock::new();
+    UNSUBMITTED.get_or_init(Default::default)
+}
+fn mark_unsubmitted(session: &str, account: &str, cwd: &Path) -> u64 {
+    let mut state = unsubmitted().lock().unwrap_or_else(|e| e.into_inner());
+    state.sequence += 1;
+    let token = state.sequence;
+    state
+        .sessions
+        .insert(UnsubmittedKey::new(session, account, cwd), token);
+    token
+}
+fn current_unsubmitted(session: &str, account: &str, cwd: &Path) -> Option<u64> {
+    unsubmitted()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .sessions
+        .get(&UnsubmittedKey::new(session, account, cwd))
+        .copied()
+}
+fn clear_unsubmitted_if(session: &str, account: &str, cwd: &Path, expected: Option<u64>) {
+    let Some(expected) = expected else {
+        return;
+    };
+    let mut state = unsubmitted().lock().unwrap_or_else(|e| e.into_inner());
+    let key = UnsubmittedKey::new(session, account, cwd);
+    if state.sessions.get(&key).copied() == Some(expected) {
+        state.sessions.remove(&key);
+    }
+}
+fn take_unsubmitted(session: &str, account: &str, cwd: &Path) -> bool {
+    unsubmitted()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .sessions
+        .remove(&UnsubmittedKey::new(session, account, cwd))
+        .is_some()
 }
 struct StreamStop(Arc<AtomicBool>);
 impl Drop for StreamStop {
@@ -33,6 +92,7 @@ impl Drop for Server {
     }
 }
 pub(super) fn forget_session(provider_id: &str, account_id: &str, cwd: &Path) {
+    take_unsubmitted(provider_id, account_id, cwd);
     events::forget_session(provider_id, account_id, cwd);
     parked::forget(&parked::Binding::session(
         Kind::OpenCode,
@@ -336,6 +396,12 @@ pub(super) fn run(
     if cancel.load(Ordering::Relaxed) {
         return Err(STOPPED.into());
     }
+    if let Err(error) = client::parse_model(&request) {
+        if let Some(session) = request.provider_id.as_deref() {
+            mark_unsubmitted(session, &request.settings.account.id, &request.cwd);
+        }
+        return Err(error);
+    }
     request.prompt = commands::prepare_prompt(
         Kind::OpenCode,
         request
@@ -353,12 +419,34 @@ pub(super) fn run(
         Ok(opened) => opened,
         // The service may have restarted since it was last found.
         Err(error) if v2 && forget_service(&request) => {
-            let (client, server) = connect(&request, &cancel, v2).map_err(|_| error)?;
-            let session = client.session(&request)?;
+            let (client, server) = connect(&request, &cancel, v2).map_err(|_| {
+                if !cancel.load(Ordering::Relaxed) {
+                    if let Some(session) = request.provider_id.as_deref() {
+                        mark_unsubmitted(session, &request.settings.account.id, &request.cwd);
+                    }
+                }
+                error
+            })?;
+            let session = client.session(&request).inspect_err(|_| {
+                if !cancel.load(Ordering::Relaxed) {
+                    if let Some(session) = request.provider_id.as_deref() {
+                        mark_unsubmitted(session, &request.settings.account.id, &request.cwd);
+                    }
+                }
+            })?;
             (client, server, session)
         }
-        Err(error) => return Err(error),
+        Err(error) => {
+            if !cancel.load(Ordering::Relaxed) {
+                if let Some(session) = request.provider_id.as_deref() {
+                    mark_unsubmitted(session, &request.settings.account.id, &request.cwd);
+                }
+            }
+            return Err(error);
+        }
     };
+    let unsubmitted_token =
+        current_unsubmitted(&session, &request.settings.account.id, &request.cwd);
     request.provider_id = Some(session.clone());
     emit(vec![Event::SessionId(session.clone())])?;
     let mut state = events::State::new(request.clone(), session.clone(), compact);
@@ -410,7 +498,9 @@ pub(super) fn run(
                         )
                         .and_then(|prompt| {
                             request.prompt = prompt;
-                            client.prompt(&request, &session, true, false)
+                            client
+                                .prompt(&request, &session, true, false)
+                                .map_err(|error| error.message)
                         });
                         let _ = send.send(Wire::Steered(message, result));
                     });
@@ -435,7 +525,28 @@ pub(super) fn run(
                     }
                 }
                 Ok(Wire::Admitted(result)) => {
-                    state.admit(result?);
+                    let admitted = match result {
+                        Ok(id) => {
+                            clear_unsubmitted_if(
+                                &session,
+                                &request.settings.account.id,
+                                &request.cwd,
+                                unsubmitted_token,
+                            );
+                            id
+                        }
+                        Err(error) => {
+                            if error.pre_submission && !cancel.load(Ordering::Relaxed) {
+                                mark_unsubmitted(
+                                    &session,
+                                    &request.settings.account.id,
+                                    &request.cwd,
+                                );
+                            }
+                            return Err(error.message);
+                        }
+                    };
+                    state.admit(admitted);
                     if compact && !v2 {
                         pending.extend([Event::Done]);
                         return emit(pending.take());
@@ -480,7 +591,7 @@ pub(super) fn run(
             if compact && started.elapsed() >= deadlines::OPENCODE_COMPACTION {
                 return Err("OpenCode compaction timed out".into());
             }
-            if request.turn.text_only && started.elapsed() >= deadlines::TEXT_ONLY {
+            if super::text_deadline_exceeded(&request.turn, started.elapsed()) {
                 return Err("Background text request timed out".into());
             }
         }
@@ -661,24 +772,24 @@ pub(super) fn rewind(
         .as_deref()
         .filter(|id| !id.trim().is_empty())
         .ok_or("The conversation has no saved provider session to rewind")?;
+    let was_unsubmitted = take_unsubmitted(session, &request.settings.account.id, &request.cwd);
     // Retire every warm launch configuration for this binding before changing
     // durable history, including a process parked with an older model.
     forget_session(session, &request.settings.account.id, &request.cwd);
+    if was_unsubmitted {
+        return Ok(session.into());
+    }
     let v2 = generation(request, &cancel)?;
     let (client, server) = connect(request, &cancel, v2)?;
-    let messages = client
-        .request(
-            "GET",
-            &client.path(&format!("/session/{}/message", client::encode(session))),
-            None,
-        )
-        .inspect_err(|_| {
-            forget_service(request);
-        })?;
+    let messages = client.messages(session).inspect_err(|_| {
+        forget_service(request);
+    })?;
+    if messages.is_empty() {
+        drop(server);
+        return Ok(session.into());
+    }
     let mut candidates: Vec<_> = messages
-        .as_array()
-        .into_iter()
-        .flatten()
+        .iter()
         .filter_map(|row| {
             let info = row.get("info").unwrap_or(row);
             if info["role"] == "user" || info["type"] == "user" {
@@ -788,5 +899,84 @@ mod tests {
         assert!(forget_service(&request));
         connect(&request, &cancel, true).unwrap();
         assert_eq!(calls(dir.path()), 4);
+    }
+
+    #[test]
+    fn invalid_model_rejects_before_creating_a_session_or_emitting_session_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut request = fake_opencode(dir.path());
+        request.model = Some("glm-5".into());
+        let mut emitted = Vec::new();
+        let error = run(
+            request,
+            Arc::new(AtomicBool::new(false)),
+            None,
+            Operation::Turn,
+            |events| {
+                emitted.extend(events);
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains("provider/model"), "{error}");
+        assert!(
+            emitted.is_empty(),
+            "must not emit SessionId on invalid model"
+        );
+        // Only `--version` ran; `service status` / session creation were skipped.
+        assert_eq!(calls(dir.path()), 1);
+    }
+
+    #[test]
+    fn rewind_skips_server_revert_after_pre_submission_rejection() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut request = fake_opencode(dir.path());
+        request.provider_id = Some("ses-unsubmitted".into());
+        request.model = Some("glm-5".into());
+        let error = run(
+            request.clone(),
+            Arc::new(AtomicBool::new(false)),
+            None,
+            Operation::Turn,
+            |_| Ok(()),
+        )
+        .unwrap_err();
+        assert!(error.contains("provider/model"), "{error}");
+        let calls_before = calls(dir.path());
+        assert_eq!(rewind(&request, None).unwrap(), "ses-unsubmitted");
+        // Rewind skipped connecting to the server and did not revert an older turn.
+        assert_eq!(calls(dir.path()), calls_before);
+    }
+
+    #[test]
+    fn rewind_treats_empty_server_history_as_nothing_to_revert() {
+        let url = client::testing::serve(|method, path| match (method, path) {
+            ("get", p) if p.starts_with("/api/session/ses-empty/message") => {
+                (200, r#"{"data":[]}"#)
+            }
+            _ => (500, "unexpected revert"),
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("opencode");
+        std::fs::write(
+            &binary,
+            format!(
+                "#!/bin/sh\ncase \"$1 $2\" in\n\"--version \") echo 2.0.19;;\n\"service status\") echo {url};;\n\"service get\") echo secret;;\nesac\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let request = Request {
+            owner: None,
+            kind: Kind::OpenCode,
+            binary,
+            cwd: dir.path().into(),
+            prompt: String::new(),
+            provider_id: Some("ses-empty".into()),
+            model: Some("openai/gpt-5".into()),
+            settings: Default::default(),
+            turn: Default::default(),
+        };
+        assert_eq!(rewind(&request, None).unwrap(), "ses-empty");
     }
 }

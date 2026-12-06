@@ -58,8 +58,11 @@ pub(crate) use mobile::{
     Usage as MobileUsage, Waiting as MobileWaiting, mobile_access_modes,
     usage_state as mobile_usage_state,
 };
+#[cfg(test)]
+pub(crate) use mono::QUEUE_ERROR_LIMIT as MONO_QUEUE_ERROR_LIMIT;
 pub(crate) use mono::QueueChanged as MonoQueueChanged;
 pub(crate) use mono::Submitted as MonoSubmitted;
+pub(crate) use mono::short_error as mono_short_error;
 use monocode_core::util::paths::is_remote_path;
 use monocode_core::{
     agent::{AccessMode, Settings, TurnRequest, control},
@@ -121,6 +124,7 @@ pub(crate) struct Conversation {
     approval_ui: approvals::State,
     git: git_actions::State,
     response_menu: response_menu::State,
+    pending_menu: Option<ComposerMenu>,
 }
 
 /// Saves a response as a note in the background and reports the outcome on
@@ -337,6 +341,11 @@ impl Conversation {
     pub(crate) fn is_busy(&self) -> bool {
         self.turn.busy()
     }
+    /// Distinguish a provider default from settings that have yet to load.
+    pub(crate) fn model_for_app_list(&self) -> Option<Option<&str>> {
+        let model = self.settings.model.as_deref();
+        (self.turn.loaded() || self.settings.revision != 0 || model.is_some()).then_some(model)
+    }
     pub(crate) fn app_read_only(&self) -> bool {
         self.turn.app_read_only()
     }
@@ -544,6 +553,8 @@ impl Conversation {
             |this, _, event: &crate::composer_completion::ModePicked, cx| {
                 if event.0 == Builtin::AddToFolder {
                     this.request_folder(cx);
+                } else if event.0 == Builtin::Model {
+                    this.open_pending_menu(ComposerMenu::Model, cx);
                 } else if let Some(mode) = event.0.mode() {
                     this.enable_mode(mode, cx);
                 }
@@ -694,6 +705,7 @@ impl Conversation {
             approval_ui: Default::default(),
             git: git_actions::State::new(git),
             response_menu: Default::default(),
+            pending_menu: None,
             summary,
             remote_state: remote::State::default(),
             remote_plans: remote_plans::State::default(),
@@ -737,7 +749,9 @@ impl Conversation {
         let mono = self.mono.is_active();
         let work = cx.background_executor().spawn(async move {
             let opened = locked(&store).and_then(|s| s.open_conversation(id, !mono));
-            opened.map(|opened| {
+            opened.map(|mut opened| {
+                // A reply still waiting for disk space shows meanwhile.
+                crate::runtime::show_kept(&store, id, &mut opened.transcript.rows);
                 (
                     crate::transcript::PreparedHistory::new(opened.transcript.rows, mono),
                     opened.edits,
@@ -1031,10 +1045,10 @@ impl Conversation {
     ) -> Launched {
         if self.turn.stopping() && launch.is_queueable() {
             let mode = launch.mode.unwrap_or_else(|| self.turn_mode());
-            let composer = self.composer.take_attachment_paths();
+            let (composer, composer_error) = self.composer.stash_attachments();
             self.composer.attachments_mut().paths = launch.request.attachments;
             self.enqueue_follow_up(prompt, mode, cx);
-            self.composer.attachments_mut().paths = composer;
+            self.composer.restore_attachments(composer, composer_error);
             self.continue_with_last_follow_up();
             return Launched::Deferred;
         }
@@ -1515,12 +1529,31 @@ impl Conversation {
     fn load_git(&mut self, cx: &mut Context<Self>) {
         let cwd = self.execution_cwd().to_owned();
         let work_cwd = cwd.clone();
-        let work = cx
-            .background_executor()
-            .spawn(async move { crate::git_status::load(Path::new(&work_cwd)).ok() });
+        let project_cwd = self.summary.cwd.clone();
+        let check_worktree = !self.is_remote()
+            && !self.settings.worktree_removed
+            && self.settings.worktree_cwd.is_some();
+        let work = cx.background_executor().spawn(async move {
+            let missing_worktree = check_worktree
+                && Path::new(&project_cwd).is_dir()
+                && !Path::new(&work_cwd).is_dir();
+            let git = if missing_worktree {
+                None
+            } else {
+                crate::git_status::load(Path::new(&work_cwd)).ok()
+            };
+            (git, missing_worktree)
+        });
         cx.spawn(async move |this, cx| {
-            let git = work.await;
+            let (git, missing_worktree) = work.await;
             let _ = this.update(cx, |this, cx| {
+                if missing_worktree
+                    && !this.settings.worktree_removed
+                    && this.settings.worktree_cwd.as_deref() == Some(cwd.as_str())
+                {
+                    this.mark_worktree_removed(cx);
+                    return;
+                }
                 if this.execution_cwd() == cwd {
                     this.git.set_snapshot(git);
                     cx.notify();
@@ -1528,6 +1561,23 @@ impl Conversation {
             });
         })
         .detach();
+    }
+    fn mark_worktree_removed(&mut self, cx: &mut Context<Self>) {
+        if self.settings.worktree_removed {
+            return;
+        }
+        self.settings.worktree_removed = true;
+        self.save_settings(cx);
+        self.refresh_git(cx);
+        cx.emit(SessionChanged::Summary);
+        cx.notify();
+    }
+    fn recover_from_removed_worktree(&mut self, cx: &mut Context<Self>) {
+        if !self.turn.busy() {
+            self.turn.set_status("Ready");
+        }
+        cx.emit(SessionChanged::Summary);
+        self.pump_follow_ups(cx);
     }
     fn prepare_worktree(&mut self, cx: &mut Context<Self>) {
         self.turn.set_preparing_worktree(true);
@@ -1595,12 +1645,16 @@ impl Conversation {
         let events = cx.subscribe_in(&picker, window, |this, _, event: &GitPicked, window, cx| {
             match event {
                 GitPicked::Changed => {
-                    if this.settings.worktree_removed {
+                    let was_removed = this.settings.worktree_removed;
+                    if was_removed {
                         this.settings.worktree_removed = false;
                         this.settings.worktree_cwd = None;
                         this.save_settings(cx);
                     }
                     this.refresh_git(cx);
+                    if was_removed {
+                        this.recover_from_removed_worktree(cx);
+                    }
                 }
                 GitPicked::Base(base) => {
                     this.settings.worktree_base = Some(base.clone());
@@ -1625,6 +1679,7 @@ impl Conversation {
         if self.summary.has_messages && !self.settings.worktree_removed {
             return false;
         }
+        let was_removed = self.settings.worktree_removed;
         self.settings.worktree_removed = false;
         self.settings.worktree_cwd = (monocode_core::files::path_key(path)
             != monocode_core::files::path_key(&self.summary.cwd))
@@ -1632,6 +1687,9 @@ impl Conversation {
         self.settings.new_worktree = false;
         self.save_settings(cx);
         self.refresh_git(cx);
+        if was_removed {
+            self.recover_from_removed_worktree(cx);
+        }
         true
     }
     fn refresh_catalog(&mut self, cx: &mut Context<Self>) {
@@ -1694,8 +1752,9 @@ impl Conversation {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos() as u64;
-        let mut settings = self.settings.clone();
-        settings.model = self.composer.model_cloned();
+        // App tools can clone the live settings before the save reaches disk.
+        self.settings.model = self.composer.model_cloned();
+        let settings = self.settings.clone();
         let id = self.summary.id;
         let provider = self.summary.provider.clone();
         let remote = self.is_remote();
@@ -1755,8 +1814,10 @@ impl Conversation {
             eprintln!("native settings session={} action={id}", self.summary.id);
         }
         if let Some(mode) = id.strip_prefix("access:") {
-            self.settings.access = AccessMode::from_id(mode);
-            remember_access(self.settings.access, cx);
+            let mode =
+                Kind::from_id(&self.summary.provider).supported_access(AccessMode::from_id(mode));
+            self.settings.access = mode;
+            remember_access(mode, cx);
         } else if let Some(effort) = id.strip_prefix("effort:") {
             self.set_effort_choice(effort, cx);
         } else if let Some(tier) = id.strip_prefix("tier:") {
@@ -1793,12 +1854,17 @@ impl Conversation {
         } else {
             match id {
                 "workspace:current" => {
+                    let was_removed = self.settings.worktree_removed;
                     self.settings.worktree_removed = false;
                     self.settings.new_worktree = false;
                     self.settings.worktree_cwd = None;
                     self.refresh_git(cx);
+                    if was_removed {
+                        self.recover_from_removed_worktree(cx);
+                    }
                 }
                 "workspace:new" => {
+                    let was_removed = self.settings.worktree_removed;
                     self.settings.worktree_removed = false;
                     self.settings.new_worktree = true;
                     self.settings.worktree_cwd = None;
@@ -1808,6 +1874,9 @@ impl Conversation {
                         .clone()
                         .or_else(|| self.git.branch_cloned());
                     self.refresh_git(cx);
+                    if was_removed {
+                        self.recover_from_removed_worktree(cx);
+                    }
                 }
                 "fast" => self.settings.fast = !self.settings.fast,
                 "fast:on" => self.settings.fast = true,
@@ -2124,6 +2193,10 @@ impl Conversation {
         window.focus(&self.composer.input().focus_handle(cx), cx);
         cx.notify();
     }
+    fn open_pending_menu(&mut self, kind: ComposerMenu, cx: &mut Context<Self>) {
+        self.pending_menu = Some(kind);
+        cx.notify();
+    }
     fn toggle_menu(&mut self, kind: ComposerMenu, window: &mut Window, cx: &mut Context<Self>) {
         if kind == ComposerMenu::Model
             && crate::settings::Preferences::model_controls_in(cx)
@@ -2164,11 +2237,11 @@ impl Conversation {
             }
         });
         events.push(
-            cx.subscribe_in(&menu, window, |this, menu, event: &MenuEvent, _, cx| {
+            cx.subscribe_in(&menu, window, |this, menu, event: &MenuEvent, w, cx| {
                 if let MenuEvent::Picked(id, _) = event {
                     let toggle = menu.read(cx).toggle_state(id);
                     if id.as_ref() == "upload" {
-                        this.choose_attachments(cx);
+                        this.choose_attachments(w, cx);
                     } else {
                         this.menu_choice(id, cx);
                     }
@@ -2286,7 +2359,11 @@ impl Conversation {
                             .disabled(self.is_remote())
                             .icon("cursor-magic")
                             .icon_color(crate::ui::tinted(SKY_300, 0.8))
-                            .description("Give this thread access to MonoCode"),
+                            .description(if self.operator_enabled_in_thread() {
+                                "Operator is on for this thread"
+                            } else {
+                                "Give this thread access to MonoCode"
+                            }),
                         MenuAction::new("orchestrator", "Orchestrator")
                             .disabled(self.is_remote())
                             .icon("share")
@@ -2302,6 +2379,10 @@ impl Conversation {
                     .map(|action| {
                         let checked = match input::Command::from_name(&action.id) {
                             Some(input::Command::Draft) => self.draft_active(cx),
+                            Some(input::Command::Operator) => {
+                                self.turn_mode() == Some(input::Command::Operator)
+                                    || self.operator_enabled_in_thread()
+                            }
                             Some(mode) => self.turn_mode() == Some(mode),
                             None => false,
                         };
@@ -2547,7 +2628,39 @@ impl Conversation {
             .child(self.background_shelf(window, cx))
             .child(self.message_queue(window, cx))
             .children(if self.is_remote() { None } else { self.auth_notice(cx) })
-            .when(self.settings.worktree_removed,|d|d.child(div().mb_2().p_3().rounded_lg().border_1().border_color(content(0.1)).flex().items_center().gap_3().text_size(px(12.)).child(div().flex_1().child("Worktree deleted. Select a branch or worktree to continue this conversation.")).child(tool_pill("reattach-worktree","Select worktree").child("Select worktree").on_click(cx.listener(|this,_,window,cx|this.open_git(GitMode::Worktree,window,cx))))))
+            .when(self.settings.worktree_removed, |d| {
+                d.child(
+                    div()
+                        .mb_2()
+                        .p_3()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(content(0.1))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .text_size(px(12.))
+                        .child(
+                            div().flex_1().child(
+                                "Worktree deleted. Select a branch or worktree to continue this conversation.",
+                            ),
+                        )
+                        .child(
+                            tool_pill("use-current-checkout", "Use current checkout")
+                                .child("Use current checkout")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.menu_choice("workspace:current", cx);
+                                })),
+                        )
+                        .child(
+                            tool_pill("reattach-worktree", "Select worktree")
+                                .child("Select worktree")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_git(GitMode::Worktree, window, cx)
+                                })),
+                        ),
+                )
+            })
             .when_some(self.settings.handoff.clone(), |d, handoff| {
                 d.child(
                     div()
@@ -2668,6 +2781,7 @@ impl Conversation {
                                             }),
                                     ),
                             )
+                            .children(self.operator_pill())
                             .child(pills)
                             .child(self.action(has_value, window, cx)),
                     )
@@ -2682,24 +2796,29 @@ impl Conversation {
     }
     fn workspace_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let draft = !self.summary.has_messages;
-        let linked = self.git.is_linked() || self.settings.worktree_cwd.is_some();
+        let can_pick_workspace = draft || self.settings.worktree_removed;
+        let linked = !self.settings.worktree_removed
+            && (self.git.is_linked() || self.settings.worktree_cwd.is_some());
         let new = draft && self.settings.new_worktree;
-        let label = if new {
+        let label = if self.settings.worktree_removed {
+            "Worktree deleted"
+        } else if new {
             "New worktree"
         } else if linked {
             "Worktree"
         } else {
             "Current checkout"
         };
-        let enabled =
-            !self.turn.busy() && !self.turn.preparing_worktree() && self.git.has_snapshot();
+        let enabled = !self.turn.busy()
+            && !self.turn.preparing_worktree()
+            && (self.git.has_snapshot() || self.settings.worktree_removed);
         // Still reading git is not unavailable: don't dim, then brighten.
         let dimmed =
             !enabled && (self.turn.loaded() || self.turn.busy() || self.turn.preparing_worktree());
-        let workspace = if draft {
+        let workspace = if can_pick_workspace {
             bar_trigger(
                 "composer-workspace",
-                if new || linked {
+                if new || linked || self.settings.worktree_removed {
                     "folder-tree"
                 } else {
                     "folder"
@@ -3407,6 +3526,16 @@ impl Render for Conversation {
                     this.response_request(request, window, cx)
                 },
             ));
+        }
+        if let Some(menu) = self.pending_menu.take() {
+            let already_open = if menu == ComposerMenu::Model {
+                self.menu_is(ComposerMenu::Model) || self.mono.models_open()
+            } else {
+                self.menu_is(menu)
+            };
+            if !already_open {
+                self.toggle_menu(menu, window, cx);
+            }
         }
         if self.mono.is_active() {
             self.retire_empty_canvases(true, true, window, cx);
@@ -4459,6 +4588,49 @@ mod menu_tests {
     }
 
     #[gpui::test]
+    fn the_attach_picker_hands_focus_back_to_the_composer(cx: &mut TestAppContext) {
+        let window = conversation(cx);
+        let file = std::env::temp_dir().join(format!(
+            "monocode-attach-focus-{}.txt",
+            monocode_core::util::ids::new_id()
+        ));
+        std::fs::write(&file, "notes").unwrap();
+        for pick in [Some(vec![file.clone()]), None] {
+            window
+                .update(cx, |c, w, cx| {
+                    w.blur(cx);
+                    c.choose_attachments(w, cx);
+                })
+                .unwrap();
+            cx.run_until_parked();
+            assert!(!input_focused(window, cx));
+            let pick = pick.clone();
+            cx.simulate_path_prompt_response(move |_| pick);
+            cx.run_until_parked();
+            // Attaching and cancelling both return to the draft.
+            assert!(input_focused(window, cx));
+        }
+        window
+            .update(cx, |c, _, _| {
+                assert_eq!(c.composer.attachments().paths, vec![file.clone()])
+            })
+            .unwrap();
+        std::fs::remove_file(file).ok();
+        // Focus moved elsewhere while the panel was open (say, to another
+        // session) stays where the user put it.
+        let other = window.update(cx, |_, _, cx| cx.focus_handle()).unwrap();
+        window
+            .update(cx, |c, w, cx| c.choose_attachments(w, cx))
+            .unwrap();
+        cx.run_until_parked();
+        window.update(cx, |_, w, cx| w.focus(&other, cx)).unwrap();
+        cx.simulate_path_prompt_response(|_| None);
+        cx.run_until_parked();
+        assert!(!input_focused(window, cx));
+        assert!(window.update(cx, |_, w, _| other.is_focused(w)).unwrap());
+    }
+
+    #[gpui::test]
     fn loading_regular_conversation_with_receipts_does_not_enable_operator(
         cx: &mut TestAppContext,
     ) {
@@ -4503,6 +4675,228 @@ mod menu_tests {
                 assert!(c.turn.loaded());
                 assert!(!c.turn.receipts().is_empty());
                 assert!(!c.settings.operator_enabled);
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn resolved_claude_alias_update_keeps_catalog_name_and_beside_effort_pill(
+        cx: &mut TestAppContext,
+    ) {
+        let window = conversation(cx);
+        window
+            .update(cx, |view, _, cx| {
+                view.summary.provider = "claude".into();
+                view.composer.set_model(None);
+                view.accounts.set_catalog_for_test(vec![Model {
+                    id: "opus".into(),
+                    name: "Claude Opus (Custom)".into(),
+                    alias_target: Some("claude-opus-5-5".into()),
+                    efforts: vec!["low".into(), "high".into(), "max".into()],
+                    default_effort: Some("high".into()),
+                    fast: false,
+                    thinking: false,
+                    default: true,
+                    tiers: Vec::new(),
+                    controls: Vec::new(),
+                }]);
+                let mut rows = monocode_core::transcript::Transcript::default();
+                rows.begin_prompt(RowRole::User, Some(100), "Hi");
+                rows.begin(RowRole::Assistant);
+                view.transcript.update(cx, |t, cx| {
+                    t.streaming(true, cx);
+                    t.patch(0, rows.rows, cx);
+                });
+                let mut run = Run {
+                    generation: view.turn.submission_generation(),
+                    source_provider: "claude".into(),
+                    source_account: view.settings.account.id.clone(),
+                    worktree_message: String::new(),
+                    model_id: None,
+                };
+                view.apply_update(
+                    crate::runtime::Update {
+                        model: Some("claude-opus-5-5".into()),
+                        ..Default::default()
+                    },
+                    &mut run,
+                    cx,
+                );
+                assert_eq!(
+                    view.model_info().map(|m| m.id.as_str()),
+                    Some("opus"),
+                    "resolved concrete Claude id must still resolve its alias catalog row"
+                );
+                assert!(
+                    !view.model_controls(cx).is_empty(),
+                    "Beside effort pill must stay visible after Event::Model resolves alias"
+                );
+                assert_eq!(view.trigger_effort_label().as_deref(), Some("High"));
+                let turns = view.transcript.read(cx).window_turns();
+                assert_eq!(
+                    turns.values().next().map(|info| info.model.as_str()),
+                    Some("Opus (Custom)"),
+                    "transcript identity must use the matched alias catalog display name"
+                );
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn operator_pill_and_add_menu_stay_active_after_first_turn(cx: &mut TestAppContext) {
+        let window = conversation(cx);
+        window
+            .update(cx, |view, window, cx| {
+                let operator_action =
+                    |view: &Conversation, window: &mut Window, cx: &mut Context<Conversation>| {
+                        let mut events = Vec::new();
+                        let (_, items, _, _) =
+                            view.menu_items(ComposerMenu::Add, &mut events, window, cx);
+                        items
+                            .into_iter()
+                            .find_map(|item| match item {
+                                MenuItem::Action(a) if a.id.as_ref() == "operator" => Some(a),
+                                _ => None,
+                            })
+                            .expect("operator action in + menu")
+                    };
+                assert!(view.operator_pill().is_none());
+                assert!(!operator_action(view, window, cx).checked);
+
+                // Submit a turn with /operator; settings.operator clears while
+                // settings.operator_enabled stays true for the rest of the thread.
+                view.summary.provider = "fixture".into();
+                view.turn.set_loaded(true);
+                view.composer
+                    .input()
+                    .update(cx, |i, cx| i.set_text("check sessions".into(), cx));
+                view.toggle_mode(input::Command::Operator, cx);
+                view.send(cx);
+                assert!(!view.settings.operator);
+                assert!(view.settings.operator_enabled);
+                assert!(view.operator_pill().is_some());
+
+                let item = operator_action(view, window, cx);
+                assert!(item.checked, "+ menu must keep Operator checked");
+                assert_eq!(
+                    item.description.as_deref(),
+                    Some("Operator is on for this thread")
+                );
+
+                // Toggling Operator again does nothing once enabled for the thread.
+                view.toggle_mode(input::Command::Operator, cx);
+                assert!(view.settings.operator_enabled);
+                assert!(!view.settings.operator);
+                assert!(view.composer.input().read(cx).text().is_empty());
+
+                // Remote sessions never show the persistent Operator pill or checked state.
+                view.summary.cwd = "remote://devbox/repo".into();
+                assert!(view.operator_pill().is_none());
+                let remote_item = operator_action(view, window, cx);
+                assert!(remote_item.disabled);
+                assert!(!remote_item.checked);
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn access_menu_and_pill_hide_unsupported_auto_and_step_down_cleanly(cx: &mut TestAppContext) {
+        let window = conversation(cx);
+        window
+            .update(cx, |view, _, cx| {
+                let ids_and_checked = |view: &Conversation| -> Vec<(String, bool)> {
+                    view.mono_access_options()
+                        .into_iter()
+                        .filter_map(|item| match item {
+                            MenuItem::Action(action) => {
+                                Some((action.id.to_string(), action.checked))
+                            }
+                            _ => None,
+                        })
+                        .collect()
+                };
+
+                view.summary.provider = "claude".into();
+                view.settings.access = AccessMode::Auto;
+                assert_eq!(view.supported_access(), AccessMode::Auto);
+                assert!(
+                    ids_and_checked(view)
+                        .iter()
+                        .any(|(id, checked)| id == "access:auto" && *checked),
+                    "Claude offers Auto and checks it"
+                );
+
+                // Switching to Cursor hides Auto and steps display/check down to Auto-accept edits,
+                // while keeping the saved preference untouched if the user switches back.
+                view.summary.provider = "cursor".into();
+                assert_eq!(view.supported_access(), AccessMode::AutoAcceptEdits);
+                let cursor = ids_and_checked(view);
+                assert!(
+                    !cursor.iter().any(|(id, _)| id == "access:auto"),
+                    "Cursor must hide Auto"
+                );
+                assert!(
+                    cursor
+                        .iter()
+                        .any(|(id, checked)| id == "access:auto-accept-edits" && *checked),
+                    "Cursor checks stepped-down Auto-accept edits"
+                );
+                assert_eq!(view.settings.access, AccessMode::Auto);
+
+                // Pi exposes only Read-only and Supervised, stepping Auto down to Supervised.
+                view.summary.provider = "pi".into();
+                assert_eq!(view.supported_access(), AccessMode::Supervised);
+                let pi = ids_and_checked(view);
+                assert_eq!(
+                    pi,
+                    vec![
+                        ("access:read-only".into(), false),
+                        ("access:supervised".into(), true),
+                    ]
+                );
+
+                // Directly invoking an unsupported mode clamps to the provider's supported access.
+                view.summary.provider = "opencode".into();
+                view.menu_choice("access:auto", cx);
+                assert_eq!(view.settings.access, AccessMode::AutoAcceptEdits);
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn externally_removed_worktree_marks_session_recoverable_and_allows_reattach(
+        cx: &mut TestAppContext,
+    ) {
+        let project = crate::shell::scratch_dir::ScratchDir::new("worktree-recovery");
+        let project_cwd = project.to_string_lossy().into_owned();
+        let missing_wt = project.join("gone-worktree").to_string_lossy().into_owned();
+        let window = conversation(cx);
+        window
+            .update(cx, |view, _, cx| {
+                view.summary.cwd = project_cwd.clone();
+                view.summary.has_messages = true;
+                view.settings.worktree_cwd = Some(missing_wt.clone());
+                view.settings.worktree_removed = false;
+                view.turn
+                    .set_status("Worktree directory is missing. Select a branch or worktree.");
+                view.load_git(cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, cx| {
+                assert!(
+                    view.settings.worktree_removed,
+                    "missing local worktree on disk must automatically mark worktree_removed"
+                );
+                assert_eq!(view.execution_cwd(), project_cwd);
+                assert!(
+                    view.use_existing_worktree(&project_cwd, cx),
+                    "started session must unlock worktree reattach once worktree_removed is set"
+                );
+                assert!(!view.settings.worktree_removed);
+                assert!(view.settings.worktree_cwd.is_none());
+                assert_eq!(view.turn.status(), "Ready");
             })
             .unwrap();
     }

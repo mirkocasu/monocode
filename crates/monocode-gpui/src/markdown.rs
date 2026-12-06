@@ -10,7 +10,7 @@ mod selection;
 use crate::markdown_model::{Block, InlineRun, TableAlign};
 use crate::syntax::{HighlightedDocument, SyntaxKind};
 use crate::theme::*;
-pub(crate) use cache::{CacheKey, PreparedRow, RenderCache};
+pub(crate) use cache::{CacheKey, FileLinks, PreparedRow, RenderCache};
 pub(crate) use code_card::{CodeCard, code_card, copyable};
 #[cfg(test)]
 pub(crate) use document::CODE_BUILT;
@@ -33,6 +33,92 @@ pub(crate) struct LinkMenu {
     pub url: String,
     pub position: Point<Pixels>,
     pub base: Option<String>,
+}
+
+/// A `#heading` link, for the view showing the document to scroll to.
+#[derive(Clone, Debug, PartialEq, gpui::Action)]
+#[action(namespace = markdown, no_json)]
+pub(crate) struct OpenAnchor(pub String);
+
+/// GitHub's heading anchor: lowercase, spaces as hyphens, other punctuation
+/// dropped. Repeated headings take `-1`, `-2`… in `heading_anchor_index`.
+pub(crate) fn heading_slug(text: &str) -> String {
+    text.trim()
+        .to_lowercase()
+        .chars()
+        .filter_map(|c| match c {
+            ' ' => Some('-'),
+            '-' | '_' => Some(c),
+            c if c.is_alphanumeric() => Some(c),
+            _ => None,
+        })
+        .collect()
+}
+
+fn percent_decode(raw: &str) -> String {
+    if !raw.contains('%') {
+        return raw.to_owned();
+    }
+    let bytes = raw.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] == b'%'
+            && at + 2 < bytes.len()
+            && let Ok(hex) = std::str::from_utf8(&bytes[at + 1..at + 3])
+            && let Ok(byte) = u8::from_str_radix(hex, 16)
+        {
+            decoded.push(byte);
+            at += 3;
+        } else {
+            decoded.push(bytes[at]);
+            at += 1;
+        }
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
+/// Finds the first row whose heading slug matches `anchor`, skipping
+/// continuation rows and avoiding collisions when an earlier heading already
+/// claimed `<base>-1`.
+pub(crate) fn heading_anchor_index<'a>(
+    rows: impl IntoIterator<Item = Option<&'a MarkdownRow>>,
+    anchor: &str,
+) -> Option<usize> {
+    let wanted = percent_decode(anchor).to_lowercase();
+    if wanted.is_empty() {
+        return None;
+    }
+    let mut used = std::collections::HashSet::<String>::new();
+    for (ix, row) in rows.into_iter().enumerate() {
+        let Some(md) = row else {
+            continue;
+        };
+        let Part::Text { runs, heading } = &md.part else {
+            continue;
+        };
+        if *heading == 0 || md.continued {
+            continue;
+        }
+        let text: String = runs.iter().map(|run| run.text.as_str()).collect();
+        let base = heading_slug(&text);
+        let slug = if used.insert(base.clone()) {
+            base
+        } else {
+            let mut n = 1usize;
+            loop {
+                let candidate = format!("{base}-{n}");
+                if used.insert(candidate.clone()) {
+                    break candidate;
+                }
+                n += 1;
+            }
+        };
+        if slug == wanted {
+            return Some(ix);
+        }
+    }
+    None
 }
 
 #[derive(Default)]
@@ -668,6 +754,7 @@ fn rich_inline(
             children.push(
                 div()
                     .id(SharedString::from(format!("{id}-code-{run_ix}")))
+                    .debug_selector(move || format!("rich-code-{run_ix}"))
                     .flex()
                     .items_center()
                     .gap_1()
@@ -698,7 +785,9 @@ fn rich_inline(
                             })
                             .child(crate::activity::file_icon(&text, 14.))
                     })
-                    .child(child)
+                    // As a flex item, text would keep its unwrapped width and
+                    // spill past the chip in narrow table cells; let it wrap.
+                    .child(div().min_w_0().child(child))
                     .into_any_element(),
             );
             offset += run.text.len();
@@ -880,26 +969,70 @@ pub(crate) fn file_target(raw: &str, base: &str, line: Option<usize>) -> String 
         (location, _) => location_target(&path, location),
     }
 }
+/// `raw` resolved against uniquely touched session files first (`#986`),
+/// falling back to `base`; `line` stands in when `raw` carries no location.
+pub(crate) fn file_target_with_touched(
+    raw: &str,
+    base: &str,
+    touched: &[std::path::PathBuf],
+    line: Option<usize>,
+) -> String {
+    let cwd = (!base.is_empty()).then_some(std::path::Path::new(base));
+    if let Some(matched) = monocode_core::files::resolve_touched_file(raw, cwd, touched) {
+        let (_, location) = crate::file_editor::split_location(raw);
+        let path = matched.to_string_lossy();
+        return match (location, line) {
+            (None, Some(line)) => format!("{path}:{line}"),
+            (location, _) => location_target(&path, location),
+        };
+    }
+    file_target(raw, base, line)
+}
 /// Bind preview links to their document, independent of the focused pane.
 pub(crate) fn resolve_file_links(row: &mut MarkdownRow, base: &str) {
-    fn resolve(runs: &mut [InlineRun], base: &str) {
+    resolve_file_links_with(
+        row,
+        &FileLinks::Base {
+            base: base.to_owned(),
+            touched: Arc::from([]),
+        },
+    );
+}
+/// Bind preview links according to `links` (`Relative` for Mono chats without
+/// baking `$HOME`, or `Base` with optional session-touched files).
+pub(crate) fn resolve_file_links_with(row: &mut MarkdownRow, links: &FileLinks) {
+    fn resolve(runs: &mut [InlineRun], links: &FileLinks) {
         for run in runs {
-            let target =
-                run.style.link.clone().or_else(|| {
-                    (run.style.code && is_file_chip(&run.text)).then(|| run.text.clone())
-                });
-            if let Some(target) = target
-                && link_kind(&target) == LinkKind::File
-            {
-                run.style.link = Some(file_target(&target, base, None));
+            match links {
+                FileLinks::None => {}
+                FileLinks::Relative => {
+                    if run.style.link.is_none()
+                        && run.style.code
+                        && is_file_chip(&run.text)
+                        && link_kind(&run.text) == LinkKind::File
+                    {
+                        run.style.link = Some(run.text.clone());
+                    }
+                }
+                FileLinks::Base { base, touched } => {
+                    let target = run.style.link.clone().or_else(|| {
+                        (run.style.code && is_file_chip(&run.text)).then(|| run.text.clone())
+                    });
+                    if let Some(target) = target
+                        && link_kind(&target) == LinkKind::File
+                    {
+                        run.style.link =
+                            Some(file_target_with_touched(&target, base, touched, None));
+                    }
+                }
             }
         }
     }
     match &mut row.part {
-        Part::Text { runs, .. } => resolve(runs, base),
+        Part::Text { runs, .. } => resolve(runs, links),
         Part::Table { cells, .. } => {
             for runs in cells.iter_mut().flatten() {
-                resolve(runs, base);
+                resolve(runs, links);
             }
         }
         _ => {}
@@ -907,6 +1040,12 @@ pub(crate) fn resolve_file_links(row: &mut MarkdownRow, base: &str) {
 }
 
 fn open_link(url: &str, window: &mut Window, cx: &mut App) {
+    if let Some(anchor) = url.strip_prefix('#') {
+        if !anchor.is_empty() {
+            window.dispatch_action(Box::new(OpenAnchor(anchor.into())), cx);
+        }
+        return;
+    }
     match link_kind(url) {
         LinkKind::Web => cx.open_url(url),
         LinkKind::File => {
@@ -1037,6 +1176,7 @@ pub(crate) fn body(
                                         cells.get(col).map(Vec::as_slice).unwrap_or_default();
                                     let prepared = prepared_cells[ix].get(col);
                                     div()
+                                        .debug_selector(move || format!("table-cell-{ix}-{col}"))
                                         .w(px(*width))
                                         .min_w(px(160.))
                                         .flex_grow(*width)
@@ -1438,6 +1578,70 @@ mod inline_tests {
     }
 
     #[test]
+    fn touched_files_resolve_bare_filenames_without_rewriting_explicit_paths() {
+        let touched = vec![std::path::PathBuf::from(
+            "/Users/me/agents/sales/notes/NOTES.md",
+        )];
+        let links = FileLinks::Base {
+            base: "/repo".into(),
+            touched: touched.clone().into(),
+        };
+        let mut chip_row = parse_full(
+            "Updated `NOTES.md:12` and [Notes](NOTES.md) and `/repo/NOTES.md` and `main.rs`.",
+        )
+        .blocks
+        .into_iter()
+        .flat_map(|b| rows(&b.block))
+        .next()
+        .unwrap();
+        resolve_file_links_with(&mut chip_row, &links);
+        let Part::Text { runs, .. } = &chip_row.part else {
+            panic!("expected text row");
+        };
+        let linked: Vec<(&str, Option<&str>)> = runs
+            .iter()
+            .filter(|r| r.style.link.is_some())
+            .map(|r| (r.text.as_str(), r.style.link.as_deref()))
+            .collect();
+        assert_eq!(
+            linked,
+            vec![
+                (
+                    "NOTES.md:12",
+                    Some("/Users/me/agents/sales/notes/NOTES.md:12:1")
+                ),
+                ("Notes", Some("/Users/me/agents/sales/notes/NOTES.md")),
+                ("/repo/NOTES.md", Some("/repo/NOTES.md")),
+                ("main.rs", Some("/repo/main.rs")),
+            ]
+        );
+
+        // Relative mode (Mono chats) activates file chips without baking $HOME.
+        let mut mono_row = parse_full("See `NOTES.md:12` and [Other](README.md).")
+            .blocks
+            .into_iter()
+            .flat_map(|b| rows(&b.block))
+            .next()
+            .unwrap();
+        resolve_file_links_with(&mut mono_row, &FileLinks::Relative);
+        let Part::Text { runs, .. } = &mono_row.part else {
+            panic!("expected text row");
+        };
+        let mono_links: Vec<(&str, Option<&str>)> = runs
+            .iter()
+            .filter(|r| r.style.link.is_some())
+            .map(|r| (r.text.as_str(), r.style.link.as_deref()))
+            .collect();
+        assert_eq!(
+            mono_links,
+            vec![
+                ("NOTES.md:12", Some("NOTES.md:12")),
+                ("Other", Some("README.md")),
+            ]
+        );
+    }
+
+    #[test]
     fn long_paragraphs_split_between_words_and_continue_their_row() {
         // The code span straddles the first part's byte limit.
         let text = format!(
@@ -1461,6 +1665,78 @@ mod inline_tests {
             rows.iter()
                 .any(|row| matches!(&row.part, Part::Text { runs, .. }
             if runs.iter().any(|run| run.style.code && run.text == "src/main.rs")))
+        );
+    }
+
+    #[test]
+    fn heading_anchor_index_handles_percent_encoding_first_row_and_collisions() {
+        let rows = text_rows(
+            "# Café Setup\n\n## Notes 1\n\n## Notes\n\n## Notes\n",
+            None,
+            false,
+        );
+        let refs = || rows.iter().map(Some);
+        assert_eq!(heading_anchor_index(refs(), "caf%C3%A9-setup"), Some(0));
+        assert_eq!(heading_anchor_index(refs(), "notes-1"), Some(1));
+        assert_eq!(heading_anchor_index(refs(), "notes"), Some(2));
+        // Second "## Notes" skips already-used "notes-1" and resolves to "notes-2".
+        assert_eq!(heading_anchor_index(refs(), "notes-2"), Some(3));
+        assert_eq!(heading_anchor_index(refs(), ""), None);
+    }
+}
+
+#[cfg(test)]
+mod table_wrap_tests {
+    use super::*;
+    use crate::markdown_model::InlineStyle;
+    use gpui::{Context, TestAppContext};
+
+    const PATH: &str = "/Users/me/workspace/project/.worktrees/branch-name/mash1/loyalty_stored_value/docs/prd/card-programs.md";
+
+    fn cell(text: &str, code: bool) -> Vec<InlineRun> {
+        vec![InlineRun {
+            text: text.into(),
+            style: InlineStyle {
+                code,
+                ..Default::default()
+            },
+        }]
+    }
+
+    struct Fixture;
+    impl gpui::Render for Fixture {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let row = rows(&Block::Table {
+                header: vec![cell("Path", false), cell("BRs", false)],
+                rows: vec![vec![cell(PATH, true), cell("New: BR-19, BR-20", false)]],
+                align: vec![TableAlign::Left, TableAlign::Left],
+            })
+            .remove(0);
+            div()
+                .w(px(420.))
+                .child(body(&row, "table".into(), Tone::Normal, None, None, None))
+        }
+    }
+
+    #[gpui::test]
+    fn long_inline_code_wraps_inside_its_table_cell(cx: &mut TestAppContext) {
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| cx.new(|_| Fixture))
+                .unwrap()
+        });
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+        let cell = visual.debug_bounds("table-cell-1-0").unwrap();
+        let next = visual.debug_bounds("table-cell-1-1").unwrap();
+        let code = visual.debug_bounds("rich-code-0").unwrap();
+        assert!(
+            code.right() <= cell.right() && code.right() <= next.left(),
+            "code {code:?} overflows cell {cell:?} into {next:?}"
+        );
+        assert!(
+            code.size.height > px(24.),
+            "long inline code did not wrap: {code:?}"
         );
     }
 }

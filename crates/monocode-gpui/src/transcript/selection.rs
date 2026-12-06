@@ -33,6 +33,11 @@ struct State {
     quote: bool,
     drag: Option<Drag>,
     menu: Option<Point<Pixels>>,
+    copied: Option<std::time::Instant>,
+    /// The selected text, read once when the menu opens rather than on every
+    /// frame it stays open. A rebuild that changes this text clears the
+    /// whole selection, so the cached text never goes stale.
+    menu_text: Option<SharedString>,
     layouts: HashMap<(RowKey, usize, usize), Fragment>,
 }
 struct Fragment {
@@ -60,6 +65,8 @@ impl Selection {
     pub(super) fn hide_menu(&self) {
         let mut state = self.0.borrow_mut();
         state.menu = None;
+        state.menu_text = None;
+        state.copied = None;
         state.drag = None;
     }
     pub(super) fn clear_if_not_dragging(&self) {
@@ -78,7 +85,14 @@ impl Selection {
         state.head = None;
         state.drag = None;
         state.menu = None;
+        state.menu_text = None;
+        state.copied = None;
         state.layouts.clear();
+    }
+    /// Whether the anchor and head enclose some text.
+    pub(super) fn has_range(&self) -> bool {
+        let state = self.0.borrow();
+        state.anchor.is_some() && state.anchor != state.head
     }
     pub(super) fn begin_frame(&self) {
         self.0.borrow_mut().layouts.clear();
@@ -109,6 +123,7 @@ impl Selection {
     }
 }
 const MENU_DELAY: std::time::Duration = std::time::Duration::from_millis(300);
+const COPIED_DELAY: std::time::Duration = std::time::Duration::from_millis(700);
 /// The top centre of the selection's first line, rather than the pointer.
 fn menu_anchor(state: &State) -> Option<Point<Pixels>> {
     let (a, b) = (state.anchor?, state.head?);
@@ -261,6 +276,8 @@ impl TextSelection {
                         moved: false,
                     });
                     state.menu = None;
+                    state.menu_text = None;
+                    state.copied = None;
                     drop(state);
                     if let Some(focus) = &view.selection_focus {
                         window.focus(focus, cx)
@@ -389,18 +406,16 @@ impl TranscriptView {
         quote: bool,
         cx: &Context<Self>,
     ) -> Option<crate::markdown::Selection> {
-        (!self.mode.is_document_like()).then(|| {
-            crate::markdown::Selection::new(TextSelection {
-                state: self.selection.clone(),
-                view: cx.weak_entity(),
-                row,
-                response,
-                offset: 0,
-                quote,
-                row_text: None,
-                cursor: gpui::CursorStyle::IBeam,
-            })
-        })
+        Some(crate::markdown::Selection::new(TextSelection {
+            state: self.selection.clone(),
+            view: cx.weak_entity(),
+            row,
+            response,
+            offset: 0,
+            quote: quote && !self.mode.is_document_like(),
+            row_text: None,
+            cursor: gpui::CursorStyle::IBeam,
+        }))
     }
     pub(super) fn move_selection(
         &mut self,
@@ -481,6 +496,7 @@ impl TranscriptView {
             return;
         }
         state.menu = None;
+        state.menu_text = None;
         let (anchor, head) = (state.anchor, state.head);
         drop(state);
         cx.notify();
@@ -493,16 +509,28 @@ impl TranscriptView {
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(MENU_DELAY).await;
             let _ = this.update(cx, |this, cx| {
+                let text = this.selected_text();
                 let mut state = this.selection.0.borrow_mut();
                 if state.drag.is_some() || state.anchor != anchor || state.head != head {
                     return;
                 }
+                state.menu_text = text.map(SharedString::from);
                 state.menu = Some(menu_anchor(&state).unwrap_or(fallback));
                 drop(state);
                 cx.notify();
             });
         })
         .detach();
+    }
+    /// The key of the prose row reading `text`, for tests that drag across it.
+    #[cfg(test)]
+    pub(crate) fn prose_key(&self, text: &str) -> Option<RowKey> {
+        self.rows
+            .iter()
+            .find(|row| {
+                matches!(&row.body, Body::Markdown(md) if crate::markdown::selection_text(md) == text)
+            })
+            .map(|row| row.key)
     }
     pub(super) fn selected_text(&self) -> Option<String> {
         let state = self.selection.0.borrow();
@@ -556,13 +584,42 @@ impl TranscriptView {
             cx.stop_propagation()
         }
     }
+    /// Copy from the menu, show "Copied" briefly, then close it.
+    fn copy_menu_selection(&mut self, text: String, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        let born = std::time::Instant::now();
+        self.selection.0.borrow_mut().copied = Some(born);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(COPIED_DELAY).await;
+            let _ = this.update(cx, |this, cx| {
+                let state = this.selection.0.borrow();
+                let pending = state.copied == Some(born) && state.menu.is_some();
+                drop(state);
+                if pending {
+                    this.selection.clear();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
     pub(super) fn selection_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let state = self.selection.0.borrow();
         let position = state.menu?;
         let quote = state.quote;
+        let copied = state.copied.is_some();
         let response = state.response;
+        let cached = state.menu_text.clone();
         drop(state);
-        let text = self.selected_text()?;
+        let text = match cached {
+            Some(text) => text,
+            None => {
+                let text = SharedString::from(self.selected_text()?);
+                self.selection.0.borrow_mut().menu_text = Some(text.clone());
+                text
+            }
+        };
         let copy = text.clone();
         let note = text.clone();
         let turn = self
@@ -573,6 +630,7 @@ impl TranscriptView {
         let button = |id: &'static str, label: &'static str, glyph: &'static str| {
             div()
                 .id(id)
+                .debug_selector(move || id.into())
                 .role(Role::Button)
                 .aria_label(label)
                 .flex()
@@ -587,69 +645,75 @@ impl TranscriptView {
                 .child(icon(glyph, 14.))
                 .child(label)
         };
-        let panel = div()
-            .id("transcript-selection-actions")
-            .role(Role::Toolbar)
-            .aria_label("Selected text actions")
-            .p_1()
-            .min_w(px(144.))
-            .flex()
-            .flex_col()
-            .gap(px(2.))
-            .child(
-                button("selection-copy", "Copy", "copy").on_click(cx.listener(
-                    move |_, _, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))
-                    },
-                )),
-            )
-            .when(quote, |d| {
-                d.child(
-                    button("selection-chat", "Add to chat", "comment-add").on_click(cx.listener(
-                        move |this, _, window, cx| {
-                            if this.mode.is_mono() {
-                                cx.emit(MonoResponseAction::Quote {
-                                    text: text.clone(),
-                                    window: window.window_handle(),
-                                })
-                            } else {
-                                cx.emit(ResponseRequest::QuoteSelection { text: text.clone() })
-                            }
-                            this.selection.clear();
-                            cx.notify();
-                        },
-                    )),
+        let panel =
+            div()
+                .id("transcript-selection-actions")
+                .role(Role::Toolbar)
+                .aria_label("Selected text actions")
+                .p_1()
+                .min_w(px(144.))
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(
+                    button(
+                        "selection-copy",
+                        if copied { "Copied" } else { "Copy" },
+                        if copied { "check" } else { "copy" },
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.copy_menu_selection(copy.to_string(), cx)
+                    })),
                 )
-            })
-            .when(quote, |d| {
-                d.child(
-                    button("selection-note", "Add to notes", "response-note").on_click(
-                        cx.listener(move |this, _, _, cx| {
-                            if this.indexed.note_pending.insert(turn) {
-                                cx.emit(ResponseRequest::SaveNote {
-                                    turn,
-                                    text: note.clone(),
-                                    selection: true,
-                                });
-                                cx.notify()
-                            }
-                        }),
-                    ),
-                )
-            })
-            .when_some(self.indexed.note_error.get(&turn), |d, error| {
-                d.child(
-                    div()
-                        .id("selection-note-error")
-                        .role(Role::Alert)
-                        .max_w(px(280.))
-                        .px_2p5()
-                        .py_1()
-                        .text_size(px(11.))
-                        .text_color(rgb(crate::ui::DANGER))
-                        .child(format!("Could not save note: {error}")),
-                )
-            });
+                .when(quote, |d| {
+                    d.child(
+                        button("selection-chat", "Add to chat", "comment-add").on_click(
+                            cx.listener(move |this, _, window, cx| {
+                                if this.mode.is_mono() {
+                                    cx.emit(MonoResponseAction::Quote {
+                                        text: text.to_string(),
+                                        window: window.window_handle(),
+                                    })
+                                } else {
+                                    cx.emit(ResponseRequest::QuoteSelection {
+                                        text: text.to_string(),
+                                    })
+                                }
+                                this.selection.clear();
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                })
+                .when(quote, |d| {
+                    d.child(
+                        button("selection-note", "Add to notes", "response-note").on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                if this.indexed.note_pending.insert(turn) {
+                                    cx.emit(ResponseRequest::SaveNote {
+                                        turn,
+                                        text: note.to_string(),
+                                        selection: true,
+                                    });
+                                    cx.notify()
+                                }
+                            }),
+                        ),
+                    )
+                })
+                .when_some(self.indexed.note_error.get(&turn), |d, error| {
+                    d.child(
+                        div()
+                            .id("selection-note-error")
+                            .role(Role::Alert)
+                            .max_w(px(280.))
+                            .px_2p5()
+                            .py_1()
+                            .text_size(px(11.))
+                            .text_color(rgb(crate::ui::DANGER))
+                            .child(format!("Could not save note: {error}")),
+                    )
+                });
         let weak = cx.weak_entity();
         Some(
             popover("transcript-selection", Anchor::Point(position))
@@ -659,7 +723,10 @@ impl TranscriptView {
                 .child(panel)
                 .on_dismiss(move |_, cx| {
                     let _ = weak.update(cx, |this, cx| {
-                        this.selection.0.borrow_mut().menu = None;
+                        let mut state = this.selection.0.borrow_mut();
+                        state.menu = None;
+                        state.menu_text = None;
+                        drop(state);
                         cx.notify()
                     });
                 })
@@ -668,6 +735,45 @@ impl TranscriptView {
     }
 }
 
+/// Drag across the rendered prose row reading `text` in a document view, with
+/// real mouse events, and wait out the selection menu's delay.
+#[cfg(test)]
+pub(crate) fn drag_across_prose(
+    cx: &mut gpui::VisualTestContext,
+    view: &Entity<TranscriptView>,
+    text: &str,
+) {
+    let key = view
+        .read_with(cx, |view, _| view.prose_key(text))
+        .expect("the paragraph is rendered");
+    let selector: &'static str = Box::leak(format!("document-prose-{key}").into_boxed_str());
+    assert!(
+        cx.debug_bounds(selector).is_some(),
+        "the paragraph is on screen"
+    );
+    // The text itself, inside any indent its row draws around it.
+    let row = view.read_with(cx, |view, _| {
+        let state = view.selection.0.borrow();
+        state
+            .layouts
+            .values()
+            .find(|fragment| fragment.row == key)
+            .expect("the paragraph is selectable")
+            .layout
+            .bounds()
+    });
+    let y = row.center().y;
+    let (start, end) = (
+        gpui::point(row.left() + px(1.), y),
+        gpui::point(row.right() - px(1.), y),
+    );
+    cx.simulate_mouse_down(start, gpui::MouseButton::Left, Default::default());
+    cx.simulate_mouse_move(end, gpui::MouseButton::Left, Default::default());
+    cx.simulate_mouse_up(end, gpui::MouseButton::Left, Default::default());
+    cx.run_until_parked();
+    cx.executor().advance_clock(MENU_DELAY * 2);
+    cx.run_until_parked();
+}
 #[cfg(test)]
 impl TranscriptView {
     /// Select `bytes` of row `row`, with the menu open, as a finished drag does.
@@ -686,6 +792,10 @@ impl TranscriptView {
     }
     pub(super) fn selection_menu_hidden_for_test(&self) -> bool {
         self.selection.0.borrow().menu.is_none()
+    }
+    /// Whether the selection menu is open.
+    pub(crate) fn selection_menu_open(&self) -> bool {
+        self.selection.0.borrow().menu.is_some()
     }
 }
 
@@ -707,6 +817,105 @@ mod tests {
             {let mut selection=view.selection.0.borrow_mut();let anchor=selection.anchor;selection.anchor=selection.head;selection.head=anchor;}
             assert_eq!(view.selected_text().as_deref(),Some("café.\nlet x = 1;"));
             view.selection.clear();assert!(view.selected_text().is_none());
+        });
+    }
+    fn select_hello(
+        view: &mut TranscriptView,
+        cx: &mut Context<TranscriptView>,
+    ) -> (RowKey, String) {
+        view.patch(
+            0,
+            vec![Row {
+                role: "assistant".into(),
+                text: "Hello **café**.".into(),
+                first: true,
+                sent_at: None,
+                action: None,
+            }],
+            cx,
+        );
+        let key = view
+            .rows
+            .iter()
+            .find(|row| matches!(&row.body, Body::Markdown(_)))
+            .unwrap()
+            .key;
+        {
+            let mut selection = view.selection.0.borrow_mut();
+            selection.response = 0;
+            selection.quote = true;
+            selection.anchor = Some(Position { row: key, byte: 0 });
+            selection.head = Some(Position { row: key, byte: 5 });
+            selection.menu = Some(gpui::point(px(10.), px(10.)));
+        }
+        (key, view.selected_text().unwrap())
+    }
+    #[gpui::test]
+    fn menu_copy_shows_copied_then_closes_the_menu(cx: &mut TestAppContext) {
+        let view = cx.new(|_| TranscriptView::new());
+        view.update(cx, |view, cx| {
+            let (_, text) = select_hello(view, cx);
+            assert_eq!(text, "Hello");
+            view.copy_menu_selection(text, cx);
+            assert!(view.selection.0.borrow().copied.is_some());
+            assert!(view.selection.0.borrow().menu.is_some());
+            assert!(view.selection_menu(cx).is_some());
+        });
+        assert_eq!(
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .as_deref(),
+            Some("Hello")
+        );
+        cx.executor().advance_clock(COPIED_DELAY / 2);
+        cx.run_until_parked();
+        view.update(cx, |view, _| {
+            assert!(view.selection.0.borrow().copied.is_some());
+            assert!(view.selection.0.borrow().menu.is_some());
+        });
+        cx.executor().advance_clock(COPIED_DELAY);
+        cx.run_until_parked();
+        view.update(cx, |view, cx| {
+            let state = view.selection.0.borrow();
+            assert!(state.copied.is_none() && state.menu.is_none() && state.anchor.is_none());
+            drop(state);
+            assert!(view.selected_text().is_none());
+            assert!(view.selection_menu(cx).is_none());
+        });
+    }
+    #[gpui::test]
+    fn menu_copy_timer_leaves_a_newer_selection_alone(cx: &mut TestAppContext) {
+        let view = cx.new(|_| TranscriptView::new());
+        view.update(cx, |view, cx| {
+            let (key, text) = select_hello(view, cx);
+            view.copy_menu_selection(text, cx);
+            // A new press resets the feedback and selects another range.
+            let mut state = view.selection.0.borrow_mut();
+            state.copied = None;
+            state.menu = None;
+            state.anchor = Some(Position { row: key, byte: 6 });
+            state.head = Some(Position { row: key, byte: 10 });
+        });
+        cx.executor().advance_clock(COPIED_DELAY * 2);
+        cx.run_until_parked();
+        view.update(cx, |view, _| {
+            assert!(view.selection.0.borrow().anchor.is_some())
+        });
+    }
+    #[gpui::test]
+    fn menu_copy_timer_keeps_the_selection_after_an_outside_dismiss(cx: &mut TestAppContext) {
+        let view = cx.new(|_| TranscriptView::new());
+        view.update(cx, |view, cx| {
+            let (_, text) = select_hello(view, cx);
+            view.copy_menu_selection(text, cx);
+            // The popover's on_dismiss only closes the menu.
+            view.selection.0.borrow_mut().menu = None;
+        });
+        cx.executor().advance_clock(COPIED_DELAY * 2);
+        cx.run_until_parked();
+        view.update(cx, |view, _| {
+            let state = view.selection.0.borrow();
+            assert!(state.anchor.is_some() && state.head.is_some());
         });
     }
     #[test]
@@ -771,6 +980,140 @@ mod tests {
                 });
             }
             assert_eq!(view.selected_text(), Some(paragraph));
+        });
+    }
+    fn row(role: &str, text: &str) -> Row {
+        Row {
+            role: role.into(),
+            text: text.into(),
+            first: true,
+            sent_at: None,
+            action: None,
+        }
+    }
+    #[gpui::test]
+    fn documents_select_with_the_mouse_and_keep_it_through_in_place_updates(
+        cx: &mut TestAppContext,
+    ) {
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            TranscriptView::document("# QA note\n\nSelect **this** text.".into(), cx)
+        });
+        cx.run_until_parked();
+        drag_across_prose(cx, &view, "Select this text.");
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.selected_text().as_deref(), Some("Select this text."));
+            assert!(
+                !view.selection.0.borrow().quote,
+                "documents offer Copy alone"
+            );
+        });
+        // A streaming plan patches its reader rather than replacing it.
+        view.update(cx, |view, cx| {
+            view.set_document_text("# QA note\n\nSelect **this** text.\n\nMore.".into(), cx)
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.selected_text().as_deref(), Some("Select this text."))
+        });
+    }
+    #[gpui::test]
+    fn replacing_the_selected_text_clears_the_selection_and_its_menu(cx: &mut TestAppContext) {
+        let (view, cx) =
+            cx.add_window_view(|_, cx| TranscriptView::document("Select this text.".into(), cx));
+        cx.run_until_parked();
+        drag_across_prose(cx, &view, "Select this text.");
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.selected_text().as_deref(), Some("Select this text."));
+            assert!(view.selection_menu_open());
+        });
+        // The same coordinates now hold words the reader never selected.
+        view.update(cx, |view, cx| {
+            view.set_document_text("Different words!".into(), cx)
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.selected_text(), None, "no silent retarget");
+            assert!(!view.selection_menu_open(), "the Copy menu goes with it");
+        });
+    }
+    #[gpui::test]
+    fn a_streamed_delta_that_reparses_the_selection_clears_it(cx: &mut TestAppContext) {
+        let (view, cx) =
+            cx.add_window_view(|_, cx| TranscriptView::document("Read [secret".into(), cx));
+        cx.run_until_parked();
+        // Drag across "sec" alone.
+        let (a, b) = view.read_with(cx, |view, _| {
+            let state = view.selection.0.borrow();
+            let fragment = state
+                .layouts
+                .values()
+                .find(|fragment| fragment.text.as_ref() == "Read [secret")
+                .expect("the paragraph is selectable");
+            let at = |index| {
+                let point = fragment.layout.position_for_index(index).unwrap();
+                gpui::point(point.x + px(1.), point.y + px(8.))
+            };
+            (at(6), at(9))
+        });
+        cx.simulate_mouse_down(a, MouseButton::Left, Default::default());
+        cx.simulate_mouse_move(b, MouseButton::Left, Default::default());
+        cx.simulate_mouse_up(b, MouseButton::Left, Default::default());
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.selected_text().as_deref(), Some("sec"))
+        });
+        // The next delta closes the link, so "[" leaves the rendered text and
+        // the old offsets would read "ecr".
+        view.update(cx, |view, cx| {
+            view.set_document_text("Read [secret](https://example.com)".into(), cx)
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| assert_eq!(view.selected_text(), None));
+    }
+    fn tool(id: &str, state: ToolState) -> Row {
+        let call = ToolCall {
+            id: id.into(),
+            name: "Bash".into(),
+            input: format!(r#"{{"command":"cargo test {id}"}}"#),
+            output: String::new().into(),
+            state,
+            panel: None,
+            display: None,
+        };
+        row("tool", &serde_json::to_string(&call).unwrap())
+    }
+    #[gpui::test]
+    fn activity_reasoning_selects_like_its_code_and_survives_new_rows(cx: &mut TestAppContext) {
+        // Opening a phase or "Thinking" animates its text into place; hold it still.
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let rows = vec![
+            row("reasoning", "Checking the **plan** first."),
+            tool("1", ToolState::Completed),
+        ];
+        let (view, cx) = cx.add_window_view(|_, cx| TranscriptView::activity(rows, cx));
+        // Open the turn's steps and its "Thinking", as a reader would.
+        view.update(cx, |view, cx| {
+            view.toggle_phase(0, true, cx);
+            view.toggle(0, cx);
+        });
+        cx.run_until_parked();
+        drag_across_prose(cx, &view, "Checking the plan first.");
+        view.read_with(cx, |view, _| {
+            assert_eq!(
+                view.selected_text().as_deref(),
+                Some("Checking the plan first.")
+            )
+        });
+        // The Mono panel patches a live turn's next step into the open view.
+        view.update(cx, |view, cx| {
+            view.patch(2, vec![tool("2", ToolState::Running)], cx)
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(
+                view.selected_text().as_deref(),
+                Some("Checking the plan first.")
+            )
         });
     }
 }

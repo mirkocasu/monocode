@@ -211,6 +211,8 @@ pub(crate) struct FileEditor {
     svg_width: Option<u32>,
     /// A failed save, stage or edit, shown above the body.
     notice: Option<String>,
+    copied_path: crate::ui::Feedback<()>,
+    retry_failed: crate::ui::Feedback<()>,
     disk_changed: bool,
     loading: bool,
     pub saving: bool,
@@ -382,6 +384,8 @@ impl FileEditor {
             svg_wanted: Rc::default(),
             svg_width: None,
             notice: None,
+            copied_path: crate::ui::Feedback::default(),
+            retry_failed: crate::ui::Feedback::default(),
             disk_changed: false,
             loading: false,
             saving: false,
@@ -491,6 +495,10 @@ impl FileEditor {
             return;
         }
         self.loading = true;
+        if force {
+            self.retry_failed.clear(&());
+            cx.notify();
+        }
         let path = PathBuf::from(&self.path);
         let shown = self
             .media()
@@ -507,6 +515,7 @@ impl FileEditor {
                 this.loading = false;
                 match result {
                     Ok((stat, Some(loaded))) => {
+                        this.retry_failed.clear(&());
                         this.stat = stat;
                         this.show(loaded, force, cx);
                         // A changed file has a new gutter; one that did not
@@ -515,8 +524,12 @@ impl FileEditor {
                             this.refresh_git(cx);
                         }
                     }
-                    Ok((_, None)) => {}
-                    Err(error) => this.load_failed(error, cx),
+                    Ok((_, None)) => {
+                        if force {
+                            cx.notify();
+                        }
+                    }
+                    Err(error) => this.load_failed(error, force, cx),
                 }
             });
         })
@@ -637,12 +650,26 @@ impl FileEditor {
     }
     /// A read error replaces only a placeholder; a shown file stays up, a
     /// text one with the error above it.
-    fn load_failed(&mut self, error: String, cx: &mut Context<Self>) {
+    fn load_failed(&mut self, error: String, force: bool, cx: &mut Context<Self>) {
         match &self.body {
             Body::Text(_) if self.notice.as_ref() != Some(&error) => self.notice = Some(error),
             Body::Opening => self.body = Body::Failed(error),
             Body::Failed(old) if *old != error => self.body = Body::Failed(error),
-            _ => return,
+            Body::Failed(_) if force => {
+                self.retry_failed.flash(
+                    (),
+                    Duration::from_millis(1500),
+                    |this| &mut this.retry_failed,
+                    cx,
+                );
+                return;
+            }
+            _ => {
+                if force {
+                    cx.notify();
+                }
+                return;
+            }
         }
         cx.notify();
     }
@@ -983,6 +1010,15 @@ impl FileEditor {
         })
         .detach();
     }
+    fn copy_path(&mut self, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(self.path.clone()));
+        self.copied_path.flash(
+            (),
+            Duration::from_millis(1500),
+            |this| &mut this.copied_path,
+            cx,
+        );
+    }
     fn reveal(&mut self, cx: &mut Context<Self>) {
         let reveal = file_actions::reveal(std::path::Path::new(&self.path), cx);
         cx.spawn(async move |this, cx| {
@@ -1318,11 +1354,13 @@ impl gpui::Render for FileEditor {
                                 .items_center()
                                 .gap_2()
                                 .child(
-                                    file_actions::button("retry-file", "Retry")
-                                        .bg(content(0.1))
-                                        .on_click(
-                                            cx.listener(|this, _, _, cx| this.load(true, cx)),
-                                        ),
+                                    file_actions::button(
+                                        "retry-file",
+                                        if self.loading { "Retrying…" } else { "Retry" },
+                                    )
+                                    .bg(content(0.1))
+                                    .when(self.loading, |d| d.opacity(0.6))
+                                    .on_click(cx.listener(|this, _, _, cx| this.load(true, cx))),
                                 )
                                 .when(local, |d| {
                                     d.child(
@@ -1333,11 +1371,23 @@ impl gpui::Render for FileEditor {
                                             ),
                                     )
                                 })
-                                .child(file_actions::copy_path_button(
-                                    "copy-file-path",
-                                    self.path.clone(),
-                                )),
+                                .child(
+                                    file_actions::copy_path_button(
+                                        "copy-file-path",
+                                        self.copied_path.is_shown(&()),
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| this.copy_path(cx))),
+                                ),
                         )
+                        .when(self.retry_failed.is_shown(&()), |d| {
+                            d.child(
+                                div()
+                                    .debug_selector(|| "retry-file-feedback".into())
+                                    .text_size(px(11.))
+                                    .text_color(content(0.6))
+                                    .child("Still unavailable"),
+                            )
+                        })
                     })
                     .into_any_element()
             }
@@ -1413,6 +1463,15 @@ impl gpui::Render for FileEditor {
             .on_action(cx.listener(|this, _: &FindNext, _, cx| this.step_match(false, cx)))
             .on_action(cx.listener(|this, _: &FindPrevious, _, cx| this.step_match(true, cx)))
             .on_action(cx.listener(|this, _: &DismissSearch, w, cx| this.dismiss_search(w, cx)))
+            .on_action(
+                cx.listener(|this, anchor: &crate::markdown::OpenAnchor, _, cx| {
+                    if let Some(page) = &this.markdown
+                        && page.update(cx, |page, cx| page.scroll_to_anchor(&anchor.0, cx))
+                    {
+                        cx.stop_propagation();
+                    }
+                }),
+            )
             .child(self.path_header(controls, cx))
             .when(self.show_diff && ready && !self.preview, |d| {
                 d.child(self.diff_toolbar(cx))

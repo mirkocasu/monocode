@@ -251,7 +251,14 @@ impl Shell {
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                     this.review_focused = false;
-                    this.focus_pane(id, window, cx);
+                    this.remember_session_focus(window, cx);
+                    this.clear_session_terminal_focus(id);
+                    if this.workspace.active == Some(id) {
+                        this.focus_active(window, cx);
+                    } else {
+                        this.focus_pane(id, window, cx);
+                    }
+                    window.prevent_default();
                     this.tabs.cancel_drag();
                     this.pane_drag = Some(PaneDrag {
                         source: DragSource::Pane(id),
@@ -452,7 +459,19 @@ impl Shell {
                     )
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, _, window, cx| this.focus_pane(id, window, cx)),
+                        cx.listener(move |this, _, window, cx| {
+                            if this.workspace.active != Some(id) {
+                                this.remember_session_focus(window, cx);
+                                this.clear_session_terminal_focus(id);
+                                this.focus_pane(id, window, cx);
+                                window.prevent_default();
+                            } else {
+                                this.focus_pane(id, window, cx);
+                                if !window.default_prevented() {
+                                    window.prevent_default();
+                                }
+                            }
+                        }),
                     )
                     .child(content)
                     .children(self.drop_hint(PaneTarget::Pane(id), cx))
@@ -888,6 +907,7 @@ impl Shell {
         if self.workspace.active == Some(id) {
             return;
         }
+        self.remember_session_focus(window, cx);
         self.navigation_revision += 1;
         self.history.record(id);
         self.workspace.open(id);
@@ -1438,5 +1458,59 @@ impl Shell {
             .child(self.session_surface(id, None, window, cx))
             .children(hint)
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod focus_tests {
+    use crate::pane_layout::Edge;
+    use crate::shell::tests::same_project_window;
+    use gpui::{TestAppContext, VisualTestContext, point, px};
+
+    #[gpui::test]
+    fn clicking_inactive_split_pane_body_or_header_focuses_its_composer(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let (window, a, b) = same_project_window(cx);
+        window
+            .update(cx, |shell, w, cx| {
+                shell.workspace.place(b, a, Edge::Right);
+                shell.open(a, w, cx);
+            })
+            .unwrap();
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+
+        // Click the inactive split pane's header.
+        let header_b = visual
+            .debug_bounds(Box::leak(format!("split-header-{b}").into_boxed_str()))
+            .expect("split header for pane b");
+        visual.simulate_click(header_b.center(), Default::default());
+        visual.run_until_parked();
+        window
+            .update(visual, |shell, w, cx| {
+                assert_eq!(shell.workspace.active, Some(b));
+                assert!(
+                    shell.sessions[&b].read(cx).composer_focus(cx).is_focused(w),
+                    "clicking an inactive split header must keep focus in its composer"
+                );
+            })
+            .unwrap();
+
+        // Click the inactive split pane's body below the header (above composer).
+        let header_a = visual
+            .debug_bounds(Box::leak(format!("split-header-{a}").into_boxed_str()))
+            .expect("split header for pane a");
+        let body_a = point(header_a.center().x, header_a.bottom() + px(40.));
+        visual.simulate_click(body_a, Default::default());
+        visual.run_until_parked();
+        window
+            .update(visual, |shell, w, cx| {
+                assert_eq!(shell.workspace.active, Some(a));
+                assert!(
+                    shell.sessions[&a].read(cx).composer_focus(cx).is_focused(w),
+                    "clicking an inactive split pane body must not lose composer focus to root"
+                );
+            })
+            .unwrap();
     }
 }

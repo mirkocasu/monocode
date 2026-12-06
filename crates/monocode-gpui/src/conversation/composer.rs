@@ -154,8 +154,25 @@ impl State {
     pub(super) fn attachments_mut(&mut self) -> &mut Attachments {
         &mut self.attachments
     }
+    /// Takes the draft's attachments for sending, clearing any draft-only
+    /// attachment warning. Code that moves the draft aside temporarily must
+    /// use `stash_attachments` / `restore_attachments` to keep the warning.
     pub(super) fn take_attachment_paths(&mut self) -> Vec<std::path::PathBuf> {
-        std::mem::take(&mut self.attachments.paths)
+        self.attachments.take()
+    }
+    pub(super) fn stash_attachments(&mut self) -> (Vec<std::path::PathBuf>, Option<String>) {
+        (
+            std::mem::take(&mut self.attachments.paths),
+            self.attachments.error.take(),
+        )
+    }
+    pub(super) fn restore_attachments(
+        &mut self,
+        paths: Vec<std::path::PathBuf>,
+        error: Option<String>,
+    ) {
+        self.attachments.paths = paths;
+        self.attachments.error = error;
     }
     pub(super) fn model(&self) -> Option<&str> {
         self.model.as_deref()

@@ -196,7 +196,10 @@ pub fn valid_instructions(instructions: &str) -> Result<&str, String> {
     Ok(instructions)
 }
 pub fn load(root: &Path, id: &str) -> Result<Vec<Habit>, String> {
-    let file = files::read(root, id, None, "habits.json")?;
+    load_for(root, id, None)
+}
+pub fn load_for(root: &Path, id: &str, legacy_project: Option<&str>) -> Result<Vec<Habit>, String> {
+    let file = files::read_existing(root, id, legacy_project, "habits.json")?;
     Ok(parse(file.text.as_deref())?.habits)
 }
 /// habits.json as this app reads it. The desktop app shares the file and may
@@ -264,8 +267,16 @@ pub fn update<T>(
     id: &str,
     change: impl Fn(&mut Vec<Habit>) -> Result<T, String>,
 ) -> Result<T, String> {
+    update_for(root, id, None, change)
+}
+pub fn update_for<T>(
+    root: &Path,
+    id: &str,
+    legacy_project: Option<&str>,
+    change: impl Fn(&mut Vec<Habit>) -> Result<T, String>,
+) -> Result<T, String> {
     for _ in 0..5 {
-        let file = files::read(root, id, None, "habits.json")?;
+        let file = files::read_existing(root, id, legacy_project, "habits.json")?;
         let parsed = parse(file.text.as_deref())?;
         let mut habits = parsed.habits.clone();
         let result = change(&mut habits)?;
@@ -278,7 +289,14 @@ pub fn update<T>(
         let text = serde_json::to_string_pretty(&parsed.values(&habits)?)
             .map_err(|e| e.to_string())?
             + "\n";
-        match files::save(root, id, None, "habits.json", &text, Some(&file.hash)) {
+        match files::save(
+            root,
+            id,
+            legacy_project,
+            "habits.json",
+            &text,
+            Some(&file.hash),
+        ) {
             Ok(_) => return Ok(result),
             Err(files::SaveError::Conflict) => continue,
             Err(e) => return Err(e.to_string()),

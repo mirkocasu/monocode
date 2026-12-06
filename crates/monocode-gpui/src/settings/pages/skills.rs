@@ -449,13 +449,7 @@ impl SettingsView {
                                         .py(px(2.))
                                         .text_size(px(10.))
                                         .text_color(content(0.6))
-                                        .child(if skill.scope == "user" {
-                                            "PERSONAL"
-                                        } else if skill.scope == "builtin" {
-                                            "MONOCODE"
-                                        } else {
-                                            "PROJECT"
-                                        }),
+                                        .child(skill_badge(skill.origin, &skill.scope)),
                                 )
                                 .child(
                                     div()
@@ -793,5 +787,29 @@ impl SettingsView {
                     }),
             )
             .into_any_element()
+    }
+}
+
+fn skill_badge(origin: Option<&str>, scope: &str) -> &'static str {
+    match origin {
+        Some("plugin") => "PLUGIN",
+        Some("synced") => "SYNCED",
+        _ if scope == "user" => "PERSONAL",
+        _ if scope == "builtin" => "MONOCODE",
+        _ => "PROJECT",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::skill_badge;
+
+    #[test]
+    fn skill_badge_prefers_plugin_and_synced_origins_over_personal() {
+        assert_eq!(skill_badge(Some("plugin"), "user"), "PLUGIN");
+        assert_eq!(skill_badge(Some("synced"), "user"), "SYNCED");
+        assert_eq!(skill_badge(None, "user"), "PERSONAL");
+        assert_eq!(skill_badge(None, "builtin"), "MONOCODE");
+        assert_eq!(skill_badge(None, "project"), "PROJECT");
     }
 }

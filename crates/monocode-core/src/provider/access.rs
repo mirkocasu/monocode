@@ -49,9 +49,11 @@ pub(super) fn decide(kind: Kind, settings: &Settings, asked: Asked) -> Option<De
         }
         Asked::Acp { tool, probe } => {
             let planning = probe || planning;
+            // Auto leaves approvals to the provider's own reviewer (Grok's
+            // classifier, Devin's smart mode); whatever it still asks about
+            // reaches the user rather than being silently auto-approved.
             let auto = kind == Kind::Fx
                 || access == AccessMode::FullAccess
-                || (access == AccessMode::Auto && kind != Kind::Antigravity && kind != Kind::Devin)
                 || (access == AccessMode::AutoAcceptEdits
                     && if kind == Kind::Antigravity {
                         tool == Some("edit")
@@ -168,5 +170,21 @@ mod tests {
         };
         assert!(allowed(decide(Kind::OpenCode, opencode("Grep"))));
         assert!(!allowed(decide(Kind::OpenCode, opencode("bash"))));
+    }
+
+    #[test]
+    fn acp_auto_mode_never_blindly_approves_grok_cursor_or_hermes() {
+        let settings = Settings {
+            access: AccessMode::Auto,
+            ..Default::default()
+        };
+        for kind in [Kind::Grok, Kind::Cursor, Kind::Hermes] {
+            for tool in [Some("edit"), Some("execute"), Some("read")] {
+                assert!(
+                    decide(kind, &settings, Asked::Acp { tool, probe: false }).is_none(),
+                    "{kind:?} Auto mode must surface {tool:?} approval to user"
+                );
+            }
+        }
     }
 }

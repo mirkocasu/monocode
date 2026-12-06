@@ -86,6 +86,8 @@ pub(super) struct State {
     pending_search: Option<(usize, String)>,
     loading: bool,
     busy: bool,
+    /// The last turn succeeded but waits for a later save; see `runtime::Update`.
+    reply_kept_unsaved: bool,
     /// The UI is idle; serialize the next launch behind the worker's last save.
     stopping: bool,
     notification_cancelled: bool,
@@ -119,6 +121,7 @@ impl Default for State {
             pending_search: None,
             loading: false,
             busy: false,
+            reply_kept_unsaved: false,
             stopping: false,
             notification_cancelled: false,
             receipts: TurnReceipts::default(),
@@ -142,6 +145,12 @@ impl State {
     }
     pub(super) fn set_busy(&mut self, busy: bool) {
         self.busy = busy;
+    }
+    pub(super) fn reply_kept_unsaved(&self) -> bool {
+        self.reply_kept_unsaved
+    }
+    pub(super) fn set_reply_kept_unsaved(&mut self, kept: bool) {
+        self.reply_kept_unsaved = kept;
     }
     pub(super) fn stopping(&self) -> bool {
         self.stopping

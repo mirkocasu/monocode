@@ -120,21 +120,16 @@ impl Conversation {
             this.save_settings(cx);
         }
         if let Some(model) = update.model {
+            let source_kind = Kind::from_id(&run.source_provider);
             run.model_id = Some(model.clone());
-            let name: SharedString = this
-                .accounts
-                .catalog()
-                .iter()
-                .find(|entry| source_selected && entry.id == model)
+            let name: SharedString = source_selected
+                .then(|| this.accounts.find_model(source_kind, Some(&model)))
+                .flatten()
                 .map(|entry| {
-                    let name = model_display_name(
-                        Kind::from_id(&run.source_provider),
-                        &entry.id,
-                        &entry.name,
-                    );
+                    let name = model_display_name(source_kind, &entry.id, &entry.name);
                     crate::pickers::without_claude(&name).to_owned().into()
                 })
-                .unwrap_or_else(|| model_name(Kind::from_id(&run.source_provider), Some(&model)));
+                .unwrap_or_else(|| model_name(source_kind, Some(&model)));
             if source_selected {
                 this.composer.set_resolved_model(Some(model));
             }
@@ -245,6 +240,7 @@ impl Conversation {
             }
             this.summary.updated_at = monocode_core::time::now_ms();
             this.turn.finish_turn();
+            this.turn.set_reply_kept_unsaved(update.kept_unsaved);
             this.clear_background();
             if this.is_remote() {
                 this.refresh_remote_snapshot(cx);
@@ -335,6 +331,7 @@ fn carries_only_transcript(update: &Update) -> bool {
         questions_resolved,
         handoff,
         status: _,
+        kept_unsaved,
         end,
         truncate: _,
     } = update;
@@ -357,5 +354,6 @@ fn carries_only_transcript(update: &Update) -> bool {
         && questions.is_empty()
         && questions_resolved.is_empty()
         && handoff.is_none()
+        && !kept_unsaved
         && end.is_none()
 }

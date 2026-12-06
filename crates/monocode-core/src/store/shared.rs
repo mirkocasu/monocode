@@ -51,6 +51,9 @@ pub(super) struct Shared {
     /// Cache changes of the open transaction, applied only once it commits.
     pending: RefCell<Vec<Refresh>>,
     block_cache: RefCell<BlockCache>,
+    /// Row changes executed on `conn` by `Store::update_columns`, which always
+    /// keeps `block_cache` synchronized with `sessions.blocks_json`.
+    tracked_changes: std::cell::Cell<u64>,
     /// The first block sequence of each indexed Mono's row numbering.
     windows: RefCell<HashMap<i64, i64>>,
     queues: RefCell<HashMap<i64, String>>,
@@ -67,6 +70,10 @@ pub(super) struct Shared {
     #[cfg(test)]
     pub(super) merged_blocks_count: std::cell::Cell<usize>,
     #[cfg(test)]
+    pub(super) blob_reads: std::cell::Cell<usize>,
+    #[cfg(test)]
+    pub(super) session_updates: std::cell::Cell<usize>,
+    #[cfg(test)]
     pub(super) search_projected_sessions: std::cell::Cell<usize>,
     #[cfg(test)]
     pub(super) detach_agent_decodes: std::cell::Cell<usize>,
@@ -82,10 +89,10 @@ enum Refresh {
     Forget(i64, String),
 }
 
-const MAX_BLOCK_CACHE: usize = 8;
+const MAX_BLOCK_CACHE: usize = 12;
 /// The encoded histories kept for tail merges, all sessions together. The
 /// newest one stays even when it alone is larger.
-const MAX_BLOCK_CACHE_BYTES: usize = 16 << 20;
+const MAX_BLOCK_CACHE_BYTES: usize = 32 << 20;
 
 /// One source block as a write needs it: its stored JSON, not a parsed copy.
 /// Only the tail a write merges into is parsed again.
@@ -119,6 +126,8 @@ struct CachedSessionBlocks {
     blocks: Vec<CachedBlock>,
     revision: HistoryRevision,
     work_stamp_absent: bool,
+    data_version: i64,
+    untracked_changes: u64,
 }
 
 impl CachedSessionBlocks {
@@ -455,6 +464,8 @@ impl Store {
         };
         let store = Self {
             conn,
+            contribution_cache_id: super::NEXT_STORE_ID
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             path: path.into(),
             shared: Shared {
                 columns,
@@ -466,6 +477,7 @@ impl Store {
                 snapshots: RefCell::new(HashMap::new()),
                 pending: RefCell::new(Vec::new()),
                 block_cache: RefCell::new(BlockCache::default()),
+                tracked_changes: std::cell::Cell::new(0),
                 windows: RefCell::new(HashMap::new()),
                 queues: RefCell::new(HashMap::new()),
                 account_source: RefCell::new(None),
@@ -487,6 +499,10 @@ impl Store {
                 full_block_parses: std::cell::Cell::new(0),
                 #[cfg(test)]
                 merged_blocks_count: std::cell::Cell::new(0),
+                #[cfg(test)]
+                blob_reads: std::cell::Cell::new(0),
+                #[cfg(test)]
+                session_updates: std::cell::Cell::new(0),
                 #[cfg(test)]
                 search_projected_sessions: std::cell::Cell::new(0),
                 #[cfg(test)]
@@ -803,11 +819,37 @@ impl Store {
             Value::String(v) => rusqlite::types::Value::Text(v.clone()),
             v => rusqlite::types::Value::Text(v.to_string()),
         }));
+        let before = conn.total_changes();
         sql(conn.execute(
             &format!("UPDATE sessions SET {updates} WHERE id=?1"),
             rusqlite::params_from_iter(values),
         ))?;
+        let after = conn.total_changes();
+        self.shared
+            .tracked_changes
+            .set(self.shared.tracked_changes.get() + after.saturating_sub(before));
+        #[cfg(test)]
+        self.shared
+            .session_updates
+            .set(self.shared.session_updates.get() + 1);
         Ok(())
+    }
+    fn data_version(&self) -> Result<i64, String> {
+        sql(self.conn.query_row("PRAGMA data_version", [], |r| r.get(0)))
+    }
+    fn untracked_changes(&self) -> u64 {
+        self.conn
+            .total_changes()
+            .saturating_sub(self.shared.tracked_changes.get())
+    }
+    /// Encoded byte size of `id`'s cached `blocks_json` history, if cached.
+    pub fn cached_blob_bytes(&self, id: i64) -> Option<usize> {
+        self.shared
+            .block_cache
+            .borrow()
+            .entries
+            .get(&id)
+            .map(CachedSessionBlocks::bytes)
     }
     pub fn setting(&self, key: &str) -> Result<Option<String>, String> {
         settings::get(&self.shared.sidecar, key)
@@ -1018,95 +1060,104 @@ impl Store {
             return Ok(());
         }
         self.transaction(|| {
-        let mut blocks = self.current_blocks(id)?;
-        let (session_provider, session_model): (String, String) = sql(self.conn.query_row(
-            "SELECT harness,model FROM sessions WHERE id=?1",
-            [self.persisted_session_id(id)?],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        ))?;
-        let mut offset = 0;
-        let mut changed = false;
-        for block in &mut blocks {
-            let rows = blocks::project(std::slice::from_ref(block))?;
-            let turn = rows
-                .iter()
-                .rposition(Row::is_prompt)
-                .map(|prompt| offset + prompt + 1);
-            offset += rows.len();
-            let Some(info) = turn.and_then(|turn| turns.get(&turn)) else {
-                continue;
-            };
-            let mut fields = Vec::new();
-            if !info.provider.is_empty() && (!info.model.is_empty() || info.model_id.is_some()) {
-                let mut model = json!({"harness":info.provider});
-                if !info.model.is_empty() {
-                    model["name"] = json!(info.model);
-                }
-                if let Some(id) = &info.model_id {
-                    model["id"] = json!(if info.provider == session_provider
-                        && native_model(&session_model, &session_provider).as_ref() == Some(id)
-                    {
-                        session_model.clone()
-                    } else if id.starts_with(&format!("{}:", info.provider)) {
-                        id.clone()
-                    } else {
-                        desktop_model(Some(id), &info.provider)
-                    });
-                }
-                fields.push(("turnModel", model));
-            }
-            if info.has_duration() {
-                fields.push(("durationMs", json!(info.duration_ms)));
-            }
-            if let Some(id) = &info.provider_turn_id {
-                fields.push(("providerTurnId", json!(id)));
-            }
-            if let Some(at) = info.started_at {
-                // A native root prompt is written with its send time before
-                // its turn receipt arrives; the desktop schema calls it startedAt.
-                // A message sent after that start is a steer, never its root.
-                if block["id"]
-                    .as_str()
-                    .is_some_and(|id| id.starts_with("gpui-"))
-                    && block["startedAt"].is_null()
-                    && block["sentAt"]
-                        .as_u64()
-                        .is_none_or(|sent| at.saturating_add(START_SLACK_MS) >= sent)
+            let mut blocks = self.current_blocks(id)?;
+            let (session_provider, session_model): (String, String) = sql(self.conn.query_row(
+                "SELECT harness,model FROM sessions WHERE id=?1",
+                [self.persisted_session_id(id)?],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            ))?;
+            let mut offset = 0;
+            let mut changed = false;
+            for block in &mut blocks {
+                let rows = blocks::project(std::slice::from_ref(block))?;
+                let turn = rows
+                    .iter()
+                    .rposition(Row::is_prompt)
+                    .map(|prompt| offset + prompt + 1);
+                offset += rows.len();
+                let Some(info) = turn.and_then(|turn| turns.get(&turn)) else {
+                    continue;
+                };
+                let mut fields = Vec::new();
+                if !info.provider.is_empty() && (!info.model.is_empty() || info.model_id.is_some())
                 {
-                    block["startedAt"] = json!(at);
-                    if block["sentAt"].as_u64() == Some(at) {
-                        block.as_object_mut().unwrap().remove("sentAt");
+                    let mut model = json!({"harness":info.provider});
+                    if !info.model.is_empty() {
+                        model["name"] = json!(info.model);
                     }
-                    changed = true;
+                    if let Some(id) = &info.model_id {
+                        model["id"] = json!(if info.provider == session_provider
+                            && native_model(&session_model, &session_provider).as_ref() == Some(id)
+                        {
+                            session_model.clone()
+                        } else if id.starts_with(&format!("{}:", info.provider)) {
+                            id.clone()
+                        } else {
+                            desktop_model(Some(id), &info.provider)
+                        });
+                    }
+                    fields.push(("turnModel", model));
                 }
-            }
-            if let Some(metrics) = info.metrics.filter(|metrics| metrics.reported()) {
-                fields.push(("turnMetrics", json!({"inputTokens":metrics.input_tokens,
-                    "outputTokens":metrics.output_tokens,"cacheReadTokens":metrics.cache_read_tokens,
-                    "cacheWriteTokens":metrics.cache_write_tokens,"cacheHitPercent":metrics.cache_hit_percent})));
-            }
-            for (key, value) in fields {
-                if block[key].is_null() {
-                    block[key] = value;
-                    changed = true;
-                } else if key == "turnModel" {
-                    if let (Some(saved), Some(incoming)) =
-                        (block[key].as_object_mut(), value.as_object())
+                if info.has_duration() {
+                    fields.push(("durationMs", json!(info.duration_ms)));
+                }
+                if let Some(id) = &info.provider_turn_id {
+                    fields.push(("providerTurnId", json!(id)));
+                }
+                if let Some(at) = info.started_at {
+                    // A native root prompt is written with its send time before
+                    // its turn receipt arrives; the desktop schema calls it startedAt.
+                    // A message sent after that start is a steer, never its root.
+                    if block["id"]
+                        .as_str()
+                        .is_some_and(|id| id.starts_with("gpui-"))
+                        && block["startedAt"].is_null()
+                        && block["sentAt"]
+                            .as_u64()
+                            .is_none_or(|sent| at.saturating_add(START_SLACK_MS) >= sent)
                     {
-                        for (name, value) in incoming {
-                            if !saved.contains_key(name) {
-                                saved.insert(name.clone(), value.clone());
-                                changed = true;
+                        block["startedAt"] = json!(at);
+                        if block["sentAt"].as_u64() == Some(at) {
+                            block.as_object_mut().unwrap().remove("sentAt");
+                        }
+                        changed = true;
+                    }
+                }
+                if let Some(metrics) = info.metrics.filter(|metrics| metrics.reported()) {
+                    let mut value = json!({
+                        "inputTokens": metrics.input_tokens,
+                        "outputTokens": metrics.output_tokens,
+                        "cacheReadTokens": metrics.cache_read_tokens,
+                        "cacheWriteTokens": metrics.cache_write_tokens,
+                        "cacheHitPercent": metrics.cache_hit_percent,
+                    });
+                    if let Some(api_duration_ms) = metrics.api_duration_ms {
+                        value["apiDurationMs"] = json!(api_duration_ms);
+                    }
+                    fields.push(("turnMetrics", value));
+                }
+                for (key, value) in fields {
+                    if block[key].is_null() {
+                        block[key] = value;
+                        changed = true;
+                    } else if key == "turnModel" {
+                        if let (Some(saved), Some(incoming)) =
+                            (block[key].as_object_mut(), value.as_object())
+                        {
+                            for (name, value) in incoming {
+                                if !saved.contains_key(name) {
+                                    saved.insert(name.clone(), value.clone());
+                                    changed = true;
+                                }
                             }
                         }
                     }
                 }
             }
-        }
-        if changed {
-            self.store_blocks(id, &blocks)?;
-        }
-        Ok(())
+            if changed {
+                self.store_blocks(id, &blocks)?;
+            }
+            Ok(())
         })
     }
     pub fn context_usage(&self, id: i64) -> Result<Option<Usage>, String> {
@@ -1238,6 +1289,8 @@ impl Store {
                 .insert(id, HistoryRevision(digest.finalize().into()));
             return Ok(Transcript { rows });
         }
+        let data_version = self.data_version()?;
+        let untracked_changes = self.untracked_changes();
         let raw: String = sql(self.conn.query_row(
             "SELECT blocks_json FROM sessions WHERE id=?1",
             [original],
@@ -1255,7 +1308,14 @@ impl Store {
             block_rows.push(projected.len());
             rows.extend(projected);
         }
-        self.remember_blocks(id, &raw, &blocks, &block_rows)?;
+        self.remember_blocks(
+            id,
+            &raw,
+            &blocks,
+            &block_rows,
+            data_version,
+            untracked_changes,
+        )?;
         Ok(Transcript { rows })
     }
     /// Notes the revision of a whole history just read, and keeps it for the
@@ -1266,6 +1326,8 @@ impl Store {
         raw: &str,
         blocks: &[Value],
         block_rows: &[usize],
+        data_version: i64,
+        untracked_changes: u64,
     ) -> Result<(), String> {
         if self.shared.read_only {
             let revision = HistoryRevision::of(blocks);
@@ -1284,6 +1346,8 @@ impl Store {
             blocks: cached_blocks,
             revision,
             work_stamp_absent: false,
+            data_version,
+            untracked_changes,
         };
         let mut cache = self.shared.block_cache.borrow_mut();
         if cached.stored_as(raw) {
@@ -1340,6 +1404,8 @@ impl Store {
                 .insert(id, HistoryRevision(digest.finalize().into()));
             before = self.history_cursor(id).ok().flatten();
         } else {
+            let data_version = self.data_version()?;
+            let untracked_changes = self.untracked_changes();
             let raw: String = sql(self.conn.query_row(
                 "SELECT blocks_json FROM sessions WHERE id=?1",
                 [original],
@@ -1365,7 +1431,14 @@ impl Store {
                 block_rows.push(projected.len());
                 rows.extend(projected);
             }
-            self.remember_blocks(id, &raw, &blocks, &block_rows)?;
+            self.remember_blocks(
+                id,
+                &raw,
+                &blocks,
+                &block_rows,
+                data_version,
+                untracked_changes,
+            )?;
             blob_blocks = blocks;
             before = None;
         }
@@ -1423,22 +1496,38 @@ impl Store {
     }
     /// Replaces the session's history, as one write that refreshes its revision.
     pub(super) fn store_blocks(&self, id: i64, blocks: &[Value]) -> Result<(), String> {
+        self.store_blocks_with_updated_at(id, blocks, false)
+    }
+    fn store_blocks_with_updated_at(
+        &self,
+        id: i64,
+        blocks: &[Value],
+        bump_updated_at: bool,
+    ) -> Result<(), String> {
         self.transaction(|| {
             let original = self.persisted_session_id(id)?;
+            let mut fields = Vec::with_capacity(4);
             if let Some(from) = self.history_window(id, &original)? {
                 self.store_indexed_blocks(&original, from, blocks)?;
             } else {
-                self.patch(id, &[("blocks_json", json!(encode(&blocks)?))])?;
+                fields.push(("blocks_json", Value::String(encode(&blocks)?)));
             }
             // Blocks before an indexed window count too, and were never read.
             let (has_user, draft) = self.user_flags(id, &original, blocks)?;
-            self.patch_available(
-                id,
-                &[
-                    ("has_user_message", json!(has_user)),
-                    ("is_draft", json!(draft)),
-                ],
-            )?;
+            for (col, val) in [
+                ("has_user_message", json!(has_user)),
+                ("is_draft", json!(draft)),
+            ] {
+                if self.has_column(col) {
+                    fields.push((col, val));
+                }
+            }
+            if bump_updated_at {
+                fields.push(("updated_at", json!(crate::time::now_ms())));
+            }
+            if !fields.is_empty() {
+                self.patch(id, &fields)?;
+            }
             self.stamp_work(id, blocks)?;
             self.shared
                 .pending
@@ -1581,23 +1670,45 @@ impl Store {
             if self.history_window(id, &original)?.is_some() {
                 return self.write_rows_with(id, start, rows, |_| Ok(()));
             }
-            let raw: String = sql(self.conn.query_row(
-                "SELECT blocks_json FROM sessions WHERE id=?1",
-                [&original],
-                |r| r.get(0),
-            ))?;
-            let cached = self
-                .shared
-                .block_cache
-                .borrow_mut()
-                .take(id)
-                .filter(|c| c.stored_as(&raw));
+            let data_version = self.data_version()?;
+            let untracked = self.untracked_changes();
+            let mut raw_blob: Option<String> = None;
+            fn read_blob<'a>(
+                store: &Store,
+                original: &str,
+                slot: &'a mut Option<String>,
+            ) -> Result<&'a str, String> {
+                if slot.is_none() {
+                    #[cfg(test)]
+                    store
+                        .shared
+                        .blob_reads
+                        .set(store.shared.blob_reads.get() + 1);
+                    *slot = Some(sql(store.conn.query_row(
+                        "SELECT blocks_json FROM sessions WHERE id=?1",
+                        [original],
+                        |r| r.get(0),
+                    ))?);
+                }
+                Ok(slot.as_deref().unwrap())
+            }
+            let cached = match self.shared.block_cache.borrow_mut().take(id) {
+                Some(c) if c.data_version == data_version && c.untracked_changes == untracked => {
+                    Some(c)
+                }
+                Some(c) => {
+                    let raw = read_blob(self, &original, &mut raw_blob)?;
+                    c.stored_as(raw).then_some(c)
+                }
+                None => None,
+            };
             let Some(mut cached) = cached else {
+                let raw = read_blob(self, &original, &mut raw_blob)?;
                 #[cfg(test)]
                 self.shared
                     .full_block_parses
                     .set(self.shared.full_block_parses.get() + 1);
-                let current: Vec<Value> = parse(&raw)?;
+                let current: Vec<Value> = parse(raw)?;
                 if self
                     .shared
                     .snapshots
@@ -1612,7 +1723,9 @@ impl Store {
                     .merged_blocks_count
                     .set(self.shared.merged_blocks_count.get() + current.len());
                 let mut next = blocks::merge(&current, start, rows)?;
-                self.restore_card_sessions(&mut next[current.len()..]);
+                if next.len() > current.len() {
+                    self.restore_card_sessions(&mut next[current.len()..]);
+                }
                 let mut cached_blocks = Vec::with_capacity(next.len());
                 for block in &next {
                     cached_blocks.push(CachedBlock::from_value(block)?);
@@ -1651,7 +1764,18 @@ impl Store {
                 .merged_blocks_count
                 .set(self.shared.merged_blocks_count.get() + tail_values.len());
             let mut merged_tail = blocks::merge(&tail_values, start - prefix_rows, rows)?;
-            self.restore_card_sessions(&mut merged_tail[tail_values.len()..]);
+            if merged_tail.len() > tail_values.len() {
+                self.restore_card_sessions(&mut merged_tail[tail_values.len()..]);
+            }
+            if merged_tail == tail_values {
+                cached.data_version = data_version;
+                cached.untracked_changes = untracked;
+                self.shared
+                    .pending
+                    .borrow_mut()
+                    .push(Refresh::CachedBlocks(id, cached));
+                return Ok(());
+            }
             let had_work = cached.blocks.iter().any(|b| b.is_work_candidate);
             let mut old_tail = cached.blocks.split_off(prefix_blocks).into_iter();
             for (ix, val) in merged_tail.iter().enumerate() {
@@ -1691,14 +1815,22 @@ impl Store {
         let is_draft = blocks.iter().any(|b| b.is_draft);
         let has_work = blocks.iter().any(|b| b.is_work_candidate);
         let revision = HistoryRevision::of_hashes(blocks.len(), blocks.iter().map(|b| b.hash));
-        self.patch(id, &[("blocks_json", Value::String(encoded))])?;
-        self.patch_available(
-            id,
-            &[
-                ("has_user_message", json!(has_user)),
-                ("is_draft", json!(is_draft)),
-            ],
-        )?;
+        // Coalesce blob + metadata columns into a single UPDATE so SQLite does
+        // not rewrite the full blocks_json row into the WAL multiple times.
+        let mut fields = Vec::with_capacity(4);
+        fields.push(("blocks_json", Value::String(encoded)));
+        for (col, val) in [
+            ("has_user_message", json!(has_user)),
+            ("is_draft", json!(is_draft)),
+        ] {
+            if self.has_column(col) {
+                fields.push((col, val));
+            }
+        }
+        if bump_updated_at {
+            fields.push(("updated_at", json!(crate::time::now_ms())));
+        }
+        self.patch(id, &fields)?;
         let work_stamp_absent = if skip_work_stamp_if_empty && !has_work {
             true
         } else if !has_work {
@@ -1721,15 +1853,16 @@ impl Store {
             self.stamp_work_from_raw(id, &key, &previous, &work)?;
             false
         };
-        if bump_updated_at {
-            self.patch(id, &[("updated_at", json!(crate::time::now_ms()))])?;
-        }
+        let data_version = self.data_version()?;
+        let untracked_changes = self.untracked_changes();
         self.shared.pending.borrow_mut().push(Refresh::CachedBlocks(
             id,
             CachedSessionBlocks {
                 blocks,
                 revision,
                 work_stamp_absent,
+                data_version,
+                untracked_changes,
             },
         ));
         Ok(())
@@ -1746,12 +1879,11 @@ impl Store {
         self.transaction(|| {
             let current = self.current_blocks(id)?;
             let mut next = blocks::merge(&current, start, rows)?;
-            self.restore_card_sessions(&mut next[current.len()..]);
-            adjust(&mut next)?;
-            self.store_blocks(id, &next)?;
-            if !rows.is_empty() {
-                self.patch(id, &[("updated_at", json!(crate::time::now_ms()))])?;
+            if next.len() > current.len() {
+                self.restore_card_sessions(&mut next[current.len()..]);
             }
+            adjust(&mut next)?;
+            self.store_blocks_with_updated_at(id, &next, !rows.is_empty())?;
             Ok(())
         })
     }

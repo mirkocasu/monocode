@@ -28,7 +28,7 @@ pub fn diff_files(cwd: &Path) -> Result<DiffIndex, String> {
             json!({"cwd":cwd}),
         );
     }
-    Ok(list_changes(&expand_home(cwd)).unwrap_or_default())
+    Ok(list_changes(&expand_home(cwd))?.unwrap_or_default())
 }
 
 /// Revalidate the review's file list without computing every file's line
@@ -38,7 +38,7 @@ pub fn review_index(cwd: &Path, previous: Option<&DiffIndex>) -> Result<DiffInde
         return diff_files(cwd);
     }
     let root = expand_home(cwd);
-    let mut index = read_status(&root).ok_or_else(|| "Could not read Git status".to_string())?;
+    let mut index = read_status(&root)?.ok_or_else(|| "Could not read Git status".to_string())?;
     let previous: HashMap<_, _> = previous
         .into_iter()
         .flat_map(|i| &i.files)

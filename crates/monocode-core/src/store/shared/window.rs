@@ -17,6 +17,15 @@ pub struct HistoryPage {
 }
 
 impl Store {
+    /// Whether `id`'s transcript is stored incrementally in `mono_blocks`
+    /// rather than rewritten as a single `sessions.blocks_json` blob.
+    pub fn is_indexed_session(&self, id: i64) -> Result<bool, String> {
+        if self.is_remote(id)? {
+            return Ok(false);
+        }
+        let original = self.persisted_session_id(id)?;
+        self.is_indexed(&original)
+    }
     pub(in crate::store) fn is_indexed(&self, original: &str) -> Result<bool, String> {
         Ok(self.has_table("mono_transcripts")?
             && sql(self.conn.query_row(

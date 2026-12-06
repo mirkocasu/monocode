@@ -28,6 +28,12 @@ pub(crate) const LINE_HEIGHT: f32 = 22.;
 const MIN_HEIGHT: f32 = LINE_HEIGHT * 2.;
 pub(crate) const MAX_HEIGHT: f32 = 140.;
 const FONT_SIZE: f32 = 14.;
+const CARET_WIDTH: Pixels = px(1.5);
+// A row that fills the field still leaves room for the caret after its last character, as
+// NSTextView's line fragment padding does.
+fn wrap_width(field_width: Pixels) -> Pixels {
+    (field_width - CARET_WIDTH).max(px(0.))
+}
 actions!(
     composer,
     [
@@ -100,6 +106,7 @@ pub fn bind(cx: &mut App) {
     )]);
     cx.bind_keys([
         KeyBinding::new("backspace", Backspace, Some("Composer")),
+        KeyBinding::new("shift-backspace", Backspace, Some("Composer")),
         KeyBinding::new("delete", Delete, Some("Composer")),
         KeyBinding::new("left", Left, Some("Composer")),
         KeyBinding::new("right", Right, Some("Composer")),
@@ -156,8 +163,38 @@ pub fn bind(cx: &mut App) {
             KeyBinding::new("cmd-down", DocumentEnd, Some("Composer")),
             KeyBinding::new("cmd-shift-up", SelectDocumentStart, Some("Composer")),
             KeyBinding::new("cmd-shift-down", SelectDocumentEnd, Some("Composer")),
+            KeyBinding::new("ctrl-backspace", Backspace, Some("Composer")),
+            KeyBinding::new("ctrl-shift-backspace", Backspace, Some("Composer")),
+            KeyBinding::new("alt-shift-backspace", DeleteWordLeft, Some("Composer")),
+            KeyBinding::new("ctrl-alt-shift-backspace", DeleteWordLeft, Some("Composer")),
+            KeyBinding::new("cmd-shift-backspace", DeleteToHome, Some("Composer")),
             KeyBinding::new("cmd-backspace", DeleteToHome, Some("Composer")),
             KeyBinding::new("cmd-delete", DeleteToEnd, Some("Composer")),
+            KeyBinding::new("ctrl-a", Home, Some("Composer")),
+            KeyBinding::new("ctrl-e", End, Some("Composer")),
+            KeyBinding::new("ctrl-b", Left, Some("Composer")),
+            KeyBinding::new("ctrl-f", Right, Some("Composer")),
+            KeyBinding::new("ctrl-p", Up, Some("Composer")),
+            KeyBinding::new("ctrl-n", Down, Some("Composer")),
+            KeyBinding::new("ctrl-left", Home, Some("Composer")),
+            KeyBinding::new("ctrl-right", End, Some("Composer")),
+            KeyBinding::new("ctrl-shift-a", SelectHome, Some("Composer")),
+            KeyBinding::new("ctrl-shift-e", SelectEnd, Some("Composer")),
+            KeyBinding::new("ctrl-shift-b", SelectLeft, Some("Composer")),
+            KeyBinding::new("ctrl-shift-f", SelectRight, Some("Composer")),
+            KeyBinding::new("ctrl-shift-p", SelectUp, Some("Composer")),
+            KeyBinding::new("ctrl-shift-n", SelectDown, Some("Composer")),
+            KeyBinding::new("ctrl-shift-left", SelectHome, Some("Composer")),
+            KeyBinding::new("ctrl-shift-right", SelectEnd, Some("Composer")),
+            KeyBinding::new("ctrl-alt-b", WordLeft, Some("Composer")),
+            KeyBinding::new("ctrl-alt-f", WordRight, Some("Composer")),
+            KeyBinding::new("ctrl-alt-shift-b", SelectWordLeft, Some("Composer")),
+            KeyBinding::new("ctrl-alt-shift-f", SelectWordRight, Some("Composer")),
+            KeyBinding::new("ctrl-d", Delete, Some("Composer")),
+            KeyBinding::new("ctrl-h", Backspace, Some("Composer")),
+            KeyBinding::new("ctrl-k", DeleteToEnd, Some("Composer")),
+            KeyBinding::new("ctrl-alt-backspace", DeleteWordLeft, Some("Composer")),
+            KeyBinding::new("alt-enter", Newline, Some("Composer")),
         ]);
     } else {
         cx.bind_keys([
@@ -998,10 +1035,11 @@ impl Input {
             let start = self.content[..ix].rfind('\n').map_or(0, |i| i + 1);
             let end = self.content[ix..]
                 .find('\n')
-                .map_or(self.content.len(), |i| ix + i);
+                .map_or(self.content.len(), |i| ix + i + 1);
             self.move_to(start, cx);
             self.select_to(end, cx);
         } else if e.click_count == 2 {
+            let ix = self.pointed_character(e.position, ix);
             let range = self
                 .content
                 .split_word_bound_indices()
@@ -1012,6 +1050,21 @@ impl Input {
             self.select_to(range.end, cx);
         } else {
             self.move_to(ix, cx)
+        }
+    }
+    /// The character under the pointer, given the caret stop nearest to it: the
+    /// right half of a character is nearer to the stop after it.
+    fn pointed_character(&self, p: Point<Pixels>, nearest: usize) -> usize {
+        let Some(bounds) = self.bounds.filter(|_| self.code.is_none()) else {
+            return nearest;
+        };
+        let p = p - bounds.origin + point(self.scroll_x, self.scroll_y);
+        let stop = self.position(nearest);
+        let on_stop_row = p.y >= stop.y && p.y < stop.y + self.row_height();
+        if (on_stop_row && p.x < stop.x) || nearest == self.content.len() {
+            self.prev(nearest)
+        } else {
+            nearest
         }
     }
     fn mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
@@ -1456,7 +1509,7 @@ impl Element for InputElement {
             };
             let height = w
                 .text_system()
-                .shape_text(text.clone(), font_size, &[run], width, None)
+                .shape_text(text.clone(), font_size, &[run], width.map(wrap_width), None)
                 .map(|lines| {
                     lines
                         .iter()
@@ -1576,7 +1629,7 @@ impl Element for InputElement {
                 text,
                 px(i.font_size),
                 &runs,
-                (!i.single_line).then_some(bounds.size.width),
+                (!i.single_line).then(|| wrap_width(bounds.size.width)),
                 None,
             )
             .unwrap_or_default()
@@ -1611,6 +1664,11 @@ impl Element for InputElement {
         } else {
             i.scroll_y
         };
+        let content_height = lines
+            .iter()
+            .map(|line| line.size(line_height).height)
+            .fold(px(0.), |a, b| a + b);
+        let scroll_y = scroll_y.min((content_height - bounds.size.height).max(px(0.)));
         let scroll_x = if !i.single_line || placeholder {
             px(0.)
         } else if caret.x < i.scroll_x {
@@ -1762,7 +1820,7 @@ impl Element for InputElement {
                             .position_for_index(cursor - base, line_height)
                             .unwrap_or_default();
                         w.paint_quad(fill(
-                            Bounds::new(point(x + p.x, y + p.y), size(px(1.5), line_height)),
+                            Bounds::new(point(x + p.x, y + p.y), size(CARET_WIDTH, line_height)),
                             crate::theme::content(1.),
                         ));
                     }
@@ -2100,6 +2158,50 @@ mod native_input_tests {
     }
 
     #[gpui::test]
+    fn double_click_takes_the_word_under_the_pointer_and_triple_click_the_line_break(
+        cx: &mut TestAppContext,
+    ) {
+        let window = field(cx, false);
+        let input = window.root(cx).unwrap();
+        replace(window, "alpha beta\ngamma", cx);
+        // Clicks `across` of the way through the character at `at`, or past the line's end.
+        let click = |at: usize, across: f32, click_count: usize, cx: &mut TestAppContext| {
+            window
+                .update(cx, |i, w, cx| {
+                    let bounds = i.bounds.unwrap();
+                    let start = i.position(at);
+                    let end = i.position(i.next(at));
+                    let x = if across > 1. {
+                        bounds.size.width - px(2.)
+                    } else {
+                        start.x + (end.x - start.x) * across
+                    };
+                    let position = bounds.origin + point(x, start.y + i.row_height() / 2.);
+                    for click_count in 1..=click_count {
+                        i.mouse_down(
+                            &MouseDownEvent {
+                                position,
+                                click_count,
+                                ..Default::default()
+                            },
+                            w,
+                            cx,
+                        );
+                        i.end_drag();
+                    }
+                })
+                .unwrap();
+            selected(&input, cx)
+        };
+        assert_eq!(click(4, 0.25, 2, cx), "alpha");
+        assert_eq!(click(4, 0.75, 2, cx), "alpha");
+        assert_eq!(click(5, 0.75, 2, cx), " ");
+        assert_eq!(click(13, 2., 2, cx), "gamma");
+        assert_eq!(click(2, 0.5, 3, cx), "alpha beta\n");
+        assert_eq!(click(13, 0.5, 3, cx), "gamma");
+    }
+
+    #[gpui::test]
     fn bounded_textarea_wheel_scroll_survives_repaint_and_typing_reveals_caret(
         cx: &mut TestAppContext,
     ) {
@@ -2148,6 +2250,161 @@ mod native_input_tests {
                 assert!(input.scroll_y > scrolled);
             })
             .unwrap();
+    }
+    #[gpui::test]
+    fn the_caret_after_a_row_that_fills_the_textarea_stays_inside_it(cx: &mut TestAppContext) {
+        let window = field(cx, false);
+        // Sweeping the font size sweeps how much of the width the last character leaves free.
+        for tenths in 100..200 {
+            window
+                .update(cx, |i, _, _| i.font_size = tenths as f32 / 10.)
+                .unwrap();
+            replace(window, &"a".repeat(200), cx);
+            let first_row_len = window
+                .update(cx, |i, _, _| {
+                    (1..200).find(|at| i.position(*at).y > px(0.)).unwrap() - 1
+                })
+                .unwrap();
+            replace(window, &"a".repeat(first_row_len), cx);
+            window
+                .update(cx, |i, _, _| {
+                    let caret = i.position(i.cursor());
+                    assert_eq!(caret.y, px(0.), "font size {}", i.font_size);
+                    assert!(
+                        caret.x + CARET_WIDTH <= i.bounds.unwrap().size.width,
+                        "font size {}: caret at {:?} in a {:?} wide textarea",
+                        i.font_size,
+                        caret.x,
+                        i.bounds.unwrap().size.width
+                    );
+                })
+                .unwrap();
+        }
+    }
+    #[gpui::test]
+    fn spaces_typed_after_a_row_filling_word_leave_the_word_on_its_row(cx: &mut TestAppContext) {
+        let window = field(cx, false);
+        replace(window, &"a".repeat(200), cx);
+        let first_row_len = window
+            .update(cx, |i, _, _| {
+                (1..200).find(|at| i.position(*at).y > px(0.)).unwrap() - 1
+            })
+            .unwrap();
+        let row = format!("{} {}", "a".repeat(10), "a".repeat(first_row_len - 11));
+        let inside_second_word = 12;
+        replace(window, &format!("{row}   "), cx);
+        window
+            .update(cx, |i, w, cx| {
+                let caret = i.position(i.cursor());
+                assert_eq!(i.position(inside_second_word).y, px(0.));
+                assert_eq!(caret.y, px(0.));
+                assert!(caret.x + CARET_WIDTH <= i.bounds.unwrap().size.width);
+                // Clicking the displayed end caret keeps the insertion point after hanging spaces.
+                let end = i.content.len();
+                i.mouse_down(
+                    &MouseDownEvent {
+                        position: i.bounds.unwrap().origin
+                            + point(caret.x, caret.y + i.row_height() / 2.),
+                        click_count: 1,
+                        ..Default::default()
+                    },
+                    w,
+                    cx,
+                );
+                i.end_drag();
+                assert_eq!(i.selection, end..end);
+            })
+            .unwrap();
+        replace(window, &format!("{row}   b"), cx);
+        window
+            .update(cx, |i, _, _| {
+                assert_eq!(i.position(inside_second_word).y, px(0.));
+                assert_eq!(i.position(i.cursor()).y, i.row_height());
+            })
+            .unwrap();
+    }
+    #[gpui::test]
+    fn clicking_the_last_character_of_a_line_puts_the_caret_on_its_nearer_side(
+        cx: &mut TestAppContext,
+    ) {
+        let window = field(cx, false);
+        replace(window, "alpha beta\ngamma", cx);
+        for (at, across, shift, expected) in [
+            (9, 0.25, false, 9..9),
+            (9, 0.75, false, 10..10),
+            (15, 0.25, false, 15..15),
+            (15, 0.75, false, 16..16),
+            (9, 0.25, true, 0..9),
+        ] {
+            window
+                .update(cx, |i, w, cx| {
+                    if shift {
+                        i.select_range(0..0, cx);
+                    }
+                    let start = i.position(at);
+                    let end = i.position(i.next(at));
+                    let width = if end.y == start.y {
+                        end.x - start.x
+                    } else {
+                        px(8.)
+                    };
+                    i.mouse_down(
+                        &MouseDownEvent {
+                            position: i.bounds.unwrap().origin
+                                + point(start.x + width * across, start.y + i.row_height() / 2.),
+                            modifiers: gpui::Modifiers {
+                                shift,
+                                ..Default::default()
+                            },
+                            click_count: 1,
+                            ..Default::default()
+                        },
+                        w,
+                        cx,
+                    );
+                    i.end_drag();
+                    assert_eq!(i.selection, expected, "{at} {across}");
+                })
+                .unwrap();
+        }
+        // Also verify the last character of a wrapped visual row and of the final wrapped row.
+        replace(window, &"a".repeat(80), cx);
+        let first_row_len = window
+            .update(cx, |i, _, _| {
+                (1..80).find(|at| i.position(*at).y > px(0.)).unwrap() - 1
+            })
+            .unwrap();
+        for (at, across, expected) in [
+            (
+                first_row_len - 1,
+                0.25,
+                (first_row_len - 1)..(first_row_len - 1),
+            ),
+            (first_row_len - 1, 0.75, first_row_len..first_row_len),
+            (79, 0.25, 79..79),
+            (79, 0.75, 80..80),
+        ] {
+            window
+                .update(cx, |i, w, cx| {
+                    let start = i.position(at);
+                    let end = i.position(i.next(at));
+                    assert_eq!(end.y, start.y);
+                    let width = end.x - start.x;
+                    i.mouse_down(
+                        &MouseDownEvent {
+                            position: i.bounds.unwrap().origin
+                                + point(start.x + width * across, start.y + i.row_height() / 2.),
+                            click_count: 1,
+                            ..Default::default()
+                        },
+                        w,
+                        cx,
+                    );
+                    i.end_drag();
+                    assert_eq!(i.selection, expected, "wrapped {at} {across}");
+                })
+                .unwrap();
+        }
     }
     #[gpui::test]
     fn field_limits_and_disabled_editing_preserve_text(cx: &mut TestAppContext) {
@@ -2397,6 +2654,90 @@ mod native_input_tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    fn control_keys_edit_as_a_macos_text_view_does(cx: &mut TestAppContext) {
+        let window = field(cx, false);
+        let input = window.root(cx).unwrap();
+        // Each row is the result NSTextView gives for the same key from the same caret.
+        for (caret, key, expected) in [
+            (5, "ctrl-a", "|one two\nthree four"),
+            (5, "ctrl-e", "one two|\nthree four"),
+            (5, "ctrl-b", "one |two\nthree four"),
+            (5, "ctrl-f", "one tw|o\nthree four"),
+            (5, "ctrl-n", "one two\nthree| four"),
+            (13, "ctrl-p", "one t|wo\nthree four"),
+            (5, "ctrl-d", "one t|o\nthree four"),
+            (5, "ctrl-h", "one |wo\nthree four"),
+            (5, "ctrl-k", "one t|\nthree four"),
+            (5, "ctrl-left", "|one two\nthree four"),
+            (5, "ctrl-right", "one two|\nthree four"),
+            (5, "ctrl-shift-a", "[one t]wo\nthree four"),
+            (5, "ctrl-shift-e", "one t[wo]\nthree four"),
+            (5, "ctrl-shift-b", "one [t]wo\nthree four"),
+            (5, "ctrl-shift-f", "one t[w]o\nthree four"),
+            (5, "ctrl-shift-n", "one t[wo\nthree] four"),
+            (13, "ctrl-shift-p", "one t[wo\nthree] four"),
+            (5, "ctrl-shift-left", "[one t]wo\nthree four"),
+            (5, "ctrl-shift-right", "one t[wo]\nthree four"),
+            (5, "ctrl-alt-b", "one |two\nthree four"),
+            (5, "ctrl-alt-f", "one two|\nthree four"),
+            (5, "ctrl-alt-shift-b", "one [t]wo\nthree four"),
+            (5, "ctrl-alt-shift-f", "one t[wo]\nthree four"),
+            (5, "ctrl-alt-backspace", "one |wo\nthree four"),
+            (6, "ctrl-alt-backspace", "one |o\nthree four"),
+            (5, "alt-enter", "one t\n|wo\nthree four"),
+        ] {
+            replace(window, "one two\nthree four", cx);
+            window
+                .update(cx, |i, _, cx| i.select_range(caret..caret, cx))
+                .unwrap();
+            cx.refresh().unwrap();
+            cx.simulate_keystrokes(window.into(), key);
+            let marked = input.read_with(cx, |i, _| {
+                let mut text = i.content.to_string();
+                if i.selection.is_empty() {
+                    text.insert(i.selection.start, '|');
+                } else {
+                    text.insert(i.selection.end, ']');
+                    text.insert(i.selection.start, '[');
+                }
+                text
+            });
+            assert_eq!(marked, expected, "{key} @ {caret}");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    fn modified_backspace_deletes_as_a_macos_text_view_does(cx: &mut TestAppContext) {
+        let window = field(cx, false);
+        let input = window.root(cx).unwrap();
+        // Each row is the text NSTextView leaves for the same key from the given caret.
+        for (caret, key, expected) in [
+            (5, "shift-backspace", "one wo\nthree four"),
+            (5, "ctrl-backspace", "one wo\nthree four"),
+            (5, "ctrl-shift-backspace", "one wo\nthree four"),
+            (5, "alt-shift-backspace", "one wo\nthree four"),
+            (5, "ctrl-alt-shift-backspace", "one wo\nthree four"),
+            (5, "cmd-shift-backspace", "wo\nthree four"),
+            (6, "alt-shift-backspace", "one o\nthree four"),
+            (6, "ctrl-alt-shift-backspace", "one o\nthree four"),
+        ] {
+            replace(window, "one two\nthree four", cx);
+            window
+                .update(cx, |i, _, cx| i.select_range(caret..caret, cx))
+                .unwrap();
+            cx.refresh().unwrap();
+            cx.simulate_keystrokes(window.into(), key);
+            assert_eq!(
+                input.read_with(cx, |i, _| i.content.to_string()),
+                expected,
+                "{key} @ {caret}"
+            );
+        }
+    }
+
     #[gpui::test]
     fn multiline_line_and_document_selection_preserve_the_anchor(cx: &mut TestAppContext) {
         let window = field(cx, false);
@@ -2568,5 +2909,39 @@ mod native_input_tests {
                 assert_eq!(input.take(cx).as_deref(), Some("line one\nline two"));
             })
             .unwrap();
+    }
+
+    #[gpui::test]
+    fn backspacing_overflowed_newlines_scrolls_the_draft_back_into_view(cx: &mut TestAppContext) {
+        let window = field(cx, false);
+        let input = window.root(cx).unwrap();
+        replace(window, "one\ntwo\nthree", cx);
+        for _ in 0..10 {
+            cx.simulate_keystrokes(window.into(), "shift-enter");
+        }
+        assert!(input.read_with(cx, |i, _| i.scroll_y) > px(0.));
+        for _ in 0..10 {
+            cx.simulate_keystrokes(window.into(), "backspace");
+        }
+        assert_eq!(
+            input.read_with(cx, |i, _| i.content.to_string()),
+            "one\ntwo\nthree"
+        );
+        assert_eq!(input.read_with(cx, |i, _| i.scroll_y), px(0.));
+
+        // Overflowing via soft-wrapped lines and deleting the excess also clamps scroll_y back to 0.
+        let prefix = "one\ntwo";
+        let overflow = " word".repeat(80);
+        replace(window, &format!("{prefix}{overflow}"), cx);
+        assert!(input.read_with(cx, |i, _| i.scroll_y) > px(0.));
+        window
+            .update(cx, |i, w, cx| {
+                i.select_range(prefix.len()..i.content.len(), cx);
+                i.backspace(&Backspace, w, cx);
+            })
+            .unwrap();
+        cx.refresh().unwrap();
+        assert_eq!(input.read_with(cx, |i, _| i.content.to_string()), prefix);
+        assert_eq!(input.read_with(cx, |i, _| i.scroll_y), px(0.));
     }
 }

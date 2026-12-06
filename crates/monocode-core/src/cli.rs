@@ -43,6 +43,19 @@ pub fn output_blocking_with(
     timeout: Duration,
     configure: impl FnOnce(&mut std::process::Command) -> Result<(), String>,
 ) -> Result<String, String> {
+    output_streams_blocking_with(binary, args, cwd, timeout, configure).map(|(out, _)| out)
+}
+
+/// Like [`output_blocking_with`], returning both stdout and stderr on success
+/// so callers can inspect warnings or package-manager handoffs written to
+/// either stream.
+pub(crate) fn output_streams_blocking_with(
+    binary: &Path,
+    args: &[String],
+    cwd: &Path,
+    timeout: Duration,
+    configure: impl FnOnce(&mut std::process::Command) -> Result<(), String>,
+) -> Result<(String, String), String> {
     let mut run = Run::gui(binary).args(args).current_dir(cwd);
     configure(run.command_mut())?;
     let output = run
@@ -56,11 +69,11 @@ pub fn output_blocking_with(
             failure => failure.to_string(),
         })?;
     let out = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    let err = String::from_utf8_lossy(&output.stderr).trim().to_owned();
     if output.status.success() {
-        Ok(out)
+        Ok((out, err))
     } else {
-        let err = String::from_utf8_lossy(&output.stderr);
-        Err(format!("{} {out}", err.trim()).trim().to_owned())
+        Err(format!("{err} {out}").trim().to_owned())
     }
 }
 #[derive(Clone, Debug)]

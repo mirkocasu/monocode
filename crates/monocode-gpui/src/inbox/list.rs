@@ -1,7 +1,10 @@
 use super::{
     Event, Inbox,
     detail::{Linked, attention_label, status_color, status_icon},
-    ui::{action, caption, menu_row, message, provider_mark, sentence, sentence_plural},
+    ui::{
+        action, caption, menu_row, message, notice, partial_summary, provider_mark, sentence,
+        sentence_plural,
+    },
 };
 use crate::{
     input::Input,
@@ -67,10 +70,10 @@ pub(super) fn open_refresh_due(loading: bool, answered: bool, since_refresh: Dur
 /// What a poll of the Inbox fetches.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) struct PollDue {
-    /// The list of items.
+    /// The list of items (and the open item's details when Inbox is active).
     pub(super) list: bool,
-    /// The open item's details.
-    pub(super) detail: bool,
+    /// Live CI checks while viewing the Checks tab.
+    pub(super) checks: bool,
 }
 
 /// None while the app is hidden: event automations poll on their own.
@@ -84,7 +87,7 @@ pub(super) fn poll_due(
     }
     Some(PollDue {
         list: since_refresh >= Duration::from_secs(if active { 120 } else { 300 }),
-        detail: active,
+        checks: active,
     })
 }
 
@@ -130,10 +133,56 @@ pub(super) fn merge(previous: &Snapshot, mut fresh: Snapshot) -> Snapshot {
         );
         kept |= fresh.items.len() > before;
     }
+    // Retain previously loaded rows for repositories that failed while sibling
+    // repositories of the same provider loaded.
+    let stale: Vec<Item> = fresh
+        .partial
+        .iter()
+        .flat_map(|(&provider, failures)| {
+            previous.items.iter().filter(move |item| {
+                failures
+                    .iter()
+                    .any(|failure| matches_partial_failure(provider, item, failure))
+            })
+        })
+        .cloned()
+        .collect();
+    if !stale.is_empty() {
+        let mut seen: std::collections::HashSet<String> =
+            fresh.items.iter().map(Item::key).collect();
+        for item in stale {
+            if seen.insert(item.key()) {
+                fresh.items.push(item);
+                kept = true;
+            }
+        }
+    }
     if kept {
         model::sort_newest_first(&mut fresh.items);
     }
     fresh
+}
+
+fn matches_partial_failure(
+    provider: Provider,
+    item: &Item,
+    failure: &model::PartialFailure,
+) -> bool {
+    if item.provider != provider || item.kind != failure.kind {
+        return false;
+    }
+    if failure.repo.eq_ignore_ascii_case(&item.repo) {
+        return true;
+    }
+    // Azure Boards issues record only the project name in `item.repo`, while
+    // repository checkouts record `project/repo`.
+    provider == Provider::AzureDevOps
+        && item.kind == "issue"
+        && !item.repo.contains('/')
+        && failure
+            .repo
+            .split_once('/')
+            .is_some_and(|(project, _)| project.eq_ignore_ascii_case(&item.repo))
 }
 
 /// Another connected provider to show when the current one is gone for good.
@@ -372,6 +421,13 @@ impl Inbox {
         }
         let key = |path: &str| monocode_core::files::path_key(path);
         let wanted: std::collections::HashSet<String> = projects.iter().map(|p| key(p)).collect();
+        if filters
+            .hidden_projects
+            .iter()
+            .any(|hidden| wanted.contains(&key(hidden)))
+        {
+            return None;
+        }
         let mut ordered: Vec<&PathBuf> = self.projects.iter().collect();
         ordered.sort_by_key(|project| **project != self.service.cwd);
         let mut first = Vec::new();
@@ -632,6 +688,57 @@ impl Inbox {
         } else {
             "No matching issues or pull requests".into()
         };
+        let source = self.list.state.source;
+        let label = source.label();
+        let mut notices = Vec::new();
+        if !visible.is_empty()
+            && let Some(error) = self.list.snapshot.errors.get(&source)
+        {
+            // The empty list already shows the error; with rows it would be
+            // hidden behind a list that looks current.
+            notices.push(
+                notice(format!(
+                    "Couldn't refresh {label}: {error}. Showing the last items that loaded."
+                ))
+                .into_any_element(),
+            );
+        }
+        if let Some(failures) = self.list.snapshot.partial.get(&source) {
+            notices.push(notice(partial_summary(label, failures)).into_any_element());
+        }
+        let footer = self.list.snapshot.capped.contains(&source).then(|| {
+            let limit = self.list.state.fetch_limit;
+            let scope = if source.is_tracker() {
+                ""
+            } else {
+                " per repository"
+            };
+            if limit < model::MAX_FETCH_LIMIT {
+                div()
+                    .flex_shrink_0()
+                    .pb(px(6.))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .child(message(format!("Showing the newest {limit}{scope}.")))
+                    .child(action("inbox-load-more", "Load more").on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.list.state.fetch_limit = (this.list.state.fetch_limit
+                                + model::DEFAULT_FETCH_LIMIT)
+                                .min(model::MAX_FETCH_LIMIT);
+                            this.refresh(cx);
+                        },
+                    )))
+                    .into_any_element()
+            } else {
+                div()
+                    .flex_shrink_0()
+                    .child(message(format!(
+                        "Showing the newest {limit}{scope}. Older items aren't loaded."
+                    )))
+                    .into_any_element()
+            }
+        });
         div()
             .relative()
             .w(px(self.list.state.list_width.clamp(240., 420.)))
@@ -643,6 +750,7 @@ impl Inbox {
             .flex_col()
             .child(sources)
             .when(!connected.is_empty(), |d| d.child(tools))
+            .children(notices)
             .child(if visible.is_empty() {
                 div()
                     .id("inbox-list-scroll")
@@ -686,6 +794,7 @@ impl Inbox {
                         .pt(px(6.))
                         .pb(px(4.)),
                     )
+                    .children(footer)
                     .into_any_element()
             })
             .child(
@@ -951,7 +1060,7 @@ impl Inbox {
                     .child(self.project_mark(&key, 12., cx))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         toggle(&mut this.list.state.filters.hidden_projects, key.clone());
-                        this.filters_changed(false, cx);
+                        this.filters_changed(true, cx);
                     }))
                     .into_any_element(),
                 );

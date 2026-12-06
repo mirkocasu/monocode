@@ -248,21 +248,24 @@ impl Protocol {
                 if usage["last"].is_object() && (total == 0 || total != self.codex.usage_total) {
                     self.codex.usage_total = total;
                     let last = &usage["last"];
-                    self.metrics.input_tokens += last["inputTokens"].as_u64().unwrap_or(0);
+                    let input = last["inputTokens"].as_u64().unwrap_or(0);
+                    let cached = last["cachedInputTokens"].as_u64().unwrap_or(0);
+                    let write = last["cacheWriteInputTokens"].as_u64().unwrap_or(0);
+                    // Codex's `inputTokens` includes cached reads; subtract them
+                    // so uncached input matches Claude, Pi, OpenCode, and ACP.
+                    self.metrics.input_tokens += input.saturating_sub(cached);
                     self.metrics.output_tokens += last["outputTokens"].as_u64().unwrap_or(0);
-                    self.metrics.cache_read_tokens +=
-                        last["cachedInputTokens"].as_u64().unwrap_or(0);
-                    self.metrics.cache_write_tokens +=
-                        last["cacheWriteInputTokens"].as_u64().unwrap_or(0);
+                    self.metrics.cache_read_tokens += cached;
+                    self.metrics.cache_write_tokens += write;
+                    let inclusive_input = self.metrics.input_tokens
+                        + self.metrics.cache_read_tokens
+                        + self.metrics.cache_write_tokens;
                     if (last.get("cachedInputTokens").is_some()
                         || last.get("cacheWriteInputTokens").is_some())
-                        && self.metrics.input_tokens > 0
+                        && inclusive_input > 0
                     {
                         self.metrics.cache_hit_percent = Some(
-                            self.metrics.cache_read_tokens as f64
-                                / (self.metrics.input_tokens + self.metrics.cache_write_tokens)
-                                    as f64
-                                * 100.,
+                            self.metrics.cache_read_tokens as f64 / inclusive_input as f64 * 100.,
                         );
                     }
                     if self.metrics.reported() {
@@ -279,9 +282,13 @@ impl Protocol {
                 );
             }
             "item/completed" if p["item"]["type"] == "agentMessage" => {
+                let text = p["item"]["text"].as_str().unwrap_or("");
+                if is_known_auth_refresh_message(text) {
+                    return Err(codex_auth_recovery_message(text));
+                }
                 self.text(
                     p["item"]["id"].as_str().unwrap_or("assistant"),
-                    p["item"]["text"].as_str().unwrap_or(""),
+                    text,
                     true,
                     &mut events,
                 );
@@ -309,7 +316,11 @@ impl Protocol {
             "turn/completed" | "turn/aborted" => {
                 let status = p["turn"]["status"].as_str().unwrap_or("completed");
                 if status == "failed" {
-                    return Err(codex_error(&p["turn"]["error"], "Codex turn failed"));
+                    let message = codex_error(&p["turn"]["error"], "Codex turn failed");
+                    if is_codex_auth_refresh_error(&message) {
+                        return Err(codex_auth_recovery_message(&message));
+                    }
+                    return Err(message);
                 }
                 let interrupted = matches!(status, "interrupted" | "cancelled" | "canceled")
                     || v["method"] == "turn/aborted";
@@ -335,13 +346,18 @@ impl Protocol {
                 self.done = true;
             }
             "error" if p["willRetry"] != true => {
-                return Err(codex_error(&p["error"], "Codex stream error"));
+                let message = codex_error(&p["error"], "Codex stream error");
+                if is_codex_auth_refresh_error(&message) {
+                    return Err(codex_auth_recovery_message(&message));
+                }
+                return Err(message);
             }
             "error" => {
-                events.push(Event::Status(codex_error(
-                    &p["error"],
-                    "Codex is reconnecting…",
-                )));
+                let message = codex_error(&p["error"], "Codex is reconnecting…");
+                if is_codex_auth_refresh_error(&message) {
+                    return Err(codex_auth_recovery_message(&message));
+                }
+                events.push(Event::Status(message));
             }
             "mcpServer/elicitation/request" => {
                 self.codex_elicitation(v["id"].clone(), p.clone(), &mut events, stdin)?
@@ -489,5 +505,188 @@ impl Protocol {
             tool.state = ToolState::Failed;
         }
         events.push(Event::Tool(tool.clone()));
+    }
+}
+
+/// Verbatim messages Codex emits for a dead OAuth refresh token. Plain agent
+/// messages are only rewritten on exact match so normal prose mentioning the
+/// phrase stays untouched.
+fn normalize_auth_message(value: &str) -> String {
+    value
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn is_known_auth_refresh_message(text: &str) -> bool {
+    const KNOWN: &[&str] = &[
+        "your access token could not be refreshed. please log out and sign in again.",
+        "your access token could not be refreshed because your refresh token was already used. please log out and sign in again.",
+        "your access token could not be refreshed because you have since logged out or signed in to another account. please sign in again.",
+        "error loading configuration: your authentication session could not be refreshed automatically.",
+    ];
+    let normalized = normalize_auth_message(text);
+    KNOWN.iter().any(|candidate| *candidate == normalized)
+}
+
+/// Structured-error matcher for stale single-use Codex OAuth refresh tokens
+/// (openai/codex #9634).
+fn is_codex_auth_refresh_error(message: &str) -> bool {
+    let lower = message.to_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    lower.contains("access token could not be refreshed")
+        || lower.contains("authentication session could not be refreshed")
+        || (lower.contains("refresh token")
+            && (lower.contains("already used")
+                || lower.contains("already been used")
+                || lower.contains("invalid")
+                || lower.contains("expired")
+                || lower.contains("revoked")))
+        || (lower.contains("could not be refreshed")
+            && (lower.contains("logged out") || lower.contains("sign in again")))
+}
+
+fn codex_auth_recovery_message(original: &str) -> String {
+    let first = original.trim().lines().next().unwrap_or(original.trim());
+    [
+        first,
+        "",
+        "Another Codex process likely refreshed the shared login while this one still held the old token. Signing in alone may not recover while stale Codex processes keep running.",
+        "1. Close active Codex sessions in MonoCode, the Codex app, and editor extensions.",
+        "2. Stop leftover Codex processes: `pkill -f \"codex app-server\"`.",
+        "3. Run `codex logout`, then `codex login`, then `codex login status`.",
+        "4. Start one session first and send a small prompt to verify.",
+    ]
+    .join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn protocol() -> Protocol {
+        Protocol::new(Request {
+            owner: None,
+            kind: Kind::Codex,
+            binary: "unused".into(),
+            cwd: "/tmp".into(),
+            prompt: "Hello".into(),
+            provider_id: None,
+            model: None,
+            settings: Default::default(),
+            turn: Default::default(),
+        })
+    }
+
+    #[test]
+    fn codex_input_tokens_exclude_cached_reads_while_preserving_cache_hit_rate() {
+        let mut p = protocol();
+        let mut out = Vec::new();
+        let events = p
+            .frame(
+                json!({
+                    "method": "thread/tokenUsage/updated",
+                    "params": {
+                        "tokenUsage": {
+                            "total": {"totalTokens": 1200},
+                            "last": {
+                                "totalTokens": 1200,
+                                "inputTokens": 1000,
+                                "cachedInputTokens": 800,
+                                "outputTokens": 200
+                            },
+                            "modelContextWindow": 200000
+                        }
+                    }
+                }),
+                &mut out,
+            )
+            .unwrap();
+        assert_eq!(p.metrics.input_tokens, 200);
+        assert_eq!(p.metrics.cache_read_tokens, 800);
+        assert_eq!(p.metrics.output_tokens, 200);
+        assert!((p.metrics.cache_hit_percent.unwrap() - 80.0).abs() < 1e-6);
+        assert!(events.iter().any(|e| matches!(e, Event::Metrics(_))));
+
+        // Cached reads exceeding inputTokens saturate cleanly at zero.
+        p.frame(
+            json!({
+                "method": "thread/tokenUsage/updated",
+                "params": {
+                    "tokenUsage": {
+                        "total": {"totalTokens": 1500},
+                        "last": {
+                            "totalTokens": 300,
+                            "inputTokens": 100,
+                            "cachedInputTokens": 150,
+                            "outputTokens": 50
+                        }
+                    }
+                }
+            }),
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(p.metrics.input_tokens, 200);
+        assert_eq!(p.metrics.cache_read_tokens, 950);
+    }
+
+    #[test]
+    fn codex_auth_refresh_errors_surface_recovery_steps_across_all_wire_shapes() {
+        let verbatim =
+            "Your access token could not be refreshed because your refresh token was already used. Please log out and sign in again.";
+        // 1. Retrying error notification fails immediately instead of looping.
+        let mut p = protocol();
+        let err = p
+            .frame(
+                json!({"method":"error","params":{"willRetry":true,"error":{"message":verbatim}}}),
+                &mut Vec::new(),
+            )
+            .unwrap_err();
+        assert!(err.contains("codex logout"), "{err}");
+        assert!(err.contains("pkill -f"), "{err}");
+
+        // 2. Non-retrying error notification.
+        let mut p = protocol();
+        let err = p
+            .frame(
+                json!({"method":"error","params":{"willRetry":false,"error":{"message":"Refresh token expired"}}}),
+                &mut Vec::new(),
+            )
+            .unwrap_err();
+        assert!(err.contains("codex logout"), "{err}");
+
+        // 3. Failed turn/completed.
+        let mut p = protocol();
+        let err = p
+            .frame(
+                json!({"method":"turn/completed","params":{"turn":{"status":"failed","error":{"message":verbatim}}}}),
+                &mut Vec::new(),
+            )
+            .unwrap_err();
+        assert!(err.contains("codex logout"), "{err}");
+
+        // 4. Verbatim agentMessage frame fails with recovery guidance instead of assistant text.
+        let mut p = protocol();
+        let err = p
+            .frame(
+                json!({"method":"item/completed","params":{"item":{"id":"m1","type":"agentMessage","text":verbatim}}}),
+                &mut Vec::new(),
+            )
+            .unwrap_err();
+        assert!(err.contains("codex logout"), "{err}");
+
+        // 5. Normal prose merely quoting the error phrase stays normal assistant text.
+        let mut p = protocol();
+        let events = p
+            .frame(
+                json!({"method":"item/completed","params":{"item":{"id":"m2","type":"agentMessage","text":"Users sometimes see: Your access token could not be refreshed. Please log out and sign in again."}}}),
+                &mut Vec::new(),
+            )
+            .unwrap();
+        assert!(events.iter().any(|e| matches!(e, Event::Text(_))));
     }
 }
