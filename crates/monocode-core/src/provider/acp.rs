@@ -499,14 +499,17 @@ impl Protocol {
             selected.retain(|id, _| id == "effort");
         }
         if kind == Kind::Grok {
+            // Grok Build ignores `--reasoning-effort` in ACP mode and treats
+            // `session/set_mode` as a no-op, so `reasoning_effort` via
+            // `session/set_config_option` is the only way to apply effort.
             if let Some(effort) = selected
                 .get("effort")
                 .or_else(|| selected.get("reasoning"))
                 .filter(|effort| !effort.trim().is_empty())
             {
                 self.acp.options.push_back((
-                    "session/set_mode",
-                    json!({"sessionId":self.acp.session,"modeId":effort}),
+                    "session/set_config_option",
+                    json!({"sessionId":self.acp.session,"configId":"reasoning_effort","value":effort}),
                 ));
             }
             return;
@@ -1673,6 +1676,44 @@ mod tests {
         p.request.settings.effort = None;
         p.acp_settings(&setup);
         assert!(p.acp.options.is_empty());
+    }
+    #[test]
+    fn grok_applies_reasoning_effort_via_config_option_across_warm_turns() {
+        let mut p = protocol(Kind::Grok);
+        p.request.settings.effort = Some("high".into());
+        let mut out = Vec::new();
+        p.acp_session(&mut out).unwrap();
+        let new_req = last(&mut out);
+        assert_eq!(new_req["method"], "session/new");
+        p.frame(
+            json!({"id":new_req["id"],"result":{"sessionId":"grok-s1","configOptions":[]}}),
+            &mut out,
+        )
+        .unwrap();
+        let cfg = last(&mut out);
+        assert_eq!(cfg["method"], "session/set_config_option");
+        assert_eq!(
+            cfg["params"],
+            json!({"sessionId":"grok-s1","configId":"reasoning_effort","value":"high"})
+        );
+        p.frame(json!({"id":cfg["id"],"result":{"configOptions":[]}}), &mut out)
+            .unwrap();
+        let prompt = last(&mut out);
+        assert_eq!(prompt["method"], "session/prompt");
+        p.frame(
+            json!({"id":prompt["id"],"result":{"stopReason":"end_turn"}}),
+            &mut out,
+        )
+        .unwrap();
+        // Warm second turn changes reasoning effort and sends set_config_option again.
+        p.request.settings.effort = Some("low".into());
+        p.acp_resume_warm(&mut out).unwrap();
+        let cfg2 = last(&mut out);
+        assert_eq!(cfg2["method"], "session/set_config_option");
+        assert_eq!(
+            cfg2["params"],
+            json!({"sessionId":"grok-s1","configId":"reasoning_effort","value":"low"})
+        );
     }
     #[test]
     fn resuming_mutes_replay_and_replaces_missing_sessions_like_the_desktop() {
