@@ -86,6 +86,11 @@ fn a_child_session_inherits_only_the_named_choices_of_its_caller() {
         operator: true,
         operator_enabled: true,
         orchestrator: true,
+        orchestration_worker: Some(crate::orchestration::Worker {
+            provider: "antigravity".into(),
+            model: Some("gemini-4-hydrogen".into()),
+            ..Default::default()
+        }),
         new_worktree: true,
         worktree_base: Some("main".into()),
         worktree_cwd: Some("/existing".into()),

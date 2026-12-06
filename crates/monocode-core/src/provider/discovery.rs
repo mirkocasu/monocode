@@ -20,7 +20,14 @@ pub(super) fn matches(kind: Kind, path: &Path) -> bool {
             });
         }
     }
-    if !matches!(kind, Kind::Pi | Kind::Omp | Kind::Fx | Kind::Grok) {
+    if kind == Kind::Antigravity && !antigravity::is_cli(path) {
+        // Standalone `.par` / `.exe` servers predate the unified CLI.
+        return true;
+    }
+    if !matches!(
+        kind,
+        Kind::Pi | Kind::Omp | Kind::Fx | Kind::Grok | Kind::Antigravity
+    ) {
         return true;
     }
     static CACHE: OnceLock<Mutex<IdentityCache>> = OnceLock::new();
@@ -40,11 +47,19 @@ pub(super) fn matches(kind: Kind, path: &Path) -> bool {
     let text = Run::gui(path)
         .arg("--help")
         .stdout(Keep::Head(64 * 1024))
-        .stderr(Keep::Nothing)
+        .stderr(Keep::Head(64 * 1024))
         .deadline(Duration::from_secs(8))
         .supervised()
         .run_blocking()
-        .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+        .map(|output| {
+            let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if !stderr.is_empty() {
+                text.push('\n');
+                text.push_str(&stderr);
+            }
+            text
+        })
         .unwrap_or_default();
     let valid = help_matches(kind, &text.to_lowercase());
     // A probe that said nothing may only have timed out, so it is tried again.
@@ -105,6 +120,11 @@ fn help_matches(kind: Kind, text: &str) -> bool {
             text.contains("acp") && (text.contains("fx.sh") || text.contains("coding agent"))
         }
         Kind::Grok => text.contains("agent") && (text.contains("x.ai") || text.contains("grok")),
+        Kind::Antigravity => {
+            text.contains("usage of agy")
+                && text.contains("--prompt-interactive")
+                && text.contains("--print")
+        }
         _ => true,
     }
 }
@@ -182,5 +202,34 @@ mod tests {
                 "static package.json verification must not spawn --help"
             );
         }
+    }
+    #[test]
+    fn antigravity_identity_requires_the_agy_cli_contract() {
+        assert!(help_matches(
+            Kind::Antigravity,
+            "usage of agy:\n  --print\n  --prompt-interactive\n  -p"
+        ));
+        assert!(!help_matches(
+            Kind::Antigravity,
+            "usage: agy [options]\n  --output FILE"
+        ));
+        assert!(antigravity::is_cli(Path::new("/home/user/.local/bin/agy")));
+        assert!(!antigravity::is_cli(Path::new(
+            "/home/user/.local/share/agy-acp/agy_acp_server.par"
+        )));
+    }
+    #[cfg(unix)]
+    #[test]
+    fn antigravity_probe_reads_help_from_stderr() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agy");
+        std::fs::write(
+            &path,
+            "#!/bin/sh\necho 'Usage of agy:' >&2\necho '  --print' >&2\necho '  --prompt-interactive' >&2\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(matches(Kind::Antigravity, &path));
     }
 }

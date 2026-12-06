@@ -2,10 +2,17 @@
 //! Providers own filesystem/terminal access; we never claim client
 //! capabilities we cannot serve.
 use super::*;
+use crate::tool::tasks::{AgentRun, AgentStep, Panel};
 use std::collections::VecDeque;
 use std::io::Seek;
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+/// Allow a tool requested alongside visible text to reach the client before
+/// settling. Silence, reasoning and usage alone never complete a yielded turn.
+const DRAIN_QUIET: Duration = Duration::from_secs(8);
+/// Bound a stuck yielded turn, but report a timeout rather than false success.
+const DRAIN_LIMIT: Duration = Duration::from_secs(60 * 60);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Stage {
     #[default]
     Initialize,
@@ -16,6 +23,10 @@ pub(super) enum Stage {
     New,
     Configure,
     Prompt,
+    /// Antigravity yields `end_turn` as soon as a background task starts and
+    /// keeps streaming once that task wakes the agent. Stay in the turn while
+    /// a tool is still running, then finish once the agent falls quiet.
+    Drain,
     Background,
     ThoughtProbe,
     DeleteProbe,
@@ -39,33 +50,183 @@ pub(super) struct State {
     setup: Value,
     settings_applied: bool,
     tool_kinds: HashMap<String, String>,
+    tool_names: HashMap<String, String>,
+    agent_tools: std::collections::HashSet<String>,
     pending_method: &'static str,
+    /// The `configId` the pending config request sets, without retaining prompt payloads.
+    pending_config_id: Option<String>,
     /// The `value` the pending request sets, which the reply handler compares.
     pending_value: Value,
     deadline: Option<Instant>,
     cancelling: bool,
     background: HashMap<String, BackgroundDispatch>,
     background_poll: Option<Instant>,
-    /// Antigravity tools currently `in_progress`, plus the subset proven to be
-    /// running in the background (still running when the model speaks again).
+    drain_deadline: Option<Instant>,
+    drain_finish: Option<Instant>,
+    last_text: bool,
+    saw_activity: bool,
+    planning_denied: bool,
+    planning_retried: bool,
+    question_calls: std::collections::HashSet<String>,
+    question_answer: Option<String>,
+    /// Antigravity tools currently `in_progress` or launched asynchronously in
+    /// the background, plus the subset promoted once the model speaks again.
     active_tools: Vec<BackgroundTask>,
+    async_background_ids: std::collections::HashSet<String>,
     background_ids: std::collections::HashSet<String>,
     published_background: Vec<BackgroundTask>,
+    /// Maps reported subagent conversationIds / background taskIds back to
+    /// their originating toolCallId for targeted kill cleanup.
+    subagent_conv_ids: HashMap<String, String>,
+    task_bg_ids: HashMap<String, String>,
+    current_model: Option<String>,
     spent_effort: bool,
     probe_models: VecDeque<String>,
     probe_budget: Option<Instant>,
     notices: Vec<Event>,
     stale_model: Option<String>,
     mode: Option<&'static str>,
+    /// Antigravity offers Google sign-in in its `initialize` result.
+    oauth_personal: bool,
+    /// One sign-in per turn, so a rejected authenticate fails instead of looping.
+    auth_attempted: bool,
 }
 
+/// Antigravity's ACP server answers a missing sign-in on `session/new` with
+/// -32000 and "Authentication required". Other -32000 failures must not start OAuth.
+fn auth_required(error: &Value) -> bool {
+    error["code"].as_i64() == Some(-32000)
+        && error["message"]
+            .as_str()
+            .is_some_and(|message| message.to_lowercase().contains("auth"))
+}
+
+/// Diagnostic frame trace for long Antigravity turns. Gated by an environment
+/// variable so normal sessions pay nothing; records metadata only, never text.
+fn acp_trace(value: &Value) {
+    if std::env::var_os("MONOCODE_ACP_TRACE").is_none() {
+        return;
+    }
+    let Some(home) = std::env::var_os("HOME") else {
+        return;
+    };
+    let path = std::path::PathBuf::from(home).join("Library/Logs/Monocode Native/acp-trace.log");
+    let update = &value["params"]["update"];
+    let summary = json!({
+        "method": value["method"],
+        "id": value["id"],
+        "stopReason": value["result"]["stopReason"],
+        "metaKeys": value["result"]["_meta"].as_object().map(|m| m.keys().collect::<Vec<_>>()),
+        "sessionUpdate": update["sessionUpdate"],
+        "toolCallId": update["toolCallId"],
+        "name": update["name"],
+        "status": update["status"],
+        "textBytes": update["content"]["text"].as_str().map(str::len),
+        "used": update["used"],
+    });
+    let line = format!("{} {}\n", crate::time::now_ms(), summary);
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = file.write_all(line.as_bytes());
+    }
+}
+
+/// A narrow set of file inspection utilities, not a general shell policy.
+/// Refuse shell composition outside quotes, and all find actions except
+/// printing. Unknown commands/options remain denied in planning mode.
+fn planning_inspection(input: &str) -> bool {
+    let Ok(input) = serde_json::from_str::<Value>(input) else {
+        return false;
+    };
+    let Some(command) = input
+        .get("CommandLine")
+        .or_else(|| input.get("command"))
+        .and_then(Value::as_str)
+    else {
+        return false;
+    };
+    if command.len() > 8192 || !planning_literal_arguments(command) {
+        return false;
+    }
+    let Some(words) = shlex::split(command) else {
+        return false;
+    };
+    let Some(program) = words.first() else {
+        return false;
+    };
+    let program = program
+        .strip_prefix("/usr/bin/")
+        .or_else(|| program.strip_prefix("/bin/"))
+        .unwrap_or(program);
+    match program {
+        "pwd" | "ls" | "cat" | "head" | "tail" | "wc" | "grep" => true,
+        "find" => words[1..].iter().all(|word| {
+            !word.starts_with('-')
+                || matches!(
+                    word.as_str(),
+                    "-H" | "-L"
+                        | "-P"
+                        | "-maxdepth"
+                        | "-mindepth"
+                        | "-name"
+                        | "-iname"
+                        | "-path"
+                        | "-ipath"
+                        | "-type"
+                        | "-not"
+                        | "-and"
+                        | "-or"
+                        | "-a"
+                        | "-o"
+                        | "-print"
+                        | "-print0"
+                )
+        }),
+        _ => false,
+    }
+}
+
+/// Shell operators in a quoted grep pattern are literal arguments. Keep
+/// substitutions forbidden and track escapes so a quoted prefix cannot hide
+/// an actual pipeline, redirection or command after its closing quote.
+fn planning_literal_arguments(command: &str) -> bool {
+    let mut quote = None;
+    let mut escaped = false;
+    for ch in command.chars() {
+        if ch.is_control() || matches!(ch, '$' | '`') {
+            return false;
+        }
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && quote != Some('\'') {
+            escaped = true;
+            continue;
+        }
+        if let Some(delimiter) = quote {
+            if ch == delimiter {
+                quote = None;
+            }
+        } else if matches!(ch, '\'' | '"') {
+            quote = Some(ch);
+        } else if matches!(ch, ';' | '|' | '&' | '<' | '>' | '(' | ')') {
+            return false;
+        }
+    }
+    quote.is_none() && !escaped
+}
+
+/// Configure provider-specific ACP launch arguments before spawning the transport.
 pub(super) fn configure(command: &mut Command, request: &Request) -> Result<(), String> {
     let settings = &request.settings;
     match request.kind {
         Kind::Antigravity => {
-            if cfg!(target_os = "linux") {
-                command.arg("--uid=");
-            }
+            command.args(super::antigravity::launch_args(&request.binary));
+            command.current_dir(super::antigravity::spawn_cwd(&request.binary, &request.cwd));
         }
         Kind::Grok => {
             command.arg("--no-auto-update");
@@ -125,10 +286,14 @@ impl Protocol {
     }
     pub(super) fn acp_cancel(&mut self, stdin: &mut impl Write) -> Result<(), String> {
         self.acp.cancelling = true;
+        self.acp.question_answer = None;
         self.acp.deadline = None;
+        self.acp.drain_deadline = None;
+        self.acp.drain_finish = None;
+        self.acp.last_text = false;
+        self.acp.saw_activity = false;
         self.acp.background.clear();
-        self.acp.active_tools.clear();
-        self.acp.background_ids.clear();
+        self.clear_agy_background_state();
         self.acp.published_background.clear();
         if matches!(self.request.kind, Kind::Antigravity | Kind::Devin) {
             for (_, (wire, _, _)) in self.approvals.drain() {
@@ -181,6 +346,52 @@ impl Protocol {
                 stdin,
             )?;
         }
+        if self.acp.stage == Stage::Drain && !self.acp_waiting_for_answer() {
+            let now = Instant::now();
+            let expired = self
+                .acp
+                .drain_deadline
+                .is_some_and(|deadline| now >= deadline);
+            if expired {
+                return Err("Antigravity background work did not settle within one hour. Stop or retry the turn.".into());
+            }
+            let quiet = self.acp.drain_finish.is_some_and(|finish| now >= finish);
+            if quiet {
+                if self.acp.planning_denied && !self.acp.last_text {
+                    if !self.acp.planning_retried
+                        && !self.acp.cancelling
+                        && self.operation != Operation::Models
+                        && !self.acp.session.is_empty()
+                    {
+                        self.acp.planning_retried = true;
+                        self.acp.planning_denied = false;
+                        self.acp.drain_deadline = None;
+                        self.acp.drain_finish = None;
+                        self.acp.message += 1;
+                        self.text_key = None;
+                        self.acp_send(
+                            Stage::Prompt,
+                            "session/prompt",
+                            json!({"sessionId":self.acp.session,"prompt":[{"type":"text","text":"Continue the original planning request. A tool was denied by the read-only planning policy. Do not retry the denied operation or change files. Use native read/search tools or simple file inspection if needed, then return the requested plan directly in your final response, including the original required output format. Do not write a plan artifact or start workers."}]}),
+                            stdin,
+                        )?;
+                        let mut events = std::mem::take(&mut self.acp.notices);
+                        events.push(Event::Status("A planning tool was denied; asking Antigravity to finish the plan with read-only tools.".into()));
+                        return Ok(events);
+                    }
+                    return Err("Antigravity ended planning after a tool was denied, without returning a plan. Use read/search tools or simple file inspection commands, then retry.".into());
+                }
+                let mut events = std::mem::take(&mut self.acp.notices);
+                self.acp.drain_deadline = None;
+                self.acp.drain_finish = None;
+                self.acp.last_text = false;
+                self.done = true;
+                self.clear_agy_background_state();
+                self.sync_agy_background(&mut events);
+                events.push(Event::Done);
+                return Ok(events);
+            }
+        }
         if self.acp.stage == Stage::Background
             && self
                 .acp
@@ -201,9 +412,132 @@ impl Protocol {
         self.acp.session = session.into();
     }
 
+    fn acp_waiting_for_answer(&self) -> bool {
+        self.questions
+            .values()
+            .any(|(_, reply, _, _)| *reply == QuestionReply::Antigravity)
+    }
+
+    /// `agy acp` exposes ask_question as a tool, then yields with a plain-text
+    /// fallback. The next session/prompt carries the user's selected answers.
+    fn acp_question(&mut self, update: &Value, events: &mut Vec<Event>) {
+        if self.request.kind != Kind::Antigravity || self.acp.cancelling {
+            return;
+        }
+        let kind = update["sessionUpdate"].as_str().unwrap_or("");
+        if !matches!(kind, "tool_call" | "tool_call_update") {
+            return;
+        }
+        let tool = update
+            .get("toolCall")
+            .or_else(|| update.get("tool_call"))
+            .unwrap_or(update);
+        let Some(id) = tool["toolCallId"]
+            .as_str()
+            .or_else(|| tool["tool_call_id"].as_str())
+        else {
+            return;
+        };
+        if self.acp.question_calls.contains(id)
+            || matches!(
+                tool["status"].as_str(),
+                Some("completed" | "failed" | "cancelled" | "canceled")
+            )
+        {
+            return;
+        }
+        let Some(call) = self.tools.get(id) else {
+            return;
+        };
+        if tool["name"] != "ask_question"
+            && call.name != "Run ask_question"
+            && call.name != "ask_question"
+        {
+            return;
+        }
+        let Ok(input) = serde_json::from_str::<Value>(&call.input) else {
+            return;
+        };
+        if !input["questions"]
+            .as_array()
+            .is_some_and(|rows| !rows.is_empty())
+        {
+            return;
+        }
+        let wire = json!(id);
+        // This is a synthetic request, so validation failures must never write
+        // a JSON-RPC response for the tool-call id to the ACP server.
+        if self
+            .question(
+                wire.clone(),
+                QuestionReply::Antigravity,
+                input,
+                events,
+                &mut std::io::sink(),
+            )
+            .is_ok()
+            && self.questions.contains_key(&wire.to_string())
+        {
+            self.acp.question_calls.insert(id.into());
+            self.acp.drain_finish = None;
+        }
+    }
+
+    pub(super) fn acp_answer_question(
+        &mut self,
+        wire: &Value,
+        question: &crate::agent::Question,
+        decision: Decision,
+        stdin: &mut impl Write,
+    ) -> Result<(), String> {
+        if self.acp.cancelling {
+            return Ok(());
+        }
+        let text = if let Decision::Answer(answers) = decision {
+            question
+                .items
+                .iter()
+                .zip(answers)
+                .map(|(item, answers)| format!("{}\n{}", item.prompt, answers.join("\n")))
+                .collect::<Vec<_>>()
+                .join("\n\n")
+        } else {
+            "The user skipped these questions. Do not assume a selected option or approval.".into()
+        };
+        if let Some(call) = wire.as_str().and_then(|id| self.tools.get_mut(id)) {
+            call.state = ToolState::Completed;
+            self.acp.notices.push(Event::Tool(call.clone()));
+        }
+        self.acp.question_answer = Some(text);
+        if self.acp.stage == Stage::Drain {
+            self.acp_send_answer(stdin)?;
+        }
+        Ok(())
+    }
+
+    fn acp_send_answer(&mut self, stdin: &mut impl Write) -> Result<(), String> {
+        let Some(text) = self.acp.question_answer.take() else {
+            return Ok(());
+        };
+        self.acp.drain_deadline = None;
+        self.acp.drain_finish = None;
+        self.acp.last_text = false;
+        self.acp.saw_activity = false;
+        self.acp.message += 1;
+        self.text_key = None;
+        self.acp_send(
+            Stage::Prompt,
+            "session/prompt",
+            json!({"sessionId":self.acp.session,"prompt":[{"type":"text","text":text}]}),
+            stdin,
+        )
+    }
+
     pub(super) fn acp_active_session(&self) -> Option<&str> {
-        (matches!(self.acp.stage, Stage::Prompt | Stage::Background)
-            && !self.acp.session.is_empty())
+        (matches!(
+            self.acp.stage,
+            Stage::Prompt | Stage::Drain | Stage::Background
+        ) && !self.acp.session.is_empty())
         .then_some(self.acp.session.as_str())
     }
 
@@ -226,7 +560,12 @@ impl Protocol {
         self.acp.sequence = next;
         self.acp.stage = Stage::Prompt;
         self.acp.pending_method = "session/prompt";
+        self.acp.pending_config_id = None;
         self.acp.pending_value = Value::Null;
+        self.acp.drain_deadline = None;
+        self.acp.drain_finish = None;
+        self.acp.last_text = false;
+        self.acp.saw_activity = false;
         self.acp.deadline = deadlines::acp_request(self.request.kind, Stage::Prompt, false, false)
             .map(|after| Instant::now() + after);
         self.acp.message += 1;
@@ -243,15 +582,18 @@ impl Protocol {
         self.acp.sequence += 1;
         self.acp.stage = stage;
         self.acp.pending_method = method;
+        self.acp.pending_config_id = params["configId"].as_str().map(str::to_owned);
         self.acp.pending_value = params["value"].clone();
         let api_key = params["_meta"]["api_key"].is_string();
-        self.acp.deadline = deadlines::acp_request(
-            self.request.kind,
-            stage,
-            self.operation == Operation::Models,
-            api_key,
-        )
-        .map(|after| Instant::now() + after);
+        let probe = self.operation == Operation::Models;
+        let timeout = match (self.request.kind, stage, probe) {
+            // Allow ten minutes for the Google browser sign-in flow (#1187).
+            (Kind::Antigravity, Stage::Authenticate, false) => Some(Duration::from_secs(600)),
+            (Kind::Antigravity, Stage::ThoughtProbe, _) => Some(Duration::from_secs(5)),
+            (Kind::Antigravity, Stage::DeleteProbe, _) => Some(Duration::from_secs(30)),
+            _ => deadlines::acp_request(self.request.kind, stage, probe, api_key),
+        };
+        self.acp.deadline = timeout.map(|after| Instant::now() + after);
         write_json(
             stdin,
             json!({"jsonrpc":"2.0","id":self.acp.sequence,"method":method,"params":params}),
@@ -260,12 +602,19 @@ impl Protocol {
     pub(super) fn acp_resume_warm(&mut self, stdin: &mut impl Write) -> Result<(), String> {
         self.acp.message = 0;
         self.acp.cancelling = false;
-        self.acp.active_tools.clear();
-        self.acp.background_ids.clear();
+        self.clear_agy_background_state();
         self.acp.published_background.clear();
         self.acp.options.clear();
         self.acp.settings_applied = false;
         self.acp.spent_effort = false;
+        self.acp.auth_attempted = false;
+        self.acp.drain_deadline = None;
+        self.acp.drain_finish = None;
+        self.acp.last_text = false;
+        self.acp.saw_activity = false;
+        self.acp.planning_denied = false;
+        self.acp.planning_retried = false;
+        self.acp.question_answer = None;
         let setup = self.acp.setup.clone();
         self.acp_options(&setup)?;
         self.acp_next(stdin)
@@ -347,6 +696,9 @@ impl Protocol {
                 stdin,
             )
         } else {
+            self.acp.last_text = false;
+            self.acp.saw_activity = false;
+            self.acp.planning_denied = false;
             self.acp_send(
                 Stage::Prompt,
                 "session/prompt",
@@ -355,22 +707,13 @@ impl Protocol {
             )
         }
     }
+    /// Queue model and mode choices supported by the session's advertised configuration.
     fn acp_options(&mut self, setup: &Value) -> Result<(), String> {
         let kind = self.request.kind;
         let settings = &self.request.settings;
         let planning = access::planning(settings);
         let mode = match kind {
-            Kind::Antigravity => {
-                if planning {
-                    "default"
-                } else {
-                    match settings.access {
-                        AccessMode::FullAccess => "yolo",
-                        AccessMode::AutoAcceptEdits => "auto_edit",
-                        _ => "default",
-                    }
-                }
-            }
+            Kind::Antigravity => antigravity_mode(settings, setup),
             Kind::Hermes => {
                 if planning {
                     "default"
@@ -405,13 +748,18 @@ impl Protocol {
             _ => "",
         };
         let modes = setup["modes"]["availableModes"].as_array();
-        if !mode.is_empty()
-            && (modes.is_some_and(|modes| modes.iter().any(|m| m["id"] == mode))
-                || matches!(
-                    kind,
-                    Kind::Antigravity | Kind::Hermes | Kind::Devin | Kind::Fx
-                ))
-        {
+        let session_mode_supported = match kind {
+            Kind::Antigravity => {
+                if let Some(advertised) = antigravity_advertised_modes(setup) {
+                    advertised.iter().any(|id| id == mode)
+                } else {
+                    !super::antigravity::is_cli(&self.request.binary)
+                }
+            }
+            Kind::Hermes | Kind::Devin | Kind::Fx => true,
+            _ => modes.is_some_and(|modes| modes.iter().any(|m| m["id"] == mode)),
+        };
+        if !mode.is_empty() && session_mode_supported {
             self.acp.mode = Some(mode);
         }
         let config = setup["configOptions"]
@@ -483,9 +831,19 @@ impl Protocol {
         let settings = &self.request.settings;
         let mut selected = settings.model_settings.clone();
         if let Some(effort) = &settings.effort {
-            selected
-                .entry("effort".into())
-                .or_insert_with(|| effort.clone());
+            // Explicit composer choices outrank imported/provider-specific aliases.
+            selected.retain(|id, _| {
+                !matches!(
+                    id.as_str(),
+                    "effort"
+                        | "reasoning"
+                        | "reasoningEffort"
+                        | "reasoning_effort"
+                        | "thought_level"
+                        | "thinking_level"
+                )
+            });
+            selected.insert("effort".into(), effort.clone());
         }
         selected
             .entry("fast".into())
@@ -589,6 +947,30 @@ impl Protocol {
                 return self.acp_probe_next(stdin);
             }
             Stage::ListModels => return self.acp_session(stdin),
+            // Antigravity reports a fresh runtime as -32000 on session/new. One
+            // authenticate call persists `auth.type`, so retry the session after it.
+            // Probes stay read-only: a catalog refresh must never open a browser.
+            Stage::New
+                if kind == Kind::Antigravity
+                    && self.operation != Operation::Models
+                    && self.operation != Operation::Commands
+                    && !self.request.turn.text_only
+                    && !self.acp.auth_attempted
+                    && auth_required(error) =>
+            {
+                if !self.acp.oauth_personal {
+                    return Err(
+                        "This Antigravity ACP server does not offer Google account sign-in.".into(),
+                    );
+                }
+                self.acp.auth_attempted = true;
+                return self.acp_send(
+                    Stage::Authenticate,
+                    "authenticate",
+                    json!({"methodId":"oauth-personal"}),
+                    stdin,
+                );
+            }
             Stage::Authenticate if matches!(kind, Kind::Cursor | Kind::Grok) => {
                 return self.acp_session(stdin);
             }
@@ -654,6 +1036,9 @@ impl Protocol {
         v: Value,
         stdin: &mut impl Write,
     ) -> Result<Vec<Event>, String> {
+        if self.request.kind == Kind::Antigravity {
+            acp_trace(&v);
+        }
         let mut events = Vec::new();
         if let Some(method) = v["method"].as_str() {
             if v.get("id").is_some() {
@@ -715,7 +1100,9 @@ impl Protocol {
                         id.clone(),
                         (v["id"].clone(), ApprovalReply::Acp, permission),
                     );
-                    if self.acp.stage != Stage::Prompt || self.acp.cancelling {
+                    if !matches!(self.acp.stage, Stage::Prompt | Stage::Drain)
+                        || self.acp.cancelling
+                    {
                         self.approvals.remove(&id);
                         write_json(
                             stdin,
@@ -723,12 +1110,19 @@ impl Protocol {
                         )?;
                         return Ok(events);
                     }
+                    let planning_read = self.request.kind == Kind::Antigravity
+                        && kind == Some("execute")
+                        && known.is_some_and(|call| planning_inspection(&call.input));
+                    let effective_tool = if planning_read { Some("read") } else { kind };
+                    let planning = self.operation == Operation::Models
+                        || access::planning(&self.request.settings);
                     let asked = access::Asked::Acp {
-                        tool: kind,
+                        tool: effective_tool,
                         probe: self.operation == Operation::Models,
                     };
                     let decided = access::decide(self.request.kind, &self.request.settings, asked);
                     if let Some(decision) = decided {
+                        self.acp.planning_denied |= planning && matches!(decision, Decision::Deny);
                         self.respond(Control { id, decision }, stdin)?;
                     } else {
                         events.push(Event::Approval(Approval {
@@ -750,8 +1144,10 @@ impl Protocol {
             } else if matches!(
                 method,
                 "session/update" | "_x.ai/session_notification" | "x.ai/session_notification"
-            ) && matches!(self.acp.stage, Stage::Prompt | Stage::Background)
-            {
+            ) && matches!(
+                self.acp.stage,
+                Stage::Prompt | Stage::Drain | Stage::Background
+            ) {
                 // session/load may replay the entire history. Only live prompt updates render.
                 if v["params"]["sessionId"]
                     .as_str()
@@ -760,7 +1156,9 @@ impl Protocol {
                     return Ok(events);
                 }
                 let params = v["params"].get("notification").unwrap_or(&v["params"]);
-                self.acp_update(params.get("update").unwrap_or(params), &mut events);
+                let update = params.get("update").unwrap_or(params);
+                self.acp_update(update, &mut events);
+                self.acp_question(update, &mut events);
             }
             return Ok(events);
         }
@@ -789,6 +1187,14 @@ impl Protocol {
                         stdin,
                     )?;
                     return Ok(events);
+                }
+                if self.request.kind == Kind::Antigravity {
+                    // #775 / #1187 check the same method id before offering sign-in.
+                    self.acp.oauth_personal = result["authMethods"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|method| method["id"] == "oauth-personal");
                 }
                 let auth = match self.request.kind {
                     Kind::Cursor => Some(json!({"methodId":"cursor_login"})),
@@ -878,6 +1284,19 @@ impl Protocol {
                                 Some(Instant::now() + deadlines::DEVIN_THOUGHT_PROBES);
                         }
                         self.acp_probe_next(stdin)?;
+                    } else if self.request.kind == Kind::Antigravity {
+                        if let Some(option) =
+                            result["configOptions"].as_array().and_then(|options| {
+                                options.iter().find(|option| config_id(option) == "model")
+                            })
+                        {
+                            let mut models = Vec::new();
+                            config_choices(&option["options"], &mut models);
+                            self.acp.probe_models = models.into();
+                            self.acp.probe_budget =
+                                Some(Instant::now() + deadlines::DEVIN_THOUGHT_PROBES);
+                        }
+                        self.acp_probe_next(stdin)?;
                     } else {
                         self.done = true;
                     }
@@ -885,6 +1304,7 @@ impl Protocol {
                     self.acp.setup = result.clone();
                     events.push(Event::SessionId(self.acp.session.clone()));
                     if let Some(model) = result["models"]["currentModelId"].as_str() {
+                        self.acp.current_model = Some(model.into());
                         events.push(Event::Model(model.into()));
                     }
                     self.acp_options(result)?;
@@ -892,8 +1312,44 @@ impl Protocol {
                 }
             }
             Stage::Configure => {
+                if self.request.kind == Kind::Antigravity
+                    && self.acp.pending_method == "session/set_config_option"
+                    && self.acp.pending_config_id.as_deref().is_some_and(|id| {
+                        matches!(
+                            id,
+                            "effort"
+                                | "reasoning"
+                                | "reasoning_effort"
+                                | "thought_level"
+                                | "thinking_level"
+                        )
+                    })
+                {
+                    let config_id_str = self.acp.pending_config_id.as_deref().unwrap_or("");
+                    if let Some(actual) = result["configOptions"].as_array().and_then(|options| {
+                        options
+                            .iter()
+                            .find(|option| config_id(option) == config_id_str)
+                    }) {
+                        if actual
+                            .get("currentValue")
+                            .is_some_and(|value| value != &self.acp.pending_value)
+                        {
+                            return Err(format!(
+                                "Antigravity did not apply {:?} = {}; it reported {}. Pick a supported setting and retry.",
+                                config_id_str, self.acp.pending_value, actual["currentValue"]
+                            ));
+                        }
+                    }
+                }
                 if result["configOptions"].is_array() {
                     self.acp.setup["configOptions"] = result["configOptions"].clone();
+                    if self.request.kind == Kind::Antigravity {
+                        if let Some(model) = antigravity_current_model(&self.acp.setup) {
+                            self.acp.current_model = Some(model.clone());
+                            events.push(Event::Model(model));
+                        }
+                    }
                 }
                 self.acp_next(stdin)?;
             }
@@ -909,6 +1365,42 @@ impl Protocol {
                         result["stopReason"].as_str().unwrap_or("")
                     ));
                 }
+                if self.request.kind == Kind::Antigravity {
+                    self.clear_agy_background_state();
+                    self.sync_agy_background(&mut events);
+                }
+                // `end_turn` can be a yield when a question is open, a tool is
+                // still running, planning was denied without an answer, or the
+                // model yielded after reasoning/tools before speaking.
+                if self.request.kind == Kind::Antigravity
+                    && !self.acp.cancelling
+                    && result["stopReason"] == "end_turn"
+                {
+                    let running = self
+                        .tools
+                        .values()
+                        .any(|tool| tool.state == ToolState::Running);
+                    let needs_drain = self.acp_waiting_for_answer()
+                        || self.acp.question_answer.is_some()
+                        || running
+                        || (self.acp.planning_denied && !self.acp.last_text)
+                        || (!self.acp.last_text && self.acp.saw_activity);
+                    if needs_drain {
+                        let now = Instant::now();
+                        self.acp.stage = Stage::Drain;
+                        if self.acp.question_answer.is_some() {
+                            self.acp_send_answer(stdin)?;
+                            events.append(&mut self.acp.notices);
+                            return Ok(events);
+                        }
+                        self.acp.drain_deadline = Some(now + DRAIN_LIMIT);
+                        self.acp.drain_finish = ((self.acp.last_text || self.acp.planning_denied)
+                            && !running)
+                            .then_some(now + DRAIN_QUIET);
+                        events.append(&mut self.acp.notices);
+                        return Ok(events);
+                    }
+                }
                 if self.request.kind == Kind::Hermes
                     && !self.acp.background.is_empty()
                     && !self.acp.cancelling
@@ -917,13 +1409,12 @@ impl Protocol {
                     self.acp.background_poll = None;
                 } else {
                     self.done = true;
-                    self.acp.active_tools.clear();
-                    self.acp.background_ids.clear();
+                    self.clear_agy_background_state();
                     self.sync_agy_background(&mut events);
                     events.push(Event::Done);
                 }
             }
-            Stage::Background => {}
+            Stage::Drain | Stage::Background => {}
             Stage::ThoughtProbe => {
                 if let Some(catalog) = self.catalog_result.as_mut() {
                     let model = self.acp.pending_value.as_str().unwrap_or("");
@@ -951,10 +1442,17 @@ impl Protocol {
             .unwrap_or("");
         match kind {
             "agent_message_chunk" | "agent_message" => {
-                let text = content_text(&update["content"]);
-                if !text.is_empty() {
-                    self.promote_agy_background(events);
+                if self.request.kind == Kind::Antigravity
+                    && (self.acp_waiting_for_answer() || self.acp.question_answer.is_some())
+                {
+                    return;
                 }
+                let text = content_text(&update["content"]);
+                if text.is_empty() {
+                    return;
+                }
+                self.acp.last_text = true;
+                self.promote_agy_background(events);
                 self.text(
                     &format!("acp-{}", self.acp.message),
                     &text,
@@ -963,6 +1461,8 @@ impl Protocol {
                 );
             }
             "agent_thought_chunk" | "agent_thought" => {
+                self.acp.last_text = false;
+                self.acp.saw_activity = true;
                 let text = content_text(&update["content"]);
                 if !text.is_empty() {
                     self.promote_agy_background(events);
@@ -970,6 +1470,8 @@ impl Protocol {
                 events.push(Event::Reasoning(text));
             }
             "tool_call" | "tool_call_update" | "tool_call_content_chunk" => {
+                self.acp.last_text = false;
+                self.acp.saw_activity = true;
                 let tool = update
                     .get("toolCall")
                     .or_else(|| update.get("tool_call"))
@@ -982,14 +1484,27 @@ impl Protocol {
                     return;
                 };
                 let is_new = !self.tools.contains_key(id);
+                if let Some(name) = tool["name"].as_str().filter(|name| !name.trim().is_empty()) {
+                    self.acp.tool_names.insert(id.into(), name.into());
+                }
                 if let Some(kind) = tool["kind"].as_str() {
                     self.acp.tool_kinds.insert(id.into(), kind.into());
                 }
+                let agy_session_model = (self.request.kind == Kind::Antigravity)
+                    .then(|| self.agy_session_model_label())
+                    .flatten();
+                let agy_raw_name = self
+                    .acp
+                    .tool_names
+                    .get(id)
+                    .map(String::as_str)
+                    .unwrap_or("");
                 let call = self.tools.entry(id.into()).or_insert_with(|| {
                     ToolCall::new(
                         id,
                         tool["title"]
                             .as_str()
+                            .or_else(|| (!agy_raw_name.is_empty()).then_some(agy_raw_name))
                             .or_else(|| tool["kind"].as_str())
                             .unwrap_or("Tool"),
                     )
@@ -1004,6 +1519,25 @@ impl Protocol {
                         .as_str()
                         .map(str::to_owned)
                         .unwrap_or_else(|| serde_json::to_string_pretty(input).unwrap_or_default());
+                }
+                let parsed_input = tool
+                    .get("rawInput")
+                    .or_else(|| tool.get("raw_input"))
+                    .or_else(|| tool.get("args"))
+                    .cloned()
+                    .or_else(|| serde_json::from_str::<Value>(&call.input).ok());
+                let is_agy_agent = self.request.kind == Kind::Antigravity
+                    && (self.acp.agent_tools.contains(id)
+                        || is_agy_subagent_tool(agy_raw_name, &call.name, parsed_input.as_ref()));
+                if is_agy_agent {
+                    self.acp.agent_tools.insert(id.into());
+                    self.acp.tool_kinds.insert(id.into(), "agent".into());
+                    apply_agy_agent_panel(
+                        call,
+                        agy_raw_name,
+                        parsed_input.as_ref(),
+                        agy_session_model.as_deref(),
+                    );
                 }
                 let mut presentation = call.display.take().unwrap_or_else(|| json!({}));
                 presentation["title"] = json!(call.name);
@@ -1037,10 +1571,36 @@ impl Protocol {
                 {
                     call.state = ToolState::Running;
                 }
-                let running = call.state == ToolState::Running;
-                events.push(Event::Tool(call.clone()));
+                let call_snapshot = call.clone();
+                let parent_id = (self.request.kind == Kind::Antigravity)
+                    .then(|| agy_parent_tool_id(update, tool))
+                    .flatten()
+                    .filter(|parent| parent != id && self.tools.contains_key(parent));
+                if let Some(parent_id) = parent_id {
+                    let step = AgentStep::from_tool_call(&call_snapshot);
+                    if let Some(parent) = self.tools.get_mut(&parent_id) {
+                        if let Some(run) = parent.agent_mut() {
+                            if let Some(existing) = run.steps.iter_mut().find(|s| s.id == step.id) {
+                                *existing = step;
+                            } else {
+                                run.steps.push(step);
+                            }
+                        }
+                        events.push(Event::Tool(parent.clone()));
+                    }
+                } else {
+                    events.push(Event::Tool(call_snapshot.clone()));
+                }
                 if self.request.kind == Kind::Antigravity {
-                    self.track_agy_tool(id, tool, running, events);
+                    let call_output = call_snapshot.output.to_string();
+                    self.track_agy_tool(
+                        id,
+                        tool,
+                        parsed_input.as_ref(),
+                        &call_snapshot.state,
+                        &call_output,
+                        events,
+                    );
                 }
                 if is_new {
                     self.acp.message += 1;
@@ -1051,12 +1611,21 @@ impl Protocol {
             }
             "current_model_update" => {
                 if let Some(model) = update["currentModelId"].as_str() {
+                    self.acp.current_model = Some(model.into());
                     events.push(Event::Model(model.into()));
                 }
             }
             "config_option_update" | "config_options_update" => {
                 if update["configOptions"].is_array() {
                     self.acp.setup["configOptions"] = update["configOptions"].clone();
+                    if self.request.kind == Kind::Antigravity {
+                        if let Some(model) = antigravity_current_model(&self.acp.setup) {
+                            if self.acp.current_model.as_deref() != Some(model.as_str()) {
+                                self.acp.current_model = Some(model.clone());
+                                events.push(Event::Model(model));
+                            }
+                        }
+                    }
                 }
             }
             "plan" => {
@@ -1082,27 +1651,248 @@ impl Protocol {
             }
             _ => {}
         }
+        self.acp_drain_update(kind);
     }
-    fn track_agy_tool(&mut self, id: &str, tool: &Value, running: bool, events: &mut Vec<Event>) {
-        if !running {
-            self.acp.active_tools.retain(|task| task.id != id);
-            self.acp.background_ids.remove(id);
+    /// Keep listening across tool completions and silent model responses.
+    /// Usage/configuration notifications carry no turn-completion signal.
+    fn acp_drain_update(&mut self, kind: &str) {
+        if self.acp.stage != Stage::Drain || self.acp.cancelling {
+            return;
+        }
+        match kind {
+            "agent_message_chunk" | "agent_message" => {
+                let running = self
+                    .tools
+                    .values()
+                    .any(|tool| tool.state == ToolState::Running);
+                self.acp.drain_finish = (!running).then_some(Instant::now() + DRAIN_QUIET);
+            }
+            "agent_thought_chunk"
+            | "agent_thought"
+            | "tool_call"
+            | "tool_call_update"
+            | "tool_call_content_chunk" => {
+                self.acp.drain_finish = None;
+                if self.acp.planning_denied
+                    && !self.acp.last_text
+                    && matches!(kind, "tool_call_update" | "tool_call_content_chunk")
+                    && !self
+                        .tools
+                        .values()
+                        .any(|tool| tool.state == ToolState::Running)
+                {
+                    self.acp.drain_finish = Some(Instant::now() + DRAIN_QUIET);
+                }
+            }
+            _ => {}
+        }
+    }
+    fn clear_agy_background_state(&mut self) {
+        self.acp.active_tools.clear();
+        self.acp.async_background_ids.clear();
+        self.acp.background_ids.clear();
+        self.acp.subagent_conv_ids.clear();
+        self.acp.task_bg_ids.clear();
+    }
+    fn agy_session_model_label(&self) -> Option<String> {
+        let model_id = self
+            .acp
+            .current_model
+            .as_deref()
+            .or(self.request.model.as_deref())?;
+        if let Some(available) = self.acp.setup["models"]["availableModels"].as_array() {
+            if let Some(name) = available.iter().find_map(|row| {
+                (row["modelId"].as_str() == Some(model_id))
+                    .then(|| row["name"].as_str().or_else(|| row["label"].as_str()))
+                    .flatten()
+                    .filter(|s| !s.trim().is_empty())
+            }) {
+                return Some(name.to_owned());
+            }
+        }
+        if let Some(options) = self.acp.setup["configOptions"].as_array() {
+            if let Some(model_opt) = options.iter().find(|o| config_id(o) == "model") {
+                if let Some(name) = config_option_label(&model_opt["options"], model_id) {
+                    return Some(name);
+                }
+            }
+        }
+        Some(model_id.to_owned())
+    }
+    fn track_agy_tool(
+        &mut self,
+        id: &str,
+        tool: &Value,
+        raw: Option<&Value>,
+        state: &ToolState,
+        call_output: &str,
+        events: &mut Vec<Event>,
+    ) {
+        let name = self
+            .acp
+            .tool_names
+            .get(id)
+            .map(String::as_str)
+            .or_else(|| tool["name"].as_str())
+            .unwrap_or("");
+        let title_name = self
+            .tools
+            .get(id)
+            .map(|call| call.name.as_str())
+            .unwrap_or("");
+        let is_manage_subagents =
+            name == "manage_subagents" || title_name.contains("manage_subagents");
+        let is_manage_task = name == "manage_task" || title_name.contains("manage_task");
+        if is_manage_subagents {
+            let action = raw
+                .and_then(|v| v["Action"].as_str().or_else(|| v["action"].as_str()))
+                .unwrap_or("");
+            if action.eq_ignore_ascii_case("kill_all") {
+                let removed: Vec<String> = self
+                    .acp
+                    .active_tools
+                    .iter()
+                    .filter(|task| task.agent)
+                    .map(|task| task.id.clone())
+                    .collect();
+                for removed_id in removed {
+                    self.remove_agy_task(&removed_id);
+                }
+                self.sync_agy_background(events);
+                return;
+            }
+            if action.eq_ignore_ascii_case("kill") {
+                let ids: Vec<&str> = raw
+                    .and_then(|v| {
+                        v["ConversationIds"]
+                            .as_array()
+                            .or_else(|| v["conversationIds"].as_array())
+                    })
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .collect();
+                let mut matched = false;
+                for target in &ids {
+                    let mapped = self
+                        .acp
+                        .subagent_conv_ids
+                        .get(*target)
+                        .cloned()
+                        .unwrap_or_else(|| (*target).to_owned());
+                    if self.acp.active_tools.iter().any(|task| task.id == mapped) {
+                        self.remove_agy_task(&mapped);
+                        matched = true;
+                    }
+                }
+                if !matched {
+                    let removed: Vec<String> = self
+                        .acp
+                        .active_tools
+                        .iter()
+                        .filter(|task| task.agent)
+                        .map(|task| task.id.clone())
+                        .collect();
+                    for removed_id in removed {
+                        self.remove_agy_task(&removed_id);
+                    }
+                }
+                self.sync_agy_background(events);
+                return;
+            }
+        }
+        if is_manage_task {
+            let action = raw
+                .and_then(|v| v["Action"].as_str().or_else(|| v["action"].as_str()))
+                .unwrap_or("");
+            if action.eq_ignore_ascii_case("kill") {
+                let target = raw
+                    .and_then(|v| v["TaskId"].as_str().or_else(|| v["taskId"].as_str()))
+                    .unwrap_or("");
+                let mapped = self
+                    .acp
+                    .task_bg_ids
+                    .get(target)
+                    .cloned()
+                    .unwrap_or_else(|| target.to_owned());
+                if !mapped.is_empty() && self.acp.active_tools.iter().any(|t| t.id == mapped) {
+                    self.remove_agy_task(&mapped);
+                } else {
+                    let removed: Vec<String> = self
+                        .acp
+                        .active_tools
+                        .iter()
+                        .filter(|task| !task.agent)
+                        .map(|task| task.id.clone())
+                        .collect();
+                    for removed_id in removed {
+                        self.remove_agy_task(&removed_id);
+                    }
+                }
+                self.sync_agy_background(events);
+                return;
+            }
+        }
+
+        let agent =
+            self.acp.agent_tools.contains(id) || is_agy_subagent_tool(name, title_name, raw);
+        let is_daemon = (name == "run_command" || title_name.contains("run_command"))
+            && raw.is_some_and(|v| v["IsDaemon"] == true);
+        let output_bg =
+            (name == "run_command" || name.is_empty() || title_name.contains("run_command"))
+                && call_output.contains("Tool is running as a background task");
+        if agent || is_daemon || output_bg {
+            self.acp.async_background_ids.insert(id.into());
+        }
+        if agent {
+            if let Some(conv_id) = extract_output_id(
+                call_output,
+                tool.get("rawOutput"),
+                &["conversationId", "conversation_id"],
+            ) {
+                self.acp.subagent_conv_ids.insert(conv_id, id.into());
+            }
+        } else if is_daemon || output_bg {
+            if let Some(task_id) = extract_output_id(
+                call_output,
+                tool.get("rawOutput"),
+                &["taskId", "TaskId", "task_id"],
+            ) {
+                self.acp.task_bg_ids.insert(task_id, id.into());
+            }
+        }
+
+        let failed = matches!(state, ToolState::Failed | ToolState::Cancelled)
+            || matches!(
+                tool["status"].as_str(),
+                Some("failed" | "error" | "cancelled" | "canceled")
+            );
+        if failed {
+            self.remove_agy_task(id);
             self.sync_agy_background(events);
             return;
         }
-        let raw = tool
-            .get("rawInput")
-            .or_else(|| tool.get("raw_input"))
-            .or_else(|| tool.get("args"));
-        let name = tool["name"].as_str().unwrap_or("");
-        let agent = matches!(name, "invoke_subagent" | "run_workflow") || name.contains("subagent");
+        let running = *state == ToolState::Running;
+        let async_bg = self.acp.async_background_ids.contains(id);
+        if !running && !async_bg {
+            self.remove_agy_task(id);
+            self.sync_agy_background(events);
+            return;
+        }
+
         let command = raw
             .and_then(|v| v["CommandLine"].as_str().or_else(|| v["command"].as_str()))
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
-        let description = raw
-            .and_then(|v| {
+        let session_model = self.agy_session_model_label();
+        let description = if name == "invoke_subagent" || agy_has_subagent_input(raw) {
+            agy_subagent_description(raw, session_model.as_deref())
+        } else {
+            None
+        }
+        .or_else(|| {
+            raw.and_then(|v| {
                 v["toolSummary"]
                     .as_str()
                     .or_else(|| v["Role"].as_str())
@@ -1112,8 +1902,9 @@ impl Protocol {
             .or_else(|| (!name.is_empty()).then_some(name))
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or("Background task")
-            .to_owned();
+            .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "Background task".into());
         if let Some(existing) = self.acp.active_tools.iter_mut().find(|task| task.id == id) {
             if !description.is_empty() && description != "Background task" {
                 existing.description = description;
@@ -1132,6 +1923,15 @@ impl Protocol {
                 started_at: crate::time::now_ms(),
             });
         }
+    }
+    fn remove_agy_task(&mut self, id: &str) {
+        self.acp.active_tools.retain(|task| task.id != id);
+        self.acp.background_ids.remove(id);
+        self.acp.async_background_ids.remove(id);
+        self.acp
+            .subagent_conv_ids
+            .retain(|_, call_id| call_id != id);
+        self.acp.task_bg_ids.retain(|_, call_id| call_id != id);
     }
     fn promote_agy_background(&mut self, events: &mut Vec<Event>) {
         if self.request.kind != Kind::Antigravity || self.acp.active_tools.is_empty() {
@@ -1225,6 +2025,251 @@ impl Protocol {
             )
         }
     }
+}
+
+fn antigravity_advertised_modes(setup: &Value) -> Option<Vec<String>> {
+    setup["modes"]["availableModes"]
+        .as_array()
+        .map(|modes| {
+            modes
+                .iter()
+                .filter_map(|mode| mode["id"].as_str().map(str::to_owned))
+                .collect::<Vec<_>>()
+        })
+        .or_else(|| {
+            setup["configOptions"]
+                .as_array()?
+                .iter()
+                .find(|option| config_id(option) == "mode" || option["category"] == "mode")
+                .map(|option| {
+                    let mut choices = Vec::new();
+                    config_choices(&option["options"], &mut choices);
+                    choices
+                })
+        })
+}
+
+/// Choose an advertised Antigravity permission mode; never send unsupported `"yolo"`.
+fn antigravity_mode(settings: &Settings, setup: &Value) -> &'static str {
+    let modes = antigravity_advertised_modes(setup);
+    let supports = |mode: &str| {
+        modes
+            .as_ref()
+            .is_some_and(|modes| modes.iter().any(|id| id == mode))
+    };
+    if access::planning(settings) {
+        return if supports("plan") { "plan" } else { "default" };
+    }
+    match settings.access {
+        // Never send unsupported "yolo" unless the server explicitly advertises it.
+        AccessMode::FullAccess if supports("yolo") => "yolo",
+        AccessMode::FullAccess => "default",
+        AccessMode::AutoAcceptEdits if supports("accept-edits") => "accept-edits",
+        AccessMode::AutoAcceptEdits if modes.is_none() || supports("auto_edit") => "auto_edit",
+        _ => "default",
+    }
+}
+
+/// Keep reported turn metadata aligned with the acknowledged model variant,
+/// rather than session/new's default (often Medium).
+fn antigravity_current_model(setup: &Value) -> Option<String> {
+    let options = setup["configOptions"].as_array()?;
+    let model =
+        options.iter().find(|option| config_id(option) == "model")?["currentValue"].as_str()?;
+    let effort =
+        setting_option(options, "effort").and_then(|option| option["currentValue"].as_str());
+    let variant = effort.map(|effort| format!("{model}-{effort}"));
+    if let Some(available) = setup["models"]["availableModels"].as_array() {
+        if let Some(found) = available
+            .iter()
+            .filter_map(|row| row["modelId"].as_str())
+            .find(|id| Some(*id) == variant.as_deref() || *id == model)
+        {
+            return Some(found.to_owned());
+        }
+    }
+    Some(model.to_owned())
+}
+
+fn config_option_label(options: &Value, target: &str) -> Option<String> {
+    for option in options.as_array()? {
+        if option["value"].as_str() == Some(target) {
+            if let Some(name) = option["name"]
+                .as_str()
+                .or_else(|| option["label"].as_str())
+                .filter(|s| !s.trim().is_empty())
+            {
+                return Some(name.to_owned());
+            }
+        }
+        if let Some(nested) = config_option_label(&option["options"], target) {
+            return Some(nested);
+        }
+    }
+    None
+}
+
+fn agy_has_subagent_input(raw: Option<&Value>) -> bool {
+    raw.is_some_and(|v| {
+        v["TypeName"].as_str().is_some_and(|s| !s.trim().is_empty())
+            && v["Role"].as_str().is_some_and(|s| !s.trim().is_empty())
+    })
+}
+
+fn is_agy_subagent_tool(raw_name: &str, title_name: &str, raw: Option<&Value>) -> bool {
+    matches!(raw_name, "invoke_subagent" | "run_workflow")
+        || raw_name.contains("subagent")
+        || matches!(
+            title_name.trim(),
+            "invoke_subagent" | "Run invoke_subagent" | "run_workflow" | "Run run_workflow"
+        )
+        || agy_has_subagent_input(raw)
+}
+
+/// Verified `agy` v1.5.25 `invoke_subagent` `Model` tag resolution.
+fn agy_resolve_subagent_model(
+    model_arg: Option<&str>,
+    session_model: Option<&str>,
+) -> Option<String> {
+    match model_arg.map(str::trim).filter(|s| !s.is_empty()) {
+        Some("pro") => Some("Gemini 4 Hydrogen (XHigh)".into()),
+        Some("flash") => Some("Gemini 4 Hydrogen (High)".into()),
+        Some("flash_lite") => Some("Gemini 3.5 Flash-Lite".into()),
+        None | Some("inherit") => session_model
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        Some(other) => Some(other.to_owned()),
+    }
+}
+
+/// Format an Antigravity `invoke_subagent` task like `agy` CLI:
+/// `Agent(<TypeName>: <Role>) · <ResolvedModel>`.
+fn agy_subagent_description(raw: Option<&Value>, session_model: Option<&str>) -> Option<String> {
+    let raw = raw?;
+    let type_name = raw["TypeName"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let role = raw["Role"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let base = match (type_name, role) {
+        (Some(t), Some(r)) => format!("Agent({t}: {r})"),
+        (None, Some(r)) => format!("Agent({r})"),
+        (Some(t), None) => format!("Agent({t})"),
+        (None, None) => return None,
+    };
+    if let Some(model) = agy_resolve_subagent_model(raw["Model"].as_str(), session_model) {
+        Some(format!("{base} · {model}"))
+    } else {
+        Some(base)
+    }
+}
+
+fn apply_agy_agent_panel(
+    call: &mut ToolCall,
+    raw_name: &str,
+    raw: Option<&Value>,
+    session_model: Option<&str>,
+) {
+    let mut run = match call.panel.take() {
+        Some(Panel::Agent(existing)) => existing,
+        _ => AgentRun::default(),
+    };
+    if let Some(raw) = raw {
+        if let Some(role) = raw["Role"]
+            .as_str()
+            .or_else(|| raw["Description"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            run.name = Some(role.to_owned());
+        }
+        if let Some(agent_type) = raw["TypeName"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            run.agent_type = Some(agent_type.to_owned());
+        } else if raw_name == "run_workflow" && run.agent_type.is_none() {
+            run.agent_type = Some("workflow".into());
+        }
+        if let Some(model) = agy_resolve_subagent_model(raw["Model"].as_str(), session_model) {
+            run.model = Some(model);
+        }
+        if let Some(brief) = raw["Prompt"]
+            .as_str()
+            .or_else(|| raw["Description"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            run.brief = brief.to_owned();
+        }
+    }
+    if run.name.is_none() && run.brief.is_empty() {
+        run.brief = if raw_name == "run_workflow" {
+            "Workflow".into()
+        } else {
+            call.name.clone()
+        };
+    }
+    call.panel = Some(Panel::Agent(run));
+}
+
+/// Defensively probe Antigravity/Gemini/Google `_meta` namespaces for a parent toolCallId (#424).
+fn agy_parent_tool_id(update: &Value, tool: &Value) -> Option<String> {
+    for source in [update, tool] {
+        let meta = &source["_meta"];
+        for ns in ["antigravity", "gemini", "google"] {
+            if let Some(id) = meta[ns]["parentToolCallId"]
+                .as_str()
+                .or_else(|| meta[ns]["parent_tool_call_id"].as_str())
+                .filter(|s| !s.trim().is_empty())
+            {
+                return Some(id.to_owned());
+            }
+        }
+        if let Some(id) = meta["parentToolCallId"]
+            .as_str()
+            .or_else(|| meta["parent_tool_call_id"].as_str())
+            .filter(|s| !s.trim().is_empty())
+        {
+            return Some(id.to_owned());
+        }
+    }
+    None
+}
+
+fn extract_output_id(output: &str, raw_output: Option<&Value>, keys: &[&str]) -> Option<String> {
+    if let Some(raw) = raw_output {
+        for key in keys {
+            if let Some(id) = raw[*key].as_str().filter(|s| !s.trim().is_empty()) {
+                return Some(id.to_owned());
+            }
+        }
+    }
+    if let Ok(parsed) = serde_json::from_str::<Value>(output.trim()) {
+        for key in keys {
+            if let Some(id) = parsed[*key].as_str().filter(|s| !s.trim().is_empty()) {
+                return Some(id.to_owned());
+            }
+        }
+    }
+    for key in keys {
+        if let Some(rest) = output.split(key).nth(1) {
+            let candidate = rest
+                .trim_start_matches(|c: char| matches!(c, ':' | '=' | '"' | '\'' | ' '))
+                .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_'))
+                .next()
+                .unwrap_or("");
+            if !candidate.is_empty() {
+                return Some(candidate.to_owned());
+            }
+        }
+    }
+    None
 }
 
 fn config_id(option: &Value) -> &str {
@@ -1644,7 +2689,7 @@ mod tests {
                     assert_eq!(
                         p.frame(
                             json!({"id":request["id"],"result":{"stopReason":"end_turn"}}),
-                            &mut out
+                            &mut out,
                         )
                         .unwrap(),
                         vec![Event::Done]
@@ -2038,5 +3083,918 @@ mod tests {
             )
             .unwrap();
         assert_eq!(bg(&finished), Some(Vec::new()));
+    }
+
+    #[test]
+    fn antigravity_signs_in_once_when_session_new_requires_it() {
+        let mut p = protocol(Kind::Antigravity);
+        let mut out = Vec::new();
+        p.acp_start(&mut out).unwrap();
+        let init = last(&mut out);
+        p.frame(
+            json!({"id":init["id"],"result":{"authMethods":[{"id":"oauth-personal"},{"id":"gemini-api-key"}]}}),
+            &mut out,
+        )
+        .unwrap();
+        let new = last(&mut out);
+        assert_eq!(new["method"], "session/new");
+        p.frame(
+            json!({"id":new["id"],"error":{"code":-32000,"message":"Authentication required","data":{"message":"No authentication method selected."}}}),
+            &mut out,
+        )
+        .unwrap();
+        let auth = last(&mut out);
+        assert_eq!(auth["method"], "authenticate");
+        assert_eq!(auth["params"], json!({"methodId":"oauth-personal"}));
+        p.frame(json!({"id":auth["id"],"result":{}}), &mut out)
+            .unwrap();
+        let retry = last(&mut out);
+        assert_eq!(retry["method"], "session/new");
+        // A rejected sign-in fails the turn instead of asking again.
+        let rejected = p.frame(
+            json!({"id":retry["id"],"error":{"code":-32000,"message":"Authentication required"}}),
+            &mut out,
+        );
+        assert!(rejected.is_err());
+        assert!(std::mem::take(&mut out).is_empty());
+    }
+
+    #[test]
+    fn antigravity_without_google_sign_in_reports_the_missing_method() {
+        let mut p = protocol(Kind::Antigravity);
+        let mut out = Vec::new();
+        p.acp_start(&mut out).unwrap();
+        let init = last(&mut out);
+        p.frame(
+            json!({"id":init["id"],"result":{"authMethods":[{"id":"gemini-api-key"}]}}),
+            &mut out,
+        )
+        .unwrap();
+        let new = last(&mut out);
+        let error = p
+            .frame(
+                json!({"id":new["id"],"error":{"code":-32000,"message":"Authentication required"}}),
+                &mut out,
+            )
+            .unwrap_err();
+        assert_eq!(
+            error,
+            "This Antigravity ACP server does not offer Google account sign-in."
+        );
+        assert!(std::mem::take(&mut out).is_empty());
+    }
+
+    #[test]
+    fn antigravity_probes_and_other_errors_never_sign_in() {
+        for (operation, text_only) in [
+            (Operation::Models, false),
+            (Operation::Commands, false),
+            (Operation::Turn, true),
+        ] {
+            let mut p = protocol(Kind::Antigravity);
+            p.operation = operation;
+            p.request.turn.text_only = text_only;
+            let mut out = Vec::new();
+            p.acp_start(&mut out).unwrap();
+            let init = last(&mut out);
+            p.frame(
+                json!({"id":init["id"],"result":{"authMethods":[{"id":"oauth-personal"}]}}),
+                &mut out,
+            )
+            .unwrap();
+            let new = last(&mut out);
+            assert!(p
+                .frame(
+                    json!({"id":new["id"],"error":{"code":-32000,"message":"Authentication required"}}),
+                    &mut out,
+                )
+                .is_err());
+            assert!(std::mem::take(&mut out).is_empty());
+        }
+
+        let mut p = protocol(Kind::Antigravity);
+        let mut out = Vec::new();
+        p.acp_start(&mut out).unwrap();
+        let init = last(&mut out);
+        p.frame(
+            json!({"id":init["id"],"result":{"authMethods":[{"id":"oauth-personal"}]}}),
+            &mut out,
+        )
+        .unwrap();
+        let new = last(&mut out);
+        let error = p
+            .frame(
+                json!({"id":new["id"],"error":{"code":-32603,"message":"Internal error"}}),
+                &mut out,
+            )
+            .unwrap_err();
+        assert!(error.contains("Internal error"));
+        assert!(std::mem::take(&mut out).is_empty());
+    }
+
+    #[test]
+    fn antigravity_configure_uses_the_selected_launcher() {
+        let mut p = protocol(Kind::Antigravity);
+        for name in [
+            if cfg!(windows) { "agy.exe" } else { "agy" },
+            Kind::Antigravity.binary_name(),
+        ] {
+            p.request.binary = PathBuf::from(name);
+            let mut command = Command::new(name);
+            configure(&mut command, &p.request).unwrap();
+            assert_eq!(
+                command.get_args().collect::<Vec<_>>(),
+                super::super::antigravity::launch_args(&p.request.binary)
+            );
+        }
+    }
+
+    #[test]
+    fn antigravity_advertised_modes_never_send_unsupported_yolo() {
+        for (access, plan, mode, kind, selected) in [
+            (
+                AccessMode::AutoAcceptEdits,
+                false,
+                "accept-edits",
+                "edit",
+                "yes",
+            ),
+            (AccessMode::FullAccess, false, "default", "execute", "yes"),
+            (AccessMode::FullAccess, true, "plan", "edit", "no"),
+            (AccessMode::ReadOnly, false, "plan", "execute", "no"),
+        ] {
+            let mut p = protocol(Kind::Antigravity);
+            p.request.settings.access = access;
+            p.request.settings.plan = plan;
+            let mut out = Vec::new();
+            p.acp_session(&mut out).unwrap();
+            let new = last(&mut out);
+            p.frame(
+                json!({"id":new["id"],"result":{"sessionId":"s","modes":{"availableModes":[{"id":"default"},{"id":"accept-edits"},{"id":"plan"}]}}}),
+                &mut out,
+            )
+            .unwrap();
+            let set_mode = last(&mut out);
+            assert_eq!(set_mode["method"], "session/set_mode");
+            assert_eq!(set_mode["params"]["modeId"], mode);
+            p.frame(json!({"id":set_mode["id"],"result":{}}), &mut out)
+                .unwrap();
+            assert_eq!(last(&mut out)["method"], "session/prompt");
+            let events = p
+                .frame(
+                    json!({"id":"permission","method":"session/request_permission","params":{"toolCall":{"kind":kind},"options":[{"kind":"allow_once","optionId":"yes"},{"kind":"reject_once","optionId":"no"}]}}),
+                    &mut out,
+                )
+                .unwrap();
+            assert!(events.is_empty());
+            assert_eq!(last(&mut out)["result"]["outcome"]["optionId"], selected);
+        }
+    }
+
+    #[test]
+    fn antigravity_modes_accept_config_choices_and_never_default_to_yolo() {
+        let mut settings = Settings {
+            access: AccessMode::AutoAcceptEdits,
+            ..Default::default()
+        };
+        let config = json!({"configOptions":[{"id":"permissions","category":"mode","options":[{"options":[{"value":"default"},{"value":"accept-edits"},{"value":"plan"}]}]}]});
+        assert_eq!(antigravity_mode(&settings, &config), "accept-edits");
+        assert_eq!(antigravity_mode(&settings, &json!({})), "auto_edit");
+        settings.access = AccessMode::FullAccess;
+        assert_eq!(antigravity_mode(&settings, &config), "default");
+        assert_eq!(antigravity_mode(&settings, &json!({})), "default");
+        assert_eq!(
+            antigravity_mode(
+                &settings,
+                &json!({"modes":{"availableModes":[{"id":"default"},{"id":"yolo"}]}})
+            ),
+            "yolo"
+        );
+        settings.plan = true;
+        assert_eq!(antigravity_mode(&settings, &config), "plan");
+        assert_eq!(antigravity_mode(&settings, &json!({})), "default");
+        settings.plan = false;
+        assert_eq!(
+            antigravity_mode(&settings, &json!({"modes":{"availableModes":[]}})),
+            "default"
+        );
+    }
+
+    #[test]
+    fn unified_agy_skips_the_unsupported_session_mode() {
+        let mut p = protocol(Kind::Antigravity);
+        p.request.binary = "/home/user/.local/bin/agy".into();
+        p.acp.session = "saved".into();
+        p.acp_options(&json!({"configOptions":[]})).unwrap();
+        assert!(p.acp.mode.is_none());
+
+        p.request.binary = "/home/user/.local/share/agy-acp/agy_acp_server.par".into();
+        p.acp_options(&json!({})).unwrap();
+        assert_eq!(p.acp.mode, Some("default"));
+    }
+
+    #[test]
+    fn antigravity_planning_allows_basic_inspection_but_rejects_shell_side_effects() {
+        for (command, expected) in [
+            ("find . -maxdepth 3 -not -path '*/.*'", "yes"),
+            ("cat src/lib.rs", "yes"),
+            (
+                r#"grep -n "^def \|^class " patients/encounter_flow.py service_menu/checkout.py"#,
+                "yes",
+            ),
+            (r#"grep -n 'a|b' src/lib.rs"#, "yes"),
+            (r#"grep -n "a|b" src/lib.rs | head"#, "no"),
+            (r#"grep -n "$(touch changed)" src/lib.rs"#, "no"),
+            (r#"grep -n "a\"|b" src/lib.rs"#, "yes"),
+            (r#"grep -n "a\\"|touch changed"#, "no"),
+            (r#"grep -n 'a|b'; touch changed"#, "no"),
+            (r#"grep -n 'a|b' src/lib.rs > changed"#, "no"),
+            (r#"grep -n 'a|b' src/lib.rs && touch changed"#, "no"),
+            ("git status --short", "no"),
+            ("find . -delete", "no"),
+            ("find . -exec rm {} +", "no"),
+            ("cat src/lib.rs > result.txt", "no"),
+            ("cat $(touch changed)", "no"),
+            ("cat src/lib.rs; touch changed", "no"),
+            ("python3 -c 'open(\"changed\",\"w\")'", "no"),
+            ("rg --pre=touch src", "no"),
+        ] {
+            let mut p = protocol(Kind::Antigravity);
+            p.request.settings.plan = true;
+            p.acp.stage = Stage::Prompt;
+            p.acp_update(
+                &json!({"sessionUpdate":"tool_call","toolCallId":"inspect","kind":"execute","title":command,"rawInput":{"CommandLine":command}}),
+                &mut Vec::new(),
+            );
+            let mut out = Vec::new();
+            p.frame(
+                json!({"id":"permission","method":"session/request_permission","params":{"toolCall":{"toolCallId":"inspect","kind":"execute"},"options":[{"kind":"allow_once","optionId":"yes"},{"kind":"reject_once","optionId":"no"}]}}),
+                &mut out,
+            )
+            .unwrap();
+            assert_eq!(
+                last(&mut out)["result"]["outcome"]["optionId"],
+                expected,
+                "{command}"
+            );
+            assert_eq!(p.acp.planning_denied, expected == "no");
+        }
+    }
+
+    #[test]
+    fn denied_planning_retries_once_in_the_same_session_before_failing() {
+        let mut p = protocol(Kind::Antigravity);
+        p.request.settings.plan = true;
+        p.acp.session = "s".into();
+        p.acp.stage = Stage::Prompt;
+        p.acp.sequence = 4;
+        let mut out = Vec::new();
+        p.acp_update(
+            &json!({"sessionUpdate":"tool_call","toolCallId":"write-plan","kind":"edit","title":"Write plan artifact","status":"in_progress","rawInput":{"path":"plan.md"}}),
+            &mut Vec::new(),
+        );
+        p.frame(
+            json!({"id":"permission","method":"session/request_permission","params":{"toolCall":{"toolCallId":"write-plan","kind":"edit"},"options":[{"kind":"allow_once","optionId":"yes"},{"kind":"reject_once","optionId":"no"}]}}),
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(last(&mut out)["result"]["outcome"]["optionId"], "no");
+        p.acp_update(
+            &json!({"sessionUpdate":"tool_call_update","toolCallId":"write-plan","status":"failed"}),
+            &mut Vec::new(),
+        );
+        p.frame(json!({"id":4,"result":{"stopReason":"end_turn"}}), &mut out)
+            .unwrap();
+        p.acp.drain_finish = Some(Instant::now());
+        let events = p
+            .acp_tick(&mut out)
+            .expect("recover a denied planning turn");
+        let retry = last(&mut out);
+        assert_eq!(retry["method"], "session/prompt");
+        assert_eq!(retry["params"]["sessionId"], "s");
+        assert!(retry["params"]["prompt"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("original planning request"));
+        assert!(events.iter().any(|e| matches!(e, Event::Status(_))));
+        assert!(!events.iter().any(|e| matches!(e, Event::Done)));
+        assert!(!p.done);
+        assert!(!p.acp.planning_denied);
+        // A second denial is explicit failure, never an unbounded retry loop.
+        p.acp.planning_denied = true;
+        p.frame(json!({"id":5,"result":{"stopReason":"end_turn"}}), &mut out)
+            .unwrap();
+        p.acp.drain_finish = Some(Instant::now());
+        assert!(p
+            .acp_tick(&mut out)
+            .unwrap_err()
+            .contains("tool was denied"));
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn antigravity_ask_question_opens_a_form_and_answers_after_the_yield() {
+        let mut p = protocol(Kind::Antigravity);
+        p.acp.stage = Stage::Prompt;
+        p.acp.session = "s".into();
+        p.acp.sequence = 7;
+        let mut out = Vec::new();
+        let update = |update: Value| json!({"method":"session/update","params":{"sessionId":"s","update":update}});
+        let events = p
+            .frame(
+                update(json!({"sessionUpdate":"tool_call","toolCallId":"ask","name":"ask_question","title":"Run ask_question","status":"in_progress","rawInput":{"questions":[{"question":"Choose a color","options":["Red","Blue"],"is_multi_select":true},{"question":"Delivery?","options":["Download","Print"],"is_multi_select":false}]}})),
+                &mut out,
+            )
+            .unwrap();
+        let question = events
+            .iter()
+            .find_map(|event| match event {
+                Event::Question(q) => Some(q.clone()),
+                _ => None,
+            })
+            .expect("ask_question must open the native form");
+        assert_eq!(question.items.len(), 2);
+        assert!(question.items[0].multiple);
+        assert_eq!(question.items[0].options[1].label, "Blue");
+        assert!(question.auto_resolve_at.is_none());
+        let events = p
+            .frame(
+                update(json!({"sessionUpdate":"agent_message_chunk","content":{"text":"Choose a color\n- [1] Red\n- [2] Blue"}})),
+                &mut out,
+            )
+            .unwrap();
+        assert!(
+            !events.iter().any(|e| matches!(e, Event::Text(_))),
+            "the plain-text fallback must not duplicate the form"
+        );
+        p.respond(
+            Control {
+                id: question.id,
+                decision: Decision::Answer(vec![vec!["Blue".into()], vec!["Print".into()]]),
+            },
+            &mut out,
+        )
+        .unwrap();
+        assert!(
+            out.is_empty(),
+            "wait for the original prompt to yield before sending its answer"
+        );
+        p.frame(json!({"id":7,"result":{"stopReason":"end_turn"}}), &mut out)
+            .unwrap();
+        let answer = last(&mut out);
+        assert_eq!(answer["method"], "session/prompt");
+        assert_eq!(answer["params"]["sessionId"], "s");
+        let text = answer["params"]["prompt"][0]["text"].as_str().unwrap();
+        assert!(text.contains("Choose a color\nBlue"));
+        assert!(text.contains("Delivery?\nPrint"));
+        assert_eq!(p.tools["ask"].state, ToolState::Completed);
+        assert!(!p.done);
+    }
+
+    #[test]
+    fn antigravity_question_updates_do_not_duplicate_forms_and_cancel_sends_no_answer() {
+        let mut p = protocol(Kind::Antigravity);
+        p.acp.stage = Stage::Prompt;
+        p.acp.session = "s".into();
+        p.acp.sequence = 7;
+        let mut out = Vec::new();
+        let update = |value: Value| json!({"method":"session/update","params":{"sessionId":"s","update":value}});
+        let mut tool = json!({"sessionUpdate":"tool_call","toolCallId":"ask","name":"ask_question","status":"in_progress"});
+        assert!(!p
+            .frame(update(tool.clone()), &mut out)
+            .unwrap()
+            .iter()
+            .any(|e| matches!(e, Event::Question(_))));
+        tool["sessionUpdate"] = json!("tool_call_update");
+        tool["rawInput"] = json!({"questions":[{"question":"Choose","options":["A","B"]}]});
+        let events = p.frame(update(tool.clone()), &mut out).unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, Event::Question(_)))
+                .count(),
+            1
+        );
+        assert!(!p
+            .frame(update(tool), &mut out)
+            .unwrap()
+            .iter()
+            .any(|e| matches!(e, Event::Question(_))));
+        p.frame(json!({"id":7,"result":{"stopReason":"end_turn"}}), &mut out)
+            .unwrap();
+        p.acp.drain_deadline = Some(Instant::now());
+        assert!(
+            p.acp_tick(&mut out).unwrap().is_empty(),
+            "waiting for a person has no background timeout"
+        );
+        p.acp_cancel(&mut out).unwrap();
+        assert_eq!(last(&mut out)["method"], "session/cancel");
+        assert!(p.acp.question_answer.is_none());
+        assert!(p.questions.is_empty());
+        assert!(p.done);
+    }
+
+    #[test]
+    fn antigravity_probes_each_models_thinking_levels_before_finishing_catalog() {
+        let mut p = protocol(Kind::Antigravity);
+        p.operation = Operation::Models;
+        let mut out = Vec::new();
+        p.acp_session(&mut out).unwrap();
+        let new = last(&mut out);
+        let setup = json!({"sessionId":"s", "configOptions":[{"id":"model","options":[{"value":"argon"},{"value":"hydrogen"}]}]});
+        p.frame(json!({"id":new["id"],"result":setup}), &mut out)
+            .unwrap();
+        assert!(!p.done);
+        for model in ["argon", "hydrogen"] {
+            let select = last(&mut out);
+            assert_eq!(select["method"], "session/set_config_option");
+            assert_eq!(select["params"]["value"], model);
+            let result = json!({"configOptions":[{"id":"thought_level", "options":[{"value":"high"},{"value":if model == "hydrogen" { "xhigh" } else { "medium" }}]}]});
+            p.frame(json!({"id":select["id"],"result":result}), &mut out)
+                .unwrap();
+        }
+        let delete = last(&mut out);
+        assert_eq!(delete["method"], "session/delete");
+        p.frame(json!({"id":delete["id"],"result":{}}), &mut out)
+            .unwrap();
+        assert!(p.done);
+        assert_eq!(
+            p.catalog_result.as_ref().unwrap()["_monocodeThoughtLevels"]["hydrogen"]
+                ["configOptions"][0]["options"][1]["value"],
+            "xhigh"
+        );
+    }
+
+    #[test]
+    fn antigravity_updates_model_label_and_rejects_effort_downgrades() {
+        for effort in ["high", "xhigh"] {
+            let mut p = protocol(Kind::Antigravity);
+            p.request.binary = "agy".into();
+            p.request.model = Some("hydrogen".into());
+            p.request.settings.effort = Some(effort.into());
+            let mut out = Vec::new();
+            p.acp_session(&mut out).unwrap();
+            let new = last(&mut out);
+            let setup = json!({"sessionId":"s", "models":{"currentModelId":"carbon-medium","availableModels":[{"modelId":"carbon-medium"},{"modelId":"hydrogen-medium"},{"modelId":"hydrogen-high"},{"modelId":"hydrogen-xhigh"}]},"configOptions":[{"id":"model","currentValue":"carbon"},{"id":"thought_level","category":"thought_level","currentValue":"medium"}]});
+            p.frame(json!({"id":new["id"],"result":setup}), &mut out)
+                .unwrap();
+            let select_model = last(&mut out);
+            assert_eq!(select_model["params"]["configId"], "model");
+            assert_eq!(select_model["params"]["value"], "hydrogen");
+            let events = p
+                .frame(
+                    json!({"id":select_model["id"],"result":{"configOptions":[{"id":"model","currentValue":"hydrogen"},{"id":"thought_level","category":"thought_level","currentValue":"medium"}]}}),
+                    &mut out,
+                )
+                .unwrap();
+            assert!(events.contains(&Event::Model("hydrogen-medium".into())));
+
+            let request = last(&mut out);
+            assert_eq!(request["params"]["configId"], "thought_level");
+            assert_eq!(request["params"]["value"], effort);
+            let acknowledged = json!({"configOptions":[{"id":"model","currentValue":"hydrogen"},{"id":"thought_level","category":"thought_level","currentValue":effort}]});
+            let events = p
+                .frame(json!({"id":request["id"],"result":acknowledged}), &mut out)
+                .unwrap();
+            assert!(events.contains(&Event::Model(format!("hydrogen-{effort}"))));
+            assert_eq!(last(&mut out)["method"], "session/prompt");
+
+            p.acp.stage = Stage::Configure;
+            p.acp.pending_method = "session/set_config_option";
+            p.acp.pending_config_id = Some("thought_level".into());
+            p.acp.pending_value = json!(effort);
+            let err = p
+                .frame(
+                    json!({"id":p.acp.sequence,"result":{"configOptions":[{"id":"thought_level","currentValue":"medium"}]}}),
+                    &mut out,
+                )
+                .unwrap_err();
+            assert!(err.contains("did not apply"));
+            assert!(out.is_empty());
+        }
+    }
+
+    #[test]
+    fn antigravity_explicit_effort_overrides_stale_saved_settings() {
+        let mut p = protocol(Kind::Antigravity);
+        p.request.settings.effort = Some("high".into());
+        p.request
+            .settings
+            .model_settings
+            .insert("effort".into(), "medium".into());
+        p.request
+            .settings
+            .model_settings
+            .insert("thought_level".into(), "medium".into());
+        p.acp_settings(&json!({"configOptions":[{"id":"thought_level", "category":"thought_level", "type":"select", "currentValue":"medium", "options":[{"value":"medium"},{"value":"high"}]}]}));
+        assert_eq!(p.acp.options.len(), 1);
+        assert_eq!(
+            p.acp.options[0].1["value"], "high",
+            "saved Medium must not override the explicit High selection"
+        );
+    }
+
+    #[test]
+    fn antigravity_drain_does_not_finish_on_usage_without_an_answer() {
+        for kind in [
+            "usage_update",
+            "agent_thought_chunk",
+            "config_option_update",
+        ] {
+            let mut p = protocol(Kind::Antigravity);
+            p.acp.stage = Stage::Drain;
+            p.acp_update(
+                &json!({"sessionUpdate":kind,"content":{"text":"Still thinking"},"used":42}),
+                &mut Vec::new(),
+            );
+            if p.acp.drain_finish.is_some() {
+                p.acp.drain_finish = Some(Instant::now());
+            }
+            let events = p.acp_tick(&mut Vec::new()).unwrap();
+            assert!(!p.done, "{kind} is not a final answer");
+            assert!(!events.contains(&Event::Done));
+        }
+    }
+
+    #[test]
+    fn antigravity_classifies_subagent_and_workflow_tools_with_agent_panel() {
+        let mut p = protocol(Kind::Antigravity);
+        p.acp.current_model = Some("gemini-4-neon-high".into());
+        p.acp.setup = json!({"models":{"availableModels":[{"modelId":"gemini-4-neon-high","name":"Gemini 4 Neon (High)"}]}});
+        p.acp.stage = Stage::Prompt;
+        p.acp.session = "s".into();
+
+        let mut events = Vec::new();
+        p.acp_update(
+            &json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "sub-1",
+                "name": "invoke_subagent",
+                "kind": "other",
+                "title": "Run invoke_subagent",
+                "status": "in_progress",
+                "rawInput": {
+                    "TypeName": "self",
+                    "Role": "Codebase Researcher",
+                    "Model": "flash",
+                    "Prompt": "Find ACP handlers"
+                }
+            }),
+            &mut events,
+        );
+        let call = &p.tools["sub-1"];
+        assert_eq!(
+            call.display.as_ref().unwrap()["kind"].as_str(),
+            Some("agent")
+        );
+        let Some(Panel::Agent(run)) = call.panel.as_ref() else {
+            panic!("expected Panel::Agent for invoke_subagent");
+        };
+        assert_eq!(run.name.as_deref(), Some("Codebase Researcher"));
+        assert_eq!(run.agent_type.as_deref(), Some("self"));
+        assert_eq!(run.model.as_deref(), Some("Gemini 4 Hydrogen (High)"));
+        assert_eq!(run.brief, "Find ACP handlers");
+
+        // Sparse tool_call_update without rawInput/name keeps agent classification.
+        p.acp_update(
+            &json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "sub-1",
+                "status": "completed"
+            }),
+            &mut events,
+        );
+        assert_eq!(
+            p.tools["sub-1"].display.as_ref().unwrap()["kind"].as_str(),
+            Some("agent")
+        );
+        assert!(matches!(p.tools["sub-1"].panel, Some(Panel::Agent(_))));
+
+        // Defensively mirror child tool updates carrying _meta.antigravity.parentToolCallId.
+        p.acp_update(
+            &json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "child-read",
+                "kind": "read",
+                "title": "Read acp.rs",
+                "status": "completed",
+                "_meta": {"antigravity": {"parentToolCallId": "sub-1"}}
+            }),
+            &mut events,
+        );
+        let Some(Panel::Agent(run)) = p.tools["sub-1"].panel.as_ref() else {
+            panic!("expected parent Panel::Agent");
+        };
+        assert_eq!(run.steps.len(), 1);
+        assert_eq!(run.steps[0].id, "child-read");
+
+        // run_workflow also classifies as an agent panel.
+        p.acp_update(
+            &json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "wf-1",
+                "name": "run_workflow",
+                "kind": "other",
+                "title": "Run run_workflow",
+                "status": "in_progress",
+                "rawInput": {"Description": "Audit all modules"}
+            }),
+            &mut events,
+        );
+        let Some(Panel::Agent(wf)) = p.tools["wf-1"].panel.as_ref() else {
+            panic!("expected Panel::Agent for run_workflow");
+        };
+        assert_eq!(wf.agent_type.as_deref(), Some("workflow"));
+        assert_eq!(wf.name.as_deref(), Some("Audit all modules"));
+    }
+
+    #[test]
+    fn antigravity_invoke_subagent_stays_in_background_after_completed_until_kill_or_end_turn() {
+        let bg = |events: &[Event]| {
+            events.iter().rev().find_map(|event| match event {
+                Event::Background(tasks) => Some(tasks.clone()),
+                _ => None,
+            })
+        };
+        let update =
+            |u: Value| json!({"method":"session/update","params":{"sessionId":"s","update":u}});
+
+        // (a) invoke_subagent: in_progress -> completed (0.0s later) -> agent_message_chunk
+        // emits Event::Background with Agent(<TypeName>: <Role>) · <ResolvedModel> for every Model tag.
+        for (model_arg, expected_model) in [
+            (Some("pro"), "Gemini 4 Hydrogen (XHigh)"),
+            (Some("flash"), "Gemini 4 Hydrogen (High)"),
+            (Some("flash_lite"), "Gemini 3.5 Flash-Lite"),
+            (Some("inherit"), "Gemini 4 Neon (High)"),
+            (None, "Gemini 4 Neon (High)"),
+        ] {
+            let (mut p, _) = prompting(protocol(Kind::Antigravity));
+            p.acp.current_model = Some("gemini-4-neon-high".into());
+            p.acp.setup = json!({"models":{"availableModels":[{"modelId":"gemini-4-neon-high","name":"Gemini 4 Neon (High)"}]}});
+
+            let mut raw_input = json!({
+                "TypeName": "self",
+                "Role": "Codebase Researcher",
+                "Prompt": "Inspect ACP"
+            });
+            if let Some(m) = model_arg {
+                raw_input["Model"] = json!(m);
+            }
+            p.frame(
+                update(json!({
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "sub-bg",
+                    "name": "invoke_subagent",
+                    "kind": "other",
+                    "title": "Run invoke_subagent",
+                    "status": "in_progress",
+                    "rawInput": raw_input
+                })),
+                &mut Vec::new(),
+            )
+            .unwrap();
+            // agy acp marks invoke_subagent completed immediately upon spawning.
+            let launch_done = p
+                .frame(
+                    update(json!({
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": "sub-bg",
+                        "status": "completed",
+                        "content": {"type": "text", "text": "Subagent launched (conversationId: conv-1)"}
+                    })),
+                    &mut Vec::new(),
+                )
+                .unwrap();
+            assert!(bg(&launch_done).is_none());
+
+            // Model speaks while subagent runs asynchronously -> promotes to Running in background.
+            let spoken = p
+                .frame(
+                    update(json!({
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": "Waiting for subagent."}
+                    })),
+                    &mut Vec::new(),
+                )
+                .unwrap();
+            let tasks = bg(&spoken).expect("subagent should appear in background shelf");
+            assert_eq!(tasks.len(), 1);
+            assert_eq!(tasks[0].id, "sub-bg");
+            assert!(tasks[0].agent);
+            assert_eq!(
+                tasks[0].description,
+                format!("Agent(self: Codebase Researcher) · {expected_model}")
+            );
+
+            // (b1) end_turn clears background tasks immediately.
+            let ended = p
+                .frame(
+                    json!({"id": p.acp.sequence, "result": {"stopReason": "end_turn"}}),
+                    &mut Vec::new(),
+                )
+                .unwrap();
+            assert_eq!(bg(&ended), Some(Vec::new()));
+        }
+
+        // (b2) manage_subagents(Action: "kill_all") clears background subagents.
+        let (mut p, _) = prompting(protocol(Kind::Antigravity));
+        p.frame(
+            update(json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "sub-kill",
+                "name": "invoke_subagent",
+                "status": "in_progress",
+                "rawInput": {"TypeName": "research", "Role": "Investigator", "Model": "flash"}
+            })),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        p.frame(
+            update(json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "sub-kill",
+                "status": "completed"
+            })),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        let spoken = p
+            .frame(
+                update(json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "Running."}
+                })),
+                &mut Vec::new(),
+            )
+            .unwrap();
+        assert_eq!(bg(&spoken).unwrap().len(), 1);
+
+        let killed = p
+            .frame(
+                update(json!({
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "kill-1",
+                    "name": "manage_subagents",
+                    "status": "completed",
+                    "rawInput": {"Action": "kill_all"}
+                })),
+                &mut Vec::new(),
+            )
+            .unwrap();
+        assert_eq!(bg(&killed), Some(Vec::new()));
+    }
+
+    #[test]
+    fn antigravity_failed_invoke_subagent_does_not_linger_in_background() {
+        let bg = |events: &[Event]| {
+            events.iter().rev().find_map(|event| match event {
+                Event::Background(tasks) => Some(tasks.clone()),
+                _ => None,
+            })
+        };
+        let update =
+            |u: Value| json!({"method":"session/update","params":{"sessionId":"s","update":u}});
+        let (mut p, _) = prompting(protocol(Kind::Antigravity));
+        p.frame(
+            update(json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "sub-fail",
+                "name": "invoke_subagent",
+                "status": "in_progress",
+                "rawInput": {"TypeName": "self", "Role": "Failing Worker", "Model": "pro"}
+            })),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        let failed = p
+            .frame(
+                update(json!({
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "sub-fail",
+                    "status": "failed"
+                })),
+                &mut Vec::new(),
+            )
+            .unwrap();
+        assert!(bg(&failed).is_none());
+        let spoken = p
+            .frame(
+                update(json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "Subagent failed to launch."}
+                })),
+                &mut Vec::new(),
+            )
+            .unwrap();
+        assert!(
+            bg(&spoken).is_none(),
+            "failed invoke_subagent must not linger in background"
+        );
+    }
+
+    #[test]
+    fn antigravity_background_run_command_stays_until_end_turn_or_manage_task_kill() {
+        let bg = |events: &[Event]| {
+            events.iter().rev().find_map(|event| match event {
+                Event::Background(tasks) => Some(tasks.clone()),
+                _ => None,
+            })
+        };
+        let update =
+            |u: Value| json!({"method":"session/update","params":{"sessionId":"s","update":u}});
+
+        // Case 1: output contains "Tool is running as a background task", cleared by manage_task(kill).
+        let (mut p, _) = prompting(protocol(Kind::Antigravity));
+        p.frame(
+            update(json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "cmd-bg",
+                "name": "run_command",
+                "kind": "execute",
+                "status": "in_progress",
+                "rawInput": {"CommandLine": "cargo test", "toolSummary": "Background cargo test"}
+            })),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        p.frame(
+            update(json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "cmd-bg",
+                "status": "completed",
+                "content": {"type": "text", "text": "Tool is running as a background task. TaskId: task-99"}
+            })),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        let spoken = p
+            .frame(
+                update(json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "Tests running in background."}
+                })),
+                &mut Vec::new(),
+            )
+            .unwrap();
+        let tasks = bg(&spoken).expect("background run_command should stay published");
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].id, "cmd-bg");
+        assert_eq!(tasks[0].description, "Background cargo test");
+        assert!(!tasks[0].agent);
+
+        let killed = p
+            .frame(
+                update(json!({
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "kill-task",
+                    "name": "manage_task",
+                    "status": "completed",
+                    "rawInput": {"Action": "kill", "TaskId": "task-99"}
+                })),
+                &mut Vec::new(),
+            )
+            .unwrap();
+        assert_eq!(bg(&killed), Some(Vec::new()));
+
+        // Case 2: IsDaemon: true stays in background until end_turn.
+        let (mut p, _) = prompting(protocol(Kind::Antigravity));
+        p.frame(
+            update(json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "daemon-1",
+                "name": "run_command",
+                "kind": "execute",
+                "status": "in_progress",
+                "rawInput": {"CommandLine": "npm run dev", "IsDaemon": true, "toolSummary": "Dev server"}
+            })),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        p.frame(
+            update(json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "daemon-1",
+                "status": "completed"
+            })),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        let spoken = p
+            .frame(
+                update(json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "Dev server started."}
+                })),
+                &mut Vec::new(),
+            )
+            .unwrap();
+        assert_eq!(bg(&spoken).unwrap()[0].description, "Dev server");
+        let ended = p
+            .frame(
+                json!({"id": p.acp.sequence, "result": {"stopReason": "end_turn"}}),
+                &mut Vec::new(),
+            )
+            .unwrap();
+        assert_eq!(bg(&ended), Some(Vec::new()));
     }
 }

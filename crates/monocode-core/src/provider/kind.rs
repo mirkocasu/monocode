@@ -235,14 +235,18 @@ const OPENCODE: Facts = Facts {
 const ANTIGRAVITY: Facts = Facts {
     id: "antigravity",
     label: "Antigravity",
+    #[cfg(windows)]
+    binary: "agy_acp_server.exe",
+    #[cfg(not(windows))]
     binary: "agy_acp_server.par",
     wire: Wire::Acp,
-    install_dirs: &[".local/share/agy-acp"],
-    install_name: "Antigravity ACP server (agy_acp_server.par)",
-    catalog_effort_keys: &["effort"],
+    install_dirs: &[".local/share/agy-acp", ".gemini/bin"],
+    install_name: "Antigravity CLI (agy acp) or standalone ACP server",
+    catalog_effort_keys: &["effort", "thought_level", "thinking_level"],
     update_feed: Some(UpdateFeed::AntigravityManifest),
     update_args: Some(&["update"]),
     side_threads: false,
+    cli_aliases: &["agy"],
     ..BASE
 };
 const PI: Facts = Facts {
@@ -660,7 +664,7 @@ mod tests {
     fn unavailable_hint_names_the_install_command_when_there_is_one() {
         assert_eq!(
             Kind::Antigravity.unavailable_hint(),
-            "Antigravity ACP server (agy_acp_server.par) not found. Install it, or restart MonoCode if it is already installed."
+            "Antigravity CLI (agy acp) or standalone ACP server not found. Install it, or restart MonoCode if it is already installed."
         );
         assert_eq!(
             Kind::Pi.unavailable_hint(),

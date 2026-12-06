@@ -176,6 +176,7 @@ fn inherited(caller: Settings) -> Settings {
         operator: _,
         operator_enabled: _,
         orchestrator: _,
+        orchestration_worker: _,
         new_worktree: _,
         worktree_base,
         worktree_cwd,

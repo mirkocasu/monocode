@@ -60,10 +60,22 @@ pub struct Plan {
     pub summary: String,
     pub tasks: Vec<Task>,
 }
+/// Chosen by the user independently of the planner's harness and model.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Worker {
+    pub provider: String,
+    pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
+    #[serde(default)]
+    pub thinking: Option<bool>,
+    #[serde(default)]
+    pub model_settings: std::collections::HashMap<String, String>,
+}
 pub const INSTRUCTIONS: &str = r#"Prepare an orchestration plan for the user's request. Inspect the project with read-only tools. Do not edit or launch workers yet. The user will review and start the plan in MonoCode.
 Return a short explanation followed by exactly one JSON block between <monocode_orchestration> and </monocode_orchestration>.
 Schema: {"title":"short title","summary":"approach","tasks":[{"id":"task-1","title":"assignment title","prompt":"complete self-contained instructions, validation and expected report","files":["src/path"],"depends_on":[]}]}
-Use 1 to 12 assignments, unique ASCII IDs, exact project-relative file or directory scopes ('.' for the whole project), and dependency IDs. Independent assignments may run concurrently (up to four); overlapping scopes run serially. Each worker uses this session's provider, model and access policy. Include verification in the assignments. Never claim that workers have already started."#;
+Use 1 to 12 assignments, unique ASCII IDs, exact project-relative file or directory scopes ('.' for the whole project), and dependency IDs. Independent assignments may run concurrently (up to four); overlapping scopes run serially. Workers use the user's selected worker harness and model, independently of the planner, and retain the lead's access policy. Include verification in the assignments. Never claim that workers have already started."#;
 pub fn parse(text: &str) -> Result<Plan, String> {
     let body = text
         .split_once("<monocode_orchestration>")
@@ -204,5 +216,17 @@ mod tests {
         assert!(overlaps(&one("./"), &one("docs")));
         assert!(overlaps(&one("."), &one("docs")));
         assert!(!overlaps(&one("./src"), &one("./tests")));
+    }
+    #[test]
+    fn saved_worker_without_thinking_fields_remains_compatible() {
+        let worker: Worker = serde_json::from_value(
+            serde_json::json!({"provider":"opencode","model":"vendor/model"}),
+        )
+        .unwrap();
+        assert!(
+            worker.effort.is_none()
+                && worker.thinking.is_none()
+                && worker.model_settings.is_empty()
+        );
     }
 }

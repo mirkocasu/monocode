@@ -201,6 +201,7 @@ pub(super) fn key(request: &Request) -> String {
         operator,
         operator_enabled,
         orchestrator,
+        orchestration_worker: _,
         new_worktree: _,
         worktree_base: _,
         worktree_cwd: _,

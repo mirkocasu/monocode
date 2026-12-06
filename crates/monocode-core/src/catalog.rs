@@ -699,7 +699,10 @@ fn acp_models(value: &Value) -> Vec<Model> {
                     .or_else(|| row["label"].as_str())
                     .unwrap_or(id),
             );
-            let row_config: Vec<_> = row["configOptions"]
+            // Some ACP servers change thinking controls when the model changes.
+            // A probe response is authoritative, including fixed-effort models.
+            let probed = value["_monocodeThoughtLevels"].get(id);
+            let row_config: Vec<_> = probed.unwrap_or(row)["configOptions"]
                 .as_array()
                 .into_iter()
                 .flatten()
@@ -709,7 +712,7 @@ fn acp_models(value: &Value) -> Vec<Model> {
             if let Some(option) = row_effort {
                 leaves(&option["options"], &mut row_choices);
             }
-            model.efforts = if row_choices.is_empty() {
+            model.efforts = if row_effort.is_none() && probed.is_none() {
                 efforts.clone()
             } else {
                 row_choices
@@ -724,7 +727,13 @@ fn acp_models(value: &Value) -> Vec<Model> {
             model.default_effort = row_effort
                 .and_then(|o| o["currentValue"].as_str())
                 .map(str::to_owned)
-                .or(model.default_effort);
+                .or_else(|| {
+                    if probed.is_none() {
+                        model.default_effort.clone()
+                    } else {
+                        None
+                    }
+                });
             model.fast = configs
                 .iter()
                 .chain(row_config.iter())
@@ -1144,6 +1153,43 @@ fn query_provider_in_cwd(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn antigravity_catalog_keeps_hydrogen_extra_high_model_capability() {
+        let mut value = json!({
+            "configOptions": [
+                {"id":"model", "category":"model", "currentValue":"gemini-4-argon", "options":[
+                    {"value":"gemini-4-argon", "name":"Gemini 4 Argon"},
+                    {"value":"gemini-4-hydrogen", "name":"Gemini 4 Hydrogen"}
+                ]},
+                {"id":"thought_level", "category":"thought_level", "currentValue":"medium", "options":[
+                    {"value":"low"},{"value":"medium"},{"value":"high"}
+                ]}
+            ],
+            "models":{"availableModels":[
+                {"modelId":"gemini-4-argon-low"}, {"modelId":"gemini-4-argon-medium"}, {"modelId":"gemini-4-argon-high"},
+                {"modelId":"gemini-4-hydrogen-low"}, {"modelId":"gemini-4-hydrogen-medium"}, {"modelId":"gemini-4-hydrogen-high"}, {"modelId":"gemini-4-hydrogen-xhigh"}
+            ]}
+        });
+        value["_monocodeThoughtLevels"]["gemini-4-hydrogen"] = json!({"configOptions":[{"id":"thought_level","category":"thought_level","currentValue":"medium","options":[{"value":"low"},{"value":"medium"},{"value":"high"},{"value":"xhigh"}]}]});
+        let models = acp_models(&value);
+        let hydrogen = models
+            .iter()
+            .find(|model| model.id == "gemini-4-hydrogen")
+            .unwrap();
+        assert!(
+            hydrogen.efforts.iter().any(|effort| effort == "xhigh"),
+            "Hydrogen Extra High is missing from the picker: {:?}",
+            hydrogen.efforts
+        );
+        assert!(!models
+            .iter()
+            .find(|model| model.id == "gemini-4-argon")
+            .unwrap()
+            .efforts
+            .iter()
+            .any(|effort| effort == "xhigh"));
+    }
 
     #[test]
     fn pi_catalog_follows_the_enabled_models_scope() {

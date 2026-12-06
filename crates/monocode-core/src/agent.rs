@@ -154,11 +154,13 @@ pub mod control {
     /// The service tier value that selects no tier.
     pub const DEFAULT_TIER: &str = "default";
     /// Every key a provider is known to keep its effort under.
-    pub const EFFORT_KEYS: [&str; 5] = [
+    pub const EFFORT_KEYS: [&str; 7] = [
         "effort",
         "reasoning",
         "reasoningEffort",
         "reasoning_effort",
+        "thought_level",
+        "thinking_level",
         "variant",
     ];
     pub fn is_effort(key: &str) -> bool {
@@ -251,6 +253,7 @@ pub struct Settings {
     /// A submitted /operator grants this thread access independently of its next draft.
     pub operator_enabled: bool,
     pub orchestrator: bool,
+    pub orchestration_worker: Option<crate::orchestration::Worker>,
     pub new_worktree: bool,
     pub worktree_base: Option<String>,
     pub worktree_cwd: Option<String>,

@@ -81,6 +81,17 @@ const SKY_300: u32 = 0x74d4ff;
 const FUCHSIA_300: u32 = 0xf4a8ff;
 
 use composer::ComposerMenu;
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum OrchestrationMenu {
+    Lead,
+    Workers,
+    WorkerThinking,
+}
+struct OpenOrchestrationMenu {
+    kind: OrchestrationMenu,
+    menu: Entity<Menu>,
+    _events: Vec<Subscription>,
+}
 /// What changed in a session, so each observer runs only the work it needs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SessionChanged {
@@ -126,6 +137,13 @@ pub(crate) struct Conversation {
     git: git_actions::State,
     response_menu: response_menu::State,
     pending_menu: Option<ComposerMenu>,
+    orchestration_menu: Option<OpenOrchestrationMenu>,
+    orchestration_anchor: AnchorSlot,
+    orchestration_lead_anchor: AnchorSlot,
+    worker_thinking_anchor: AnchorSlot,
+    worker_catalog: Option<Model>,
+    worker_catalog_epoch: u64,
+    worker_catalog_error: Option<String>,
     /// `/pr` is checking the branch or opening the pull request.
     pr_busy: bool,
     work_item_write: Option<async_channel::Receiver<()>>,
@@ -710,6 +728,13 @@ impl Conversation {
             git: git_actions::State::new(git),
             response_menu: Default::default(),
             pending_menu: None,
+            orchestration_menu: None,
+            orchestration_anchor: AnchorSlot::default(),
+            orchestration_lead_anchor: AnchorSlot::default(),
+            worker_thinking_anchor: AnchorSlot::default(),
+            worker_catalog: None,
+            worker_catalog_epoch: 0,
+            worker_catalog_error: None,
             pr_busy: false,
             work_item_write: None,
             summary,
@@ -1702,6 +1727,7 @@ impl Conversation {
         true
     }
     fn refresh_catalog(&mut self, cx: &mut Context<Self>) {
+        self.refresh_worker_catalog(cx);
         let Some(outside) = crate::outside::get(cx) else {
             return;
         };
@@ -1794,6 +1820,20 @@ impl Conversation {
             .detach();
     }
     fn menu_choice(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Some(choice) = id.strip_prefix("worker-thinking:") {
+            self.apply_worker_thinking(choice, cx);
+            return;
+        }
+        if id == "inherit-worker-model" {
+            if self.turn.orchestration_progress().is_some() {
+                return;
+            }
+            self.settings.orchestration_worker = None;
+            self.refresh_worker_catalog(cx);
+            self.save_settings(cx);
+            cx.notify();
+            return;
+        }
         if self.git_action_choice(id, cx) {
             return;
         }
@@ -2197,8 +2237,167 @@ impl Conversation {
     }
     fn close_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.composer.close_menu();
+        self.orchestration_menu = None;
         window.focus(&self.composer.input().focus_handle(cx), cx);
         cx.notify();
+    }
+    pub(super) fn orchestration_menu_is(&self, kind: OrchestrationMenu) -> bool {
+        self.orchestration_menu
+            .as_ref()
+            .is_some_and(|open| open.kind == kind)
+    }
+    fn orchestration_menu_anchor(&self, kind: OrchestrationMenu) -> &AnchorSlot {
+        match kind {
+            OrchestrationMenu::Lead => &self.orchestration_lead_anchor,
+            OrchestrationMenu::Workers => &self.orchestration_anchor,
+            OrchestrationMenu::WorkerThinking => &self.worker_thinking_anchor,
+        }
+    }
+    pub(super) fn toggle_orchestration_menu(
+        &mut self,
+        kind: OrchestrationMenu,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.mono.close_models();
+        if self.orchestration_menu_is(kind) {
+            self.close_menu(window, cx);
+            return;
+        }
+        self.composer.close_menu();
+        self.orchestration_menu = None;
+        self.composer
+            .completion()
+            .update(cx, |completion, cx| completion.dismiss(cx));
+        self.git.close_picker();
+        let mut events = Vec::new();
+        let (label, items, width, style) =
+            self.orchestration_menu_items(kind, &mut events, window, cx);
+        let menu = cx.new(|cx| {
+            Menu::new(label, items, window, cx)
+                .width(width)
+                .style(style)
+        });
+        events.push(
+            cx.subscribe_in(&menu, window, |this, menu, event: &MenuEvent, _, cx| {
+                if let MenuEvent::Picked(id, _) = event {
+                    let toggle = menu.read(cx).toggle_state(id);
+                    this.menu_choice(id, cx);
+                    if let Some(on) = toggle {
+                        menu.update(cx, |menu, cx| menu.set_toggle(id, !on, cx));
+                        cx.notify();
+                        return;
+                    }
+                }
+                this.orchestration_menu = None;
+                cx.notify();
+            }),
+        );
+        self.orchestration_menu = Some(OpenOrchestrationMenu {
+            kind,
+            menu,
+            _events: events,
+        });
+        cx.notify();
+    }
+    fn orchestration_menu_items(
+        &self,
+        kind: OrchestrationMenu,
+        events: &mut Vec<Subscription>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (&'static str, Vec<MenuItem>, f32, MenuStyle) {
+        let provider = Kind::from_id(&self.summary.provider);
+        match kind {
+            OrchestrationMenu::Lead | OrchestrationMenu::Workers => {
+                let workers = kind == OrchestrationMenu::Workers;
+                let selected = workers
+                    .then_some(self.settings.orchestration_worker.as_ref())
+                    .flatten();
+                let provider = selected
+                    .and_then(|worker| Kind::parse(&worker.provider))
+                    .unwrap_or(provider);
+                let model = selected.map_or_else(
+                    || self.composer.model_cloned(),
+                    |worker| worker.model.clone(),
+                );
+                let account = if workers {
+                    crate::accounts::get(cx)
+                        .map(|center| center.read(cx).selected(provider, &self.summary.cwd))
+                        .unwrap_or_default()
+                } else {
+                    self.settings.account.clone()
+                };
+                let list = cx.new(|cx| {
+                    let hidden =
+                        crate::settings::Preferences::hidden_for_cwd_in(&self.summary.cwd, cx);
+                    ModelList::new_for(provider, model.clone(), &self.summary.cwd, account, cx)
+                        .hide_providers(hidden)
+                        .allow_provider_switch(true)
+                });
+                events.push(cx.subscribe_in(
+                    &list,
+                    window,
+                    move |this, _, picked: &ModelPicked, window, cx| {
+                        if workers {
+                            this.apply_orchestration_worker(picked, cx);
+                            this.close_menu(window, cx);
+                        } else if this.apply_model_pick(picked, cx) {
+                            this.close_menu(window, cx);
+                        }
+                    },
+                ));
+                let focus = list.read(cx).search_focus(cx);
+                let mut items = if workers {
+                    vec![
+                        MenuAction::new("inherit-worker-model", "Use lead model")
+                            .checked(self.settings.orchestration_worker.is_none())
+                            .into(),
+                    ]
+                } else if crate::settings::Preferences::model_controls_in(cx)
+                    != crate::settings::ModelControls::Beside
+                {
+                    self.mono_model_options()
+                } else {
+                    Vec::new()
+                };
+                items.push(
+                    MenuAction::new("model", "Model")
+                        .value_image(provider.id())
+                        .value(if workers {
+                            cached_model_name(provider, model.as_deref())
+                        } else {
+                            self.model_label()
+                        })
+                        .flyout(Flyout {
+                            view: list.into(),
+                            width: 310.,
+                            padding: 0.,
+                            height: Some(442.),
+                            max_height: None,
+                            focus: Some(focus),
+                            surface: None,
+                        })
+                        .into(),
+                );
+                (
+                    if workers {
+                        "Swarm worker model"
+                    } else {
+                        "Model and settings"
+                    },
+                    items,
+                    250.,
+                    MenuStyle::Settings,
+                )
+            }
+            OrchestrationMenu::WorkerThinking => (
+                "Sub-agent thinking",
+                self.worker_thinking_items(),
+                260.,
+                MenuStyle::Settings,
+            ),
+        }
     }
     fn open_pending_menu(&mut self, kind: ComposerMenu, cx: &mut Context<Self>) {
         self.pending_menu = Some(kind);
@@ -2219,6 +2418,7 @@ impl Conversation {
         }
         // Another menu gives way at once rather than overlapping this one.
         self.composer.close_menu();
+        self.orchestration_menu = None;
         self.composer
             .completion()
             .update(cx, |completion, cx| completion.dismiss(cx));
@@ -2643,6 +2843,19 @@ impl Conversation {
             })
             .into_iter()
             .collect();
+        let orchestration_menu: Vec<_> = self
+            .orchestration_menu
+            .as_ref()
+            .map(|open| {
+                menu_popover(
+                    &open.menu,
+                    Anchor::Slot(self.orchestration_menu_anchor(open.kind).clone()),
+                    cx,
+                )
+                .side(Side::Top)
+            })
+            .into_iter()
+            .collect();
         div()
             .relative()
             .w_full()
@@ -2651,6 +2864,7 @@ impl Conversation {
             .flex_col()
             .child(self.composer.anchor().probe())
             .children(menu)
+            .children(orchestration_menu)
             .children(self.model_list_popover(cx))
             .children(self.orchestration_card(cx))
             .children(if self.is_remote() { None } else { self.usage_notice(false, cx) })
@@ -2784,6 +2998,7 @@ impl Conversation {
                             .pb(px(14.))
                             .child(self.composer.completion().clone()),
                     )
+                    .children(self.orchestration_setup(cx))
                     .child(
                         div()
                             .debug_selector(|| "composer-toolbar".into())
@@ -5020,6 +5235,93 @@ mod menu_tests {
                 assert!(!view.settings.worktree_removed);
                 assert!(view.settings.worktree_cwd.is_none());
                 assert_eq!(view.turn.status(), "Ready");
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn orchestration_setup_and_worker_thinking_are_independent_and_persisted(
+        cx: &mut TestAppContext,
+    ) {
+        let window = conversation(cx);
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.refresh().unwrap();
+        assert!(visual.debug_bounds("orchestration-lead-model").is_none());
+        window
+            .update(visual, |c, _, cx| {
+                c.toggle_mode(input::Command::Orchestrator, cx);
+                assert!(c.settings.orchestrator);
+                assert!(c.turn.orchestration_plan().is_none());
+            })
+            .unwrap();
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+        let lead = visual.debug_bounds("orchestration-lead-model").unwrap();
+        visual.simulate_click(lead.center(), Default::default());
+        visual.run_until_parked();
+        window
+            .update(visual, |c, window, cx| {
+                assert!(c.orchestration_menu_is(OrchestrationMenu::Lead));
+                c.close_menu(window, cx);
+            })
+            .unwrap();
+        visual.refresh().unwrap();
+        let workers = visual.debug_bounds("orchestration-worker-model").unwrap();
+        visual.simulate_click(workers.center(), Default::default());
+        visual.run_until_parked();
+        window
+            .update(visual, |c, window, cx| {
+                assert!(c.orchestration_menu_is(OrchestrationMenu::Workers));
+                c.close_menu(window, cx);
+                c.summary.provider = "antigravity".into();
+                c.settings.effort = Some("high".into());
+                c.apply_orchestration_worker(
+                    &ModelPicked(Kind::Antigravity, Some("gemini-4-hydrogen".into())),
+                    cx,
+                );
+                let model = Model {
+                    id: "gemini-4-hydrogen".into(),
+                    name: "Gemini 4 Hydrogen".into(),
+                    alias_target: None,
+                    efforts: vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()],
+                    default_effort: Some("high".into()),
+                    fast: false,
+                    thinking: false,
+                    default: false,
+                    tiers: Vec::new(),
+                    controls: Vec::new(),
+                };
+                c.worker_catalog = Some(model);
+                cx.notify();
+            })
+            .unwrap();
+        visual.refresh().unwrap();
+        let button = visual
+            .debug_bounds("orchestration-worker-thinking")
+            .unwrap();
+        visual.simulate_click(button.center(), Default::default());
+        visual.run_until_parked();
+        let item = visual
+            .debug_bounds(r#"menu-action-worker-thinking:["effort","xhigh"]"#)
+            .unwrap();
+        visual.simulate_click(item.center(), Default::default());
+        visual.run_until_parked();
+        window
+            .update(visual, |c, _, cx| {
+                assert_eq!(c.summary.provider, "antigravity");
+                assert_eq!(c.settings.effort.as_deref(), Some("high"));
+                let worker = c.settings.orchestration_worker.as_ref().unwrap();
+                assert_eq!(worker.provider, "antigravity");
+                assert_eq!(worker.model.as_deref(), Some("gemini-4-hydrogen"));
+                assert_eq!(worker.effort.as_deref(), Some("xhigh"));
+                let saved = locked(&c.store)
+                    .unwrap()
+                    .agent_settings(c.summary.id)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(saved.orchestration_worker, c.settings.orchestration_worker);
+                c.menu_choice("inherit-worker-model", cx);
+                assert!(c.settings.orchestration_worker.is_none());
             })
             .unwrap();
     }

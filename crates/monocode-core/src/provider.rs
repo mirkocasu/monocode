@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 
 mod access;
 mod acp;
+mod antigravity;
 mod commands;
 pub use commands::{
     compact, discover_commands, is_raw_command, native_prompt, prepare_prompt, supports_compact,
@@ -266,6 +267,19 @@ pub fn resolve_auto(kind: Kind) -> Option<PathBuf> {
             .collect();
         candidates.extend(paths);
     }
+    if kind == Kind::Antigravity {
+        let local = if cfg!(windows) {
+            std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
+        } else {
+            None
+        };
+        antigravity::extend_candidates(&mut candidates, local.as_deref());
+    }
+    resolve_candidates(kind, candidates)
+}
+
+/// Choose the first executable matching the provider, including Windows launcher extensions.
+fn resolve_candidates(kind: Kind, candidates: Vec<PathBuf>) -> Option<PathBuf> {
     candidates.into_iter().find_map(|p| {
         #[cfg(windows)]
         for ext in ["exe", "cmd", "bat", "com"] {
@@ -400,6 +414,8 @@ enum QuestionReply {
     Codex,
     /// Asked by an async Codex agent message; answered with `turn/steer`.
     CodexAsync,
+    /// Asked by Antigravity's `ask_question` tool; answered with the next prompt.
+    Antigravity,
     Claude,
     Cursor,
     Grok,
@@ -607,6 +623,9 @@ impl Protocol {
         if let Some((wire, reply, request, mut question)) = self.questions.remove(&control.id) {
             if self.visible_question.as_deref() == Some(control.id.as_str()) {
                 self.visible_question = None;
+            }
+            if reply == QuestionReply::Antigravity {
+                return self.acp_answer_question(&wire, &question, control.decision, stdin);
             }
             if reply == QuestionReply::CodexAsync {
                 if let Decision::Answer(answers) = &control.decision {
