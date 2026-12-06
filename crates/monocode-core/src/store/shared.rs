@@ -637,6 +637,9 @@ impl Store {
         }
         Ok(found)
     }
+    pub(super) fn is_read_only(&self) -> bool {
+        self.shared.read_only
+    }
     /// The connection for writes. A read-only store refuses here, before any
     /// SQL runs or any cached state changes, so no writer can forget the check.
     pub(super) fn writer(&self) -> Result<&Connection, String> {
@@ -1382,7 +1385,11 @@ impl Store {
         let context = self.context_usage(id).ok().flatten();
         let _ = self.edit_recovery_reason(id);
         let edits = if include_edits {
-            self.restored_session_edits(id, &rows)?
+            self.restored_session_edits(id, &rows)
+                .unwrap_or_else(|error| {
+                    eprintln!("Cannot read the edits of session {id}: {error}");
+                    crate::transcript::edited_paths(&rows)
+                })
         } else {
             Vec::new()
         };

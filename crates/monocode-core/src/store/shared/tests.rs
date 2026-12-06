@@ -419,7 +419,11 @@ fn original_desktop_schema_keeps_queued_follow_ups_in_the_sidecar() {
     let conn = Connection::open(&path).unwrap();
     conn.execute_batch(desktop_contract::tests::original_desktop_schema())
         .unwrap();
-    conn.execute("INSERT INTO sessions VALUES('old-string-id','/project','codex','codex:old','{}','supervised','Old title','thread','[]',1,2)",[]).unwrap();
+    conn.execute(
+        "INSERT INTO sessions VALUES('old-string-id','/project','codex','codex:old','{}','supervised','Old title','thread','[{\"id\":\"u1\",\"role\":\"user\",\"text\":\"Prompt\",\"providerTurnId\":\"turn\"}]',1,2)",
+        [],
+    )
+    .unwrap();
     let store = Store::open(&path).unwrap();
     let session = store.sessions().unwrap().pop().unwrap().id;
     let mut state = crate::follow_up::State::default();
@@ -436,6 +440,73 @@ fn original_desktop_schema_keeps_queued_follow_ups_in_the_sidecar() {
         parse(&store.setting(&keys::follow_up(session)).unwrap().unwrap()).unwrap();
     assert_eq!(saved.revision, 2);
     assert_eq!(saved.messages.len(), 2);
+
+    let loaded = store.follow_ups(session).unwrap();
+    assert!(loaded.paused);
+    assert_eq!(
+        loaded
+            .messages
+            .iter()
+            .map(|m| m.text.as_str())
+            .collect::<Vec<_>>(),
+        ["First", "Second"]
+    );
+    drop(store);
+
+    let reopened = Store::open(&path).unwrap();
+    let opened = reopened.open_conversation(session, true).unwrap();
+    assert!(opened.follow_ups.paused);
+    assert_eq!(
+        opened
+            .follow_ups
+            .messages
+            .iter()
+            .map(|m| m.text.as_str())
+            .collect::<Vec<_>>(),
+        ["First", "Second"]
+    );
+    assert_eq!(
+        reopened
+            .follow_ups(session)
+            .unwrap()
+            .messages
+            .iter()
+            .map(|m| m.text.as_str())
+            .collect::<Vec<_>>(),
+        ["First", "Second"]
+    );
+    assert!(reopened.edit_queue_empty(session).is_err());
+    assert!(reopened
+        .prepare_edit_last_turn(session, &opened.transcript.rows, None)
+        .is_err());
+
+    let mut next_turn = Transcript::default();
+    next_turn.begin_prompt(Role::User, Some(10), "First");
+    reopened
+        .deliver_follow_up(session, opened.transcript.rows.len(), &next_turn.rows, "q1")
+        .unwrap();
+    let remaining = reopened.follow_ups(session).unwrap();
+    assert!(remaining.paused);
+    assert_eq!(
+        remaining
+            .messages
+            .iter()
+            .map(|m| m.text.as_str())
+            .collect::<Vec<_>>(),
+        ["Second"]
+    );
+    assert!(reopened.edit_queue_empty(session).is_err());
+
+    let after_first = reopened.load(session).unwrap().rows.len();
+    let mut final_turn = Transcript::default();
+    final_turn.begin_prompt(Role::User, Some(20), "Second");
+    reopened
+        .deliver_follow_up(session, after_first, &final_turn.rows, "q2")
+        .unwrap();
+    let empty = reopened.follow_ups(session).unwrap();
+    assert!(!empty.paused);
+    assert!(empty.messages.is_empty());
+    reopened.edit_queue_empty(session).unwrap();
 }
 
 #[test]
@@ -2075,6 +2146,146 @@ fn open_conversation_keeps_history_when_agent_settings_are_malformed() {
     let opened = store.open_conversation(session, true).unwrap();
     assert_eq!(opened.transcript.rows, t.rows);
     assert!(opened.settings.is_none());
+}
+
+fn edit_tool_row(path: &str) -> Row {
+    let mut call = crate::tool::ToolCall::new("edit", "Edit");
+    call.state = crate::tool::ToolState::Completed;
+    call.input = json!({ "file_path": path }).to_string();
+    Row {
+        role: Role::Tool,
+        text: serde_json::to_string(&call).unwrap(),
+        first: true,
+        sent_at: None,
+        action: None,
+    }
+}
+
+fn create_indexed_session_with_edits(
+    store: &Store,
+    old_edit: &str,
+    new_edit: &str,
+) -> (i64, String) {
+    desktop_contract::tests::create_mono_tables(&store.conn);
+    let id = store.create("codex", "/project").unwrap().id;
+    let mut transcript = Transcript::default();
+    transcript.rows.push(edit_tool_row(old_edit));
+    for turn in 0..25 {
+        transcript.begin_prompt(Role::User, Some(turn), "question");
+        transcript.begin(Role::Assistant);
+        transcript.append("answer");
+    }
+    transcript.rows.push(edit_tool_row(new_edit));
+    store.write_rows(id, 0, &transcript.rows).unwrap();
+    let mut blocks = store.session_blocks(id).unwrap();
+    for block in blocks.iter_mut().filter(|block| block["role"] == "user") {
+        block["startedAt"] = block["sentAt"].clone();
+    }
+    let original = store.persisted_session_id(id).unwrap();
+    store
+        .conn
+        .execute("INSERT INTO mono_transcripts VALUES(?1)", [&original])
+        .unwrap();
+    store.store_blocks(id, &blocks).unwrap();
+    (id, original)
+}
+
+#[test]
+fn open_conversation_recovers_session_edits_when_sidecar_is_malformed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("monocode.db");
+    let store = Store::open(&path).unwrap();
+    let (id, _) = create_indexed_session_with_edits(&store, "/project/old.rs", "/project/new.rs");
+    store
+        .save_setting(&keys::session_edits(id), "{not valid json")
+        .unwrap();
+    assert!(store.session_edits(id).is_err());
+    drop(store);
+
+    let store = Store::open(&path).unwrap();
+    let opened = store.open_conversation(id, true).unwrap();
+    assert!(opened.before.is_some());
+    assert!(!opened.transcript.rows.is_empty());
+    assert_eq!(opened.edits, ["/project/new.rs", "/project/old.rs"]);
+    assert_eq!(
+        store.session_edits(id).unwrap(),
+        Some(vec![
+            "/project/new.rs".to_owned(),
+            "/project/old.rs".to_owned()
+        ])
+    );
+}
+
+#[test]
+fn read_only_open_conversation_includes_edits_without_writing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("monocode.db");
+    let writer = Store::open(&path).unwrap();
+    let blob = writer.create("codex", "/project").unwrap().id;
+    let mut t = Transcript::default();
+    t.begin(Role::User);
+    t.append("Edit file");
+    t.rows.push(edit_tool_row("/project/file.rs"));
+    writer.write_rows(blob, 0, &t.rows).unwrap();
+    let expected_blob_rows = writer.load(blob).unwrap().rows;
+    let (indexed, _) =
+        create_indexed_session_with_edits(&writer, "/project/old.rs", "/project/new.rs");
+    assert_eq!(writer.session_edits(blob).unwrap(), None);
+    assert_eq!(writer.session_edits(indexed).unwrap(), None);
+    drop(writer);
+
+    let reader = Store::open_read_only(&path).unwrap();
+    let opened_blob = reader.open_conversation(blob, true).unwrap();
+    assert_eq!(opened_blob.transcript.rows, expected_blob_rows);
+    assert_eq!(opened_blob.edits, ["/project/file.rs"]);
+    assert_eq!(reader.session_edits(blob).unwrap(), None);
+
+    let opened_indexed = reader.open_conversation(indexed, true).unwrap();
+    assert!(opened_indexed.before.is_some());
+    assert_eq!(opened_indexed.edits, ["/project/new.rs", "/project/old.rs"]);
+    assert_eq!(reader.session_edits(indexed).unwrap(), None);
+    assert!(reader
+        .add_session_edits(blob, &["/project/file.rs".into()])
+        .is_err());
+}
+
+#[test]
+fn open_conversation_handles_edit_backfill_and_older_page_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("monocode.db");
+    let store = Store::open(&path).unwrap();
+    let (id, original) =
+        create_indexed_session_with_edits(&store, "/project/old.rs", "/project/new.rs");
+    drop(store);
+
+    let store = Store::open(&path).unwrap();
+    store
+        .shared
+        .sidecar
+        .execute_batch(
+            "CREATE TRIGGER block_session_edits BEFORE INSERT ON settings
+             WHEN NEW.key LIKE 'session-edits:%'
+             BEGIN SELECT RAISE(ABORT, 'sidecar full'); END;",
+        )
+        .unwrap();
+    let opened = store.open_conversation(id, true).unwrap();
+    assert!(opened.before.is_some());
+    assert_eq!(opened.edits, ["/project/new.rs", "/project/old.rs"]);
+    assert_eq!(store.session_edits(id).unwrap(), None);
+
+    store
+        .conn
+        .execute(
+            "UPDATE mono_blocks SET block_json='{' WHERE session_id=?1 AND seq=1",
+            [&original],
+        )
+        .unwrap();
+    assert!(store
+        .restored_session_edits(id, &opened.transcript.rows)
+        .is_err());
+    let fallback = store.open_conversation(id, true).unwrap();
+    assert_eq!(fallback.transcript.rows, opened.transcript.rows);
+    assert_eq!(fallback.edits, ["/project/new.rs"]);
 }
 
 #[test]

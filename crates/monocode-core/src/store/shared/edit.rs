@@ -17,19 +17,23 @@ impl Store {
     pub(in crate::store) fn edit_queue_empty(&self, id: i64) -> Result<(), String> {
         // Validation must not refresh the optimistic queue/history revision:
         // a failed edit leaves the visible revision old and still guarded.
-        let field = self.column_or("queued_messages_json", "'[]'");
-        let raw: String = sql(self.conn.query_row(
-            &format!("SELECT {field} FROM sessions WHERE id=?1"),
-            [self.persisted_session_id(id)?],
-            |row| row.get(0),
-        ))?;
-        let queued: Vec<Value> = parse(&raw)?;
-        if !queued.is_empty()
-            || self
-                .session_blocks(id)?
-                .iter()
-                .any(|block| block["draft"] == true)
-        {
+        let has_draft = |blocks: &[Value]| blocks.iter().any(|block| block["draft"] == true);
+        let blocked = if self.has_column("queued_messages_json") {
+            let raw = self.stored_queue(id)?;
+            !parse::<Vec<Value>>(&raw)?.is_empty() || has_draft(&self.session_blocks(id)?)
+        } else {
+            let blocks = self.session_blocks(id)?;
+            let messages = self.recovery_state(id)?.messages;
+            let has_queued = if messages.is_empty() {
+                false
+            } else {
+                let ids: Vec<&str> = messages.iter().map(|m| m.id.as_str()).collect();
+                let delivered = self.delivered_messages_with_blocks(id, &ids, Some(&blocks))?;
+                messages.iter().any(|m| !delivered.contains(&m.id))
+            };
+            has_queued || has_draft(&blocks)
+        };
+        if blocked {
             return Err(
                 "Clear queued messages and saved drafts before editing the last message".into(),
             );

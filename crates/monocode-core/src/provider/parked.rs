@@ -450,6 +450,7 @@ fn parked(wire: Wire, mut protocol: Protocol) -> Option<Entry> {
     protocol.active_compaction = None;
     protocol.claude.tools.clear();
     protocol.claude.blocks.clear();
+    protocol.pi.args.clear();
     protocol.request.prompt.clear();
     protocol.request.turn.attachments.clear();
     process::attribute(wire.child.id(), None);
@@ -961,5 +962,49 @@ for line in sys.stdin:
         assert_ne!(original, key(&request));
         configure(0);
         lock().entries.clear();
+    }
+
+    #[test]
+    fn parking_clears_pi_tool_args() {
+        if !alone("parking_clears_pi_tool_args") {
+            return;
+        }
+        configure(1);
+        let request = Request {
+            owner: None,
+            kind: Kind::Pi,
+            binary: PathBuf::from("/bin/cat"),
+            cwd: PathBuf::from("/"),
+            prompt: "hello".into(),
+            provider_id: Some("pi-session".into()),
+            model: None,
+            settings: Default::default(),
+            turn: Default::default(),
+        };
+        let mut command = Command::new(&request.binary);
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let wire = Wire::spawn(&mut command, &request).unwrap();
+        let mut protocol = Protocol::new(request);
+        let mut out = Vec::new();
+        protocol
+            .frame(
+                json!({"type":"tool_execution_start","toolCallId":"t","toolName":"write","args":{"content":"large payload"}}),
+                &mut out,
+            )
+            .unwrap();
+        assert!(!protocol.pi.args.is_empty());
+        let entry = parked(wire, protocol).expect("parked entry");
+        let Warm::Stdio(_, parked_protocol) = &entry.warm else {
+            panic!("expected stdio warm process");
+        };
+        assert!(
+            parked_protocol.pi.args.is_empty(),
+            "parked Pi protocol should not pin tool args"
+        );
+        retire(vec![entry]);
+        configure(0);
     }
 }

@@ -74,7 +74,7 @@ impl Store {
     ) -> Result<HashSet<String>, String> {
         self.delivered_messages_with_blocks(session, messages, None)
     }
-    fn delivered_messages_with_blocks(
+    pub(super) fn delivered_messages_with_blocks(
         &self,
         session: i64,
         messages: &[&str],
@@ -143,7 +143,7 @@ impl Store {
         })
     }
 
-    fn recovery_state(&self, session: i64) -> Result<State, String> {
+    pub(super) fn recovery_state(&self, session: i64) -> Result<State, String> {
         Ok(self
             .setting(&keys::follow_up(session))?
             .map(|raw| parse(&raw))
@@ -156,10 +156,12 @@ impl Store {
         blocks: &[Value],
         draft_at_hint: Option<(usize, &Value)>,
     ) -> Result<State, String> {
-        let raw = self.stored_queue(id)?;
         let mut state = self.recovery_state(id)?;
-        self.note_queue_read(id, &raw);
-        state.messages = parse::<Vec<Value>>(&raw)?.iter().map(message).collect();
+        if self.has_column("queued_messages_json") {
+            let raw = self.stored_queue(id)?;
+            self.note_queue_read(id, &raw);
+            state.messages = parse::<Vec<Value>>(&raw)?.iter().map(message).collect();
+        }
         state.draft = None;
         if let Some((row_at, block)) = draft_at_hint {
             let mut draft = message(block);
