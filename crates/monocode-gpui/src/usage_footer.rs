@@ -360,6 +360,11 @@ impl UsageFooter {
             }
             _ => "Rate-limit details".into(),
         };
+        let groups = state
+            .snapshot
+            .as_ref()
+            .filter(|s| s.groups.len() > 1)
+            .map(|s| s.groups.as_slice());
         let windows = state.snapshot.iter().flat_map(|s| &s.windows);
         let has_windows = state
             .snapshot
@@ -503,13 +508,38 @@ impl UsageFooter {
                         ),
                 )
             })
-            .child(
+            .child(if let Some(groups) = groups {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .children(groups.iter().map(|group| {
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .px_1()
+                                    .text_size(px(10.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(content(0.45))
+                                    .child(group.label.clone()),
+                            )
+                            .children(
+                                group
+                                    .windows
+                                    .iter()
+                                    .map(|w| self.window_card(w, now, show_remaining)),
+                            )
+                    }))
+            } else {
                 div()
                     .flex()
                     .flex_col()
                     .gap(px(6.))
-                    .children(windows.map(|w| self.window_card(w, now, show_remaining))),
-            )
+                    .children(windows.map(|w| self.window_card(w, now, show_remaining)))
+            })
             .children(
                 state
                     .snapshot
@@ -1233,6 +1263,134 @@ mod tests {
                 assert_eq!(active.used, 80.);
                 assert_eq!(active.shown, 20.);
                 assert_eq!(active.short_label(), "20% left");
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn antigravity_usage_scopes_by_model_group_and_shows_all_groups_in_details(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let store = crate::store::Database::new(
+            monocode_core::store::Store::open(Path::new(":memory:")).unwrap(),
+        );
+        cx.update(|cx| {
+            bind(cx);
+            crate::accounts::install(store, cx);
+        });
+        let data = cx.update(|cx| crate::accounts::get(cx).unwrap());
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|cx| UsageFooter::new(Kind::Antigravity, cx))
+            })
+            .unwrap()
+        });
+        let now = monocode_core::time::now_ms() as i64;
+        let gemini_windows = vec![
+            monocode_core::usage::Window {
+                used_percent: 3.,
+                minutes: 300,
+                resets_at: Some(now + 7_200_000),
+            },
+            monocode_core::usage::Window {
+                used_percent: 41.,
+                minutes: 10_080,
+                resets_at: Some(now + 500_000_000),
+            },
+        ];
+        let third_party_windows = vec![
+            monocode_core::usage::Window {
+                used_percent: 0.,
+                minutes: 300,
+                resets_at: None,
+            },
+            monocode_core::usage::Window {
+                used_percent: 39.,
+                minutes: 10_080,
+                resets_at: Some(now + 250_000_000),
+            },
+        ];
+        let groups = vec![
+            monocode_core::usage::QuotaGroup {
+                id: "gemini".into(),
+                label: "Gemini Models".into(),
+                windows: gemini_windows.clone(),
+            },
+            monocode_core::usage::QuotaGroup {
+                id: "3p".into(),
+                label: "Claude and GPT models".into(),
+                windows: third_party_windows.clone(),
+            },
+        ];
+        data.update(cx, |data, cx| {
+            data.set_usage_entry(
+                Key::new(
+                    Kind::Antigravity,
+                    Default::default(),
+                    Some("gemini-4-neon-high"),
+                ),
+                Snapshot {
+                    windows: gemini_windows.clone(),
+                    groups: groups.clone(),
+                    updated_at: now,
+                    ..Default::default()
+                },
+                cx,
+            );
+            data.set_usage_entry(
+                Key::new(
+                    Kind::Antigravity,
+                    Default::default(),
+                    Some("claude-opus-5-5-high"),
+                ),
+                Snapshot {
+                    windows: third_party_windows.clone(),
+                    groups: vec![groups[1].clone(), groups[0].clone()],
+                    updated_at: now,
+                    ..Default::default()
+                },
+                cx,
+            );
+        });
+        window
+            .update(cx, |footer, window, cx| {
+                footer.context(
+                    Kind::Antigravity,
+                    Default::default(),
+                    Some("gemini-4-neon-high"),
+                    "/tmp".into(),
+                    None,
+                    cx,
+                );
+                footer.toggle(window, cx);
+            })
+            .unwrap();
+        cx.refresh().unwrap();
+        window
+            .update(cx, |footer, _, cx| {
+                let snap = footer.cached_usage(cx).snapshot.unwrap();
+                assert_eq!(snap.groups.len(), 2);
+                assert_eq!(snap.windows[1].used_percent, 41.);
+            })
+            .unwrap();
+        window
+            .update(cx, |footer, _, cx| {
+                footer.context(
+                    Kind::Antigravity,
+                    Default::default(),
+                    Some("claude-opus-5-5-high"),
+                    "/tmp".into(),
+                    None,
+                    cx,
+                );
+            })
+            .unwrap();
+        cx.refresh().unwrap();
+        window
+            .update(cx, |footer, _, cx| {
+                let snap = footer.cached_usage(cx).snapshot.unwrap();
+                assert_eq!(snap.groups[0].id, "3p");
+                assert_eq!(snap.windows[1].used_percent, 39.);
             })
             .unwrap();
     }

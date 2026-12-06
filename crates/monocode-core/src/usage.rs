@@ -1,5 +1,6 @@
 //! Subscription usage.
 //! Blocking probes belong on a worker. Credentials are read only, never rotated.
+pub mod antigravity;
 pub(crate) mod claude;
 mod devin;
 mod opencode;
@@ -69,9 +70,20 @@ impl Window {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct QuotaGroup {
+    pub id: String,
+    pub label: String,
+    pub windows: Vec<Window>,
+}
+
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Snapshot {
     pub windows: Vec<Window>,
+    /// Independent quota buckets (e.g. Antigravity's Gemini vs Claude/GPT groups);
+    /// `windows` stays the active model's limits for the compact footer bar.
+    #[serde(default)]
+    pub groups: Vec<QuotaGroup>,
     pub updated_at: i64,
     #[serde(default)]
     pub reset_credits: Option<ResetCredits>,
@@ -194,6 +206,7 @@ pub fn fetch_for(
     model: Option<&str>,
 ) -> Result<Snapshot, FetchError> {
     match kind {
+        Kind::Antigravity => return antigravity::fetch(model),
         Kind::Devin => return fetch_devin(),
         Kind::OpenCode => return opencode::fetch(),
         Kind::Pi => return fetch_pi(model),
@@ -288,9 +301,11 @@ fn fetch_devin() -> Result<Snapshot, FetchError> {
     devin::fetch(env!("CARGO_PKG_VERSION"), version)
 }
 pub fn scope(kind: Kind, model: Option<&str>) -> Option<&'static str> {
-    (kind == Kind::Pi)
-        .then(|| pi::provider_for_model(model).map(pi::PiUsageProvider::key))
-        .flatten()
+    match kind {
+        Kind::Pi => pi::provider_for_model(model).map(pi::PiUsageProvider::key),
+        Kind::Antigravity => Some(antigravity::quota_group(model)),
+        _ => None,
+    }
 }
 
 fn fetch_pi(model: Option<&str>) -> Result<Snapshot, FetchError> {
