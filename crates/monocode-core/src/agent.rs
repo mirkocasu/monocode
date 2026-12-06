@@ -480,6 +480,19 @@ pub struct QuestionOption {
     pub id: String,
     pub label: String,
     pub description: String,
+    pub preview: Option<String>,
+}
+impl QuestionOption {
+    /// Trims leading blank newlines and trailing whitespace while preserving
+    /// leading indentation (for ASCII mockups and code snippets).
+    pub fn normalize_preview(raw: Option<&str>) -> Option<String> {
+        let raw = raw?;
+        if raw.trim().is_empty() {
+            return None;
+        }
+        let trimmed = raw.trim_start_matches('\n').trim_end();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    }
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct QuestionItem {
