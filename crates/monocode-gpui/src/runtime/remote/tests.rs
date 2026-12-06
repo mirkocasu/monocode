@@ -1013,6 +1013,75 @@ fn a_run_the_host_has_accepted_but_not_started_is_waited_for() {
     assert!(updates.len() >= 4, "{} updates", updates.len());
 }
 
+fn host_that_accepts_but_never_starts(store: &Database) -> (Host, monocode_core::store::Session) {
+    let mut bound = bound_session(store);
+    bound
+        .outbox
+        .push(json!({"type":"send","commandId":"queued","sessionId":"host-session","text":"go"}));
+    journal(store, &bound).unwrap();
+    let host = Host::new(move |request| {
+        if request["method"] == "commands.dispatch" {
+            let command = &request["params"];
+            return Some(
+                json!({"commandId":command["commandId"],"sessionId":"host-session","revision":2}),
+            );
+        }
+        Some(json!({"kind":"snapshot","value":snapshot("idle",1)}))
+    });
+    (host, bound.summary)
+}
+
+#[test]
+fn stop_before_an_accepted_run_starts_ends_the_turn() {
+    let dir = Directory::new();
+    let store = dir.store();
+    let (host, summary) = host_that_accepts_but_never_starts(&store);
+    let (tx, rx) = async_channel::unbounded();
+    let (_controls_tx, controls) = std::sync::mpsc::channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let client = host.client.clone();
+    let worker_store = store.clone();
+    let worker_cancel = cancel.clone();
+    let worker = thread::spawn(move || {
+        run_with_client(
+            client,
+            summary,
+            String::new(),
+            Settings::default(),
+            TurnRequest {
+                remote_action: Some(json!({"type":"retry"})),
+                ..Default::default()
+            },
+            controls,
+            worker_store,
+            worker_cancel,
+            tx,
+        )
+    });
+    let first = receive(&rx);
+    assert!(!first.finished());
+    cancel.store(true, Ordering::Relaxed);
+    let mut last = first;
+    while !last.finished() {
+        last = receive(&rx);
+    }
+    assert_eq!(last.status, "Ready");
+    worker.join().unwrap();
+}
+
+#[test]
+fn a_run_that_never_starts_ends_the_turn_after_the_wait() {
+    let dir = Directory::new();
+    let store = dir.store();
+    let (host, summary) = host_that_accepts_but_never_starts(&store);
+    let turn = TurnRequest {
+        remote_action: Some(json!({"type":"retry"})),
+        ..Default::default()
+    };
+    let updates = observe(&host, &store, summary, turn, false);
+    assert_eq!(updates.last().unwrap().status, "Ready");
+}
+
 #[test]
 fn rows_the_host_removes_during_a_run_are_dropped_from_the_view() {
     let dir = Directory::new();

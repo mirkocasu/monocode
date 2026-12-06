@@ -539,6 +539,11 @@ impl FileEditor {
     }
     fn show(&mut self, loaded: media::Loaded, force: bool, cx: &mut Context<Self>) {
         if !force && self.unchanged(&loaded, cx) {
+            if self.disk_changed {
+                self.disk_changed = false;
+                self.schedule_autosave(cx);
+                cx.notify();
+            }
             return;
         }
         if self.dirty && !force {
@@ -652,6 +657,11 @@ impl FileEditor {
         let Some(doc) = self.document() else { return };
         let dirty = self.input.read(cx).text().as_ref() != doc.text;
         self.set_dirty(dirty, cx);
+        // A disk rewrite skipped while dirty cached its stat; forget it once
+        // clean so the next poll reads and applies the file on disk.
+        if !self.dirty && self.disk_changed {
+            self.stat = None;
+        }
         self.schedule_analysis(cx);
         self.schedule_autosave(cx);
         if self.dirty {
@@ -1438,31 +1448,49 @@ mod tests {
         Bounds, EntityInputHandler, TestAppContext, VisualTestContext, WindowBounds, WindowOptions,
         point, size,
     };
+    fn git_command(root: &Path, args: &[&str]) -> std::process::Command {
+        let mut command = std::process::Command::new("git");
+        command
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .current_dir(root);
+        command
+    }
+    fn run_git(root: &Path, args: &[&str]) {
+        let result = git_command(root, args).output().unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+
+    #[test]
+    fn file_editor_git_tests_isolate_git_config() {
+        let command = git_command(Path::new("."), &["status"]);
+        let envs: std::collections::HashMap<_, _> = command
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_str()?, v?.to_str()?)))
+            .collect();
+        assert_eq!(envs.get("GIT_CONFIG_GLOBAL"), Some(&"/dev/null"));
+        assert_eq!(envs.get("GIT_CONFIG_NOSYSTEM"), Some(&"1"));
+    }
+
     #[gpui::test]
     fn file_overview_tracks_unsaved_syntax_and_staged_or_unstaged_git_baselines(
         cx: &mut TestAppContext,
     ) {
         let root = crate::shell::scratch_dir::ScratchDir::new("file-overview");
-        let git = |args: &[&str]| {
-            let result = std::process::Command::new("git")
-                .args([
-                    "-c",
-                    "user.name=Test",
-                    "-c",
-                    "user.email=test@example.com",
-                    "-c",
-                    "commit.gpgsign=false",
-                ])
-                .args(args)
-                .current_dir(&root)
-                .output()
-                .unwrap();
-            assert!(
-                result.status.success(),
-                "{}",
-                String::from_utf8_lossy(&result.stderr)
-            );
-        };
+        let git = |args: &[&str]| run_git(&root, args);
         git(&["init"]);
         let path = root.join("sample.js");
         let base = "const value = 1;\n";
@@ -1549,22 +1577,7 @@ mod tests {
     }
     fn temp_repo(name: &str) -> crate::shell::scratch_dir::ScratchDir {
         let root = crate::shell::scratch_dir::ScratchDir::new(name);
-        let git = |args: &[&str]| {
-            let result = std::process::Command::new("git")
-                .args([
-                    "-c",
-                    "user.name=Test",
-                    "-c",
-                    "user.email=test@example.com",
-                    "-c",
-                    "commit.gpgsign=false",
-                ])
-                .args(args)
-                .current_dir(&root)
-                .output()
-                .unwrap();
-            assert!(result.status.success());
-        };
+        let git = |args: &[&str]| run_git(&root, args);
         git(&["init"]);
         std::fs::write(root.join("a.txt"), "one\n").unwrap();
         git(&["add", "."]);
@@ -1887,6 +1900,69 @@ mod tests {
                 assert!(e.media().is_some_and(|m| m.read(cx).is_image()));
                 assert!(!e.dirty);
                 assert!(e.document().is_none());
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn an_external_change_reloads_once_edits_are_undone(cx: &mut TestAppContext) {
+        let scratch = crate::shell::scratch_dir::ScratchDir::new("editor-undo-reload");
+        let path = scratch.join("note.txt");
+        std::fs::write(&path, "original\n").unwrap();
+        let file = path.to_string_lossy().into_owned();
+        let window = cx.update(|cx| {
+            input::bind(cx);
+            bind(cx);
+            cx.open_window(Default::default(), |_, cx| {
+                let git = cx.new(|cx| ProjectGit::new(scratch.to_string_lossy().into_owned(), cx));
+                cx.new(|cx| FileEditor::new(file, git, cx))
+            })
+            .unwrap()
+        });
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+        window
+            .update(cx, |e, w, cx| {
+                assert_eq!(e.input.read(cx).text().as_ref(), "original\n");
+                e.input.update(cx, |i, cx| {
+                    i.replace_text_in_range(None, "draft ", w, cx);
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |e, _, _| {
+                assert!(e.dirty);
+            })
+            .unwrap();
+        std::fs::write(&path, "from agent\n").unwrap();
+        window.update(cx, |e, _, cx| e.load(false, cx)).unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |e, w, cx| {
+                assert!(e.disk_changed);
+                assert!(e.dirty);
+                assert_eq!(e.input.read(cx).text().as_ref(), "draft original\n");
+                // Undo the unsaved draft so the buffer matches the last loaded text again.
+                e.input.update(cx, |i, cx| {
+                    i.select_range(0..i.text().len(), cx);
+                    i.replace_text_in_range(None, "original\n", w, cx);
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |e, _, cx| {
+                assert!(!e.dirty);
+                e.load(false, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |e, _, cx| {
+                assert_eq!(e.input.read(cx).text().as_ref(), "from agent\n");
+                assert!(!e.disk_changed);
+                assert!(!e.dirty);
             })
             .unwrap();
     }

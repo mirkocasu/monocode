@@ -1966,6 +1966,24 @@ fn open_conversation_parses_history_once_and_matches_individual_reads() {
 }
 
 #[test]
+fn open_conversation_keeps_history_when_agent_settings_are_malformed() {
+    let store = Store::open(Path::new(":memory:")).unwrap();
+    let session = store.create("codex", "/project").unwrap().id;
+    let mut t = Transcript::default();
+    t.begin(Role::User);
+    t.append("Hello");
+    store.write_rows(session, 0, &t.rows).unwrap();
+    store
+        .save_setting(&keys::agent(session), r#"{"revision":"not a number"}"#)
+        .unwrap();
+    assert!(store.agent_settings(session).is_err());
+
+    let opened = store.open_conversation(session, true).unwrap();
+    assert_eq!(opened.transcript.rows, t.rows);
+    assert!(opened.settings.is_none());
+}
+
+#[test]
 fn search_reader_skips_sidecar_and_search_skips_non_matching_sessions() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("monocode.db");

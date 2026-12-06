@@ -432,6 +432,9 @@ impl Inbox {
 
     pub(super) fn change_source(&mut self, source: Provider, cx: &mut Context<Self>) {
         self.list.state.source = source;
+        if !self.save.loaded {
+            self.save.edited.source = true;
+        }
         self.list.selected = None;
         self.reset_detail(cx);
         self.list
@@ -809,6 +812,9 @@ impl Inbox {
                 && !self.list.state.hidden_jira_projects.is_empty())
     }
     pub(super) fn filters_changed(&mut self, refetch: bool, cx: &mut Context<Self>) {
+        if !self.save.loaded {
+            self.save.edited.filters = true;
+        }
         self.save(cx);
         if let Some(key) = self.first_visible_key(cx) {
             self.select(key, cx);
