@@ -76,8 +76,8 @@ impl UsageFooter {
             if let Some(center) = crate::accounts::ui(cx) {
                 center.update(cx, |center, cx| center.clear_footer_auth(cx));
             }
-            self._usage_watch =
-                crate::accounts::get(cx).map(|data| data.update(cx, |data, _| data.watch_key(key)));
+            self._usage_watch = crate::accounts::get(cx)
+                .map(|data| data.update(cx, |data, cx| data.watch_key(key, cx)));
             self.refresh(false, cx);
             cx.notify();
         }
@@ -87,7 +87,7 @@ impl UsageFooter {
         let data_observation =
             crate::accounts::get(cx).map(|data| cx.observe(&data, |_, _, cx| cx.notify()));
         let usage_watch = crate::accounts::get(cx)
-            .map(|data| data.update(cx, |data, _| data.watch_key(key.clone())));
+            .map(|data| data.update(cx, |data, cx| data.watch_key(key.clone(), cx)));
         let data_events = crate::accounts::get(cx).map(|data| {
             cx.subscribe(&data, |_, _, event: &AccountEvent, cx| {
                 if matches!(event, AccountEvent::Select { .. }) {
@@ -176,8 +176,8 @@ impl UsageFooter {
             let key = Key::new(kind, Default::default(), None);
             self.key = key.clone();
             self.open = false;
-            self._usage_watch =
-                crate::accounts::get(cx).map(|data| data.update(cx, |data, _| data.watch_key(key)));
+            self._usage_watch = crate::accounts::get(cx)
+                .map(|data| data.update(cx, |data, cx| data.watch_key(key, cx)));
             self.refresh(false, cx);
             cx.notify();
         }

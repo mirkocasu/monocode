@@ -122,6 +122,7 @@ impl AccountData {
                 result: None,
             },
         );
+        self.wake_visible_job(cx);
         let profile = key.profile.clone();
         let work = cx
             .background_executor()

@@ -78,11 +78,11 @@ impl SettingsView {
             return;
         }
         let mut kept = HashMap::new();
-        data.update(cx, |data, _| {
+        data.update(cx, |data, cx| {
             for key in keys {
                 let watch = usage
                     .remove(&key)
-                    .unwrap_or_else(|| data.watch_key(key.clone()));
+                    .unwrap_or_else(|| data.watch_key(key.clone(), cx));
                 kept.insert(key, watch);
             }
         });
