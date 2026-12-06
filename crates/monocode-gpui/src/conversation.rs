@@ -3190,11 +3190,9 @@ fn perf_prompt(cx: &mut Context<Conversation>) {
 /// The provider control that stands in for effort, as the trigger shows it
 /// and `App: Change Effort` opens it.
 fn effort_control(model: &Model) -> Option<(usize, &catalog::ModelControl)> {
-    model
-        .controls
-        .iter()
-        .enumerate()
-        .find(|(_, control)| !model_control_toggle(control) && control::is_effort_control(&control.id))
+    model.controls.iter().enumerate().find(|(_, control)| {
+        !model_control_toggle(control) && control::is_effort_control(&control.id)
+    })
 }
 
 fn model_control_toggle(control: &catalog::ModelControl) -> bool {

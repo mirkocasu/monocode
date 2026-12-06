@@ -1,7 +1,7 @@
 //! For a few seconds after a thread is archived, Cmd/Ctrl+Z or the toast's
 //! Undo button brings it back, reopening its tab if it had one.
 use super::*;
-use gpui::Task;
+use gpui::{FontWeight, Task};
 use std::time::Duration;
 
 pub(super) const UNDO_WINDOW: Duration = Duration::from_secs(8);
@@ -63,7 +63,10 @@ impl Shell {
     }
 
     fn restore_archived(&mut self, cx: &mut Context<Self>) {
-        let Some((id, had_tab)) = self.archive_undo.as_ref().map(|undo| (undo.id, undo.had_tab))
+        let Some((id, had_tab)) = self
+            .archive_undo
+            .as_ref()
+            .map(|undo| (undo.id, undo.had_tab))
         else {
             return;
         };
@@ -154,7 +157,7 @@ mod tests {
 
     fn setup(cx: &mut TestAppContext) {
         cx.update(|cx| {
-            input::bind(cx);
+            crate::input::bind(cx);
             bind_keys(cx);
             crate::popover::bind(cx);
             cx.set_reduce_motion(true);
@@ -283,7 +286,15 @@ mod tests {
         undo(window, cx);
         window
             .update(cx, |shell, _, cx| {
-                assert_eq!(shell.sessions[&active].read(cx).input().read(cx).text().as_ref(), "");
+                assert_eq!(
+                    shell.sessions[&active]
+                        .read(cx)
+                        .input()
+                        .read(cx)
+                        .text()
+                        .as_ref(),
+                    ""
+                );
                 assert!(shell.sessions[&first].read(cx).summary().archived);
                 assert!(shell.archive_undo.is_some());
             })

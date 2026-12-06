@@ -432,7 +432,7 @@ mod tests {
         };
         let update = crate::runtime::Update::rows(0, &[row], "Working…");
         view.update(cx, |v, cx| {
-            let run = super::Run {
+            let run = crate::conversation::Run {
                 generation: v.turn.submission_generation(),
                 source_provider: "claude".into(),
                 source_account: String::new(),

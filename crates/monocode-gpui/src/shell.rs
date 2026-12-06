@@ -151,7 +151,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
     };
     cx.bind_keys([
         // Text fields take Undo first; it reaches the shell only when they pass.
-        KeyBinding::new(&format!("{modifier}-z"), input::Undo, context),
+        KeyBinding::new(&format!("{modifier}-z"), crate::input::Undo, context),
         KeyBinding::new("escape", DismissMenu, context),
         KeyBinding::new("tab", FocusNext, context),
         KeyBinding::new("shift-tab", FocusPrevious, context),
@@ -4076,7 +4076,9 @@ impl Shell {
                 this.archive_active_session(window, cx)
             }))
             .on_action(
-                cx.listener(|this, _: &input::Undo, window, cx| this.undo_archive(window, cx)),
+                cx.listener(|this, _: &crate::input::Undo, window, cx| {
+                    this.undo_archive(window, cx)
+                }),
             )
             .on_action(
                 cx.listener(|this, open: &crate::image_lightbox::Open, window, cx| {

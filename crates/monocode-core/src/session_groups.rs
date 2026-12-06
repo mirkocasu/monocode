@@ -502,7 +502,11 @@ fn final_shell_step(script: &str) -> Option<&str> {
         return None;
     }
     let rest = script[start..].trim();
-    if rest.is_empty() { last } else { Some(rest) }
+    if rest.is_empty() {
+        last
+    } else {
+        Some(rest)
+    }
 }
 
 /// The delimiter word after `<<` or `<<-`, unquoted, and where that word ends.

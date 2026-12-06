@@ -2160,8 +2160,8 @@ mod native_input_tests {
                 assert!(!input.selecting);
             })
             .unwrap();
-        // Undo, Redo, Cut, then Copy. Exercise the real menu's keyboard path.
-        cx.simulate_keystrokes(window.into(), "down down down enter");
+        // Undo (enabled), Redo (disabled/skipped), Cut, then Copy. Exercise the real menu's keyboard path.
+        cx.simulate_keystrokes(window.into(), "down down enter");
         cx.run_until_parked();
         window
             .update(cx, |input, w, cx| {
@@ -2185,7 +2185,7 @@ mod native_input_tests {
             })
             .unwrap();
         cx.refresh().unwrap();
-        cx.simulate_keystrokes(window.into(), "down down down down enter");
+        cx.simulate_keystrokes(window.into(), "down down down enter");
         cx.run_until_parked();
         window
             .update(cx, |input, w, _| {
