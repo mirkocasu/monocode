@@ -736,19 +736,22 @@ fn agent_turn(source: &Source, turn: &Turn, live: bool) -> Value {
     let activity = phases::collect(&rows[..run.end], run.key, live && tail, |at| {
         desk::presented::read(rows, at)
     });
-    let answer = (run.key..run.end)
+    let latest_assistant = (run.key..run.end)
         .rev()
         .find(|&i| rows[i].role == RowRole::Assistant && rows[i].first);
-    let ready =
-        answer.is_some_and(|answer| !live || readable(&rows[answer..message_end(rows, answer)]));
+    let settled = !live || !tail;
+    let answer = projection::fold_answer(rows, run.key, run.end, settled, |i| {
+        !live || readable(&rows[i..message_end(rows, i)])
+    });
     let fold = answer.filter(|&answer| {
-        ready
-            && rows[run.key..answer]
-                .iter()
-                .any(|r| r.role == RowRole::Tool)
+        rows[run.key..answer]
+            .iter()
+            .any(|r| r.role == RowRole::Tool)
     });
     let active = |group: &phases::Group| {
-        live && (group.end == rows.len() || (answer == Some(group.end) && !ready))
+        live && (group.end == rows.len()
+            || (latest_assistant == Some(group.end)
+                && !readable(&rows[group.end..message_end(rows, group.end)])))
     };
 
     let mut entries = Vec::new();
@@ -936,8 +939,11 @@ fn mono_turn(source: &Source, turn: &Turn, live: bool, name: &str) -> Value {
                 // As `mono_prose_hidden` does on the desktop: a
                 // direct reply keeps its opening sentence once it's whole;
                 // other prose said while working stays in the activity
-                // trail, as does all of it while the run is live.
-                let hidden = if opening {
+                // trail, as does all of it while the run is live, except a
+                // reply the Mono yielded with.
+                let hidden = if projection::is_yielded_reply(rows, at, run.end) {
+                    false
+                } else if opening {
                     run_live && end == rows.len()
                 } else {
                     run_live || steered || last_work.is_some_and(|last| last > at)
@@ -1750,5 +1756,46 @@ mod tests {
             .filter_map(|item| item["text"].as_str())
             .collect();
         assert_eq!(texts, ["All green."]);
+    }
+
+    #[test]
+    fn mono_keeps_the_replies_it_yielded_with_before_waiting_in_the_background() {
+        let wait = |id: &str| {
+            let mut call = ToolCall::new(id, "Bash");
+            call.input = json!({"command": "sleep 300"}).to_string();
+            call.state = ToolState::Completed;
+            row("tool", &serde_json::to_string(&call).unwrap())
+        };
+        let check = || {
+            tool(
+                "Bash",
+                json!({"command": "git status"}),
+                ToolState::Completed,
+            )
+        };
+        let rows = [
+            sent("user", "Run the tests", 1_000),
+            check(),
+            row("assistant", "Started; I'll report back."),
+            wait("background:wait-1"),
+            check(),
+            row("assistant", "4 of 5 passed."),
+            wait("background:wait-2"),
+            check(),
+        ];
+        let infos = HashMap::new();
+        let mut live = source(&rows, &infos, true);
+        live.mono = Some("Ada");
+        let turn = &all(&live)[0];
+        assert_eq!(types(turn), ["user", "text", "text", "header"]);
+        assert_eq!(turn["items"][1]["text"], "Started; I'll report back.");
+        assert_eq!(turn["items"][2]["text"], "4 of 5 passed.");
+
+        let mut settled = source(&rows, &infos, false);
+        settled.mono = Some("Ada");
+        let turn = &all(&settled)[0];
+        assert_eq!(types(turn), ["user", "header", "text", "text"]);
+        assert_eq!(turn["items"][2]["text"], "Started; I'll report back.");
+        assert_eq!(turn["items"][3]["text"], "4 of 5 passed.");
     }
 }
