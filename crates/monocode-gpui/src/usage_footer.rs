@@ -9,8 +9,111 @@ use gpui::{
     rgb,
 };
 use monocode_core::{provider::Kind, usage};
+use std::{collections::HashMap, time::Duration};
 
 mod resets;
+
+/// Coalesces clustered turn completions (e.g. subagents or back-to-back runs)
+/// into a single usage refresh per provider/account/scope key.
+const TURN_REFRESH_DEBOUNCE: Duration = Duration::from_millis(1500);
+/// Minimum interval between automatic turn-completion refreshes for the same
+/// key so rapid turns never spam OAuth endpoints or CLI subprocesses.
+const TURN_REFRESH_COOLDOWN: Duration = Duration::from_secs(30);
+/// Minimum age of the last usage attempt before window focus regain triggers an
+/// automatic refresh (prevents rapid Alt-Tabbing from spamming).
+const FOCUS_REFRESH_COOLDOWN: Duration = Duration::from_secs(300);
+
+#[derive(Default)]
+struct TurnRefreshQueue {
+    next_id: u64,
+    pending: HashMap<Key, (u64, gpui::Task<()>)>,
+}
+impl gpui::Global for TurnRefreshQueue {}
+
+fn supports_auto_refresh(kind: Kind, model: Option<&str>) -> bool {
+    match kind {
+        Kind::Claude | Kind::Codex | Kind::Antigravity | Kind::Devin | Kind::OpenCode => true,
+        Kind::Pi => usage::scope(kind, model).is_some(),
+        _ => false,
+    }
+}
+
+fn supports_focus_refresh(kind: Kind) -> bool {
+    matches!(
+        kind,
+        Kind::Claude | Kind::Codex | Kind::Antigravity | Kind::Devin | Kind::OpenCode | Kind::Pi
+    )
+}
+
+/// Schedules a one-shot debounced usage refresh after an agent turn completes.
+/// Coalesces bursts for the same provider/account/scope key and honors
+/// `TURN_REFRESH_COOLDOWN` with zero idle wakeups or background polling.
+pub(crate) fn schedule_turn_refresh(
+    kind: Kind,
+    profile: monocode_core::accounts::Profile,
+    model: Option<&str>,
+    cx: &mut App,
+) {
+    if !supports_auto_refresh(kind, model) || crate::accounts::get(cx).is_none() {
+        return;
+    }
+    let key = Key::new(kind, profile, model);
+    if !cx.has_global::<TurnRefreshQueue>() {
+        cx.set_global(TurnRefreshQueue::default());
+    }
+    let scheduled_at = cx.background_executor().now();
+    let id = {
+        let queue = cx.global_mut::<TurnRefreshQueue>();
+        queue.next_id = queue.next_id.wrapping_add(1);
+        queue.next_id
+    };
+    let task_key = key.clone();
+    let task = cx.spawn(async move |cx| {
+        cx.background_executor().timer(TURN_REFRESH_DEBOUNCE).await;
+        cx.update(|cx| {
+            if cx.has_global::<TurnRefreshQueue>() {
+                let queue = cx.global_mut::<TurnRefreshQueue>();
+                if queue
+                    .pending
+                    .get(&task_key)
+                    .is_some_and(|(stored, _)| *stored == id)
+                {
+                    queue.pending.remove(&task_key);
+                }
+            }
+            let Some(data) = crate::accounts::get(cx) else {
+                return;
+            };
+            let now = cx.background_executor().now();
+            let should_refresh = {
+                let cached = data.read(cx).cached(&task_key);
+                match cached {
+                    None => true,
+                    Some(state) => {
+                        !state.fetching
+                            && !state.error.as_ref().is_some_and(|err| err.unavailable)
+                            && state.attempted.is_none_or(|at| {
+                                at < scheduled_at
+                                    && now.saturating_duration_since(at) >= TURN_REFRESH_COOLDOWN
+                            })
+                    }
+                }
+            };
+            if should_refresh {
+                data.update(cx, |data, cx| data.refresh(task_key, true, cx));
+            }
+        });
+    });
+    cx.global_mut::<TurnRefreshQueue>()
+        .pending
+        .insert(key, (id, task));
+}
+
+fn cancel_turn_refresh(key: &Key, cx: &mut App) {
+    if cx.has_global::<TurnRefreshQueue>() {
+        cx.global_mut::<TurnRefreshQueue>().pending.remove(key);
+    }
+}
 
 actions!(usage_footer, [DismissUsage, ToggleUsage, RefreshUsage]);
 pub(crate) fn bind(cx: &mut App) {
@@ -217,9 +320,36 @@ impl UsageFooter {
             .on_action(cx.listener(|this, _: &RefreshUsage, _, cx| this.refresh(true, cx)))
     }
     fn refresh(&mut self, force: bool, cx: &mut Context<Self>) {
+        if force {
+            cancel_turn_refresh(&self.key, cx);
+        }
         if let Some(data) = crate::accounts::get(cx) {
             let key = self.key.clone();
             data.update(cx, |data, cx| data.refresh(key, force, cx));
+        }
+    }
+    /// Refreshes stale usage when the app window regains focus, gated by
+    /// `FOCUS_REFRESH_COOLDOWN` so rapid focus changes never spam providers.
+    pub(crate) fn refresh_on_focus(&mut self, cx: &mut Context<Self>) {
+        if !supports_focus_refresh(self.kind) || self.account_removed(cx) {
+            return;
+        }
+        let Some(data) = crate::accounts::get(cx) else {
+            return;
+        };
+        let now = cx.background_executor().now();
+        let due = match data.read(cx).cached(&self.key) {
+            None => true,
+            Some(state) => {
+                !state.fetching
+                    && !state.error.as_ref().is_some_and(|err| err.unavailable)
+                    && state.attempted.is_none_or(|at| {
+                        now.saturating_duration_since(at) >= FOCUS_REFRESH_COOLDOWN
+                    })
+            }
+        };
+        if due {
+            self.refresh(true, cx);
         }
     }
     #[cfg(test)]
@@ -1479,5 +1609,195 @@ mod tests {
             data.set_usage_entry(claude.clone(), Snapshot::default(), cx)
         });
         check(cx, false, false);
+    }
+
+    #[gpui::test]
+    fn turn_refresh_debounces_coalesces_and_respects_cooldown(cx: &mut gpui::TestAppContext) {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let store = crate::store::Database::new(
+            monocode_core::store::Store::open(Path::new(":memory:")).unwrap(),
+        );
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        cx.update(|cx| {
+            crate::accounts::install(store, cx);
+            let data = crate::accounts::get(cx).unwrap();
+            data.update(cx, |data, _| {
+                data.set_usage_fetcher(Arc::new(move |_, _, _| {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    Ok(Snapshot {
+                        updated_at: monocode_core::time::now_ms() as i64,
+                        ..Default::default()
+                    })
+                }));
+            });
+        });
+
+        // Unsupported provider triggers nothing.
+        cx.update(|cx| schedule_turn_refresh(Kind::Cursor, Default::default(), None, cx));
+        cx.executor().advance_clock(Duration::from_secs(5));
+        cx.run_until_parked();
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // Rapid turn completions for the same provider coalesce into one fetch.
+        for _ in 0..4 {
+            cx.update(|cx| schedule_turn_refresh(Kind::Claude, Default::default(), None, cx));
+            cx.executor().advance_clock(Duration::from_millis(400));
+            cx.run_until_parked();
+        }
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "debounce must hold until the burst settles"
+        );
+        cx.executor().advance_clock(TURN_REFRESH_DEBOUNCE);
+        cx.run_until_parked();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Another turn completion inside the cooldown window is skipped.
+        cx.executor().advance_clock(Duration::from_secs(5));
+        cx.update(|cx| schedule_turn_refresh(Kind::Claude, Default::default(), None, cx));
+        cx.executor().advance_clock(Duration::from_secs(3));
+        cx.run_until_parked();
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "turn completions inside cooldown must not spam usage fetches"
+        );
+
+        // Once the cooldown elapses, the next turn completion refreshes again.
+        cx.executor().advance_clock(TURN_REFRESH_COOLDOWN);
+        cx.update(|cx| schedule_turn_refresh(Kind::Claude, Default::default(), None, cx));
+        cx.executor().advance_clock(TURN_REFRESH_DEBOUNCE);
+        cx.run_until_parked();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // Antigravity quota-scoped turns also auto-refresh after debounce.
+        cx.update(|cx| {
+            schedule_turn_refresh(
+                Kind::Antigravity,
+                Default::default(),
+                Some("claude-opus-5-5-high"),
+                cx,
+            )
+        });
+        cx.executor().advance_clock(TURN_REFRESH_DEBOUNCE);
+        cx.run_until_parked();
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        // A manual refresh during the debounce window cancels the pending auto-refresh.
+        cx.executor().advance_clock(TURN_REFRESH_COOLDOWN);
+        cx.update(|cx| schedule_turn_refresh(Kind::Claude, Default::default(), None, cx));
+        cx.executor().advance_clock(Duration::from_millis(500));
+        cx.update(|cx| {
+            let key = Key::new(Kind::Claude, Default::default(), None);
+            cancel_turn_refresh(&key, cx);
+            crate::accounts::get(cx)
+                .unwrap()
+                .update(cx, |data, cx| data.refresh(key, true, cx));
+        });
+        cx.executor().advance_clock(Duration::from_secs(5));
+        cx.run_until_parked();
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            4,
+            "manual refresh must cancel any queued turn refresh instead of double-fetching"
+        );
+        cx.update(|cx| {
+            assert!(
+                cx.global::<TurnRefreshQueue>().pending.is_empty(),
+                "turn refresh queue must leave zero pending timers when idle"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn focus_refresh_respects_cooldown_and_has_zero_idle_wakeups(cx: &mut gpui::TestAppContext) {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let store = crate::store::Database::new(
+            monocode_core::store::Store::open(Path::new(":memory:")).unwrap(),
+        );
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        cx.update(|cx| {
+            bind(cx);
+            crate::accounts::install(store, cx);
+            let data = crate::accounts::get(cx).unwrap();
+            data.update(cx, |data, _| {
+                data.set_usage_fetcher(Arc::new(move |_, _, _| {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    Ok(Snapshot {
+                        updated_at: monocode_core::time::now_ms() as i64,
+                        ..Default::default()
+                    })
+                }));
+            });
+        });
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|cx| UsageFooter::new(Kind::Claude, cx))
+            })
+            .unwrap()
+        });
+        cx.run_until_parked();
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "initial mount fetch");
+
+        // Rapid Alt-Tabbing within cooldown triggers zero extra fetches.
+        for _ in 0..5 {
+            cx.executor().advance_clock(Duration::from_secs(10));
+            window
+                .update(cx, |footer, _, cx| footer.refresh_on_focus(cx))
+                .unwrap();
+            cx.run_until_parked();
+        }
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "rapid focus changes inside 5m cooldown must not refetch"
+        );
+
+        // Idle time without focus or turn events causes ZERO idle wakeups or refreshes
+        // (past the 5m focus cooldown, well under AccountData's 15m REFRESH_INTERVAL).
+        cx.executor().advance_clock(Duration::from_secs(600));
+        cx.run_until_parked();
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "idle app without focus/turn events must have zero auto-refresh wakeups"
+        );
+        cx.update(|cx| {
+            assert!(
+                !cx.has_global::<TurnRefreshQueue>()
+                    || cx.global::<TurnRefreshQueue>().pending.is_empty(),
+                "no lingering background refresh tasks when idle"
+            );
+        });
+
+        // Regaining focus after >= FOCUS_REFRESH_COOLDOWN triggers exactly one refresh.
+        window
+            .update(cx, |footer, _, cx| footer.refresh_on_focus(cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "stale snapshot refreshes once on focus regain"
+        );
+
+        // Immediate second focus event is gated by the refreshed cooldown.
+        cx.executor().advance_clock(Duration::from_secs(1));
+        window
+            .update(cx, |footer, _, cx| footer.refresh_on_focus(cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 }

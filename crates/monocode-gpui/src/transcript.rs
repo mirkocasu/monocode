@@ -194,6 +194,7 @@ enum Copied {
 enum Body {
     RemotePlan(Arc<crate::conversation::remote_plans::Plan>),
     SavedDraft,
+    LiveStatus(SharedString),
     Markdown(Arc<MarkdownRow>),
     /// A dithered break between text replies in one Mono turn.
     MonoDivider,
@@ -895,6 +896,8 @@ pub(crate) struct TranscriptView {
     hover_rows: HashMap<RowKey, usize>,
     follow: Follow,
     saved_draft: Option<monocode_core::follow_up::Message>,
+    /// Transient status line shown while a turn is retrying or waiting.
+    live_status: Option<SharedString>,
     /// A clock for the tool and task shimmers.
     started_at: Instant,
     /// One clock per frame for row motion. The list measures rows and the
@@ -2851,6 +2854,7 @@ impl TranscriptView {
             hover_rows: HashMap::new(),
             follow: Follow::default(),
             saved_draft: None,
+            live_status: None,
             started_at: Instant::now(),
             frame_now: Instant::now(),
             measurements: Default::default(),
@@ -2987,6 +2991,88 @@ impl TranscriptView {
     pub(crate) fn streaming(&mut self, streaming: bool, cx: &mut Context<Self>) {
         self.set_streaming(streaming, cx);
     }
+    /// Shows or clears a transient status row (such as API retry backoff)
+    /// inside the active turn.
+    pub(crate) fn set_live_status(&mut self, status: Option<SharedString>, cx: &mut Context<Self>) {
+        let next = status.filter(|text| self.streaming && !text.trim().is_empty());
+        if self.live_status == next {
+            return;
+        }
+        self.live_status = next;
+        let from = turn_key(&self.source);
+        self.rebuild(from, cx);
+        cx.notify();
+    }
+    fn push_live_status(&mut self) {
+        if !self.streaming {
+            return;
+        }
+        let Some(text) = self.live_status.clone() else {
+            return;
+        };
+        if self
+            .rows
+            .iter()
+            .any(|row| matches!(row.body, Body::LiveStatus(_)))
+        {
+            return;
+        }
+        let index = self
+            .rows
+            .iter()
+            .rposition(|row| {
+                matches!(
+                    row.body,
+                    Body::Actions {
+                        complete: false,
+                        ..
+                    }
+                )
+            })
+            .unwrap_or(self.rows.len());
+        self.rows.insert(
+            index,
+            UiRow::new(RowKey::LIVE_STATUS, Body::LiveStatus(text), None),
+        );
+    }
+    fn live_status_row(&self, text: SharedString, cx: &Context<Self>) -> gpui::AnyElement {
+        div()
+            .id("transcript-live-status")
+            .debug_selector(|| "transcript-live-status".into())
+            .role(Role::Status)
+            .aria_label(text.clone())
+            .w_full()
+            .flex()
+            .justify_center()
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(COLUMN))
+                    .px(px(32.))
+                    .py(px(4.))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .text_size(px(12.5))
+                    .line_height(px(18.))
+                    .text_color(content(0.55))
+                    .child(if cx.reduce_motion() {
+                        icon("refresh", 12.)
+                            .text_color(content(0.45))
+                            .into_any_element()
+                    } else {
+                        crate::ui::live::turning(
+                            "refresh",
+                            12.,
+                            crate::pulse::Rate::Half,
+                            content(0.45),
+                        )
+                        .into_any_element()
+                    })
+                    .child(div().min_w_0().flex_1().truncate().child(text)),
+            )
+            .into_any_element()
+    }
     /// Whether the change rebuilt the current turn's rows.
     fn set_streaming(&mut self, streaming: bool, cx: &mut Context<Self>) -> bool {
         if self.streaming == streaming {
@@ -3009,6 +3095,7 @@ impl TranscriptView {
             None
         };
         self.streaming = streaming;
+        self.live_status = None;
         if streaming {
             self.active_provider_turn_id = None;
             self.live_start = self.source.len();
@@ -4199,6 +4286,7 @@ impl TranscriptView {
             }
             mono_divider::insert(&mut self.rows, &self.messages, display_start);
         }
+        self.push_live_status();
         self.push_saved_draft();
         let mut pinned_answers = HashMap::new();
         if !activity.pinned.is_empty() {
@@ -4543,6 +4631,7 @@ impl TranscriptView {
                     | Body::Pending(_)
                     | Body::Launch(_)
                     | Body::SavedDraft
+                    | Body::LiveStatus(_)
             ) {
                 return false;
             }
@@ -4896,6 +4985,7 @@ impl TranscriptView {
         }
         match self.rows[ix].body {
             Body::SavedDraft => return self.saved_draft_row(cx),
+            Body::LiveStatus(ref text) => return self.live_status_row(text.clone(), cx),
             Body::Pending(i) => return self.pending_row(i, cx),
             Body::Launch(id) => return self.launch_row(ix, id, cx),
             _ => {}
@@ -5181,7 +5271,9 @@ impl TranscriptView {
                 }
             }
             Body::MonoDivider => mono_divider::render(),
-            Body::Pending(_) | Body::Launch(_) | Body::SavedDraft => div().into_any_element(),
+            Body::Pending(_) | Body::Launch(_) | Body::SavedDraft | Body::LiveStatus(_) => {
+                div().into_any_element()
+            }
             Body::Actions { turn, complete } => {
                 // Tighten only a visible Mono reply followed by a user bubble;
                 // stacked user messages keep their existing spacing.

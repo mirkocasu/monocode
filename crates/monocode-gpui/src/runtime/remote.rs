@@ -417,6 +417,7 @@ pub(crate) fn question(snapshot: &Value) -> Option<Question> {
                     id: option["id"].as_str().unwrap_or("").into(),
                     label: option["label"].as_str().unwrap_or("").into(),
                     description: option["description"].as_str().unwrap_or("").into(),
+                    preview: QuestionOption::normalize_preview(option["preview"].as_str()),
                 })
                 .collect(),
         })

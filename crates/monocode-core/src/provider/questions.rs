@@ -121,6 +121,7 @@ impl Protocol {
                             .or_else(|| option["detail"].as_str())
                             .unwrap_or("")
                             .into(),
+                        preview: QuestionOption::normalize_preview(option["preview"].as_str()),
                     })
                 })
                 .collect();
@@ -288,10 +289,27 @@ pub(super) fn respond(
         QuestionReply::CodexAsync => return Ok(()),
         QuestionReply::Claude => {
             let mut input = request["input"].clone();
-            input["answers"] = pairs
-                .map(|(q, a)| (q.prompt.clone(), json!(a.join(", "))))
-                .collect::<serde_json::Map<_, _>>()
-                .into();
+            let mut answer_map = serde_json::Map::new();
+            let mut annotations = serde_json::Map::new();
+            for (q, a) in pairs {
+                answer_map.insert(q.prompt.clone(), json!(a.join(", ")));
+                // Claude Code echoes the chosen single-select option's preview
+                // back to the model as an annotation.
+                if answered && !q.multiple {
+                    if let Some(preview) = a.first().and_then(|chosen| {
+                        q.options
+                            .iter()
+                            .find(|o| o.label == *chosen || o.id == *chosen)
+                            .and_then(|o| o.preview.as_deref())
+                    }) {
+                        annotations.insert(q.prompt.clone(), json!({ "preview": preview }));
+                    }
+                }
+            }
+            input["answers"] = Value::Object(answer_map);
+            if !annotations.is_empty() {
+                input["annotations"] = Value::Object(annotations);
+            }
             return write_json(
                 stdin,
                 json!({"type":"control_response","response":{"subtype":"success","request_id":wire,"response":if answered {json!({"behavior":"allow","updatedInput":input})} else {json!({"behavior":"deny","message":"User skipped the question"})}}}),
@@ -398,6 +416,79 @@ mod tests {
             response["response"]["response"]["updatedInput"]["questions"][0]["question"],
             "Name?"
         );
+    }
+    #[test]
+    fn claude_questions_preserve_option_previews_and_echo_annotation() {
+        let mut p = protocol(Kind::Claude);
+        let events = p
+            .frame(
+                json!({
+                    "type": "control_request",
+                    "request_id": "r-preview",
+                    "request": {
+                        "subtype": "can_use_tool",
+                        "tool_name": "AskUserQuestion",
+                        "input": {
+                            "questions": [{
+                                "question": "Which layout?",
+                                "options": [
+                                    {"label": "Grid", "preview": "\n  [ ][ ]\n  [ ][ ]\n"},
+                                    {"label": "List", "preview": "[    ]"},
+                                    {"label": "None", "preview": "   \n  "}
+                                ]
+                            }]
+                        }
+                    }
+                }),
+                &mut Vec::new(),
+            )
+            .unwrap();
+        let Event::Question(question) = &events[0] else {
+            panic!("expected question event");
+        };
+        assert_eq!(
+            question.items[0].options[0].preview.as_deref(),
+            Some("  [ ][ ]\n  [ ][ ]")
+        );
+        assert_eq!(
+            question.items[0].options[1].preview.as_deref(),
+            Some("[    ]")
+        );
+        assert_eq!(question.items[0].options[2].preview, None);
+
+        let response = answer(&mut p, &events[0], vec![vec!["List".into()]]);
+        let updated = &response["response"]["response"]["updatedInput"];
+        assert_eq!(updated["answers"]["Which layout?"], "List");
+        assert_eq!(updated["annotations"]["Which layout?"]["preview"], "[    ]");
+
+        // Multi-select questions and options without previews omit annotations.
+        let mut p2 = protocol(Kind::Claude);
+        let events2 = p2
+            .frame(
+                json!({
+                    "type": "control_request",
+                    "request_id": "r-multi",
+                    "request": {
+                        "subtype": "can_use_tool",
+                        "tool_name": "AskUserQuestion",
+                        "input": {
+                            "questions": [{
+                                "question": "Pick any",
+                                "multiSelect": true,
+                                "options": [
+                                    {"label": "Grid", "preview": "[ ][ ]"}
+                                ]
+                            }]
+                        }
+                    }
+                }),
+                &mut Vec::new(),
+            )
+            .unwrap();
+        let response2 = answer(&mut p2, &events2[0], vec![vec!["Grid".into()]]);
+        assert!(response2["response"]["response"]["updatedInput"]
+            .get("annotations")
+            .is_none());
     }
     #[test]
     fn omp_extension_questions_and_skips_resolve_the_provider_request() {
