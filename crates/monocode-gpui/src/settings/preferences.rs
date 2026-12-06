@@ -406,9 +406,11 @@ mod tests {
         assert!(legacy.phone_alerts_when_away);
         assert_eq!(legacy.phone_away_minutes, 3);
 
-        let mut custom = Preferences::default();
-        custom.phone_alerts_when_away = false;
-        custom.phone_away_minutes = 10;
+        let custom = Preferences {
+            phone_alerts_when_away: false,
+            phone_away_minutes: 10,
+            ..Default::default()
+        };
         let json = serde_json::to_string(&custom).unwrap();
         let restored: Preferences = serde_json::from_str(&json).unwrap();
         assert_eq!(restored, custom);
