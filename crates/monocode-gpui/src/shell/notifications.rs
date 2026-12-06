@@ -400,7 +400,7 @@ impl Shell {
         let github_job = schedule::every(
             cx,
             Duration::from_secs(60),
-            Rule::Visible,
+            Rule::Always,
             |this: &mut Self, _, cx| {
                 this.poll_linked_activity(cx);
                 let active = this.has_linked_sessions(cx);
@@ -1870,6 +1870,72 @@ mod tests {
                     shell.notification_state.probe.linked_polls, 1,
                     "active linked polling must not re-wake on every SessionChanged"
                 );
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn linked_activity_keeps_polling_while_window_is_hidden(cx: &mut TestAppContext) {
+        let (window, a, _) = crate::shell::tests::window(cx);
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+
+        let item = monocode_core::session_groups::WorkItem {
+            kind: "pr".into(),
+            repo: "org/repo".into(),
+            number: 11,
+            url: "https://github.com/org/repo/pull/11".into(),
+        };
+        window
+            .update(visual, |shell, _, cx| {
+                shell.notification_state.linked_seen_ready = true;
+                shell
+                    .notification_state
+                    .github
+                    .update(cx, |feed, _| feed.pause_fetch_for_test());
+                if let Some(summary) = shell.sessions.summary_mut(a) {
+                    summary.work_item = Some(item.clone());
+                }
+                let chat = shell.sessions[&a].clone();
+                chat.update(cx, |chat, cx| {
+                    chat.set_work_item(Some(item));
+                    cx.emit(crate::conversation::SessionChanged::Summary);
+                });
+            })
+            .unwrap();
+        visual.run_until_parked();
+
+        visual.simulate_visibility_change(gpui::WindowVisibility::Hidden);
+        visual.run_until_parked();
+        window
+            .update(visual, |shell, _, _| {
+                shell.notification_state.probe.linked_polls = 0;
+            })
+            .unwrap();
+
+        cx.executor().advance_clock(Duration::from_secs(65));
+        visual.run_until_parked();
+        window
+            .update(visual, |shell, _, cx| {
+                assert_eq!(
+                    shell.notification_state.probe.linked_polls, 1,
+                    "linked GitHub activity must keep polling while the window is hidden"
+                );
+                if let Some(summary) = shell.sessions.summary_mut(a) {
+                    summary.work_item = None;
+                }
+                let chat = shell.sessions[&a].clone();
+                chat.update(cx, |chat, _| chat.set_work_item(None));
+            })
+            .unwrap();
+
+        // Once no session has a linked work item, the hidden job returns to idle.
+        cx.executor().advance_clock(Duration::from_secs(65));
+        visual.run_until_parked();
+        window
+            .update(visual, |shell, _, _| {
+                assert_eq!(shell.notification_state.probe.linked_polls, 1);
+                assert!(!shell.notification_state.linked_poll_active);
             })
             .unwrap();
     }
