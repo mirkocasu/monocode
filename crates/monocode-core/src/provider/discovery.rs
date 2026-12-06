@@ -32,12 +32,16 @@ pub(super) fn matches(kind: Kind, path: &Path) -> bool {
             return valid;
         }
     }
+    if static_matches(kind, path) {
+        cache.lock().unwrap().insert(key, (modified, true));
+        return true;
+    }
     use crate::util::run::{Keep, Run};
     let text = Run::gui(path)
         .arg("--help")
         .stdout(Keep::Head(64 * 1024))
         .stderr(Keep::Nothing)
-        .deadline(Duration::from_secs(3))
+        .deadline(Duration::from_secs(8))
         .supervised()
         .run_blocking()
         .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
@@ -48,6 +52,51 @@ pub(super) fn matches(kind: Kind, path: &Path) -> bool {
         cache.lock().unwrap().insert(key, (modified, valid));
     }
     valid
+}
+/// Identify npm-installed Pi / omp binaries from their enclosing `package.json`
+/// or static script markers without spawning `--help`, which can time out under
+/// disk/CPU load on macOS.
+fn static_matches(kind: Kind, path: &Path) -> bool {
+    let packages: &[&str] = match kind {
+        Kind::Pi => &[
+            "@earendil-works/pi-coding-agent",
+            "@mariozechner/pi-coding-agent",
+        ],
+        Kind::Omp => &["@oh-my-pi/pi-coding-agent", "@oh-my-pi/cli"],
+        _ => return false,
+    };
+    if let Ok(file) = std::fs::File::open(path) {
+        let mut head = Vec::new();
+        if file.take(64 * 1024).read_to_end(&mut head).is_ok() {
+            let text = String::from_utf8_lossy(&head).to_lowercase();
+            if packages.iter().any(|pkg| text.contains(pkg)) {
+                return true;
+            }
+        }
+    }
+    let Ok(real) = std::fs::canonicalize(path) else {
+        return false;
+    };
+    let mut dir = real.parent();
+    for _ in 0..6 {
+        let Some(current) = dir else {
+            break;
+        };
+        let manifest = current.join("package.json");
+        if let Ok(text) = std::fs::read_to_string(&manifest) {
+            if let Ok(pkg) = serde_json::from_str::<Value>(&text) {
+                if pkg["name"]
+                    .as_str()
+                    .is_some_and(|name| packages.iter().any(|pkg| name.eq_ignore_ascii_case(pkg)))
+                {
+                    return true;
+                }
+                return false;
+            }
+        }
+        dir = current.parent();
+    }
+    false
 }
 fn help_matches(kind: Kind, text: &str) -> bool {
     match kind {
@@ -99,5 +148,39 @@ mod tests {
         ));
         assert!(help_matches(Kind::Pi, "pi --mode rpc"));
         assert!(help_matches(Kind::Grok, "grok build: x.ai agent stdio"));
+    }
+    #[cfg(unix)]
+    #[test]
+    fn pi_and_omp_npm_symlinks_verify_from_package_json_without_spawning_help() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        for (kind, pkg_name, bin_name) in [
+            (Kind::Pi, "@earendil-works/pi-coding-agent", "pi"),
+            (Kind::Omp, "@oh-my-pi/pi-coding-agent", "omp"),
+        ] {
+            let pkg_root = dir.path().join(bin_name).join("pkg");
+            let bin_dir = pkg_root.join("dist/bin");
+            std::fs::create_dir_all(&bin_dir).unwrap();
+            std::fs::write(
+                pkg_root.join("package.json"),
+                format!(r#"{{"name":"{pkg_name}"}}"#),
+            )
+            .unwrap();
+            let entry = bin_dir.join("cli.js");
+            let marker = dir.path().join(format!("{bin_name}.spawned"));
+            std::fs::write(
+                &entry,
+                format!("#!/bin/sh\necho spawned > {}\nexit 1\n", marker.display()),
+            )
+            .unwrap();
+            std::fs::set_permissions(&entry, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let link = dir.path().join(format!("link-{bin_name}"));
+            symlink(&entry, &link).unwrap();
+            assert!(matches(kind, &link));
+            assert!(
+                !marker.exists(),
+                "static package.json verification must not spawn --help"
+            );
+        }
     }
 }
