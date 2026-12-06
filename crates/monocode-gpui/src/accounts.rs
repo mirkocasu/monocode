@@ -456,6 +456,12 @@ impl AccountData {
     }
 
     #[cfg(test)]
+    pub(crate) fn set_usage_fetching(&mut self, key: Key, fetching: bool, cx: &mut Context<Self>) {
+        self.usage.entry(key).or_default().fetching = fetching;
+        cx.notify();
+    }
+
+    #[cfg(test)]
     pub(crate) fn add_test_account(&mut self, kind: Kind, label: &str) -> Account {
         let account = self.book.add(kind, label).unwrap();
         self.rebuild_lists();

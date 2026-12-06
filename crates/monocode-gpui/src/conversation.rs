@@ -340,6 +340,11 @@ impl Conversation {
     pub(crate) fn is_busy(&self) -> bool {
         self.turn.busy()
     }
+    /// Distinguish a provider default from settings that have yet to load.
+    pub(crate) fn model_for_app_list(&self) -> Option<Option<&str>> {
+        let model = self.settings.model.as_deref();
+        (self.turn.loaded() || self.settings.revision != 0 || model.is_some()).then_some(model)
+    }
     pub(crate) fn app_read_only(&self) -> bool {
         self.turn.app_read_only()
     }
@@ -1036,10 +1041,10 @@ impl Conversation {
     ) -> Launched {
         if self.turn.stopping() && launch.is_queueable() {
             let mode = launch.mode.unwrap_or_else(|| self.turn_mode());
-            let composer = self.composer.take_attachment_paths();
+            let (composer, composer_error) = self.composer.stash_attachments();
             self.composer.attachments_mut().paths = launch.request.attachments;
             self.enqueue_follow_up(prompt, mode, cx);
-            self.composer.attachments_mut().paths = composer;
+            self.composer.restore_attachments(composer, composer_error);
             self.continue_with_last_follow_up();
             return Launched::Deferred;
         }
@@ -1699,8 +1704,9 @@ impl Conversation {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos() as u64;
-        let mut settings = self.settings.clone();
-        settings.model = self.composer.model_cloned();
+        // App tools can clone the live settings before the save reaches disk.
+        self.settings.model = self.composer.model_cloned();
+        let settings = self.settings.clone();
         let id = self.summary.id;
         let provider = self.summary.provider.clone();
         let remote = self.is_remote();
@@ -2169,11 +2175,11 @@ impl Conversation {
             }
         });
         events.push(
-            cx.subscribe_in(&menu, window, |this, menu, event: &MenuEvent, _, cx| {
+            cx.subscribe_in(&menu, window, |this, menu, event: &MenuEvent, w, cx| {
                 if let MenuEvent::Picked(id, _) = event {
                     let toggle = menu.read(cx).toggle_state(id);
                     if id.as_ref() == "upload" {
-                        this.choose_attachments(cx);
+                        this.choose_attachments(w, cx);
                     } else {
                         this.menu_choice(id, cx);
                     }
@@ -4461,6 +4467,49 @@ mod menu_tests {
             .update(cx, |c, _, _| assert!(!c.composer.menu_open()))
             .unwrap();
         assert!(input_focused(window, cx));
+    }
+
+    #[gpui::test]
+    fn the_attach_picker_hands_focus_back_to_the_composer(cx: &mut TestAppContext) {
+        let window = conversation(cx);
+        let file = std::env::temp_dir().join(format!(
+            "monocode-attach-focus-{}.txt",
+            monocode_core::util::ids::new_id()
+        ));
+        std::fs::write(&file, "notes").unwrap();
+        for pick in [Some(vec![file.clone()]), None] {
+            window
+                .update(cx, |c, w, cx| {
+                    w.blur(cx);
+                    c.choose_attachments(w, cx);
+                })
+                .unwrap();
+            cx.run_until_parked();
+            assert!(!input_focused(window, cx));
+            let pick = pick.clone();
+            cx.simulate_path_prompt_response(move |_| pick);
+            cx.run_until_parked();
+            // Attaching and cancelling both return to the draft.
+            assert!(input_focused(window, cx));
+        }
+        window
+            .update(cx, |c, _, _| {
+                assert_eq!(c.composer.attachments().paths, vec![file.clone()])
+            })
+            .unwrap();
+        std::fs::remove_file(file).ok();
+        // Focus moved elsewhere while the panel was open (say, to another
+        // session) stays where the user put it.
+        let other = window.update(cx, |_, _, cx| cx.focus_handle()).unwrap();
+        window
+            .update(cx, |c, w, cx| c.choose_attachments(w, cx))
+            .unwrap();
+        cx.run_until_parked();
+        window.update(cx, |_, w, cx| w.focus(&other, cx)).unwrap();
+        cx.simulate_path_prompt_response(|_| None);
+        cx.run_until_parked();
+        assert!(!input_focused(window, cx));
+        assert!(window.update(cx, |_, w, _| other.is_focused(w)).unwrap());
     }
 
     #[gpui::test]

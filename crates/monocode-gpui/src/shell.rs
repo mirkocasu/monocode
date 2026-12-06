@@ -1155,6 +1155,9 @@ impl Shell {
                             });
                         }
                         this.refresh_session_mark(id, cx);
+                        // Archiving hides the session without a render here, and
+                        // the badge would keep counting it until the next event.
+                        this.reconcile_dock_badge(cx);
                         if archived {
                             this.finish_linked_cleanup(id, true, cx);
                         } else if this
@@ -1430,6 +1433,7 @@ impl Shell {
         let full = self.right_panel_width();
         let to = if open { full } else { 0. };
         self.workspace.right_panel_open = open;
+        self.reconcile_dock_badge(cx);
         if !open && let Some(monos) = &self.monos {
             monos.update(cx, |monos, cx| monos.pause_changes(cx));
         }
@@ -1949,6 +1953,7 @@ impl Shell {
         self.update_chat_visibility(cx);
         self.update_usage_provider(cx);
         self.sync_right_panel(cx);
+        self.reconcile_dock_badge(cx);
         self.invalidate_chrome(cx);
         self.save(cx);
     }
@@ -2060,6 +2065,16 @@ impl Shell {
         }
         self.sessions
             .view(self.workspace.session_for_pane(active))
+            .cloned()
+    }
+    /// The composer the model and effort shortcuts act on: the open Mono's
+    /// chat, otherwise the active session.
+    pub(crate) fn shortcut_conversation(&self, cx: &App) -> Option<Entity<Conversation>> {
+        if self.mono_active(cx) {
+            return self.monos.as_ref()?.read(cx).workspace_chat(cx);
+        }
+        self.active_session()
+            .and_then(|id| self.sessions.view(id))
             .cloned()
     }
     fn update_usage_provider(&self, cx: &mut Context<Self>) {
@@ -4148,11 +4163,7 @@ impl Shell {
                 cx.listener(|this, _: &MoveProjectForward, _, cx| this.move_current_project(1, cx)),
             )
             .on_action(cx.listener(|this, _: &SwitchModel, window, cx| {
-                if let Some(view) = this
-                    .active_session()
-                    .and_then(|id| this.sessions.view(id))
-                    .cloned()
-                {
+                if let Some(view) = this.shortcut_conversation(cx) {
                     view.update(cx, |v, cx| v.toggle_recent_models(window, cx));
                 }
             }))

@@ -380,11 +380,26 @@ impl gpui::Render for Floating {
             .bg(shell_fill())
             .text_color(content(1.))
             .font_family(crate::fonts::UI)
+            .key_context("MonoFloating")
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
                 if event.keystroke.key == "escape" {
                     this.stop(cx);
                 }
             }))
+            .on_action(cx.listener(
+                |this, _: &crate::commands::actions::SwitchModel, window, cx| {
+                    if let Some(chat) = this
+                        .owner
+                        .read(cx)
+                        .roster
+                        .chats
+                        .get(&this.selected)
+                        .cloned()
+                    {
+                        chat.update(cx, |chat, cx| chat.toggle_recent_models(window, cx));
+                    }
+                },
+            ))
             .child(
                 // The card's spread shadow: it shades the rail and the gaps
                 // around the chat, never the chat itself.
@@ -548,6 +563,18 @@ impl Monos {
                     })),
             )
             .into_any_element()
+    }
+    /// The open Mono's chat as the workspace window draws it: none while a
+    /// floating panel owns it.
+    pub(crate) fn workspace_chat(
+        &self,
+        cx: &App,
+    ) -> Option<Entity<crate::conversation::Conversation>> {
+        let id = self.roster.active.as_deref()?;
+        if self.floating_shows(id, cx) {
+            return None;
+        }
+        self.roster.chats.get(id).cloned()
     }
     /// Hide every panel showing this Mono, so the workspace can draw it.
     pub(super) fn hide_floating(&mut self, id: &str, cx: &mut Context<Self>) {

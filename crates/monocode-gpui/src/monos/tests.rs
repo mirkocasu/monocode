@@ -2259,6 +2259,70 @@ fn floating_chat_opens_after_releasing_the_manager_and_shares_the_runtime(cx: &m
     cx.update(|cx| assert!(!s.manager.read(cx).floating_shows(&s.id, cx)));
 }
 
+fn switch_model_keys() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "cmd-."
+    } else {
+        "ctrl-."
+    }
+}
+
+#[gpui::test]
+fn switch_model_opens_the_recent_models_in_the_monos_composer(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    cx.update(crate::shell::bind_keys);
+    let visual = &mut gpui::VisualTestContext::from_window(s.window.into(), cx);
+    visual.run_until_parked();
+    let chat = s.manager.read_with(visual, |m, _| m.chat().unwrap());
+    s.window
+        .update(visual, |_, window, cx| {
+            window.focus(&chat.read(cx).input().focus_handle(cx), cx)
+        })
+        .unwrap();
+    visual.run_until_parked();
+    visual.simulate_keystrokes(switch_model_keys());
+    visual.run_until_parked();
+    assert!(
+        chat.read_with(visual, |chat, _| chat.mono_menus_open().1),
+        "Cmd+. opens the recent models over the Mono's composer"
+    );
+    visual.simulate_keystrokes(switch_model_keys());
+    visual.run_until_parked();
+    assert!(!chat.read_with(visual, |chat, _| chat.mono_menus_open().1));
+}
+
+#[gpui::test]
+fn switch_model_opens_the_recent_models_in_the_floating_chat(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    cx.update(crate::shell::bind_keys);
+    cx.update(|cx| {
+        s.manager
+            .update(cx, |m, cx| m.open_floating(s.id.clone(), cx))
+    });
+    cx.run_until_parked();
+    let (panel, chat) = cx.update(|cx| {
+        let manager = s.manager.read(cx);
+        (
+            manager.floating.windows[0],
+            manager.roster.chats[&s.id].clone(),
+        )
+    });
+    let visual = &mut gpui::VisualTestContext::from_window(panel, cx);
+    visual.run_until_parked();
+    visual.simulate_keystrokes(switch_model_keys());
+    visual.run_until_parked();
+    assert!(
+        chat.read_with(visual, |chat, _| chat.mono_menus_open().1),
+        "Cmd+. opens the recent models in the floating Mono chat"
+    );
+    // The workspace leaves a chat that a floating panel owns alone.
+    s.window
+        .update(visual, |shell, _, cx| {
+            assert!(shell.shortcut_conversation(cx).is_none())
+        })
+        .unwrap();
+}
+
 #[gpui::test]
 fn a_floating_panel_tells_the_shell_only_when_its_selection_changes(cx: &mut TestAppContext) {
     let s = setup(cx);
@@ -5633,4 +5697,30 @@ fn a_long_failure_keeps_retry_and_discard_on_screen(cx: &mut TestAppContext) {
         );
         assert!(bounds.bottom() <= text.top());
     }
+}
+
+#[gpui::test]
+fn the_sidebar_lists_monos_that_do_not_work_on_the_open_project(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    s.window
+        .update(cx, |shell, _, cx| {
+            assert!(!shell.workspace.layout_mode().is_classic());
+            s.manager.update(cx, |m, cx| {
+                m.surfaces.editor.section = None;
+                m.close(cx);
+                let mono = m.roster.get_mut(&s.id).unwrap();
+                mono.projects = vec!["/somewhere/else".into()];
+                cx.notify();
+            });
+        })
+        .unwrap();
+    let visual = &mut gpui::VisualTestContext::from_window(s.window.into(), cx);
+    visual.run_until_parked();
+    visual.refresh().unwrap();
+    let row: &'static str = Box::leak(format!("mono-rail-{}", s.id).into_boxed_str());
+    assert!(
+        visual.debug_bounds(row).is_some(),
+        "an existing Mono stays listed whichever project is open"
+    );
 }

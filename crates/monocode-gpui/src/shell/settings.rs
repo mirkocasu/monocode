@@ -489,6 +489,24 @@ impl Shell {
         self.set_preferences(next, cx)
     }
 
+    /// Learn which provider CLIs are installed before a model picker opens,
+    /// and again whenever binary paths may have changed.
+    fn probe_installed_providers(&mut self, cx: &mut Context<Self>) {
+        let Some(outside) = crate::outside::get(cx) else {
+            return;
+        };
+        let work = cx
+            .background_executor()
+            .spawn(async move { crate::pickers::missing_providers_with(outside.as_ref()) });
+        cx.spawn(async move |this, cx| {
+            let missing = work.await;
+            let _ = this.update(cx, |_, cx| {
+                crate::pickers::remember_missing_providers(missing, cx);
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn apply_preferences(
         &mut self,
         old: Option<&crate::settings::Preferences>,
@@ -510,6 +528,7 @@ impl Shell {
         let agents_changed = changed(|a, b| {
             a.idle_agents != b.idle_agents || a.claude_entrypoint != b.claude_entrypoint
         });
+        let binaries_changed = changed(|a, b| a.binary_paths != b.binary_paths);
         let monos_changed = changed(|a, b| {
             a.monos != b.monos
                 || a.mono_menu_bar_icon != b.mono_menu_bar_icon
@@ -569,8 +588,13 @@ impl Shell {
             self.update_chat_visibility(cx);
             self.invalidate_chrome(cx);
         }
-        if agents_changed {
+        if agents_changed || binaries_changed {
             crate::services::reconfigure(&self.workspace.preferences);
+        }
+        if binaries_changed {
+            self.probe_installed_providers(cx);
+        }
+        if agents_changed {
             self.keep_visible_idle_agents(cx);
         }
         if monos_changed && let Some(monos) = &self.monos {

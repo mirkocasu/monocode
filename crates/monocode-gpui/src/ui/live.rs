@@ -161,15 +161,26 @@ pub(crate) fn turning(path: &'static str, side: f32, rate: Rate, ink: Hsla) -> L
 }
 
 /// How long a sweep takes to cross a line.
-const SWEEP: f32 = 1.6;
+const SWEEP_PERIOD: Duration = Duration::from_millis(1600);
 
-/// Paints `line` a glyph at a time, lit by a sweep `elapsed` seconds in, or
-/// in `ink` when `elapsed` is none.
+fn sweep_phase(elapsed: Duration) -> f32 {
+    let period = SWEEP_PERIOD.as_nanos();
+    ((elapsed.as_nanos() % period) as f64 / period as f64) as f32
+}
+
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct PaintedSweep(pub f32);
+#[cfg(test)]
+impl gpui::Global for PaintedSweep {}
+
+/// Paints `line` a glyph at a time, lit by a sweep at `phase` in `0..1`, or
+/// in `ink` when `phase` is none.
 fn paint_line(
     line: &LineLayout,
     origin: gpui::Point<Pixels>,
     line_height: Pixels,
-    elapsed: Option<f32>,
+    phase: Option<f32>,
     ink: Hsla,
     window: &mut Window,
 ) {
@@ -182,8 +193,8 @@ fn paint_line(
                 let _ = window.paint_emoji(at, run.font_id, glyph.id, line.font_size);
                 continue;
             }
-            let color = elapsed.map_or(ink, |elapsed| {
-                let center = -0.25 + (elapsed / SWEEP).fract() * 1.5;
+            let color = phase.map_or(ink, |phase| {
+                let center = -0.25 + phase * 1.5;
                 let x = f32::from(glyph.position.x + line.font_size * 0.25) / width;
                 let sweep = (1. - (x - center).abs() / (2. / 7.)).max(0.);
                 content(0.4 + 0.6 * sweep)
@@ -200,14 +211,24 @@ fn paint_line(
 pub(crate) fn shimmer(text: impl Into<SharedString>, started: Instant) -> AnyElement {
     Shimmer {
         text: StyledText::new(text.into()),
-        started,
+        started: Some(started),
+    }
+    .into_any_element()
+}
+
+/// `text` with a light sweeping across it on the shared pulse clock, for
+/// pending indicators that have no turn start time yet.
+pub(crate) fn shimmer_on_clock(text: impl Into<SharedString>) -> AnyElement {
+    Shimmer {
+        text: StyledText::new(text.into()),
+        started: None,
     }
     .into_any_element()
 }
 
 struct Shimmer {
     text: StyledText,
-    started: Instant,
+    started: Option<Instant>,
 }
 impl IntoElement for Shimmer {
     type Element = Self;
@@ -264,8 +285,16 @@ impl Element for Shimmer {
         window.paint_live(
             bounds,
             move |bounds, window, cx| {
-                let elapsed = pulse::request_live(Rate::Half, window, cx)
-                    .then(|| started.elapsed().as_secs_f32());
+                let phase = pulse::request_live(Rate::Half, window, cx).then(|| {
+                    started.map_or_else(
+                        || pulse::phase(SWEEP_PERIOD, cx),
+                        |started| sweep_phase(started.elapsed()),
+                    )
+                });
+                #[cfg(test)]
+                if let Some(phase) = phase {
+                    cx.default_global::<PaintedSweep>().0 = phase;
+                }
                 window.paint_layer(bounds, |window| {
                     window.with_content_mask(Some(ContentMask { bounds }), |window| {
                         for wrapped in &lines {
@@ -273,7 +302,7 @@ impl Element for Shimmer {
                                 &wrapped.unwrapped_layout,
                                 bounds.origin,
                                 line_height,
-                                elapsed,
+                                phase,
                                 ink,
                                 window,
                             );
@@ -368,8 +397,8 @@ impl Element for TickingTitle {
         window.paint_live(
             bounds,
             move |bounds, window, cx| {
-                let elapsed = (sweep && pulse::request_live(Rate::Half, window, cx))
-                    .then(|| started.elapsed().as_secs_f32());
+                let phase = (sweep && pulse::request_live(Rate::Half, window, cx))
+                    .then(|| sweep_phase(started.elapsed()));
                 let text: SharedString = title(started.elapsed()).into();
                 let run = style.to_run(text.len());
                 let (text, runs) = match &affix {
@@ -396,7 +425,7 @@ impl Element for TickingTitle {
                         &line,
                         bounds.origin,
                         line_height,
-                        elapsed,
+                        phase,
                         style.color,
                         window,
                     );
@@ -679,6 +708,17 @@ mod tests {
     }
 
     #[test]
+    fn long_uptime_preserves_subsecond_sweep_steps_and_wraps() {
+        let uptime = Duration::from_secs(100 * 24 * 3600);
+        for millis in [0, 66, 132, 1599, 1600, 1666] {
+            assert_eq!(
+                sweep_phase(uptime + Duration::from_millis(millis)),
+                (millis % 1600) as f32 / 1600.
+            );
+        }
+    }
+
+    #[test]
     fn elapsed_reads_as_a_running_clock() {
         assert_eq!(elapsed(4_200), "4s");
         assert_eq!(elapsed(72_000), "1m 12s");
@@ -701,7 +741,7 @@ mod tests {
                             let text = "GPT-6.1-Sol working for 29s · office AV café 漢字";
                             let shimmer = Shimmer {
                                 text: StyledText::new(text),
-                                started: Instant::now(),
+                                started: Some(Instant::now()),
                             };
                             let layout = shimmer.text.layout().clone();
                             let mut shimmer = shimmer.into_any_element();

@@ -48,6 +48,7 @@ impl Shell {
                 this.window_active = window.is_window_active();
                 this.sync_git_polling(cx);
                 this.refresh_notification_permission(cx);
+                this.reconcile_dock_badge(cx);
                 if !this.window_active {
                     this.close_preview(cx);
                     this.peek_leave(cx);

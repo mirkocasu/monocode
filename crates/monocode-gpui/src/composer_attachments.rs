@@ -17,6 +17,9 @@ pub(crate) struct Attachments {
     pending: Vec<PathBuf>,
     pub reading: bool,
     pub error: Option<String>,
+    /// Bumped whenever attachments are removed or taken so an older in-flight
+    /// validation failure cannot overwrite a cleared warning.
+    generation: u64,
     photos: HashMap<PathBuf, Entity<Photo>>,
 }
 impl Attachments {
@@ -24,10 +27,16 @@ impl Attachments {
         self.paths.is_empty()
     }
     pub(crate) fn take(&mut self) -> Vec<PathBuf> {
+        self.generation = self.generation.wrapping_add(1);
+        self.error = None;
         std::mem::take(&mut self.paths)
     }
     pub(crate) fn remove(&mut self, ix: usize) -> Option<PathBuf> {
-        (ix < self.paths.len()).then(|| self.paths.remove(ix))
+        (ix < self.paths.len()).then(|| {
+            self.generation = self.generation.wrapping_add(1);
+            self.error = None;
+            self.paths.remove(ix)
+        })
     }
     /// Adds `paths` once they and the files already attached pass the
     /// attachment limits.
@@ -49,12 +58,15 @@ impl Attachments {
         let mut all = self.paths.clone();
         all.extend(incoming.iter().cloned());
         self.reading = true;
+        let generation = self.generation;
         let work = cx
             .background_executor()
             .spawn(async move { validate_attachments(&all).map(|_| incoming) });
         cx.spawn(async move |this, cx| {
             let result = work.await;
-            let _ = this.update(cx, |this, cx| field(this).finish(result, field, cx));
+            let _ = this.update(cx, |this, cx| {
+                field(this).finish(result, generation, field, cx)
+            });
         })
         .detach();
         cx.notify();
@@ -97,6 +109,7 @@ impl Attachments {
         cx: &mut Context<V>,
     ) {
         self.reading = true;
+        let generation = self.generation;
         let mut all = self.paths.clone();
         let existing = all.len();
         let work = cx.background_executor().spawn(async move {
@@ -134,7 +147,9 @@ impl Attachments {
         });
         cx.spawn(async move |this, cx| {
             let result = work.await;
-            let _ = this.update(cx, |this, cx| field(this).finish(result, field, cx));
+            let _ = this.update(cx, |this, cx| {
+                field(this).finish(result, generation, field, cx)
+            });
         })
         .detach();
         cx.notify();
@@ -142,6 +157,7 @@ impl Attachments {
     fn finish<V: 'static>(
         &mut self,
         result: Result<Vec<PathBuf>, String>,
+        generation: u64,
         field: Field<V>,
         cx: &mut Context<V>,
     ) {
@@ -156,7 +172,8 @@ impl Attachments {
                 }
                 self.error = None;
             }
-            Err(error) => self.error = Some(error),
+            Err(error) if self.generation == generation => self.error = Some(error),
+            Err(_) => {}
         }
         let pending = std::mem::take(&mut self.pending);
         self.add(pending, field, cx);
@@ -270,5 +287,40 @@ mod tests {
             assert!(c.attachments.error.is_some());
         });
         assert_eq!(std::fs::read_dir(&staging).unwrap().count(), 0);
+    }
+
+    #[gpui::test]
+    fn removing_or_taking_attachments_clears_warning_and_stale_errors(cx: &mut TestAppContext) {
+        let dir = crate::shell::scratch_dir::ScratchDir::new("attachments-clear-error");
+        let kept = dir.join("kept.txt");
+        std::fs::write(&kept, "ok").unwrap();
+        let composer = cx.new(|_| Composer {
+            attachments: Attachments {
+                paths: vec![kept.clone()],
+                error: Some("Attachments must total 20 MB or less.".into()),
+                ..Default::default()
+            },
+        });
+        composer.update(cx, |c, _| {
+            assert_eq!(c.attachments.remove(0), Some(kept.clone()));
+            assert_eq!(c.attachments.error, None);
+            c.attachments.paths.push(kept.clone());
+            c.attachments.error = Some("Attachments must total 20 MB or less.".into());
+            assert_eq!(c.attachments.take(), vec![kept.clone()]);
+            assert_eq!(c.attachments.error, None);
+        });
+        // Removing a chip while an earlier failing validation is in flight
+        // keeps the warning cleared when that stale read finishes.
+        composer.update(cx, |c, cx| {
+            c.attachments.paths.push(kept.clone());
+            c.attachments.add(vec![dir.join("missing.txt")], field, cx);
+            assert!(c.attachments.reading);
+            assert_eq!(c.attachments.remove(0), Some(kept));
+        });
+        cx.run_until_parked();
+        composer.read_with(cx, |c, _| {
+            assert!(!c.attachments.reading);
+            assert_eq!(c.attachments.error, None);
+        });
     }
 }

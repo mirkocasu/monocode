@@ -530,6 +530,14 @@ impl Monos {
             .update(cx, |view, cx| view.set_original_chrome(original, cx));
         cx.notify();
     }
+    /// A floating panel can show a chat while the workspace stays inactive.
+    pub(crate) fn floating_shows_session(&self, id: i64, cx: &App) -> bool {
+        self.roster.data.monos.iter().any(|mono| {
+            self.open_chat(&mono.id)
+                .is_some_and(|chat| chat.read(cx).summary().id == id)
+                && self.floating_shows(&mono.id, cx)
+        })
+    }
     /// The session the details panel shows as a page, if any.
     pub(crate) fn routed_session(&self) -> Option<i64> {
         match self.surfaces.overview.route {
@@ -1329,11 +1337,12 @@ impl Monos {
         })
         .detach();
     }
+    /// Every Mono, whichever project is open: hiding the ones that don't list
+    /// it lost existing Monos. A new Mono still starts on `project`.
     pub(crate) fn rail(&mut self, project: Option<String>, cx: &mut Context<Self>) -> AnyElement {
         self.rail_impl(project, false, false, cx)
     }
-    /// Original navigation lists every Mono, before the projects; the inset
-    /// layout continues to list only the current project's Monos.
+    /// Original navigation lists every Mono, before the projects.
     pub(crate) fn project_navigation_rail(
         &mut self,
         compact: bool,
@@ -1351,14 +1360,7 @@ impl Monos {
         if !self.prefs.monos {
             return div().into_any_element();
         }
-        let roster: Vec<_> = self
-            .roster
-            .data
-            .monos
-            .iter()
-            .filter(|m| project.as_ref().is_none_or(|p| m.works_on(p)))
-            .cloned()
-            .collect();
+        let roster = self.roster.data.monos.clone();
         self.surfaces.rail.ids = roster.iter().map(|m| m.id.clone()).collect();
         for mono in &roster {
             self.surfaces

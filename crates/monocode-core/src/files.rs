@@ -474,6 +474,23 @@ pub fn open_path_with_default_app(path: &Path) -> Result<(), String> {
     }
 }
 
+/// Resolves what to show in the platform's file manager: `(target, select)`.
+/// Existing entries (including broken symlinks) are selected in their folder;
+/// deleted paths fall back to opening their nearest existing ancestor directory.
+fn reveal_target(path: &Path) -> Result<(PathBuf, bool), String> {
+    if path.exists() || path.symlink_metadata().is_ok() {
+        return Ok((path.to_path_buf(), true));
+    }
+    if let Some(parent) = path
+        .ancestors()
+        .skip(1)
+        .find(|ancestor| !ancestor.as_os_str().is_empty() && ancestor.is_dir())
+    {
+        return Ok((parent.to_path_buf(), false));
+    }
+    Err(missing(path))
+}
+
 /// Show `path` in Finder / Explorer, or open its folder elsewhere.
 /// Blocking on Linux, where `xdg-open` may wait for the file manager.
 pub fn reveal_path(path: &Path) -> Result<(), String> {
@@ -481,14 +498,16 @@ pub fn reveal_path(path: &Path) -> Result<(), String> {
         return Err("This isn’t available for projects on another machine yet.".into());
     }
     let path = expand_home(path);
-    if !path.exists() {
-        return Err(missing(&path));
-    }
+    let (target, select) = reveal_target(&path)?;
     #[cfg(target_os = "macos")]
     {
-        let path_str = path.to_str().ok_or_else(|| "Invalid path".to_string())?;
+        let path_str = target.to_str().ok_or_else(|| "Invalid path".to_string())?;
         let mut command = Command::new("open");
-        command.args(["-R", path_str]);
+        if select {
+            command.args(["-R", path_str]);
+        } else {
+            command.arg(path_str);
+        }
         crate::process::configure_child(&mut command);
         let status = command.status().map_err(|e| e.to_string())?;
         if !status.success() {
@@ -501,10 +520,14 @@ pub fn reveal_path(path: &Path) -> Result<(), String> {
     {
         use std::os::windows::process::CommandExt;
         // explorer.exe returns 1 even when it opened the folder.
-        let path_str = path.to_string_lossy().replace('/', "\\");
+        let path_str = target.to_string_lossy().replace('/', "\\");
         // Only the path may be quoted: explorer ignores a quoted `/select,` switch.
         let mut command = Command::new("explorer");
-        command.raw_arg(format!("/select,\"{path_str}\""));
+        if select {
+            command.raw_arg(format!("/select,\"{path_str}\""));
+        } else {
+            command.arg(path_str);
+        }
         crate::process::configure_child(&mut command);
         command.spawn().map_err(|e| e.to_string())?;
         Ok(())
@@ -512,11 +535,15 @@ pub fn reveal_path(path: &Path) -> Result<(), String> {
 
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
-        let parent = path
-            .parent()
-            .ok_or_else(|| "File has no parent directory.".to_string())?;
+        let dir = if select {
+            target
+                .parent()
+                .ok_or_else(|| "File has no parent directory.".to_string())?
+        } else {
+            target.as_path()
+        };
         let mut command = Command::new("xdg-open");
-        command.arg(parent);
+        command.arg(dir);
         crate::process::configure_child(&mut command);
         let status = command.status().map_err(|e| e.to_string())?;
         if !status.success() {
@@ -960,5 +987,29 @@ mod tests {
         assert!(list_dir(&missing)
             .unwrap_err()
             .starts_with(&missing.display().to_string()));
+    }
+
+    #[test]
+    fn reveal_target_falls_back_to_nearest_existing_parent_for_deleted_files() {
+        let dir = tmp();
+        let root = dir.path();
+        let existing = root.join("present.txt");
+        std::fs::write(&existing, "ok").unwrap();
+        assert_eq!(reveal_target(&existing).unwrap(), (existing.clone(), true));
+
+        let deleted = root.join("deleted.txt");
+        assert_eq!(
+            reveal_target(&deleted).unwrap(),
+            (root.to_path_buf(), false)
+        );
+
+        let nested_deleted = root.join("removed_dir").join("deep").join("gone.txt");
+        assert_eq!(
+            reveal_target(&nested_deleted).unwrap(),
+            (root.to_path_buf(), false)
+        );
+
+        let relative_missing = Path::new("definitely-missing-monocode-test-dir/file.txt");
+        assert!(reveal_target(relative_missing).is_err());
     }
 }

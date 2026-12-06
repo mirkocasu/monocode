@@ -1,6 +1,8 @@
 use super::{ChooseFolder, Conversation, FUCHSIA_300, Launch, readiness::Blocker, tool_pill};
 use crate::{composer_completion::Builtin, input, store::locked, theme::content, ui::icon};
-use gpui::{AnyElement, Context, CursorStyle, MouseButton, Role, div, prelude::*, px};
+use gpui::{
+    AnyElement, Context, CursorStyle, Focusable, MouseButton, Role, Window, div, prelude::*, px,
+};
 use monocode_core::{
     agent::{Settings, TurnRequest},
     transcript::Role as RowRole,
@@ -149,17 +151,27 @@ impl Conversation {
         }
         text
     }
-    pub(super) fn choose_attachments(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn choose_attachments(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let paths = cx.prompt_for_paths(gpui::PathPromptOptions {
             files: true,
             directories: false,
             multiple: true,
             prompt: Some("Attach files".into()),
         });
-        cx.spawn(async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = paths.await {
-                let _ = this.update(cx, |this, cx| this.add_attachments(paths, cx));
-            }
+        let before = window.focused(cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let picked = paths.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if let Ok(Ok(Some(paths))) = picked {
+                    this.add_attachments(paths, cx);
+                }
+                // Hand focus back so typing continues, unless the user moved
+                // it elsewhere (another session) while the panel was open.
+                let now = window.focused(cx);
+                if now.is_none() || now == before {
+                    window.focus(&this.composer.input().focus_handle(cx), cx);
+                }
+            });
         })
         .detach();
     }

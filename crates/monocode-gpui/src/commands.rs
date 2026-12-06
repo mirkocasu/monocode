@@ -110,7 +110,13 @@ pub(crate) static TOGGLE_RIGHT_PANEL: Command = command(
 );
 pub(crate) static SWITCH_MODEL: Command = command(
     "App: Switch Model",
-    &[workspace(&["secondary-."], |_| Box::new(SwitchModel))],
+    &[Bind {
+        scope: Scope::Workspace,
+        // The floating Mono chat is its own window, outside the workspace.
+        context: "Workspace || MonoFloating",
+        keys: &["secondary-."],
+        action: |_| Box::new(SwitchModel),
+    }],
 );
 pub(crate) static RELOAD: Command = command(
     "View: Reload",
