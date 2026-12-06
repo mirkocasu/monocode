@@ -67,6 +67,28 @@ fn publish(
     tx.send_blocking(update).map_err(|_| WINDOW_CLOSED.into())
 }
 
+/// Quitting is process-wide and one-way, so a test that quits runs alone in a
+/// fresh copy of the test binary. True in that copy; the parent checks its result.
+#[cfg(test)]
+pub(crate) fn runs_alone(test: &str) -> bool {
+    const ALONE: &str = "MONOCODE_QUIT_TEST_ALONE";
+    if std::env::var_os(ALONE).is_some() {
+        return true;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--nocapture"])
+        .env(ALONE, "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    false
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "Mirrors the turn worker inputs: the turn, its channels and its stores"
@@ -111,6 +133,7 @@ fn run_turn_using(
         mut settings,
         mut launch,
     } = input;
+    let _registration = monocode_core::process::register_turn(cancel.clone());
     if settings.account.root.is_none() && settings.account.id != monocode_core::accounts::DEFAULT {
         settings.account.root = locked(&store)
             .ok()
@@ -140,6 +163,11 @@ fn run_turn_using(
         .unwrap_or_default();
     let mut usage_limit = None;
     let result = (|| {
+        // Launched just before the quit, this turn would only be cancelled, and
+        // saving its prompt would mark the message delivered. Leave it queued.
+        if launch.mono_message_id.is_some() && monocode_core::process::shutting_down() {
+            return Err(provider::STOPPED.into());
+        }
         if let Some(reason) = locked(&store)?.edit_recovery_reason(summary.id)? {
             return Err(reason);
         }
@@ -830,7 +858,11 @@ fn run_turn_using(
         }
         result
     })();
-    let cancelled = cancel.load(Ordering::Relaxed)
+    // A provider killed or cancelled by the quit was interrupted, not failed.
+    // A turn that completed while the app was quitting is simply done.
+    let quitting = monocode_core::process::shutting_down() && result.is_err();
+    let cancelled = quitting
+        || cancel.load(Ordering::Relaxed)
         || result
             .as_ref()
             .is_err_and(|error| provider::is_stopped(error));
@@ -877,7 +909,9 @@ fn run_turn_using(
                 monocode_core::tool::ToolState::Failed
             };
             if tool.output.is_empty() {
-                tool.output = if cancelled {
+                tool.output = if quitting {
+                    monocode_core::process::INTERRUPTED_BY_QUIT.into()
+                } else if cancelled {
                     "Cancelled".into()
                 } else {
                     result
@@ -1343,5 +1377,99 @@ mod background_row_tests {
             assert_eq!(mark_yielded_answer(&mut guarded), None);
             assert!(!guarded.rows[0].is_yielded());
         }
+    }
+}
+
+#[cfg(test)]
+mod quit_tests {
+    use super::*;
+    use monocode_core::store::Store;
+
+    #[test]
+    fn a_message_launched_as_the_app_quits_stays_queued_and_undelivered() {
+        if !runs_alone(
+            "runtime::quit_tests::a_message_launched_as_the_app_quits_stays_queued_and_undelivered",
+        ) {
+            return;
+        }
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let summary = store.create("codex", "/tmp").unwrap();
+        let id = summary.id;
+        let mut initial = Transcript::default();
+        initial.begin(RowRole::User);
+        initial.append("Earlier");
+        store.write_rows(id, 0, &initial.rows).unwrap();
+        let db = Database::new(store);
+        let (tx, rx) = async_channel::bounded(4);
+        let (_control, controls) = std::sync::mpsc::channel();
+        monocode_core::process::shutdown_all();
+        run_turn(
+            summary,
+            "Next".into(),
+            Settings::default(),
+            TurnRequest {
+                mono_message_id: Some("queued".into()),
+                ..Default::default()
+            },
+            controls,
+            db.clone(),
+            Arc::new(AtomicBool::new(false)),
+            tx,
+            |_| None,
+        );
+        let store = locked(&db).unwrap();
+        assert_eq!(
+            store
+                .setting(&format!("mono-delivered:{id}:queued"))
+                .unwrap(),
+            None
+        );
+        assert_eq!(store.load(id).unwrap().rows, initial.rows);
+        let result = rx.try_recv().unwrap();
+        assert!(result.finished());
+        assert_eq!(result.status, "Ready");
+        assert!(result.delivered.is_none());
+    }
+
+    #[test]
+    fn a_turn_failing_after_quit_is_interrupted_not_failed() {
+        if !runs_alone("runtime::quit_tests::a_turn_failing_after_quit_is_interrupted_not_failed") {
+            return;
+        }
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let summary = store.create("codex", "/tmp").unwrap();
+        let id = summary.id;
+        let db = Database::new(store);
+        let (tx, rx) = async_channel::bounded(8);
+        let (_control, controls) = std::sync::mpsc::channel();
+        monocode_core::process::shutdown_all();
+        let cancel = Arc::new(AtomicBool::new(false));
+        run_turn(
+            summary,
+            "Build it".into(),
+            Settings::default(),
+            TurnRequest::default(),
+            controls,
+            db.clone(),
+            cancel.clone(),
+            tx,
+            |_| None,
+        );
+        assert!(
+            cancel.load(Ordering::SeqCst),
+            "register_turn must immediately cancel a turn started during shutdown"
+        );
+        let mut updates = Vec::new();
+        while let Ok(update) = rx.try_recv() {
+            updates.push(update);
+        }
+        let final_update = updates.last().expect("final update");
+        assert!(final_update.finished());
+        assert_eq!(final_update.end, Some(End::Ready));
+        let rows = locked(&db).unwrap().load(id).unwrap().rows;
+        assert!(
+            !rows.iter().any(|row| row.role == RowRole::Error),
+            "a turn cut short by quit must not record a failure row"
+        );
     }
 }

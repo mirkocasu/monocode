@@ -299,6 +299,10 @@ impl Conversation {
             .update(cx, |t, cx| t.set_pending(pending, cx));
     }
     pub(crate) fn mono_dispatch(&mut self, message: &Message, cx: &mut Context<Self>) -> bool {
+        // A quit cancels running turns; the outbox must survive it untouched.
+        if monocode_core::process::shutting_down() {
+            return false;
+        }
         if self.mono.delivered.contains(&message.id) || (self.turn.busy() && message.internal) {
             return false;
         }
@@ -1539,5 +1543,35 @@ mod tests {
         let loaded = db.read(|s| Ok((s.session(id)?, s.load(id)?))).unwrap();
         assert_eq!(loaded.0.unwrap().provider, "codex");
         assert_eq!(loaded.1.rows.last().unwrap().text, "Queued status");
+    }
+
+    #[gpui::test]
+    fn mono_dispatch_leaves_outbox_untouched_while_shutting_down(cx: &mut TestAppContext) {
+        if !crate::runtime::runs_alone(
+            "conversation::mono::tests::mono_dispatch_leaves_outbox_untouched_while_shutting_down",
+        ) {
+            return;
+        }
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let session = store.create("codex", "/tmp").unwrap();
+        let db = Database::new(store);
+        let chat = cx.new(|cx| {
+            let mut view = Conversation::new(session, db, cx);
+            view.turn.set_loaded(true);
+            view
+        });
+        monocode_core::process::shutdown_all();
+        let message = Message {
+            id: "outbox-1".into(),
+            text: "Stay queued".into(),
+            sent_at: None,
+            attachments: Vec::new(),
+            internal: false,
+            error: None,
+        };
+        chat.update(cx, |chat, cx| {
+            assert!(!chat.mono_dispatch(&message, cx));
+            assert!(!chat.turn.busy());
+        });
     }
 }

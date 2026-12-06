@@ -448,7 +448,10 @@ impl Conversation {
         }
     }
     pub(super) fn pump_follow_ups(&mut self, cx: &mut Context<Self>) {
-        if self.blocked_by(&[Blocker::EditingLastTurn, Blocker::Stopping], cx) {
+        // A quit cancels running turns; the queue must survive it untouched.
+        if self.blocked_by(&[Blocker::EditingLastTurn, Blocker::Stopping], cx)
+            || monocode_core::process::shutting_down()
+        {
             return;
         }
         if !self.history_ready() {
@@ -1618,6 +1621,34 @@ mod tests {
                     [std::path::PathBuf::from("/tmp/new-file.txt")]
                 );
                 assert!(view.follow_ups.state.draft.is_none());
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn pump_follow_ups_leaves_queue_untouched_while_shutting_down(cx: &mut TestAppContext) {
+        if !crate::runtime::runs_alone(
+            "conversation::follow_up::tests::pump_follow_ups_leaves_queue_untouched_while_shutting_down",
+        ) {
+            return;
+        }
+        let window = conversation(cx);
+        cx.run_until_parked();
+        monocode_core::process::shutdown_all();
+        window
+            .update(cx, |view, _, cx| {
+                view.summary.provider = "fixture".into();
+                view.summary.has_messages = true;
+                view.follow_ups
+                    .set_messages_for_test(vec![monocode_core::follow_up::Message {
+                        id: "queued".into(),
+                        text: "Keep queued across quit".into(),
+                        ..Default::default()
+                    }]);
+                view.pump_follow_ups(cx);
+                assert!(!view.turn.busy());
+                assert!(view.follow_ups.sending.is_none());
+                assert_eq!(view.follow_ups.state.messages.len(), 1);
             })
             .unwrap();
     }
