@@ -13,9 +13,9 @@ import {
 } from "react";
 import {
   Pressable,
+  View,
   Platform,
   StyleSheet,
-  type View,
   type StyleProp,
   type ViewStyle,
 } from "react-native";
@@ -143,6 +143,7 @@ export function LiquidView({
   style,
   innerStyle,
   fill = false,
+  interactive: touchable = false,
 }: {
   children: ReactNode;
   onPress?: () => void;
@@ -164,26 +165,38 @@ export function LiquidView({
   innerStyle?: StyleProp<ViewStyle>;
   /** Stretch the glass to the outer container's size, e.g. one whose height animates. */
   fill?: boolean;
+  /** Native glass that answers touches (it lifts and stretches under a finger)
+   *  though there's no `onPress`, as for a field or a button a menu lies over. */
+  interactive?: boolean;
 }) {
   const styles = useStyles();
   const scale = useSharedValue(1);
   const animatedStyle = useAnimatedStyle(() => ({
     transform: [{ scale: scale.get() }],
   }));
-  const interactive = !!onPress && !disabled;
+  const interactive = (!!onPress || touchable) && !disabled;
+  const nativeGlass = isLiquidGlassAvailable();
   const presence = use(GlassPresence);
   const scheme = useScheme();
   const blurTarget = use(GlassBlurTarget);
   const androidBlur = Platform.OS === "android" && !!blurTarget;
+  const surfaceTint =
+    tintColor ??
+    (Platform.OS === "android" && scheme === "light"
+      ? "rgba(255,255,255,0.88)"
+      : undefined);
 
   const surface: StyleProp<ViewStyle> = [
     styles.surface,
+    // Interactive native glass lifts and stretches past its frame under a
+    // finger, so it can't be cut to it; the rest, and the blurred fallback, are.
+    !(nativeGlass && interactive) && styles.clip,
     { borderRadius, flexDirection: row ? "row" : "column" },
     fill && styles.fill,
     innerStyle,
   ];
 
-  const content = isLiquidGlassAvailable() ? (
+  const content = nativeGlass ? (
     <GlassView
       glassEffectStyle={
         presence
@@ -195,7 +208,7 @@ export function LiquidView({
           : "regular"
       }
       isInteractive={interactive}
-      tintColor={tintColor}
+      tintColor={surfaceTint}
       style={surface}
     >
       {children}
@@ -214,9 +227,19 @@ export function LiquidView({
           surface,
           styles.fallback,
           androidBlur && styles.androidBlur,
-          tintColor ? { backgroundColor: tintColor } : null,
+          Platform.OS !== "android" && surfaceTint
+            ? { backgroundColor: surfaceTint }
+            : null,
         ]}
       >
+        {/* BlurView renders its native blur above its background. Tint must
+            sit above that layer, while leaving controls and touches intact. */}
+        {Platform.OS === "android" && surfaceTint ? (
+          <View
+            pointerEvents="none"
+            style={[StyleSheet.absoluteFill, { backgroundColor: surfaceTint }]}
+          />
+        ) : null}
         {children}
       </BlurView>
     </LinearGradient>
@@ -253,8 +276,10 @@ const useStyles = themedStyles((colors) => ({
   surface: {
     alignItems: "center",
     justifyContent: "center",
-    overflow: "hidden",
     borderCurve: "continuous",
+  },
+  clip: {
+    overflow: "hidden",
   },
   fill: {
     flex: 1,

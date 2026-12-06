@@ -7,6 +7,7 @@ actions!(
     [
         NewCodex,
         NewClaude,
+        NewInProject,
         OpenProject,
         CloseTab,
         CloseAllTabs,

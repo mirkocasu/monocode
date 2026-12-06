@@ -13,8 +13,8 @@ use monocode_core::util::paths::is_remote_path;
 use monocode_core::{
     agent::{AccessMode, Settings, TurnInfo},
     mobile::{
-        AppMethod, Catalog, CatalogMono, CatalogProject, CatalogRequest, Event, Invite, MobileHost,
-        Push, Request, Status, WatchStart, notify, watch,
+        AppMethod, Attendance, Catalog, CatalogMono, CatalogProject, CatalogRequest, Event, Invite,
+        MobileHost, Push, Report, Request, Status, WatchStart, notify, watch,
     },
     transcript::Row,
 };
@@ -1821,7 +1821,7 @@ impl Shell {
                     .session_metadata(*id, cx)
                     .is_some_and(|m| !m.summary.archived)
                 {
-                    self.toggle_archive(*id, cx);
+                    self.set_archived(*id, true, false, cx);
                 }
                 Ok(reply)
             }
@@ -2126,25 +2126,74 @@ impl Shell {
         }
     }
 
-    fn send_mobile_notice(&self, category: &str, notice: notify::Notice, cx: &App) {
+    /// Hands a notice to the host, which sends it now or, while the user is
+    /// at this Mac, once they are away.
+    fn send_mobile_notice(
+        &mut self,
+        category: &str,
+        notice: notify::Notice,
+        cx: &mut Context<Self>,
+    ) {
         let Some(host) = self.mobile.host.clone() else {
             return;
         };
-        let tokens = host.push_tokens(category);
-        if tokens.is_empty() {
+        if host.push_tokens(category).is_empty() {
             return;
         }
-        cx.background_executor()
-            .spawn(async move {
-                match notify::send(&tokens, &notice) {
-                    Ok(gone) if !gone.is_empty() => {
-                        let _ = host.forget_push_tokens(&gone);
-                    }
-                    Ok(_) => {}
-                    Err(error) => eprintln!("Mobile notification not sent: {error}"),
+        // Refresh attendance right before handing the notice over so the first
+        // alert while at the desk is held without a background 1s poll.
+        self.poll_presence(cx);
+        host.notice(category, notice);
+        if host.has_held_notices() {
+            self.wake_mobile_presence(cx);
+        }
+    }
+
+    pub(super) fn has_held_mobile_notices(&self) -> bool {
+        self.mobile
+            .host
+            .as_ref()
+            .is_some_and(MobileHost::has_held_notices)
+    }
+
+    /// Tells the host where the user is, so phone notices wait for them to
+    /// leave: idle for the chosen time, or the screen locked.
+    pub(super) fn poll_presence(&mut self, cx: &App) {
+        let Some(host) = self.mobile.host.clone() else {
+            return;
+        };
+        let prefs = &self.workspace.preferences;
+        let attendance = match crate::notifications::platform::idle_seconds() {
+            Some(idle) if prefs.phone_alerts_when_away => {
+                let limit = f64::from(prefs.phone_away_minutes.max(1)) * 60.;
+                if idle >= limit || crate::notifications::platform::screen_locked() {
+                    Attendance::Away
+                } else {
+                    Attendance::AtDesk
                 }
-            })
-            .detach();
+            }
+            _ => Attendance::Ignore,
+        };
+        let mut report = Report {
+            attendance,
+            ..Report::default()
+        };
+        if attendance != Attendance::Ignore {
+            for view in self.notification_chats(cx) {
+                let chat = view.read(cx);
+                if chat.needs_approval() {
+                    let id = chat.summary().id;
+                    report.waiting.push(self.mobile_session_id(id));
+                }
+            }
+            if self.window_active
+                && let Some(id) = self.workspace.active
+                && self.notice_session_visible(id, cx)
+            {
+                report.viewing = Some(self.mobile_session_id(id));
+            }
+        }
+        host.set_presence(report);
     }
 
     /// The account a new session uses: the phone's pick, checked against the
@@ -3799,5 +3848,99 @@ mod tests {
 
         done_tx.send(()).unwrap();
         holder.join().unwrap();
+    }
+
+    #[gpui::test]
+    fn mobile_presence_scheduler_has_zero_idle_wakeups_and_releases_when_setting_turns_off(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (window, _, _) = crate::shell::tests::window(cx);
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+
+        // With no held notices, advancing the clock must never wake the presence job.
+        window
+            .update(visual, |shell, _, _| {
+                shell.notification_state.probe.presence_ticks = 0;
+            })
+            .unwrap();
+        cx.executor().advance_clock(Duration::from_secs(10));
+        visual.run_until_parked();
+        window
+            .update(visual, |shell, _, _| {
+                assert_eq!(
+                    shell.notification_state.probe.presence_ticks, 0,
+                    "presence scheduler must stay parked with zero wakeups when nothing is held"
+                );
+            })
+            .unwrap();
+
+        // Attach a paired host (disabled for push delivery so no network calls happen)
+        // and hold a notice while AtDesk; waking the scheduler polls until released.
+        let dir = crate::shell::scratch_dir::ScratchDir::new("mobile-presence");
+        let path = dir.join("mobile-access.json");
+        std::fs::write(
+            &path,
+            json!({
+                "enabled": true,
+                "devices": [{
+                    "id": "phone-1",
+                    "name": "iPhone",
+                    "fingerprint": "fp-1",
+                    "push": { "token": "ExponentPushToken[test]", "disabled": [] }
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let (host, _events) = MobileHost::open(path).unwrap();
+        host.set_presence(Report {
+            attendance: Attendance::AtDesk,
+            ..Report::default()
+        });
+        host.notice(
+            "agentFinished",
+            notify::Notice {
+                title: "Session".into(),
+                subtitle: None,
+                body: "Finished".into(),
+                data: json!({"sessionId": "s1"}),
+            },
+        );
+        assert!(host.has_held_notices());
+
+        // Disable delivery on the host before releasing so the test never hits the network.
+        host.configure(false, false, "").unwrap();
+
+        window
+            .update(visual, |shell, _, cx| {
+                shell.mobile.host = Some(host.clone());
+                assert!(shell.has_held_mobile_notices());
+                shell.update_preferences(cx, |p| p.phone_alerts_when_away = false);
+            })
+            .unwrap();
+        visual.run_until_parked();
+        window
+            .update(visual, |shell, _, _| {
+                assert!(
+                    !shell.has_held_mobile_notices(),
+                    "turning off phone_alerts_when_away immediately releases held notices"
+                );
+            })
+            .unwrap();
+
+        // After release, the scheduler returns to idle with zero wakeups.
+        window
+            .update(visual, |shell, _, _| {
+                shell.notification_state.probe.presence_ticks = 0;
+            })
+            .unwrap();
+        cx.executor().advance_clock(Duration::from_secs(10));
+        visual.run_until_parked();
+        window
+            .update(visual, |shell, _, _| {
+                assert_eq!(shell.notification_state.probe.presence_ticks, 0);
+            })
+            .unwrap();
     }
 }

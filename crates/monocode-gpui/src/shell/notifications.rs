@@ -37,6 +37,7 @@ const LINKED_POLL_INTERVAL: Duration = Duration::from_secs(60);
 pub(super) struct NoticeProbe {
     pub(super) chats_inspected: usize,
     pub(super) deadline_ticks: usize,
+    pub(super) presence_ticks: usize,
     pub(super) linked_polls: usize,
     pub(super) delivered: Vec<(i64, String, String)>,
 }
@@ -80,6 +81,7 @@ pub(super) struct State {
     sounds_enabled: bool,
     sounds_enabled_at: u64,
     deadline_job: Option<schedule::JobId>,
+    presence_job: Option<schedule::JobId>,
     github_job: Option<schedule::JobId>,
     #[cfg(test)]
     pub(super) probe: NoticeProbe,
@@ -123,6 +125,7 @@ impl State {
             sounds_enabled: workspace.preferences.sounds,
             sounds_enabled_at: 0,
             deadline_job: None,
+            presence_job: None,
             github_job: None,
             #[cfg(test)]
             probe: NoticeProbe::default(),
@@ -267,6 +270,13 @@ impl Shell {
 
     pub(super) fn bind_notices(&mut self, cx: &mut Context<Self>) {
         self.bind_linked_activity(cx);
+        self.observations.push(
+            cx.observe_global::<crate::settings::Preferences>(|this, cx| {
+                if this.has_held_mobile_notices() {
+                    this.poll_presence(cx);
+                }
+            }),
+        );
         self.observations.push(cx.subscribe(
             &self.notification_state.updater,
             |this, _, event: &UpdaterEvent, cx| {
@@ -444,6 +454,28 @@ impl Shell {
         );
         self.notification_state.deadline_job = Some(deadline_job);
         schedule::wake(deadline_job, cx);
+        let presence_job = schedule::every(
+            cx,
+            Duration::from_secs(1),
+            Rule::Always,
+            |this: &mut Self, _, cx| {
+                if !this.has_held_mobile_notices() {
+                    return Next::Idle;
+                }
+                #[cfg(test)]
+                {
+                    this.notification_state.probe.presence_ticks += 1;
+                }
+                this.poll_presence(cx);
+                if this.has_held_mobile_notices() {
+                    Next::Every
+                } else {
+                    Next::Idle
+                }
+            },
+        );
+        self.notification_state.presence_job = Some(presence_job);
+        schedule::wake(presence_job, cx);
         let github_job = schedule::every(
             cx,
             LINKED_POLL_INTERVAL,
@@ -474,6 +506,12 @@ impl Shell {
 
     pub(super) fn reschedule_notification_deadlines(&mut self, cx: &mut Context<Self>) {
         if let Some(job) = self.notification_state.deadline_job {
+            schedule::wake(job, cx);
+        }
+    }
+
+    pub(super) fn wake_mobile_presence(&mut self, cx: &mut Context<Self>) {
+        if let Some(job) = self.notification_state.presence_job {
             schedule::wake(job, cx);
         }
     }
@@ -518,7 +556,7 @@ impl Shell {
         }
     }
 
-    fn notification_chats(&self, cx: &App) -> Vec<Entity<Conversation>> {
+    pub(super) fn notification_chats(&self, cx: &App) -> Vec<Entity<Conversation>> {
         let mut views: Vec<_> = self
             .sessions
             .live_views()

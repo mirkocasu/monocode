@@ -81,6 +81,7 @@ pub(crate) fn install(prefs: &crate::settings::Preferences, cx: &mut App) {
             MenuItem::separator(),
             MenuItem::action("New Tab", NewCodex),
             MenuItem::action("New Claude Tab", NewClaude),
+            MenuItem::action("New Conversation in Project…", NewInProject),
             MenuItem::action("New Terminal", NewTerminal),
             MenuItem::action("Split Terminal Right", SplitTerminal),
             MenuItem::action("Split Pane Right", SplitRight),
