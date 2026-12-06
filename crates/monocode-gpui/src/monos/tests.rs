@@ -455,10 +455,7 @@ fn background_runs_and_child_launches_use_the_model_picked_after_a_switch(cx: &m
     cx.run_until_parked();
     s.manager.read_with(cx, |m, cx| {
         assert!(m.error.is_none(), "run failed: {:?}", m.error);
-        let run = &m.scheduler.running[&m
-            .scheduler
-            .active_run
-            .expect("run session was created")];
+        let run = &m.scheduler.running[&m.scheduler.active_run.expect("run session was created")];
         assert_eq!(
             run.view.read(cx).mono_model().as_deref(),
             Some("gpt-6.2-astra")
@@ -602,7 +599,10 @@ fn starting_a_habit_from_a_card_adopts_legacy_agents_folder(cx: &mut TestAppCont
     .unwrap();
     std::fs::write(
         agents.join("index.json"),
-        format!(r#"{{"agents":[{{"id":"old-card-mono","projects":[{:?}]}}]}}"#, s.project),
+        format!(
+            r#"{{"agents":[{{"id":"old-card-mono","projects":[{:?}]}}]}}"#,
+            s.project
+        ),
     )
     .unwrap();
     let root = data.join("monos");
@@ -693,20 +693,24 @@ fn deleting_a_mono_waiting_on_a_child_releases_the_scheduler_for_other_monos(
         .unwrap()
         .id;
     s.manager.update(cx, |m, cx| {
-        m.roster.get_mut(&s.id).unwrap().launches.push(mono::Launch {
-            session_id: child,
-            cwd: s.project.clone(),
-            title: "Child".into(),
-            harness: "codex".into(),
-            model: None,
-            origin: mono::Origin {
-                session: run_session,
-                turn: 1,
-            },
-            notify_on_complete: true,
-            completed: false,
-            dismissed: false,
-        });
+        m.roster
+            .get_mut(&s.id)
+            .unwrap()
+            .launches
+            .push(mono::Launch {
+                session_id: child,
+                cwd: s.project.clone(),
+                title: "Child".into(),
+                harness: "codex".into(),
+                model: None,
+                origin: mono::Origin {
+                    session: run_session,
+                    turn: 1,
+                },
+                notify_on_complete: true,
+                completed: false,
+                dismissed: false,
+            });
         m.habit_changed(run_session, cx);
         assert_eq!(
             m.scheduler.active_run,
@@ -4282,29 +4286,23 @@ fn contributions_for_skips_landed_check_outside_live(cx: &mut TestAppContext) {
     let session = db.create("codex", "/nonexistent-checkout").unwrap().id;
     let today = chrono::Local::now().date_naive();
     let now = monocode_core::time::now_ms();
-    db.record_contribution(
-        &Contribution {
-            session,
-            kind: Kind::Commit,
-            reference: "abc1234".into(),
-            at: now,
-            additions: 5,
-            deletions: 1,
-        },
-        false,
-    )
+    db.record_contribution(&Contribution {
+        session,
+        kind: Kind::Commit,
+        reference: "abc1234".into(),
+        at: now,
+        additions: 5,
+        deletions: 1,
+    })
     .unwrap();
-    db.record_contribution(
-        &Contribution {
-            session,
-            kind: Kind::Opened,
-            reference: "acme/app#42".into(),
-            at: now,
-            additions: 0,
-            deletions: 0,
-        },
-        false,
-    )
+    db.record_contribution(&Contribution {
+        session,
+        kind: Kind::Opened,
+        reference: "acme/app#42".into(),
+        at: now,
+        additions: 0,
+        deletions: 0,
+    })
     .unwrap();
     let store = crate::store::Database::new(db);
     let monos = cx.new(|cx| {
@@ -4721,9 +4719,9 @@ fn document_text_drag_selects_and_copies_from_the_menu_and_cmd_c(cx: &mut TestAp
     let visual = &mut gpui::VisualTestContext::from_window(s.window.into(), cx);
     visual.run_until_parked();
     visual.refresh().unwrap();
-    let reader = s
-        .manager
-        .read_with(visual, |m, _| m.surfaces.docs.markdown["qa-note"].view.clone());
+    let reader = s.manager.read_with(visual, |m, _| {
+        m.surfaces.docs.markdown["qa-note"].view.clone()
+    });
     drag_select(visual, &reader, "Select this text.");
     assert_copy_menu_and_cmd_c(visual, "Select this text.");
 
@@ -5242,9 +5240,7 @@ fn file_links_outside_floating_panels_are_left_alone(cx: &mut TestAppContext) {
 /// Mono touched inside its assigned projects, and refuse targets outside its
 /// allowed roots without opening a file or dismissing the Mono.
 #[gpui::test]
-fn mono_file_links_resolve_touched_bare_filenames_and_block_outside_roots(
-    cx: &mut TestAppContext,
-) {
+fn mono_file_links_resolve_touched_bare_filenames_and_block_outside_roots(cx: &mut TestAppContext) {
     let s = setup(cx);
     let outside = ScratchDir::new("mono-unassigned-project");
     let forbidden = outside.join("secret.rs");

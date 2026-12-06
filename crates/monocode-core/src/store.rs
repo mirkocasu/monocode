@@ -105,8 +105,11 @@ impl Recordings {
     }
 }
 
+static NEXT_STORE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub struct Store {
     conn: Connection,
+    contribution_cache_id: u64,
     path: std::path::PathBuf,
     shared: shared::Shared,
 }

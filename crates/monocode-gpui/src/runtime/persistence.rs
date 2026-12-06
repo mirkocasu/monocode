@@ -56,7 +56,9 @@ impl PendingSave {
         }
         let store = locked(store)?;
         if let Some(from) = self.from {
+            invalidate_contributions(&store, session, &transcript.rows[from..]);
             store.write_rows(session, from, &transcript.rows[from..])?;
+            invalidate_contributions(&store, session, &transcript.rows[from..]);
         }
         if self.context_dirty {
             let selected = if let Some((provider, account)) = &self.context_owner {
@@ -85,10 +87,23 @@ impl PendingSave {
         now: Instant,
     ) -> Result<(), String> {
         let from = self.from.map_or(from, |old| old.min(from));
-        locked(store)?.deliver_follow_up(session, from, &transcript.rows[from..], message)?;
+        let store = locked(store)?;
+        invalidate_contributions(&store, session, &transcript.rows[from..]);
+        store.deliver_follow_up(session, from, &transcript.rows[from..], message)?;
+        invalidate_contributions(&store, session, &transcript.rows[from..]);
         self.from = None;
         self.last_flush = now;
         Ok(())
+    }
+}
+
+fn invalidate_contributions(
+    store: &monocode_core::store::Store,
+    session: i64,
+    rows: &[monocode_core::transcript::Row],
+) {
+    if rows.iter().any(|row| row.role == RowRole::Tool) {
+        super::contributions::invalidate(store, session);
     }
 }
 
@@ -233,7 +248,9 @@ pub(crate) fn save_kept(store: &Database, session: i64) -> Result<(), String> {
         let db = locked(store)?;
         let fits = lines_up(&db.load(session)?.rows, &unsaved);
         if fits {
+            invalidate_contributions(&db, session, &unsaved.rows);
             db.write_rows(session, unsaved.start, &unsaved.rows)?;
+            invalidate_contributions(&db, session, &unsaved.rows);
         }
         fits
     };
@@ -669,5 +686,81 @@ mod tests {
         );
         assert_eq!(rows[0].text, "Create the checkout");
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn flushing_tool_rows_invalidates_a_stale_scan() {
+        let (store, id, mut transcript) = conversation();
+        let key = monocode_core::store::keys::contributions_scanned(id);
+        locked(&store).unwrap().save_setting(&key, "1").unwrap();
+        let now = Instant::now();
+        let mut pending = PendingSave::new(now);
+        let row = transcript.begin(RowRole::Tool);
+        let mut tool = monocode_core::tool::ToolCall::new("test", "Bash");
+        tool.state = monocode_core::tool::ToolState::Completed;
+        tool.input = serde_json::json!({"command": "git status"}).to_string();
+        transcript.append(&serde_json::to_string(&tool).unwrap());
+        pending.changed(row);
+        pending
+            .flush(&store, id, &transcript, &Default::default(), now)
+            .unwrap();
+        let store = locked(&store).unwrap();
+        assert_eq!(store.setting(&key).unwrap().as_deref(), Some("0"));
+        let rows = store.load(id).unwrap().rows;
+        let saved: monocode_core::tool::ToolCall =
+            serde_json::from_str(&rows.last().unwrap().text).unwrap();
+        assert_eq!(saved.id, "test");
+    }
+
+    #[test]
+    fn marker_write_failure_keeps_transcript_and_invalidates_cached_scan() {
+        let dir = std::env::temp_dir().join(format!(
+            "monocode-test-{}",
+            monocode_core::util::ids::new_id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("monocode.db");
+        let db = Store::open(&path).unwrap();
+        let id = db.create("codex", "/project").unwrap().id;
+        let key = monocode_core::store::keys::contributions_scanned(id);
+        let version = super::super::contributions::scan_version(&db).unwrap();
+        db.save_setting(&key, &version).unwrap();
+        let status = std::process::Command::new("sqlite3")
+            .arg(dir.join("monocode.db.gpui.sqlite3"))
+            .arg("CREATE TRIGGER fail_marker BEFORE UPDATE ON settings BEGIN SELECT RAISE(FAIL, 'test failure'); END;")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let store = Database::new(db);
+        let mut transcript = Transcript::default();
+        transcript.begin(RowRole::User);
+        transcript.append("Prompt");
+        transcript.begin(RowRole::Tool);
+        let mut tool = monocode_core::tool::ToolCall::new("test", "Bash");
+        tool.state = monocode_core::tool::ToolState::Completed;
+        tool.input = serde_json::json!({"command": "git status"}).to_string();
+        transcript.append(&serde_json::to_string(&tool).unwrap());
+        let now = Instant::now();
+        let mut pending = PendingSave::new(now);
+        pending.changed(0);
+        pending
+            .flush(&store, id, &transcript, &Default::default(), now)
+            .unwrap();
+        let saved = locked(&store).unwrap();
+        let rows = saved.load(id).unwrap().rows;
+        let tool: monocode_core::tool::ToolCall =
+            serde_json::from_str(&rows.last().unwrap().text).unwrap();
+        assert_eq!(tool.id, "test");
+        assert_eq!(
+            saved.setting(&key).unwrap().as_deref(),
+            Some(version.as_str())
+        );
+        assert_ne!(
+            super::super::contributions::scan_version(&saved).unwrap(),
+            version
+        );
+        drop(saved);
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
