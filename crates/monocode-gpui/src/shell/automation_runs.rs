@@ -199,7 +199,8 @@ impl Shell {
     }
 
     fn poll_event_automations(&mut self, cx: &mut Context<Self>) {
-        if self.automation_state.event_projects.is_empty()
+        if !crate::outside::live(cx)
+            || self.automation_state.event_projects.is_empty()
             || self.automation_state.event_fetch_in_flight
         {
             return;
@@ -895,6 +896,45 @@ mod tests {
             .unwrap();
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0].event_key.as_deref(), Some("github:pr:acme/app:42"));
+    }
+
+    #[gpui::test]
+    fn event_automations_do_not_fetch_without_live_outside(cx: &mut gpui::TestAppContext) {
+        let (window, _, _) = window(cx);
+        cx.run_until_parked();
+        let project = crate::shell::scratch_dir::ScratchDir::new("automation-no-live");
+        let cwd = project.to_string_lossy().into_owned();
+        window
+            .update(cx, |shell, _, cx| {
+                let mut automation =
+                    automations::Automation::new(cwd.clone(), "codex".into(), "gpt-5".into());
+                automation.name = "PR reviewer".into();
+                automation.prompt = "Review new PRs".into();
+                automation.triggers = vec![automations::AutomationTrigger::new(
+                    "github",
+                    "pull_request_opened",
+                )];
+                automation.sync_triggers(monocode_core::time::now_ms() as i64);
+                locked(&shell.store)
+                    .unwrap()
+                    .automations()
+                    .unwrap()
+                    .upsert(automation)
+                    .unwrap();
+                shell.poll_automations(cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, _, _| {
+                assert_eq!(shell.automation_state.event_projects, vec![cwd]);
+                assert!(
+                    shell.automation_state.last_event_poll.is_none(),
+                    "event automations must not fetch provider CLIs or network outside live mode"
+                );
+                assert!(!shell.automation_state.event_fetch_in_flight);
+            })
+            .unwrap();
     }
 
     fn due_run(cwd: &str, session: i64) -> DueAutomationRun {
