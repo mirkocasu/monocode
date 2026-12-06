@@ -122,7 +122,7 @@ impl Shell {
     ) -> Entity<crate::review::ReviewPane> {
         use crate::review::ReviewEvent;
         let git = self.git.clone();
-        let window_active = self.window_active;
+        let window_active = self.window_active && !self.mono_active(cx);
         let review = cx.new(|cx| {
             let mut pane = crate::review::ReviewPane::new(git, state, cx);
             pane.pane_draggable = true;
