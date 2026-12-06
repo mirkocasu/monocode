@@ -103,6 +103,8 @@ pub(crate) enum SettingsEvent {
     /// The Appearance page's Layout picker: true for Focused, false for Classic.
     NewLayout(bool),
     NewLayoutBoxy(bool),
+    /// Per-skill Preview/Source toggle; workspace UI state, not a global preference.
+    SkillSourceMode(std::path::PathBuf, bool),
     Section(Section),
     OpenSession(i64),
     Archive(i64, bool),
@@ -477,9 +479,37 @@ impl SettingsView {
     pub(crate) fn search_in_nav(&self) -> bool {
         self.search.in_nav
     }
+    pub(crate) fn set_skill_source_paths(
+        &mut self,
+        paths: impl IntoIterator<Item = std::path::PathBuf>,
+    ) {
+        self.skills.source_paths = paths.into_iter().collect();
+    }
     #[cfg(test)]
     pub(crate) fn machine_asks(&self) -> usize {
         self.discovery.machine_asks
+    }
+    #[cfg(test)]
+    pub(crate) fn preview_skill_for_test(
+        &mut self,
+        path: std::path::PathBuf,
+        body: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.discovery.data.skills = vec![data::Skill {
+            name: "review".into(),
+            description: "Review changes.".into(),
+            path: path.clone(),
+            scope: "user".into(),
+            provider: "agents".into(),
+        }];
+        self.skills.preview = Some(path);
+        self.skills.preview_text = Some(Ok(skill_document::DocumentData::new(body.to_owned())));
+        cx.notify();
+    }
+    #[cfg(test)]
+    pub(crate) fn is_skill_source(&self, path: &std::path::Path) -> bool {
+        self.skills.source_paths.contains(path)
     }
     #[cfg(test)]
     pub(crate) fn search_text_size(&self, cx: &App) -> f32 {

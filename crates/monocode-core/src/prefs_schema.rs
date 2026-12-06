@@ -319,8 +319,27 @@ pub fn migrate_workspace(workspace: &mut Value) {
         root.insert("new_layout_boxy".into(), json!(boxy.unwrap_or(false)));
         root.insert("classic_layout".into(), json!(false));
     }
-    if let Some(preferences) = root.get_mut("preferences").and_then(Value::as_object_mut) {
-        migrate_preferences(preferences);
+    let legacy_skill_sources = root
+        .get_mut("preferences")
+        .and_then(Value::as_object_mut)
+        .and_then(|preferences| {
+            let paths = preferences
+                .remove("skill_source_paths")
+                .and_then(|value| match value {
+                    Value::Array(items) => Some(
+                        items
+                            .into_iter()
+                            .filter(|item| item.is_string())
+                            .collect::<Vec<_>>(),
+                    ),
+                    _ => None,
+                });
+            migrate_preferences(preferences);
+            paths
+        });
+    if let Some(paths) = legacy_skill_sources {
+        root.entry("skill_source_paths")
+            .or_insert_with(|| Value::Array(paths));
     }
     if let Some(baseline) = root
         .get_mut("desktop_project_preferences")
@@ -477,5 +496,39 @@ mod tests {
         assert!(!is_background_effect("sepia"));
         assert!(is_background_scope("empty") && is_background_scope("all"));
         assert!(!is_background_scope("some"));
+    }
+
+    #[test]
+    fn legacy_skill_source_paths_migrate_to_workspace() {
+        let mut workspace = json!({
+            "preferences": {
+                "skill_source_paths": ["/skills/review/SKILL.md", 42],
+            },
+        });
+        migrate_workspace(&mut workspace);
+        assert_eq!(
+            workspace["skill_source_paths"],
+            json!(["/skills/review/SKILL.md"])
+        );
+        assert!(!workspace["preferences"]
+            .as_object()
+            .unwrap()
+            .contains_key("skill_source_paths"));
+        let once = workspace.clone();
+        migrate_workspace(&mut workspace);
+        assert_eq!(workspace, once);
+
+        let mut explicit = json!({
+            "skill_source_paths": [],
+            "preferences": {
+                "skill_source_paths": ["/skills/old/SKILL.md"],
+            },
+        });
+        migrate_workspace(&mut explicit);
+        assert_eq!(explicit["skill_source_paths"], json!([]));
+        assert!(!explicit["preferences"]
+            .as_object()
+            .unwrap()
+            .contains_key("skill_source_paths"));
     }
 }

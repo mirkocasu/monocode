@@ -251,7 +251,17 @@ impl Shell {
         self.navigation_revision += 1;
         let context = self.settings_context(self.mobile_status(), self.settings_inputs(cx), cx);
         let prefs = self.workspace.preferences.clone();
-        let view = cx.new(|cx| SettingsView::new(section, prefs, context, cx));
+        let source_paths: Vec<std::path::PathBuf> = self
+            .workspace
+            .skill_source_paths
+            .iter()
+            .map(std::path::PathBuf::from)
+            .collect();
+        let view = cx.new(|cx| {
+            let mut view = SettingsView::new(section, prefs, context, cx);
+            view.set_skill_source_paths(source_paths);
+            view
+        });
         self.settings_events = Some(cx.subscribe_in(
             &view,
             window,
@@ -310,6 +320,17 @@ impl Shell {
                         this.workspace.set_boxy_frame(*boxy);
                         this.layout_changed(cx);
                         this.sync_settings(cx);
+                    }
+                    SettingsEvent::SkillSourceMode(path, source) => {
+                        let key = path.display().to_string();
+                        let changed = if *source {
+                            this.workspace.skill_source_paths.insert(key)
+                        } else {
+                            this.workspace.skill_source_paths.remove(&key)
+                        };
+                        if changed {
+                            this.save(cx);
+                        }
                     }
                     SettingsEvent::OpenSession(id) => {
                         this.close_settings(window, cx);
@@ -1589,6 +1610,161 @@ mod tests {
                 assert!(
                     shell.right_panel.as_ref().unwrap().read(cx).is_shown(),
                     "the panel the Mono hid shows again"
+                );
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn skill_preview_source_choice_persists_across_reopen_and_restart_without_changing_preferences(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, _, _) = window(cx);
+        let skill_path = std::path::PathBuf::from("/tmp/skills/review/SKILL.md");
+        window
+            .update(cx, |shell, w, cx| {
+                shell.open_settings(Section::Skills, w, cx);
+                shell.probe.keymap_reinstalls = 0;
+                shell.probe.menu_installs = 0;
+                shell.probe.transcript_applies = 0;
+                shell.settings.as_ref().unwrap().update(cx, |view, cx| {
+                    view.preview_skill_for_test(
+                        skill_path.clone(),
+                        "---\nname: review\n---\n# Review\n",
+                        cx,
+                    );
+                });
+            })
+            .unwrap();
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+        // Deliver the frame that applies the measured Skills container breakpoint.
+        visual.update(|window, cx| window.simulate_next_frame(cx));
+        visual.run_until_parked();
+
+        let source = visual
+            .debug_bounds("settings-skill-document-source")
+            .unwrap();
+        visual.simulate_click(source.center(), Default::default());
+        visual.executor().advance_clock(super::Shell::SAVE_DEBOUNCE);
+        visual.run_until_parked();
+
+        // Toggling Source must not run global preference applies, and must survive close/reopen.
+        let saved = window
+            .update(visual, |shell, w, cx| {
+                assert!(
+                    shell
+                        .settings
+                        .as_ref()
+                        .unwrap()
+                        .read(cx)
+                        .is_skill_source(&skill_path),
+                    "clicking Source switches the skill preview to Source mode"
+                );
+                assert_eq!(shell.probe.keymap_reinstalls, 0);
+                assert_eq!(shell.probe.menu_installs, 0);
+                assert_eq!(shell.probe.transcript_applies, 0);
+                let saved = shell.latest_state.lock().unwrap().clone();
+                shell.close_settings(w, cx);
+                shell.open_settings(Section::Skills, w, cx);
+                assert!(
+                    shell
+                        .settings
+                        .as_ref()
+                        .unwrap()
+                        .read(cx)
+                        .is_skill_source(&skill_path),
+                    "reopening Settings keeps the skill in Source mode"
+                );
+                saved
+            })
+            .unwrap();
+
+        // Restarting from the saved workspace JSON restores the choice into a fresh Shell.
+        let mut restored_json: serde_json::Value = serde_json::from_str(&saved).unwrap();
+        monocode_core::prefs_schema::migrate_workspace(&mut restored_json);
+        let restored = Workspace::restore(Some(&restored_json.to_string()), &[], "/work/monocode");
+        let reopened = visual.update(|_, cx| {
+            let store = crate::store::Database::new(
+                monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap(),
+            );
+            cx.open_window(Default::default(), |w, cx| {
+                cx.new(|cx| {
+                    let mut shell = super::Shell::new(
+                        store,
+                        Vec::new(),
+                        "/work/monocode".into(),
+                        Some(serde_json::to_string(&restored).unwrap()),
+                        w,
+                        cx,
+                    );
+                    shell.open_settings(Section::Skills, w, cx);
+                    shell
+                })
+            })
+            .unwrap()
+        });
+        reopened
+            .read_with(visual, |shell, cx| {
+                assert!(
+                    shell
+                        .settings
+                        .as_ref()
+                        .unwrap()
+                        .read(cx)
+                        .is_skill_source(&skill_path),
+                    "restarting from saved workspace keeps the skill in Source mode"
+                );
+            })
+            .unwrap();
+
+        // A legacy `patched` workspace with `preferences.skill_source_paths` migrates on load.
+        let mut legacy = serde_json::json!({
+            "preferences": {
+                "skill_source_paths": [skill_path.display().to_string()],
+            },
+        });
+        monocode_core::prefs_schema::migrate_workspace(&mut legacy);
+        let legacy_restored = Workspace::restore(Some(&legacy.to_string()), &[], "/work/monocode");
+        assert!(
+            legacy_restored
+                .skill_source_paths
+                .contains(&skill_path.display().to_string())
+        );
+
+        // Switching back to Preview clears the saved choice.
+        window
+            .update(visual, |shell, _, cx| {
+                shell.settings.as_ref().unwrap().update(cx, |view, cx| {
+                    view.preview_skill_for_test(
+                        skill_path.clone(),
+                        "---\nname: review\n---\n# Review\n",
+                        cx,
+                    );
+                });
+            })
+            .unwrap();
+        visual.run_until_parked();
+        visual.update(|window, cx| window.simulate_next_frame(cx));
+        visual.run_until_parked();
+        let preview = visual
+            .debug_bounds("settings-skill-document-preview")
+            .unwrap();
+        visual.simulate_click(preview.center(), Default::default());
+        visual.executor().advance_clock(super::Shell::SAVE_DEBOUNCE);
+        visual.run_until_parked();
+        window
+            .update(visual, |shell, w, cx| {
+                shell.close_settings(w, cx);
+                shell.open_settings(Section::Skills, w, cx);
+                assert!(
+                    !shell
+                        .settings
+                        .as_ref()
+                        .unwrap()
+                        .read(cx)
+                        .is_skill_source(&skill_path),
+                    "switching back to Preview removes the saved Source choice"
                 );
             })
             .unwrap();
