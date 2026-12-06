@@ -3,22 +3,23 @@
 
 use crate::util::run::{Failure, Keep, Run};
 use sha2::{Digest, Sha256};
-use std::{path::Path, time::Duration};
+use std::{ffi::OsStr, path::Path, time::Duration};
 use unicode_normalization::UnicodeNormalization;
 
-fn service(config: Option<&Path>) -> String {
-    config
-        .map(|dir| {
-            let selector: String = dir.to_string_lossy().nfc().collect();
-            let digest = format!("{:x}", Sha256::digest(selector.as_bytes()));
-            format!("Claude Code-credentials-{}", &digest[..8])
-        })
-        .unwrap_or_else(|| "Claude Code-credentials".into())
+fn service(selector: &OsStr) -> String {
+    if selector.is_empty() {
+        return "Claude Code-credentials".into();
+    }
+    // Claude Code hashes the exact, NFC-normalized selector string and uses
+    // the first eight lowercase hex characters as its Keychain service suffix.
+    let selector: String = selector.to_string_lossy().nfc().collect();
+    let digest = format!("{:x}", Sha256::digest(selector.as_bytes()));
+    format!("Claude Code-credentials-{}", &digest[..8])
 }
 
 /// The raw Keychain secret, or None when there is no item (or it cannot be read).
 pub(crate) fn read(config: Option<&Path>) -> Option<String> {
-    let service = service(config);
+    let service = service(super::claude_credential_selector(config));
     read_with(&service, login_username().as_deref(), read_keychain)
 }
 
@@ -100,7 +101,7 @@ fn login_username() -> Option<String> {
 }
 
 pub(crate) fn delete(config: &Path) -> Result<(), String> {
-    let service = service(Some(config));
+    let service = service(super::claude_credential_selector(Some(config)));
     let output = Run::new("/usr/bin/security")
         .args(["delete-generic-password", "-s", &service])
         .stdout(Keep::Nothing)
@@ -197,5 +198,22 @@ mod tests {
     #[test]
     fn login_username_resolves_current_unix_user() {
         assert!(login_username().is_some_and(|user| !user.is_empty()));
+    }
+
+    #[test]
+    fn default_account_reads_unsuffixed_keychain_service_unlike_explicit_paths() {
+        let selector = super::super::claude_credential_selector(None);
+        assert_eq!(selector, OsStr::new(""));
+        assert_eq!(service(selector), "Claude Code-credentials");
+        assert_eq!(
+            service(super::super::claude_credential_selector(Some(Path::new(
+                "/tmp/profile"
+            )))),
+            "Claude Code-credentials-902e721c"
+        );
+        assert_ne!(
+            service(selector),
+            service(OsStr::new("/Users/someone/.claude"))
+        );
     }
 }

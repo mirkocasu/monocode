@@ -97,26 +97,14 @@ impl Profile {
         ))
     }
     pub(crate) fn claude_config_dir(&self) -> Result<Option<PathBuf>, String> {
-        self.claude_config_dir_with(|var| std::env::var_os(var))
-    }
-    fn claude_config_dir_with(
-        &self,
-        env: impl Fn(&str) -> Option<std::ffi::OsString>,
-    ) -> Result<Option<PathBuf>, String> {
-        Ok(self
-            .directory(Kind::Claude)?
-            .or_else(|| env_dir_with("CLAUDE_CONFIG_DIR", env)))
+        self.directory(Kind::Claude)
     }
     pub(crate) fn claude_json(&self) -> Result<PathBuf, String> {
-        self.claude_json_with(|var| std::env::var_os(var), crate::util::env::home)
+        self.claude_json_with(crate::util::env::home)
     }
-    fn claude_json_with(
-        &self,
-        env: impl Fn(&str) -> Option<std::ffi::OsString>,
-        home: impl FnOnce() -> Option<PathBuf>,
-    ) -> Result<PathBuf, String> {
+    fn claude_json_with(&self, home: impl FnOnce() -> Option<PathBuf>) -> Result<PathBuf, String> {
         let dir = self
-            .claude_config_dir_with(env)?
+            .claude_config_dir()?
             .or_else(home)
             .ok_or("Could not find the Claude Code home directory")?;
         Ok(dir.join(".claude.json"))
@@ -133,23 +121,35 @@ impl Profile {
         if let Some(dir) = self.directory(kind)? {
             return Ok(dir);
         }
-        let (var, dir) = match kind {
-            Kind::Codex => ("CODEX_HOME", ".codex"),
-            Kind::Claude => ("CLAUDE_CONFIG_DIR", ".claude"),
-            _ => return Err(format!("{} has no account home folder", kind.label())),
-        };
-        env_dir_with(var, env)
-            .or_else(|| home().map(|p| p.join(dir)))
-            .ok_or_else(|| format!("Could not find the {} home directory", kind.label()))
+        match kind {
+            Kind::Codex => env_dir_with("CODEX_HOME", env)
+                .or_else(|| home().map(|p| p.join(".codex")))
+                .ok_or_else(|| format!("Could not find the {} home directory", kind.label())),
+            // The default Claude account always means Claude's own default
+            // profile (~/.claude), never an inherited CLAUDE_CONFIG_DIR.
+            Kind::Claude => home()
+                .map(|p| p.join(".claude"))
+                .ok_or_else(|| format!("Could not find the {} home directory", kind.label())),
+            _ => Err(format!("{} has no account home folder", kind.label())),
+        }
     }
     pub fn apply(&self, kind: Kind, command: &mut Command) -> Result<(), String> {
-        self.apply_labelled(kind, command, claude_entrypoint())
+        self.apply_with_resume(kind, command, None)
+    }
+    pub(crate) fn apply_with_resume(
+        &self,
+        kind: Kind,
+        command: &mut Command,
+        resume_session_id: Option<&str>,
+    ) -> Result<(), String> {
+        self.apply_labelled(kind, command, claude_entrypoint(), resume_session_id)
     }
     fn apply_labelled(
         &self,
         kind: Kind,
         command: &mut Command,
         label_entrypoint: bool,
+        resume_session_id: Option<&str>,
     ) -> Result<(), String> {
         if kind == Kind::Claude {
             // MonoCode may be launched from inside a Claude Code session, and
@@ -165,23 +165,20 @@ impl Profile {
             }
         }
         let Some(dir) = self.directory(kind)? else {
+            if kind == Kind::Claude {
+                apply_default_claude_profile(command, resume_session_id);
+            }
             return Ok(());
         };
         // The account's folder replaces the CLI's own, and credentials in the
         // environment would sign it in as someone else.
-        let (homes, credentials): (&[&str], &[&str]) = match kind {
-            Kind::Claude => (
-                &["CLAUDE_CONFIG_DIR", "CLAUDE_SECURESTORAGE_CONFIG_DIR"],
-                &[
-                    "ANTHROPIC_API_KEY",
-                    "ANTHROPIC_AUTH_TOKEN",
-                    "CLAUDE_CODE_OAUTH_TOKEN",
-                ],
-            ),
-            Kind::Codex => (
-                &["CODEX_HOME"],
-                &["OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN"],
-            ),
+        let credentials: &[&str] = match kind {
+            Kind::Claude => &[
+                "ANTHROPIC_API_KEY",
+                "ANTHROPIC_AUTH_TOKEN",
+                "CLAUDE_CODE_OAUTH_TOKEN",
+            ],
+            Kind::Codex => &["OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN"],
             _ => {
                 return Err("Provider account profiles are not supported for this provider".into())
             }
@@ -194,8 +191,19 @@ impl Profile {
             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
                 .map_err(|e| e.to_string())?;
         }
-        for var in homes {
-            command.env(var, &dir);
+        match kind {
+            Kind::Claude => {
+                command
+                    .env("CLAUDE_CONFIG_DIR", &dir)
+                    .env(
+                        "CLAUDE_SECURESTORAGE_CONFIG_DIR",
+                        claude_credential_selector(Some(&dir)),
+                    );
+            }
+            Kind::Codex => {
+                command.env("CODEX_HOME", &dir);
+            }
+            _ => {}
         }
         for var in credentials {
             command.env_remove(var);
@@ -229,6 +237,74 @@ impl Profile {
 
 fn env_dir_with(var: &str, env: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
     env(var).filter(|v| !v.is_empty()).map(PathBuf::from)
+}
+
+/// The `CLAUDE_SECURESTORAGE_CONFIG_DIR` value a Claude profile launches with,
+/// and the selector usage reads its credentials by. Claude treats an empty
+/// value as its default, unsuffixed Keychain store even when
+/// `CLAUDE_CONFIG_DIR` is set.
+pub(crate) fn claude_credential_selector(config_dir: Option<&Path>) -> &std::ffi::OsStr {
+    config_dir.map_or(std::ffi::OsStr::new(""), Path::as_os_str)
+}
+
+/// The default account is Claude's own default profile. A selector inherited
+/// from a launching terminal must not move its sign-in or turns away from the
+/// default credential store that usage reads.
+fn apply_default_claude_profile(command: &mut Command, resume_session_id: Option<&str>) {
+    command.env(
+        "CLAUDE_SECURESTORAGE_CONFIG_DIR",
+        claude_credential_selector(None),
+    );
+    match legacy_claude_config_dir(resume_session_id) {
+        Some(dir) => {
+            command.env("CLAUDE_CONFIG_DIR", dir);
+        }
+        None => {
+            command.env_remove("CLAUDE_CONFIG_DIR");
+        }
+    }
+}
+
+/// Earlier builds passed an inherited `CLAUDE_CONFIG_DIR` through to the
+/// default account, so a conversation whose transcript only exists there keeps
+/// running under that directory instead of the default one.
+pub(crate) fn legacy_claude_config_dir(provider_session_id: Option<&str>) -> Option<PathBuf> {
+    let inherited = env_dir_with("CLAUDE_CONFIG_DIR", |var| std::env::var_os(var))?;
+    let default = crate::util::env::home()?.join(".claude");
+    legacy_transcript_dir(provider_session_id?, &default, inherited)
+}
+
+fn legacy_transcript_dir(
+    session_id: &str,
+    default: &Path,
+    inherited: PathBuf,
+) -> Option<PathBuf> {
+    (find_claude_transcript(default, session_id).is_none()
+        && find_claude_transcript(&inherited, session_id).is_some())
+    .then_some(inherited)
+}
+
+fn is_claude_session_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+}
+
+/// Claude keeps each conversation at `projects/<project>/<session id>.jsonl`
+/// under its config directory.
+fn find_claude_transcript(config_dir: &Path, session_id: &str) -> Option<PathBuf> {
+    if !is_claude_session_id(session_id) {
+        return None;
+    }
+    let transcript_name = format!("{session_id}.jsonl");
+    std::fs::read_dir(config_dir.join("projects"))
+        .ok()?
+        .flatten()
+        .find_map(|project| {
+            let candidate = project.path().join(&transcript_name);
+            candidate.is_file().then_some(candidate)
+        })
 }
 
 pub fn supports_profiles(kind: Kind) -> bool {

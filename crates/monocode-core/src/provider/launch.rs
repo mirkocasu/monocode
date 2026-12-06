@@ -9,7 +9,11 @@ pub(super) fn command(request: &Request) -> Result<Command, String> {
     let mut command = Command::new(&request.binary);
     crate::util::env::apply_gui_env(&mut command);
     command.envs(&request.turn.environment);
-    request.settings.account.apply(request.kind, &mut command)?;
+    request.settings.account.apply_with_resume(
+        request.kind,
+        &mut command,
+        request.provider_id.as_deref(),
+    )?;
     command
         .current_dir(working_dir(request))
         .stdin(Stdio::piped())
