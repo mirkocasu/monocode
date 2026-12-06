@@ -4,31 +4,56 @@ use serde_json::{Map, Value};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::{Arc, LazyLock, Mutex},
+    sync::{Arc, LazyLock, Mutex, PoisonError},
     time::SystemTime,
 };
 
-type Stamp = (Option<SystemTime>, u64);
+/// Inode and status-change time tell an atomic replace or in-place rewrite
+/// apart from the previous file even when size and modification time match.
+#[cfg(unix)]
+type Identity = (u64, i64, i64);
+#[cfg(not(unix))]
+type Identity = ();
+type Stamp = (SystemTime, u64, Identity);
 type Cache = HashMap<PathBuf, (Stamp, Arc<Value>)>;
 
 static CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(Default::default);
+
+fn stamp(meta: &std::fs::Metadata) -> Option<Stamp> {
+    #[cfg(unix)]
+    let identity = {
+        use std::os::unix::fs::MetadataExt;
+        (meta.ino(), meta.ctime(), meta.ctime_nsec())
+    };
+    #[cfg(not(unix))]
+    let identity = ();
+    Some((meta.modified().ok()?, meta.len(), identity))
+}
 
 /// The config at `path` with only `mcpServers`, `oauthAccount` and each
 /// project's `mcpServers`.
 pub(crate) fn read(path: &Path) -> Option<Arc<Value>> {
     let metadata = std::fs::metadata(path).ok()?;
-    let stamp = (metadata.modified().ok(), metadata.len());
-    if let Some((cached, config)) = CACHE.lock().unwrap().get(path) {
-        if *cached == stamp {
-            return Some(config.clone());
+    let stamp = stamp(&metadata);
+    if let Some(stamp) = stamp {
+        if let Some((cached, config)) = CACHE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(path)
+        {
+            if *cached == stamp {
+                return Some(config.clone());
+            }
         }
     }
     let raw = std::fs::read_to_string(path).ok()?;
     let config = Arc::new(prune(crate::util::jsonc::parse(&raw).ok()?));
-    CACHE
-        .lock()
-        .unwrap()
-        .insert(path.to_path_buf(), (stamp, config.clone()));
+    if let Some(stamp) = stamp {
+        CACHE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(path.to_path_buf(), (stamp, config.clone()));
+    }
     Some(config)
 }
 
@@ -91,5 +116,47 @@ mod tests {
         let changed = read(&path).unwrap();
         assert!(!Arc::ptr_eq(&first, &changed));
         assert_eq!(*changed, json!({"mcpServers": {"other": {}}}));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_same_size_replace_within_one_mtime_tick_is_read_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".claude.json");
+        let record = |email: &str| {
+            json!({
+                "oauthAccount": {"emailAddress": email},
+                "mcpServers": {"docs": {"command": "npx"}}
+            })
+            .to_string()
+        };
+        std::fs::write(&path, record("first@example.com")).unwrap();
+        let first = read(&path).unwrap();
+        assert_eq!(
+            first["oauthAccount"]["emailAddress"],
+            json!("first@example.com")
+        );
+
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let staged = dir.path().join(".claude.json.staged");
+        std::fs::write(&staged, record("other@example.com")).unwrap();
+        assert_eq!(
+            std::fs::metadata(&staged).unwrap().len(),
+            std::fs::metadata(&path).unwrap().len()
+        );
+        std::fs::File::options()
+            .write(true)
+            .open(&staged)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        std::fs::rename(&staged, &path).unwrap();
+
+        let replaced = read(&path).unwrap();
+        assert!(!Arc::ptr_eq(&first, &replaced));
+        assert_eq!(
+            replaced["oauthAccount"]["emailAddress"],
+            json!("other@example.com")
+        );
     }
 }
