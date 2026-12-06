@@ -2228,6 +2228,89 @@ mod native_input_tests {
             .unwrap();
     }
     #[gpui::test]
+    fn clicking_the_last_character_of_a_line_puts_the_caret_on_its_nearer_side(
+        cx: &mut TestAppContext,
+    ) {
+        let window = field(cx, false);
+        replace(window, "alpha beta\ngamma", cx);
+        for (at, across, shift, expected) in [
+            (9, 0.25, false, 9..9),
+            (9, 0.75, false, 10..10),
+            (15, 0.25, false, 15..15),
+            (15, 0.75, false, 16..16),
+            (9, 0.25, true, 0..9),
+        ] {
+            window
+                .update(cx, |i, w, cx| {
+                    if shift {
+                        i.select_range(0..0, cx);
+                    }
+                    let start = i.position(at);
+                    let end = i.position(i.next(at));
+                    let width = if end.y == start.y {
+                        end.x - start.x
+                    } else {
+                        px(8.)
+                    };
+                    i.mouse_down(
+                        &MouseDownEvent {
+                            position: i.bounds.unwrap().origin
+                                + point(start.x + width * across, start.y + i.row_height() / 2.),
+                            modifiers: gpui::Modifiers {
+                                shift,
+                                ..Default::default()
+                            },
+                            click_count: 1,
+                            ..Default::default()
+                        },
+                        w,
+                        cx,
+                    );
+                    i.end_drag();
+                    assert_eq!(i.selection, expected, "{at} {across}");
+                })
+                .unwrap();
+        }
+        // Also verify the last character of a wrapped visual row and of the final wrapped row.
+        replace(window, &"a".repeat(80), cx);
+        let first_row_len = window
+            .update(cx, |i, _, _| {
+                (1..80).find(|at| i.position(*at).y > px(0.)).unwrap() - 1
+            })
+            .unwrap();
+        for (at, across, expected) in [
+            (
+                first_row_len - 1,
+                0.25,
+                (first_row_len - 1)..(first_row_len - 1),
+            ),
+            (first_row_len - 1, 0.75, first_row_len..first_row_len),
+            (79, 0.25, 79..79),
+            (79, 0.75, 80..80),
+        ] {
+            window
+                .update(cx, |i, w, cx| {
+                    let start = i.position(at);
+                    let end = i.position(i.next(at));
+                    assert_eq!(end.y, start.y);
+                    let width = end.x - start.x;
+                    i.mouse_down(
+                        &MouseDownEvent {
+                            position: i.bounds.unwrap().origin
+                                + point(start.x + width * across, start.y + i.row_height() / 2.),
+                            click_count: 1,
+                            ..Default::default()
+                        },
+                        w,
+                        cx,
+                    );
+                    i.end_drag();
+                    assert_eq!(i.selection, expected, "wrapped {at} {across}");
+                })
+                .unwrap();
+        }
+    }
+    #[gpui::test]
     fn field_limits_and_disabled_editing_preserve_text(cx: &mut TestAppContext) {
         let window = field(cx, true);
         window

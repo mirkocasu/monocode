@@ -93,15 +93,11 @@ impl LineLayout {
             }
         }
 
-        if self.len == 1 {
-            if x > self.width / 2. {
-                return 1;
-            } else {
-                return 0;
-            }
+        if self.width - x < x - prev_x {
+            self.len
+        } else {
+            prev_index
         }
-
-        self.len
     }
 
     /// The x position of the character at the given index
@@ -1257,5 +1253,50 @@ mod tests {
                 glyph_ix: 8,
             }]
         );
+    }
+
+    #[test]
+    fn test_closest_index_for_x_last_character_picks_nearer_side() {
+        let multi = LineLayout {
+            font_size: px(16.),
+            width: px(30.),
+            ascent: px(12.),
+            descent: px(4.),
+            runs: vec![ShapedRun {
+                font_id: FontId(0),
+                glyphs: vec![glyph_at(0., 0), glyph_at(10., 1), glyph_at(20., 2)],
+            }],
+            len: 3,
+        };
+        assert_eq!(multi.closest_index_for_x(px(22.5)), 2);
+        assert_eq!(multi.closest_index_for_x(px(25.)), 2);
+        assert_eq!(multi.closest_index_for_x(px(27.5)), 3);
+        assert_eq!(multi.closest_index_for_x(px(40.)), 3);
+
+        let single_ascii = LineLayout {
+            font_size: px(16.),
+            width: px(10.),
+            ascent: px(12.),
+            descent: px(4.),
+            runs: vec![ShapedRun {
+                font_id: FontId(0),
+                glyphs: vec![glyph_at(0., 0)],
+            }],
+            len: 1,
+        };
+        assert_eq!(single_ascii.closest_index_for_x(px(2.5)), 0);
+        assert_eq!(single_ascii.closest_index_for_x(px(5.)), 0);
+        assert_eq!(single_ascii.closest_index_for_x(px(7.5)), 1);
+
+        let single_multibyte = LineLayout {
+            len: 2,
+            ..single_ascii
+        };
+        assert_eq!(single_multibyte.closest_index_for_x(px(2.5)), 0);
+        assert_eq!(single_multibyte.closest_index_for_x(px(7.5)), 2);
+
+        let empty = LineLayout::default();
+        assert_eq!(empty.closest_index_for_x(px(0.)), 0);
+        assert_eq!(empty.closest_index_for_x(px(5.)), 0);
     }
 }
