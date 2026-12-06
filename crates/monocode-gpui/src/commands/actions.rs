@@ -30,6 +30,7 @@ actions!(
         MoveProjectBack,
         MoveProjectForward,
         SwitchModel,
+        ChangeEffort,
         ToggleRightPanel,
         SplitRight,
         SplitDown,

@@ -118,6 +118,16 @@ pub(crate) static SWITCH_MODEL: Command = command(
         action: |_| Box::new(SwitchModel),
     }],
 );
+pub(crate) static CHANGE_EFFORT: Command = command(
+    "App: Change Effort",
+    &[Bind {
+        scope: Scope::Workspace,
+        // The floating Mono chat is its own window, outside the workspace.
+        context: "Workspace || MonoFloating",
+        keys: &["secondary-/"],
+        action: |_| Box::new(ChangeEffort),
+    }],
+);
 pub(crate) static RELOAD: Command = command(
     "View: Reload",
     &[workspace(&["secondary-shift-r"], |_| Box::new(Reload))],
@@ -423,6 +433,7 @@ pub(crate) static ALL: &[&Command] = &[
     &TOGGLE_SIDEBAR,
     &TOGGLE_RIGHT_PANEL,
     &SWITCH_MODEL,
+    &CHANGE_EFFORT,
     &RELOAD,
     &ZOOM_IN,
     &ZOOM_OUT,

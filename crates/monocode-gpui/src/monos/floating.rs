@@ -400,6 +400,20 @@ impl gpui::Render for Floating {
                     }
                 },
             ))
+            .on_action(cx.listener(
+                |this, _: &crate::commands::actions::ChangeEffort, window, cx| {
+                    if let Some(chat) = this
+                        .owner
+                        .read(cx)
+                        .roster
+                        .chats
+                        .get(&this.selected)
+                        .cloned()
+                    {
+                        chat.update(cx, |chat, cx| chat.toggle_effort_menu(window, cx));
+                    }
+                },
+            ))
             .child(
                 // The card's spread shadow: it shades the rail and the gaps
                 // around the chat, never the chat itself.

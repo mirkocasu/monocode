@@ -137,12 +137,66 @@ impl Conversation {
         if self.summary.work_item.is_some() {
             return;
         }
+        self.save_work_item(item, cx);
+    }
+    /// Links the session to a pull request opened by a completed tool call in
+    /// `update`, before `apply_update` moves `update.rows` into the transcript.
+    pub(super) fn link_opened_pull_request_from_update(
+        &mut self,
+        update: &crate::runtime::Update,
+        run: &super::Run,
+        cx: &mut Context<Self>,
+    ) {
+        if self.turn.submission_generation() != run.generation {
+            return;
+        }
+        if self.turn.stopping() && !update.finished() {
+            return;
+        }
+        let opened = update
+            .rows
+            .iter()
+            .filter(|row| row.role == monocode_core::transcript::Role::Tool)
+            .filter_map(|row| serde_json::from_str(&row.text).ok())
+            .find_map(|tool| monocode_core::session_groups::opened_pull_request(&tool));
+        if let Some(item) = opened {
+            self.link_opened_pull_request(item, cx);
+        }
+    }
+    /// A pull request the agent opened outranks an issue link but never
+    /// another pull request: the first one stays.
+    pub(super) fn link_opened_pull_request(
+        &mut self,
+        item: monocode_core::session_groups::WorkItem,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .summary
+            .work_item
+            .as_ref()
+            .is_some_and(|linked| linked.kind == "pr")
+        {
+            return;
+        }
+        self.save_work_item(item, cx);
+    }
+    fn save_work_item(
+        &mut self,
+        item: monocode_core::session_groups::WorkItem,
+        cx: &mut Context<Self>,
+    ) {
         self.summary.work_item = Some(item.clone());
+        let (done_tx, done_rx) = async_channel::bounded(1);
+        let prev = self.work_item_write.replace(done_rx);
         let store = self.store.clone();
         let id = self.summary.id;
         cx.background_executor()
             .spawn(async move {
+                if let Some(prev) = prev {
+                    let _ = prev.recv().await;
+                }
                 let _ = store.remote().set_work_item(id, Some(&item));
+                drop(done_tx);
             })
             .detach();
         cx.emit(SessionChanged::Summary);
@@ -326,5 +380,78 @@ mod tests {
             view.read_with(cx, |v, _| v.summary.work_item.clone()),
             manual
         );
+    }
+    #[gpui::test]
+    fn an_opened_pull_request_replaces_an_issue_link_but_not_an_earlier_pull_request(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let store =
+            Database::new(monocode_core::store::Store::open(Path::new(":memory:")).unwrap());
+        let summary = locked(&store).unwrap().create("claude", "/tmp").unwrap();
+        let id = summary.id;
+        let view = cx.new(|cx| Conversation::new(summary, store.clone(), cx));
+        let item = |url: &str| monocode_core::session_groups::parse_github_work_item(url).unwrap();
+        let (issue, first, second) = (
+            item("https://github.com/acme/app/issues/7"),
+            item("https://github.com/acme/app/pull/12"),
+            item("https://github.com/acme/app/pull/13"),
+        );
+        view.update(cx, |v, cx| {
+            // Queue both an issue write and a PR write back to back; serialized
+            // writes guarantee the PR link wins in storage too.
+            v.link_first_work_item(issue, cx);
+            v.link_opened_pull_request(first.clone(), cx);
+            v.link_opened_pull_request(second, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            view.read_with(cx, |v, _| v.summary.work_item.clone()),
+            Some(first.clone())
+        );
+        let saved = locked(&store).unwrap().sessions().unwrap();
+        let saved = saved.into_iter().find(|s| s.id == id).unwrap();
+        assert_eq!(saved.work_item, Some(first));
+    }
+    #[gpui::test]
+    fn opened_pull_request_from_update_links_completed_tool_row(cx: &mut gpui::TestAppContext) {
+        let store =
+            Database::new(monocode_core::store::Store::open(Path::new(":memory:")).unwrap());
+        let summary = locked(&store).unwrap().create("claude", "/tmp").unwrap();
+        let id = summary.id;
+        let view = cx.new(|cx| Conversation::new(summary, store.clone(), cx));
+        let mut tool = monocode_core::tool::ToolCall::new("t1", "Bash");
+        tool.input = serde_json::json!({"command": "gh pr create --fill"}).to_string();
+        tool.output = "https://github.com/acme/app/pull/99\n".into();
+        tool.state = monocode_core::tool::ToolState::Completed;
+        let row = monocode_core::transcript::Row {
+            role: monocode_core::transcript::Role::Tool,
+            text: serde_json::to_string(&tool).unwrap(),
+            first: true,
+            sent_at: None,
+            action: None,
+        };
+        let update = crate::runtime::Update::rows(0, &[row], "Working…");
+        view.update(cx, |v, cx| {
+            let run = crate::conversation::Run {
+                generation: v.turn.submission_generation(),
+                source_provider: "claude".into(),
+                source_account: String::new(),
+                worktree_message: String::new(),
+                model_id: None,
+            };
+            v.link_opened_pull_request_from_update(&update, &run, cx);
+        });
+        cx.run_until_parked();
+        let expected = monocode_core::session_groups::parse_github_work_item(
+            "https://github.com/acme/app/pull/99",
+        )
+        .unwrap();
+        assert_eq!(
+            view.read_with(cx, |v, _| v.summary.work_item.clone()),
+            Some(expected.clone())
+        );
+        let saved = locked(&store).unwrap().sessions().unwrap();
+        let saved = saved.into_iter().find(|s| s.id == id).unwrap();
+        assert_eq!(saved.work_item, Some(expected));
     }
 }
