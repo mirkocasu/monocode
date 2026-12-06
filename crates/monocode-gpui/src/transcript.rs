@@ -1550,10 +1550,7 @@ impl TranscriptView {
                             .child(if cx.reduce_motion() {
                                 div().child(label).into_any_element()
                             } else {
-                                crate::ui::live::shimmer(
-                                    label,
-                                    self.started.unwrap_or_else(Instant::now),
-                                )
+                                crate::ui::live::shimmer_on_clock(label)
                             })
                             .when(turn < self.source.len(), |d| {
                                 d.role(Role::Button).aria_label("Show activity").on_click(
@@ -5370,10 +5367,10 @@ impl TranscriptView {
                     )
                     .child(div().min_w_0().flex_1().truncate().child(
                         if active && !cx.reduce_motion() {
-                            crate::ui::live::shimmer(
-                                title,
-                                self.started.unwrap_or_else(Instant::now),
-                            )
+                            match self.started {
+                                Some(started) => crate::ui::live::shimmer(title, started),
+                                None => crate::ui::live::shimmer_on_clock(title),
+                            }
                         } else {
                             div().child(title).into_any_element()
                         },

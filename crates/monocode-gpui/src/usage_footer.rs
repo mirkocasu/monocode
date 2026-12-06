@@ -182,6 +182,40 @@ impl UsageFooter {
             cx.notify();
         }
     }
+    fn refresh_button(&self, cx: &Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let fetching = !self.account_removed(cx) && self.cached_usage(cx).fetching;
+        let classic = self.classic;
+        div()
+            .id("refresh-usage")
+            .role(Role::Button)
+            .aria_label("Refresh usage")
+            .when(fetching, |d| d.aria_description("Refreshing usage"))
+            .track_focus(&self.refresh_focus)
+            .tab_index(0)
+            .key_context("UsageRefresh")
+            .map(|d| {
+                if classic {
+                    d.size(px(18.)).rounded_md()
+                } else {
+                    d.size(px(20.)).ml(px(-4.)).rounded_full()
+                }
+            })
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .opacity(if fetching { 0.5 } else { 1. })
+            .when(!fetching, |d| d.hover(|s| s.bg(content(0.1))))
+            .child(if fetching {
+                crate::ui::live::turning("refresh", 12., crate::pulse::Rate::Half, content(0.55))
+                    .into_any_element()
+            } else {
+                icon("refresh", 12.).into_any_element()
+            })
+            .on_click(cx.listener(|this, _, _, cx| this.refresh(true, cx)))
+            .on_action(cx.listener(|this, _: &RefreshUsage, _, cx| this.refresh(true, cx)))
+    }
     fn refresh(&mut self, force: bool, cx: &mut Context<Self>) {
         if let Some(data) = crate::accounts::get(cx) {
             let key = self.key.clone();
@@ -825,7 +859,6 @@ impl Render for UsageFooter {
                 .or_else(|| state.error.as_ref().map(|e| e.message.clone()))
                 .unwrap_or_else(|| "Loading usage".into())
         };
-        let fetching = !removed && state.fetching;
         let tightest = (!removed)
             .then(|| {
                 state.snapshot.as_ref().and_then(|s| {
@@ -901,32 +934,7 @@ impl Render for UsageFooter {
                         cx.listener(|this, _: &ToggleUsage, window, cx| this.toggle(window, cx)),
                     ),
             )
-            .child(
-                div()
-                    .id("refresh-usage")
-                    .role(Role::Button)
-                    .aria_label("Refresh usage")
-                    .track_focus(&self.refresh_focus)
-                    .tab_index(0)
-                    .key_context("UsageRefresh")
-                    .map(|d| {
-                        if classic {
-                            d.size(px(18.)).rounded_md()
-                        } else {
-                            d.size(px(20.)).ml(px(-4.)).rounded_full()
-                        }
-                    })
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .opacity(if fetching { 0.5 } else { 1. })
-                    .when(!fetching, |d| d.hover(|s| s.bg(content(0.1))))
-                    .child(icon("refresh", 12.))
-                    .on_click(cx.listener(|this, _, _, cx| this.refresh(true, cx)))
-                    .on_action(cx.listener(|this, _: &RefreshUsage, _, cx| this.refresh(true, cx))),
-            )
+            .child(self.refresh_button(cx))
             .when(self.open, |d| {
                 d.child(
                     popover("usage-details", Anchor::Slot(self.anchor.clone()))
@@ -1393,5 +1401,82 @@ mod tests {
                 assert_eq!(snap.windows[1].used_percent, 39.);
             })
             .unwrap();
+    }
+
+    #[gpui::test]
+    fn refresh_motion_follows_fetch_reduced_motion_and_stops_when_idle(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let store = crate::store::Database::new(
+            monocode_core::store::Store::open(Path::new(":memory:")).unwrap(),
+        );
+        cx.update(|cx| {
+            bind(cx);
+            cx.set_reduce_motion(false);
+            crate::accounts::install(store, cx);
+        });
+        let data = cx.update(|cx| crate::accounts::get(cx).unwrap());
+        let (view, cx) = cx.add_window_view(|_, cx| UsageFooter::new(Kind::Codex, cx));
+        let codex = Key::new(Kind::Codex, Default::default(), None);
+        let claude = Key::new(Kind::Claude, Default::default(), None);
+
+        let check = |cx: &mut gpui::VisualTestContext, busy: bool, spinning: bool| {
+            cx.run_until_parked();
+            cx.executor().advance_clock(std::time::Duration::from_secs(2));
+            cx.run_until_parked();
+            cx.update(|_, cx| assert_eq!(crate::pulse::running(cx), spinning));
+            view.update(cx, |footer, cx| {
+                use gpui::Element;
+                let button = footer.refresh_button(cx);
+                assert_eq!(button.a11y_role(), Some(Role::Button));
+                let mut node = gpui::accesskit::Node::new(Role::Button);
+                button.write_a11y_info(&mut node);
+                assert_eq!(node.label(), Some("Refresh usage"));
+                assert_eq!(
+                    node.description(),
+                    if busy { Some("Refreshing usage") } else { None }
+                );
+            });
+        };
+
+        // Idle: not spinning, no pulse wakeups.
+        check(cx, false, false);
+
+        // Fetching starts: rotates and sets "Refreshing usage".
+        data.update(cx, |data, cx| {
+            data.set_usage_fetching(codex.clone(), true, cx)
+        });
+        check(cx, true, true);
+
+        // Reduced motion stops the pulse while keeping the accessible description.
+        cx.update(|_, cx| cx.set_reduce_motion(true));
+        view.update(cx, |_, cx| cx.notify());
+        check(cx, true, false);
+        cx.update(|_, cx| cx.set_reduce_motion(false));
+        view.update(cx, |_, cx| cx.notify());
+        check(cx, true, true);
+
+        // Switching to a provider that is not fetching stops spinning immediately.
+        view.update(cx, |footer, cx| {
+            footer.context(
+                Kind::Claude,
+                Default::default(),
+                None,
+                "/fixture".into(),
+                None,
+                cx,
+            );
+        });
+        check(cx, false, false);
+
+        // Fetching Claude spins again, then completing parks the pulse cleanly.
+        data.update(cx, |data, cx| {
+            data.set_usage_fetching(claude.clone(), true, cx)
+        });
+        check(cx, true, true);
+        data.update(cx, |data, cx| {
+            data.set_usage_entry(claude.clone(), Snapshot::default(), cx)
+        });
+        check(cx, false, false);
     }
 }
