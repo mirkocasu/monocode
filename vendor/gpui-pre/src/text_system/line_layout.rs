@@ -248,7 +248,9 @@ impl LineLayout {
             let next_x = glyphs.peek().map_or(self.width, |(_, _, x)| *x);
             let width = next_x - last_boundary_x;
 
-            if width > wrap_width && boundary > last_boundary {
+            // Spaces at the end of a row hang past the wrap width, as in NSTextView and CSS,
+            // so they never move the word before them to the next row.
+            if ch != ' ' && width > wrap_width && boundary > last_boundary {
                 // When used line_clamp, we should limit the number of lines.
                 if let Some(max_lines) = max_lines
                     && boundaries.len() >= max_lines.saturating_sub(1)
@@ -407,7 +409,9 @@ impl WrappedLineLayout {
         position_in_unwrapped_line.x += wrapped_line_start_x;
         if position_in_unwrapped_line.x < wrapped_line_start_x {
             Err(wrapped_line_start_index)
-        } else if position_in_unwrapped_line.x >= wrapped_line_end_x {
+        } else if position_in_unwrapped_line.x >= wrapped_line_end_x
+            || (closest && self.wrap_width.is_some_and(|w| position.x >= w))
+        {
             Err(wrapped_line_end_index)
         } else {
             if closest {
@@ -447,6 +451,7 @@ impl WrappedLineLayout {
             } else {
                 let line_start_x = self.unwrapped_layout.x_for_index(line_start_ix);
                 let x = self.unwrapped_layout.x_for_index(index) - line_start_x;
+                let x = self.wrap_width.map_or(x, |wrap_width| x.min(wrap_width));
                 return Some(point(x, line_y));
             }
         }
@@ -1188,5 +1193,69 @@ mod tests {
 
         let positions = glyph_x_positions(&layout);
         assert_eq!(positions, vec![0.5, 0.5]);
+    }
+
+    #[test]
+    fn test_hanging_spaces_do_not_wrap_and_clamp_caret_and_hit_test() {
+        let text = "aa bb   ";
+        let glyphs: Vec<_> = text
+            .char_indices()
+            .enumerate()
+            .map(|(ix, (byte_ix, _))| glyph_at(ix as f32 * 10., byte_ix))
+            .collect();
+        let layout = LineLayout {
+            font_size: px(16.),
+            width: px(80.),
+            ascent: px(12.),
+            descent: px(4.),
+            runs: vec![ShapedRun {
+                font_id: FontId(0),
+                glyphs,
+            }],
+            len: text.len(),
+        };
+        let wrap_width = px(50.);
+        let boundaries = layout.compute_wrap_boundaries(text, wrap_width, None);
+        assert!(boundaries.is_empty());
+
+        let wrapped = WrappedLineLayout {
+            unwrapped_layout: Arc::new(layout),
+            wrap_boundaries: boundaries,
+            wrap_width: Some(wrap_width),
+        };
+        assert_eq!(
+            wrapped.position_for_index(text.len(), px(20.)),
+            Some(point(wrap_width, px(0.)))
+        );
+        assert_eq!(
+            wrapped.closest_index_for_position(point(wrap_width, px(10.)), px(20.)),
+            Err(text.len())
+        );
+
+        let text_next = "aa bb   c";
+        let glyphs_next: Vec<_> = text_next
+            .char_indices()
+            .enumerate()
+            .map(|(ix, (byte_ix, _))| glyph_at(ix as f32 * 10., byte_ix))
+            .collect();
+        let layout_next = LineLayout {
+            font_size: px(16.),
+            width: px(90.),
+            ascent: px(12.),
+            descent: px(4.),
+            runs: vec![ShapedRun {
+                font_id: FontId(0),
+                glyphs: glyphs_next,
+            }],
+            len: text_next.len(),
+        };
+        let boundaries_next = layout_next.compute_wrap_boundaries(text_next, wrap_width, None);
+        assert_eq!(
+            boundaries_next.as_slice(),
+            &[WrapBoundary {
+                run_ix: 0,
+                glyph_ix: 8,
+            }]
+        );
     }
 }
