@@ -73,7 +73,7 @@ mod tasks;
 pub use rewind::{rewind_last_turn, supports_rewind, RewindError};
 #[cfg(all(test, unix))]
 mod text_tests;
-pub use kind::{Facts, Kind, VisualTools, Wire};
+pub use kind::{Facts, Kind, UpdateFeed, VisualTools, Wire};
 
 /// Provider launch and frame tracing on stderr, for local diagnosis. Builds
 /// without the `trace` feature never read the switch.
@@ -290,6 +290,52 @@ fn executable(path: &Path) -> bool {
     {
         true
     }
+}
+
+#[cfg(windows)]
+pub(crate) const AGY_BINARY: &str = "agy.exe";
+#[cfg(not(windows))]
+pub(crate) const AGY_BINARY: &str = "agy";
+
+fn is_agy_binary(path: &Path) -> bool {
+    path.file_stem()
+        .and_then(|stem| stem.to_str())
+        .is_some_and(|stem| stem.eq_ignore_ascii_case("agy"))
+}
+
+/// Resolves the `agy` CLI binary backing Antigravity so subcommands like
+/// `agy --version`, `agy update` and `agy usage --json` never invoke a wrapper
+/// that hardcodes `agy acp`.
+pub(crate) fn resolve_agy_from(resolved: &Path, extra_candidates: &[PathBuf]) -> Option<PathBuf> {
+    if !resolved.is_file() {
+        return None;
+    }
+    if is_agy_binary(resolved) {
+        return Some(resolved.to_path_buf());
+    }
+    if let Some(sibling) = resolved.parent().map(|dir| dir.join(AGY_BINARY)) {
+        if sibling.is_file() {
+            return Some(sibling);
+        }
+    }
+    extra_candidates.iter().find(|p| p.is_file()).cloned()
+}
+
+pub(crate) fn resolve_agy_binary() -> Option<PathBuf> {
+    let resolved = resolve(Kind::Antigravity)?;
+    let mut extras = Vec::new();
+    if let Some(found) = crate::util::env::resolve_gui_binary("agy") {
+        extras.push(found);
+    }
+    if let Some(home) = crate::util::env::home() {
+        extras.push(home.join(".local/bin").join(AGY_BINARY));
+        extras.push(home.join(".gemini/bin").join(AGY_BINARY));
+        #[cfg(windows)]
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            extras.push(PathBuf::from(local).join("agy/bin").join(AGY_BINARY));
+        }
+    }
+    resolve_agy_from(&resolved, &extras)
 }
 
 /// On resume, Claude Code replays a background-task notification from the

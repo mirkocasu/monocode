@@ -45,6 +45,15 @@ pub enum VisualTools {
     Missing,
 }
 
+/// Where the launch-time harness update checker looks for the latest version.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UpdateFeed {
+    /// `https://registry.npmjs.org/<package>/latest` JSON with a `version` field.
+    Npm(&'static str),
+    /// Antigravity CLI's official platform release manifest JSON with a `version` field.
+    AntigravityManifest,
+}
+
 pub struct Facts {
     pub id: &'static str,
     pub label: &'static str,
@@ -70,8 +79,8 @@ pub struct Facts {
     pub triage_models: &'static [&'static str],
     /// Project- and home-relative directory holding this provider's skills.
     pub skills_dir: Option<&'static str>,
-    /// The npm package whose latest version is the update feed.
-    pub npm_package: Option<&'static str>,
+    /// Where the harness update checker finds the latest version.
+    pub update_feed: Option<UpdateFeed>,
     /// Arguments of the CLI's own updater.
     pub update_args: Option<&'static [&'static str]>,
     /// Whether accounts are managed for this provider.
@@ -116,7 +125,7 @@ const BASE: Facts = Facts {
     quick_text: false,
     triage_models: &[],
     skills_dir: None,
-    npm_package: None,
+    update_feed: None,
     update_args: None,
     accounts: false,
     profiles: false,
@@ -146,7 +155,7 @@ const CODEX: Facts = Facts {
     quick_text: true,
     triage_models: &["gpt-6-luna", "gpt-5.6-luna"],
     skills_dir: Some(".codex/skills"),
-    npm_package: Some("@openai/codex"),
+    update_feed: Some(UpdateFeed::Npm("@openai/codex")),
     update_args: Some(&["update"]),
     accounts: true,
     profiles: true,
@@ -168,7 +177,7 @@ const CLAUDE: Facts = Facts {
     quick_text: true,
     triage_models: &["haiku", "claude-haiku-5-5"],
     skills_dir: Some(".claude/skills"),
-    npm_package: Some("@anthropic-ai/claude-code"),
+    update_feed: Some(UpdateFeed::Npm("@anthropic-ai/claude-code")),
     update_args: Some(&["update"]),
     accounts: true,
     profiles: true,
@@ -217,7 +226,7 @@ const OPENCODE: Facts = Facts {
     catalog_effort_keys: &["variant"],
     quick_text: true,
     skills_dir: Some(".opencode/skills"),
-    npm_package: Some("opencode-ai"),
+    update_feed: Some(UpdateFeed::Npm("opencode-ai")),
     update_args: Some(&["upgrade"]),
     visual_tools: VisualTools::Missing,
     hidden_controls: &["agent"],
@@ -231,6 +240,8 @@ const ANTIGRAVITY: Facts = Facts {
     install_dirs: &[".local/share/agy-acp"],
     install_name: "Antigravity ACP server (agy_acp_server.par)",
     catalog_effort_keys: &["effort"],
+    update_feed: Some(UpdateFeed::AntigravityManifest),
+    update_args: Some(&["update"]),
     side_threads: false,
     ..BASE
 };
@@ -245,7 +256,7 @@ const PI: Facts = Facts {
     quick_text: true,
     triage_models: &["openai-codex/gpt-6-luna", "openai-codex/gpt-5.6-luna"],
     skills_dir: Some(".pi/skills"),
-    npm_package: Some("@earendil-works/pi-coding-agent"),
+    update_feed: Some(UpdateFeed::Npm("@earendil-works/pi-coding-agent")),
     update_args: Some(&["update", "--self"]),
     visual_tools: VisualTools::Missing,
     cli_aliases: &["pi-coding-agent"],
@@ -455,7 +466,7 @@ mod tests {
             );
             assert_ne!(facts.wire, Wire::None, "{} has no transport", facts.id);
             assert_eq!(
-                facts.npm_package.is_some(),
+                facts.update_feed.is_some(),
                 facts.update_args.is_some(),
                 "{} needs both an update feed and an updater",
                 facts.id
