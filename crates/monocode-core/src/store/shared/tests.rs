@@ -1408,10 +1408,7 @@ fn fresh_native_turn_receipts_persist_source_fields_without_changing_saved_prove
     assert_eq!(source[0]["turnMetrics"]["apiDurationMs"], 1200);
     let restored = store.turn_receipts(session.id).unwrap();
     assert_eq!(restored[&turn].completed_at, Some(5100));
-    assert_eq!(
-        restored[&turn].metrics.unwrap().api_duration_ms,
-        Some(1200)
-    );
+    assert_eq!(restored[&turn].metrics.unwrap().api_duration_ms, Some(1200));
     assert_eq!(store.load(session.id).unwrap().rows, transcript.rows);
     receipts.get_mut(&turn).unwrap().model = "Wrong later picker".into();
     store.save_turn_receipts(session.id, &receipts).unwrap();
@@ -2063,7 +2060,10 @@ fn interleaved_busy_regular_sessions_stay_zero_read_and_single_update() {
     other
         .execute(
             "UPDATE sessions SET blocks_json=?2 WHERE id=?1",
-            params![original, r#"[{"id":"ext","role":"user","text":"External"}]"#],
+            params![
+                original,
+                r#"[{"id":"ext","role":"user","text":"External"}]"#
+            ],
         )
         .unwrap();
     let err = store.write_rows(*id, 0, &t.rows).unwrap_err();

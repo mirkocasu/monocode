@@ -107,7 +107,13 @@ pub(crate) fn collect(
                 call.panel_kind() == Some(PanelKind::Tasks)
             };
             if standalone {
-                flush(at, &mut members, &mut calls, &mut latest_thought, &mut result);
+                flush(
+                    at,
+                    &mut members,
+                    &mut calls,
+                    &mut latest_thought,
+                    &mut result,
+                );
                 leading = false;
                 at = end;
                 continue;
@@ -116,13 +122,25 @@ pub(crate) fn collect(
             // burying them in an unrelated group of reads, commands or reasoning.
             let compaction = call.is_milestone();
             if compaction {
-                flush(at, &mut members, &mut calls, &mut latest_thought, &mut result);
+                flush(
+                    at,
+                    &mut members,
+                    &mut calls,
+                    &mut latest_thought,
+                    &mut result,
+                );
             }
             members.push(at);
             calls.push(call);
             leading = false;
             if compaction {
-                flush(end, &mut members, &mut calls, &mut latest_thought, &mut result);
+                flush(
+                    end,
+                    &mut members,
+                    &mut calls,
+                    &mut latest_thought,
+                    &mut result,
+                );
             }
         } else if *role == RowRole::Visual {
             // A visual published mid-work belongs to that work; it must not
@@ -133,7 +151,13 @@ pub(crate) fn collect(
                 result.hidden.extend(members.drain(..));
                 latest_thought = None;
             }
-            flush(at, &mut members, &mut calls, &mut latest_thought, &mut result);
+            flush(
+                at,
+                &mut members,
+                &mut calls,
+                &mut latest_thought,
+                &mut result,
+            );
             if rows[at].is_prompt() {
                 leading = true;
             } else if *role != RowRole::System {

@@ -289,12 +289,13 @@ pub(crate) fn phase_header(
     } else {
         summary(tools, live)
     };
-    if live && !has_failed_agent {
-        if let Some(thought) = latest_thought {
-            let line = thought_summary(thought);
-            if !line.is_empty() {
-                return (line, kind);
-            }
+    if live
+        && !has_failed_agent
+        && let Some(thought) = latest_thought
+    {
+        let line = thought_summary(thought);
+        if !line.is_empty() {
+            return (line, kind);
         }
     }
     (default_title, kind)
@@ -457,7 +458,7 @@ mod tests {
         let read = presented("Read", json!({"file_path": "/repo/src/a.rs"}));
         assert_eq!(
             phase_header(
-                &[read.clone()],
+                std::slice::from_ref(&read),
                 true,
                 Some("**Checking the tracker.**\n\nNext line.")
             ),
@@ -470,12 +471,20 @@ mod tests {
         );
         // Code-only thought falls back to counting tool calls.
         assert_eq!(
-            phase_header(&[read.clone()], true, Some("```sh\nnpm test\n```")),
+            phase_header(
+                std::slice::from_ref(&read),
+                true,
+                Some("```sh\nnpm test\n```")
+            ),
             ("Reading a.rs".into(), Kind::Research)
         );
         // Settled phases never expose private thoughts.
         assert_eq!(
-            phase_header(&[read.clone()], false, Some("Checking the tracker.")),
+            phase_header(
+                std::slice::from_ref(&read),
+                false,
+                Some("Checking the tracker.")
+            ),
             ("Read a.rs".into(), Kind::Research)
         );
         assert_eq!(

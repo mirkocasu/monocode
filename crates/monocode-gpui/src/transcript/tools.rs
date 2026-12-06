@@ -1277,10 +1277,13 @@ mod tests {
             view.toggle_phase(1, false, cx);
             view.streaming(false, cx);
             assert_eq!(phase_title(view).as_deref(), Some("Read detector.rs"));
+        });
 
-            // With collapse_tool_groups enabled, a reasoning-only live phase also tracks its newest thought.
+        // With collapse_tool_groups enabled, a reasoning-only live phase also tracks its newest thought.
+        let reasoning_only = cx.new(|_| TranscriptView::new());
+        reasoning_only.update(cx, |view, cx| {
+            view.smooth_reveal = false;
             view.collapse_groups = true;
-            view.indexed.phases.clear();
             view.streaming(true, cx);
             view.patch(
                 0,

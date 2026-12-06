@@ -1060,103 +1060,104 @@ impl Store {
             return Ok(());
         }
         self.transaction(|| {
-        let mut blocks = self.current_blocks(id)?;
-        let (session_provider, session_model): (String, String) = sql(self.conn.query_row(
-            "SELECT harness,model FROM sessions WHERE id=?1",
-            [self.persisted_session_id(id)?],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        ))?;
-        let mut offset = 0;
-        let mut changed = false;
-        for block in &mut blocks {
-            let rows = blocks::project(std::slice::from_ref(block))?;
-            let turn = rows
-                .iter()
-                .rposition(Row::is_prompt)
-                .map(|prompt| offset + prompt + 1);
-            offset += rows.len();
-            let Some(info) = turn.and_then(|turn| turns.get(&turn)) else {
-                continue;
-            };
-            let mut fields = Vec::new();
-            if !info.provider.is_empty() && (!info.model.is_empty() || info.model_id.is_some()) {
-                let mut model = json!({"harness":info.provider});
-                if !info.model.is_empty() {
-                    model["name"] = json!(info.model);
-                }
-                if let Some(id) = &info.model_id {
-                    model["id"] = json!(if info.provider == session_provider
-                        && native_model(&session_model, &session_provider).as_ref() == Some(id)
-                    {
-                        session_model.clone()
-                    } else if id.starts_with(&format!("{}:", info.provider)) {
-                        id.clone()
-                    } else {
-                        desktop_model(Some(id), &info.provider)
-                    });
-                }
-                fields.push(("turnModel", model));
-            }
-            if info.has_duration() {
-                fields.push(("durationMs", json!(info.duration_ms)));
-            }
-            if let Some(id) = &info.provider_turn_id {
-                fields.push(("providerTurnId", json!(id)));
-            }
-            if let Some(at) = info.started_at {
-                // A native root prompt is written with its send time before
-                // its turn receipt arrives; the desktop schema calls it startedAt.
-                // A message sent after that start is a steer, never its root.
-                if block["id"]
-                    .as_str()
-                    .is_some_and(|id| id.starts_with("gpui-"))
-                    && block["startedAt"].is_null()
-                    && block["sentAt"]
-                        .as_u64()
-                        .is_none_or(|sent| at.saturating_add(START_SLACK_MS) >= sent)
+            let mut blocks = self.current_blocks(id)?;
+            let (session_provider, session_model): (String, String) = sql(self.conn.query_row(
+                "SELECT harness,model FROM sessions WHERE id=?1",
+                [self.persisted_session_id(id)?],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            ))?;
+            let mut offset = 0;
+            let mut changed = false;
+            for block in &mut blocks {
+                let rows = blocks::project(std::slice::from_ref(block))?;
+                let turn = rows
+                    .iter()
+                    .rposition(Row::is_prompt)
+                    .map(|prompt| offset + prompt + 1);
+                offset += rows.len();
+                let Some(info) = turn.and_then(|turn| turns.get(&turn)) else {
+                    continue;
+                };
+                let mut fields = Vec::new();
+                if !info.provider.is_empty() && (!info.model.is_empty() || info.model_id.is_some())
                 {
-                    block["startedAt"] = json!(at);
-                    if block["sentAt"].as_u64() == Some(at) {
-                        block.as_object_mut().unwrap().remove("sentAt");
+                    let mut model = json!({"harness":info.provider});
+                    if !info.model.is_empty() {
+                        model["name"] = json!(info.model);
                     }
-                    changed = true;
+                    if let Some(id) = &info.model_id {
+                        model["id"] = json!(if info.provider == session_provider
+                            && native_model(&session_model, &session_provider).as_ref() == Some(id)
+                        {
+                            session_model.clone()
+                        } else if id.starts_with(&format!("{}:", info.provider)) {
+                            id.clone()
+                        } else {
+                            desktop_model(Some(id), &info.provider)
+                        });
+                    }
+                    fields.push(("turnModel", model));
                 }
-            }
-            if let Some(metrics) = info.metrics.filter(|metrics| metrics.reported()) {
-                let mut value = json!({
-                    "inputTokens": metrics.input_tokens,
-                    "outputTokens": metrics.output_tokens,
-                    "cacheReadTokens": metrics.cache_read_tokens,
-                    "cacheWriteTokens": metrics.cache_write_tokens,
-                    "cacheHitPercent": metrics.cache_hit_percent,
-                });
-                if let Some(api_duration_ms) = metrics.api_duration_ms {
-                    value["apiDurationMs"] = json!(api_duration_ms);
+                if info.has_duration() {
+                    fields.push(("durationMs", json!(info.duration_ms)));
                 }
-                fields.push(("turnMetrics", value));
-            }
-            for (key, value) in fields {
-                if block[key].is_null() {
-                    block[key] = value;
-                    changed = true;
-                } else if key == "turnModel" {
-                    if let (Some(saved), Some(incoming)) =
-                        (block[key].as_object_mut(), value.as_object())
+                if let Some(id) = &info.provider_turn_id {
+                    fields.push(("providerTurnId", json!(id)));
+                }
+                if let Some(at) = info.started_at {
+                    // A native root prompt is written with its send time before
+                    // its turn receipt arrives; the desktop schema calls it startedAt.
+                    // A message sent after that start is a steer, never its root.
+                    if block["id"]
+                        .as_str()
+                        .is_some_and(|id| id.starts_with("gpui-"))
+                        && block["startedAt"].is_null()
+                        && block["sentAt"]
+                            .as_u64()
+                            .is_none_or(|sent| at.saturating_add(START_SLACK_MS) >= sent)
                     {
-                        for (name, value) in incoming {
-                            if !saved.contains_key(name) {
-                                saved.insert(name.clone(), value.clone());
-                                changed = true;
+                        block["startedAt"] = json!(at);
+                        if block["sentAt"].as_u64() == Some(at) {
+                            block.as_object_mut().unwrap().remove("sentAt");
+                        }
+                        changed = true;
+                    }
+                }
+                if let Some(metrics) = info.metrics.filter(|metrics| metrics.reported()) {
+                    let mut value = json!({
+                        "inputTokens": metrics.input_tokens,
+                        "outputTokens": metrics.output_tokens,
+                        "cacheReadTokens": metrics.cache_read_tokens,
+                        "cacheWriteTokens": metrics.cache_write_tokens,
+                        "cacheHitPercent": metrics.cache_hit_percent,
+                    });
+                    if let Some(api_duration_ms) = metrics.api_duration_ms {
+                        value["apiDurationMs"] = json!(api_duration_ms);
+                    }
+                    fields.push(("turnMetrics", value));
+                }
+                for (key, value) in fields {
+                    if block[key].is_null() {
+                        block[key] = value;
+                        changed = true;
+                    } else if key == "turnModel" {
+                        if let (Some(saved), Some(incoming)) =
+                            (block[key].as_object_mut(), value.as_object())
+                        {
+                            for (name, value) in incoming {
+                                if !saved.contains_key(name) {
+                                    saved.insert(name.clone(), value.clone());
+                                    changed = true;
+                                }
                             }
                         }
                     }
                 }
             }
-        }
-        if changed {
-            self.store_blocks(id, &blocks)?;
-        }
-        Ok(())
+            if changed {
+                self.store_blocks(id, &blocks)?;
+            }
+            Ok(())
         })
     }
     pub fn context_usage(&self, id: i64) -> Result<Option<Usage>, String> {
@@ -1307,7 +1308,14 @@ impl Store {
             block_rows.push(projected.len());
             rows.extend(projected);
         }
-        self.remember_blocks(id, &raw, &blocks, &block_rows, data_version, untracked_changes)?;
+        self.remember_blocks(
+            id,
+            &raw,
+            &blocks,
+            &block_rows,
+            data_version,
+            untracked_changes,
+        )?;
         Ok(Transcript { rows })
     }
     /// Notes the revision of a whole history just read, and keeps it for the
@@ -1423,7 +1431,14 @@ impl Store {
                 block_rows.push(projected.len());
                 rows.extend(projected);
             }
-            self.remember_blocks(id, &raw, &blocks, &block_rows, data_version, untracked_changes)?;
+            self.remember_blocks(
+                id,
+                &raw,
+                &blocks,
+                &block_rows,
+                data_version,
+                untracked_changes,
+            )?;
             blob_blocks = blocks;
             before = None;
         }

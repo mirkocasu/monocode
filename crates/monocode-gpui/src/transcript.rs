@@ -3825,11 +3825,8 @@ impl TranscriptView {
                             .map(|r| r.text.as_str())
                             .collect::<String>()
                     });
-                let (title, kind) = crate::activity::phase_header(
-                    &group.calls,
-                    active,
-                    latest_thought.as_deref(),
-                );
+                let (title, kind) =
+                    crate::activity::phase_header(&group.calls, active, latest_thought.as_deref());
                 self.rows.push(UiRow::unkeyed(
                     Body::Phase {
                         title,

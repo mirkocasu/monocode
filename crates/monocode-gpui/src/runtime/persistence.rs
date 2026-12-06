@@ -446,7 +446,10 @@ mod tests {
         // while boundaries still flush immediately.
         pending.changed(transcript.append(" more"));
         assert!(!pending.due(false, now + SAVE_INTERVAL));
-        assert!(!pending.due(false, now + MAX_BLOB_SAVE_INTERVAL - Duration::from_millis(1)));
+        assert!(!pending.due(
+            false,
+            now + MAX_BLOB_SAVE_INTERVAL - Duration::from_millis(1)
+        ));
         assert!(pending.due(false, now + MAX_BLOB_SAVE_INTERVAL));
         assert!(pending.due(true, now));
 
@@ -462,7 +465,10 @@ mod tests {
             save_interval_for(true, ADAPTIVE_BLOB_CEILING * 4),
             SAVE_INTERVAL
         );
-        assert_eq!(save_interval_for(false, ADAPTIVE_BLOB_THRESHOLD), SAVE_INTERVAL);
+        assert_eq!(
+            save_interval_for(false, ADAPTIVE_BLOB_THRESHOLD),
+            SAVE_INTERVAL
+        );
         assert!(
             save_interval_for(false, ADAPTIVE_BLOB_THRESHOLD * 4) > SAVE_INTERVAL
                 && save_interval_for(false, ADAPTIVE_BLOB_THRESHOLD * 4) < MAX_BLOB_SAVE_INTERVAL
