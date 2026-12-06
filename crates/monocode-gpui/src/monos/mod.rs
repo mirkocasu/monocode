@@ -426,6 +426,34 @@ impl Monos {
         self.parent_window = Some(window.window_handle());
         self.sync_status(cx);
     }
+    #[cfg(any(target_os = "macos", test))]
+    fn status_menu_quit_hook() -> fn(&mut App) {
+        crate::quit
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    fn run_status_action(&mut self, id: &str, cx: &mut Context<Self>) {
+        if id == "quit" {
+            Self::status_menu_quit_hook()(cx);
+        } else if id == "composer" {
+            // The composer is its own panel: the workspace window
+            // stays where it is.
+            if let Some(handle) = self.parent_window {
+                let owner = self.owner.clone();
+                let app: &mut App = cx;
+                app.defer(move |cx| {
+                    let _ = handle.update(cx, |_, window, cx| {
+                        let _ = owner.update(cx, |o, cx| o.mono_quick_compose(window, cx));
+                    });
+                });
+            }
+        } else if self.roster.get(id).is_some() {
+            // Only the floating chat opens; the workspace keeps
+            // whichever Mono or session it was showing.
+            self.open_floating(id.into(), cx);
+        }
+    }
+
     fn sync_status(&mut self, _cx: &mut Context<Self>) {
         #[cfg(test)]
         {
@@ -444,26 +472,7 @@ impl Monos {
             let app = std::cell::RefCell::new(_cx.to_async());
             let run = std::rc::Rc::new(move |id: &str| {
                 let _ = entity.update(&mut *app.borrow_mut(), |this, cx| {
-                    if id == "quit" {
-                        cx.quit();
-                    } else if id == "composer" {
-                        // The composer is its own panel: the workspace window
-                        // stays where it is.
-                        if let Some(handle) = this.parent_window {
-                            let owner = this.owner.clone();
-                            let app: &mut App = cx;
-                            app.defer(move |cx| {
-                                let _ = handle.update(cx, |_, window, cx| {
-                                    let _ =
-                                        owner.update(cx, |o, cx| o.mono_quick_compose(window, cx));
-                                });
-                            });
-                        }
-                    } else if this.roster.get(id).is_some() {
-                        // Only the floating chat opens; the workspace keeps
-                        // whichever Mono or session it was showing.
-                        this.open_floating(id.into(), cx);
-                    }
+                    this.run_status_action(id, cx);
                 });
             });
             let monos = self

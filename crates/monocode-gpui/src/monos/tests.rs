@@ -5872,3 +5872,21 @@ fn mono_document_materialization_blocks_traversal_and_symlink_escapes() {
         );
     }
 }
+
+#[gpui::test]
+fn menu_bar_status_quit_uses_app_shutdown_hook(cx: &mut TestAppContext) {
+    // Menu bar Quit must route through crate::quit (defer_quit + shutdown_all),
+    // never bypassing it with raw cx.quit() (#1194).
+    assert!(std::ptr::fn_addr_eq(
+        Monos::status_menu_quit_hook(),
+        crate::quit as fn(&mut App)
+    ));
+    let s = setup(cx);
+    // Selecting a Mono from the status action opens its floating panel cleanly.
+    cx.update(|cx| {
+        s.manager
+            .update(cx, |m, cx| m.run_status_action(&s.id, cx));
+    });
+    cx.run_until_parked();
+    assert_eq!(cx.update(|cx| s.manager.read(cx).floating.windows.len()), 1);
+}
