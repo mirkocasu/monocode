@@ -27,7 +27,10 @@ impl Store {
                 }
             }
         };
-        match self.session_edits(session)? {
+        let saved = self
+            .setting(&keys::session_edits(session))?
+            .and_then(|saved| serde_json::from_str::<Vec<String>>(&saved).ok());
+        match saved {
             Some(saved) => add(saved),
             None => {
                 if let Some(before) = self.history_before(session)? {
@@ -35,7 +38,9 @@ impl Store {
                         &self.load_before(session, before, true)?.rows,
                     ));
                 }
-                self.add_session_edits(session, &paths)?;
+                if !self.is_read_only() {
+                    let _ = self.add_session_edits(session, &paths);
+                }
             }
         }
         Ok(paths)
@@ -44,14 +49,19 @@ impl Store {
     /// Adds `paths` to the saved set. It only grows, so two writers racing
     /// each other cannot lose a path.
     pub fn add_session_edits(&self, session: i64, paths: &[String]) -> Result<(), String> {
-        let mut saved = self.session_edits(session)?.unwrap_or_default();
+        self.writer()?;
+        let existing = self
+            .setting(&keys::session_edits(session))?
+            .and_then(|saved| serde_json::from_str::<Vec<String>>(&saved).ok());
+        let existed = existing.is_some();
+        let mut saved = existing.unwrap_or_default();
         let known = saved.len();
         for path in paths {
             if !saved.contains(path) {
                 saved.push(path.clone());
             }
         }
-        if saved.len() == known && known > 0 {
+        if existed && saved.len() == known {
             return Ok(());
         }
         let saved = serde_json::to_string(&saved).map_err(|e| e.to_string())?;
