@@ -4,15 +4,36 @@ use super::*;
 use monocode_core::agent::TurnReceipts;
 use std::time::Instant;
 
-// Match the desktop's routine-save window, for every schema. Accepted messages
-// and settled turns still commit immediately, independently of this streaming
-// debounce.
+// Match the desktop's routine-save window for small and indexed sessions.
+// Large regular sessions stored as a single `sessions.blocks_json` blob scale
+// their routine streaming checkpoint interval smoothly up to
+// `MAX_BLOB_SAVE_INTERVAL` so busy sessions do not rewrite megabytes into
+// SQLite dozens of times a minute. Accepted messages, approvals, questions,
+// boundaries, errors, and settled turns still commit immediately.
 const SAVE_INTERVAL: Duration = Duration::from_millis(650);
+const MAX_BLOB_SAVE_INTERVAL: Duration = Duration::from_secs(8);
+const ADAPTIVE_BLOB_THRESHOLD: usize = 64 * 1024;
+const ADAPTIVE_BLOB_CEILING: usize = 1024 * 1024;
+
+fn save_interval_for(indexed: bool, blob_bytes: usize) -> Duration {
+    if indexed || blob_bytes <= ADAPTIVE_BLOB_THRESHOLD {
+        return SAVE_INTERVAL;
+    }
+    if blob_bytes >= ADAPTIVE_BLOB_CEILING {
+        return MAX_BLOB_SAVE_INTERVAL;
+    }
+    let span_bytes = (ADAPTIVE_BLOB_CEILING - ADAPTIVE_BLOB_THRESHOLD) as u128;
+    let extra_bytes = (blob_bytes - ADAPTIVE_BLOB_THRESHOLD) as u128;
+    let span_ms = (MAX_BLOB_SAVE_INTERVAL - SAVE_INTERVAL).as_millis();
+    let extra_ms = (extra_bytes * span_ms / span_bytes) as u64;
+    SAVE_INTERVAL + Duration::from_millis(extra_ms)
+}
 
 pub(super) struct PendingSave {
     from: Option<usize>,
     context_dirty: bool,
     last_flush: Instant,
+    save_interval: Duration,
     context_owner: Option<(String, String)>,
 }
 
@@ -22,6 +43,7 @@ impl PendingSave {
             from: None,
             context_dirty: false,
             last_flush: now,
+            save_interval: SAVE_INTERVAL,
             context_owner: None,
         }
     }
@@ -39,8 +61,31 @@ impl PendingSave {
     }
 
     pub(super) fn due(&self, boundary: bool, now: Instant) -> bool {
-        (self.from.is_some() || self.context_dirty)
-            && (boundary || now.saturating_duration_since(self.last_flush) >= SAVE_INTERVAL)
+        if self.from.is_none() && !self.context_dirty {
+            return false;
+        }
+        if boundary {
+            return true;
+        }
+        let interval = if self.from.is_some() {
+            self.save_interval
+        } else {
+            SAVE_INTERVAL
+        };
+        now.saturating_duration_since(self.last_flush) >= interval
+    }
+
+    fn update_interval(
+        &mut self,
+        store: &monocode_core::store::Store,
+        session: i64,
+        transcript: &Transcript,
+    ) {
+        let indexed = store.is_indexed_session(session).unwrap_or(false);
+        let blob_bytes = store
+            .cached_blob_bytes(session)
+            .unwrap_or_else(|| transcript.rows.iter().map(|row| row.text.len()).sum());
+        self.save_interval = save_interval_for(indexed, blob_bytes);
     }
 
     pub(super) fn flush(
@@ -59,6 +104,7 @@ impl PendingSave {
             invalidate_contributions(&store, session, &transcript.rows[from..]);
             store.write_rows(session, from, &transcript.rows[from..])?;
             invalidate_contributions(&store, session, &transcript.rows[from..]);
+            self.update_interval(&store, session, transcript);
         }
         if self.context_dirty {
             let selected = if let Some((provider, account)) = &self.context_owner {
@@ -91,6 +137,7 @@ impl PendingSave {
         invalidate_contributions(&store, session, &transcript.rows[from..]);
         store.deliver_follow_up(session, from, &transcript.rows[from..], message)?;
         invalidate_contributions(&store, session, &transcript.rows[from..]);
+        self.update_interval(&store, session, transcript);
         self.from = None;
         self.last_flush = now;
         Ok(())
@@ -381,6 +428,45 @@ mod tests {
             transcript.rows
         );
         assert!(!pending.due(true, now));
+    }
+
+    #[test]
+    fn large_regular_sessions_back_off_routine_flushes_while_boundaries_stay_immediate() {
+        let (store, id, mut transcript) = conversation();
+        let now = Instant::now();
+        let mut pending = PendingSave::new(now);
+        // Grow past ADAPTIVE_BLOB_CEILING (1 MiB) and flush once.
+        let large = "x".repeat(ADAPTIVE_BLOB_CEILING + 1024);
+        pending.changed(transcript.append(&large));
+        pending
+            .flush(&store, id, &transcript, &Default::default(), now)
+            .unwrap();
+
+        // Subsequent streaming updates wait MAX_BLOB_SAVE_INTERVAL instead of 650ms,
+        // while boundaries still flush immediately.
+        pending.changed(transcript.append(" more"));
+        assert!(!pending.due(false, now + SAVE_INTERVAL));
+        assert!(!pending.due(false, now + MAX_BLOB_SAVE_INTERVAL - Duration::from_millis(1)));
+        assert!(pending.due(false, now + MAX_BLOB_SAVE_INTERVAL));
+        assert!(pending.due(true, now));
+
+        // Context-only updates (sidecar DB) stay on SAVE_INTERVAL.
+        pending
+            .flush(&store, id, &transcript, &Default::default(), now)
+            .unwrap();
+        pending.context_changed();
+        assert!(pending.due(false, now + SAVE_INTERVAL));
+
+        // Indexed transcripts never back off because they update rows incrementally.
+        assert_eq!(
+            save_interval_for(true, ADAPTIVE_BLOB_CEILING * 4),
+            SAVE_INTERVAL
+        );
+        assert_eq!(save_interval_for(false, ADAPTIVE_BLOB_THRESHOLD), SAVE_INTERVAL);
+        assert!(
+            save_interval_for(false, ADAPTIVE_BLOB_THRESHOLD * 4) > SAVE_INTERVAL
+                && save_interval_for(false, ADAPTIVE_BLOB_THRESHOLD * 4) < MAX_BLOB_SAVE_INTERVAL
+        );
     }
 
     #[test]
