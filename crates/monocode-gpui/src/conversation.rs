@@ -1525,12 +1525,31 @@ impl Conversation {
     fn load_git(&mut self, cx: &mut Context<Self>) {
         let cwd = self.execution_cwd().to_owned();
         let work_cwd = cwd.clone();
-        let work = cx
-            .background_executor()
-            .spawn(async move { crate::git_status::load(Path::new(&work_cwd)).ok() });
+        let project_cwd = self.summary.cwd.clone();
+        let check_worktree = !self.is_remote()
+            && !self.settings.worktree_removed
+            && self.settings.worktree_cwd.is_some();
+        let work = cx.background_executor().spawn(async move {
+            let missing_worktree = check_worktree
+                && Path::new(&project_cwd).is_dir()
+                && !Path::new(&work_cwd).is_dir();
+            let git = if missing_worktree {
+                None
+            } else {
+                crate::git_status::load(Path::new(&work_cwd)).ok()
+            };
+            (git, missing_worktree)
+        });
         cx.spawn(async move |this, cx| {
-            let git = work.await;
+            let (git, missing_worktree) = work.await;
             let _ = this.update(cx, |this, cx| {
+                if missing_worktree
+                    && !this.settings.worktree_removed
+                    && this.settings.worktree_cwd.as_deref() == Some(cwd.as_str())
+                {
+                    this.mark_worktree_removed(cx);
+                    return;
+                }
                 if this.execution_cwd() == cwd {
                     this.git.set_snapshot(git);
                     cx.notify();
@@ -1538,6 +1557,23 @@ impl Conversation {
             });
         })
         .detach();
+    }
+    fn mark_worktree_removed(&mut self, cx: &mut Context<Self>) {
+        if self.settings.worktree_removed {
+            return;
+        }
+        self.settings.worktree_removed = true;
+        self.save_settings(cx);
+        self.refresh_git(cx);
+        cx.emit(SessionChanged::Summary);
+        cx.notify();
+    }
+    fn recover_from_removed_worktree(&mut self, cx: &mut Context<Self>) {
+        if !self.turn.busy() {
+            self.turn.set_status("Ready");
+        }
+        cx.emit(SessionChanged::Summary);
+        self.pump_follow_ups(cx);
     }
     fn prepare_worktree(&mut self, cx: &mut Context<Self>) {
         self.turn.set_preparing_worktree(true);
@@ -1605,12 +1641,16 @@ impl Conversation {
         let events = cx.subscribe_in(&picker, window, |this, _, event: &GitPicked, window, cx| {
             match event {
                 GitPicked::Changed => {
-                    if this.settings.worktree_removed {
+                    let was_removed = this.settings.worktree_removed;
+                    if was_removed {
                         this.settings.worktree_removed = false;
                         this.settings.worktree_cwd = None;
                         this.save_settings(cx);
                     }
                     this.refresh_git(cx);
+                    if was_removed {
+                        this.recover_from_removed_worktree(cx);
+                    }
                 }
                 GitPicked::Base(base) => {
                     this.settings.worktree_base = Some(base.clone());
@@ -1635,6 +1675,7 @@ impl Conversation {
         if self.summary.has_messages && !self.settings.worktree_removed {
             return false;
         }
+        let was_removed = self.settings.worktree_removed;
         self.settings.worktree_removed = false;
         self.settings.worktree_cwd = (monocode_core::files::path_key(path)
             != monocode_core::files::path_key(&self.summary.cwd))
@@ -1642,6 +1683,9 @@ impl Conversation {
         self.settings.new_worktree = false;
         self.save_settings(cx);
         self.refresh_git(cx);
+        if was_removed {
+            self.recover_from_removed_worktree(cx);
+        }
         true
     }
     fn refresh_catalog(&mut self, cx: &mut Context<Self>) {
@@ -1806,12 +1850,17 @@ impl Conversation {
         } else {
             match id {
                 "workspace:current" => {
+                    let was_removed = self.settings.worktree_removed;
                     self.settings.worktree_removed = false;
                     self.settings.new_worktree = false;
                     self.settings.worktree_cwd = None;
                     self.refresh_git(cx);
+                    if was_removed {
+                        self.recover_from_removed_worktree(cx);
+                    }
                 }
                 "workspace:new" => {
+                    let was_removed = self.settings.worktree_removed;
                     self.settings.worktree_removed = false;
                     self.settings.new_worktree = true;
                     self.settings.worktree_cwd = None;
@@ -1821,6 +1870,9 @@ impl Conversation {
                         .clone()
                         .or_else(|| self.git.branch_cloned());
                     self.refresh_git(cx);
+                    if was_removed {
+                        self.recover_from_removed_worktree(cx);
+                    }
                 }
                 "fast" => self.settings.fast = !self.settings.fast,
                 "fast:on" => self.settings.fast = true,
@@ -2568,7 +2620,39 @@ impl Conversation {
             .child(self.background_shelf(window, cx))
             .child(self.message_queue(window, cx))
             .children(if self.is_remote() { None } else { self.auth_notice(cx) })
-            .when(self.settings.worktree_removed,|d|d.child(div().mb_2().p_3().rounded_lg().border_1().border_color(content(0.1)).flex().items_center().gap_3().text_size(px(12.)).child(div().flex_1().child("Worktree deleted. Select a branch or worktree to continue this conversation.")).child(tool_pill("reattach-worktree","Select worktree").child("Select worktree").on_click(cx.listener(|this,_,window,cx|this.open_git(GitMode::Worktree,window,cx))))))
+            .when(self.settings.worktree_removed, |d| {
+                d.child(
+                    div()
+                        .mb_2()
+                        .p_3()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(content(0.1))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .text_size(px(12.))
+                        .child(
+                            div().flex_1().child(
+                                "Worktree deleted. Select a branch or worktree to continue this conversation.",
+                            ),
+                        )
+                        .child(
+                            tool_pill("use-current-checkout", "Use current checkout")
+                                .child("Use current checkout")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.menu_choice("workspace:current", cx);
+                                })),
+                        )
+                        .child(
+                            tool_pill("reattach-worktree", "Select worktree")
+                                .child("Select worktree")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_git(GitMode::Worktree, window, cx)
+                                })),
+                        ),
+                )
+            })
             .when_some(self.settings.handoff.clone(), |d, handoff| {
                 d.child(
                     div()
@@ -2704,24 +2788,29 @@ impl Conversation {
     }
     fn workspace_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let draft = !self.summary.has_messages;
-        let linked = self.git.is_linked() || self.settings.worktree_cwd.is_some();
+        let can_pick_workspace = draft || self.settings.worktree_removed;
+        let linked = !self.settings.worktree_removed
+            && (self.git.is_linked() || self.settings.worktree_cwd.is_some());
         let new = draft && self.settings.new_worktree;
-        let label = if new {
+        let label = if self.settings.worktree_removed {
+            "Worktree deleted"
+        } else if new {
             "New worktree"
         } else if linked {
             "Worktree"
         } else {
             "Current checkout"
         };
-        let enabled =
-            !self.turn.busy() && !self.turn.preparing_worktree() && self.git.has_snapshot();
+        let enabled = !self.turn.busy()
+            && !self.turn.preparing_worktree()
+            && (self.git.has_snapshot() || self.settings.worktree_removed);
         // Still reading git is not unavailable: don't dim, then brighten.
         let dimmed =
             !enabled && (self.turn.loaded() || self.turn.busy() || self.turn.preparing_worktree());
-        let workspace = if draft {
+        let workspace = if can_pick_workspace {
             bar_trigger(
                 "composer-workspace",
-                if new || linked {
+                if new || linked || self.settings.worktree_removed {
                     "folder-tree"
                 } else {
                     "folder"
@@ -4748,6 +4837,48 @@ mod menu_tests {
                 view.summary.provider = "opencode".into();
                 view.menu_choice("access:auto", cx);
                 assert_eq!(view.settings.access, AccessMode::AutoAcceptEdits);
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn externally_removed_worktree_marks_session_recoverable_and_allows_reattach(
+        cx: &mut TestAppContext,
+    ) {
+        let project = tempfile::tempdir().unwrap();
+        let project_cwd = project.path().to_string_lossy().into_owned();
+        let missing_wt = project
+            .path()
+            .join("gone-worktree")
+            .to_string_lossy()
+            .into_owned();
+        let window = conversation(cx);
+        window
+            .update(cx, |view, _, cx| {
+                view.summary.cwd = project_cwd.clone();
+                view.summary.has_messages = true;
+                view.settings.worktree_cwd = Some(missing_wt.clone());
+                view.settings.worktree_removed = false;
+                view.turn
+                    .set_status("Worktree directory is missing. Select a branch or worktree.");
+                view.load_git(cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, cx| {
+                assert!(
+                    view.settings.worktree_removed,
+                    "missing local worktree on disk must automatically mark worktree_removed"
+                );
+                assert_eq!(view.execution_cwd(), project_cwd);
+                assert!(
+                    view.use_existing_worktree(&project_cwd, cx),
+                    "started session must unlock worktree reattach once worktree_removed is set"
+                );
+                assert!(!view.settings.worktree_removed);
+                assert!(view.settings.worktree_cwd.is_none());
+                assert_eq!(view.turn.status(), "Ready");
             })
             .unwrap();
     }

@@ -40,13 +40,32 @@ pub(super) struct Spawned {
     pub account: crate::accounts::Tracked,
 }
 
-pub(super) fn spawn(command: &mut Command, request: &Request) -> Result<Spawned, String> {
-    let child = start(command).map_err(|e| {
+fn missing_working_dir(request: &Request, dir: &Path) -> String {
+    if request.settings.worktree_cwd.is_some() {
         format!(
-            "Cannot start {} at {}: {e}",
-            request.kind.label(),
-            request.binary.display()
+            "Worktree directory is missing ({}). Select a branch or worktree to continue.",
+            dir.display()
         )
+    } else {
+        format!("Working directory is missing ({}).", dir.display())
+    }
+}
+
+pub(super) fn spawn(command: &mut Command, request: &Request) -> Result<Spawned, String> {
+    let dir = working_dir(request);
+    if !dir.is_dir() {
+        return Err(missing_working_dir(request, dir));
+    }
+    let child = start(command).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound && !dir.is_dir() {
+            missing_working_dir(request, dir)
+        } else {
+            format!(
+                "Cannot start {} at {}: {e}",
+                request.kind.label(),
+                request.binary.display()
+            )
+        }
     })?;
     Ok(Spawned {
         registration: process::register(child.id(), request.owner),
@@ -74,4 +93,39 @@ fn start(command: &mut Command) -> std::io::Result<std::process::Child> {
 #[cfg(not(unix))]
 fn start(command: &mut Command) -> std::io::Result<std::process::Child> {
     command.spawn()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_worktree_reports_directory_instead_of_binary_enoent() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("deleted-worktree");
+        let request = Request {
+            owner: None,
+            kind: Kind::Claude,
+            binary: PathBuf::from("/usr/bin/true"),
+            cwd: missing.clone(),
+            prompt: "hi".into(),
+            provider_id: None,
+            model: None,
+            settings: Settings {
+                worktree_cwd: Some(missing.to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+            turn: TurnRequest::default(),
+        };
+        let mut cmd = command(&request).unwrap();
+        let err = spawn(&mut cmd, &request).err().expect("missing worktree must fail");
+        assert!(
+            err.contains("Worktree directory is missing"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            !err.contains("Cannot start"),
+            "missing worktree must not blame the provider binary: {err}"
+        );
+    }
 }

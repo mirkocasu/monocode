@@ -174,6 +174,20 @@ fn run_turn_using(
         if settings.worktree_removed {
             return Err("Select a branch or worktree to continue this conversation.".into());
         }
+        if !monocode_core::util::paths::is_remote_path(&summary.cwd)
+            && let Some(wt) = settings.worktree_cwd.as_deref()
+            && !std::path::Path::new(wt).is_dir()
+        {
+            if std::path::Path::new(&summary.cwd).is_dir() {
+                let mut persisted = settings.clone();
+                persisted.worktree_removed = true;
+                let _ =
+                    locked(&store).and_then(|s| s.save_agent_settings(summary.id, &persisted));
+            }
+            return Err(format!(
+                "Worktree directory is missing ({wt}). Select a branch or worktree to continue."
+            ));
+        }
         if settings.account.id != monocode_core::accounts::DEFAULT
             && !locked(&store)?
                 .provider_accounts()?
@@ -1472,5 +1486,51 @@ mod quit_tests {
             !rows.iter().any(|row| row.role == RowRole::Error),
             "a turn cut short by quit must not record a failure row"
         );
+    }
+
+    #[test]
+    fn missing_worktree_preflight_marks_worktree_removed_and_avoids_os_error_2() {
+        let project = tempfile::tempdir().unwrap();
+        let project_cwd = project.path().to_string_lossy().into_owned();
+        let missing_wt = project
+            .path()
+            .join("deleted-worktree")
+            .to_string_lossy()
+            .into_owned();
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let summary = store.create("claude", &project_cwd).unwrap();
+        let id = summary.id;
+        let db = Database::new(store);
+        let (tx, rx) = async_channel::bounded(4);
+        let (_control, controls) = std::sync::mpsc::channel();
+        run_turn(
+            summary,
+            "Continue".into(),
+            Settings {
+                worktree_cwd: Some(missing_wt.clone()),
+                ..Default::default()
+            },
+            TurnRequest::default(),
+            controls,
+            db.clone(),
+            Arc::new(AtomicBool::new(false)),
+            tx,
+            |_| Some(std::path::PathBuf::from("/usr/bin/true")),
+        );
+        let update = rx.try_recv().unwrap();
+        assert!(update.finished());
+        assert_eq!(update.end, Some(End::Failed));
+        assert!(
+            update.status.contains("Worktree directory is missing"),
+            "unexpected status: {}",
+            update.status
+        );
+        let saved = locked(&db)
+            .unwrap()
+            .agent_settings(id)
+            .unwrap()
+            .expect("settings persisted");
+        assert!(saved.worktree_removed);
+        assert!(locked(&db).unwrap().load(id).unwrap().rows.is_empty());
     }
 }
