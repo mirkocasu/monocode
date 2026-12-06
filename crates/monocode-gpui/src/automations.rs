@@ -72,6 +72,7 @@ struct Template {
 }
 struct TriggerFields {
     id: String,
+    cron: Entity<Input>,
     repos: Entity<Input>,
 }
 struct RefreshData {
@@ -113,6 +114,7 @@ enum Choice {
     Time(String),
     Minute(String),
     Weekday(String),
+    Interval(String),
     ModelSetting(String),
 }
 struct ChoiceMenu {
@@ -511,6 +513,12 @@ impl Automations {
             if editor.fields.iter().any(|f| f.id == trigger.id) {
                 continue;
             }
+            let cron = cx.new(|cx| {
+                let mut input =
+                    Input::field("Cron expression", "0 6-20/2 * * *", content(0.35), cx);
+                input.set_text_silently(trigger.cron, cx);
+                input
+            });
             let repos_text = trigger
                 .repos
                 .iter()
@@ -525,16 +533,20 @@ impl Automations {
                 input.set_text_silently(repos_text, cx);
                 input
             });
-            editor
-                ._subscriptions
-                .push(cx.subscribe(&repos, |this, _, _: &input::Changed, cx| {
-                    if let Some(e) = &mut this.editor {
-                        e.edit();
-                    }
-                    cx.notify();
-                }));
+            for input in [&cron, &repos] {
+                editor._subscriptions.push(cx.subscribe(
+                    input,
+                    |this, _, _: &input::Changed, cx| {
+                        if let Some(e) = &mut this.editor {
+                            e.edit();
+                        }
+                        cx.notify();
+                    },
+                ));
+            }
             editor.fields.push(TriggerFields {
                 id: trigger.id,
+                cron,
                 repos,
             });
         }
@@ -552,6 +564,7 @@ impl Automations {
             trigger.time = trigger.time.trim().to_string();
             trigger.actor = "anyone".into();
             if let Some(fields) = editor.fields.iter().find(|f| f.id == trigger.id) {
+                trigger.cron = fields.cron.read(cx).text().trim().to_string();
                 trigger.repo.clear();
                 trigger.repos = fields
                     .repos
