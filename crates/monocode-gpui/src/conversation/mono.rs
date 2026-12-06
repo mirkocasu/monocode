@@ -146,6 +146,10 @@ impl Conversation {
     pub(crate) fn mono_external_pending(&self) -> bool {
         self.mono.external.is_some()
     }
+    #[cfg(test)]
+    pub(crate) fn set_has_messages_for_test(&mut self, has_messages: bool) {
+        self.summary.has_messages = has_messages;
+    }
     pub(crate) fn mono_external_send(
         &mut self,
         prompt: String,
@@ -205,8 +209,18 @@ impl Conversation {
             input.set_rows(input::LINE_HEIGHT, 144., cx);
         });
         let name = mono.label();
+        let link_scope = crate::link_menu::MonoLinkScope {
+            projects: mono
+                .projects
+                .iter()
+                .filter(|p| !p.trim().is_empty())
+                .map(|p| monocode_core::util::env::expand_home(std::path::Path::new(p.trim())))
+                .collect(),
+            allowed_roots: mono.allowed_link_roots(&root),
+        };
         self.transcript.update(cx, |t, _| {
-            t.mono_mode(&mono.mascot, mono.color, &name, crate::monos::cards::CARDS)
+            t.mono_mode(&mono.mascot, mono.color, &name, crate::monos::cards::CARDS);
+            t.set_mono_link_scope(link_scope);
         });
         self.mono.environment = environment;
         self.mono.pending = mono.outbox.clone();

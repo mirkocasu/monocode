@@ -8,7 +8,9 @@ pub use index::{
 };
 pub(crate) use index::{git_output_capped, is_indexable_root};
 mod locate;
-pub use locate::{locate_link, mentioned_paths};
+pub use locate::{
+    locate_link, locate_link_within, mentioned_paths, path_within_roots, resolve_touched_file,
+};
 mod name;
 mod paths;
 pub mod remote;

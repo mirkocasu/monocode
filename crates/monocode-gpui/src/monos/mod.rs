@@ -140,6 +140,37 @@ impl Monos {
     pub(crate) fn is_active(&self, id: &str) -> bool {
         self.roster.active.as_deref() == Some(id)
     }
+    /// Projects, allowed link roots, and hint rows for resolving a file link
+    /// clicked in Mono `id`'s chat (`#1141`, `#986`, `#1405`).
+    pub(crate) fn mono_link_context(
+        &self,
+        id: &str,
+        cx: &App,
+    ) -> Option<(
+        Vec<PathBuf>,
+        Vec<PathBuf>,
+        Vec<monocode_core::transcript::Row>,
+    )> {
+        let mono = self.roster.get(id)?;
+        let projects = mono
+            .projects
+            .iter()
+            .filter(|p| !p.trim().is_empty())
+            .map(|p| monocode_core::util::env::expand_home(std::path::Path::new(p.trim())))
+            .collect();
+        let allowed_roots = mono.allowed_link_roots(&self.root);
+        let rows = self
+            .roster
+            .chats
+            .get(id)
+            .map(|chat| chat.read(cx).transcript().read(cx).link_hint_rows())
+            .unwrap_or_default();
+        Some((projects, allowed_roots, rows))
+    }
+    pub(crate) fn set_error(&mut self, error: String, cx: &mut Context<Self>) {
+        self.error = Some(error);
+        cx.notify();
+    }
     pub(crate) fn details_view(&self) -> Entity<overview::Overview> {
         self.surfaces.overview.details.clone()
     }

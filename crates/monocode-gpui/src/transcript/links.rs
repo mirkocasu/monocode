@@ -32,7 +32,10 @@ impl TranscriptView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(target) = Target::resolve(&request.url, self.file_link_base.as_deref()) else {
+        let Some(target) = (match self.mono_link_scope().cloned() {
+            Some(scope) => Target::resolve_mono(&request.url, scope),
+            None => Target::resolve(&request.url, self.file_link_base.as_deref()),
+        }) else {
             return;
         };
         self.selection.hide_menu();
@@ -67,6 +70,7 @@ impl TranscriptView {
     ) {
         let rows = match target {
             Target::File { path, .. } => self.hint_rows_for(path),
+            Target::MonoFile { .. } => self.link_hint_rows(),
             Target::Web(_) => Vec::new(),
         };
         let Some(work) = run_action(action, target, rows, window, cx) else {

@@ -204,6 +204,30 @@ impl Mono {
             .iter()
             .any(|p| crate::util::paths::path_key(p) == crate::util::paths::path_key(project))
     }
+    /// Directories a file link in this Mono's chat may resolve into or open:
+    /// its assigned project roots plus this Mono's own data directory, never
+    /// `$HOME`, never the parent `monos/` directory, and never unrelated projects.
+    pub fn allowed_link_roots(&self, root: &Path) -> Vec<PathBuf> {
+        let mut roots = Vec::new();
+        let mut seen = HashSet::new();
+        for project in &self.projects {
+            let trimmed = project.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let expanded = crate::util::env::expand_home(Path::new(trimmed));
+            let key = crate::util::paths::path_key(&expanded.to_string_lossy());
+            if seen.insert(key) {
+                roots.push(expanded);
+            }
+        }
+        let own = root.join(&self.id);
+        let key = crate::util::paths::path_key(&own.to_string_lossy());
+        if seen.insert(key) {
+            roots.push(own);
+        }
+        roots
+    }
     pub fn project(&self, requested: Option<&str>) -> Result<String, String> {
         if let Some(requested) = requested {
             if let Some(path) = self.projects.iter().find(|path| {

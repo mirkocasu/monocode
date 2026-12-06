@@ -754,6 +754,7 @@ impl Default for ChatMode {
 struct MonoMode {
     look: (String, u32, SharedString),
     cards: Cards,
+    link_scope: Option<crate::link_menu::MonoLinkScope>,
     groups: std::cell::RefCell<HashMap<usize, usize>>,
     pending: Vec<PendingMessage>,
     submitted_message: Option<String>,
@@ -905,6 +906,9 @@ pub(crate) struct TranscriptView {
     action_anchors: HashMap<(usize, &'static str), AnchorSlot>,
     hovered_action: Option<(usize, &'static str)>,
     file_link_base: Option<String>,
+    /// Concrete absolute paths this session's non-failed tool calls touched,
+    /// used to resolve bare filenames in markdown (`#986`).
+    touched_files: Arc<[std::path::PathBuf]>,
     agent_panels: tasks::AgentPanels,
     tool_details: tools::ToolDetails,
     tool_cache: presented::ToolCache,
@@ -980,6 +984,7 @@ impl TranscriptView {
         self.mode = Mode::Mono(MonoMode {
             look,
             cards,
+            link_scope: None,
             groups: Default::default(),
             pending: Vec::new(),
             submitted_message: None,
@@ -1099,6 +1104,14 @@ impl TranscriptView {
             }],
             cx,
         );
+    }
+    pub(crate) fn set_mono_link_scope(&mut self, scope: crate::link_menu::MonoLinkScope) {
+        if let Some(mono) = self.mode.mono_mut() {
+            mono.link_scope = Some(scope);
+        }
+    }
+    pub(super) fn mono_link_scope(&self) -> Option<&crate::link_menu::MonoLinkScope> {
+        self.mode.mono().and_then(|mono| mono.link_scope.as_ref())
     }
     pub(crate) fn file_link_base(&self) -> Option<&str> {
         self.file_link_base.as_deref()
@@ -2769,6 +2782,7 @@ impl TranscriptView {
             action_anchors: HashMap::new(),
             hovered_action: None,
             file_link_base: None,
+            touched_files: Arc::from([]),
             agent_panels: Default::default(),
             tool_details: Default::default(),
             tool_cache: Default::default(),
@@ -2995,6 +3009,10 @@ impl TranscriptView {
         let panels: HashSet<_> = self.agent_panels.animate().into_iter().collect();
         if !self.motions.is_empty() || !panels.is_empty() {
             self.phase_layouts.clear();
+        let touched = crate::link_menu::session_touched_paths(&self.source);
+        if self.touched_files.as_ref() != touched.as_slice() {
+            self.touched_files = touched.into();
+        }
             for (ix, row) in self.rows.iter().enumerate() {
                 if self.motions.contains_key(&row.key) || panels.contains(&row.key.at) {
                     self.list.remeasure_items(ix..ix + 1);
@@ -3322,6 +3340,10 @@ impl TranscriptView {
             self.rebuild_passes += 1;
         }
         self.phase_layouts.clear();
+        let touched = crate::link_menu::session_touched_paths(&self.source);
+        if self.touched_files.as_ref() != touched.as_slice() {
+            self.touched_files = touched.into();
+        }
         let now = Instant::now();
         let following = self.list.is_following_tail();
         let offset = self.list.logical_scroll_top();
@@ -4694,11 +4716,21 @@ impl TranscriptView {
         let code = fence.code.clone();
         let copied = self.copied.is_shown(&Copied::Fence(row_key));
         let file_link = fence.path.as_ref().map(|raw| {
-            markdown::file_target(
-                raw,
-                self.file_link_base.as_deref().unwrap_or(""),
-                Some(fence.start_line),
-            )
+            if self.mode.is_mono() {
+                let (_, location) = crate::file_editor::split_location(raw);
+                if location.is_some() {
+                    raw.clone()
+                } else {
+                    format!("{raw}:{}", fence.start_line)
+                }
+            } else {
+                markdown::file_target_with_touched(
+                    raw,
+                    self.file_link_base.as_deref().unwrap_or(""),
+                    &self.touched_files,
+                    Some(fence.start_line),
+                )
+            }
         });
         let message = self.rows[ix]
             .owner(&self.messages)
@@ -6007,8 +6039,18 @@ impl Render for TranscriptView {
         for reveal in self.indexed.reveals.values_mut() {
             reveal.fades.advance(self.frame_now);
         }
+        let links = if self.mode.is_mono() {
+            markdown::FileLinks::Relative
+        } else if let Some(base) = &self.file_link_base {
+            markdown::FileLinks::Base {
+                base: base.clone(),
+                touched: self.touched_files.clone(),
+            }
+        } else {
+            markdown::FileLinks::None
+        };
         self.markdown_cache
-            .begin_frame(&self.file_link_base, &self.search_match);
+            .begin_frame_with_links(&links, &self.search_match);
         self.fence_highlights.begin_frame();
         self.begin_measurements(window, cx);
         if !self.scroll_bound {

@@ -5083,3 +5083,269 @@ fn document_readers_are_bounded_and_dropped_with_their_mono(cx: &mut TestAppCont
         assert!(m.surfaces.docs.markdown.is_empty() && m.surfaces.overview.activity.is_none())
     });
 }
+
+fn linked_file(s: &Setup) -> String {
+    let path = std::path::Path::new(&s.project).join("linked.md");
+    std::fs::write(&path, "# Heading\nsecond line\nthird line\n").unwrap();
+    path.to_string_lossy().into_owned()
+}
+fn opened_file(s: &Setup, cx: &mut TestAppContext) -> Option<(String, std::ops::Range<usize>)> {
+    s.window
+        .update(cx, |shell, _, cx| shell.active_file_for_test(cx))
+        .unwrap()
+}
+fn floating_panel(s: &Setup, cx: &mut TestAppContext) -> gpui::AnyWindowHandle {
+    cx.update(|cx| {
+        s.manager
+            .update(cx, |m, cx| m.open_floating(s.id.clone(), cx))
+    });
+    cx.run_until_parked();
+    cx.update(|cx| s.manager.read(cx).floating.windows[0])
+}
+
+/// A file link dispatched on the floating panel's window, focused or not, is
+/// handed to the workspace window, which opens it at its line and column.
+#[gpui::test]
+fn floating_panel_file_link_opens_in_the_workspace(cx: &mut TestAppContext) {
+    for blurred in [false, true] {
+        let s = setup(cx);
+        let path = linked_file(&s);
+        let floating = floating_panel(&s, cx);
+        assert!(opened_file(&s, cx).is_none());
+        floating
+            .update(cx, |_, w, cx| {
+                if blurred {
+                    w.blur(cx);
+                    assert!(w.focused(cx).is_none());
+                }
+                w.dispatch_action(
+                    Box::new(crate::file_editor::OpenPath(format!("{path}:2:3"))),
+                    cx,
+                );
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            opened_file(&s, cx),
+            Some((path, 12..12)),
+            "blurred: {blurred}"
+        );
+    }
+}
+
+/// A real click on a file link in the floating chat's transcript opens the
+/// file in the workspace window, at the link's line and column.
+#[gpui::test]
+fn clicking_a_transcript_link_in_the_floating_panel_opens_the_file(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    let path = linked_file(&s);
+    let floating = floating_panel(&s, cx);
+    let chat = cx.update(|cx| s.manager.read(cx).roster.chats[&s.id].clone());
+    let transcript = cx.update(|cx| chat.read(cx).transcript().clone());
+    cx.update(|cx| {
+        chat.update(cx, |c, cx| {
+            c.set_has_messages_for_test(true);
+            cx.notify();
+        });
+        transcript.update(cx, |view, cx| {
+            view.patch(
+                0,
+                ["user", "assistant"]
+                    .map(|role| monocode_core::transcript::Row {
+                        role: role.into(),
+                        text: if role == "user" {
+                            "Where are the notes?".to_owned()
+                        } else {
+                            format!("[the note]({path}:2:3)")
+                        },
+                        first: true,
+                        sent_at: None,
+                        action: None,
+                    })
+                    .to_vec(),
+                cx,
+            )
+        })
+    });
+    let visual = &mut gpui::VisualTestContext::from_window(floating, cx);
+    visual.run_until_parked();
+    visual.update(|_, cx| {
+        chat.update(cx, |_, cx| cx.notify());
+        transcript.update(cx, |_, cx| cx.notify());
+    });
+    visual.refresh().unwrap();
+    visual.run_until_parked();
+    let key = transcript
+        .read_with(visual, |view, _| view.prose_key("the note"))
+        .expect("the reply prose row exists");
+    let selector: &'static str = Box::leak(format!("mono-prose-{key}").into_boxed_str());
+    let reply = visual
+        .debug_bounds(selector)
+        .expect("the reply is rendered in the panel");
+    let at = gpui::point(reply.left() + px(12.), reply.center().y);
+    visual.simulate_click(at, Default::default());
+    visual.run_until_parked();
+    assert_eq!(opened_file(&s, cx), Some((path, 12..12)));
+}
+
+/// With no workspace window to hand it to, a file link in the panel does
+/// nothing, and the panel keeps working.
+#[gpui::test]
+fn floating_panel_file_link_without_a_workspace_window_does_nothing(cx: &mut TestAppContext) {
+    for closed in [false, true] {
+        let s = setup(cx);
+        let path = linked_file(&s);
+        let floating = floating_panel(&s, cx);
+        if closed {
+            s.window.update(cx, |_, w, _| w.remove_window()).unwrap();
+        } else {
+            cx.update(|cx| s.manager.update(cx, |m, _| m.parent_window = None));
+        }
+        floating
+            .update(cx, |_, w, cx| {
+                w.dispatch_action(Box::new(crate::file_editor::OpenPath(path.clone())), cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        if !closed {
+            assert!(opened_file(&s, cx).is_none());
+        }
+        cx.update(|cx| assert!(s.manager.read(cx).floating_shows(&s.id, cx)));
+    }
+}
+
+/// A link dispatched in a window that is not a floating panel is not forwarded.
+#[gpui::test]
+fn file_links_outside_floating_panels_are_left_alone(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    let path = linked_file(&s);
+    let floating = floating_panel(&s, cx);
+    // A closed panel must not make other windows look like it.
+    floating.update(cx, |_, w, _| w.remove_window()).unwrap();
+    cx.run_until_parked();
+    let other = cx.update(|cx| {
+        cx.open_window(Default::default(), |_, cx| cx.new(|_| gpui::Empty))
+            .unwrap()
+    });
+    let other: gpui::AnyWindowHandle = other.into();
+    other
+        .update(cx, |_, w, cx| {
+            w.blur(cx);
+            w.dispatch_action(Box::new(crate::file_editor::OpenPath(path.clone())), cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert!(opened_file(&s, cx).is_none());
+}
+
+/// #1141 + #986 + #1405: Mono file links resolve bare filenames from files the
+/// Mono touched inside its assigned projects, and refuse targets outside its
+/// allowed roots without opening a file or dismissing the Mono.
+#[gpui::test]
+fn mono_file_links_resolve_touched_bare_filenames_and_block_outside_roots(
+    cx: &mut TestAppContext,
+) {
+    let s = setup(cx);
+    let outside = ScratchDir::new("mono-unassigned-project");
+    let forbidden = outside.join("secret.rs");
+    std::fs::write(&forbidden, "top secret\n").unwrap();
+    let notes_dir = std::path::Path::new(&s.project).join("docs");
+    std::fs::create_dir_all(&notes_dir).unwrap();
+    let notes = notes_dir.join("NOTES.md");
+    std::fs::write(&notes, "line 1\nsecond line\n").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(
+        &forbidden,
+        std::path::Path::new(&s.project).join("escape.rs"),
+    )
+    .unwrap();
+    cx.update(|cx| cx.default_global::<Folders>().0.push(outside));
+
+    let chat = cx.update(|cx| s.manager.read(cx).roster.chats[&s.id].clone());
+    let transcript = cx.update(|cx| chat.read(cx).transcript().clone());
+    let mut read_notes = monocode_core::tool::ToolCall::new("r1", "Read");
+    read_notes.input = json!({"file_path": notes}).to_string();
+    read_notes.state = monocode_core::tool::ToolState::Completed;
+    let mut read_forbidden = monocode_core::tool::ToolCall::new("r2", "Read");
+    read_forbidden.input = json!({"file_path": forbidden}).to_string();
+    read_forbidden.state = monocode_core::tool::ToolState::Completed;
+    cx.update(|cx| {
+        chat.update(cx, |c, _| c.set_has_messages_for_test(true));
+        transcript.update(cx, |view, cx| {
+            view.patch(
+                0,
+                vec![
+                    monocode_core::transcript::Row {
+                        role: monocode_core::transcript::Role::User,
+                        text: "Check notes".into(),
+                        first: true,
+                        sent_at: None,
+                        action: None,
+                    },
+                    monocode_core::transcript::Row {
+                        role: monocode_core::transcript::Role::Tool,
+                        text: serde_json::to_string(&read_notes).unwrap(),
+                        first: true,
+                        sent_at: None,
+                        action: None,
+                    },
+                    monocode_core::transcript::Row {
+                        role: monocode_core::transcript::Role::Tool,
+                        text: serde_json::to_string(&read_forbidden).unwrap(),
+                        first: true,
+                        sent_at: None,
+                        action: None,
+                    },
+                ],
+                cx,
+            );
+        });
+    });
+
+    // Unauthorized paths dispatched in the main Mono view are blocked without
+    // opening any file or closing the Mono.
+    let blocked_targets = [
+        forbidden.to_string_lossy().into_owned(),
+        "secret.rs".into(),
+        "../secret.rs".into(),
+        "~/should-not-open.txt".into(),
+        #[cfg(unix)]
+        "escape.rs".into(),
+    ];
+    for target in blocked_targets {
+        s.window
+            .update(cx, |_, w, cx| {
+                w.dispatch_action(Box::new(crate::file_editor::OpenPath(target.clone())), cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(
+            opened_file(&s, cx).is_none(),
+            "unauthorized target must not open: {target}"
+        );
+        cx.update(|cx| {
+            let m = s.manager.read(cx);
+            assert!(m.is_active(&s.id), "refusal must keep the Mono active");
+            assert!(
+                m.error.is_some(),
+                "refusal should surface an error for {target}"
+            );
+        });
+    }
+
+    // Bare filename of a file touched inside the Mono's project opens at :line:col!
+    let floating = floating_panel(&s, cx);
+    floating
+        .update(cx, |_, w, cx| {
+            w.dispatch_action(
+                Box::new(crate::file_editor::OpenPath("NOTES.md:2:3".into())),
+                cx,
+            );
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(
+        opened_file(&s, cx),
+        Some((notes.to_string_lossy().into_owned(), 9..9))
+    );
+}

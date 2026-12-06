@@ -10,8 +10,191 @@ use gpui::{
     prelude::*, px, rgb,
 };
 use monocode_core::files;
+use monocode_core::tool::ToolState;
 use monocode_core::transcript::{Role as RowRole, Row, message_text, tool_call};
-use std::path::{Path, PathBuf};
+use std::collections::HashSet;
+use std::path::{Component, Path, PathBuf};
+
+/// A Mono chat's allowed file-link boundary (`#1141`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MonoLinkScope {
+    pub(crate) projects: Vec<PathBuf>,
+    pub(crate) allowed_roots: Vec<PathBuf>,
+}
+
+/// Concrete absolute file paths the session's non-failed tool calls touched
+/// (`#986`). Relative shell arguments like `"NOTES.md"` are skipped.
+pub(crate) fn session_touched_paths(rows: &[Row]) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push = |raw: &str| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let expanded = monocode_core::util::env::expand_home(Path::new(trimmed));
+        if !expanded.is_absolute() {
+            return;
+        }
+        let key = files::path_key(&expanded.to_string_lossy());
+        if seen.insert(key) {
+            paths.push(expanded);
+        }
+    };
+    for at in 0..rows.len() {
+        if !rows[at].first || rows[at].role != RowRole::Tool {
+            continue;
+        }
+        let Some(call) = tool_call(rows, at) else {
+            continue;
+        };
+        if matches!(call.state, ToolState::Failed | ToolState::Cancelled) {
+            continue;
+        }
+        if let Some(path) = call.presentation().file_path {
+            push(&path);
+        }
+        if let Ok(input) = serde_json::from_str::<serde_json::Value>(&call.input) {
+            for key in ["file_path", "path", "target_file", "notebook_path"] {
+                if let Some(value) = input.get(key).and_then(serde_json::Value::as_str) {
+                    push(value);
+                }
+            }
+            if let Some(list) = input.get("paths").and_then(serde_json::Value::as_array) {
+                for item in list.iter().filter_map(serde_json::Value::as_str) {
+                    push(item);
+                }
+            }
+        }
+        if let Some(display) = &call.display {
+            if let Some(value) = display
+                .get("preview")
+                .and_then(|preview| preview.get("path"))
+                .and_then(serde_json::Value::as_str)
+            {
+                push(value);
+            }
+            if let Some(list) = display.get("paths").and_then(serde_json::Value::as_array) {
+                for item in list.iter().filter_map(serde_json::Value::as_str) {
+                    push(item);
+                }
+            }
+        }
+    }
+    paths
+}
+
+fn decode_file_link(raw: &str) -> (String, Option<(usize, usize)>) {
+    let trimmed = raw.trim();
+    let (file, location) = crate::file_editor::split_location(
+        trimmed.strip_prefix("file://").unwrap_or(trimmed),
+    );
+    if !trimmed.starts_with("file://") {
+        return (file.to_owned(), location);
+    }
+    let bytes = file.as_bytes();
+    let mut decoded = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] == b'%'
+            && at + 2 < bytes.len()
+            && let Ok(hex) = std::str::from_utf8(&bytes[at + 1..at + 3])
+            && let Ok(byte) = u8::from_str_radix(hex, 16)
+        {
+            decoded.push(byte);
+            at += 3;
+        } else {
+            decoded.push(bytes[at]);
+            at += 1;
+        }
+    }
+    (String::from_utf8_lossy(&decoded).into_owned(), location)
+}
+
+fn clean_absolute(path: &Path) -> PathBuf {
+    let mut clean = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                clean.pop();
+            }
+            other => clean.push(other),
+        }
+    }
+    clean
+}
+
+/// Resolves a file link clicked in a Mono chat strictly within `allowed_roots`
+/// (`#1141`), coordinating bare-filename touched-file resolution (`#986`).
+/// Returns `(matched_root, resolved_path, location)` or a user-facing refusal.
+/// Blocking; call off the UI thread.
+pub(crate) fn resolve_mono_link(
+    raw: &str,
+    projects: &[PathBuf],
+    allowed_roots: &[PathBuf],
+    rows: &[Row],
+) -> Result<(PathBuf, PathBuf, Option<(usize, usize)>), String> {
+    if allowed_roots.is_empty() {
+        return Err("This link is outside this Mono’s assigned projects.".into());
+    }
+    let (decoded, location) = decode_file_link(raw);
+    if decoded.trim().is_empty() {
+        return Err("File link target is empty.".into());
+    }
+    let expanded = monocode_core::util::env::expand_home(Path::new(&decoded));
+    if expanded.is_absolute() || decoded.starts_with('~') {
+        let Some(matched_root) = files::path_within_roots(&expanded, allowed_roots) else {
+            return Err("Blocked file link outside this Mono’s assigned projects.".into());
+        };
+        return Ok((matched_root, clean_absolute(&expanded), location));
+    }
+    // Reject any relative traversal (`..`) up front; `resolve_path` must never
+    // strip `..` into a root-relative path.
+    if Path::new(&decoded)
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err("Blocked file link outside this Mono’s assigned projects.".into());
+    }
+    let allowed_touched: Vec<PathBuf> = session_touched_paths(rows)
+        .into_iter()
+        .filter(|path| files::path_within_roots(path, allowed_roots).is_some())
+        .collect();
+    if let Some(found) = files::resolve_touched_file(&decoded, None, &allowed_touched)
+        && let Some(matched_root) = files::path_within_roots(&found, allowed_roots)
+    {
+        return Ok((matched_root, clean_absolute(&found), location));
+    }
+    let rel = Path::new(&decoded);
+    let direct: Vec<(PathBuf, PathBuf)> = allowed_roots
+        .iter()
+        .filter_map(|root| {
+            let candidate = root.join(rel);
+            (candidate.is_file() && files::path_within_roots(&candidate, allowed_roots).is_some())
+                .then(|| (root.clone(), clean_absolute(&candidate)))
+        })
+        .collect();
+    if direct.len() == 1 {
+        let (root, candidate) = direct.into_iter().next().unwrap();
+        return Ok((root, candidate, location));
+    }
+    let hints: Vec<PathBuf> = path_hints(rows)
+        .into_iter()
+        .filter(|hint| files::path_within_roots(hint, allowed_roots).is_some())
+        .collect();
+    let bases: Vec<PathBuf> = if projects.is_empty() {
+        allowed_roots.to_vec()
+    } else {
+        projects.to_vec()
+    };
+    if let Some(found) = files::locate_link_within(rel, &bases, &hints, allowed_roots)
+        && let Some(matched_root) = files::path_within_roots(&found, allowed_roots)
+    {
+        return Ok((matched_root, clean_absolute(&found), location));
+    }
+    Err("Could not find this file inside this Mono’s assigned projects.".into())
+}
 
 /// Rows a missing file link is looked up from: the newest few thousand.
 pub(crate) const HINT_ROWS: usize = 4_000;
@@ -65,6 +248,10 @@ pub(crate) enum Target {
         location: Option<(usize, usize)>,
         base: Option<String>,
     },
+    MonoFile {
+        raw: String,
+        scope: MonoLinkScope,
+    },
     Web(String),
 }
 impl Target {
@@ -84,9 +271,19 @@ impl Target {
             base: base.map(str::to_owned),
         })
     }
+    pub(crate) fn resolve_mono(url: &str, scope: MonoLinkScope) -> Option<Self> {
+        match markdown::link_kind(url) {
+            markdown::LinkKind::Web => Some(Self::Web(url.into())),
+            markdown::LinkKind::Inert => None,
+            markdown::LinkKind::File => Some(Self::MonoFile {
+                raw: url.into(),
+                scope,
+            }),
+        }
+    }
     fn label(&self) -> &'static str {
         match self {
-            Self::File { .. } => "File link actions",
+            Self::File { .. } | Self::MonoFile { .. } => "File link actions",
             Self::Web(_) => "Link actions",
         }
     }
@@ -109,6 +306,16 @@ impl Target {
                     items.push(MenuAction::new("copy-relative-path", "Copy Relative Path").into());
                 }
                 items
+            }
+            Self::MonoFile { .. } => {
+                let reveal = crate::commands::REVEAL_LABEL;
+                vec![
+                    MenuAction::new("open-monocode", "Open in MonoCode").into(),
+                    MenuAction::new("open-default", "Open in Default App").into(),
+                    MenuAction::new("reveal", reveal).into(),
+                    MenuItem::Separator,
+                    MenuAction::new("copy-path", "Copy Path").into(),
+                ]
             }
         }
     }
@@ -167,12 +374,41 @@ pub(crate) fn run_action(
             let target = markdown::location_target(path, *location);
             window.dispatch_action(Box::new(crate::file_editor::OpenPath(target)), cx);
         }
+        ("open-monocode", Target::MonoFile { raw, .. }) => {
+            window.dispatch_action(Box::new(crate::file_editor::OpenPath(raw.clone())), cx);
+        }
         ("copy-path", Target::File { path, .. }) => {
             cx.write_to_clipboard(ClipboardItem::new_string(path.clone()))
+        }
+        ("copy-path", Target::MonoFile { raw, .. }) => {
+            let (decoded, _) = decode_file_link(raw);
+            cx.write_to_clipboard(ClipboardItem::new_string(decoded))
         }
         ("copy-relative-path", Target::File { path, base, .. }) => cx.write_to_clipboard(
             ClipboardItem::new_string(files::display_path(path, base.as_deref())),
         ),
+        ("open-default" | "reveal", Target::MonoFile { raw, scope }) => {
+            let raw = raw.clone();
+            let scope = scope.clone();
+            let external = action == "open-default";
+            return Some(cx.background_executor().spawn(async move {
+                let (_, resolved, _) =
+                    resolve_mono_link(&raw, &scope.projects, &scope.allowed_roots, &hint_rows)?;
+                let done = if external {
+                    files::open_path_with_default_app(&resolved)
+                } else {
+                    files::reveal_path(&resolved)
+                };
+                done.map_err(|error| {
+                    let action = if external {
+                        "open the file in its default app"
+                    } else {
+                        "complete the file action"
+                    };
+                    format!("Could not {action}: {error}")
+                })
+            }));
+        }
         ("open-default" | "reveal", Target::File { path, base, .. }) => {
             let path = path.clone();
             let bases: Vec<PathBuf> = base.iter().map(PathBuf::from).collect();
@@ -534,5 +770,120 @@ mod tests {
                 .debug_bounds("menu-action-copy-relative-path")
                 .is_some()
         );
+    }
+
+    #[test]
+    fn session_touched_paths_collects_concrete_tool_paths_and_skips_failed_or_relative() {
+        let tool_row = |input: serde_json::Value, state: ToolState| {
+            let mut call = monocode_core::tool::ToolCall::new("t", "Read");
+            call.input = input.to_string();
+            call.state = state;
+            Row {
+                role: RowRole::Tool,
+                text: serde_json::to_string(&call).unwrap(),
+                first: true,
+                sent_at: None,
+                action: None,
+            }
+        };
+        let rows = vec![
+            tool_row(
+                serde_json::json!({"file_path": "/repo/docs/NOTES.md"}),
+                ToolState::Completed,
+            ),
+            tool_row(
+                serde_json::json!({"file_path": "NOTES.md"}),
+                ToolState::Completed,
+            ),
+            tool_row(
+                serde_json::json!({"file_path": "/repo/gone.rs"}),
+                ToolState::Failed,
+            ),
+            tool_row(
+                serde_json::json!({"paths": ["/repo/a.rs", "/repo/docs/NOTES.md"]}),
+                ToolState::Completed,
+            ),
+        ];
+        assert_eq!(
+            session_touched_paths(&rows),
+            vec![
+                PathBuf::from("/repo/docs/NOTES.md"),
+                PathBuf::from("/repo/a.rs"),
+            ]
+        );
+    }
+
+    #[test]
+    fn resolve_mono_link_enforces_allowed_roots_and_coordinates_touched_files() {
+        let temp = crate::shell::scratch_dir::ScratchDir::new("mono-link-boundary");
+        let root = temp.to_path_buf();
+        let project_a = root.join("project-a");
+        let project_b = root.join("project-b");
+        let home_dir = root.join("fake-home");
+        let mono_dir = root.join("monos/m1");
+        let other_mono = root.join("monos/m2");
+        std::fs::create_dir_all(project_a.join("notes")).unwrap();
+        std::fs::create_dir_all(&project_b).unwrap();
+        std::fs::create_dir_all(&home_dir).unwrap();
+        std::fs::create_dir_all(&mono_dir).unwrap();
+        std::fs::create_dir_all(&other_mono).unwrap();
+        let allowed_notes = project_a.join("notes/NOTES.md");
+        let forbidden_file = project_b.join("secret.rs");
+        let home_file = home_dir.join("private.txt");
+        let own_soul = mono_dir.join("SOUL.md");
+        let other_soul = other_mono.join("SOUL.md");
+        std::fs::write(&allowed_notes, "ok").unwrap();
+        std::fs::write(&forbidden_file, "secret").unwrap();
+        std::fs::write(&home_file, "home").unwrap();
+        std::fs::write(&own_soul, "mine").unwrap();
+        std::fs::write(&other_soul, "theirs").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&forbidden_file, project_a.join("escape.rs")).unwrap();
+
+        let read_tool = |path: &Path| {
+            let mut call = monocode_core::tool::ToolCall::new("t", "Read");
+            call.input = serde_json::json!({"file_path": path}).to_string();
+            call.state = ToolState::Completed;
+            Row {
+                role: RowRole::Tool,
+                text: serde_json::to_string(&call).unwrap(),
+                first: true,
+                sent_at: None,
+                action: None,
+            }
+        };
+        let rows = vec![read_tool(&allowed_notes), read_tool(&forbidden_file)];
+        let projects = vec![project_a.clone()];
+        let allowed = vec![project_a.clone(), mono_dir.clone()];
+
+        // Bare filename resolves via touched file inside allowed root with line:col.
+        let (matched_root, resolved, loc) =
+            resolve_mono_link("NOTES.md:12:4", &projects, &allowed, &rows).unwrap();
+        assert_eq!(matched_root, project_a);
+        assert_eq!(resolved, allowed_notes);
+        assert_eq!(loc, Some((12, 4)));
+
+        // Mono's own SOUL.md is inside allowed roots.
+        let (matched_root, resolved, _) =
+            resolve_mono_link("SOUL.md", &projects, &allowed, &rows).unwrap();
+        assert_eq!(matched_root, mono_dir);
+        assert_eq!(resolved, own_soul);
+
+        // Touched file in unauthorized Project B must NOT resolve by bare name or absolute path.
+        assert!(resolve_mono_link("secret.rs", &projects, &allowed, &rows).is_err());
+        assert!(
+            resolve_mono_link(&forbidden_file.to_string_lossy(), &projects, &allowed, &rows)
+                .is_err()
+        );
+        // Home file, other Mono's SOUL.md, traversal, and symlink escape must all be blocked.
+        assert!(
+            resolve_mono_link(&home_file.to_string_lossy(), &projects, &allowed, &rows).is_err()
+        );
+        assert!(
+            resolve_mono_link(&other_soul.to_string_lossy(), &projects, &allowed, &rows).is_err()
+        );
+        assert!(resolve_mono_link("../project-b/secret.rs", &projects, &allowed, &rows).is_err());
+        #[cfg(unix)]
+        assert!(resolve_mono_link("escape.rs", &projects, &allowed, &rows).is_err());
     }
 }
