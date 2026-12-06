@@ -245,6 +245,7 @@ impl Conversation {
             }
             this.summary.updated_at = monocode_core::time::now_ms();
             this.turn.finish_turn();
+            this.turn.set_reply_kept_unsaved(update.kept_unsaved);
             this.clear_background();
             if this.is_remote() {
                 this.refresh_remote_snapshot(cx);
@@ -335,6 +336,7 @@ fn carries_only_transcript(update: &Update) -> bool {
         questions_resolved,
         handoff,
         status: _,
+        kept_unsaved,
         end,
         truncate: _,
     } = update;
@@ -357,5 +359,6 @@ fn carries_only_transcript(update: &Update) -> bool {
         && questions.is_empty()
         && questions_resolved.is_empty()
         && handoff.is_none()
+        && !kept_unsaved
         && end.is_none()
 }

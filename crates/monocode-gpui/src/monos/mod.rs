@@ -407,7 +407,7 @@ impl Monos {
         cx: &mut Context<Self>,
     ) -> Self {
         let root = crate::services::data_dir(cx).join("monos");
-        let (roster, roster_error, session_filters) = match store.read(|db| {
+        let (mut roster, roster_error, session_filters) = match store.read(|db| {
             let (roster, roster_error) = match Roster::load(db) {
                 Ok(roster) => (roster, None),
                 Err(error) => (Roster::default(), Some(error)),
@@ -423,6 +423,12 @@ impl Monos {
             Ok(loaded) => loaded,
             Err(error) => (Roster::default(), Some(error), Default::default()),
         };
+        // An older build saved whole replies and provider errors here.
+        for message in roster.monos.iter_mut().flat_map(|m| m.outbox.iter_mut()) {
+            if let Some(error) = &mut message.error {
+                *error = crate::conversation::mono_short_error(error);
+            }
+        }
         let (bridge, rx) = if !crate::outside::live(cx) {
             (None, None)
         } else {
@@ -986,8 +992,10 @@ impl Monos {
         if let Some(mono) = self.roster.get_mut(source) {
             if remove {
                 mono.outbox.retain(|m| m.id != id);
+                self.roster.retried.remove(id);
             } else if let Some(message) = mono.outbox.iter_mut().find(|m| m.id == id) {
                 message.error = None;
+                self.roster.retried.insert(id.into());
             }
         }
         self.save(cx);
@@ -1110,16 +1118,26 @@ impl Monos {
             return;
         };
         let busy = view.read(cx).is_busy();
+        // A failed message waits for Retry or Discard; the messages behind it
+        // still go out in order. A sendable message that isn't saved yet holds
+        // the rest back, so nothing overtakes it.
         let Some(message) = self
             .roster
             .get(id)
-            .and_then(|m| m.outbox.iter().find(|message| !busy || !message.internal))
+            .and_then(|m| {
+                m.outbox.iter().find(|message| {
+                    message.error.is_none()
+                        && (!busy
+                            || !(message.internal || self.roster.retried.contains(&message.id)))
+                })
+            })
             .cloned()
-            .filter(|m| m.error.is_none() && self.roster.persisted_messages.contains(&m.id))
+            .filter(|m| self.roster.persisted_messages.contains(&m.id))
         else {
             return;
         };
         if view.update(cx, |v, cx| v.mono_dispatch(&message, cx)) && !busy {
+            self.roster.retried.remove(&message.id);
             self.roster.inflight.insert(id.into(), message);
         }
     }
@@ -1149,8 +1167,14 @@ impl Monos {
         }
         if finished {
             if let Some(mut sent) = self.roster.inflight.remove(id) {
-                let (ok, status) = self.roster.chats[id].read(cx).external_outcome(cx);
-                if !ok && !status.starts_with("Stopped") {
+                // The reply is already in this chat's transcript; the queue
+                // card only needs the reason the turn failed.
+                let chat = self.roster.chats[id].read(cx);
+                let (ok, status) = chat.external_status();
+                let status = crate::conversation::mono_short_error(&status);
+                // A turn that ran and only waits for room to save is done:
+                // Retry would run its prompt again.
+                if !ok && !chat.reply_kept_unsaved() && !status.starts_with("Stopped") {
                     if let Some(mono) = self.roster.get_mut(id) {
                         if let Some(queued) = mono.outbox.iter_mut().find(|m| m.id == sent.id) {
                             queued.error = Some(status);

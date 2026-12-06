@@ -30,6 +30,7 @@ mod visual_discovery;
 #[cfg(all(test, unix))]
 mod visual_tests;
 use persistence::PendingSave;
+pub(crate) use persistence::{recover_kept, show_kept};
 pub(crate) use update::{End, Update, coalesce};
 
 /// Runs a turn's worker, which blocks for the whole turn, on a thread of its
@@ -154,6 +155,13 @@ fn run_turn_using(
                 "This provider account was removed. Choose another account to continue.".into(),
             );
         }
+        // A turn that couldn't be saved must land before this one starts from
+        // the history without it, and writes over its rows.
+        persistence::save_kept(&store, summary.id).map_err(|error| {
+            format!(
+                "This conversation's last reply isn't saved yet: {error}. Free some disk space, then try again."
+            )
+        })?;
         transcript = store.remote().load(summary.id)?;
         history_loaded = true;
         turn_start = transcript.rows.len();
@@ -475,6 +483,7 @@ fn run_turn_using(
             turn: launch,
         };
         let mut tool_rows = std::collections::HashMap::new();
+        let mut provider_done = false;
         let result = provider::run_with_controls(
             request,
             cancel.clone(),
@@ -751,6 +760,7 @@ fn run_turn_using(
                                 start = start.min(at);
                                 pending.changed(at);
                             }
+                            provider_done = true;
                             status = "Ready".into();
                             boundary = true;
                         }
@@ -764,7 +774,7 @@ fn run_turn_using(
                 }
                 let now = std::time::Instant::now();
                 let publication_result = (|| {
-                    if pending.due(boundary, now) {
+                    if pending.due(boundary, now) && !(provider_done && publications.is_empty()) {
                         pending.flush(&store, summary.id, &transcript, &context, now)?;
                     }
                     publish(
@@ -893,6 +903,21 @@ fn run_turn_using(
             .capture(&session, cwd, &edited_paths(&transcript.rows[turn_start..]))
             .and_then(|()| store.finish_turn(&session, cwd, id));
     }
+    // Rows the store refused stay in memory and in a journal until a later
+    // save succeeds; the UI already shows them.
+    let keep_turn = |transcript: &Transcript| {
+        let unsaved = persistence::Unsaved {
+            session: summary.id,
+            start: turn_start,
+            rows: transcript.rows[turn_start..].to_vec(),
+        };
+        if persistence::keep(&store, unsaved) {
+            "The reply is kept and saves once there's room"
+        } else {
+            "The reply is kept until Monocode quits and saves once there's room"
+        }
+    };
+    let mut kept_unsaved = false;
     let (start, rows, mut status, mut end) = if !history_loaded {
         // A rejected preflight has no row baseline. Writing an error at row 0
         // would replace a real conversation's first saved message.
@@ -918,7 +943,10 @@ fn run_turn_using(
             std::time::Instant::now(),
         ) {
             Ok(()) => error,
-            Err(storage) => format!("{error} · Saving failed: {storage}"),
+            Err(storage) => format!(
+                "{error} · Saving failed: {storage} · {}",
+                keep_turn(&transcript)
+            ),
         };
         (start, transcript.rows[start..].to_vec(), error, End::Failed)
     } else {
@@ -932,16 +960,18 @@ fn run_turn_using(
             &context,
             std::time::Instant::now(),
         );
-        let (status, end) = match saved {
-            Ok(()) => ("Ready".into(), End::Ready),
-            Err(error) => (format!("Saving failed: {error}"), End::Failed),
+        let (start, status, end) = match saved {
+            Ok(()) => (final_start, "Ready".into(), End::Ready),
+            Err(error) => {
+                kept_unsaved = true;
+                (
+                    final_start.min(turn_start),
+                    format!("Saving failed: {error} · {}", keep_turn(&transcript)),
+                    End::Failed,
+                )
+            }
         };
-        (
-            final_start,
-            transcript.rows[final_start..].to_vec(),
-            status,
-            end,
-        )
+        (start, transcript.rows[start..].to_vec(), status, end)
     };
     // Settle provenance in storage before notifying the view, including when
     // its window has closed or the provider was cancelled.
@@ -970,6 +1000,7 @@ fn run_turn_using(
         provider_id,
         usage_limit: if cancelled { None } else { usage_limit },
         handoff,
+        kept_unsaved,
         end: Some(end),
         ..Update::rows(start, &rows, status)
     });

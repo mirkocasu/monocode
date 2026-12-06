@@ -407,6 +407,8 @@ fn main() {
         .collect::<Vec<_>>();
     let workspace = workspace::Workspace::restore(saved.as_deref(), &metadata, &cwd);
     let db = store::Database::new(db);
+    // Save the replies an earlier run couldn't, before any turn starts.
+    runtime::recover_kept(&db);
     let sidebar_metadata = services::sidebar_metadata(&db, &workspace);
     services::start_core(
         database.parent().unwrap_or(std::path::Path::new(".")),

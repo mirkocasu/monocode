@@ -46,6 +46,9 @@ pub(super) struct State {
     #[cfg(test)]
     pub(super) writes_sent: usize,
     pub(super) persisted_messages: HashSet<String>,
+    /// Failed messages the user retried: each waits for the running turn to
+    /// finish and goes out as its own turn, never steered into a newer one.
+    pub(super) retried: HashSet<String>,
     pub(super) failed_reports: HashSet<String>,
     pub(super) inflight: HashMap<String, Message>,
 }
@@ -70,6 +73,7 @@ impl State {
             #[cfg(test)]
             writes_sent: 0,
             persisted_messages,
+            retried: HashSet::new(),
             failed_reports: HashSet::new(),
             inflight: HashMap::new(),
         }

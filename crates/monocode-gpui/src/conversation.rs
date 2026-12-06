@@ -58,8 +58,11 @@ pub(crate) use mobile::{
     Usage as MobileUsage, Waiting as MobileWaiting, mobile_access_modes,
     usage_state as mobile_usage_state,
 };
+#[cfg(test)]
+pub(crate) use mono::QUEUE_ERROR_LIMIT as MONO_QUEUE_ERROR_LIMIT;
 pub(crate) use mono::QueueChanged as MonoQueueChanged;
 pub(crate) use mono::Submitted as MonoSubmitted;
+pub(crate) use mono::short_error as mono_short_error;
 use monocode_core::util::paths::is_remote_path;
 use monocode_core::{
     agent::{AccessMode, Settings, TurnRequest, control},
@@ -737,7 +740,9 @@ impl Conversation {
         let mono = self.mono.is_active();
         let work = cx.background_executor().spawn(async move {
             let opened = locked(&store).and_then(|s| s.open_conversation(id, !mono));
-            opened.map(|opened| {
+            opened.map(|mut opened| {
+                // A reply still waiting for disk space shows meanwhile.
+                crate::runtime::show_kept(&store, id, &mut opened.transcript.rows);
                 (
                     crate::transcript::PreparedHistory::new(opened.transcript.rows, mono),
                     opened.edits,
