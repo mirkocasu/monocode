@@ -390,6 +390,13 @@ impl Protocol {
         if self.operation == Operation::Compact {
             return self.pi_send("native-compact", json!({"type":"compact"}), stdin);
         }
+        if let Some(command) = self
+            .request
+            .kind
+            .unsupported_slash_command(&self.request.prompt)
+        {
+            return Err(format!("/{command} is not supported in Pi RPC mode."));
+        }
         let mut payload = json!({"type":"prompt","message":self.request.prompt,"images":self.request.pi_images()?});
         if self.request.kind == Kind::Pi && self.pi.was_streaming {
             self.pi.was_streaming = false;
@@ -1599,5 +1606,27 @@ mod tests {
         )
         .unwrap();
         assert!(!p.pi_has_background_work());
+    }
+
+    #[test]
+    fn pi_prompt_rejects_unsupported_slash_commands_without_sending_to_llm() {
+        let mut p = protocol(Kind::Pi);
+        p.request.prompt = "/reload".into();
+        let mut out = Vec::new();
+        let err = p
+            .pi_prompt(&mut out)
+            .expect_err("/reload must not be sent as a literal LLM prompt");
+        assert!(err.contains("/reload"), "{err}");
+        assert!(out.is_empty(), "must write nothing to Pi stdin on rejection");
+
+        // Native Pi /skill:... invocations and file paths still go through cleanly.
+        p.request.prompt = "/skill:review check this".into();
+        p.pi_prompt(&mut out).unwrap();
+        assert!(String::from_utf8_lossy(&out).contains("/skill:review check this"));
+
+        out.clear();
+        p.request.prompt = "/tmp/file.rs explain".into();
+        p.pi_prompt(&mut out).unwrap();
+        assert!(String::from_utf8_lossy(&out).contains("/tmp/file.rs explain"));
     }
 }

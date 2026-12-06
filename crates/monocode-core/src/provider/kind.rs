@@ -456,6 +456,64 @@ impl Kind {
     pub fn is_pi(self) -> bool {
         self.wire() == Wire::Pi
     }
+    /// Leading `/command` token that this provider's RPC cannot execute directly.
+    /// For Pi, only `/skill:...` passes through raw `prompt` RPC (local skills
+    /// are expanded before reaching the transport); paths like `/tmp/file.rs`
+    /// contain `/` or `.` and return `None`.
+    pub fn unsupported_slash_command<'a>(self, text: &'a str) -> Option<&'a str> {
+        if self != Self::Pi {
+            return None;
+        }
+        let rest = text.trim_start().strip_prefix('/')?;
+        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let name = &rest[..end];
+        if name.is_empty()
+            || name.contains(['/', '.', '\\', '@'])
+            || !name.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+        {
+            return None;
+        }
+        if name.len() >= 6 && name[..6].eq_ignore_ascii_case("skill:") {
+            return None;
+        }
+        Some(name)
+    }
+    /// Built-in interactive TUI slash commands that have no RPC equivalent in
+    /// this provider (e.g. Pi's `/reload`, `/clear`, `/theme`, `/settings`).
+    pub fn is_tui_only_slash_command(self, name: &str) -> bool {
+        if self != Self::Pi {
+            return false;
+        }
+        const PI_TUI_COMMANDS: &[&str] = &[
+            "reload",
+            "clear",
+            "new",
+            "resume",
+            "export",
+            "copy",
+            "settings",
+            "theme",
+            "hotkeys",
+            "help",
+            "login",
+            "logout",
+            "quit",
+            "exit",
+            "session",
+            "tree",
+            "fork",
+            "clone",
+            "name",
+            "scoped-models",
+            "thinking",
+            "changelog",
+            "share",
+            "debug",
+        ];
+        PI_TUI_COMMANDS
+            .iter()
+            .any(|cmd| cmd.eq_ignore_ascii_case(name))
+    }
     /// The "not found" copy. Only the binary's existence is checked, so the
     /// hint never mentions signing in.
     pub fn unavailable_hint(self) -> String {
@@ -668,5 +726,25 @@ mod tests {
         for kind in [Kind::Claude, Kind::Codex, Kind::Devin, Kind::Grok] {
             assert_eq!(kind.supported_access(Auto), Auto, "{kind:?}");
         }
+    }
+
+    #[test]
+    fn pi_identifies_unsupported_and_tui_only_slash_commands_without_catching_paths_or_skills() {
+        assert_eq!(Kind::Pi.unsupported_slash_command("/reload"), Some("reload"));
+        assert_eq!(
+            Kind::Pi.unsupported_slash_command("  /model opus"),
+            Some("model")
+        );
+        assert_eq!(Kind::Pi.unsupported_slash_command("/skill:review"), None);
+        assert_eq!(Kind::Pi.unsupported_slash_command("/SKILL:Review"), None);
+        assert_eq!(Kind::Pi.unsupported_slash_command("/tmp/foo.rs"), None);
+        assert_eq!(Kind::Pi.unsupported_slash_command("/etc/hosts"), None);
+        assert_eq!(Kind::Pi.unsupported_slash_command("hello /reload"), None);
+        assert_eq!(Kind::Omp.unsupported_slash_command("/reload"), None);
+        assert_eq!(Kind::Claude.unsupported_slash_command("/reload"), None);
+        assert!(Kind::Pi.is_tui_only_slash_command("reload"));
+        assert!(Kind::Pi.is_tui_only_slash_command("RELOAD"));
+        assert!(!Kind::Pi.is_tui_only_slash_command("my-custom-skill"));
+        assert!(!Kind::Omp.is_tui_only_slash_command("reload"));
     }
 }

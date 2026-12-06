@@ -1,6 +1,7 @@
 //! Composer commands are handled before taking a draft or entering the turn queue.
-use super::{Conversation, SessionChanged, readiness::Blocker};
+use super::{ComposerMenu, Conversation, SessionChanged, readiness::Blocker};
 use crate::composer_completion::Builtin;
+use crate::pickers::{ModelPicked, remember_model};
 use crate::store::locked;
 use gpui::Context;
 use monocode_core::provider::{self, Event, Kind, Request};
@@ -34,10 +35,99 @@ impl Conversation {
             self.open_btw(question, false, cx);
             return true;
         }
-        if !Builtin::Compact.is_typed(&text) {
+        if !self
+            .composer
+            .completion()
+            .read(cx)
+            .has_user_command(Builtin::Model.name())
+            && let Some(arg) = Builtin::Model.consume(&text)
+        {
+            if self.composer.input().read(cx).is_composing() {
+                return true;
+            }
+            self.model_command(arg, cx);
+            return true;
+        }
+        if Builtin::Compact.is_typed(&text) {
+            self.compact_context(cx);
+            return true;
+        }
+        self.reject_unsupported_provider_command(&text, cx)
+    }
+
+    fn model_command(&mut self, arg: &str, cx: &mut Context<Self>) {
+        self.composer
+            .completion()
+            .update(cx, |completion, cx| completion.dismiss(cx));
+        let query = arg.trim();
+        if query.is_empty() {
+            self.composer
+                .input()
+                .update(cx, |input, cx| input.take(cx));
+            self.open_pending_menu(ComposerMenu::Model, cx);
+            return;
+        }
+        let kind = Kind::from_id(&self.summary.provider);
+        let matched = self
+            .accounts
+            .find_model(kind, Some(query))
+            .or_else(|| {
+                self.accounts.catalog().iter().find(|model| {
+                    model.id.eq_ignore_ascii_case(query) || model.name.eq_ignore_ascii_case(query)
+                })
+            })
+            .map(|model| model.id.clone());
+        if let Some(id) = matched {
+            let picked = ModelPicked(kind, Some(id));
+            if self.apply_model_pick(&picked, cx) {
+                remember_model(kind, picked.1, cx);
+                self.composer
+                    .input()
+                    .update(cx, |input, cx| input.take(cx));
+                cx.notify();
+            }
+            return;
+        }
+        self.turn.set_status(format!(
+            "Model \"{query}\" was not found. Choose one from the model picker."
+        ));
+        self.open_pending_menu(ComposerMenu::Model, cx);
+    }
+
+    fn reject_unsupported_provider_command(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
+        let kind = Kind::from_id(&self.summary.provider);
+        let Some(cmd) = kind.unsupported_slash_command(text) else {
+            return false;
+        };
+        let is_composer_builtin = [
+            Builtin::Draft,
+            Builtin::Orchestrator,
+            Builtin::Operator,
+            Builtin::Plan,
+            Builtin::AddToFolder,
+        ]
+        .iter()
+        .any(|builtin| builtin.name().eq_ignore_ascii_case(cmd));
+        if is_composer_builtin {
             return false;
         }
-        self.compact_context(cx);
+        let completion = self.composer.completion().read(cx);
+        if completion.has_user_command(cmd) {
+            return false;
+        }
+        if !completion.is_loaded() && !kind.is_tui_only_slash_command(cmd) {
+            return false;
+        }
+        if self.composer.input().read(cx).is_composing() {
+            return true;
+        }
+        let message = if kind.is_tui_only_slash_command(cmd) {
+            format!("/{cmd} is a TUI-only command and is not supported in MonoCode.")
+        } else {
+            format!("/{cmd} is not supported in MonoCode.")
+        };
+        self.turn.set_status(message);
+        cx.notify();
         true
     }
 
@@ -307,7 +397,7 @@ impl Conversation {
 
 #[cfg(test)]
 mod tests {
-    use super::Conversation;
+    use super::{ComposerMenu, Conversation, Kind};
     use crate::{input, store::Database};
     use gpui::{TestAppContext, prelude::*};
     use monocode_core::store::Store;
@@ -519,6 +609,89 @@ mod tests {
                 assert!(!view.turn.busy());
                 assert!(view.turn.status().contains("edit changed provider context"));
                 assert!(view.composer.context().is_none());
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn pi_slash_commands_route_model_and_reject_tui_or_unknown_commands(cx: &mut TestAppContext) {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let summary = store.create("pi", "/tmp").unwrap();
+        let db = Database::new(store);
+        let window = cx.update(|cx| {
+            crate::input::bind(cx);
+            crate::popover::bind(cx);
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|cx| {
+                    let mut view = Conversation::new(summary, db, cx);
+                    view.turn.set_loaded(true);
+                    view
+                })
+            })
+            .unwrap()
+        });
+
+        // 1) /model opens the model picker instead of sending a prompt to Pi.
+        window
+            .update(cx, |view, _, cx| {
+                view.composer
+                    .input()
+                    .update(cx, |input, cx| input.set_text("/model".into(), cx));
+                assert!(view.handle_local_command(cx));
+                assert!(view.composer.input().read(cx).text().is_empty());
+                assert!(!view.turn.busy());
+            })
+            .unwrap();
+        cx.refresh().unwrap();
+        window
+            .update(cx, |view, _, _| {
+                assert!(
+                    view.menu_is(ComposerMenu::Model) || view.mono.models_open(),
+                    "/model must open the model picker"
+                );
+            })
+            .unwrap();
+
+        // 2) /reload is intercepted locally with a TUI-only message, keeping the draft intact.
+        window
+            .update(cx, |view, _, cx| {
+                view.composer
+                    .input()
+                    .update(cx, |input, cx| input.set_text("/reload".into(), cx));
+                assert!(view.handle_local_command(cx));
+                assert_eq!(view.composer.input().read(cx).text(), "/reload");
+                assert!(view.turn.status().contains("TUI-only"));
+                assert!(!view.turn.busy());
+            })
+            .unwrap();
+
+        // 3) Known Pi skill commands and filesystem paths are not blocked.
+        window
+            .update(cx, |view, _, cx| {
+                view.composer.completion().update(cx, |completion, cx| {
+                    completion.set_native_commands(
+                        vec![monocode_core::provider::NativeCommand {
+                            name: "review".into(),
+                            description: "Review skill".into(),
+                            invocation: "skill:review".into(),
+                            source: Kind::Pi,
+                            origin: Some("skill".into()),
+                            aliases: Vec::new(),
+                            input_hint: None,
+                            subcommands: Vec::new(),
+                        }],
+                        cx,
+                    );
+                });
+                for allowed in ["/skill:review check this", "/review check this", "/tmp/file.rs"] {
+                    view.composer
+                        .input()
+                        .update(cx, |input, cx| input.set_text(allowed.into(), cx));
+                    assert!(
+                        !view.handle_local_command(cx),
+                        "{allowed} must not be rejected as an unsupported Pi command"
+                    );
+                }
             })
             .unwrap();
     }

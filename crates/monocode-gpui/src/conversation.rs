@@ -124,6 +124,7 @@ pub(crate) struct Conversation {
     approval_ui: approvals::State,
     git: git_actions::State,
     response_menu: response_menu::State,
+    pending_menu: Option<ComposerMenu>,
 }
 
 /// Saves a response as a note in the background and reports the outcome on
@@ -552,6 +553,8 @@ impl Conversation {
             |this, _, event: &crate::composer_completion::ModePicked, cx| {
                 if event.0 == Builtin::AddToFolder {
                     this.request_folder(cx);
+                } else if event.0 == Builtin::Model {
+                    this.open_pending_menu(ComposerMenu::Model, cx);
                 } else if let Some(mode) = event.0.mode() {
                     this.enable_mode(mode, cx);
                 }
@@ -702,6 +705,7 @@ impl Conversation {
             approval_ui: Default::default(),
             git: git_actions::State::new(git),
             response_menu: Default::default(),
+            pending_menu: None,
             summary,
             remote_state: remote::State::default(),
             remote_plans: remote_plans::State::default(),
@@ -2189,6 +2193,10 @@ impl Conversation {
         window.focus(&self.composer.input().focus_handle(cx), cx);
         cx.notify();
     }
+    pub(super) fn open_pending_menu(&mut self, kind: ComposerMenu, cx: &mut Context<Self>) {
+        self.pending_menu = Some(kind);
+        cx.notify();
+    }
     fn toggle_menu(&mut self, kind: ComposerMenu, window: &mut Window, cx: &mut Context<Self>) {
         if kind == ComposerMenu::Model
             && crate::settings::Preferences::model_controls_in(cx)
@@ -3518,6 +3526,16 @@ impl Render for Conversation {
                     this.response_request(request, window, cx)
                 },
             ));
+        }
+        if let Some(menu) = self.pending_menu.take() {
+            let already_open = if menu == ComposerMenu::Model {
+                self.menu_is(ComposerMenu::Model) || self.mono.models_open()
+            } else {
+                self.menu_is(menu)
+            };
+            if !already_open {
+                self.toggle_menu(menu, window, cx);
+            }
         }
         if self.mono.is_active() {
             self.retire_empty_canvases(true, true, window, cx);
