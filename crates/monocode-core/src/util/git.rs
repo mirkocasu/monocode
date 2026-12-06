@@ -79,6 +79,14 @@ impl<'a> Git<'a> {
         self.env("LC_ALL", "C")
     }
 
+    /// Ignore the user's global and system Git config, for tests.
+    #[cfg(test)]
+    pub(crate) fn isolated(self) -> Self {
+        let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
+        self.env("GIT_CONFIG_GLOBAL", null)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+    }
+
     pub fn input(mut self, bytes: impl Into<Vec<u8>>) -> Self {
         self.run = self.run.input(bytes);
         self
@@ -162,9 +170,13 @@ impl<'a> Git<'a> {
 mod tests {
     use super::*;
 
+    fn test_git(dir: &Path) -> Git<'_> {
+        git(dir).isolated()
+    }
+
     fn repo() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
-        git(dir.path()).args(["init", "-q"]).checked().unwrap();
+        test_git(dir.path()).args(["init", "-q"]).checked().unwrap();
         dir
     }
 
@@ -187,14 +199,14 @@ mod tests {
             names.sort();
             names
         };
-        assert_eq!(listed(git(dir.path())), [":notes", "a[1].rs"]);
-        assert!(listed(git(dir.path()).default_pathspecs()).contains(&"a1.rs".to_owned()));
+        assert_eq!(listed(test_git(dir.path())), [":notes", "a[1].rs"]);
+        assert!(listed(test_git(dir.path()).default_pathspecs()).contains(&"a1.rs".to_owned()));
     }
 
     #[test]
     fn checked_reports_what_git_said_and_value_trims_one_line() {
         let dir = repo();
-        let error = git(dir.path())
+        let error = test_git(dir.path())
             .args(["rev-parse", "--verify", "missing"])
             .checked()
             .unwrap_err();
@@ -203,13 +215,53 @@ mod tests {
             "{error}"
         );
         assert_eq!(
-            git(dir.path())
+            test_git(dir.path())
                 .args(["rev-parse", "--is-inside-work-tree"])
                 .value(),
             Some("true".into())
         );
-        assert!(!git(dir.path())
+        assert!(!test_git(dir.path())
             .args(["show-ref", "--verify", "--quiet", "refs/heads/none"])
             .succeeds());
+    }
+
+    #[test]
+    fn test_git_isolates_global_and_system_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut command = test_git(dir.path());
+        let envs: std::collections::HashMap<_, _> = command
+            .run
+            .command_mut()
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_str()?.to_owned(), v?.to_str()?.to_owned())))
+            .collect();
+        assert_eq!(
+            envs.get("GIT_CONFIG_GLOBAL").map(String::as_str),
+            Some("/dev/null")
+        );
+        assert_eq!(
+            envs.get("GIT_CONFIG_NOSYSTEM").map(String::as_str),
+            Some("1")
+        );
+
+        let global_config = dir.path().join("global-gitconfig");
+        std::fs::write(&global_config, "[user]\n\tname = Poisoned\n").unwrap();
+        assert_eq!(
+            git(dir.path())
+                .env("GIT_CONFIG_GLOBAL", &global_config)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(["config", "user.name"])
+                .value()
+                .as_deref(),
+            Some("Poisoned")
+        );
+        assert_eq!(
+            git(dir.path())
+                .env("GIT_CONFIG_GLOBAL", &global_config)
+                .isolated()
+                .args(["config", "user.name"])
+                .value(),
+            None
+        );
     }
 }

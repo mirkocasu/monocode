@@ -476,12 +476,39 @@ pub fn create_project_worktree(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn git(cwd: &Path, args: &[&str]) -> Result<String, String> {
+        let out = crate::util::git::git(cwd)
+            .isolated()
+            .default_pathspecs()
+            .args(args)
+            .checked()?;
+        String::from_utf8(out).map_err(|e| e.to_string())
+    }
+
+    fn init_repo(cwd: &Path, branch: Option<&str>) {
+        match branch {
+            Some(branch) => git(cwd, &["init", "-b", branch]).unwrap(),
+            None => git(cwd, &["init"]).unwrap(),
+        };
+        git(cwd, &["config", "core.excludesFile", ""]).unwrap();
+        git(
+            cwd,
+            &[
+                "config",
+                "core.hooksPath",
+                cwd.join(".git/hooks").to_str().unwrap(),
+            ],
+        )
+        .unwrap();
+    }
+
     #[test]
     fn uncommitted_only_checks_the_sessions_paths_staged_or_unstaged() {
         let temp = tempfile::tempdir().unwrap();
         let cwd = temp.path().join("project");
         std::fs::create_dir(&cwd).unwrap();
-        git(&cwd, &["init"]).unwrap();
+        init_repo(&cwd, None);
         git(&cwd, &["config", "core.autocrlf", "false"]).unwrap();
         git(&cwd, &["config", "user.name", "Native test"]).unwrap();
         git(&cwd, &["config", "user.email", "native@example.invalid"]).unwrap();
@@ -575,7 +602,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let cwd = temp.path().join("project");
         std::fs::create_dir(&cwd).unwrap();
-        git(&cwd, &["init", "-b", "main"]).unwrap();
+        init_repo(&cwd, Some("main"));
         git(&cwd, &["config", "core.autocrlf", "false"]).unwrap();
         git(&cwd, &["config", "user.name", "Native test"]).unwrap();
         git(&cwd, &["config", "user.email", "native@example.invalid"]).unwrap();
@@ -634,7 +661,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let cwd = temp.path().join("project");
         std::fs::create_dir(&cwd).unwrap();
-        git(&cwd, &["init", "-b", "main"]).unwrap();
+        init_repo(&cwd, Some("main"));
         git(&cwd, &["config", "user.name", "Native test"]).unwrap();
         git(&cwd, &["config", "user.email", "native@example.invalid"]).unwrap();
         git(&cwd, &["config", "commit.gpgsign", "false"]).unwrap();
@@ -706,7 +733,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let cwd = temp.path().join("project");
         std::fs::create_dir(&cwd).unwrap();
-        git(&cwd, &["init", "-b", "main"]).unwrap();
+        init_repo(&cwd, Some("main"));
         git(&cwd, &["config", "core.autocrlf", "false"]).unwrap();
         std::fs::write(cwd.join("file"), "committed\n").unwrap();
         git(&cwd, &["add", "file"]).unwrap();
@@ -766,7 +793,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let cwd = temp.path().join("project");
         std::fs::create_dir(&cwd).unwrap();
-        git(&cwd, &["init", "-b", "main"]).unwrap();
+        init_repo(&cwd, Some("main"));
         git(&cwd, &["config", "core.autocrlf", "false"]).unwrap();
         git(&cwd, &["config", "user.name", "Native review"]).unwrap();
         git(&cwd, &["config", "user.email", "native@example.invalid"]).unwrap();
@@ -841,5 +868,60 @@ mod tests {
             "origin/remote-feature"
         );
         assert!(create_branch(&cwd, "--orphan").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_repo_ignores_global_hooks_and_excludes() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let bad_hooks = temp.path().join("bad-hooks");
+        std::fs::create_dir(&bad_hooks).unwrap();
+        let marker = temp.path().join("global-hook-ran");
+        let hook = bad_hooks.join("post-checkout");
+        std::fs::write(&hook, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let ignore = temp.path().join("global-ignore");
+        std::fs::write(&ignore, "*.rs\n").unwrap();
+        let global_config = temp.path().join("global-gitconfig");
+        std::fs::write(
+            &global_config,
+            format!(
+                "[core]\n\thooksPath = {}\n\texcludesFile = {}\n",
+                bad_hooks.display(),
+                ignore.display()
+            ),
+        )
+        .unwrap();
+
+        let cwd = temp.path().join("project");
+        std::fs::create_dir(&cwd).unwrap();
+        init_repo(&cwd, Some("main"));
+        git(&cwd, &["config", "user.name", "Native test"]).unwrap();
+        git(&cwd, &["config", "user.email", "native@example.invalid"]).unwrap();
+        git(&cwd, &["config", "commit.gpgsign", "false"]).unwrap();
+        std::fs::write(cwd.join("a.rs"), "base\n").unwrap();
+        git(&cwd, &["add", "a.rs"]).unwrap();
+        git(&cwd, &["commit", "-m", "Base"]).unwrap();
+        std::fs::write(cwd.join("untracked.rs"), "new\n").unwrap();
+
+        let listed = crate::util::git::git(&cwd)
+            .env("GIT_CONFIG_GLOBAL", &global_config)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(["ls-files", "-co", "--exclude-standard"])
+            .text()
+            .unwrap();
+        assert!(
+            listed.lines().any(|line| line == "untracked.rs"),
+            "global excludesFile hid test fixture: {listed:?}"
+        );
+        crate::util::git::git(&cwd)
+            .env("GIT_CONFIG_GLOBAL", &global_config)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .default_pathspecs()
+            .args(["switch", "-c", "feature"])
+            .checked()
+            .unwrap();
+        assert!(!marker.exists(), "global post-checkout hook ran");
     }
 }

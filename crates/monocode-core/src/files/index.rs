@@ -759,11 +759,23 @@ pub(crate) fn is_indexable_root(root: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_git(root: &Path) -> Git<'_> {
+        git(root).isolated()
+    }
+
+    fn init_repo(root: &Path) {
+        assert!(test_git(root).args(["init", "-q"]).succeeds());
+        assert!(test_git(root)
+            .args(["config", "core.excludesFile", ""])
+            .succeeds());
+    }
+
     #[test]
     fn indexes_untracked_files_respects_ignores_and_cancels() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
-        assert!(git(root).args(["init", "-q"]).succeeds());
+        init_repo(root);
         std::fs::write(root.join(".gitignore"), "ignored.txt\n").unwrap();
         std::fs::write(root.join("visible.txt"), "context").unwrap();
         std::fs::write(root.join("ignored.txt"), "ignore").unwrap();
@@ -786,11 +798,11 @@ mod tests {
     fn files_deleted_from_the_worktree_are_not_listed() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
-        assert!(git(root).args(["init", "-q"]).succeeds());
+        init_repo(root);
         for name in ["kept.rs", "old.rs"] {
             std::fs::write(root.join(name), "x").unwrap();
         }
-        assert!(git(root).args(["add", "."]).succeeds());
+        assert!(test_git(root).args(["add", "."]).succeeds());
         std::fs::remove_file(root.join("old.rs")).unwrap();
         std::fs::write(root.join("new.rs"), "x").unwrap();
         let mut files = list_project_files(root.to_str().unwrap()).unwrap();
@@ -802,14 +814,14 @@ mod tests {
     fn a_stopped_listing_keeps_its_start_and_every_gitignore() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
-        assert!(git(root).args(["init", "-q"]).succeeds());
+        init_repo(root);
         std::fs::create_dir(root.join("sub")).unwrap();
         std::fs::write(root.join("sub/.gitignore"), "secret.txt\n").unwrap();
         std::fs::write(root.join("sub/secret.txt"), "x").unwrap();
         for name in ["a.txt", "b.txt", "z.txt"] {
             std::fs::write(root.join(name), "x").unwrap();
         }
-        assert!(git(root).args(["add", "."]).succeeds());
+        assert!(test_git(root).args(["add", "."]).succeeds());
         let full = git_ls_files(root, None, MAX_LS_FILES_BYTES).unwrap();
         assert_eq!(
             relatives(&full),
@@ -831,7 +843,7 @@ mod tests {
     fn shared_project_index_reuses_arc_precomputes_lowercase_and_refreshes_on_invalidation() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
-        assert!(git(root).args(["init", "-q"]).succeeds());
+        init_repo(root);
         std::fs::create_dir_all(root.join("src")).unwrap();
         std::fs::write(root.join("src/Unique.rs"), "fn a() {}").unwrap();
         std::fs::write(root.join("src/mod.rs"), "").unwrap();
@@ -910,5 +922,32 @@ mod tests {
         assert!(index.is_empty());
         drop(building);
         waiter.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn test_repo_ignores_global_excludes_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let ignore = temp.path().join("global-ignore");
+        let global_config = temp.path().join("global-gitconfig");
+        std::fs::write(&ignore, "*.txt\n").unwrap();
+        std::fs::write(
+            &global_config,
+            format!("[core]\n\texcludesFile = {}\n", path_to_js(&ignore)),
+        )
+        .unwrap();
+        let root = temp.path().join("repo");
+        std::fs::create_dir(&root).unwrap();
+        init_repo(&root);
+        std::fs::write(root.join("visible.txt"), "context").unwrap();
+        let listed = git(&root)
+            .env("GIT_CONFIG_GLOBAL", &global_config)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(["ls-files", "-co", "--exclude-standard"])
+            .text()
+            .unwrap();
+        assert!(
+            listed.lines().any(|line| line == "visible.txt"),
+            "global excludesFile hid test fixture: {listed:?}"
+        );
     }
 }
