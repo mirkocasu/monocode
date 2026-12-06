@@ -255,6 +255,16 @@ impl Conversation {
             }
             if !this.is_remote() {
                 this.detect_usage_limit(cx);
+                let kind = Kind::from_id(&run.source_provider);
+                let profile = crate::accounts::get(cx)
+                    .map(|data| data.read(cx).profile(&run.source_account))
+                    .unwrap_or_else(|| this.settings.account.clone());
+                crate::usage_footer::schedule_turn_refresh(
+                    kind,
+                    profile,
+                    run.model_id.as_deref().or_else(|| this.account_model()),
+                    cx,
+                );
             }
             this.review
                 .update(cx, |review, cx| review.set_busy(false, cx));

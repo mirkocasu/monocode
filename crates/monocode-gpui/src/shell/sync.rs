@@ -67,6 +67,8 @@ impl Shell {
                 } else {
                     this.resume_git(cx);
                     this.check_github_star(true, cx);
+                    this.usage_footer
+                        .update(cx, |footer, cx| footer.refresh_on_focus(cx));
                     if let Some(monos) = this.monos.clone() {
                         monos.update(cx, |monos, cx| monos.refresh_changes_summary(cx));
                     }
