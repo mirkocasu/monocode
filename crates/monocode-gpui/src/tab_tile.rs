@@ -436,10 +436,22 @@ pub(crate) fn provider_tile(provider: &str) -> Option<(Hsla, Hsla)> {
     Some((rgb(top).into(), rgb(bottom).into()))
 }
 
+/// Whether a provider's tile glyph should render as a full-colour image
+/// instead of a monochrome SVG mask.
+fn is_colored_tile_glyph(art: &crate::provider_art::Art) -> bool {
+    !art.monochrome && art.tile.is_none()
+}
+
 /// The provider's mark in white, to sit on its [`provider_tile`] colour.
-/// A multicolour logo sits on a neutral tile in that tile's ink.
+/// A multicolour logo without a brand tile keeps its own colours on a neutral tile.
 pub(crate) fn provider_glyph(provider: &str, side: f32) -> AnyElement {
     let art = crate::provider_art::of(provider);
+    if is_colored_tile_glyph(&art) {
+        return gpui::img(art.glyph)
+            .size(px(side * art.scale))
+            .flex_shrink_0()
+            .into_any_element();
+    }
     svg()
         .path(art.glyph)
         .size(px(side * art.scale))
@@ -679,5 +691,18 @@ mod fan_tests {
         assert_eq!(fan_width(&TAB_TILE, 1, 1.), TAB_TILE.w);
         assert_eq!(fan_width(&TAB_TILE, 5, 0.), TAB_TILE.w + 2. * PEEK);
         assert_eq!(fan_width(&TAB_TILE, 3, 1.), 3. * TAB_TILE.w + 2. * FAN_GAP);
+    }
+
+    #[test]
+    fn antigravity_tile_glyph_keeps_brand_colors_while_monochrome_and_tiled_marks_stay_masked() {
+        assert!(is_colored_tile_glyph(&crate::provider_art::of(
+            "antigravity"
+        )));
+        for provider in ["claude", "codex", "cursor", "grok", "omp", "unknown"] {
+            assert!(
+                !is_colored_tile_glyph(&crate::provider_art::of(provider)),
+                "{provider}"
+            );
+        }
     }
 }

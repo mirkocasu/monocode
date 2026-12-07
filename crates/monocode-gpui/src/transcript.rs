@@ -148,6 +148,8 @@ fn attachments_only(rows: &[Row]) -> bool {
 
 fn work_title(model: Option<&str>, elapsed_ms: Option<u64>, live: bool) -> String {
     let model = model.map(str::trim).filter(|model| !model.is_empty());
+    let formatted = model.and_then(monocode_core::catalog::builtin_name);
+    let model = formatted.as_deref().or(model);
     let verb = match (live, model.is_some()) {
         (true, true) => "working",
         (true, false) => "Working",
@@ -7103,6 +7105,22 @@ mod scroll_tests {
         assert_eq!(
             work_title(Some("Live Model"), None, true),
             "Live Model working…"
+        );
+        assert_eq!(
+            work_title(Some("gemini-4-carbon-high"), Some(372_000), false),
+            "Gemini 4 Carbon High worked for 6m 12s"
+        );
+        assert_eq!(
+            work_title(Some("gemini-4-hydrogen-tiered-xhigh"), Some(9500), false),
+            "Gemini 4 Hydrogen XHigh worked for 10s"
+        );
+        assert_eq!(
+            work_title(Some("gemini-pro-orchestrator-neon"), Some(9500), false),
+            "Orchestrator (Neon) worked for 10s"
+        );
+        assert_eq!(
+            work_title(Some("Opus 5.5"), Some(9500), false),
+            "Opus 5.5 worked for 10s"
         );
     }
 

@@ -614,6 +614,21 @@ fn blocks(cx: &mut Inline<'_>, until: Option<TagEnd>, depth: usize) -> Vec<Block
                         out.extend(placed);
                         continue;
                     }
+                    if let Some((Event::DisplayMath(_), _)) = cx.peek()
+                        && matches!(
+                            cx.events.get(cx.at + 1),
+                            Some(Some((Event::End(TagEnd::Paragraph), _)))
+                        )
+                    {
+                        let Some((Event::DisplayMath(tex), _)) = cx.next() else {
+                            unreachable!()
+                        };
+                        cx.next();
+                        out.push(Block::Math {
+                            tex: format_math(&tex),
+                        });
+                        continue;
+                    }
                     out.push(Block::Paragraph {
                         runs: inlines(cx, TagEnd::Paragraph),
                     })
@@ -706,7 +721,7 @@ fn blocks(cx: &mut Inline<'_>, until: Option<TagEnd>, depth: usize) -> Vec<Block
             },
             Event::Rule => out.push(Block::Rule),
             Event::DisplayMath(tex) => out.push(Block::Math {
-                tex: tex.into_string(),
+                tex: format_math(&tex),
             }),
             // Tight list items have no paragraph event around their inline runs.
             event @ (Event::Text(_)
@@ -907,9 +922,9 @@ fn append_event(
             style.task = Some(TaskMarker { checked });
             "\u{200b}".into()
         }
-        Event::InlineMath(text) => {
+        Event::InlineMath(text) | Event::DisplayMath(text) => {
             style.math = true;
-            text.into_string()
+            format_math(&text)
         }
         // A span whose opening delimiter a bare link swallowed: its closing
         // delimiter stays text, as GFM renders it.
@@ -1256,6 +1271,561 @@ fn trim_link_end(source: &str, start: usize, mut end: usize) -> usize {
     end
 }
 
+/// Converts common LaTeX math symbols, wrappers, fractions, roots and simple
+/// scripts into readable Unicode without external dependencies.
+pub(crate) fn format_math(tex: &str) -> String {
+    let raw = format_math_inner(tex, 0);
+    normalize_math_whitespace(&raw)
+}
+
+fn format_math_inner(input: &str, depth: usize) -> String {
+    if depth > 32 {
+        return input.to_owned();
+    }
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    let mut out = String::with_capacity(input.len());
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => {
+                if i + 1 >= bytes.len() {
+                    out.push('\\');
+                    break;
+                }
+                if bytes[i + 1].is_ascii_alphabetic() {
+                    let start = i + 1;
+                    let mut end = start;
+                    while end < bytes.len() && bytes[end].is_ascii_alphabetic() {
+                        end += 1;
+                    }
+                    let cmd = &input[start..end];
+                    i = end;
+                    match cmd {
+                        "text" | "texttt" | "operatorname" => {
+                            if let Some((inner, next)) = read_braced(input, i) {
+                                out.push_str(&unescape_math_text(inner));
+                                i = next;
+                            }
+                        }
+                        "mathrm" | "mathbf" | "mathit" | "mathsf" | "mathcal" | "mathbb"
+                        | "boldsymbol" => {
+                            if let Some((inner, next)) = read_braced(input, i) {
+                                out.push_str(&format_math_inner(inner, depth + 1));
+                                i = next;
+                            }
+                        }
+                        "frac" | "dfrac" | "tfrac" => {
+                            if let Some((num, after_num)) = read_math_arg(input, i) {
+                                let num =
+                                    normalize_math_whitespace(&format_math_inner(num, depth + 1));
+                                if let Some((den, after_den)) = read_math_arg(input, after_num) {
+                                    let den = normalize_math_whitespace(&format_math_inner(
+                                        den,
+                                        depth + 1,
+                                    ));
+                                    if needs_frac_parens(&num, true) {
+                                        out.push('(');
+                                        out.push_str(&num);
+                                        out.push(')');
+                                    } else {
+                                        out.push_str(&num);
+                                    }
+                                    out.push('/');
+                                    if needs_frac_parens(&den, false) {
+                                        out.push('(');
+                                        out.push_str(&den);
+                                        out.push(')');
+                                    } else {
+                                        out.push_str(&den);
+                                    }
+                                    i = after_den;
+                                } else {
+                                    out.push_str(&num);
+                                    i = after_num;
+                                }
+                            }
+                        }
+                        "sqrt" => {
+                            let mut root_index: Option<String> = None;
+                            let mut pos = skip_hspaces(input, i);
+                            if input[pos..].starts_with('[')
+                                && let Some(rel_close) = input[pos + 1..].find(']')
+                            {
+                                let idx_raw = &input[pos + 1..pos + 1 + rel_close];
+                                root_index = Some(normalize_math_whitespace(&format_math_inner(
+                                    idx_raw,
+                                    depth + 1,
+                                )));
+                                pos += rel_close + 2;
+                            }
+                            if let Some((radicand, next)) = read_math_arg(input, pos) {
+                                let body = normalize_math_whitespace(&format_math_inner(
+                                    radicand,
+                                    depth + 1,
+                                ));
+                                match root_index.as_deref() {
+                                    Some("3") => out.push('∛'),
+                                    Some("4") => out.push('∜'),
+                                    Some(idx) => {
+                                        if let Some(sup) = to_superscript_str(idx) {
+                                            out.push_str(&sup);
+                                        } else {
+                                            out.push_str(idx);
+                                        }
+                                        out.push('√');
+                                    }
+                                    None => out.push('√'),
+                                }
+                                if body.chars().count() == 1
+                                    || (!body.is_empty()
+                                        && body.chars().all(|c| c.is_alphanumeric()))
+                                {
+                                    out.push_str(&body);
+                                } else {
+                                    out.push('(');
+                                    out.push_str(&body);
+                                    out.push(')');
+                                }
+                                i = next;
+                            } else {
+                                out.push('√');
+                                i = pos;
+                            }
+                        }
+                        "left" | "right" => {
+                            if bytes.get(i) == Some(&b'.') {
+                                i += 1;
+                            }
+                        }
+                        "big" | "Big" | "bigg" | "Bigg" | "limits" | "nolimits"
+                        | "displaystyle" | "textstyle" => {}
+                        "quad" | "qquad" | "enspace" | "thinspace" | "medspace" | "thickspace" => {
+                            out.push(' ');
+                        }
+                        cmd => {
+                            if let Some(sym) = math_symbol(cmd) {
+                                out.push_str(sym);
+                            } else if is_math_function(cmd) {
+                                out.push_str(cmd);
+                            } else {
+                                out.push('\\');
+                                out.push_str(cmd);
+                            }
+                        }
+                    }
+                } else {
+                    let ch = input[i + 1..].chars().next().unwrap();
+                    i += 1 + ch.len_utf8();
+                    match ch {
+                        '%' | '$' | '_' | '&' | '{' | '}' | '#' => out.push(ch),
+                        ',' | ';' | ':' | ' ' => out.push(' '),
+                        '!' => {}
+                        '\\' => out.push('\n'),
+                        other => {
+                            out.push('\\');
+                            out.push(other);
+                        }
+                    }
+                }
+            }
+            b'^' => {
+                i += 1;
+                if let Some((arg, next)) = read_math_arg(input, i) {
+                    if arg.trim() == "\\circ" {
+                        out.push('°');
+                        i = next;
+                        continue;
+                    }
+                    let formatted = normalize_math_whitespace(&format_math_inner(arg, depth + 1));
+                    if let Some(sup) = to_superscript_str(&formatted) {
+                        out.push_str(&sup);
+                    } else if formatted.chars().count() == 1 {
+                        out.push('^');
+                        out.push_str(&formatted);
+                    } else if !formatted.is_empty() {
+                        out.push_str("^(");
+                        out.push_str(&formatted);
+                        out.push(')');
+                    }
+                    i = next;
+                } else {
+                    out.push('^');
+                }
+            }
+            b'_' => {
+                i += 1;
+                if let Some((arg, next)) = read_math_arg(input, i) {
+                    let formatted = normalize_math_whitespace(&format_math_inner(arg, depth + 1));
+                    if let Some(sub) = to_subscript_str(&formatted) {
+                        out.push_str(&sub);
+                    } else if formatted.chars().count() == 1 {
+                        out.push('_');
+                        out.push_str(&formatted);
+                    } else if !formatted.is_empty() {
+                        out.push_str("_{");
+                        out.push_str(&formatted);
+                        out.push('}');
+                    }
+                    i = next;
+                } else {
+                    out.push('_');
+                }
+            }
+            b'{' | b'}' => {
+                i += 1;
+            }
+            _ => {
+                let ch = input[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+    out
+}
+
+fn skip_hspaces(input: &str, mut pos: usize) -> usize {
+    let bytes = input.as_bytes();
+    while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
+        pos += 1;
+    }
+    pos
+}
+
+fn read_braced(input: &str, pos: usize) -> Option<(&str, usize)> {
+    let bytes = input.as_bytes();
+    let start = skip_hspaces(input, pos);
+    if bytes.get(start) != Some(&b'{') {
+        return None;
+    }
+    let mut i = start + 1;
+    let mut level = 1usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => {
+                if i + 1 < bytes.len() {
+                    let ch = input[i + 1..].chars().next().unwrap();
+                    i += 1 + ch.len_utf8();
+                } else {
+                    i += 1;
+                }
+            }
+            b'{' => {
+                level += 1;
+                i += 1;
+            }
+            b'}' => {
+                level -= 1;
+                if level == 0 {
+                    return Some((&input[start + 1..i], i + 1));
+                }
+                i += 1;
+            }
+            _ => {
+                let ch = input[i..].chars().next().unwrap();
+                i += ch.len_utf8();
+            }
+        }
+    }
+    Some((&input[start + 1..], input.len()))
+}
+
+fn read_math_arg(input: &str, pos: usize) -> Option<(&str, usize)> {
+    if let Some(braced) = read_braced(input, pos) {
+        return Some(braced);
+    }
+    let start = skip_hspaces(input, pos);
+    let bytes = input.as_bytes();
+    if start >= bytes.len() {
+        return None;
+    }
+    if bytes[start] == b'\\' {
+        let mut end = start + 1;
+        if end < bytes.len() && bytes[end].is_ascii_alphabetic() {
+            while end < bytes.len() && bytes[end].is_ascii_alphabetic() {
+                end += 1;
+            }
+        } else if end < bytes.len() {
+            let ch = input[end..].chars().next().unwrap();
+            end += ch.len_utf8();
+        }
+        return Some((&input[start..end], end));
+    }
+    let ch = input[start..].chars().next()?;
+    let end = start + ch.len_utf8();
+    Some((&input[start..end], end))
+}
+
+fn unescape_math_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\'
+            && let Some(next) = chars.next()
+        {
+            match next {
+                '%' | '$' | '_' | '&' | '{' | '}' | '#' | '\\' => out.push(next),
+                other => {
+                    out.push('\\');
+                    out.push(other);
+                }
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn needs_frac_parens(expr: &str, is_numerator: bool) -> bool {
+    if expr.is_empty() {
+        return false;
+    }
+    expr.chars().any(|c| {
+        matches!(c, ' ' | '+' | '-' | '=') || (!is_numerator && matches!(c, '/' | '×' | '·'))
+    })
+}
+
+fn normalize_math_whitespace(input: &str) -> String {
+    input
+        .split('\n')
+        .map(|line| {
+            let mut out = String::with_capacity(line.len());
+            let mut prev_space = true;
+            for ch in line.chars() {
+                if ch == ' ' || ch == '\t' {
+                    if !prev_space {
+                        out.push(' ');
+                        prev_space = true;
+                    }
+                } else {
+                    out.push(ch);
+                    prev_space = false;
+                }
+            }
+            if out.ends_with(' ') {
+                out.pop();
+            }
+            out
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn to_superscript_str(input: &str) -> Option<String> {
+    if input.is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(input.len() * 2);
+    for ch in input.chars() {
+        let mapped = match ch {
+            '0' => '⁰',
+            '1' => '¹',
+            '2' => '²',
+            '3' => '³',
+            '4' => '⁴',
+            '5' => '⁵',
+            '6' => '⁶',
+            '7' => '⁷',
+            '8' => '⁸',
+            '9' => '⁹',
+            '+' => '⁺',
+            '-' => '⁻',
+            '=' => '⁼',
+            '(' => '⁽',
+            ')' => '⁾',
+            'n' => 'ⁿ',
+            'i' => 'ⁱ',
+            _ => return None,
+        };
+        out.push(mapped);
+    }
+    Some(out)
+}
+
+fn to_subscript_str(input: &str) -> Option<String> {
+    if input.is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(input.len() * 2);
+    for ch in input.chars() {
+        let mapped = match ch {
+            '0' => '₀',
+            '1' => '₁',
+            '2' => '₂',
+            '3' => '₃',
+            '4' => '₄',
+            '5' => '₅',
+            '6' => '₆',
+            '7' => '₇',
+            '8' => '₈',
+            '9' => '₉',
+            '+' => '₊',
+            '-' => '₋',
+            '=' => '₌',
+            '(' => '₍',
+            ')' => '₎',
+            'a' => 'ₐ',
+            'e' => 'ₑ',
+            'h' => 'ₕ',
+            'i' => 'ᵢ',
+            'j' => 'ⱼ',
+            'k' => 'ₖ',
+            'l' => 'ₗ',
+            'm' => 'ₘ',
+            'n' => 'ₙ',
+            'o' => 'ₒ',
+            'p' => 'ₚ',
+            'r' => 'ᵣ',
+            's' => 'ₛ',
+            't' => 'ₜ',
+            'u' => 'ᵤ',
+            'v' => 'ᵥ',
+            'x' => 'ₓ',
+            _ => return None,
+        };
+        out.push(mapped);
+    }
+    Some(out)
+}
+
+fn is_math_function(cmd: &str) -> bool {
+    matches!(
+        cmd,
+        "sin"
+            | "cos"
+            | "tan"
+            | "cot"
+            | "sec"
+            | "csc"
+            | "arcsin"
+            | "arccos"
+            | "arctan"
+            | "sinh"
+            | "cosh"
+            | "tanh"
+            | "log"
+            | "ln"
+            | "exp"
+            | "lim"
+            | "min"
+            | "max"
+            | "sup"
+            | "inf"
+            | "det"
+            | "arg"
+            | "gcd"
+            | "lcm"
+            | "mod"
+            | "Pr"
+    )
+}
+
+fn math_symbol(cmd: &str) -> Option<&'static str> {
+    Some(match cmd {
+        // Relations & comparisons
+        "ge" | "geq" | "geqslant" => "≥",
+        "le" | "leq" | "leqslant" => "≤",
+        "neq" | "ne" => "≠",
+        "approx" => "≈",
+        "equiv" => "≡",
+        "sim" => "∼",
+        "simeq" => "≃",
+        "cong" => "≅",
+        "propto" => "∝",
+        "ll" => "≪",
+        "gg" => "≫",
+        // Operators & misc
+        "times" => "×",
+        "div" => "÷",
+        "pm" => "±",
+        "mp" => "∓",
+        "cdot" => "·",
+        "dots" | "ldots" | "cdots" => "…",
+        "infty" => "∞",
+        "degree" | "deg" => "°",
+        "circ" => "∘",
+        "ast" => "∗",
+        "bullet" => "•",
+        "oplus" => "⊕",
+        "otimes" => "⊗",
+        // Arrows
+        "to" | "rightarrow" => "→",
+        "leftarrow" => "←",
+        "leftrightarrow" => "↔",
+        "Rightarrow" | "implies" => "⇒",
+        "Leftarrow" => "⇐",
+        "Leftrightarrow" | "iff" => "⇔",
+        "mapsto" => "↦",
+        "uparrow" => "↑",
+        "downarrow" => "↓",
+        // Sets & logic
+        "in" => "∈",
+        "notin" => "∉",
+        "subset" => "⊂",
+        "subseteq" => "⊆",
+        "supset" => "⊃",
+        "supseteq" => "⊇",
+        "cup" => "∪",
+        "cap" => "∩",
+        "emptyset" | "varnothing" => "∅",
+        "setminus" => "∖",
+        "forall" => "∀",
+        "exists" => "∃",
+        "neg" | "lnot" => "¬",
+        "land" | "wedge" => "∧",
+        "lor" | "vee" => "∨",
+        // Calculus & big operators
+        "sum" => "∑",
+        "prod" => "∏",
+        "int" => "∫",
+        "partial" => "∂",
+        "nabla" => "∇",
+        // Greek lowercase
+        "alpha" => "α",
+        "beta" => "β",
+        "gamma" => "γ",
+        "delta" => "δ",
+        "epsilon" | "varepsilon" => "ε",
+        "zeta" => "ζ",
+        "eta" => "η",
+        "theta" => "θ",
+        "vartheta" => "ϑ",
+        "iota" => "ι",
+        "kappa" => "κ",
+        "lambda" => "λ",
+        "mu" => "μ",
+        "nu" => "ν",
+        "xi" => "ξ",
+        "omicron" => "ο",
+        "pi" => "π",
+        "varpi" => "ϖ",
+        "rho" => "ρ",
+        "varrho" => "ϱ",
+        "sigma" => "σ",
+        "varsigma" => "ς",
+        "tau" => "τ",
+        "upsilon" => "υ",
+        "phi" | "varphi" => "φ",
+        "chi" => "χ",
+        "psi" => "ψ",
+        "omega" => "ω",
+        // Greek uppercase
+        "Gamma" => "Γ",
+        "Delta" => "Δ",
+        "Theta" => "Θ",
+        "Lambda" => "Λ",
+        "Xi" => "Ξ",
+        "Pi" => "Π",
+        "Sigma" => "Σ",
+        "Upsilon" => "Υ",
+        "Phi" => "Φ",
+        "Psi" => "Ψ",
+        "Omega" => "Ω",
+        _ => return None,
+    })
+}
+
 #[cfg(test)]
 mod bare_link_tests {
     use super::*;
@@ -1569,6 +2139,57 @@ mod visual_tests {
         ] {
             assert!(placed_visuals(&parse_full(plain)).is_empty(), "{plain}");
         }
+    }
+}
+
+#[cfg(test)]
+mod math_format_tests {
+    use super::*;
+
+    fn paragraph_text(md: &str) -> String {
+        let tree = parse_full(md);
+        let Block::Paragraph { runs } = &tree.blocks[0].block else {
+            panic!("expected paragraph, got {:?}", tree.blocks);
+        };
+        runs.iter().map(|run| run.text.as_str()).collect()
+    }
+
+    #[test]
+    fn inline_and_display_math_format_latex_commands_to_unicode() {
+        assert_eq!(
+            paragraph_text(
+                "**Via B — Qualsiasi contratto di lavoro svizzero $\\ge 12$ mesi fuori da EPFL**"
+            ),
+            "Via B — Qualsiasi contratto di lavoro svizzero ≥ 12 mesi fuori da EPFL"
+        );
+        assert_eq!(paragraph_text("$a \\times b \\le c$"), "a × b ≤ c");
+
+        let display = parse_full("$$\\sum_{i=1}^{n} \\alpha_i \\approx \\infty$$");
+        assert_eq!(
+            display.blocks[0].block,
+            Block::Math {
+                tex: "∑ᵢ₌₁ⁿ αᵢ ≈ ∞".into()
+            }
+        );
+
+        assert_eq!(format_math("\\frac{x}{2}"), "x/2");
+        assert_eq!(format_math("\\frac{a + b}{c - d}"), "(a + b)/(c - d)");
+        assert_eq!(format_math("\\sqrt{x}"), "√x");
+        assert_eq!(format_math("\\sqrt{x + 1}"), "√(x + 1)");
+        assert_eq!(format_math("x^2 + 10^{-1}"), "x² + 10⁻¹");
+        assert_eq!(format_math("a_0 + a_9"), "a₀ + a₉");
+        assert_eq!(
+            format_math("90^\\circ + 45^{\\circ} + 10\\degree"),
+            "90° + 45° + 10°"
+        );
+        assert_eq!(
+            format_math(
+                "\\text{CHF } 50\\% \\quad \\forall x \\in \\Omega \\implies x \\neq \\emptyset"
+            ),
+            "CHF 50% ∀ x ∈ Ω ⇒ x ≠ ∅"
+        );
+        assert_eq!(format_math("\\left(a \\pm b\\right)"), "(a ± b)");
+        assert_eq!(format_math("  \\ge   12  "), "≥ 12");
     }
 }
 

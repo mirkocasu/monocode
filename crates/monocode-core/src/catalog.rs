@@ -504,6 +504,9 @@ pub fn builtin_name(id: &str) -> Option<String> {
     if let Some(name) = claude_builtin_name(id) {
         return Some(name);
     }
+    if let Some(name) = antigravity_builtin_name(id) {
+        return Some(name);
+    }
     let parts = id.strip_prefix("gpt-")?;
     let parts: Vec<String> = parts
         .split('-')
@@ -550,6 +553,81 @@ fn claude_builtin_name(id: &str) -> Option<String> {
         .copied()
         .collect();
     Some(format!("Claude {} {}", family.join(" "), version.join(".")))
+}
+fn antigravity_builtin_name(id: &str) -> Option<String> {
+    let raw = id.strip_prefix("antigravity:").unwrap_or(id);
+    let raw = raw.split('[').next()?.trim();
+    if raw.is_empty() || raw.contains(char::is_whitespace) {
+        return None;
+    }
+    match raw {
+        "gemini-pro-orchestrator-neon" => return Some("Orchestrator (Neon)".into()),
+        "gemini-pro-orchestrator-argon" => return Some("Orchestrator (Argon)".into()),
+        "gemini-pro-orchestrator" => return Some("Orchestrator (Carbon)".into()),
+        _ => {}
+    }
+    let rest = raw.strip_prefix("gemini-")?;
+    let parts: Vec<&str> = rest.split('-').filter(|p| !p.is_empty()).collect();
+    let is_version = |part: &str| {
+        part.len() != 8
+            && part
+                .split('.')
+                .all(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
+    };
+    let version_len = parts.iter().take_while(|part| is_version(part)).count();
+    if version_len == 0 || version_len >= parts.len() {
+        return None;
+    }
+    let version = parts[..version_len].join(".");
+    let tail = &parts[version_len..];
+    let effort = (tail.len() > 1)
+        .then(|| match *tail.last()? {
+            "minimal" => Some("Minimal"),
+            "low" => Some("Low"),
+            "medium" => Some("Medium"),
+            "high" => Some("High"),
+            "xhigh" => Some("XHigh"),
+            "max" => Some("Max"),
+            _ => None,
+        })
+        .flatten();
+    let family_slice = if effort.is_some() {
+        &tail[..tail.len() - 1]
+    } else {
+        tail
+    };
+    let family_tokens: Vec<&str> = family_slice
+        .iter()
+        .copied()
+        .filter(|part| *part != "tiered")
+        .collect();
+    if family_tokens.is_empty() {
+        return None;
+    }
+    let capitalize = |word: &str| {
+        let mut chars = word.chars();
+        match chars.next() {
+            Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+            None => String::new(),
+        }
+    };
+    let mut family = Vec::with_capacity(family_tokens.len());
+    let mut ix = 0;
+    while ix < family_tokens.len() {
+        if family_tokens[ix] == "flash" && family_tokens.get(ix + 1) == Some(&"lite") {
+            family.push("Flash-Lite".to_owned());
+            ix += 2;
+        } else {
+            family.push(capitalize(family_tokens[ix]));
+            ix += 1;
+        }
+    }
+    let mut label = format!("Gemini {version} {}", family.join(" "));
+    if let Some(effort) = effort {
+        label.push(' ');
+        label.push_str(effort);
+    }
+    Some(label)
 }
 fn desktop_model_name(id: &str) -> Option<&'static str> {
     Some(match id {
@@ -1725,5 +1803,27 @@ mod tests {
             find_model(&models, Kind::Claude, Some("claude:fable-5.2[1m]")).map(|m| m.id.as_str()),
             Some("fable")
         );
+    }
+    #[test]
+    fn builtin_name_formats_antigravity_gemini_and_orchestrator_models() {
+        for (id, expected) in [
+            ("gemini-pro-orchestrator-neon", "Orchestrator (Neon)"),
+            ("gemini-pro-orchestrator-argon", "Orchestrator (Argon)"),
+            ("gemini-pro-orchestrator", "Orchestrator (Carbon)"),
+            ("gemini-4-carbon-high", "Gemini 4 Carbon High"),
+            ("antigravity:gemini-4-carbon-high", "Gemini 4 Carbon High"),
+            ("gemini-4-neon-xhigh", "Gemini 4 Neon XHigh"),
+            ("gemini-4-hydrogen-medium", "Gemini 4 Hydrogen Medium"),
+            ("gemini-4-hydrogen-tiered-high", "Gemini 4 Hydrogen High"),
+            ("gemini-4-hydrogen-tiered-xhigh", "Gemini 4 Hydrogen XHigh"),
+            ("gemini-4-carbon", "Gemini 4 Carbon"),
+            ("gemini-3.5-flash-lite", "Gemini 3.5 Flash-Lite"),
+            ("gemini-3-8-flash", "Gemini 3.8 Flash"),
+        ] {
+            assert_eq!(builtin_name(id).as_deref(), Some(expected), "{id}");
+            assert_eq!(display_name(Kind::Antigravity, id), expected, "{id}");
+        }
+        assert_eq!(builtin_name("Gemini 4 Carbon High"), None);
+        assert_eq!(builtin_name("Saved Model"), None);
     }
 }

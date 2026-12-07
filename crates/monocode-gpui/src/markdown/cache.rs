@@ -97,8 +97,7 @@ pub(super) fn table_cells(cells: &[Vec<Vec<InlineRun>>]) -> Vec<Vec<PreparedCell
                 .map(|cell| {
                     let prepared = PreparedCell {
                         offset,
-                        inline: (!cell.iter().any(|run| run.style.code))
-                            .then(|| PreparedInline::new(cell, false)),
+                        inline: (!uses_rich_inline(cell)).then(|| PreparedInline::new(cell, false)),
                     };
                     offset += runs_text(cell).len() + 1;
                     prepared
@@ -304,7 +303,7 @@ impl<K: CacheKey> RenderCache<K> {
             source.clone()
         };
         let inline = match &row.part {
-            Part::Text { runs, heading } if !runs.iter().any(|run| run.style.code) => {
+            Part::Text { runs, heading } if !uses_rich_inline(runs) => {
                 Some(PreparedInline::new(runs, *heading > 0))
             }
             _ => None,

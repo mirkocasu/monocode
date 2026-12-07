@@ -592,7 +592,7 @@ fn inline(
     selection: Option<Selection>,
     prepared: Option<&cache::PreparedInline>,
 ) -> AnyElement {
-    if runs.iter().any(|r| r.style.code) {
+    if uses_rich_inline(runs) {
         return rich_inline(
             runs, id, tone, fade, word_base, font_size, heading, selection,
         );
@@ -740,7 +740,8 @@ fn rich_inline(
         }
         if style.code {
             let text = run.text.clone();
-            let file = is_file_chip(&text);
+            let link_file = style.link.as_deref().is_some_and(is_file_link_chip);
+            let file = is_file_chip(&text) || link_file;
             let styled = StyledText::new(text.clone());
             let layout = styled.layout().clone();
             let selected = selection.as_ref().map(|s| {
@@ -780,6 +781,11 @@ fn rich_inline(
                     .when(file, |d| {
                         let path = style.link.clone().unwrap_or_else(|| text.clone());
                         let menu_path = path.clone();
+                        let icon_name = style
+                            .link
+                            .as_deref()
+                            .filter(|url| is_file_link_chip(url))
+                            .map_or_else(|| text.clone(), |url| file_link_icon_name(url, &text));
                         d.cursor(gpui::CursorStyle::PointingHand)
                             .hover(|s| s.bg(content(0.13)))
                             .on_click(move |event, window, cx| {
@@ -790,8 +796,66 @@ fn rich_inline(
                             .on_mouse_down(MouseButton::Right, move |event, window, cx| {
                                 link_menu(&menu_path, event.position, window, cx);
                             })
-                            .child(crate::activity::file_icon(&text, 14.))
+                            .child(crate::activity::file_icon(&icon_name, 14.))
                     })
+                    // As a flex item, text would keep its unwrapped width and
+                    // spill past the chip in narrow table cells; let it wrap.
+                    .child(div().min_w_0().child(child))
+                    .into_any_element(),
+            );
+            offset += run.text.len();
+            continue;
+        }
+        if let Some(url) = &style.link
+            && is_file_link_chip(url)
+        {
+            let text = run.text.clone();
+            let icon_name = file_link_icon_name(url, &text);
+            let styled = StyledText::new(text.clone());
+            let layout = styled.layout().clone();
+            let selected = selection.as_ref().map(|s| {
+                s.offset(offset)
+                    .with_cursor(gpui::CursorStyle::PointingHand)
+            });
+            let clicked_selection = selected.clone();
+            let child = styled.into_any_element();
+            let child = if let Some(selected) = selected {
+                selected.wrap(text.clone().into(), layout, child)
+            } else {
+                child
+            };
+            let path = url.clone();
+            let menu_path = path.clone();
+            children.push(
+                div()
+                    .id(SharedString::from(format!("{id}-file-{run_ix}")))
+                    .debug_selector(move || format!("rich-file-{run_ix}"))
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .min_h(px(24.))
+                    .max_w_full()
+                    .px(px(6.))
+                    .rounded(px(6.))
+                    .bg(style
+                        .search
+                        .map(search::search_background)
+                        .unwrap_or_else(|| content(0.08)))
+                    .font_family(crate::fonts::mono())
+                    .text_size(px(font_size * 0.8))
+                    .line_height(px(24.))
+                    .text_color(content(1.))
+                    .cursor(gpui::CursorStyle::PointingHand)
+                    .hover(|s| s.bg(content(0.13)))
+                    .on_click(move |event, window, cx| {
+                        if activate_link(event, clicked_selection.as_ref()) {
+                            open_link(&path, false, None, window, cx)
+                        }
+                    })
+                    .on_mouse_down(MouseButton::Right, move |event, window, cx| {
+                        link_menu(&menu_path, event.position, window, cx);
+                    })
+                    .child(crate::activity::file_icon(&icon_name, 14.))
                     // As a flex item, text would keep its unwrapped width and
                     // spill past the chip in narrow table cells; let it wrap.
                     .child(div().min_w_0().child(child))
@@ -904,12 +968,75 @@ fn rich_inline(
         .children(children)
         .into_any_element()
 }
-/// Inline code that names a file: one word whose last segment has an
-/// extension and that is a path, a dotfile or a known file type. Calls,
-/// fields, numbers and domains (`cx.notify()`, `self.rows`, `0.5`) are not.
+/// Whether a Markdown link target renders as a rich local file pill.
+fn is_file_link_chip(url: &str) -> bool {
+    link_kind(url) == LinkKind::File
+}
+
+pub(super) fn uses_rich_inline(runs: &[InlineRun]) -> bool {
+    runs.iter()
+        .any(|r| r.style.code || r.style.link.as_deref().is_some_and(is_file_link_chip))
+}
+
+/// Extracts the filename used to resolve the file-type icon for a file link chip.
+fn file_link_icon_name(url: &str, fallback: &str) -> String {
+    let is_file_uri = url.starts_with("file://");
+    let stripped = url.strip_prefix("file://").unwrap_or(url);
+    let (path, _) = crate::file_editor::split_location(stripped);
+    let path = if is_file_uri {
+        let path = path.split('#').next().unwrap_or(path);
+        percent_decode(path)
+    } else {
+        path.to_owned()
+    };
+    let trimmed = path.trim_end_matches(['/', '\\']);
+    let name = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
+    if !name.is_empty() && crate::file_icons::file_icon_name(name) != "file" {
+        return name.to_owned();
+    }
+    let fallback_trimmed = fallback.trim();
+    let (fallback_path, _) = crate::file_editor::split_location(fallback_trimmed);
+    let fallback_name = fallback_path
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(fallback_path);
+    if !fallback_name.is_empty() && crate::file_icons::file_icon_name(fallback_name) != "file" {
+        return fallback_name.to_owned();
+    }
+    if !name.is_empty() {
+        name.to_owned()
+    } else {
+        fallback_name.to_owned()
+    }
+}
+
+/// Inline code that names a file: one word (or a short filename with spaces
+/// and a recognized file extension) whose last segment has an extension and
+/// that is a path, a dotfile or a known file type. Calls, fields, numbers,
+/// shell commands and domains (`cx.notify()`, `self.rows`, `0.5`) are not.
 fn is_file_chip(text: &str) -> bool {
-    if text.is_empty() || text.contains(char::is_whitespace) || text.contains(['(', ')']) {
+    if text.is_empty() || text.contains(['(', ')', '\n', '\r', '\t']) {
         return false;
+    }
+    let has_space = text.contains(char::is_whitespace);
+    if has_space {
+        if text.trim() != text
+            || text.chars().any(|c| c.is_whitespace() && c != ' ')
+            || text.contains(['\'', '"', '`', '|', '&', ';', '>', '<', '$', '='])
+            || text.split_whitespace().count() > 6
+        {
+            return false;
+        }
+        let lower = text.to_ascii_lowercase();
+        if [
+            "cd ", "git ", "rm ", "ls ", "cat ", "open ", "python", "cargo ", "npm ", "uv ",
+            "bun ", "node ",
+        ]
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+        {
+            return false;
+        }
     }
     let mut path = text.split_once("#L").map_or(text, |(path, _)| path);
     for _ in 0..2 {
@@ -926,6 +1053,11 @@ fn is_file_chip(text: &str) -> bool {
     };
     if extension.is_empty() {
         return false;
+    }
+    if has_space {
+        return !stem.trim().is_empty()
+            && !stem.ends_with(' ')
+            && crate::file_icons::file_icon_name(name) != "file";
     }
     let dotfile = stem.is_empty()
         && extension.bytes().any(|b| b.is_ascii_alphabetic())
@@ -1557,6 +1689,9 @@ mod inline_tests {
             "src/main.rs:12:4",
             "docs/notes.unknown",
             "lib.rs#L4",
+            "Custodian Mirko Notes.pdf",
+            "Application_guidelines_CYD PoC Fellowships.pdf",
+            "My Docs/Meeting Notes.md",
         ] {
             assert!(is_file_chip(file), "{file}");
         }
@@ -1568,11 +1703,80 @@ mod inline_tests {
             "e.g.",
             "v1.2.3",
             "notes.unknown",
-            "a b.rs",
+            "git diff main.rs",
+            "cat Notes.pdf",
+            "python3 script.py",
+            "open Report.pdf",
+            "a | b.rs",
+            "a\tb.rs",
+            "one two three four five six seven.pdf",
+            "some words.unknown",
             "",
         ] {
             assert!(!is_file_chip(code), "{code}");
         }
+    }
+
+    #[gpui::test]
+    fn file_links_render_as_rich_file_pills_while_web_links_stay_inline(cx: &mut TestAppContext) {
+        let row = first_row(
+            "See [Application_guidelines_CYD PoC Fellowships.pdf](file:///Users/mirko/Application_guidelines_CYD%20PoC%20Fellowships.pdf) and [docs](https://example.com) and [notes](file:///Users/mirko/notes/README.md#L10)",
+        );
+        assert_eq!(
+            selection_text(&row),
+            "See Application_guidelines_CYD PoC Fellowships.pdf and docs and notes"
+        );
+        assert!(is_file_link_chip(
+            "file:///Users/mirko/Application_guidelines_CYD%20PoC%20Fellowships.pdf"
+        ));
+        assert!(is_file_link_chip("docs/README.md"));
+        for non_file in [
+            "https://github.com/owner/repo/issues/1160",
+            "http://example.com",
+            "mailto:me@example.com",
+            "#heading",
+            "?query=1",
+            "visual:chart-1",
+        ] {
+            assert!(!is_file_link_chip(non_file), "{non_file}");
+        }
+        assert_eq!(
+            file_link_icon_name(
+                "file:///Users/mirko/Application_guidelines_CYD%20PoC%20Fellowships.pdf",
+                "Application_guidelines_CYD PoC Fellowships.pdf",
+            ),
+            "Application_guidelines_CYD PoC Fellowships.pdf"
+        );
+        assert_eq!(
+            crate::file_icons::file_icon_name(&file_link_icon_name(
+                "file:///Users/mirko/Application_guidelines_CYD%20PoC%20Fellowships.pdf",
+                "guidelines",
+            )),
+            "pdf"
+        );
+        assert_eq!(
+            crate::file_icons::file_icon_name(&file_link_icon_name(
+                "file:///Users/mirko/notes/README.md#L10",
+                "notes",
+            )),
+            "readme"
+        );
+        assert_eq!(
+            crate::file_icons::file_icon_name(&file_link_icon_name(
+                "file:///Users/mirko/notes/guide.md#L10",
+                "notes",
+            )),
+            "markdown"
+        );
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| cx.new(|_| Probe(row)))
+                .unwrap()
+        });
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        visual.refresh().unwrap();
+        assert!(visual.debug_bounds("rich-file-1").is_some());
+        assert!(visual.debug_bounds("rich-file-3").is_none());
+        assert!(visual.debug_bounds("rich-file-5").is_some());
     }
 
     #[test]

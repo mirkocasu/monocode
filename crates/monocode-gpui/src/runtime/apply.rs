@@ -128,7 +128,13 @@ impl Conversation {
                 .flatten()
                 .map(|entry| {
                     let name = model_display_name(source_kind, &entry.id, &entry.name);
-                    crate::pickers::without_claude(&name).to_owned().into()
+                    if source_kind == Kind::Antigravity {
+                        monocode_core::catalog::builtin_name(&name)
+                            .unwrap_or_else(|| name.to_string())
+                            .into()
+                    } else {
+                        crate::pickers::without_claude(&name).to_owned().into()
+                    }
                 })
                 .unwrap_or_else(|| model_name(source_kind, Some(&model)));
             if source_selected {
