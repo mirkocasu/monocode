@@ -804,6 +804,15 @@ impl UsageFooter {
         }
         cx.notify();
     }
+    /// " · even pace N%", flipped like the fill; empty without a reset time.
+    fn pace_label(w: &usage::Window, now: i64, show_remaining: bool) -> String {
+        w.pace(now)
+            .map(|p| {
+                let shown = if show_remaining { 100. - p } else { p };
+                format!(" · even pace {:.0}%", shown)
+            })
+            .unwrap_or_default()
+    }
     fn window_card(&self, w: &usage::Window, now: i64, show_remaining: bool) -> gpui::Div {
         let presentation = WindowPresentation::new(w, now, show_remaining);
         div()
@@ -834,6 +843,7 @@ impl UsageFooter {
             )
             .child(
                 div()
+                    .relative()
                     .mt_2()
                     .h(px(6.))
                     .w_full()
@@ -846,7 +856,8 @@ impl UsageFooter {
                             .w(gpui::relative(presentation.fraction()))
                             .rounded_full()
                             .bg(usage_color(presentation.used)),
-                    ),
+                    )
+                    .children(pace_marker(w, now, show_remaining)),
             )
             .child(
                 div()
@@ -858,9 +869,10 @@ impl UsageFooter {
                     .line_height(px(16.))
                     .text_color(content(0.4))
                     .child(format!(
-                        "{:.0}% {}",
+                        "{:.0}% {}{}",
                         100. - presentation.shown,
-                        if show_remaining { "used" } else { "remaining" }
+                        if show_remaining { "used" } else { "remaining" },
+                        Self::pace_label(w, now, show_remaining)
                     ))
                     .child(div().truncate().child(
                         if self.kind == Kind::Antigravity
@@ -961,7 +973,7 @@ impl UsageFooter {
         )
     }
 }
-use crate::accounts::ui::bar_color as usage_color;
+use crate::accounts::ui::{bar_color as usage_color, pace_marker};
 impl Render for UsageFooter {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let removed = self.account_removed(cx);
@@ -1004,7 +1016,12 @@ impl Render for UsageFooter {
                         .iter()
                         .map(|w| {
                             let presentation = WindowPresentation::new(w, now, show_remaining);
-                            format!("{} · {}", presentation.short_label(), w.reset_label(now))
+                            format!(
+                                "{} · {}{}",
+                                presentation.short_label(),
+                                w.reset_label(now),
+                                Self::pace_label(w, now, show_remaining)
+                            )
                         })
                         .collect::<Vec<_>>()
                         .join(" · ")

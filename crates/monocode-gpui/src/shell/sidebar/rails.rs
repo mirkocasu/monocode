@@ -724,6 +724,8 @@ impl Shell {
                 .children(self.sessions.sidebar_mark(id).cloned())
                 .child("Working...")
                 .into_any_element()
+        } else if let Some(limit) = session.usage_limit() {
+            crate::usage_limit::sidebar_status(id, limit, self.workspace.sidebar_width() < 250.)
         } else if self.sessions.is_unseen_finished(id) {
             status
                 .text_color(rgb(crate::ui::SUCCESS))

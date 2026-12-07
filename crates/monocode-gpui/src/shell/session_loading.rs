@@ -11,8 +11,12 @@ pub(super) struct Metadata<'a> {
     pub live: Option<&'a Conversation>,
     draft: bool,
     remote_waiting: bool,
+    usage_limit: Option<&'a monocode_core::usage::Limit>,
 }
 impl Metadata<'_> {
+    pub(super) fn usage_limit(&self) -> Option<&monocode_core::usage::Limit> {
+        self.usage_limit
+    }
     pub(super) fn display_title(&self) -> String {
         monocode_core::session_title::display_title(&self.summary.title, &self.summary.provider)
             .replace('\n', " ")
@@ -39,6 +43,7 @@ pub(super) struct SessionEntry {
     subscriptions: Vec<Subscription>,
     pub(super) marks: Option<SessionMarks>,
     pub(super) draft: bool,
+    pub(super) usage_limit: Option<monocode_core::usage::Limit>,
     pub(super) busy: bool,
     pub(super) unseen_finished: bool,
     pub(super) remote_mark: Option<(bool, bool)>,
@@ -59,6 +64,7 @@ impl SessionEntry {
             subscriptions: Vec::new(),
             marks: None,
             draft: false,
+            usage_limit: None,
             busy: false,
             unseen_finished: false,
             remote_mark: None,
@@ -80,6 +86,7 @@ pub(super) struct SessionRegistry {
     entries: HashMap<i64, SessionEntry>,
     live_ids: HashSet<i64>,
     pending_drafts: HashSet<i64>,
+    pending_usage_limits: HashMap<i64, monocode_core::usage::Limit>,
     pending_sidebar_hidden: HashSet<i64>,
     pending_worktrees: HashMap<i64, Option<String>>,
     pending_details: HashMap<i64, monocode_core::store::MobileSessionMetadata>,
@@ -100,6 +107,7 @@ impl SessionRegistry {
             entries: HashMap::new(),
             live_ids: HashSet::new(),
             pending_drafts: metadata.drafts,
+            pending_usage_limits: metadata.usage_limits,
             pending_sidebar_hidden: metadata.sidebar_hidden,
             pending_worktrees: metadata.worktrees,
             pending_details: metadata.details,
@@ -119,6 +127,9 @@ impl SessionRegistry {
         let mut entry = SessionEntry::new(summary);
         if self.pending_drafts.remove(&id) {
             entry.draft = true;
+        }
+        if let Some(limit) = self.pending_usage_limits.remove(&id) {
+            entry.usage_limit = Some(limit);
         }
         if self.pending_sidebar_hidden.remove(&id) {
             entry.sidebar_hidden = true;
@@ -165,6 +176,7 @@ impl SessionRegistry {
             let chat = view.read(cx);
             entry.summary = chat.summary().clone();
             entry.draft = chat.has_saved_draft();
+            entry.usage_limit = chat.settings().usage_limit.clone();
             entry.worktree = Some(chat.settings().worktree_cwd.clone());
             // The sidebar row falls back to these once the live view is gone.
             if let Some((_, branch)) = chat.sidebar_details() {
@@ -183,6 +195,7 @@ impl SessionRegistry {
         self.entries.remove(&id);
         self.live_ids.remove(&id);
         self.pending_drafts.remove(&id);
+        self.pending_usage_limits.remove(&id);
         self.pending_sidebar_hidden.remove(&id);
         self.pending_worktrees.remove(&id);
         self.pending_details.remove(&id);
@@ -274,6 +287,36 @@ impl SessionRegistry {
         } else {
             self.pending_drafts.remove(&id)
         }
+    }
+
+    pub(super) fn usage_limit(&self, id: i64) -> Option<&monocode_core::usage::Limit> {
+        self.entries
+            .get(&id)
+            .and_then(|entry| entry.usage_limit.as_ref())
+            .or_else(|| self.pending_usage_limits.get(&id))
+    }
+
+    pub(super) fn set_usage_limit(&mut self, id: i64, limit: Option<monocode_core::usage::Limit>) {
+        if let Some(entry) = self.entries.get_mut(&id) {
+            entry.usage_limit = limit;
+        } else if let Some(limit) = limit {
+            self.pending_usage_limits.insert(id, limit);
+        } else {
+            self.pending_usage_limits.remove(&id);
+        }
+    }
+
+    pub(super) fn armed_usage_limit_ids(&self) -> Vec<i64> {
+        self.entries
+            .iter()
+            .filter_map(|(&id, entry)| {
+                entry
+                    .usage_limit
+                    .as_ref()
+                    .is_some_and(|limit| limit.resume_at_reset)
+                    .then_some(id)
+            })
+            .collect()
     }
 
     pub(super) fn set_busy(&mut self, id: i64, busy: bool) -> bool {
@@ -502,10 +545,23 @@ impl Shell {
             summary: live.map_or(&entry.summary, |v| v.summary()),
             busy: live.is_some_and(|v| v.is_busy())
                 || entry.remote_mark.is_some_and(|state| state.0),
+            usage_limit: live.map_or_else(
+                || entry.usage_limit.as_ref(),
+                |view| view.settings().usage_limit.as_ref(),
+            ),
             live,
             draft: entry.draft,
             remote_waiting: entry.remote_mark.is_some_and(|state| state.1),
         })
+    }
+    pub(super) fn restore_usage_continuations(&mut self, cx: &mut Context<Self>) {
+        for id in self.sessions.armed_usage_limit_ids() {
+            if let Some(view) = self.ensure_session(id, cx) {
+                view.update(cx, |view, cx| {
+                    view.defer_history_action(|view, cx| view.tick_usage(cx), cx);
+                });
+            }
+        }
     }
     pub(super) fn is_blank_session(&self, id: i64, cx: &App) -> bool {
         self.session_metadata(id, cx).is_some_and(|s| {
@@ -865,6 +921,170 @@ mod tests {
     use monocode_core::{agent::Settings, store::Store};
     use monocode_core::{provider::Kind, store::Session};
     use std::collections::{HashMap, HashSet};
+    use std::path::Path;
+
+    #[gpui::test]
+    fn continuation_restores_only_armed_background_threads(cx: &mut TestAppContext) {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let active = store.create("codex", "/fixture").unwrap();
+        let mut armed = store.create("claude", "/fixture").unwrap();
+        armed.has_messages = true;
+        let mut blocked = store.create("claude", "/fixture").unwrap();
+        blocked.has_messages = true;
+        let idle = store.create("codex", "/fixture").unwrap();
+        for (id, resume_at_reset) in [(armed.id, true), (blocked.id, false)] {
+            store
+                .save_agent_settings(
+                    id,
+                    &Settings {
+                        usage_limit: Some(monocode_core::usage::Limit {
+                            resets_at: Some(monocode_core::time::now_ms() as i64 + 3_600_000),
+                            resume_at_reset,
+                        }),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+        }
+        let (armed_id, blocked_id, idle_id) = (armed.id, blocked.id, idle.id);
+        let mut workspace = Workspace::default();
+        workspace.project = "/fixture".into();
+        workspace.open(active.id);
+        let saved = serde_json::to_string(&workspace).unwrap();
+        let database = Database::new(store);
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |window, cx| {
+                cx.new(|cx| {
+                    Shell::new(
+                        database,
+                        vec![active, armed, blocked, idle],
+                        "/fixture".into(),
+                        Some(saved),
+                        window,
+                        cx,
+                    )
+                })
+            })
+            .unwrap()
+        });
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, _, cx| {
+                assert!(shell.sessions[&armed_id].read(cx).history_loaded());
+                assert!(
+                    shell
+                        .session_metadata(armed_id, cx)
+                        .unwrap()
+                        .usage_limit()
+                        .unwrap()
+                        .resume_at_reset
+                );
+                assert!(!shell.sessions.is_live(blocked_id));
+                assert!(!shell.sessions.is_live(idle_id));
+                assert!(
+                    !shell
+                        .session_metadata(blocked_id, cx)
+                        .unwrap()
+                        .usage_limit()
+                        .unwrap()
+                        .resume_at_reset
+                );
+                shell.sessions.set_unseen_finished(armed_id, true);
+                shell.refresh_session_mark(armed_id, cx);
+                assert!(!shell.sessions.is_unseen_finished(armed_id));
+                shell.sessions[&armed_id].update(cx, |view, cx| view.cancel_usage_resume(cx));
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, _, cx| {
+                assert!(
+                    !shell
+                        .session_metadata(armed_id, cx)
+                        .unwrap()
+                        .usage_limit()
+                        .unwrap()
+                        .resume_at_reset
+                );
+                assert!(
+                    !shell
+                        .sessions
+                        .usage_limit(armed_id)
+                        .unwrap()
+                        .resume_at_reset
+                );
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn continuation_status_fits_both_sidebar_layouts_and_themes(cx: &mut TestAppContext) {
+        let (window, _, id) = crate::shell::tests::window(cx);
+        window
+            .update(cx, |shell, _, cx| {
+                shell.sessions[&id].update(cx, |view, cx| {
+                    view.summary_mut().has_messages = true;
+                    view.settings_mut().usage_limit = Some(monocode_core::usage::Limit {
+                        resets_at: Some(monocode_core::time::now_ms() as i64 + 1_800_000),
+                        resume_at_reset: true,
+                    });
+                    view.sync_usage_watch(cx);
+                    cx.emit(crate::conversation::SessionChanged::Summary);
+                });
+            })
+            .unwrap();
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        let row_selector: &'static str =
+            Box::leak(format!("sidebar-session-{id}").into_boxed_str());
+        let status_selector: &'static str =
+            Box::leak(format!("session-usage-limit-{id}").into_boxed_str());
+        let title_selector: &'static str =
+            Box::leak(format!("session-title-{id}").into_boxed_str());
+        for classic in [false, true] {
+            for theme in ["light", "dark"] {
+                for width in [200., 320.] {
+                    window
+                        .update(visual, |shell, _, cx| {
+                            shell.workspace.set_classic_layout(classic);
+                            shell.workspace.set_sidebar_width(width);
+                            shell.workspace.preferences.theme = theme.into();
+                            shell.invalidate_chrome(cx);
+                            cx.notify();
+                        })
+                        .unwrap();
+                    visual.refresh().unwrap();
+                    let row = visual.debug_bounds(row_selector).unwrap();
+                    let status = visual.debug_bounds(status_selector).unwrap();
+                    let title = visual.debug_bounds(title_selector).unwrap();
+                    assert!(status.left() >= row.left() && status.right() <= row.right());
+                    assert!(title.size.width >= gpui::px(20.));
+                    assert!(
+                        title.right() <= status.left()
+                            || title.bottom() <= status.top()
+                            || status.bottom() <= title.top()
+                    );
+                }
+            }
+        }
+        window
+            .update(visual, |shell, _, cx| shell.toggle_archive(id, cx))
+            .unwrap();
+        visual.run_until_parked();
+        window
+            .update(visual, |shell, _, cx| {
+                let view = shell.sessions[&id].read(cx);
+                assert!(view.summary().archived);
+                assert!(
+                    !view
+                        .settings()
+                        .usage_limit
+                        .as_ref()
+                        .unwrap()
+                        .resume_at_reset
+                );
+            })
+            .unwrap();
+    }
 
     #[gpui::test]
     fn whole_project_sidebar_keeps_seven_today_sessions_across_worktrees_lazy(

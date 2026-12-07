@@ -887,6 +887,7 @@ impl Shell {
             this.order.push(summary.id);
             this.sessions.register_summary(summary);
         }
+        this.restore_usage_continuations(cx);
         this.init_mobile_host(cx);
         if let Some(id) = this.workspace.active {
             this.ensure_session(this.workspace.session_for_pane(id), cx);
@@ -983,6 +984,7 @@ impl Shell {
         let appearance = self.appearance(&summary.cwd, cx);
         let worktree = self.sessions.worktree(id).flatten().map(str::to_owned);
         let draft_hint = self.sessions.is_draft(id);
+        let usage_limit = self.sessions.usage_limit(id).cloned();
         let view = cx.new(|cx| Conversation::new(summary, self.store.clone(), cx));
         view.update(cx, |view, cx| {
             // Events may arrive before the first asynchronous agent load. Seed
@@ -990,6 +992,10 @@ impl Shell {
             view.restore_worktree(worktree, None, cx);
             view.use_remote_connections(self.remote.clone());
             view.set_draft_hint(draft_hint);
+            if let Some(limit) = usage_limit {
+                view.settings_mut().usage_limit = Some(limit);
+                view.sync_usage_watch(cx);
+            }
             if let Some(bridge) = &self.app_bridge {
                 view.set_app_environment(bridge.environment(id));
             }
@@ -1065,8 +1071,12 @@ impl Shell {
                 cx.notify();
             }
             SessionChanged::Busy | SessionChanged::Summary | SessionChanged::Worktree => {
-                self.sessions
-                    .set_worktree(id, view.read(cx).settings().worktree_cwd.clone());
+                let (worktree, usage_limit) = {
+                    let settings = view.read(cx).settings();
+                    (settings.worktree_cwd.clone(), settings.usage_limit.clone())
+                };
+                self.sessions.set_worktree(id, worktree);
+                self.sessions.set_usage_limit(id, usage_limit);
                 // A finished turn may have edited files or moved to a worktree.
                 if self.active_session() == Some(id) {
                     self.sync_git(cx);
@@ -1129,7 +1139,7 @@ impl Shell {
         } else if self.sessions.set_busy(id, false) && !focused && !session.summary().archived {
             self.sessions.set_unseen_finished(id, true);
         }
-        if focused || session.summary().archived {
+        if focused || session.summary().archived || session.settings().usage_limit.is_some() {
             self.sessions.set_unseen_finished(id, false);
         }
         let state = if busy {
@@ -1219,6 +1229,7 @@ impl Shell {
                 session.set_archived(archived);
                 if archived {
                     session.stop_if_busy(cx);
+                    session.cancel_usage_resume(cx);
                 }
             });
         }

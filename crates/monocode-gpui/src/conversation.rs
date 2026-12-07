@@ -1819,6 +1819,7 @@ impl Conversation {
         cx.notify();
     }
     fn save_settings(&mut self, cx: &mut Context<Self>) {
+        self.sync_usage_watch(cx);
         self.settings.revision = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -2094,6 +2095,12 @@ impl Conversation {
         }
         let changed_model =
             self.summary.provider != picked.0.id() || self.composer.model() != picked.1.as_deref();
+        let restoring_provider = self.summary.provider != picked.0.id()
+            && self
+                .settings
+                .pending_provider_switch
+                .as_ref()
+                .is_some_and(|pending| pending.from == picked.0.id());
         #[cfg(feature = "dev")]
         if std::env::var_os("MONOCODE_NATIVE_TRACE").is_some() {
             eprintln!(
@@ -2112,12 +2119,7 @@ impl Conversation {
                 cx.notify();
                 return false;
             }
-            let reverting = self
-                .settings
-                .pending_provider_switch
-                .as_ref()
-                .is_some_and(|pending| pending.from == picked.0.id());
-            let restored = reverting
+            let restored = restoring_provider
                 .then(|| self.settings.pending_provider_switch.clone())
                 .flatten();
             let restored_provider_id = restored
@@ -2126,6 +2128,12 @@ impl Conversation {
             provider_switch = Some((picked.0.id().to_string(), restored_provider_id));
             if let Some(pending) = restored {
                 self.settings.account = pending.account;
+                self.settings.usage_limit = pending.usage_limit;
+                self.sync_usage_watch(cx);
+                if self.settings.usage_limit.is_some() {
+                    self.follow_ups.pause();
+                    self.save_follow_ups(cx);
+                }
                 self.summary.provider_id = pending.provider_id;
                 self.settings.pending_provider_switch = None;
                 self.settings.handoff = None;
@@ -2192,7 +2200,11 @@ impl Conversation {
         self.settings.thinking = None;
         self.settings.service_tier = None;
         self.settings.model_settings.clear();
-        if changed_model && self.settings.usage_limit.is_some() && !self.turn.busy() {
+        if changed_model
+            && self.settings.usage_limit.is_some()
+            && !self.turn.busy()
+            && !restoring_provider
+        {
             self.recover_usage_after_model_change(cx);
         }
         self.refresh_catalog(cx);
@@ -2216,6 +2228,7 @@ impl Conversation {
             service_tier: self.settings.service_tier.clone(),
             thinking: self.settings.thinking,
             skip_outgoing_recap,
+            usage_limit: self.settings.usage_limit.clone(),
             account: self.settings.account.clone(),
             provider_id: self.summary.provider_id.clone(),
         }
@@ -2821,6 +2834,7 @@ impl Conversation {
             return;
         }
         self.turn.stop_state();
+        self.cancel_usage_resume(cx);
         if self.follow_ups.pause_on_stop() {
             self.save_follow_ups(cx);
         }

@@ -103,6 +103,7 @@ mod theme;
 mod transcript;
 mod ui;
 mod usage_footer;
+mod usage_limit;
 mod visuals;
 mod window_state;
 mod work_item_picker;

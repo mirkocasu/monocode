@@ -710,6 +710,16 @@ impl Shell {
         cx: &Context<Self>,
     ) -> AnyElement {
         let detailed = !compact;
+        if !session.needs_approval()
+            && !session.responding()
+            && let Some(limit) = session.usage_limit()
+        {
+            return crate::usage_limit::sidebar_status(
+                id,
+                limit,
+                self.workspace.sidebar_width() < 250.,
+            );
+        }
         if self.sidebar.session_hover == Some(id) {
             return self.session_archive_button(id, session, cx);
         }
