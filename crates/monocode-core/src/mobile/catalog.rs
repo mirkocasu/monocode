@@ -66,6 +66,13 @@ pub struct CatalogMono {
     pub model: Option<String>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogWorkItem {
+    pub kind: String,
+    pub number: u64,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CatalogSession {
@@ -86,6 +93,8 @@ pub struct CatalogSession {
     pub worktree_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_item: Option<CatalogWorkItem>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
