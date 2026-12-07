@@ -5,6 +5,8 @@ use pulldown_cmark::{
 };
 use std::{ops::Range, sync::Arc};
 
+mod preprocess;
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct InlineStyle {
     pub bold: bool,
@@ -549,8 +551,10 @@ pub(crate) fn parse_full_hard_breaks(text: &str) -> BlockTree {
 /// The blocks of `text`, placed at `base`, and whether it defines a link
 /// reference.
 fn parse_at(text: &str, base: usize, hard_breaks: bool) -> (BlockTree, bool) {
+    let (prepared, source_map) = preprocess::preprocess_markdown(text);
+    let source = prepared.as_ref();
     let parser = Parser::new_ext(
-        text,
+        source,
         Options::ENABLE_TABLES
             | Options::ENABLE_STRIKETHROUGH
             | Options::ENABLE_TASKLISTS
@@ -570,18 +574,22 @@ fn parse_at(text: &str, base: usize, hard_breaks: bool) -> (BlockTree, bool) {
             Event::End(_) => depth = depth.saturating_sub(1),
             _ => {}
         }
-        let event = if hard_breaks && matches!(event, Event::SoftBreak) {
+        let event = if (hard_breaks && matches!(event, Event::SoftBreak))
+            || matches!(&event, Event::InlineHtml(html) if is_html_br(html))
+        {
             Event::HardBreak
         } else {
             event
         };
         pending.push((event, range.clone()));
         if depth == 0 {
-            let mut inline = Inline::new(std::mem::take(&mut pending), text, start);
+            let mut inline = Inline::new(std::mem::take(&mut pending), source, start);
+            let orig_start = base + source_map.to_orig_start(start);
+            let orig_end = base + source_map.to_orig_end(range.end);
             tree.blocks
                 .extend(blocks(&mut inline, None, 0).into_iter().map(|block| {
                     Arc::new(TopBlock {
-                        range: base + start..base + range.end,
+                        range: orig_start..orig_end,
                         block,
                     })
                 }));
@@ -589,6 +597,19 @@ fn parse_at(text: &str, base: usize, hard_breaks: bool) -> (BlockTree, bool) {
     }
     let definitions = events.reference_definitions().iter().next().is_some();
     (tree, definitions)
+}
+
+fn is_html_br(html: &str) -> bool {
+    let trimmed = html.trim();
+    let Some(inner) = trimmed
+        .strip_prefix('<')
+        .and_then(|s| s.strip_suffix('>'))
+        .map(str::trim)
+    else {
+        return false;
+    };
+    let inner = inner.strip_suffix('/').map(str::trim).unwrap_or(inner);
+    inner.eq_ignore_ascii_case("br")
 }
 fn blocks(cx: &mut Inline<'_>, until: Option<TagEnd>, depth: usize) -> Vec<Block> {
     let mut out = Vec::new();
@@ -933,14 +954,26 @@ fn append_event(
         }
         _ => return,
     };
+    push_run(out, text, style);
+}
+fn push_run(out: &mut Vec<InlineRun>, text: String, style: InlineStyle) {
+    if text.is_empty() {
+        return;
+    }
+    if !style.code
+        && !style.math
+        && style.task.is_none()
+        && let Some(last) = out.last_mut()
+        && last.style == style
+    {
+        last.text.push_str(&text);
+        return;
+    }
     out.push(InlineRun { text, style });
 }
 fn push_text(out: &mut Vec<InlineRun>, text: &str, style: &InlineStyle) {
     if !text.is_empty() {
-        out.push(InlineRun {
-            text: text.to_owned(),
-            style: style.clone(),
-        });
+        push_run(out, text.to_owned(), style.clone());
     }
 }
 /// What the next event is to a bare link running past the current text.
@@ -1301,17 +1334,141 @@ fn format_math_inner(input: &str, depth: usize) -> String {
                     let cmd = &input[start..end];
                     i = end;
                     match cmd {
-                        "text" | "texttt" | "operatorname" => {
+                        "begin" => {
+                            if let Some((env, next)) = read_braced(input, i) {
+                                i = next;
+                                match env.trim() {
+                                    "pmatrix" => out.push('('),
+                                    "bmatrix" => out.push('['),
+                                    "vmatrix" => out.push('|'),
+                                    "Bmatrix" => out.push('{'),
+                                    "cases" => out.push_str("{ "),
+                                    "array" => {
+                                        if let Some((_, after_spec)) = read_braced(input, i) {
+                                            i = after_spec;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        "end" => {
+                            if let Some((env, next)) = read_braced(input, i) {
+                                i = next;
+                                match env.trim() {
+                                    "pmatrix" => out.push(')'),
+                                    "bmatrix" => out.push(']'),
+                                    "vmatrix" => out.push('|'),
+                                    "Bmatrix" => out.push('}'),
+                                    _ => {}
+                                }
+                            }
+                        }
+                        "text" | "texttt" | "textbf" | "textit" | "textsf" | "textrm"
+                        | "textsc" | "mbox" | "hbox" | "operatorname" => {
                             if let Some((inner, next)) = read_braced(input, i) {
                                 out.push_str(&unescape_math_text(inner));
                                 i = next;
                             }
                         }
                         "mathrm" | "mathbf" | "mathit" | "mathsf" | "mathcal" | "mathbb"
-                        | "boldsymbol" => {
+                        | "mathfrak" | "mathscr" | "mathnormal" | "boldsymbol" | "bm" | "boxed"
+                        | "underline" | "cancel" => {
                             if let Some((inner, next)) = read_braced(input, i) {
                                 out.push_str(&format_math_inner(inner, depth + 1));
                                 i = next;
+                            }
+                        }
+                        "color" => {
+                            if let Some((_, next)) = read_braced(input, i) {
+                                i = next;
+                            }
+                        }
+                        "textcolor" => {
+                            if let Some((_, after_color)) = read_braced(input, i) {
+                                if let Some((inner, next)) = read_braced(input, after_color) {
+                                    out.push_str(&format_math_inner(inner, depth + 1));
+                                    i = next;
+                                } else {
+                                    i = after_color;
+                                }
+                            }
+                        }
+                        "hat" | "widehat" | "bar" | "overline" | "tilde" | "widetilde" | "vec"
+                        | "dot" | "ddot" => {
+                            if let Some((arg, next)) = read_math_arg(input, i) {
+                                let body =
+                                    normalize_math_whitespace(&format_math_inner(arg, depth + 1));
+                                let combining = match cmd {
+                                    "hat" | "widehat" => '\u{0302}',
+                                    "bar" | "overline" => '\u{0304}',
+                                    "tilde" | "widetilde" => '\u{0303}',
+                                    "vec" => '\u{20D7}',
+                                    "dot" => '\u{0307}',
+                                    "ddot" => '\u{0308}',
+                                    _ => unreachable!(),
+                                };
+                                if body.chars().count() == 1 {
+                                    out.push_str(&body);
+                                    out.push(combining);
+                                } else {
+                                    out.push_str(&body);
+                                }
+                                i = next;
+                            }
+                        }
+                        "binom" | "tbinom" | "dbinom" => {
+                            if let Some((n, after_n)) = read_math_arg(input, i) {
+                                let n = normalize_math_whitespace(&format_math_inner(n, depth + 1));
+                                if let Some((k, after_k)) = read_math_arg(input, after_n) {
+                                    let k =
+                                        normalize_math_whitespace(&format_math_inner(k, depth + 1));
+                                    out.push_str(&format!("binom({n}, {k})"));
+                                    i = after_k;
+                                } else {
+                                    out.push_str(&n);
+                                    i = after_n;
+                                }
+                            }
+                        }
+                        "not" => {
+                            let pos = skip_hspaces(input, i);
+                            if input[pos..].starts_with('=') {
+                                out.push('≠');
+                                i = pos + 1;
+                            } else if input[pos..].starts_with('<') {
+                                out.push('≮');
+                                i = pos + 1;
+                            } else if input[pos..].starts_with('>') {
+                                out.push('≯');
+                                i = pos + 1;
+                            } else if input[pos..].starts_with('\\') {
+                                let mut cmd_end = pos + 1;
+                                while cmd_end < bytes.len() && bytes[cmd_end].is_ascii_alphabetic()
+                                {
+                                    cmd_end += 1;
+                                }
+                                let negated = match &input[pos + 1..cmd_end] {
+                                    "in" => Some("∉"),
+                                    "subset" => Some("⊄"),
+                                    "subseteq" => Some("⊈"),
+                                    "supset" => Some("⊅"),
+                                    "supseteq" => Some("⊉"),
+                                    "equiv" => Some("≢"),
+                                    "approx" => Some("≉"),
+                                    "sim" => Some("≁"),
+                                    "le" | "leq" => Some("≰"),
+                                    "ge" | "geq" => Some("≱"),
+                                    _ => None,
+                                };
+                                if let Some(sym) = negated {
+                                    out.push_str(sym);
+                                    i = cmd_end;
+                                } else {
+                                    out.push('¬');
+                                }
+                            } else {
+                                out.push('¬');
                             }
                         }
                         "frac" | "dfrac" | "tfrac" => {
@@ -1397,8 +1554,29 @@ fn format_math_inner(input: &str, depth: usize) -> String {
                                 i += 1;
                             }
                         }
-                        "big" | "Big" | "bigg" | "Bigg" | "limits" | "nolimits"
-                        | "displaystyle" | "textstyle" => {}
+                        "big" | "Big" | "bigg" | "Bigg" | "bigl" | "bigr" | "Bigl" | "Bigr"
+                        | "biggl" | "biggr" | "Biggl" | "Biggr" | "middle" | "limits"
+                        | "nolimits" | "displaystyle" | "textstyle" | "scriptstyle"
+                        | "scriptscriptstyle" | "allowbreak" | "nonumber" | "notag" => {}
+                        "hspace" | "vspace" => {
+                            if let Some((_, next)) = read_braced(input, i) {
+                                i = next;
+                            }
+                            out.push(' ');
+                        }
+                        "phantom" | "hphantom" | "vphantom" | "label" => {
+                            if let Some((_, next)) = read_braced(input, i) {
+                                i = next;
+                            }
+                        }
+                        "tag" | "eqref" => {
+                            if let Some((inner, next)) = read_braced(input, i) {
+                                out.push_str(" (");
+                                out.push_str(&unescape_math_text(inner));
+                                out.push(')');
+                                i = next;
+                            }
+                        }
                         "quad" | "qquad" | "enspace" | "thinspace" | "medspace" | "thickspace" => {
                             out.push(' ');
                         }
@@ -1418,9 +1596,18 @@ fn format_math_inner(input: &str, depth: usize) -> String {
                     i += 1 + ch.len_utf8();
                     match ch {
                         '%' | '$' | '_' | '&' | '{' | '}' | '#' => out.push(ch),
+                        '|' => out.push('‖'),
                         ',' | ';' | ':' | ' ' => out.push(' '),
                         '!' => {}
-                        '\\' => out.push('\n'),
+                        '\\' => {
+                            out.push('\n');
+                            let pos = skip_hspaces(input, i);
+                            if input[pos..].starts_with('[')
+                                && let Some(rel_close) = input[pos + 1..].find(']')
+                            {
+                                i = pos + rel_close + 2;
+                            }
+                        }
                         other => {
                             out.push('\\');
                             out.push(other);
@@ -1472,6 +1659,10 @@ fn format_math_inner(input: &str, depth: usize) -> String {
                 }
             }
             b'{' | b'}' => {
+                i += 1;
+            }
+            b'&' => {
+                out.push(' ');
                 i += 1;
             }
             _ => {
@@ -1587,7 +1778,7 @@ fn needs_frac_parens(expr: &str, is_numerator: bool) -> bool {
 }
 
 fn normalize_math_whitespace(input: &str) -> String {
-    input
+    let lines: Vec<String> = input
         .split('\n')
         .map(|line| {
             let mut out = String::with_capacity(line.len());
@@ -1608,8 +1799,16 @@ fn normalize_math_whitespace(input: &str) -> String {
             }
             out
         })
-        .collect::<Vec<_>>()
-        .join("\n")
+        .collect();
+    let start = lines
+        .iter()
+        .position(|l| !l.is_empty())
+        .unwrap_or(lines.len());
+    let end = lines
+        .iter()
+        .rposition(|l| !l.is_empty())
+        .map_or(start, |i| i + 1);
+    lines[start..end].join("\n")
 }
 
 fn to_superscript_str(input: &str) -> Option<String> {
@@ -1636,6 +1835,12 @@ fn to_superscript_str(input: &str) -> Option<String> {
             ')' => '⁾',
             'n' => 'ⁿ',
             'i' => 'ⁱ',
+            'k' => 'ᵏ',
+            'm' => 'ᵐ',
+            't' => 'ᵗ',
+            'T' => 'ᵀ',
+            'x' => 'ˣ',
+            'y' => 'ʸ',
             _ => return None,
         };
         out.push(mapped);
@@ -1718,12 +1923,32 @@ fn is_math_function(cmd: &str) -> bool {
             | "lcm"
             | "mod"
             | "Pr"
+            | "argmax"
+            | "argmin"
+            | "dim"
+            | "ker"
+            | "hom"
+            | "rank"
+            | "tr"
+            | "Var"
+            | "Cov"
+            | "softmax"
+            | "sigmoid"
+            | "ReLU"
+            | "diag"
+            | "sign"
+            | "sgn"
+            | "span"
+            | "log2"
+            | "log10"
     )
 }
 
 fn math_symbol(cmd: &str) -> Option<&'static str> {
     Some(match cmd {
         // Relations & comparisons
+        "lt" => "<",
+        "gt" => ">",
         "ge" | "geq" | "geqslant" => "≥",
         "le" | "leq" | "leqslant" => "≤",
         "neq" | "ne" => "≠",
@@ -1735,39 +1960,98 @@ fn math_symbol(cmd: &str) -> Option<&'static str> {
         "propto" => "∝",
         "ll" => "≪",
         "gg" => "≫",
+        "mid" | "vert" => "|",
+        "Vert" | "parallel" => "‖",
+        "perp" | "bot" => "⊥",
+        "top" => "⊤",
+        "vdash" => "⊢",
+        "models" => "⊨",
         // Operators & misc
-        "times" => "×",
+        "times" | "time" => "×",
         "div" => "÷",
         "pm" => "±",
         "mp" => "∓",
         "cdot" => "·",
         "dots" | "ldots" | "cdots" => "…",
+        "vdots" => "⋮",
+        "ddots" => "⋱",
         "infty" => "∞",
         "degree" | "deg" => "°",
         "circ" => "∘",
         "ast" => "∗",
+        "star" => "⋆",
         "bullet" => "•",
+        "diamond" => "⋄",
+        "triangle" => "△",
+        "angle" => "∠",
+        "measuredangle" => "∡",
         "oplus" => "⊕",
         "otimes" => "⊗",
+        "langle" => "⟨",
+        "rangle" => "⟩",
+        "lfloor" => "⌊",
+        "rfloor" => "⌋",
+        "lceil" => "⌈",
+        "rceil" => "⌉",
+        "lbrace" => "{",
+        "rbrace" => "}",
+        "backslash" => "\\",
+        "ell" => "ℓ",
+        "hbar" => "ℏ",
+        "aleph" => "ℵ",
+        "Re" => "ℜ",
+        "Im" => "ℑ",
+        "prime" => "′",
+        "dagger" => "†",
+        "ddagger" => "‡",
+        "therefore" => "∴",
+        "because" => "∵",
+        "colon" => ":",
+        "checkmark" => "✓",
+        "euro" => "€",
+        "pounds" => "£",
         // Arrows
         "to" | "rightarrow" => "→",
         "leftarrow" => "←",
         "leftrightarrow" => "↔",
+        "longrightarrow" => "⟶",
+        "longleftarrow" => "⟵",
+        "longleftrightarrow" => "⟷",
         "Rightarrow" | "implies" => "⇒",
         "Leftarrow" => "⇐",
         "Leftrightarrow" | "iff" => "⇔",
+        "Longrightarrow" => "⟹",
+        "Longleftarrow" => "⟸",
+        "Longleftrightarrow" => "⟺",
         "mapsto" => "↦",
+        "hookrightarrow" => "↪",
+        "hookleftarrow" => "↩",
         "uparrow" => "↑",
         "downarrow" => "↓",
+        "Uparrow" => "⇑",
+        "Downarrow" => "⇓",
+        "nearrow" => "↗",
+        "searrow" => "↘",
+        "swarrow" => "↙",
+        "nwarrow" => "↖",
         // Sets & logic
         "in" => "∈",
         "notin" => "∉",
+        "ni" | "owns" => "∋",
         "subset" => "⊂",
         "subseteq" => "⊆",
+        "nsubseteq" => "⊈",
+        "subsetneq" => "⊊",
         "supset" => "⊃",
         "supseteq" => "⊇",
+        "nsupseteq" => "⊉",
+        "supsetneq" => "⊋",
         "cup" => "∪",
         "cap" => "∩",
+        "bigcup" => "⋃",
+        "bigcap" => "⋂",
+        "bigoplus" => "⨁",
+        "bigotimes" => "⨂",
         "emptyset" | "varnothing" => "∅",
         "setminus" => "∖",
         "forall" => "∀",
@@ -1778,7 +2062,11 @@ fn math_symbol(cmd: &str) -> Option<&'static str> {
         // Calculus & big operators
         "sum" => "∑",
         "prod" => "∏",
+        "coprod" => "∐",
         "int" => "∫",
+        "iint" => "∬",
+        "iiint" => "∭",
+        "oint" => "∮",
         "partial" => "∂",
         "nabla" => "∇",
         // Greek lowercase
@@ -2190,6 +2478,185 @@ mod math_format_tests {
         );
         assert_eq!(format_math("\\left(a \\pm b\\right)"), "(a ± b)");
         assert_eq!(format_math("  \\ge   12  "), "≥ 12");
+        assert_eq!(
+            format_math("\\begin{aligned}a &= b + c \\\\[4pt] d &= e\\end{aligned}"),
+            "a = b + c\nd = e"
+        );
+        assert_eq!(
+            format_math("x \\not= y \\land z \\not\\in S"),
+            "x ≠ y ∧ z ∉ S"
+        );
+        assert_eq!(
+            format_math("A^T + \\binom{n}{k} + \\|v\\|"),
+            "Aᵀ + binom(n, k) + ‖v‖"
+        );
+        assert_eq!(
+            format_math("\\hat{y} + \\bar{x} + \\textbf{ok}"),
+            "y\u{0302} + x\u{0304} + ok"
+        );
+    }
+
+    fn paragraph_runs(md: &str) -> Vec<InlineRun> {
+        let tree = parse_full(md);
+        let Block::Paragraph { runs } = &tree.blocks[0].block else {
+            panic!("expected paragraph, got {:?}", tree.blocks);
+        };
+        runs.clone()
+    }
+
+    #[test]
+    fn currency_dollars_never_corrupt_bold_or_inline_code_spans() {
+        for (input, expected_bold) in [
+            (
+                "Praticamente **1,50 – 2,50 $** in tutto (e su Modal il piano base include già `$30/mese` di crediti gratuiti).",
+                "1,50 – 2,50 $",
+            ),
+            (
+                "Praticamente **$1,50 – $2,50** in tutto (e su Modal il piano base include già `$30/mese` di crediti gratuiti).",
+                "$1,50 – $2,50",
+            ),
+            (
+                "Praticamente **$1,50 – 2,50** in tutto (e su Modal il piano base include già `$30/mese` di crediti gratuiti).",
+                "$1,50 – 2,50",
+            ),
+            (
+                "Praticamente **$1,50 – $2,50 ** in tutto (e su Modal il piano base include già `$30/mese` di crediti gratuiti).",
+                "$1,50 – $2,50",
+            ),
+        ] {
+            let runs = paragraph_runs(input);
+            assert!(
+                runs.iter().all(|r| !r.style.math),
+                "currency must never parse as math: {runs:?}"
+            );
+            assert!(
+                runs.iter().any(|r| r.style.bold && r.text == expected_bold),
+                "expected bold {expected_bold:?} in {runs:?}"
+            );
+            assert!(
+                runs.iter().any(|r| r.style.code && r.text == "$30/mese"),
+                "expected inline code `$30/mese` in {runs:?}"
+            );
+        }
+
+        assert_eq!(
+            paragraph_text("Costa **$1,50** – **$2,50** (circa $0,05/1k o $10/$20)."),
+            "Costa $1,50 – $2,50 (circa $0,05/1k o $10/$20)."
+        );
+        assert_eq!(
+            paragraph_text("Usa $HOME e $USER (o $PATH/$SHELL) con PID $$."),
+            "Usa $HOME e $USER (o $PATH/$SHELL) con PID $$."
+        );
+        // Currency followed by real inline math on the same line.
+        let mixed = paragraph_runs("Costa $10 per $n \\ge 5$ utenti.");
+        let mixed_text: String = mixed.iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(mixed_text, "Costa $10 per n ≥ 5 utenti.");
+        assert!(mixed.iter().any(|r| r.style.math && r.text == "n ≥ 5"));
+
+        // Currency across Markdown table cells must keep table structure intact.
+        let table = parse_full(
+            "| Piano | Costo | Crediti |\n| --- | --- | --- |\n| Base | $1,50 | $30/mese |",
+        );
+        let Block::Table { rows, .. } = &table.blocks[0].block else {
+            panic!("expected table, got {:?}", table.blocks);
+        };
+        let cell1: String = rows[0][1].iter().map(|r| r.text.as_str()).collect();
+        let cell2: String = rows[0][2].iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(cell1, "$1,50");
+        assert_eq!(cell2, "$30/mese");
+    }
+
+    #[test]
+    fn latex_delimiters_bare_prose_commands_file_links_and_br_tags_parse_cleanly() {
+        assert_eq!(
+            paragraph_text("Contratto \\(\\ge 12\\) mesi e \\(O(n \\log n)\\)."),
+            "Contratto ≥ 12 mesi e O(n log n)."
+        );
+        let display = parse_full("\\[\n\\frac{a + b}{2} = c\n\\]");
+        assert_eq!(
+            display.blocks[0].block,
+            Block::Math {
+                tex: "(a + b)/2 = c".into()
+            }
+        );
+        // Plain escaped brackets stay literal brackets.
+        assert_eq!(
+            paragraph_text("Vedi nota \\[1\\] e \\[TODO\\]."),
+            "Vedi nota [1] e [TODO]."
+        );
+
+        // Bare LaTeX commands in prose (outside code and paths).
+        assert_eq!(
+            paragraph_text(
+                "**contratto di lavoro svizzero \\ge 12 mesi** (2 \\times 3, 2 \\time 4, A \\to B, \\frac{1}{2}, \\sqrt{2})"
+            ),
+            "contratto di lavoro svizzero ≥ 12 mesi (2 × 3, 2 × 4, A → B, 1/2, √2)"
+        );
+        // Code spans, fences, and Windows paths remain untouched.
+        assert_eq!(
+            paragraph_text("Usa `\\ge` e `\\times` e C:\\time\\bin e dir\\beta."),
+            "Usa \\ge e \\times e C:\\time\\bin e dir\\beta."
+        );
+        let fence = parse_full("```sh\necho $HOME $USER \\ge 12\n```");
+        assert_eq!(
+            fence.blocks[0].block,
+            Block::CodeBlock {
+                language: Some("sh".into()),
+                code: "echo $HOME $USER \\ge 12\n".into()
+            }
+        );
+
+        // Unencoded spaces in file:// links still parse as clickable file links.
+        let runs = paragraph_runs(
+            "Vedi [Application_guidelines_CYD PoC Fellowships.pdf](file:///Users/mirko/Application_guidelines_CYD PoC Fellowships.pdf).",
+        );
+        assert!(
+            runs.iter().any(|r| {
+                r.text == "Application_guidelines_CYD PoC Fellowships.pdf"
+                    && r.style.link.as_deref()
+                        == Some(
+                            "file:///Users/mirko/Application_guidelines_CYD%20PoC%20Fellowships.pdf"
+                        )
+            }),
+            "expected encoded file:// link in {runs:?}"
+        );
+
+        // Stray space inside bold closes cleanly.
+        let bold = paragraph_runs("Praticamente **1,50 – 2,50 ** in tutto.");
+        assert!(
+            bold.iter().any(|r| r.style.bold && r.text == "1,50 – 2,50"),
+            "expected repaired bold in {bold:?}"
+        );
+        assert_eq!(
+            bold.iter().map(|r| r.text.as_str()).collect::<String>(),
+            "Praticamente 1,50 – 2,50 in tutto."
+        );
+
+        // `<br>` inside table cells turns into a line break instead of being dropped.
+        let table = parse_full("| A |\n| - |\n| riga 1<br>riga 2<br/>riga 3 |");
+        let Block::Table { rows, .. } = &table.blocks[0].block else {
+            panic!("expected table, got {:?}", table.blocks);
+        };
+        let cell: String = rows[0][0].iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(cell, "riga 1\nriga 2\nriga 3");
+    }
+
+    #[test]
+    fn incremental_parser_matches_full_parse_with_currency_and_latex_preprocessing() {
+        let source = "Intro **$1,50 – $2,50** (`$30/mese`).\n\n\
+            Contratto \\ge 12 mesi e \\(x^2 + 1\\).\n\n\
+            Vedi [doc.pdf](file:///Users/mirko/My Folder/doc.pdf).\n\n\
+            ```bash\necho $HOME \\ge 1\n```\n\n\
+            Fine **1,50 – 2,50 $** e 2 \\time 3.\n";
+        let mut parser = MarkdownParser::default();
+        for end in (0..=source.len()).filter(|&at| source.is_char_boundary(at)) {
+            let prefix = &source[..end];
+            parser.set_text(prefix);
+            let inc: Vec<_> = parser.tree().blocks.iter().map(|b| &b.block).collect();
+            let full_tree = parse_full(prefix);
+            let full: Vec<_> = full_tree.blocks.iter().map(|b| &b.block).collect();
+            assert_eq!(inc, full, "prefix {prefix:?}");
+        }
     }
 }
 

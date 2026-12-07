@@ -57,7 +57,7 @@ impl PreparedInline {
                     cursor += piece.len();
                 }
             }
-            if style.code || style.math {
+            if style.code {
                 fonts.push((range.clone(), crate::fonts::mono().into()));
             }
             if let Some(url) = &style.link {

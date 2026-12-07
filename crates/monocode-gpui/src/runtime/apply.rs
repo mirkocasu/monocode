@@ -129,9 +129,7 @@ impl Conversation {
                 .map(|entry| {
                     let name = model_display_name(source_kind, &entry.id, &entry.name);
                     if source_kind == Kind::Antigravity {
-                        monocode_core::catalog::builtin_name(&name)
-                            .unwrap_or_else(|| name.to_string())
-                            .into()
+                        name
                     } else {
                         crate::pickers::without_claude(&name).to_owned().into()
                     }

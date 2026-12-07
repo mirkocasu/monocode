@@ -33,6 +33,10 @@ pub(crate) fn without_claude(name: &str) -> &str {
 pub(crate) fn model_display_name(kind: Kind, id: &str, name: &str) -> SharedString {
     if name.trim().is_empty() || contains_account_id(name) {
         model_name(kind, Some(id))
+    } else if kind == Kind::Antigravity {
+        catalog::builtin_name(name)
+            .unwrap_or_else(|| catalog::strip_antigravity_effort(name).to_owned())
+            .into()
     } else {
         name.to_owned().into()
     }
@@ -140,6 +144,22 @@ mod model_label_tests {
         assert_eq!(model_name(Kind::Codex, Some("unlisted")), "unlisted");
         assert_eq!(without_claude("Claude Sonnet 5"), "Sonnet 5");
         assert_eq!(without_claude("Opus 4.6"), "Opus 4.6");
+        assert_eq!(
+            model_name(Kind::Antigravity, Some("gemini-4-neon-medium")),
+            "Gemini 4 Neon"
+        );
+        assert_eq!(
+            model_display_name(Kind::Antigravity, "gemini-4-neon", "Gemini 4 Neon Medium"),
+            "Gemini 4 Neon"
+        );
+        assert_eq!(
+            model_display_name(
+                Kind::Antigravity,
+                "gemini-4-hydrogen-tiered-xhigh",
+                "gemini-4-hydrogen-tiered-xhigh"
+            ),
+            "Gemini 4 Hydrogen"
+        );
     }
 
     #[gpui::test]

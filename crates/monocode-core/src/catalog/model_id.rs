@@ -36,7 +36,8 @@ pub fn desktop_model(model: Option<&str>, provider: &str) -> String {
 }
 
 /// Whether two spellings name the same model of a provider, across the
-/// provider-qualified, `claude-` prefixed, dotted and `[1m]` forms.
+/// provider-qualified, `claude-` prefixed, dotted, `[1m]` and Antigravity
+/// effort-suffixed forms.
 pub fn same_model(provider: &str, left: &str, right: &str) -> bool {
     let normalize = |id: &str| {
         let id = id.strip_prefix(&format!("{provider}:")).unwrap_or(id);
@@ -46,11 +47,54 @@ pub fn same_model(provider: &str, left: &str, right: &str) -> bool {
                 .unwrap_or(id)
                 .replace('.', "-")
                 .to_lowercase()
+        } else if provider == "antigravity" {
+            normalize_antigravity_id(id)
         } else {
             id.to_lowercase()
         }
     };
     normalize(left) == normalize(right)
+}
+
+fn normalize_antigravity_id(id: &str) -> String {
+    let lower = id.to_lowercase();
+    let Some(rest) = lower.strip_prefix("gemini-") else {
+        return lower;
+    };
+    let parts: Vec<&str> = rest.split('-').filter(|p| !p.is_empty()).collect();
+    let is_version = |part: &str| {
+        part.len() != 8
+            && part
+                .split('.')
+                .all(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
+    };
+    let version_len = parts.iter().take_while(|part| is_version(part)).count();
+    if version_len == 0 || version_len >= parts.len() {
+        return lower;
+    }
+    let tail = &parts[version_len..];
+    let family_slice = if tail.len() > 1
+        && matches!(
+            *tail.last().unwrap(),
+            "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+        ) {
+        &tail[..tail.len() - 1]
+    } else {
+        tail
+    };
+    let family: Vec<&str> = family_slice
+        .iter()
+        .copied()
+        .filter(|part| *part != "tiered")
+        .collect();
+    if family.is_empty() {
+        return lower;
+    }
+    format!(
+        "gemini-{}-{}",
+        parts[..version_len].join("."),
+        family.join("-")
+    )
 }
 
 /// The id the phone and the desktop app use, which keeps the dotted spelling
@@ -102,6 +146,31 @@ mod tests {
         assert!(same_model("claude", "claude-fable-5[1m]", "claude-fable-5"));
         assert!(!same_model("claude", "opus", "claude-opus-5-5"));
         assert!(!same_model("codex", "same-5.5", "same-5-5"));
+        assert!(same_model(
+            "antigravity",
+            "gemini-4-neon-medium",
+            "gemini-4-neon"
+        ));
+        assert!(same_model(
+            "antigravity",
+            "antigravity:gemini-4-hydrogen-tiered-xhigh",
+            "gemini-4-hydrogen"
+        ));
+        assert!(same_model(
+            "antigravity",
+            "gemini-3-8-flash",
+            "gemini-3.8-flash"
+        ));
+        assert!(!same_model(
+            "antigravity",
+            "gemini-4-neon-medium",
+            "gemini-4-carbon-medium"
+        ));
+        assert!(!same_model(
+            "antigravity",
+            "gemini-pro-orchestrator-neon",
+            "gemini-pro-orchestrator-argon"
+        ));
     }
 
     #[test]

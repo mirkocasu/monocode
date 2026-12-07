@@ -622,12 +622,45 @@ fn antigravity_builtin_name(id: &str) -> Option<String> {
             ix += 1;
         }
     }
-    let mut label = format!("Gemini {version} {}", family.join(" "));
-    if let Some(effort) = effort {
-        label.push(' ');
-        label.push_str(effort);
+    Some(format!("Gemini {version} {}", family.join(" ")))
+}
+
+/// Strips a trailing effort suffix from an already-formatted Antigravity Gemini
+/// model label (e.g. `"Gemini 4 Neon Medium"` -> `"Gemini 4 Neon"`), so effort
+/// is only presented by the dedicated effort selector.
+pub fn strip_antigravity_effort(name: &str) -> &str {
+    let trimmed = name.trim();
+    if !trimmed.starts_with("Gemini ") {
+        return trimmed;
     }
-    Some(label)
+    let without_suffix = [
+        " (Extra High)",
+        " (Minimal)",
+        " (Low)",
+        " (Medium)",
+        " (High)",
+        " (XHigh)",
+        " (Max)",
+        " Extra High",
+        " Minimal",
+        " Low",
+        " Medium",
+        " High",
+        " XHigh",
+        " Max",
+    ]
+    .iter()
+    .find_map(|suffix| {
+        let len = trimmed.len().checked_sub(suffix.len())?;
+        trimmed.is_char_boundary(len).then_some(())?;
+        trimmed[len..]
+            .eq_ignore_ascii_case(suffix)
+            .then_some(trimmed[..len].trim_end())
+    });
+    match without_suffix {
+        Some(base) if base.split_whitespace().count() >= 3 => base,
+        _ => trimmed,
+    }
 }
 fn desktop_model_name(id: &str) -> Option<&'static str> {
     Some(match id {
@@ -1810,12 +1843,13 @@ mod tests {
             ("gemini-pro-orchestrator-neon", "Orchestrator (Neon)"),
             ("gemini-pro-orchestrator-argon", "Orchestrator (Argon)"),
             ("gemini-pro-orchestrator", "Orchestrator (Carbon)"),
-            ("gemini-4-carbon-high", "Gemini 4 Carbon High"),
-            ("antigravity:gemini-4-carbon-high", "Gemini 4 Carbon High"),
-            ("gemini-4-neon-xhigh", "Gemini 4 Neon XHigh"),
-            ("gemini-4-hydrogen-medium", "Gemini 4 Hydrogen Medium"),
-            ("gemini-4-hydrogen-tiered-high", "Gemini 4 Hydrogen High"),
-            ("gemini-4-hydrogen-tiered-xhigh", "Gemini 4 Hydrogen XHigh"),
+            ("gemini-4-carbon-high", "Gemini 4 Carbon"),
+            ("antigravity:gemini-4-carbon-high", "Gemini 4 Carbon"),
+            ("gemini-4-neon-medium", "Gemini 4 Neon"),
+            ("gemini-4-neon-xhigh", "Gemini 4 Neon"),
+            ("gemini-4-hydrogen-medium", "Gemini 4 Hydrogen"),
+            ("gemini-4-hydrogen-tiered-high", "Gemini 4 Hydrogen"),
+            ("gemini-4-hydrogen-tiered-xhigh", "Gemini 4 Hydrogen"),
             ("gemini-4-carbon", "Gemini 4 Carbon"),
             ("gemini-3.5-flash-lite", "Gemini 3.5 Flash-Lite"),
             ("gemini-3-8-flash", "Gemini 3.8 Flash"),
@@ -1825,5 +1859,38 @@ mod tests {
         }
         assert_eq!(builtin_name("Gemini 4 Carbon High"), None);
         assert_eq!(builtin_name("Saved Model"), None);
+        assert_eq!(
+            strip_antigravity_effort("Gemini 4 Neon Medium"),
+            "Gemini 4 Neon"
+        );
+        assert_eq!(
+            strip_antigravity_effort("Gemini 4 Carbon High"),
+            "Gemini 4 Carbon"
+        );
+        assert_eq!(
+            strip_antigravity_effort("Gemini 4 Hydrogen Extra High"),
+            "Gemini 4 Hydrogen"
+        );
+        assert_eq!(
+            strip_antigravity_effort("Gemini 4 Hydrogen (XHigh)"),
+            "Gemini 4 Hydrogen"
+        );
+        assert_eq!(
+            strip_antigravity_effort("Gemini 3.5 Flash-Lite"),
+            "Gemini 3.5 Flash-Lite"
+        );
+        assert_eq!(
+            strip_antigravity_effort("Orchestrator (Neon)"),
+            "Orchestrator (Neon)"
+        );
+        assert_eq!(strip_antigravity_effort("Gemini 4 High"), "Gemini 4 High");
+        assert_eq!(strip_antigravity_effort("Opus 5.5 High"), "Opus 5.5 High");
+
+        let models = [model("gemini-4-neon", "Gemini 4 Neon")];
+        assert_eq!(
+            find_model(&models, Kind::Antigravity, Some("gemini-4-neon-medium"))
+                .map(|m| m.id.as_str()),
+            Some("gemini-4-neon")
+        );
     }
 }
