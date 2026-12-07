@@ -2,7 +2,7 @@
 use super::{
     Conversation, Launch, Launched, SessionChanged, composer_shelf, locked, readiness::Blocker,
 };
-use crate::{input, schedule, theme::content, ui::icon};
+use crate::{input, theme::content, ui::icon};
 use gpui::{
     AnyElement, Context, Entity, Focusable, MouseButton, Role, SharedString, Subscription, Window,
     div, prelude::*, px,
@@ -34,12 +34,12 @@ pub(super) struct FollowUps {
     edit: Option<QueueEdit>,
 }
 /// The last composer draft written to the store, the one-shot save waiting on
-/// a pause in typing (scheduled via `crate::schedule` with zero idle wakeups),
+/// a pause in typing (dropped on re-type/flush/drop with zero idle wakeups),
 /// and when the person last changed it here.
 #[derive(Default)]
 pub(super) struct ComposerDraft {
     pub saved: Option<Message>,
-    pub pending: Option<schedule::JobId>,
+    pub pending: Option<gpui::Task<()>>,
     pub typed: Option<std::time::Instant>,
 }
 impl FollowUps {
@@ -391,18 +391,10 @@ impl Conversation {
             return;
         }
         self.composer_draft.typed = Some(cx.background_executor().now());
-        if let Some(job) = self.composer_draft.pending.take() {
-            schedule::cancel(job, cx);
-        }
-        self.composer_draft.pending = Some(schedule::every(
-            cx,
-            DRAFT_SAVE_DEBOUNCE,
-            schedule::Rule::Always,
-            |this, _, cx| {
-                this.save_composer_draft(cx);
-                schedule::Next::Done
-            },
-        ));
+        self.composer_draft.pending = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(DRAFT_SAVE_DEBOUNCE).await;
+            let _ = this.update(cx, |this, cx| this.save_composer_draft(cx));
+        }));
     }
     /// Writes a save still waiting on the typing pause.
     pub(crate) fn flush_composer_draft(&mut self, cx: &mut Context<Self>) {
@@ -412,9 +404,7 @@ impl Conversation {
     }
     /// One small row, written in place so saves can never land out of order.
     pub(super) fn save_composer_draft(&mut self, cx: &mut Context<Self>) {
-        if let Some(job) = self.composer_draft.pending.take() {
-            schedule::cancel(job, cx);
-        }
+        self.composer_draft.pending = None;
         let draft = self.composer_draft(cx);
         if draft != self.composer_draft.saved
             && locked(&self.store)
@@ -455,9 +445,7 @@ impl Conversation {
                 .update(cx, |input, cx| input.set_text(text, cx));
             // Already in the store; this is not typing here.
             self.composer_draft.saved = self.composer_draft(cx);
-            if let Some(job) = self.composer_draft.pending.take() {
-                schedule::cancel(job, cx);
-            }
+            self.composer_draft.pending = None;
             self.composer_draft.typed = typed;
         }
         Ok(write)
