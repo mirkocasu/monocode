@@ -777,6 +777,71 @@ mod model_label_tests {
             assert_eq!(found, [(Some("fable".into()), true)]);
         });
     }
+
+    #[gpui::test]
+    fn saved_claude_family_alias_deduplicates_with_concrete_catalog_entry(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let model = |id: &str, name: &str, alias_target: Option<&str>| Model {
+            id: id.into(),
+            name: name.into(),
+            alias_target: alias_target.map(Into::into),
+            efforts: Vec::new(),
+            default_effort: None,
+            fast: false,
+            thinking: false,
+            default: false,
+            tiers: Vec::new(),
+            controls: Vec::new(),
+        };
+        cx.update(|cx| {
+            let mut prefs = crate::settings::Preferences::default();
+            prefs.recent_models = vec![
+                crate::settings::ModelChoice {
+                    provider: "claude".into(),
+                    model: Some("fable".into()),
+                },
+                crate::settings::ModelChoice {
+                    provider: "claude".into(),
+                    model: Some("opus".into()),
+                },
+            ];
+            cx.set_global(prefs);
+            let list = cx.new(|cx| {
+                let mut list = ModelList::new_for(
+                    Kind::Claude,
+                    Some("fable".into()),
+                    "/work",
+                    Default::default(),
+                    cx,
+                );
+                list.catalogs = vec![(
+                    Kind::Claude,
+                    vec![
+                        model("opus", "Opus 5.5", Some("claude-opus-5-5")),
+                        model("claude-fable-5-2", "Fable 5.2", Some("fable")),
+                        model("sonnet", "Sonnet 5.5", Some("claude-sonnet-5-5")),
+                        model("haiku", "Haiku 5.5", Some("claude-haiku-5-5")),
+                    ],
+                )];
+                list
+            });
+            let entries = list.read(cx).entries(cx);
+            let names: Vec<_> = entries.iter().map(|e| e.name.as_ref()).collect();
+            assert_eq!(
+                names,
+                [
+                    "Default",
+                    "Fable 5.2",
+                    "Opus 5.5",
+                    "Sonnet 5.5",
+                    "Haiku 5.5"
+                ]
+            );
+            assert_eq!(list.read(cx).current_index(cx), 1);
+            assert_eq!(entries[1].id.as_deref(), Some("claude-fable-5-2"));
+        });
+    }
 }
 
 fn search_field<T: 'static>(

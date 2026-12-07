@@ -14,7 +14,8 @@ pub(super) fn models(rows: &Value) -> Vec<Model> {
         .and_then(|row| row["resolvedModel"].as_str())
         .map(split_context)
         .map(|(id, _)| id);
-    rows.as_array()
+    let mut models: Vec<Model> = rows
+        .as_array()
         .into_iter()
         .flatten()
         .filter_map(|row| {
@@ -88,7 +89,46 @@ pub(super) fn models(rows: &Value) -> Vec<Model> {
             }
             Some(model)
         })
-        .collect()
+        .collect();
+    // When Claude advertises a concrete versioned row (e.g. `claude-fable-5-2[1m]`
+    // with `resolvedModel == id`) instead of a bare family alias (`fable`),
+    // attach the family slug as `alias_target` on the first such row so saved
+    // legacy alias picks (`"fable"`) still match and deduplicate with `Fable 5.2`.
+    let mut claimed: HashSet<String> = models
+        .iter()
+        .flat_map(|m| {
+            std::iter::once(m.id.to_ascii_lowercase())
+                .chain(m.alias_target.as_deref().map(str::to_ascii_lowercase))
+        })
+        .collect();
+    for model in &mut models {
+        if model.alias_target.is_none() {
+            if let Some(alias) = family_alias(&model.id) {
+                if claimed.insert(alias.to_ascii_lowercase()) {
+                    model.alias_target = Some(alias);
+                }
+            }
+        }
+    }
+    models
+}
+
+fn family_alias(id: &str) -> Option<String> {
+    let slug = id.strip_prefix("claude-")?;
+    let parts: Vec<_> = slug.split('-').collect();
+    let numeric = |part: &str| {
+        !part.is_empty()
+            && part
+                .split('.')
+                .all(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
+    };
+    let start = parts
+        .iter()
+        .position(|part| numeric(part) && part.len() != 8)?;
+    if start == 0 {
+        return None;
+    }
+    Some(parts[..start].join("-"))
 }
 
 fn split_context(value: &str) -> (&str, bool) {
@@ -242,5 +282,24 @@ mod tests {
         assert_eq!(models[0].id, "fable");
         assert_eq!(models[0].name, "Fable 5.2");
         assert_eq!(models[0].alias_target.as_deref(), Some("claude-fable-5-2"));
+    }
+
+    #[test]
+    fn concrete_versioned_claude_row_exposes_its_family_alias_without_stealing_existing_ids() {
+        let models = models(&json!([
+            {"value":"opus","resolvedModel":"claude-opus-5-5","displayName":"Opus","description":"Opus 5.5 · Best"},
+            {"value":"claude-fable-5-2[1m]","resolvedModel":"claude-fable-5-2","displayName":"Fable","description":"Fable 5.2 · Capable"},
+            {"value":"sonnet","resolvedModel":"claude-sonnet-5-5","displayName":"Sonnet","description":"Sonnet 5.5 · Efficient"},
+            {"value":"claude-sonnet-4-5","resolvedModel":"claude-sonnet-4-5","displayName":"Sonnet 4.5"},
+            {"value":"haiku","resolvedModel":"claude-haiku-5-5","displayName":"Haiku","description":"Haiku 5.5 · Fastest"}
+        ]));
+        assert_eq!(models[1].id, "claude-fable-5-2");
+        assert_eq!(models[1].name, "Fable 5.2");
+        assert_eq!(models[1].alias_target.as_deref(), Some("fable"));
+        assert!(models[1].matches(crate::provider::Kind::Claude, "fable"));
+        assert!(models[1].matches(crate::provider::Kind::Claude, "claude-fable-5-2"));
+        // `sonnet` is already claimed by the alias row, so older `claude-sonnet-4-5` does not steal it.
+        assert_eq!(models[3].id, "claude-sonnet-4-5");
+        assert_eq!(models[3].alias_target, None);
     }
 }
