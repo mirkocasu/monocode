@@ -13,7 +13,7 @@ import { DEFAULT_ACCESS } from "./access";
 import { ModelChangeError } from "./modelChange";
 import type { ModelPick, RuntimeMode } from "./types";
 
-type ChosenModel = { pick: ModelPick; name: string };
+type ChosenModel = { pick: ModelPick; name: string; effort?: string };
 
 /** What the model picker set for a session, or for a new one in a project. */
 type Picked = {
@@ -46,6 +46,26 @@ const set = (scope: string, next: Partial<Picked>) => {
   listeners.forEach((listener) => listener());
 };
 
+/** A handoff's model is already configured on desktop before its screen opens. */
+export function rememberSessionModel(
+  desktop: string | undefined,
+  projectId: string,
+  sessionId: string,
+  pick: ModelPick,
+  name: string,
+  effort?: string,
+) {
+  const scope = choiceScope(desktop, projectId, sessionId);
+  const model = { pick, name, ...(effort ? { effort } : {}) };
+  set(scope, { model, appliedModel: model });
+  // Navigation can reject opening a project removed while the handoff was made.
+  return () => {
+    if (picks.get(scope)?.model !== model) return;
+    picks.delete(scope);
+    listeners.forEach((listener) => listener());
+  };
+}
+
 const failed = (reason: unknown) =>
   Alert.alert(
     "Could not change the session",
@@ -75,7 +95,7 @@ export function useSessionChoice(
   );
 
   // A new session starts on the phone's default model, if Providers set one.
-  const chosen = picked.model ?? (sessionId ? null : defaultModel);
+  const chosen: Picked["model"] = picked.model ?? (sessionId ? null : defaultModel);
   const access =
     picked.access ??
     (sessionId

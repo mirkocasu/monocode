@@ -24,7 +24,7 @@ import {
 } from "@/features/connection/ConnectionProvider";
 import { selectedWorkspace } from "@/features/connection/selection";
 import { scheduleModelChange, type ModelChangeResult } from "@/features/models/modelChange";
-import type { ModelCatalog, ModelChoice } from "@/features/models/types";
+import type { ModelCatalog, ModelChoice, ModelPick } from "@/features/models/types";
 import { toWire, type Attachment } from "@/features/sessions/attachments";
 import type { DisplayedQuestionPrompt, Message, UsageLimitState, Mono, MonoSubsessions, Project, QuestionPrompt, QuestionReply, SessionSummary, Turn, TurnItem } from "./types";
 import { applyFrames, type WatchFrame } from "./watchUpdates";
@@ -86,6 +86,8 @@ type Workspace = {
   loadOlder: (conversationId: string) => Promise<void>;
   /** The model sheet's catalog, for a conversation or else a new session in the project. */
   listModels: (projectId: string, conversationId?: string) => Promise<ModelCatalog>;
+  /** Creates a draft session with another provider carrying context through a reply. */
+  handoffSession: (conversationId: string, turnId: string, target: ModelPick) => Promise<{ sessionId: string }>;
   /** Sets a conversation's model and settings, or its permissions, as the desktop's pickers do. */
   configureSession: (conversationId: string, choice: Partial<ModelChoice>) => Promise<ModelChangeResult>;
   /** Renames a session as the desktop sidebar does; the new title shows at once. */
@@ -565,6 +567,19 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       }),
     [command],
   );
+  const handoffSession = useCallback(
+    async (conversationId: string, turnId: string, target: ModelPick) => {
+      const result = await mutate<{ sessionId: string }>("session.handoff", {
+        conversationId,
+        turnId,
+        ...target,
+      });
+      starting.current.set(result.sessionId, Date.now() + STARTUP_GRACE_MS);
+      void refresh();
+      return result;
+    },
+    [mutate, refresh],
+  );
   const configureSession = useCallback(
     async (conversationId: string, choice: Partial<ModelChoice>) => {
       const apply = async () => {
@@ -785,6 +800,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       rememberSession,
       loadOlder,
       listModels,
+      handoffSession,
       configureSession,
       renameSession,
       editMono,
@@ -811,6 +827,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     rememberSession,
     loadOlder,
     listModels,
+    handoffSession,
     configureSession,
     renameSession,
     deleteSession,

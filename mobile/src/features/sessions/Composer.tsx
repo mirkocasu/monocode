@@ -118,12 +118,15 @@ export function Composer({
   workspace,
   notice,
   active = true,
+  autoFocus = false,
   compact = false,
   reply,
   onClearReply,
 }: {
   /** Only the visible route may focus its composer in response to folding. */
   active?: boolean;
+  /** Focus once when the owning route has finished opening. */
+  autoFocus?: boolean;
   /** Where this runs: the project, or the mono. */
   context: string;
   /** Scope on the paired desktop, shared with Files and Changes. */
@@ -162,6 +165,12 @@ export function Composer({
   // person can keep writing. An error waits until it's back.
   const blocked = !offline && !!notice;
   const input = useRef<TextInput>(null);
+  const didAutoFocus = useRef(false);
+  useEffect(() => {
+    if (!autoFocus || !active || blocked || didAutoFocus.current) return;
+    didAutoFocus.current = true;
+    input.current?.focus();
+  }, [autoFocus, active, blocked]);
   const [text, setText] = useState("");
   const [taggedFiles, setTaggedFiles] = useState<ComposerMention[]>([]);
   const mentionParts = useMemo(
