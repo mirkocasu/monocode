@@ -17,13 +17,16 @@ mod history;
 mod mobile;
 mod mono;
 mod notifications;
+mod open_pr;
 mod readiness;
 mod remote;
 pub(crate) mod remote_plans;
 mod response_menu;
+mod restart;
 pub(crate) use response_menu::{Request as ResponseRequest, Transfer};
 #[path = "runtime/apply.rs"]
 mod apply;
+mod shell;
 #[cfg(test)]
 mod submission_tests;
 mod title;
@@ -80,6 +83,17 @@ const SKY_300: u32 = 0x74d4ff;
 const FUCHSIA_300: u32 = 0xf4a8ff;
 
 use composer::ComposerMenu;
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum OrchestrationMenu {
+    Lead,
+    Workers,
+    WorkerThinking,
+}
+struct OpenOrchestrationMenu {
+    kind: OrchestrationMenu,
+    menu: Entity<Menu>,
+    _events: Vec<Subscription>,
+}
 /// What changed in a session, so each observer runs only the work it needs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SessionChanged {
@@ -113,6 +127,10 @@ pub(crate) struct Conversation {
     _review_events: Subscription,
     _review_observation: Subscription,
     composer: composer::State,
+    composer_draft: follow_up::ComposerDraft,
+    _shell_submission: Subscription,
+    shell: shell::State,
+    prompt_history_cursor: monocode_core::composer::PromptHistoryCursor,
     follow_ups: follow_up::FollowUps,
     background: background_tasks::BackgroundTasks,
     changes: changes_shelf::ChangesShelf,
@@ -122,10 +140,31 @@ pub(crate) struct Conversation {
     project_appearance: monocode_core::project_appearance::ProjectAppearance,
     accounts: accounts::State,
     approval_ui: approvals::State,
+    mobile_approval_tokens: std::collections::HashMap<String, String>,
     git: git_actions::State,
     response_menu: response_menu::State,
     pending_menu: Option<ComposerMenu>,
+    orchestration_menu: Option<OpenOrchestrationMenu>,
+    orchestration_anchor: AnchorSlot,
+    orchestration_lead_anchor: AnchorSlot,
+    worker_thinking_anchor: AnchorSlot,
+    worker_catalog: Option<Model>,
+    worker_catalog_epoch: u64,
+    worker_catalog_error: Option<String>,
+    /// `/pr` is checking the branch or opening the pull request.
+    pr_busy: bool,
     work_item_write: Option<async_channel::Receiver<()>>,
+    meter_open: bool,
+    /// Whether the last paint showed only the ring, and how many times the
+    /// capsule has grown out of that: each growth is one morph animation.
+    meter_morph: std::cell::Cell<(Option<bool>, u32)>,
+    stats_anchor: AnchorSlot,
+    stats_countdown: crate::context_meter::CacheCountdown,
+    /// The auto-compact switch was turned off: messages keep the full history
+    /// even after the cache lapses.
+    keep_full_history: bool,
+    /// Run by an automation or orchestration; its owner handles recovery.
+    pub(crate) managed: bool,
 }
 
 /// Saves a response as a note in the background and reports the outcome on
@@ -165,6 +204,7 @@ fn save_note(
 impl Drop for Conversation {
     fn drop(&mut self) {
         self.turn.cancel_worktree_name();
+        self.cancel_shell();
         if !is_remote_path(&self.summary.cwd) {
             self.turn.cancel_active();
         }
@@ -259,7 +299,9 @@ impl Conversation {
     }
     /// What the status line says while a turn waits on the user.
     fn waiting_status(&self) -> Option<&'static str> {
-        if self.turn.has_approvals() {
+        if !self.approval_ui.saving.is_empty() {
+            Some("Saving permission…")
+        } else if self.turn.has_approvals() {
             Some(WAITING_FOR_APPROVAL)
         } else if self.turn.has_questions() {
             Some(WAITING_FOR_ANSWER)
@@ -395,6 +437,14 @@ impl Conversation {
     #[cfg(test)]
     pub(crate) fn summary_mut(&mut self) -> &mut Session {
         &mut self.summary
+    }
+    pub(crate) fn seed_usage_limit(
+        &mut self,
+        limit: monocode_core::usage::Limit,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings.usage_limit = Some(limit);
+        self.sync_usage_watch(cx);
     }
     #[cfg(test)]
     pub(crate) fn settings_mut(&mut self) -> &mut Settings {
@@ -567,15 +617,18 @@ impl Conversation {
             }
         });
         let mut seen = None;
+        let mut was_shell = false;
         let draft_observation = cx.observe(&input, move |this, input, cx| {
             let draft = (
                 input.read(cx).text_revision(),
                 input.read(cx).is_composing(),
+                input.read(cx).shell_mode(),
             );
             if seen == Some(draft) {
                 return;
             }
             seen = Some(draft);
+            let shell_mode = draft.2;
             let content = input.read(cx).text().clone();
             let folder = Builtin::AddToFolder.consume(&content);
             if folder.is_none() {
@@ -592,9 +645,12 @@ impl Conversation {
                 this.request_folder(cx);
             }
             let has_value = input.read(cx).has_message_text();
-            if this.composer.set_draft_has_value(has_value) {
+            let shell_changed = was_shell != shell_mode;
+            was_shell = shell_mode;
+            if this.composer.set_draft_has_value(has_value) || shell_changed {
                 cx.notify();
             }
+            this.queue_composer_draft(cx);
             this.open_typed_btw(cx);
         });
         input.update(cx, |input, _| input.set_alternate_submit(true));
@@ -603,6 +659,9 @@ impl Conversation {
             .subscribe(&input, |this, _, _: &input::AlternateSubmitted, cx| {
                 this.send_follow_up(true, cx)
             });
+        let shell_submission = cx.subscribe(&input, |this, _, _: &input::ShellSubmitted, cx| {
+            this.submit_shell(cx)
+        });
         let review =
             cx.new(|_| crate::session_review::SessionReview::new(summary.id, summary.cwd.clone()));
         let review_events = cx.subscribe(&review, |this, review, event, cx| match event {
@@ -681,7 +740,7 @@ impl Conversation {
         );
         #[cfg(feature = "dev")]
         perf_prompt(cx);
-        Self {
+        let this = Self {
             editing_last_turn: Default::default(),
             btw: Default::default(),
             store,
@@ -691,6 +750,10 @@ impl Conversation {
             _review_events: review_events,
             _review_observation: review_observation,
             composer,
+            composer_draft: Default::default(),
+            _shell_submission: shell_submission,
+            shell: Default::default(),
+            prompt_history_cursor: Default::default(),
             follow_ups: Default::default(),
             background: Default::default(),
             changes: Default::default(),
@@ -704,14 +767,31 @@ impl Conversation {
             project_appearance: Default::default(),
             accounts: accounts::State::new(account_usage, account_tick),
             approval_ui: Default::default(),
+            mobile_approval_tokens: Default::default(),
             git: git_actions::State::new(git),
             response_menu: Default::default(),
             pending_menu: None,
+            orchestration_menu: None,
+            orchestration_anchor: AnchorSlot::default(),
+            orchestration_lead_anchor: AnchorSlot::default(),
+            worker_thinking_anchor: AnchorSlot::default(),
+            worker_catalog: None,
+            worker_catalog_epoch: 0,
+            worker_catalog_error: None,
+            pr_busy: false,
             work_item_write: None,
+            meter_open: false,
+            meter_morph: Default::default(),
+            stats_anchor: AnchorSlot::default(),
+            stats_countdown: Default::default(),
+            keep_full_history: false,
+            managed: false,
             summary,
             remote_state: remote::State::default(),
             remote_plans: remote_plans::State::default(),
-        }
+        };
+        this.hydrate_prompt_history(cx);
+        this
     }
     #[cfg(test)]
     pub(crate) fn empty_canvas_active(&self) -> bool {
@@ -783,6 +863,8 @@ impl Conversation {
                 if draft.is_some() {
                     this.summary.has_messages = true;
                 }
+                this.adopt_saved_draft(cx);
+                let draft = this.follow_ups.draft().cloned();
                 this.transcript
                     .update(cx, |view, cx| view.set_saved_draft(draft, cx));
                 // The composer may have a newer revision while history loads;
@@ -911,6 +993,7 @@ impl Conversation {
                 .unwrap_or_default();
             let attachments = self.composer.take_attachment_paths();
             if !text.trim().is_empty() || !attachments.is_empty() {
+                self.record_prompt_history(&text, cx);
                 cx.emit(mono::Submitted { text, attachments });
                 cx.notify();
             }
@@ -925,10 +1008,6 @@ impl Conversation {
         if !self.turn.loaded()
             || (self.turn.preparing_worktree() && !self.turn.busy() && !self.turn.stopping())
         {
-            return;
-        }
-        if self.draft_active(cx) {
-            self.save_message_draft(cx);
             return;
         }
         if !self.composer.folder_selected()
@@ -953,15 +1032,22 @@ impl Conversation {
             .input()
             .update(cx, |i, cx| i.take(cx))
             .unwrap_or_default();
+        let typed = raw.clone();
         let raw = Builtin::AddToFolder
             .consume(&raw)
             .map(str::to_owned)
             .unwrap_or(raw);
+        // `\!` sends a message that starts with a literal `!`.
+        let raw = match raw.strip_prefix("\\!") {
+            Some(rest) => format!("!{rest}"),
+            None => raw,
+        };
         self.composer.set_folder_selected(false);
         let prompt = self.consume_mode_command(raw, cx);
         if prompt.trim().is_empty() && self.composer.attachments().is_empty() {
             return;
         }
+        self.record_prompt_history(&typed, cx);
         self.composer
             .completion()
             .update(cx, |completion, cx| completion.dismiss(cx));
@@ -996,6 +1082,7 @@ impl Conversation {
     fn sends_as_follow_up(&self) -> bool {
         self.turn.stopping()
             || self.turn.busy()
+            || self.shell_busy()
             || self.settings.pending_provider_switch.is_some()
             || self.follow_ups.has_active_queue()
     }
@@ -1039,12 +1126,7 @@ impl Conversation {
     /// it; the launch is parked whole, so it still carries its request and
     /// mode when it runs. A plain launch that meets a stop waits as a queued
     /// follow-up instead, which the user sees.
-    fn launch_prompt(
-        &mut self,
-        prompt: String,
-        launch: Launch,
-        cx: &mut Context<Self>,
-    ) -> Launched {
+    fn start_prompt(&mut self, prompt: String, launch: Launch, cx: &mut Context<Self>) -> Launched {
         if self.turn.stopping() && launch.is_queueable() {
             let mode = launch.mode.unwrap_or_else(|| self.turn_mode());
             let (composer, composer_error) = self.composer.stash_attachments();
@@ -1135,6 +1217,15 @@ impl Conversation {
         self.settings.usage_limit = None;
         self.sync_usage_watch(cx);
         self.attach_account(cx);
+        if let Some(item) = self
+            .composer
+            .completion()
+            .read(cx)
+            .picked_item(&prompt)
+            .map(|item| item.work_item())
+        {
+            self.link_first_work_item(item, cx);
+        }
         let composer: &[std::path::PathBuf] = if own_attachments {
             &[]
         } else {
@@ -1188,6 +1279,7 @@ impl Conversation {
                 || self.settings.access == AccessMode::ReadOnly,
         );
         let mut settings = self.settings.clone();
+        request.resume_after_restart = !self.managed;
         let handoff_brief = self.accounts.take_handoff_brief();
         if let Some(model) = self.model_info() {
             for control in &model.controls {
@@ -1259,6 +1351,8 @@ impl Conversation {
         let (controls, control_rx) = std::sync::mpsc::channel();
         self.turn.set_controls(controls);
         self.turn.clear_approvals();
+        self.approval_ui.clear();
+        self.mobile_approval_tokens.clear();
         self.turn.clear_questions();
         let (tx, rx) = async_channel::bounded(8);
         let mut run = run;
@@ -1698,11 +1792,31 @@ impl Conversation {
         true
     }
     fn refresh_catalog(&mut self, cx: &mut Context<Self>) {
+        self.refresh_worker_catalog(cx);
         let Some(outside) = crate::outside::get(cx) else {
             return;
         };
         let kind = Kind::from_id(&self.summary.provider);
         self.attach_account(cx);
+        if self.is_remote()
+            && let Some((cached, false)) =
+                monocode_core::catalog::cached_full_remote_catalog(&self.summary.cwd)
+            && cached.providers.contains(&kind)
+            && !cached.errors.contains_key(&kind)
+            && let Some(models) = cached.models.get(&kind).filter(|m| !m.is_empty())
+        {
+            let epoch = self.accounts.bump_catalog_epoch();
+            if self.accounts.apply_catalog(epoch, models.clone()) {
+                if self.composer.model().is_none() {
+                    self.composer.set_model(self.accounts.default_model_id());
+                    self.settings.model = self.composer.model_cloned();
+                    self.save_settings(cx);
+                }
+                cx.emit(SessionChanged::Summary);
+                cx.notify();
+            }
+            return;
+        }
         let epoch = self.accounts.bump_catalog_epoch();
         let account = self.settings.account.clone();
         let work = cx.background_executor().spawn({
@@ -1753,6 +1867,7 @@ impl Conversation {
         cx.notify();
     }
     fn save_settings(&mut self, cx: &mut Context<Self>) {
+        self.sync_usage_watch(cx);
         self.settings.revision = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -1790,6 +1905,20 @@ impl Conversation {
             .detach();
     }
     fn menu_choice(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Some(choice) = id.strip_prefix("worker-thinking:") {
+            self.apply_worker_thinking(choice, cx);
+            return;
+        }
+        if id == "inherit-worker-model" {
+            if self.turn.orchestration_progress().is_some() {
+                return;
+            }
+            self.settings.orchestration_worker = None;
+            self.refresh_worker_catalog(cx);
+            self.save_settings(cx);
+            cx.notify();
+            return;
+        }
         if self.git_action_choice(id, cx) {
             return;
         }
@@ -2014,6 +2143,12 @@ impl Conversation {
         }
         let changed_model =
             self.summary.provider != picked.0.id() || self.composer.model() != picked.1.as_deref();
+        let restoring_provider = self.summary.provider != picked.0.id()
+            && self
+                .settings
+                .pending_provider_switch
+                .as_ref()
+                .is_some_and(|pending| pending.from == picked.0.id());
         #[cfg(feature = "dev")]
         if std::env::var_os("MONOCODE_NATIVE_TRACE").is_some() {
             eprintln!(
@@ -2032,12 +2167,7 @@ impl Conversation {
                 cx.notify();
                 return false;
             }
-            let reverting = self
-                .settings
-                .pending_provider_switch
-                .as_ref()
-                .is_some_and(|pending| pending.from == picked.0.id());
-            let restored = reverting
+            let restored = restoring_provider
                 .then(|| self.settings.pending_provider_switch.clone())
                 .flatten();
             let restored_provider_id = restored
@@ -2046,6 +2176,12 @@ impl Conversation {
             provider_switch = Some((picked.0.id().to_string(), restored_provider_id));
             if let Some(pending) = restored {
                 self.settings.account = pending.account;
+                self.settings.usage_limit = pending.usage_limit;
+                self.sync_usage_watch(cx);
+                if self.settings.usage_limit.is_some() {
+                    self.follow_ups.pause();
+                    self.save_follow_ups(cx);
+                }
                 self.summary.provider_id = pending.provider_id;
                 self.settings.pending_provider_switch = None;
                 self.settings.handoff = None;
@@ -2112,7 +2248,11 @@ impl Conversation {
         self.settings.thinking = None;
         self.settings.service_tier = None;
         self.settings.model_settings.clear();
-        if changed_model && self.settings.usage_limit.is_some() && !self.turn.busy() {
+        if changed_model
+            && self.settings.usage_limit.is_some()
+            && !self.turn.busy()
+            && !restoring_provider
+        {
             self.recover_usage_after_model_change(cx);
         }
         self.refresh_catalog(cx);
@@ -2136,6 +2276,7 @@ impl Conversation {
             service_tier: self.settings.service_tier.clone(),
             thinking: self.settings.thinking,
             skip_outgoing_recap,
+            usage_limit: self.settings.usage_limit.clone(),
             account: self.settings.account.clone(),
             provider_id: self.summary.provider_id.clone(),
         }
@@ -2193,8 +2334,167 @@ impl Conversation {
     }
     fn close_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.composer.close_menu();
+        self.orchestration_menu = None;
         window.focus(&self.composer.input().focus_handle(cx), cx);
         cx.notify();
+    }
+    pub(super) fn orchestration_menu_is(&self, kind: OrchestrationMenu) -> bool {
+        self.orchestration_menu
+            .as_ref()
+            .is_some_and(|open| open.kind == kind)
+    }
+    fn orchestration_menu_anchor(&self, kind: OrchestrationMenu) -> &AnchorSlot {
+        match kind {
+            OrchestrationMenu::Lead => &self.orchestration_lead_anchor,
+            OrchestrationMenu::Workers => &self.orchestration_anchor,
+            OrchestrationMenu::WorkerThinking => &self.worker_thinking_anchor,
+        }
+    }
+    pub(super) fn toggle_orchestration_menu(
+        &mut self,
+        kind: OrchestrationMenu,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.mono.close_models();
+        if self.orchestration_menu_is(kind) {
+            self.close_menu(window, cx);
+            return;
+        }
+        self.composer.close_menu();
+        self.orchestration_menu = None;
+        self.composer
+            .completion()
+            .update(cx, |completion, cx| completion.dismiss(cx));
+        self.git.close_picker();
+        let mut events = Vec::new();
+        let (label, items, width, style) =
+            self.orchestration_menu_items(kind, &mut events, window, cx);
+        let menu = cx.new(|cx| {
+            Menu::new(label, items, window, cx)
+                .width(width)
+                .style(style)
+        });
+        events.push(
+            cx.subscribe_in(&menu, window, |this, menu, event: &MenuEvent, _, cx| {
+                if let MenuEvent::Picked(id, _) = event {
+                    let toggle = menu.read(cx).toggle_state(id);
+                    this.menu_choice(id, cx);
+                    if let Some(on) = toggle {
+                        menu.update(cx, |menu, cx| menu.set_toggle(id, !on, cx));
+                        cx.notify();
+                        return;
+                    }
+                }
+                this.orchestration_menu = None;
+                cx.notify();
+            }),
+        );
+        self.orchestration_menu = Some(OpenOrchestrationMenu {
+            kind,
+            menu,
+            _events: events,
+        });
+        cx.notify();
+    }
+    fn orchestration_menu_items(
+        &self,
+        kind: OrchestrationMenu,
+        events: &mut Vec<Subscription>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (&'static str, Vec<MenuItem>, f32, MenuStyle) {
+        let provider = Kind::from_id(&self.summary.provider);
+        match kind {
+            OrchestrationMenu::Lead | OrchestrationMenu::Workers => {
+                let workers = kind == OrchestrationMenu::Workers;
+                let selected = workers
+                    .then_some(self.settings.orchestration_worker.as_ref())
+                    .flatten();
+                let provider = selected
+                    .and_then(|worker| Kind::parse(&worker.provider))
+                    .unwrap_or(provider);
+                let model = selected.map_or_else(
+                    || self.composer.model_cloned(),
+                    |worker| worker.model.clone(),
+                );
+                let account = if workers {
+                    crate::accounts::get(cx)
+                        .map(|center| center.read(cx).selected(provider, &self.summary.cwd))
+                        .unwrap_or_default()
+                } else {
+                    self.settings.account.clone()
+                };
+                let list = cx.new(|cx| {
+                    let hidden =
+                        crate::settings::Preferences::hidden_for_cwd_in(&self.summary.cwd, cx);
+                    ModelList::new_for(provider, model.clone(), &self.summary.cwd, account, cx)
+                        .hide_providers(hidden)
+                        .allow_provider_switch(true)
+                });
+                events.push(cx.subscribe_in(
+                    &list,
+                    window,
+                    move |this, _, picked: &ModelPicked, window, cx| {
+                        if workers {
+                            this.apply_orchestration_worker(picked, cx);
+                            this.close_menu(window, cx);
+                        } else if this.apply_model_pick(picked, cx) {
+                            this.close_menu(window, cx);
+                        }
+                    },
+                ));
+                let focus = list.read(cx).search_focus(cx);
+                let mut items = if workers {
+                    vec![
+                        MenuAction::new("inherit-worker-model", "Use lead model")
+                            .checked(self.settings.orchestration_worker.is_none())
+                            .into(),
+                    ]
+                } else if crate::settings::Preferences::model_controls_in(cx)
+                    != crate::settings::ModelControls::Beside
+                {
+                    self.mono_model_options()
+                } else {
+                    Vec::new()
+                };
+                items.push(
+                    MenuAction::new("model", "Model")
+                        .value_image(provider.id())
+                        .value(if workers {
+                            cached_model_name(provider, model.as_deref())
+                        } else {
+                            self.model_label()
+                        })
+                        .flyout(Flyout {
+                            view: list.into(),
+                            width: 310.,
+                            padding: 0.,
+                            height: Some(442.),
+                            max_height: None,
+                            focus: Some(focus),
+                            surface: None,
+                        })
+                        .into(),
+                );
+                (
+                    if workers {
+                        "Swarm worker model"
+                    } else {
+                        "Model and settings"
+                    },
+                    items,
+                    250.,
+                    MenuStyle::Settings,
+                )
+            }
+            OrchestrationMenu::WorkerThinking => (
+                "Sub-agent thinking",
+                self.worker_thinking_items(),
+                260.,
+                MenuStyle::Settings,
+            ),
+        }
     }
     fn open_pending_menu(&mut self, kind: ComposerMenu, cx: &mut Context<Self>) {
         self.pending_menu = Some(kind);
@@ -2215,6 +2515,7 @@ impl Conversation {
         }
         // Another menu gives way at once rather than overlapping this one.
         self.composer.close_menu();
+        self.orchestration_menu = None;
         self.composer
             .completion()
             .update(cx, |completion, cx| completion.dismiss(cx));
@@ -2373,15 +2674,10 @@ impl Conversation {
                             .icon_color(crate::ui::tinted(FUCHSIA_300, 0.65))
                             .badge("v1")
                             .description("Plan and coordinate agent work"),
-                        MenuAction::new("draft", "Draft")
-                            .icon("circle-dashed-hi")
-                            .description("Save this message without starting the agent")
-                            .disabled(self.turn.busy() || self.follow_ups.has_draft()),
                     ]
                     .into_iter()
                     .map(|action| {
                         let checked = match input::Command::from_name(&action.id) {
-                            Some(input::Command::Draft) => self.draft_active(cx),
                             Some(input::Command::Operator) => {
                                 self.turn_mode() == Some(input::Command::Operator)
                                     || self.operator_enabled_in_thread()
@@ -2509,11 +2805,13 @@ impl Conversation {
         }
     }
     /// Up to six remembered choices, with the current model added when it is
-    /// not among them.
+    /// not among them. Hidden providers and models drop out, except the current one.
     fn recent_model_items(&self, cx: &gpui::App) -> Vec<MenuItem> {
         let provider = Kind::from_id(&self.summary.provider);
         let current = (provider, self.composer.model_cloned());
         let hidden = crate::settings::Preferences::hidden_for_cwd_in(&self.summary.cwd, cx);
+        let hidden_models =
+            crate::settings::Preferences::hidden_models_for_cwd_in(&self.summary.cwd, cx);
         let same = |a: &(Kind, Option<String>), b: &(Kind, Option<String>)| -> bool {
             a.0 == b.0
                 && match (a.1.as_deref(), b.1.as_deref()) {
@@ -2528,13 +2826,15 @@ impl Conversation {
             let Some(kind) = Kind::parse(&choice.provider) else {
                 continue;
             };
-            if choice.model.is_none()
-                || (kind != provider && hidden.iter().any(|id| id == kind.id()))
-            {
+            let Some(model_id) = choice.model.as_deref() else {
                 continue;
-            }
+            };
             let entry = (kind, choice.model.clone());
-            if !choices.iter().any(|existing| same(existing, &entry)) {
+            let shown = (kind == provider || !hidden.iter().any(|id| id == kind.id()))
+                && !crate::settings::model_is_hidden(&hidden_models, kind, model_id);
+            if (shown || same(&entry, &current))
+                && !choices.iter().any(|existing| same(existing, &entry))
+            {
                 choices.push(entry);
             }
         }
@@ -2565,13 +2865,15 @@ impl Conversation {
             })
             .collect()
     }
-    /// `Session: Stop` on Escape: cancels a running turn.
+    /// `Session: Stop` on Escape: cancels a running turn or `!command`.
     pub(crate) fn stop_if_busy(&mut self, cx: &mut Context<Self>) {
         if self.cancel_edit_last_turn(cx) {
             return;
         }
         if self.turn.busy() {
             self.stop(cx);
+        } else if self.shell_running() {
+            self.cancel_shell();
         }
     }
     fn stop(&mut self, cx: &mut Context<Self>) {
@@ -2579,6 +2881,9 @@ impl Conversation {
             return;
         }
         self.turn.stop_state();
+        self.approval_ui.clear();
+        self.mobile_approval_tokens.clear();
+        self.cancel_usage_resume(cx);
         if self.follow_ups.pause_on_stop() {
             self.save_follow_ups(cx);
         }
@@ -2613,13 +2918,26 @@ impl Conversation {
     fn composer(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let radius = COMPOSER_RADIUS;
         let command = self.mode();
-        self.composer
-            .input()
-            .update(cx, |input, cx| input.selected_command(command, cx));
+        let shell_available = self.shell_available();
+        self.composer.input().update(cx, |input, cx| {
+            input.selected_command(command, cx);
+            input.set_shell_commands(shell_available, cx);
+        });
         let runner = self.composer_runner(cx);
-        let pills = self.model_and_access_pills("composer-model", "composer-access", cx);
         let input = self.composer.input().read(cx);
         let has_value = input.has_message_text() || !self.composer.attachments().is_empty();
+        let shell_mode = input.shell_mode();
+        let (border, fading) = self.shell_border(
+            composer_border(self.composer.input().focus_handle(cx).is_focused(window)),
+            shell_mode,
+            cx,
+        );
+        if fading {
+            window.request_animation_frame();
+        }
+        let shell_progress = self.shell_progress();
+        let pills = (!shell_mode)
+            .then(|| self.model_and_access_pills("composer-model", "composer-access", cx));
         self.composer.completion().update(cx, |completion, cx| {
             completion.set_cwd(self.execution_cwd(), cx)
         });
@@ -2639,6 +2957,19 @@ impl Conversation {
             })
             .into_iter()
             .collect();
+        let orchestration_menu: Vec<_> = self
+            .orchestration_menu
+            .as_ref()
+            .map(|open| {
+                menu_popover(
+                    &open.menu,
+                    Anchor::Slot(self.orchestration_menu_anchor(open.kind).clone()),
+                    cx,
+                )
+                .side(Side::Top)
+            })
+            .into_iter()
+            .collect();
         div()
             .relative()
             .w_full()
@@ -2647,11 +2978,13 @@ impl Conversation {
             .flex_col()
             .child(self.composer.anchor().probe())
             .children(menu)
+            .children(orchestration_menu)
             .children(self.model_list_popover(cx))
             .children(self.orchestration_card(cx))
             .children(if self.is_remote() { None } else { self.usage_notice(false, cx) })
             .child(self.changes_shelf(window, cx))
             .child(self.background_shelf(window, cx))
+            .children(self.shell_queue(cx))
             .child(self.message_queue(window, cx))
             .children(if self.is_remote() { None } else { self.auth_notice(cx) })
             .when(self.settings.worktree_removed, |d| {
@@ -2749,12 +3082,26 @@ impl Conversation {
                             cx.stop_propagation();
                         }
                     }))
+                    .capture_action(cx.listener(|this, _: &input::Up, _, cx| {
+                        if this.step_prompt_history(
+                            monocode_core::composer::HistoryDirection::Up,
+                            cx,
+                        ) {
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .capture_action(cx.listener(|this, _: &input::Down, _, cx| {
+                        if this.step_prompt_history(
+                            monocode_core::composer::HistoryDirection::Down,
+                            cx,
+                        ) {
+                            cx.stop_propagation();
+                        }
+                    }))
                     .relative()
                     .rounded(px(radius))
                     .border_1()
-                    .border_color(composer_border(
-                        self.composer.input().focus_handle(cx).is_focused(window),
-                    ))
+                    .border_color(border)
                     .shadow(composer_shadow())
                     .when(self.composer.file_drag(), |d| {
                         d.border_color(accent_color().opacity(0.6))
@@ -2780,6 +3127,7 @@ impl Conversation {
                             .pb(px(14.))
                             .child(self.composer.completion().clone()),
                     )
+                    .children(self.orchestration_setup(cx))
                     .child(
                         div()
                             .debug_selector(|| "composer-toolbar".into())
@@ -2808,7 +3156,12 @@ impl Conversation {
                                     ),
                             )
                             .children(self.operator_pill())
-                            .child(pills)
+                            .child(match pills {
+                                Some(pills) => pills
+                                    .when(shell_progress > 0., |d| d.opacity(1. - shell_progress))
+                                    .into_any_element(),
+                                None => self.shell_chip(shell_progress).into_any_element(),
+                            })
                             .child(self.action(has_value, window, cx)),
                     )
                     .children(self.attachment_drop_overlay(12.)),
@@ -2820,6 +3173,527 @@ impl Conversation {
             .child(self.workspace_bar(cx))
             .into_any_element()
     }
+    fn current_cache_state(&self) -> Option<monocode_core::context::CacheState> {
+        let stats = monocode_core::context::SessionStats::from_turns(self.turn.receipts().values());
+        stats.started_at?;
+        let ttl = self.composer.context().and_then(|usage| usage.cache_ttl_ms);
+        monocode_core::context::cache_state(
+            &stats,
+            ttl,
+            monocode_core::time::now_ms(),
+            self.turn.busy(),
+        )
+    }
+
+    /// The footer's session meter: context ring, spend and prompt-cache state
+    /// in one capsule, with the details and the auto-compact switch in a
+    /// popover. Each part is hidden when the provider cannot tell.
+    fn session_meter(
+        &self,
+        show_context: bool,
+        can_compact: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        use monocode_core::context::{self as stats_mod, CacheState};
+        /// How long the ring takes to grow into the full capsule.
+        const METER_MORPH: std::time::Duration = std::time::Duration::from_millis(320);
+        /// The widest the cost and cache values get; the unroll opens up to it.
+        const METER_VALUES_MAX: f32 = 140.;
+
+        let stats = stats_mod::SessionStats::from_turns(self.turn.receipts().values());
+        let has_stats = stats.started_at.is_some();
+        let now = monocode_core::time::now_ms();
+        let context = self.composer.context();
+        let ttl = context.and_then(|usage| usage.cache_ttl_ms);
+        let cache = has_stats
+            .then(|| stats_mod::cache_state(&stats, ttl, now, self.turn.busy()))
+            .flatten();
+        let amber: gpui::Hsla = gpui::rgb(crate::ui::WARNING).into();
+        let green: gpui::Hsla = gpui::rgb(crate::ui::SUCCESS).into();
+        let approx = if stats.cost_partial { "≥" } else { "" };
+        let cost = has_stats
+            .then(|| {
+                stats
+                    .cost_usd
+                    .map(|usd| format!("{approx}{}", stats_mod::format_cost(usd)))
+            })
+            .flatten();
+        // The capsule shows the state as a dot and a short value; the words
+        // live in the popover and the accessible label.
+        let (cache_label, cache_dot): (Option<String>, Option<(String, gpui::Hsla, bool)>) =
+            match cache {
+                Some(CacheState::Live) => (
+                    Some("cache live".into()),
+                    Some(("live".into(), green, false)),
+                ),
+                Some(CacheState::Cold) => (
+                    Some("cache cold".into()),
+                    Some(("cold".into(), content(0.35), true)),
+                ),
+                Some(CacheState::Warm {
+                    remaining_ms,
+                    warning,
+                }) => {
+                    let short = stats_mod::format_countdown(remaining_ms);
+                    (
+                        Some(format!("cache {short}")),
+                        Some((short, if warning { amber } else { content(0.35) }, false)),
+                    )
+                }
+                None => (None, None),
+            };
+        self.stats_countdown.sync(
+            cache,
+            cx,
+            |this| this.current_cache_state(),
+            |this| &this.stats_countdown,
+        );
+        let auto_available = self.cache_compaction_available();
+        let auto_on = auto_available && !self.keep_full_history;
+        let pending = auto_on && self.cache_compaction_pending();
+        let ratio = context.and_then(|usage| usage.meter_ratio());
+        if !show_context && cost.is_none() && cache_dot.is_none() && !auto_available {
+            return None;
+        }
+        let open = self.meter_open;
+        let tooltip = context.map(|usage| usage.tooltip());
+        let headline = tooltip
+            .as_ref()
+            .map(|t| t.headline.clone())
+            .unwrap_or_else(|| "No context used yet".into());
+        let detail = tooltip.as_ref().map(|t| t.detail.clone());
+        let capacity = tooltip.as_ref().and_then(|t| t.capacity.clone());
+        let summary = cost
+            .iter()
+            .chain(cache_label.iter())
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let aria = [
+            show_context.then(|| headline.clone()),
+            show_context.then(|| detail.clone()).flatten(),
+            show_context.then(|| capacity.clone()).flatten(),
+            (!summary.is_empty()).then_some(summary),
+            auto_available.then(|| {
+                if auto_on {
+                    "auto-compact on".to_string()
+                } else {
+                    "auto-compact off".to_string()
+                }
+            }),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(", ");
+        let separator = || {
+            div()
+                .w(px(1.))
+                .h(px(10.))
+                .flex_shrink_0()
+                .bg(content(0.12))
+                .into_any_element()
+        };
+        let mut extras: Vec<gpui::AnyElement> = Vec::new();
+        if let Some(cost) = cost.clone() {
+            extras.push(
+                div()
+                    .text_color(content(1.))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .child(cost)
+                    .into_any_element(),
+            );
+        }
+        if let Some((short, color, hollow)) = cache_dot.clone() {
+            extras.push(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .child(
+                        div()
+                            .size(px(6.))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .when(hollow, |d| d.border(px(1.25)).border_color(color))
+                            .when(!hollow, |d| d.bg(color)),
+                    )
+                    .child(
+                        div()
+                            .when(color == amber, |d| d.text_color(amber))
+                            .child(short),
+                    )
+                    .into_any_element(),
+            );
+        }
+        // With only the ring (and maybe the bolt) there is nothing to frame:
+        // the outline and the lopsided padding made it a pill around one dot.
+        let bare = extras.is_empty();
+        // The first paint, and a paint that shrinks back to the ring, take no
+        // animation. Growing into the pill morphs: the outline fades in and the
+        // values unroll beside the ring.
+        let (was_bare, morphs) = self.meter_morph.get();
+        let morphs = if was_bare.is_some_and(|was| was != bare) {
+            morphs + 1
+        } else {
+            morphs
+        };
+        self.meter_morph.set((Some(bare), morphs));
+        let animate = morphs > 0 && !bare && !cx.reduce_motion();
+        let lead = show_context;
+        let mut capsule_children: Vec<gpui::AnyElement> = Vec::new();
+        if show_context {
+            capsule_children
+                .push(crate::context_meter::labeled_ring(ratio.unwrap_or(0.)).into_any_element());
+        }
+        if !extras.is_empty() {
+            let mut row = div()
+                .flex()
+                .items_center()
+                .flex_shrink_0()
+                .gap(px(7.))
+                .overflow_hidden()
+                .when(lead, |d| d.pl(px(7.)));
+            for (ix, part) in extras.into_iter().enumerate() {
+                if lead || ix > 0 {
+                    row = row.child(separator());
+                }
+                row = row.child(part);
+            }
+            // The values clip to a width that opens up to their own.
+            capsule_children.push(if animate {
+                gpui::AnimationExt::with_animation(
+                    row,
+                    ("session-meter-values", morphs),
+                    gpui::Animation::new(METER_MORPH).with_easing(gpui::ease_out_quint()),
+                    |el, t| {
+                        if t >= 1. {
+                            el
+                        } else {
+                            el.max_w(px(METER_VALUES_MAX * t)).opacity(t)
+                        }
+                    },
+                )
+                .into_any_element()
+            } else {
+                row.into_any_element()
+            });
+        }
+        // The bolt marks auto-compact as on, beside the last value.
+        if auto_on {
+            capsule_children.push(
+                div()
+                    .when(!bare || lead, |d| d.ml(px(7.)))
+                    .child(icon("zap", 12.).text_color(content(0.7)))
+                    .into_any_element(),
+            );
+        }
+        let capsule = div()
+            .id("session-meter")
+            .role(Role::Button)
+            .aria_label(format!("Session meter: {aria}"))
+            .aria_expanded(open)
+            .child(self.stats_anchor.probe())
+            .flex_shrink_0()
+            .h(px(26.))
+            .rounded_full()
+            .border_1()
+            .border_color(if bare {
+                gpui::transparent_black()
+            } else {
+                content(0.12)
+            })
+            .when(bare, |d| d.px(px(5.)))
+            .when(!bare, |d| d.pl(px(6.)).pr(px(10.)))
+            .flex()
+            .items_center()
+            .text_size(px(11.))
+            .text_color(content(0.7))
+            .font_features(crate::ui::tabular())
+            .cursor_pointer()
+            .when(open, |d| d.bg(content(0.08)).text_color(content(1.)))
+            .hover(|s| s.bg(content(0.08)).text_color(content(1.)))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .children(capsule_children)
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.meter_open = !this.meter_open;
+                cx.notify();
+            }));
+        let capsule = if animate {
+            gpui::AnimationExt::with_animation(
+                capsule,
+                ("session-meter-shell", morphs),
+                gpui::Animation::new(METER_MORPH).with_easing(gpui::ease_out_quint()),
+                |el, t| {
+                    el.border_color(content(0.12 * t))
+                        .pl(px(5. + t))
+                        .pr(px(5. + 5. * t))
+                },
+            )
+            .into_any_element()
+        } else {
+            capsule.into_any_element()
+        };
+
+        let popover_body = open.then(|| {
+            let percent = |hit: Option<f64>| hit.map_or("n/a".to_string(), |h| format!("{h:.0}%"));
+            let rewrite = (cache == Some(CacheState::Cold))
+                .then(|| context.map(|usage| usage.used))
+                .flatten()
+                .filter(|used| *used > 0)
+                .map(|used| {
+                    format!(
+                        "Next message re-writes ~{} tokens to cache",
+                        stats_mod::format_tokens(used)
+                    )
+                });
+            let ring_color = match ratio {
+                Some(r) if r >= 0.9 => gpui::rgb(crate::ui::DANGER).into(),
+                Some(r) if r >= 0.75 => amber,
+                _ => content(0.6),
+            };
+            let mut sections: Vec<gpui::AnyElement> = Vec::new();
+            if show_context {
+                sections.push(
+                    meter_section("Context")
+                        .child(meter_row(
+                            headline.clone(),
+                            detail.clone().unwrap_or_default(),
+                            true,
+                        ))
+                        .child(
+                            div()
+                                .h(px(4.))
+                                .my(px(6.))
+                                .rounded(px(2.))
+                                .bg(content(0.1))
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(gpui::relative(ratio.unwrap_or(0.)))
+                                        .rounded(px(2.))
+                                        .bg(ring_color),
+                                ),
+                        )
+                        .when_some(capacity.clone(), |d, capacity| {
+                            d.child(
+                                div()
+                                    .text_size(px(11.))
+                                    .line_height(px(16.))
+                                    .text_color(content(0.5))
+                                    .font_features(crate::ui::tabular())
+                                    .child(capacity),
+                            )
+                        })
+                        .when(can_compact, |d| {
+                            d.child(
+                                div()
+                                    .id("compact-context")
+                                    .role(Role::Button)
+                                    .aria_label("Compact context")
+                                    .mt(px(8.))
+                                    .h(px(24.))
+                                    .px(px(8.))
+                                    .rounded_md()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .text_size(px(11.))
+                                    .text_color(content(0.8))
+                                    .bg(content(0.08))
+                                    .hover(|s| s.bg(content(0.14)).text_color(content(1.)))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .child("Compact context")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.meter_open = false;
+                                        this.compact_context(cx);
+                                    })),
+                            )
+                        })
+                        .into_any_element(),
+                );
+            }
+            if has_stats {
+                sections.push(
+                    meter_section("Prompt cache")
+                        .when_some(cache_label.clone(), |d, label| {
+                            d.child(meter_row(
+                                "Status".into(),
+                                label.trim_start_matches("cache ").to_string(),
+                                false,
+                            ))
+                        })
+                        .child(meter_row(
+                            "Hit rate".into(),
+                            format!(
+                                "{} session · {} last turn",
+                                percent(stats.session_hit_percent),
+                                percent(stats.last_hit_percent)
+                            ),
+                            false,
+                        ))
+                        .child(meter_row(
+                            "Tokens".into(),
+                            format!(
+                                "{} read · {} written",
+                                stats_mod::format_tokens(stats.cache_read_tokens),
+                                stats_mod::format_tokens(stats.cache_write_tokens)
+                            ),
+                            false,
+                        ))
+                        .children(rewrite.map(|text| {
+                            div()
+                                .mt(px(4.))
+                                .text_size(px(11.))
+                                .line_height(px(16.))
+                                .text_color(amber)
+                                .child(text)
+                        }))
+                        .into_any_element(),
+                );
+                sections.push(
+                    meter_section("Session")
+                        .when_some(cost.clone(), |d, cost| {
+                            d.child(meter_row("Cost (API list price)".into(), cost, false))
+                        })
+                        .child(meter_row(
+                            "Agent worked".into(),
+                            stats_mod::format_span(stats.working_ms),
+                            false,
+                        ))
+                        .into_any_element(),
+                );
+            }
+            if auto_available {
+                let accent = accent_color();
+                sections.push(
+                    meter_section_bare()
+                        .child(
+                            div()
+                                .id("auto-compact")
+                                .role(Role::Switch)
+                                .aria_label("Auto-compact")
+                                .aria_description(
+                                    "Compact a large thread when the prompt cache expires.",
+                                )
+                                .flex()
+                                .items_start()
+                                .gap(px(10.))
+                                .cursor_pointer()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .child(
+                                    div()
+                                        .mt(px(1.))
+                                        .relative()
+                                        .w(px(28.))
+                                        .h(px(16.))
+                                        .flex_shrink_0()
+                                        .rounded_full()
+                                        .bg(if auto_on { accent } else { content(0.18) })
+                                        .child(
+                                            div()
+                                                .absolute()
+                                                .top(px(2.))
+                                                .left(px(if auto_on { 14. } else { 2. }))
+                                                .size(px(12.))
+                                                .rounded_full()
+                                                .bg(gpui::white()),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .child(
+                                            div()
+                                                .text_size(px(12.))
+                                                .line_height(px(18.))
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(content(1.))
+                                                .child("Auto-compact"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .line_height(px(15.))
+                                                .text_color(content(0.5))
+                                                .child(
+                                                    "Compact a large thread when the prompt cache expires.",
+                                                ),
+                                        ),
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.keep_full_history = !this.keep_full_history;
+                                    cx.notify();
+                                })),
+                        )
+                        .into_any_element(),
+                );
+            }
+            let mut body = div().flex().flex_col();
+            for (ix, section) in sections.into_iter().enumerate() {
+                body = body.child(
+                    div()
+                        .when(ix > 0, |d| {
+                            d.mt(px(11.))
+                                .pt(px(11.))
+                                .border_t_1()
+                                .border_color(content(0.1))
+                        })
+                        .child(section),
+                );
+            }
+            body
+        });
+        Some(
+            div()
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .gap(px(8.))
+                .when(pending, |d| {
+                    d.child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(content(0.45))
+                            .child("Compacts next"),
+                    )
+                })
+                .child(capsule)
+                .when_some(popover_body, |d, body| {
+                    d.child(
+                        popover(
+                            "session-meter-popover",
+                            Anchor::Slot(self.stats_anchor.clone()),
+                        )
+                        .side(Side::Top)
+                        .align(crate::popover::Align::End)
+                        .gap(7.)
+                        .width(290.)
+                        .padding(12.)
+                        .ignore(self.stats_anchor.clone())
+                        .on_dismiss({
+                            let this = cx.entity().downgrade();
+                            move |_, cx| {
+                                let _ = this.update(cx, |this, cx| {
+                                    this.meter_open = false;
+                                    cx.notify();
+                                });
+                            }
+                        })
+                        .child(body),
+                    )
+                })
+                .into_any_element(),
+        )
+    }
+
     fn workspace_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let draft = !self.summary.has_messages;
         let can_pick_workspace = draft || self.settings.worktree_removed;
@@ -2892,12 +3766,15 @@ impl Conversation {
         } else {
             self.git.branch_cloned()
         };
-        let show_context = self
+        let ratio = self
             .composer
             .context()
-            .and_then(|usage| usage.ratio())
-            .is_some()
-            || draft;
+            .and_then(|usage| usage.meter_ratio());
+        let show_context = ratio.is_some_and(|ratio| ratio > 0.);
+        let can_compact = !new
+            && !self.turn.busy()
+            && self.summary.provider_id.is_some()
+            && monocode_core::provider::supports_compact(Kind::from_id(&self.summary.provider));
         div()
             .min_w_0()
             .flex()
@@ -2938,6 +3815,8 @@ impl Conversation {
                 div()
                     .ml_auto()
                     .flex_shrink_0()
+                    // The session meter's height, so the bar holds still when it appears.
+                    .min_h(px(26.))
                     .flex()
                     .items_center()
                     .gap(px(8.))
@@ -2975,37 +3854,68 @@ impl Conversation {
                             )
                         },
                     )
-                    .when(show_context, |d| {
-                        d.child(self.context_meter("context-meter", "context-tooltip", cx))
-                    }),
+                    .children(self.session_meter(show_context, can_compact, cx)),
             )
     }
 
     // A solid submit, dimmed while empty; Stop while busy.
-    fn action(&self, has_value: bool, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let busy = self.responding() && !has_value;
-        let draft = self.draft_active(cx);
+    fn action(&self, has_value: bool, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let busy = (self.responding() || self.shell_running()) && !has_value;
         let modifiers = window.modifiers();
         let alternate = if cfg!(target_os = "macos") {
             modifiers.platform
         } else {
             modifiers.control
         };
-        let follow_up = (has_value && !draft)
+        let follow_up = has_value
             .then(|| self.follow_up_action(alternate, cx))
             .flatten();
         let enabled = !self.composer.attachments().reading
             && (!self.turn.preparing_worktree() || self.turn.busy() || self.turn.stopping())
-            && (busy || (has_value && self.turn.loaded()))
-            && (busy || !draft || (!self.turn.busy() && !self.follow_ups.has_draft()));
+            && (busy || (has_value && self.turn.loaded()));
+        let shell = !busy && self.composer.input().read(cx).shell_mode();
+        if shell {
+            let can_run = enabled && self.composer.input().read(cx).shell_command().is_some();
+            let ink = input::Input::shell_color();
+            return div()
+                .id("send-or-stop")
+                .role(Role::Button)
+                .aria_label("Run command")
+                .flex_shrink_0()
+                .h(px(26.))
+                .px(px(10.))
+                .rounded(px(7.))
+                .border_1()
+                .border_color(ink.opacity(if can_run { 0.45 } else { 0.18 }))
+                .bg(ink.opacity(if can_run { 0.2 } else { 0.08 }))
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .text_size(px(12.))
+                .text_color(ink.opacity(if can_run { 1. } else { 0.45 }))
+                .when(can_run, |d| {
+                    d.cursor_pointer().hover(move |s| s.bg(ink.opacity(0.28)))
+                })
+                .child(icon("terminal", 14.).text_color(ink.opacity(if can_run {
+                    1.
+                } else {
+                    0.45
+                })))
+                .child("Run command")
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if can_run {
+                        this.submit_shell(cx);
+                    }
+                }))
+                .into_any_element();
+        }
         // Something to send grows the button into a pill naming the action;
         // empty or stopping, it rests as a square.
         use crate::send_morph::Action;
         let face = crate::send_morph::Face {
             action: if busy {
                 Action::Stop
-            } else if draft {
-                Action::SaveDraft
             } else {
                 follow_up.unwrap_or(Action::Send)
             },
@@ -3041,8 +3951,12 @@ impl Conversation {
                 if !enabled {
                     return;
                 }
-                if busy {
+                if busy && this.shell_running() && !this.turn.busy() {
+                    this.cancel_shell();
+                } else if busy {
                     this.stop(cx);
+                } else if this.composer.input().read(cx).shell_mode() {
+                    this.submit_shell(cx);
                 } else {
                     let modifiers = event.modifiers();
                     let alternate = if cfg!(target_os = "macos") {
@@ -3053,6 +3967,7 @@ impl Conversation {
                     this.send_follow_up(alternate, cx);
                 }
             }))
+            .into_any_element()
     }
     /// The empty session's canvases hold a game engine and ink grids, so they
     /// go once the session or its preference no longer shows them. A game in
@@ -3549,7 +4464,10 @@ impl Render for Conversation {
             let focus = self.composer.input().focus_handle(cx);
             self.composer.set_input_focus([
                 cx.on_focus(&focus, window, |_, _, cx| cx.notify()),
-                cx.on_blur(&focus, window, |_, _, cx| cx.notify()),
+                cx.on_blur(&focus, window, |this, _, cx| {
+                    this.flush_composer_draft(cx);
+                    cx.notify();
+                }),
             ]);
         }
         if !self.response_menu.has_events() {
@@ -3714,6 +4632,41 @@ fn composer_surface(radius: f32) -> impl IntoElement {
     .top_0()
     .left_0()
     .size_full()
+}
+/// A titled block inside the session meter's popover.
+fn meter_section(title: &'static str) -> gpui::Div {
+    div().flex().flex_col().child(
+        div()
+            .mb(px(6.))
+            .text_size(px(11.))
+            .line_height(px(14.))
+            .font_weight(gpui::FontWeight::MEDIUM)
+            .text_color(content(0.5))
+            .child(title),
+    )
+}
+fn meter_section_bare() -> gpui::Div {
+    div().flex().flex_col()
+}
+/// A label and value, `strong` for the block's headline figure.
+fn meter_row(name: String, value: String, strong: bool) -> gpui::Div {
+    div()
+        .flex()
+        .justify_between()
+        .gap(px(12.))
+        .text_size(px(12.))
+        .line_height(px(18.))
+        .child(
+            div()
+                .text_color(if strong { content(1.) } else { content(0.5) })
+                .child(name),
+        )
+        .child(
+            div()
+                .text_size(px(11.))
+                .text_color(if strong { content(0.5) } else { content(1.) })
+                .child(value),
+        )
 }
 // The quiet controls in the bar under the box.
 fn bar_trigger(
@@ -4678,6 +5631,62 @@ mod menu_tests {
     }
 
     #[gpui::test]
+    fn switch_model_leaves_out_hidden_recents_but_keeps_the_current_one(cx: &mut TestAppContext) {
+        let window = conversation(cx);
+        let choice = |provider: &str, model: &str| crate::settings::ModelChoice {
+            provider: provider.into(),
+            model: Some(model.into()),
+        };
+        window
+            .update(cx, |c, _, cx| {
+                c.composer.set_model(Some("opus".into()));
+                let mut prefs =
+                    crate::settings::Preferences::from(monocode_core::prefs_schema::Preferences {
+                        recent_models: vec![
+                            choice("codex", "gpt-6.1-sol"),
+                            choice("claude", "opus"),
+                            choice("claude", "sonnet"),
+                            choice("codex", "gpt-6-luna"),
+                        ],
+                        ..Default::default()
+                    });
+                prefs.hidden_models =
+                    vec![choice("codex", "gpt-6.1-sol"), choice("claude", "opus")];
+                prefs
+                    .project_hidden_models
+                    .insert("/work/monocode".into(), vec![choice("claude", "sonnet")]);
+                cx.set_global(prefs);
+            })
+            .unwrap();
+        // App: Switch Model (Cmd+.) opens the recents.
+        window
+            .update(cx, |c, w, cx| c.toggle_recent_models(w, cx))
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |c, _, cx| {
+                assert!(c.menu_is(ComposerMenu::Recent));
+                let ids: Vec<_> = c
+                    .recent_model_items(cx)
+                    .iter()
+                    .filter_map(|item| match item {
+                        MenuItem::Action(a) => Some((a.id.to_string(), a.checked)),
+                        _ => None,
+                    })
+                    .collect();
+                // Hidden globally or for the project, except the chat's own.
+                assert_eq!(
+                    ids,
+                    [
+                        (r#"recent-model:["claude","opus"]"#.to_string(), true),
+                        (r#"recent-model:["codex","gpt-6-luna"]"#.to_string(), false),
+                    ]
+                );
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
     fn pressing_outside_dismisses_and_the_trigger_toggles(cx: &mut TestAppContext) {
         let window = conversation(cx);
         open(window, ComposerMenu::Access, cx);
@@ -5016,6 +6025,93 @@ mod menu_tests {
                 assert!(!view.settings.worktree_removed);
                 assert!(view.settings.worktree_cwd.is_none());
                 assert_eq!(view.turn.status(), "Ready");
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn orchestration_setup_and_worker_thinking_are_independent_and_persisted(
+        cx: &mut TestAppContext,
+    ) {
+        let window = conversation(cx);
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.refresh().unwrap();
+        assert!(visual.debug_bounds("orchestration-lead-model").is_none());
+        window
+            .update(visual, |c, _, cx| {
+                c.toggle_mode(input::Command::Orchestrator, cx);
+                assert!(c.settings.orchestrator);
+                assert!(c.turn.orchestration_plan().is_none());
+            })
+            .unwrap();
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+        let lead = visual.debug_bounds("orchestration-lead-model").unwrap();
+        visual.simulate_click(lead.center(), Default::default());
+        visual.run_until_parked();
+        window
+            .update(visual, |c, window, cx| {
+                assert!(c.orchestration_menu_is(OrchestrationMenu::Lead));
+                c.close_menu(window, cx);
+            })
+            .unwrap();
+        visual.refresh().unwrap();
+        let workers = visual.debug_bounds("orchestration-worker-model").unwrap();
+        visual.simulate_click(workers.center(), Default::default());
+        visual.run_until_parked();
+        window
+            .update(visual, |c, window, cx| {
+                assert!(c.orchestration_menu_is(OrchestrationMenu::Workers));
+                c.close_menu(window, cx);
+                c.summary.provider = "antigravity".into();
+                c.settings.effort = Some("high".into());
+                c.apply_orchestration_worker(
+                    &ModelPicked(Kind::Antigravity, Some("gemini-4-hydrogen".into())),
+                    cx,
+                );
+                let model = Model {
+                    id: "gemini-4-hydrogen".into(),
+                    name: "Gemini 4 Hydrogen".into(),
+                    alias_target: None,
+                    efforts: vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()],
+                    default_effort: Some("high".into()),
+                    fast: false,
+                    thinking: false,
+                    default: false,
+                    tiers: Vec::new(),
+                    controls: Vec::new(),
+                };
+                c.worker_catalog = Some(model);
+                cx.notify();
+            })
+            .unwrap();
+        visual.refresh().unwrap();
+        let button = visual
+            .debug_bounds("orchestration-worker-thinking")
+            .unwrap();
+        visual.simulate_click(button.center(), Default::default());
+        visual.run_until_parked();
+        let item = visual
+            .debug_bounds(r#"menu-action-worker-thinking:["effort","xhigh"]"#)
+            .unwrap();
+        visual.simulate_click(item.center(), Default::default());
+        visual.run_until_parked();
+        window
+            .update(visual, |c, _, cx| {
+                assert_eq!(c.summary.provider, "antigravity");
+                assert_eq!(c.settings.effort.as_deref(), Some("high"));
+                let worker = c.settings.orchestration_worker.as_ref().unwrap();
+                assert_eq!(worker.provider, "antigravity");
+                assert_eq!(worker.model.as_deref(), Some("gemini-4-hydrogen"));
+                assert_eq!(worker.effort.as_deref(), Some("xhigh"));
+                let saved = locked(&c.store)
+                    .unwrap()
+                    .agent_settings(c.summary.id)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(saved.orchestration_worker, c.settings.orchestration_worker);
+                c.menu_choice("inherit-worker-model", cx);
+                assert!(c.settings.orchestration_worker.is_none());
             })
             .unwrap();
     }

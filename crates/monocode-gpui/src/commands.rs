@@ -92,6 +92,12 @@ pub(crate) static OPEN_PROJECT: Command = command(
     "App: Open Project",
     &[workspace(&["secondary-o"], |_| Box::new(OpenProject))],
 );
+pub(crate) static NEW_IN_PROJECT: Command = command(
+    "App: New Conversation in Project",
+    &[workspace(&["secondary-shift-n"], |_| {
+        Box::new(NewInProject)
+    })],
+);
 /// The system-wide hotkey the quick composer registers with macOS.
 pub(crate) static QUICK_COMPOSER: Command = Command {
     when: "Anywhere",
@@ -173,7 +179,7 @@ pub(crate) static NEW_TAB: Command = command(
 );
 pub(crate) static NEW_CLAUDE_TAB: Command = command(
     "Tab: New Claude",
-    &[workspace(&["secondary-shift-n"], |_| Box::new(NewClaude))],
+    &[workspace(&[], |_| Box::new(NewClaude))],
 );
 pub(crate) static CLOSE_OTHER_TABS: Command = command(
     "Tab: Close Others",
@@ -429,6 +435,7 @@ pub(crate) static ALL: &[&Command] = &[
     &COMMAND_PALETTE,
     &FIND_IN_FILES,
     &OPEN_PROJECT,
+    &NEW_IN_PROJECT,
     &QUICK_COMPOSER,
     &TOGGLE_SIDEBAR,
     &TOGGLE_RIGHT_PANEL,

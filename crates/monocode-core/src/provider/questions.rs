@@ -137,7 +137,8 @@ impl Protocol {
             items.push(QuestionItem {
                 id,
                 prompt: prompt.into(),
-                multiple: row["multiSelect"] == true
+                multiple: row["is_multi_select"] == true
+                    || row["multiSelect"] == true
                     || row["multiple"] == true
                     || row["allowMultiple"] == true,
                 allow_custom,
@@ -200,6 +201,7 @@ impl Protocol {
         if let Some(id) = expired {
             self.respond(
                 Control {
+                    approval_instance: None,
                     id: id.clone(),
                     decision: Decision::Deny,
                 },
@@ -287,6 +289,8 @@ pub(super) fn respond(
         }
         // Protocol::respond sends these answers through turn/steer.
         QuestionReply::CodexAsync => return Ok(()),
+        // Synthetic ACP tool question; Protocol sends the next prompt.
+        QuestionReply::Antigravity => return Ok(()),
         QuestionReply::Claude => {
             let mut input = request["input"].clone();
             let mut answer_map = serde_json::Map::new();
@@ -366,6 +370,7 @@ mod tests {
         let mut out = Vec::new();
         p.respond(
             Control {
+                approval_instance: None,
                 id: question.id.clone(),
                 decision: Decision::Answer(answers),
             },

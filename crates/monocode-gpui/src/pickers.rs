@@ -42,9 +42,11 @@ pub(crate) fn cached_model_name(kind: Kind, id: Option<&str>) -> SharedString {
     id.and_then(|id| catalog::cached_name(kind, id).map(|name| model_display_name(kind, id, &name)))
         .unwrap_or_else(|| model_name(kind, id))
 }
-/// The pick moves to the front of the six recents.
+/// The pick moves to the front of the six recents, and becomes the provider's
+/// last used model for new chats.
 pub(crate) fn remember_model(kind: Kind, model: Option<String>, cx: &mut gpui::App) {
     crate::settings::Preferences::update(cx, |prefs| {
+        prefs.last_models.insert(kind.id().into(), model.clone());
         let choice = crate::settings::ModelChoice {
             provider: kind.id().into(),
             model,
@@ -619,6 +621,162 @@ mod model_label_tests {
             });
         });
     }
+
+    #[gpui::test]
+    fn a_pick_becomes_the_providers_last_model(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(crate::settings::Preferences::default());
+            remember_model(Kind::Claude, Some("sonnet".into()), cx);
+            remember_model(Kind::Codex, Some("gpt-mini".into()), cx);
+            remember_model(Kind::Claude, None, cx);
+            let prefs = cx.global::<crate::settings::Preferences>();
+            assert_eq!(prefs.last_models.get("claude"), Some(&None));
+            assert_eq!(
+                prefs.model_for_new_chat("codex", "/work").as_deref(),
+                Some("gpt-mini")
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn hidden_models_leave_the_picker_until_searched(cx: &mut gpui::TestAppContext) {
+        let model = |id: &str| Model {
+            id: id.into(),
+            name: id.into(),
+            alias_target: None,
+            efforts: Vec::new(),
+            default_effort: None,
+            fast: false,
+            thinking: false,
+            default: false,
+            tiers: Vec::new(),
+            controls: Vec::new(),
+        };
+        let choice = |id: &str| crate::settings::ModelChoice {
+            provider: "codex".into(),
+            model: Some(id.into()),
+        };
+        cx.update(|cx| {
+            let mut prefs = crate::settings::Preferences::default();
+            prefs.hidden_models = vec![choice("gpt-global"), choice("gpt-current")];
+            prefs
+                .project_hidden_models
+                .insert("/work".into(), vec![choice("gpt-project")]);
+            cx.set_global(prefs);
+            let list = cx.new(|cx| {
+                ModelList::new_for(
+                    Kind::Codex,
+                    Some("gpt-current".into()),
+                    "/work",
+                    Default::default(),
+                    cx,
+                )
+            });
+            list.update(cx, |list, _| {
+                list.catalogs = vec![(
+                    Kind::Codex,
+                    ["gpt-global", "gpt-project", "gpt-shown", "gpt-current"]
+                        .map(model)
+                        .to_vec(),
+                )];
+            });
+            let ids = |list: &Entity<ModelList>, cx: &gpui::App| {
+                list.read(cx)
+                    .entries(cx)
+                    .into_iter()
+                    .map(|e| (e.id, e.hidden))
+                    .collect::<Vec<_>>()
+            };
+            // The session's own model stays even though it is hidden.
+            assert_eq!(
+                ids(&list, cx),
+                [
+                    (None, false),
+                    (Some("gpt-shown".into()), false),
+                    (Some("gpt-current".into()), true),
+                ]
+            );
+            // A search reveals hidden matches after the visible ones.
+            let search = list.read(cx).search.clone();
+            search.update(cx, |input, cx| input.set_text("gpt".into(), cx));
+            assert_eq!(
+                ids(&list, cx),
+                [
+                    (Some("gpt-shown".into()), false),
+                    (Some("gpt-current".into()), true),
+                    (Some("gpt-global".into()), true),
+                    (Some("gpt-project".into()), true),
+                ]
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn hidden_claude_alias_matches_resolved_catalog_entry(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let mut prefs = crate::settings::Preferences::default();
+            prefs.hidden_models = vec![crate::settings::ModelChoice {
+                provider: "claude".into(),
+                model: Some("claude-fable-5-2".into()),
+            }];
+            cx.set_global(prefs);
+            let list = cx.new(|cx| {
+                let mut list = ModelList::new_for(
+                    Kind::Claude,
+                    Some("sonnet".into()),
+                    "/work",
+                    Default::default(),
+                    cx,
+                );
+                list.catalogs = vec![(
+                    Kind::Claude,
+                    vec![
+                        Model {
+                            id: "fable".into(),
+                            name: "Fable 5.2".into(),
+                            alias_target: Some("claude-fable-5-2".into()),
+                            efforts: Vec::new(),
+                            default_effort: None,
+                            fast: false,
+                            thinking: false,
+                            default: false,
+                            tiers: Vec::new(),
+                            controls: Vec::new(),
+                        },
+                        Model {
+                            id: "sonnet".into(),
+                            name: "Sonnet 5.5".into(),
+                            alias_target: Some("claude-sonnet-5-5".into()),
+                            efforts: Vec::new(),
+                            default_effort: None,
+                            fast: false,
+                            thinking: false,
+                            default: true,
+                            tiers: Vec::new(),
+                            controls: Vec::new(),
+                        },
+                    ],
+                )];
+                list
+            });
+            let visible: Vec<_> = list
+                .read(cx)
+                .entries(cx)
+                .into_iter()
+                .map(|e| (e.id, e.hidden))
+                .collect();
+            assert_eq!(visible, [(None, false), (Some("sonnet".into()), false)]);
+            let search = list.read(cx).search.clone();
+            search.update(cx, |input, cx| input.set_text("fable".into(), cx));
+            let found: Vec<_> = list
+                .read(cx)
+                .entries(cx)
+                .into_iter()
+                .map(|e| (e.id, e.hidden))
+                .collect();
+            assert_eq!(found, [(Some("fable".into()), true)]);
+        });
+    }
 }
 
 fn search_field<T: 'static>(
@@ -641,6 +799,8 @@ struct ModelEntry {
     id: Option<String>,
     name: SharedString,
     enabled: bool,
+    /// Hidden in Settings; listed only while a search names it.
+    hidden: bool,
 }
 
 struct RowState {
@@ -721,6 +881,7 @@ pub(crate) fn remember_missing_providers(missing: Vec<Kind>, cx: &mut gpui::App)
 /// between turns.
 pub(crate) struct ModelList {
     provider: Kind,
+    project: String,
     remote_project: Option<String>,
     remote_providers: Option<Vec<Kind>>,
     current: Option<String>,
@@ -767,6 +928,7 @@ impl ModelList {
         });
         let mut list = Self {
             provider,
+            project: project.to_owned(),
             remote_project: monocode_core::util::paths::parse_remote_path(project)
                 .map(|_| project.to_owned()),
             remote_providers: None,
@@ -796,15 +958,29 @@ impl ModelList {
             list.missing = missing.clone();
             list.probed = true;
         }
+        let mut should_discover = true;
+        let mut silent_refresh = false;
+        if let Some(project) = list.remote_project.clone()
+            && let Some((catalog, stale)) = catalog::cached_full_remote_catalog(&project)
+        {
+            let has_errors = !catalog.errors.is_empty();
+            list.apply_remote_catalog(catalog);
+            should_discover = false;
+            silent_refresh = stale || has_errors;
+        }
         list.highlighted = list.current_index(cx);
         list.probe_installed(cx);
-        list.discover(
-            match list.tab {
-                ModelTab::Harness(kind) => kind,
-                ModelTab::Favorites => provider,
-            },
-            cx,
-        );
+        if should_discover {
+            list.discover(
+                match list.tab {
+                    ModelTab::Harness(kind) => kind,
+                    ModelTab::Favorites => provider,
+                },
+                cx,
+            );
+        } else if silent_refresh {
+            list.refresh_remote_catalog_silent(cx);
+        }
         list
     }
     pub(crate) fn hide_providers(mut self, hidden: Vec<String>) -> Self {
@@ -930,6 +1106,68 @@ impl ModelList {
         })
         .detach();
     }
+    fn apply_remote_catalog(&mut self, catalog: catalog::RemoteCatalog) {
+        self.missing = Kind::ALL
+            .into_iter()
+            .filter(|kind| !catalog.providers.contains(kind))
+            .collect();
+        self.remote_providers = Some(catalog.providers);
+        self.catalogs = catalog.models.into_iter().collect();
+        self.errors = catalog.errors.into_iter().collect();
+        if let ModelTab::Harness(selected) = self.tab
+            && self.missing.contains(&selected)
+            && selected != self.provider
+        {
+            self.tab = ModelTab::Harness(self.provider);
+        }
+    }
+    fn refresh_remote_catalog_silent(&mut self, cx: &mut Context<Self>) {
+        let Some(outside) = crate::outside::get(cx) else {
+            return;
+        };
+        let Some(project) = self.remote_project.clone() else {
+            return;
+        };
+        let work = cx
+            .background_executor()
+            .spawn(async move { outside.remote_catalog(&project) });
+        cx.spawn(async move |this, cx| {
+            if let Ok(catalog) = work.await {
+                let _ = this.update(cx, |this, cx| {
+                    let query_empty = this.query(cx).is_empty();
+                    let prev_selected = (!query_empty)
+                        .then(|| {
+                            this.entries(cx)
+                                .get(this.highlighted)
+                                .map(|entry| (entry.kind, entry.id.clone()))
+                        })
+                        .flatten();
+                    this.apply_remote_catalog(catalog);
+                    if query_empty {
+                        this.highlighted = this.current_index(cx);
+                    } else {
+                        let entries = this.entries(cx);
+                        this.highlighted = prev_selected
+                            .and_then(|(kind, id)| {
+                                entries.iter().position(|entry| {
+                                    entry.kind == kind
+                                        && this.same_choice(
+                                            kind,
+                                            entry.id.as_deref(),
+                                            id.as_deref(),
+                                        )
+                                })
+                            })
+                            .unwrap_or_else(|| {
+                                this.highlighted.min(entries.len().saturating_sub(1))
+                            });
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
     fn discover(&mut self, kind: Kind, cx: &mut Context<Self>) {
         let Some(outside) = crate::outside::get(cx) else {
             return;
@@ -947,21 +1185,7 @@ impl ModelList {
                 let _ = this.update(cx, |this, cx| {
                     this.loading.clear();
                     match result {
-                        Ok(catalog) => {
-                            this.missing = Kind::ALL
-                                .into_iter()
-                                .filter(|kind| !catalog.providers.contains(kind))
-                                .collect();
-                            this.remote_providers = Some(catalog.providers);
-                            this.catalogs = catalog.models.into_iter().collect();
-                            this.errors = catalog.errors.into_iter().collect();
-                            if let ModelTab::Harness(selected) = this.tab
-                                && this.missing.contains(&selected)
-                                && selected != this.provider
-                            {
-                                this.tab = ModelTab::Harness(this.provider);
-                            }
-                        }
+                        Ok(catalog) => this.apply_remote_catalog(catalog),
                         Err(error) => {
                             this.errors = Kind::ALL
                                 .into_iter()
@@ -1059,9 +1283,10 @@ impl ModelList {
                     id,
                     name,
                     enabled: self.enabled(kind),
+                    hidden: false,
                 });
             }
-            return entries;
+            return self.without_hidden(entries, &query, cx);
         };
         let enabled = self.enabled(kind);
         let mut entries = vec![ModelEntry {
@@ -1069,6 +1294,7 @@ impl ModelList {
             id: None,
             name: "Default".into(),
             enabled,
+            hidden: false,
         }];
         for choice in crate::settings::Preferences::recents_in(cx) {
             if choice.provider == kind.id() && choice.model.is_some() {
@@ -1082,6 +1308,7 @@ impl ModelList {
                         name: self.saved_model_name(kind, id.as_deref()),
                         id,
                         enabled,
+                        hidden: false,
                     });
                 }
             }
@@ -1100,6 +1327,7 @@ impl ModelList {
                     id: Some(model.id.clone()),
                     name: model_display_name(kind, &model.id, &model.name),
                     enabled,
+                    hidden: false,
                 })
                 .collect();
             entries.extend(additional);
@@ -1117,6 +1345,7 @@ impl ModelList {
                     id: Some(id.into()),
                     name: model_name(kind, Some(id)),
                     enabled,
+                    hidden: false,
                 })
                 .collect();
             entries.extend(additional);
@@ -1135,11 +1364,12 @@ impl ModelList {
                     name: self.saved_model_name(kind, id.as_deref()),
                     id,
                     enabled,
+                    hidden: false,
                 });
             }
         }
         let query = self.query(cx);
-        entries
+        let entries = entries
             .into_iter()
             .filter(|e| {
                 query.is_empty()
@@ -1147,7 +1377,42 @@ impl ModelList {
                         .to_lowercase()
                         .contains(&query)
             })
-            .collect()
+            .collect();
+        self.without_hidden(entries, &query, cx)
+    }
+    /// Leave hidden models out, except the session's own and, while
+    /// searching, the matches, which follow the visible ones.
+    fn without_hidden(
+        &self,
+        entries: Vec<ModelEntry>,
+        query: &str,
+        cx: &gpui::App,
+    ) -> Vec<ModelEntry> {
+        let hidden = crate::settings::Preferences::hidden_models_for_cwd_in(&self.project, cx);
+        if hidden.is_empty() {
+            return entries;
+        }
+        let (mut visible, mut found) = (Vec::new(), Vec::new());
+        for mut entry in entries {
+            entry.hidden = entry.id.as_deref().is_some_and(|id| {
+                hidden.iter().any(|choice| {
+                    choice.provider == entry.kind.id()
+                        && choice
+                            .model
+                            .as_deref()
+                            .is_some_and(|h| self.same_choice(entry.kind, Some(h), Some(id)))
+                })
+            });
+            let current = entry.kind == self.provider
+                && self.same_choice(entry.kind, entry.id.as_deref(), self.current.as_deref());
+            if !entry.hidden || current {
+                visible.push(entry);
+            } else if !query.is_empty() {
+                found.push(entry);
+            }
+        }
+        visible.extend(found);
+        visible
     }
     fn enabled(&self, kind: Kind) -> bool {
         (kind == self.provider || self.switch_allowed)
@@ -1201,6 +1466,7 @@ impl ModelList {
         if let ModelTab::Harness(kind) = tab
             && !self.catalogs.iter().any(|(k, _)| *k == kind)
             && !self.errors.iter().any(|(k, _)| *k == kind)
+            && !self.missing.contains(&kind)
         {
             self.discover(kind, cx);
         }
@@ -1342,7 +1608,11 @@ impl Render for ModelList {
                     .flex()
                     .items_center()
                     .text_size(px(13.))
-                    .text_color(content(if entry.enabled { 1. } else { 0.3 }))
+                    .text_color(content(match (entry.enabled, entry.hidden) {
+                        (false, _) => 0.3,
+                        (true, true) => 0.5,
+                        (true, false) => 1.,
+                    }))
                     .when(highlighted, |d| d.bg(content(0.1)))
                     .when(!highlighted && entry.enabled, |d| {
                         d.hover(|s| s.bg(content(0.05)))
@@ -1381,6 +1651,16 @@ impl Render for ModelList {
                                     .truncate()
                                     .child(entry.name.clone()),
                             )
+                            .when(entry.hidden, |d| {
+                                d.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .px_1()
+                                        .text_size(px(11.))
+                                        .text_color(content(0.4))
+                                        .child("Hidden"),
+                                )
+                            })
                             .on_click(cx.listener(move |this, _, _, cx| this.pick(ix, cx))),
                     )
                     .child(
@@ -1598,6 +1878,7 @@ impl ModelList {
                             .text_size(px(13.))
                             .text_color(content(1.))
                             .when(!entry.enabled, |d| d.opacity(0.35))
+                            .when(entry.enabled && entry.hidden, |d| d.opacity(0.5))
                             .when(entry.enabled, |d| d.cursor_pointer())
                             .when(favorites, |d| d.child(provider_icon(entry.kind.id(), 14.)))
                             .child(div().min_w_0().truncate().child(entry.name.clone()))

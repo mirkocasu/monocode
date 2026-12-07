@@ -1,5 +1,7 @@
 //! Session storage. Desktop launches use Monocode's existing schema directly.
 mod app_access;
+mod composer_draft;
+pub use composer_draft::{sent_from as composer_sent_from, ComposerText, ComposerWrite};
 mod contributions;
 mod desktop_contract;
 mod managed_sessions;
@@ -10,7 +12,10 @@ mod read_cache;
 pub use read_cache::ReadCache;
 mod remote;
 mod remote_legacy;
-pub use remote::{Registered, RemoteProject, RemoteSession, RemoteUpload, HOST_OWNED};
+pub use app_access::{AppConversation, REMOTE_READ_TIMEOUT};
+pub use remote::{
+    Registered, RemoteLaunch, RemoteProject, RemoteSession, RemoteUpload, HOST_OWNED,
+};
 pub(crate) use shared::handle as desktop_session_handle;
 mod session_edits;
 mod session_metadata;
@@ -20,6 +25,8 @@ mod session_preview;
 pub use session_preview::SessionPreviewData;
 mod edit;
 mod follow_ups;
+mod in_flight;
+pub use in_flight::{InFlight, Interrupted, TURN_INTERRUPTED};
 pub mod keys;
 mod shared;
 mod side_threads;
@@ -112,6 +119,7 @@ pub struct Store {
     contribution_cache_id: u64,
     path: std::path::PathBuf,
     shared: shared::Shared,
+    composer_draft_signal: composer_draft::Signal,
 }
 impl Store {
     pub fn database_path(&self) -> &Path {
@@ -188,7 +196,19 @@ impl Store {
                 ("context_used", serde_json::json!(usage.used)),
                 ("context_window", serde_json::json!(usage.window)),
             ],
-        )
+        )?;
+        // The desktop schema has no column for the cache lifetime; keep it
+        // in native metadata so a reopened chat keeps its countdown.
+        if !self.is_remote_id(id)? {
+            if let Some(ttl) = usage.cache_ttl_ms {
+                let key = keys::cache_ttl(id);
+                let value = ttl.to_string();
+                if self.setting(&key)?.as_deref() != Some(value.as_str()) {
+                    self.save_setting(&key, &value)?;
+                }
+            }
+        }
+        Ok(())
     }
     pub fn notes(&self) -> Result<Vec<crate::response::Note>, String> {
         Ok(self
@@ -251,6 +271,44 @@ impl Store {
     }
     pub fn save_ui_state(&self, state: &str) -> Result<(), String> {
         self.save_setting("workspace", state)
+    }
+    /// What was left unsent in a thread's composer, restored when it reopens.
+    pub fn composer_draft(
+        &self,
+        session: i64,
+    ) -> Result<Option<crate::follow_up::Message>, String> {
+        self.setting(&keys::composer_draft(session))?
+            .filter(|raw| !raw.is_empty())
+            .map(|raw| serde_json::from_str(&raw).map_err(|e| e.to_string()))
+            .transpose()
+    }
+    /// `None` clears it once the composer is empty again. Returns the draft's
+    /// new revision, which a paired phone writes against (0 once cleared).
+    pub fn save_composer_draft(
+        &self,
+        session: i64,
+        draft: Option<&crate::follow_up::Message>,
+    ) -> Result<u64, String> {
+        let rev = match draft {
+            Some(_) => composer_draft::next_rev(self.composer_text(session)?.rev),
+            None => 0,
+        };
+        let value = draft
+            .map(|draft| composer_draft::row(draft, rev))
+            .transpose()?
+            .unwrap_or_default();
+        self.save_setting(&keys::composer_draft(session), &value)?;
+        self.composer_draft_signal.notify(session);
+        Ok(rev)
+    }
+    /// Sessions with unsent composer text, for the sidebar's Draft mark.
+    pub fn composer_draft_sessions(&self) -> Result<std::collections::HashSet<i64>, String> {
+        Ok(self
+            .settings_with_prefix(keys::COMPOSER_DRAFT)?
+            .into_iter()
+            .filter(|(_, raw)| !raw.is_empty())
+            .map(|(id, _)| id)
+            .collect())
     }
     /// Each session another one started through the app CLI, and its caller.
     pub fn started_links(&self) -> Result<std::collections::HashMap<i64, i64>, String> {

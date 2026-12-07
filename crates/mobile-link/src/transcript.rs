@@ -366,6 +366,7 @@ pub struct Transcript {
     busy: bool,
     /// What the agent waits on the user to answer, as the desktop sent it.
     question: Value,
+    approvals: Value,
     usage_limit: Value,
     question_generation: u64,
     older: bool,
@@ -387,6 +388,7 @@ impl Transcript {
             pending: Value::Null,
             busy: false,
             question: Value::Null,
+            approvals: json!([]),
             usage_limit: Value::Null,
             question_generation: 0,
             older: false,
@@ -419,6 +421,10 @@ impl Transcript {
                     .unwrap_or_else(|| from_messages(&command["messages"]));
                 self.busy = command["busy"].as_bool().unwrap_or(false);
                 self.set_question(&command["question"]);
+                self.approvals = command
+                    .get("approvals")
+                    .cloned()
+                    .unwrap_or_else(|| json!([]));
                 self.usage_limit = command["usageLimit"].clone();
                 // A read says whether turns precede its window, as a watch does.
                 self.older = command["older"].as_bool().unwrap_or(false);
@@ -535,6 +541,9 @@ impl Transcript {
                 }
                 if let Some(older) = frame["older"].as_bool() {
                     self.older = older;
+                }
+                if let Some(approvals) = frame.get("approvals") {
+                    self.approvals = approvals.clone();
                 }
                 // Sent when it changes; null once answered.
                 if let Some(limit) = frame.get("usageLimit") {
@@ -700,7 +709,7 @@ impl Transcript {
             "order": if order == self.order { None } else { Some(&order) },
             "status": { "busy":self.busy, "error":self.error, "hasTurns":!turns.is_empty(), "ready":self.ready, "lastUserId":self.last_user_id(),
                 "userCount":self.user_count(), "pendingId":self.pending["turn"]["id"], "notice":latest_error,
-                "question":self.question, "questionGeneration":self.question_generation, "usageLimit":self.usage_limit },
+                "question":self.question, "questionGeneration":self.question_generation, "approvals":self.approvals, "usageLimit":self.usage_limit },
             "older": self.history_older.unwrap_or(self.older),
             "firstTurnId": self.history.first().or(self.turns.first()).map(|t| string(t,"id")),
             "watchFrom": self.turns.first().map(|t| string(t,"id")),
@@ -1046,7 +1055,7 @@ fn project(
     // A reply that was only a reaction has nothing of its own to copy or time.
     if turn["footer"] == true && !reacted_only {
         let mut row = Row::text(format!("{turn_id}:footer"), "footer", "");
-        row.action = json!({"type":"footer","copyText":turn["copyText"],"metrics":turn["metrics"],"durationMs":turn["durationMs"],"completedAt":turn["completedAt"]});
+        row.action = json!({"type":"footer","turnId":turn_id,"handoffFrom":turn["handoffFrom"],"copyText":turn["copyText"],"metrics":turn["metrics"],"durationMs":turn["durationMs"],"completedAt":turn["completedAt"]});
         rows.push(Arc::new(row));
     }
     markdown.retain(|id, _| used_markdown.contains(id));
@@ -1138,6 +1147,17 @@ mod reaction_tests {
         assert!(fold_reactions(&mut items));
         assert_eq!(items.len(), 1);
         assert_eq!(items[0]["reaction"], "👍");
+    }
+
+    #[test]
+    fn reply_footer_carries_the_selected_turn_and_provider_for_handoff() {
+        let turn = json!({"id":"t42","items":[
+            {"type":"text","id":"a","text":"Done."}
+        ], "footer":true,"handoffFrom":"codex","copyText":"Done."});
+        let rows = project(&turn, &mut HashMap::new(), &HashMap::new(), false);
+        let footer = rows.iter().find(|row| row.kind == "footer").unwrap();
+        assert_eq!(footer.action["turnId"], "t42");
+        assert_eq!(footer.action["handoffFrom"], "codex");
     }
 
     #[test]
@@ -1562,5 +1582,33 @@ mod tests {
             .update(json!({"type":"selection","id":"1/h/p:0"}))
             .unwrap();
         assert_eq!(detail["text"], "hidden **detail**");
+    }
+    #[test]
+    fn approvals_survive_streaming_and_batched_replacements_preserve_the_new_instance() {
+        let mut t = Transcript::new(vec![], false);
+        let first = json!([{"token":"old","requestId":7}]);
+        let second = json!([{"token":"new","requestId":7}]);
+        let read = t
+            .update(json!({"type":"replace","turns":[],"approvals":first}))
+            .unwrap();
+        assert_eq!(read["status"]["approvals"], first);
+        let streaming = t
+            .update(json!({"type":"frames","frames":[{"busy":true}]}))
+            .unwrap();
+        assert_eq!(streaming["status"]["approvals"], first);
+        let replaced = t
+            .update(json!({"type":"frames","frames":[{"approvals":[]},{"approvals":second}]}))
+            .unwrap();
+        assert_eq!(replaced["status"]["approvals"], second);
+        let read = t.update(json!({"type":"replace","turns":[]})).unwrap();
+        assert_eq!(
+            read["status"]["approvals"],
+            json!([]),
+            "a replacement from an older desktop clears stale cards"
+        );
+        let cleared = t
+            .update(json!({"type":"frames","frames":[{"approvals":[]}]}))
+            .unwrap();
+        assert_eq!(cleared["status"]["approvals"], json!([]));
     }
 }

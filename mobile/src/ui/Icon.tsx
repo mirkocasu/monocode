@@ -6,6 +6,7 @@ import ArrowUp02Icon from "@hugeicons/core-free-icons/ArrowUp02Icon";
 import BotIcon from "@hugeicons/core-free-icons/BotIcon";
 import BubbleChatIcon from "@hugeicons/core-free-icons/BubbleChatIcon";
 import Cancel01Icon from "@hugeicons/core-free-icons/Cancel01Icon";
+import CircleDashedIcon from "@hugeicons/core-free-icons/CircleDashedIcon";
 import CircleIcon from "@hugeicons/core-free-icons/CircleIcon";
 import ChartBreakoutSquareIcon from "@hugeicons/core-free-icons/ChartBreakoutSquareIcon";
 import ComputerIcon from "@hugeicons/core-free-icons/ComputerIcon";
@@ -20,6 +21,7 @@ import FileScriptIcon from "@hugeicons/core-free-icons/FileScriptIcon";
 import FlashIcon from "@hugeicons/core-free-icons/FlashIcon";
 import Folder01Icon from "@hugeicons/core-free-icons/Folder01Icon";
 import GitBranchIcon from "@hugeicons/core-free-icons/GitBranchIcon";
+import GitPullRequestIcon from "@hugeicons/core-free-icons/GitPullRequestIcon";
 import Image01Icon from "@hugeicons/core-free-icons/Image01Icon";
 import InboxIcon from "@hugeicons/core-free-icons/InboxIcon";
 import InformationCircleIcon from "@hugeicons/core-free-icons/InformationCircleIcon";
@@ -36,6 +38,7 @@ import Notification01Icon from "@hugeicons/core-free-icons/Notification01Icon";
 import PencilEdit01Icon from "@hugeicons/core-free-icons/PencilEdit01Icon";
 import PencilEdit02Icon from "@hugeicons/core-free-icons/PencilEdit02Icon";
 import Robot01Icon from "@hugeicons/core-free-icons/Robot01Icon";
+import ReplaceIcon from "@hugeicons/core-free-icons/ReplaceIcon";
 import Refresh01Icon from "@hugeicons/core-free-icons/Refresh01Icon";
 import Search01Icon from "@hugeicons/core-free-icons/Search01Icon";
 import Settings01Icon from "@hugeicons/core-free-icons/Settings01Icon";
@@ -74,6 +77,7 @@ const icons = {
   chevronUpDown: UnfoldMoreIcon,
   chevronRight: ArrowRight01Icon,
   branch: GitBranchIcon,
+  pullRequest: GitPullRequestIcon,
   computer: ComputerIcon,
   computerOff: ComputerRemoveIcon,
   sparkle: SparklesIcon,
@@ -88,6 +92,7 @@ const icons = {
   wrench: Wrench01Icon,
   minus: MinusSignIcon,
   copy: Copy01Icon,
+  handoff: ReplaceIcon,
   trash: Delete02Icon,
   check: Tick02Icon,
   refresh: Refresh01Icon,
@@ -109,6 +114,7 @@ const icons = {
   people: UserGroupIcon,
   layers: Layers01Icon,
   circle: CircleIcon,
+  draft: CircleDashedIcon,
 };
 
 export type IconName = keyof typeof icons;

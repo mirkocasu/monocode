@@ -27,6 +27,100 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// A link the inbox can open on its own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LinkTarget {
+    GitHub(WorkItem),
+    /// A Linear issue such as `ENG-42` in the workspace whose URL slug is
+    /// `workspace`. Identifiers repeat across workspaces, so both are needed.
+    Linear {
+        workspace: String,
+        identifier: String,
+    },
+}
+
+/// What `url` points at when it is a GitHub issue or pull request page or a
+/// Linear issue page. Anything else is left to the browser.
+pub fn link_target(url: &str) -> Option<LinkTarget> {
+    let url = url.trim();
+    let lower = url.to_ascii_lowercase();
+    let rest = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))?;
+    if rest.starts_with("github.com/") {
+        return crate::session_groups::parse_github_work_item(url).map(LinkTarget::GitHub);
+    }
+    let path = rest.strip_prefix("linear.app/")?;
+    let mut parts = path.split(['/', '?', '#']);
+    let (workspace, kind, identifier) = (parts.next()?, parts.next()?, parts.next()?);
+    let (team, number) = identifier.split_once('-')?;
+    (kind == "issue"
+        && !workspace.is_empty()
+        && !team.is_empty()
+        && team.chars().all(|c| c.is_ascii_alphanumeric())
+        && !number.is_empty()
+        && number.chars().all(|c| c.is_ascii_digit()))
+    .then(|| LinkTarget::Linear {
+        workspace: workspace.into(),
+        identifier: identifier.to_ascii_uppercase(),
+    })
+}
+
+/// The Linear workspace an issue URL belongs to.
+fn linear_workspace(url: &str) -> Option<String> {
+    match link_target(url)? {
+        LinkTarget::Linear { workspace, .. } => Some(workspace),
+        LinkTarget::GitHub(_) => None,
+    }
+}
+
+/// Rejects a looked-up Linear issue whose URL is in another workspace than the
+/// link, so another workspace's `ENG-42` never opens the connected one's.
+pub fn check_linear_workspace(item: Item, workspace: &str) -> Result<Item, String> {
+    if linear_workspace(&item.url).is_some_and(|found| found.eq_ignore_ascii_case(workspace)) {
+        Ok(item)
+    } else {
+        Err(format!(
+            "{} is in a Linear workspace other than {workspace}",
+            item.identifier
+        ))
+    }
+}
+
+/// The listed item a link points at, whatever the provider.
+pub fn find_linked<'a>(items: &'a [Item], url: &str) -> Option<&'a Item> {
+    let normal = |url: &str| {
+        url.trim()
+            .split(['?', '#'])
+            .next()
+            .unwrap_or_default()
+            .trim_end_matches('/')
+            .to_ascii_lowercase()
+    };
+    match link_target(url) {
+        Some(LinkTarget::GitHub(work)) => items.iter().find(|item| {
+            item.provider == Provider::GitHub
+                && item.kind == work.kind
+                && item.number == work.number as i64
+                && item.repo.eq_ignore_ascii_case(&work.repo)
+        }),
+        Some(LinkTarget::Linear {
+            workspace,
+            identifier,
+        }) => items.iter().find(|item| {
+            item.provider == Provider::Linear
+                && item.identifier.eq_ignore_ascii_case(&identifier)
+                && linear_workspace(&item.url).is_some_and(|w| w.eq_ignore_ascii_case(&workspace))
+        }),
+        None => {
+            let wanted = normal(url);
+            items
+                .iter()
+                .find(|item| !item.url.is_empty() && normal(&item.url) == wanted)
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Label {
@@ -56,6 +150,7 @@ pub struct Item {
     pub updated_at: String,
     pub labels: Vec<Label>,
     pub assignees: Vec<Person>,
+    pub author: Person,
     pub draft: bool,
     pub repo: String,
     pub team_id: String,
@@ -319,10 +414,14 @@ pub struct StatusFilter {
     pub closed: bool,
     pub merged: bool,
 }
+/// The author filter's stand-in for the signed-in user, as in `gh --author @me`.
+pub const ME: &str = "@me";
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Filters {
     pub assigned_to_me: bool,
+    /// Author logins, or `ME`; empty shows everyone's items.
+    pub authors: Vec<String>,
     /// The other open projects, which [`ViewState::scope_to`] sets on every
     /// open: it is never stored.
     #[serde(skip)]
@@ -336,6 +435,7 @@ impl Default for Filters {
     fn default() -> Self {
         Self {
             assigned_to_me: false,
+            authors: vec![],
             hidden_projects: vec![],
             hidden_linear_projects: vec![],
             hidden_kinds: vec![],
@@ -352,6 +452,14 @@ impl Filters {
             "open"
         }
     }
+    /// A single author is fetched with `--author` so a busy repository's
+    /// fetch limit doesn't hide their older items; several are filtered here.
+    pub fn fetch_author(&self) -> Option<&str> {
+        match self.authors.as_slice() {
+            [author] => Some(author),
+            _ => None,
+        }
+    }
 }
 
 /// What the list shows: the filters of one provider, the teams and projects
@@ -359,6 +467,7 @@ impl Filters {
 /// done once.
 pub struct Matcher<'a> {
     state: &'a ViewState,
+    viewer: &'a str,
     since: i64,
     words: Vec<String>,
 }
@@ -368,6 +477,18 @@ impl Matcher<'_> {
         let filters = &state.filters;
         let source = state.source;
         if item.provider != source {
+            return false;
+        }
+        if source.has_authors()
+            && !filters.authors.is_empty()
+            && !filters.authors.iter().any(|author| {
+                if author == ME {
+                    self.viewer.is_empty() || item.author.login.eq_ignore_ascii_case(self.viewer)
+                } else {
+                    item.author.login.eq_ignore_ascii_case(author)
+                }
+            })
+        {
             return false;
         }
         let tracker = source.is_tracker();
@@ -419,12 +540,13 @@ impl Matcher<'_> {
             return true;
         }
         let text = format!(
-            "{} {} {} {} {} {}",
+            "{} {} {} {} {} {} {}",
             item.title,
             item.reference(),
             item.number,
             item.repo,
             item.team_name,
+            item.author.login,
             item.labels
                 .iter()
                 .map(|l| l.name.as_str())
@@ -564,7 +686,9 @@ impl Default for ViewState {
     }
 }
 impl ViewState {
-    pub fn matcher(&self, search: &str) -> Matcher<'_> {
+    /// `viewer` is the signed-in login; while it is unknown `ME` matches
+    /// everything rather than hiding the list.
+    pub fn matcher<'a>(&'a self, search: &str, viewer: &'a str) -> Matcher<'a> {
         let now = Local::now();
         let since = match self.filters.time.as_str() {
             "today" => Local
@@ -578,6 +702,7 @@ impl ViewState {
         };
         Matcher {
             state: self,
+            viewer,
             since,
             words: search.split_whitespace().map(str::to_lowercase).collect(),
         }
@@ -610,8 +735,9 @@ impl ViewState {
         let mut jira = self.hidden_jira_projects.clone();
         jira.sort();
         format!(
-            "{}:{}:{}:{}:{}:{}:{}",
+            "{}:{}:{}:{}:{}:{}:{}:{}",
             self.filters.assigned_to_me,
+            self.filters.fetch_author().unwrap_or_default(),
             self.filters.fetch_state(),
             paths.join("|"),
             hidden_projects.join("|"),
@@ -687,6 +813,8 @@ pub struct Snapshot {
     pub connections: BTreeMap<Provider, Status>,
     pub linear_teams: Vec<OptionRow>,
     pub jira_projects: Vec<OptionRow>,
+    /// The signed-in login per provider, where it is known.
+    pub viewers: BTreeMap<Provider, String>,
 }
 /// The order every list of items shows: newest first, equal times by title.
 pub fn sort_newest_first(items: &mut [Item]) {
@@ -816,6 +944,11 @@ impl Service {
             if !connected {
                 continue;
             }
+            if provider == Provider::GitHub {
+                if let Some(login) = github::viewer(&self.cwd) {
+                    snapshot.viewers.insert(provider, login);
+                }
+            }
             match adapter.list(&request) {
                 Ok(listing) => {
                     snapshot.items.extend(listing.items);
@@ -855,6 +988,45 @@ impl Service {
     }
     pub fn checks(&self, item: &Item) -> Result<Checks, String> {
         self.adapter(item.provider).checks(item)
+    }
+    /// The item a link names when the list does not hold it.
+    pub fn linked_item(&self, target: &LinkTarget, projects: &[PathBuf]) -> Result<Item, String> {
+        match target {
+            LinkTarget::GitHub(work) => self.linked_github_item(work, projects),
+            LinkTarget::Linear {
+                workspace,
+                identifier,
+            } => check_linear_workspace(
+                linear::linear_issue_lookup(&self.data_dir, identifier)?,
+                workspace,
+            ),
+        }
+    }
+    /// One GitHub issue or pull request named by a link, which the inbox list
+    /// may not hold. It is tied to the first project checked out from that
+    /// repository so later `gh` calls run in a matching working directory.
+    pub fn linked_github_item(
+        &self,
+        work: &WorkItem,
+        projects: &[PathBuf],
+    ) -> Result<Item, String> {
+        let project = projects.iter().find(|project| {
+            github::git_github_repositories_for(project).is_ok_and(|repos| {
+                repos
+                    .iter()
+                    .any(|repo| repo.eq_ignore_ascii_case(&work.repo))
+            })
+        });
+        let root = project.map_or(self.cwd.as_path(), PathBuf::as_path);
+        let mut item = github::git_github_work_item_for(
+            root,
+            &work.repo,
+            &work.kind,
+            i64::try_from(work.number).map_err(|e| e.to_string())?,
+        )?;
+        item.provider = Provider::GitHub;
+        item.project_path = project.map_or_else(String::new, |p| p.to_string_lossy().into_owned());
+        Ok(item)
     }
     pub fn action(&self, item: &Item, action: &str) -> Result<Item, String> {
         self.adapter(item.provider).action(item, action)
@@ -1168,7 +1340,7 @@ mod notification_tests {
         let shown = item(3, LINEAR);
         state.hidden_linear_teams = vec!["t1".into()];
         state.filters.hidden_linear_projects = vec!["p1".into()];
-        let matcher = state.matcher("");
+        let matcher = state.matcher("", "");
         assert!(!matcher.matches(&hidden_team));
         assert!(!matcher.matches(&hidden_project));
         assert!(matcher.matches(&shown));
@@ -1178,12 +1350,12 @@ mod notification_tests {
         state.hidden_jira_projects = vec!["10001".into()];
         let mut hidden = item(5, Provider::Jira);
         hidden.team_id = "10001".into();
-        assert!(!state.matcher("").matches(&hidden));
+        assert!(!state.matcher("", "").matches(&hidden));
         let mut other = item(6, Provider::Jira);
         other.team_id = "10002".into();
         other.title = "Fix the Login page".into();
-        assert!(state.matcher("login FIX").matches(&other));
-        assert!(!state.matcher("logout").matches(&other));
+        assert!(state.matcher("login FIX", "").matches(&other));
+        assert!(!state.matcher("logout", "").matches(&other));
     }
 
     #[test]
@@ -1345,5 +1517,223 @@ mod notification_tests {
         assert!(!saved.contains("fetchLimit") && !saved.contains("fetch_limit"));
         let restored: ViewState = serde_json::from_str(&saved).unwrap();
         assert_eq!(restored.fetch_limit, DEFAULT_FETCH_LIMIT);
+    }
+}
+
+#[cfg(test)]
+mod link_tests {
+    use super::*;
+
+    #[test]
+    fn links_to_github_and_linear_issues_are_recognised() {
+        assert!(matches!(
+            link_target("https://github.com/acme/app/pull/12/files"),
+            Some(LinkTarget::GitHub(work)) if work.number == 12 && work.kind == "pr"
+        ));
+        assert_eq!(
+            link_target("https://linear.app/acme/issue/eng-42/fix-the-thing"),
+            Some(LinkTarget::Linear {
+                workspace: "acme".into(),
+                identifier: "ENG-42".into()
+            })
+        );
+        assert_eq!(
+            link_target("HTTPS://linear.app/acme/issue/ENG-7?x=1#c"),
+            Some(LinkTarget::Linear {
+                workspace: "acme".into(),
+                identifier: "ENG-7".into()
+            })
+        );
+        for other in [
+            "https://linear.app/acme/project/roadmap",
+            "https://linear.app/acme/issue/not-a-number",
+            "https://linear.app/acme/issue/ENG",
+            "https://example.com/?u=https://linear.app/acme/issue/ENG-1",
+            "https://github.com/acme/app",
+            "ENG-42",
+        ] {
+            assert_eq!(link_target(other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn a_link_finds_its_listed_item_for_every_provider() {
+        let item =
+            |provider: Provider, kind: &str, repo: &str, identifier: &str, number, url: &str| {
+                Item {
+                    provider,
+                    kind: kind.into(),
+                    repo: repo.into(),
+                    identifier: identifier.into(),
+                    number,
+                    url: url.into(),
+                    ..Default::default()
+                }
+            };
+        let items = vec![
+            item(
+                Provider::GitHub,
+                "pr",
+                "acme/app",
+                "",
+                12,
+                "https://github.com/acme/app/pull/12",
+            ),
+            item(
+                Provider::Linear,
+                "linear",
+                "ENG",
+                "ENG-42",
+                42,
+                "https://linear.app/acme/issue/ENG-42/x",
+            ),
+            item(
+                Provider::Jira,
+                "issue",
+                "",
+                "KEY-5",
+                5,
+                "https://acme.atlassian.net/browse/KEY-5",
+            ),
+        ];
+        let found = |url| find_linked(&items, url).map(|item| item.provider);
+        assert_eq!(
+            found("https://github.com/Acme/App/pull/12/files"),
+            Some(Provider::GitHub)
+        );
+        assert_eq!(found("https://github.com/acme/app/issues/12"), None);
+        assert_eq!(
+            found("https://linear.app/acme/issue/eng-42"),
+            Some(Provider::Linear)
+        );
+        assert_eq!(
+            found("https://acme.atlassian.net/browse/KEY-5/"),
+            Some(Provider::Jira)
+        );
+        assert_eq!(found("https://acme.atlassian.net/browse/KEY-6"), None);
+    }
+
+    #[test]
+    fn a_link_to_another_linear_workspace_does_not_match_the_same_identifier() {
+        let issue = Item {
+            provider: Provider::Linear,
+            identifier: "ENG-42".into(),
+            url: "https://linear.app/acme/issue/ENG-42/fix".into(),
+            ..Default::default()
+        };
+        let items = [issue.clone()];
+        assert!(find_linked(&items, "https://linear.app/acme/issue/ENG-42").is_some());
+        assert!(find_linked(&items, "https://linear.app/other/issue/ENG-42").is_none());
+        assert_eq!(
+            check_linear_workspace(issue.clone(), "ACME"),
+            Ok(issue.clone())
+        );
+        assert!(check_linear_workspace(issue.clone(), "other").is_err());
+        let unknown = Item {
+            url: String::new(),
+            ..issue
+        };
+        assert!(check_linear_workspace(unknown, "acme").is_err());
+    }
+}
+
+#[cfg(test)]
+mod author_tests {
+    use super::*;
+
+    fn by(login: &str, provider: Provider) -> Item {
+        Item {
+            provider,
+            kind: "pr".into(),
+            repo: "acme/app".into(),
+            author: Person {
+                login: login.into(),
+                ..Person::default()
+            },
+            ..Item::default()
+        }
+    }
+    fn state_with(source: Provider, authors: &[&str]) -> ViewState {
+        ViewState {
+            source,
+            filters: Filters {
+                authors: authors.iter().map(|a| a.to_string()).collect(),
+                ..Filters::default()
+            },
+            ..ViewState::default()
+        }
+    }
+
+    #[test]
+    fn author_filter_keeps_the_chosen_authors() {
+        let item = by("Octocat", Provider::GitHub);
+        assert!(state_with(Provider::GitHub, &[])
+            .matcher("", "me")
+            .matches(&item));
+        assert!(state_with(Provider::GitHub, &["octocat"])
+            .matcher("", "me")
+            .matches(&item));
+        assert!(state_with(Provider::GitHub, &["hubot", "octocat"])
+            .matcher("", "me")
+            .matches(&item));
+        assert!(!state_with(Provider::GitHub, &["hubot"])
+            .matcher("", "me")
+            .matches(&item));
+    }
+
+    #[test]
+    fn me_matches_the_viewer_and_everything_while_it_is_unknown() {
+        let item = by("octocat", Provider::GitHub);
+        assert!(state_with(Provider::GitHub, &[ME])
+            .matcher("", "OctoCat")
+            .matches(&item));
+        assert!(!state_with(Provider::GitHub, &[ME])
+            .matcher("", "hubot")
+            .matches(&item));
+        assert!(state_with(Provider::GitHub, &[ME])
+            .matcher("", "")
+            .matches(&item));
+        assert!(state_with(Provider::GitHub, &[ME, "octocat"])
+            .matcher("", "hubot")
+            .matches(&item));
+    }
+
+    #[test]
+    fn author_filter_combines_with_other_filters_and_search() {
+        let mut state = state_with(Provider::GitHub, &["octocat"]);
+        state.filters.hidden_kinds = vec!["pr".into()];
+        assert!(!state
+            .matcher("", "")
+            .matches(&by("octocat", Provider::GitHub)));
+        assert!(state_with(Provider::GitHub, &[])
+            .matcher("octo", "")
+            .matches(&by("octocat", Provider::GitHub)));
+    }
+
+    #[test]
+    fn sources_without_authors_ignore_the_filter() {
+        assert!(state_with(Provider::GitLab, &["octocat"])
+            .matcher("", "")
+            .matches(&by("", Provider::GitLab)));
+        assert!(state_with(Provider::Linear, &[ME])
+            .matcher("", "octocat")
+            .matches(&by("", Provider::Linear)));
+    }
+
+    #[test]
+    fn only_a_single_author_changes_the_fetch() {
+        let scope = |authors: &[&str]| state_with(Provider::GitHub, authors).fetch_scope(&[]);
+        assert_eq!(
+            state_with(Provider::GitHub, &[ME]).filters.fetch_author(),
+            Some(ME)
+        );
+        assert_eq!(
+            state_with(Provider::GitHub, &[ME, "octocat"])
+                .filters
+                .fetch_author(),
+            None
+        );
+        assert_ne!(scope(&[ME]), scope(&[]));
+        assert_eq!(scope(&[ME, "octocat"]), scope(&[]));
     }
 }

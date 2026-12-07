@@ -260,17 +260,19 @@ impl SettingsView {
 
     pub(super) fn toggle(
         &self,
-        id: &'static str,
+        id: impl Into<SharedString>,
         label: impl Into<SharedString>,
         on: bool,
         disabled: bool,
         cx: &mut Context<Self>,
         change: impl Fn(&mut Self, bool, &mut Context<Self>) + 'static,
     ) -> Switch {
+        let id: SharedString = id.into();
+        let selector = id.clone();
         Switch(
             div()
                 .id(SharedString::from(format!("toggle-{id}")))
-                .debug_selector(move || format!("settings-toggle-{id}"))
+                .debug_selector(move || format!("settings-toggle-{selector}"))
                 .role(Role::Switch)
                 .aria_label(label.into())
                 .aria_toggled(if on {

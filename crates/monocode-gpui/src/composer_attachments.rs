@@ -46,6 +46,15 @@ impl Attachments {
         field: Field<V>,
         cx: &mut Context<V>,
     ) {
+        self.add_with(paths, field, |_, _| {}, cx);
+    }
+    pub(crate) fn add_with<V: 'static>(
+        &mut self,
+        paths: Vec<PathBuf>,
+        field: Field<V>,
+        on_change: fn(&mut V, &mut Context<V>),
+        cx: &mut Context<V>,
+    ) {
         for path in paths {
             if !self.paths.contains(&path) && !self.pending.contains(&path) {
                 self.pending.push(path);
@@ -65,7 +74,8 @@ impl Attachments {
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
-                field(this).finish(result, generation, field, cx)
+                field(this).finish(result, generation, field, on_change, cx);
+                on_change(this, cx);
             });
         })
         .detach();
@@ -80,6 +90,16 @@ impl Attachments {
         field: Field<V>,
         cx: &mut Context<V>,
     ) -> bool {
+        self.paste_with(clipboard, dir, field, |_, _| {}, cx)
+    }
+    pub(crate) fn paste_with<V: 'static>(
+        &mut self,
+        clipboard: ClipboardItem,
+        dir: impl FnOnce() -> Result<PathBuf, String> + Send + 'static,
+        field: Field<V>,
+        on_change: fn(&mut V, &mut Context<V>),
+        cx: &mut Context<V>,
+    ) -> bool {
         let mut paths = Vec::new();
         let mut images = Vec::new();
         for entry in clipboard.entries() {
@@ -90,14 +110,14 @@ impl Attachments {
             }
         }
         if !paths.is_empty() {
-            self.add(paths, field, cx);
+            self.add_with(paths, field, on_change, cx);
             return true;
         }
         if images.is_empty() {
             return false;
         }
         if !self.reading {
-            self.write_images(images, dir, field, cx);
+            self.write_images(images, dir, field, on_change, cx);
         }
         true
     }
@@ -106,6 +126,7 @@ impl Attachments {
         images: Vec<Image>,
         dir: impl FnOnce() -> Result<PathBuf, String> + Send + 'static,
         field: Field<V>,
+        on_change: fn(&mut V, &mut Context<V>),
         cx: &mut Context<V>,
     ) {
         self.reading = true;
@@ -148,7 +169,8 @@ impl Attachments {
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
-                field(this).finish(result, generation, field, cx)
+                field(this).finish(result, generation, field, on_change, cx);
+                on_change(this, cx);
             });
         })
         .detach();
@@ -159,6 +181,7 @@ impl Attachments {
         result: Result<Vec<PathBuf>, String>,
         generation: u64,
         field: Field<V>,
+        on_change: fn(&mut V, &mut Context<V>),
         cx: &mut Context<V>,
     ) {
         self.reading = false;
@@ -176,7 +199,7 @@ impl Attachments {
             Err(_) => {}
         }
         let pending = std::mem::take(&mut self.pending);
-        self.add(pending, field, cx);
+        self.add_with(pending, field, on_change, cx);
         cx.notify();
     }
     /// The thumbnail of each attached image. Removed chips release theirs.

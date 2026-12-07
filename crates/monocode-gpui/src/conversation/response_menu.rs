@@ -390,8 +390,18 @@ impl Conversation {
         let from = self.response_provider(turn, cx);
         let transcript = self.transcript.read(cx);
         let source = transcript.turn_info(turn);
+        let hidden = crate::settings::Preferences::hidden_models_for_cwd_in(&self.summary.cwd, cx);
         let mut options = Vec::new();
         for model in models {
+            if hidden.iter().any(|choice| {
+                choice.provider == provider.id()
+                    && choice
+                        .model
+                        .as_deref()
+                        .is_some_and(|id| model.matches(provider, id))
+            }) {
+                continue;
+            }
             if kind == TransferKind::SecondOpinion
                 && provider.id() == from
                 && source.is_some_and(|source| {

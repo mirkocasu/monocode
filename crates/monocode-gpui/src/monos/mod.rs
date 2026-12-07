@@ -169,6 +169,10 @@ impl MonoStatus {
         }
     }
 }
+/// How long a remote launch may go unconfirmed by its machine before it is
+/// abandoned and its Mono told.
+pub(crate) const LAUNCH_START_MINUTES: u64 = 5;
+
 pub(crate) struct Monos {
     #[cfg(all(target_os = "macos", not(test)))]
     status: Option<status::Status>,
@@ -831,8 +835,10 @@ impl Monos {
         self.roster.unsaved = true;
         let store = self.store.clone();
         self.roster.writes.push(cx, async move |this, cx| {
-            let Ok(Some((roster, queued))) = this.update(cx, |this, _| {
-                if !std::mem::take(&mut this.roster.unsaved) {
+            let Ok(Some((roster, queued, discarded))) = this.update(cx, |this, _| {
+                if !std::mem::take(&mut this.roster.unsaved)
+                    && this.roster.discarded_steers.is_empty()
+                {
                     return None;
                 }
                 #[cfg(test)]
@@ -851,19 +857,29 @@ impl Monos {
                         )
                     })
                     .collect::<Vec<_>>();
-                Some((this.roster.data.clone(), queued))
+                let discarded = std::mem::take(&mut this.roster.discarded_steers);
+                Some((this.roster.data.clone(), queued, discarded))
             }) else {
                 return;
             };
             let work = cx.background_executor().spawn(async move {
-                let db = locked(&store)?;
-                roster.save(&db)
+                let save = (|| -> Result<(), String> {
+                    let db = locked(&store)?;
+                    roster.save(&db)?;
+                    // Until the discard is durable, recovery still needs this hold.
+                    for (session, message) in &discarded {
+                        db.release_mono_steer(*session, message)?;
+                    }
+                    Ok(())
+                })();
+                save.map_err(|error| (error, discarded))
             });
             let result = work.await;
             let _ = this.update(cx, |this, cx| match result {
-                Err(error) => {
+                Err((error, discarded)) => {
                     // The write behind this one, if any, tries again.
                     this.roster.unsaved = true;
+                    this.roster.discarded_steers.extend(discarded);
                     this.error = Some(error);
                     cx.notify();
                 }
@@ -1115,14 +1131,30 @@ impl Monos {
     }
     /// Retry clears a queued message's error; discard drops it.
     fn queue_changed(&mut self, source: &str, id: &str, remove: bool, cx: &mut Context<Self>) {
+        let mut discarded = None;
         if let Some(mono) = self.roster.get_mut(source) {
             if remove {
+                let before = mono.outbox.len();
                 mono.outbox.retain(|m| m.id != id);
+                if mono.outbox.len() != before {
+                    discarded = mono.session_id.map(|session| (session, id.to_owned()));
+                }
                 self.roster.retried.remove(id);
             } else if let Some(message) = mono.outbox.iter_mut().find(|m| m.id == id) {
+                if let Some(session) = mono.session_id
+                    && let Err(error) =
+                        locked(&self.store).and_then(|db| db.release_mono_steer(session, id))
+                {
+                    self.error = Some(error);
+                    self.changed(cx);
+                    return;
+                }
                 message.error = None;
                 self.roster.retried.insert(id.into());
             }
+        }
+        if let Some(discarded) = discarded {
+            self.roster.discarded_steers.push(discarded);
         }
         self.save(cx);
         self.configure_chat(source, cx);

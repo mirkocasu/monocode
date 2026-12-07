@@ -154,11 +154,13 @@ pub mod control {
     /// The service tier value that selects no tier.
     pub const DEFAULT_TIER: &str = "default";
     /// Every key a provider is known to keep its effort under.
-    pub const EFFORT_KEYS: [&str; 5] = [
+    pub const EFFORT_KEYS: [&str; 7] = [
         "effort",
         "reasoning",
         "reasoningEffort",
         "reasoning_effort",
+        "thought_level",
+        "thinking_level",
         "variant",
     ];
     pub fn is_effort(key: &str) -> bool {
@@ -251,6 +253,7 @@ pub struct Settings {
     /// A submitted /operator grants this thread access independently of its next draft.
     pub operator_enabled: bool,
     pub orchestrator: bool,
+    pub orchestration_worker: Option<crate::orchestration::Worker>,
     pub new_worktree: bool,
     pub worktree_base: Option<String>,
     pub worktree_cwd: Option<String>,
@@ -293,6 +296,11 @@ pub struct TurnRequest {
     /// The app action that sent the prompt, which its row records.
     pub action: Option<String>,
     pub attachments: Vec<std::path::PathBuf>,
+    /// A relaunch may continue this turn if MonoCode stops while it runs.
+    pub resume_after_restart: bool,
+    /// This turn continues one a restart cut short. It must keep the saved
+    /// provider context rather than start a fresh session without it.
+    pub restart_continuation: bool,
 }
 
 impl TurnRequest {
@@ -394,6 +402,7 @@ pub struct ProviderSwitch {
     pub service_tier: Option<String>,
     pub thinking: Option<bool>,
     pub skip_outgoing_recap: bool,
+    pub usage_limit: Option<crate::usage::Limit>,
     pub account: crate::accounts::Profile,
     pub provider_id: Option<String>,
 }
@@ -449,6 +458,16 @@ pub struct TurnMetrics {
         skip_serializing_if = "Option::is_none"
     )]
     pub api_duration_ms: Option<u64>,
+    /// API list-price cost of this turn, from the provider's running total.
+    #[serde(default, alias = "costUsd", skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
+    /// Provider's running session total after this turn; `cost_usd` is its delta.
+    #[serde(
+        default,
+        alias = "totalCostUsd",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub total_cost_usd: Option<f64>,
 }
 impl TurnMetrics {
     pub fn reported(self) -> bool {
@@ -461,16 +480,25 @@ impl TurnMetrics {
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct Approval {
+    /// Provider-created identity, distinct from the provider's reusable request ID.
+    pub instance: u64,
     pub id: String,
     pub title: String,
     pub detail: String,
     pub can_remember: bool,
+    pub remember_scope: Option<String>,
+}
+pub fn next_approval_instance() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 #[derive(Clone, Debug)]
 pub enum Decision {
     Steer(crate::follow_up::Message),
     Allow,
     Session,
+    Always,
     Deny,
     Answer(Vec<Vec<String>>),
     KeepOpen,
@@ -510,6 +538,9 @@ pub struct Question {
     pub auto_resolve_at: Option<u64>,
 }
 pub struct Control {
+    /// Bind a displayed approval decision to the instance the user reviewed.
+    /// Protocol-owned actions and question responses do not bind an approval.
+    pub approval_instance: Option<u64>,
     pub id: String,
     pub decision: Decision,
 }

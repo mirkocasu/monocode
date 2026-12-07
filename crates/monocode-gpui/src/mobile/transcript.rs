@@ -2,11 +2,10 @@
 //! `TranscriptView` does, so the phone and the desktop follow one set of
 //! rules. Pure: rows and turn provenance in, the phone's `Turn` JSON out.
 //!
-//! Known gaps, because native rows do not carry them: approvals are not
-//! persisted, so only the live ones (`Source::pending`) get a "Waiting for
-//! approval on desktop" notice; there are no Mono habits, operator prompts or
-//! background-task labels; and assignment wrappers stay in user text, as the
-//! desktop shows them.
+//! Known gaps, because native rows do not carry them: saved rows do not
+//! retain pending approvals. Live snapshots supply approval notices and cards
+//! separately. There are no Mono habits, operator prompts or background-task
+//! labels; and assignment wrappers stay in user text, as the desktop shows them.
 use crate::activity::Kind;
 pub(crate) use crate::notifications::approvals::PendingInput as Pending;
 use crate::transcript::{self as desk, Presented, attachments, dates, phases, projection};
@@ -410,6 +409,20 @@ fn put(map: &mut Map<String, Value>, key: &str, value: Option<impl Into<Value>>)
 /// The user bubbles of a prompt block; `mono-system` prompts are the app's.
 fn user_items(rows: &[Row], run: Run, out: &mut Vec<Value>, by_row: &mut HashMap<usize, usize>) {
     for (at, end) in messages_in(rows, run.prompt, run.key) {
+        if rows[at].role == RowRole::Shell {
+            if let Some(shell) = monocode_core::shell_run::ShellRun::parse(&rows[at].text) {
+                by_row.insert(at, out.len());
+                let mut item = object(json!({
+                    "type": "user",
+                    "id": format!("r{at}"),
+                    "text": format!("$ {}", shell.command),
+                    "shell": true
+                }));
+                put(&mut item, "at", rows[at].sent_at);
+                out.push(Value::Object(item));
+            }
+            continue;
+        }
         if rows[at].role != RowRole::User {
             continue;
         }
@@ -867,6 +880,7 @@ fn agent_turn(source: &Source, turn: &Turn, live: bool) -> Value {
     let mut out = object(json!({"id": turn.id(), "items": items}));
     if !live && responded {
         out.insert("footer".into(), true.into());
+        out.insert("handoffFrom".into(), harness(source, run).into());
         put(
             &mut out,
             "completedAt",
@@ -1312,6 +1326,7 @@ mod tests {
         assert_eq!(turn["footer"], true);
         assert_eq!(turn["completedAt"], 3_000);
         assert_eq!(turn["copyText"], "Hello!");
+        assert_eq!(turn["handoffFrom"], "codex");
         assert_eq!(turn["durationMs"], 2_000);
         assert!(turn.get("metrics").is_none());
         assert_eq!(

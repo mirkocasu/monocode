@@ -1,6 +1,6 @@
 //! The composer's submit button as one morphing control. Empty, it is a
 //! small raised square holding its glyph; with something to send it grows
-//! into a wider button that names what will happen (Send, Queue, Steer, Save draft),
+//! into a wider button that names what will happen (Send, Queue, Steer),
 //! and while a turn runs it settles back into a square with a stop mark.
 //! When the action changes, say a held modifier turns Queue into Steer, the
 //! glyph and label roll to the new one, as the title tabs roll their pane.
@@ -32,7 +32,6 @@ pub(crate) enum Action {
     Send,
     Queue,
     Steer,
-    SaveDraft,
     Stop,
 }
 impl Action {
@@ -41,7 +40,6 @@ impl Action {
             Self::Send => "Send",
             Self::Queue => "Queue",
             Self::Steer => "Steer",
-            Self::SaveDraft => "Save draft",
             Self::Stop => "Stop",
         }
     }
@@ -49,7 +47,7 @@ impl Action {
         match self {
             Self::Queue => "queue-list",
             Self::Steer => "queue-steer",
-            Self::Send | Self::SaveDraft | Self::Stop => "send",
+            Self::Send | Self::Stop => "send",
         }
     }
 }
@@ -437,8 +435,7 @@ mod tests {
         };
         assert_eq!(direction(Action::Send, Action::Queue), Some(1.));
         assert_eq!(direction(Action::Queue, Action::Steer), Some(1.));
-        assert_eq!(direction(Action::Steer, Action::SaveDraft), Some(1.));
-        assert_eq!(direction(Action::SaveDraft, Action::Stop), Some(1.));
+        assert_eq!(direction(Action::Steer, Action::Stop), Some(1.));
         assert_eq!(direction(Action::Steer, Action::Queue), Some(-1.));
         assert_eq!(direction(Action::Stop, Action::Send), Some(-1.));
         assert_eq!(direction(Action::Send, Action::Send), None);

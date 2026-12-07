@@ -121,6 +121,8 @@ export type SessionSummary = {
   id: string;
   projectId: string;
   monoId?: string;
+  /** Unsent composer text or a saved draft; absent from an older desktop. */
+  draft?: boolean;
   title: string;
   harness: Harness;
   model: string;
@@ -132,6 +134,8 @@ export type SessionSummary = {
   /** Its permission mode, as the desktop's access picker sets it. */
   runtimeMode?: RuntimeMode;
   updatedAt: number;
+  /** The pull request or issue linked to it; absent from an older desktop. */
+  workItem?: { kind: "pr" | "issue"; number: number };
   busy?: boolean;
   /** What it waits on the user for; absent from an older desktop. */
   waiting?: "approval" | "question";
@@ -234,6 +238,7 @@ export type Turn = {
   items: TurnItem[];
   completedAt?: number;
   footer?: boolean;
+  handoffFrom?: Harness;
   /** What the footer's copy button copies: the turn's replies, as on desktop. */
   copyText?: string;
   /** Token accounting for the footer's metrics button; Monos leave it out. */
@@ -248,6 +253,17 @@ export type TurnMetrics = {
   cacheReadTokens?: number;
   cacheWriteTokens?: number;
   cacheHitPercent?: number;
+};
+
+/** Decisions are supplied by the desktop, which validates them again on delivery. */
+export type ApprovalDecision = "allow" | "deny" | "session";
+export type ApprovalPrompt = {
+  token: string;
+  requestId: string | number;
+  title: string;
+  detail: string;
+  decisions: { id: ApprovalDecision; label: string }[];
+  unsupported?: string | null;
 };
 
 /** Desktop-owned usage recovery state; mobile only renders these capabilities. */

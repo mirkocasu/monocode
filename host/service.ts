@@ -73,6 +73,7 @@ export function launchAgent(options: ServiceOptions, path: string): string {
 <key>Label</key><string>${LABEL}</string>
 <key>ProgramArguments</key><array>${args.map((arg) => `<string>${xml(arg)}</string>`).join("")}</array>
 <key>RunAtLoad</key><true/><key>KeepAlive</key><true/>
+<key>ProcessType</key><string>Interactive</string>
 <key>ThrottleInterval</key><integer>10</integer>
 <key>EnvironmentVariables</key><dict><key>PATH</key><string>${xml(path)}</string></dict>
 <key>StandardOutPath</key><string>${xml(join(options.directory, "host.log"))}</string>
@@ -166,6 +167,37 @@ type Run = (
   args: string[],
   env?: NodeJS.ProcessEnv,
 ) => Promise<unknown>;
+
+type RunWithOutput = (
+  command: string,
+  args: string[],
+  env?: NodeJS.ProcessEnv,
+) => Promise<{ stdout: string }>;
+
+/**
+ * Verifies systemd lingering is active for `username`, only invoking
+ * `loginctl enable-linger` when it is not already enabled. Minimal Linux
+ * images without polkit deny `SetUserLinger` even when `Linger=yes` (#577).
+ */
+export async function ensureLinuxLinger(
+  username: string,
+  run: RunWithOutput,
+  env?: NodeJS.ProcessEnv,
+): Promise<void> {
+  const showArgs = ["show-user", username, "--property=Linger", "--value"];
+  const isEnabled = async () =>
+    (await run("loginctl", showArgs, env)).stdout.trim() === "yes";
+  if (await isEnabled().catch(() => false)) return;
+  try {
+    await run("loginctl", ["enable-linger", username, "--no-ask-password"], env);
+    if (await isEnabled()) return;
+  } catch {
+    /* report the recovery command below */
+  }
+  throw new Error(
+    `This host needs systemd user services and lingering to keep sessions running after SSH disconnects. An administrator can enable it with: sudo loginctl enable-linger ${username}`,
+  );
+}
 
 /**
  * Removes the login service or scheduled task so the host no longer starts
@@ -277,23 +309,7 @@ export async function installService(
   } else if (process.platform === "linux") {
     const user = userInfo();
     const env = systemdEnvironment(user.uid);
-    try {
-      await run(
-        "loginctl",
-        ["enable-linger", user.username, "--no-ask-password"],
-        env,
-      );
-      const linger = await run(
-        "loginctl",
-        ["show-user", user.username, "--property=Linger", "--value"],
-        env,
-      );
-      if (linger.stdout.trim() !== "yes") throw new Error("linger disabled");
-    } catch {
-      throw new Error(
-        `This host needs systemd user services and lingering to keep sessions running after SSH disconnects. An administrator can enable it with: sudo loginctl enable-linger ${user.username}`,
-      );
-    }
+    await ensureLinuxLinger(user.username, run, env);
     const folder = join(homedir(), ".config/systemd/user");
     await mkdir(folder, { recursive: true });
     const file = join(folder, "monocode-host.service");

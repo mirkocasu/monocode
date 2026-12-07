@@ -42,6 +42,9 @@ pub(super) struct State {
     pub(super) writes: Writes,
     /// Edits the next roster write has not yet taken.
     pub(super) unsaved: bool,
+    /// Discarded outbox entries whose `pending_mono_steers` holds may release
+    /// only after the roster write removing them lands on disk.
+    pub(super) discarded_steers: Vec<(i64, String)>,
     /// Roster writes sent to the store.
     #[cfg(test)]
     pub(super) writes_sent: usize,
@@ -70,6 +73,7 @@ impl State {
             chat_loads: HashMap::new(),
             writes: Writes::default(),
             unsaved: false,
+            discarded_steers: Vec::new(),
             #[cfg(test)]
             writes_sent: 0,
             persisted_messages,

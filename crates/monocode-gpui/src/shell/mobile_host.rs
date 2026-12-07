@@ -1,6 +1,8 @@
 //! A paired phone browses and drives this workspace. The core host pairs and
 //! serves devices; the shell answers their requests from its own state, through
 //! the same paths as the sidebar, composer and Changes panel.
+mod composer;
+
 use super::{new_chat_choice::hidden_providers, *};
 use crate::{
     accounts::Tone,
@@ -13,8 +15,8 @@ use monocode_core::util::paths::is_remote_path;
 use monocode_core::{
     agent::{AccessMode, Settings, TurnInfo},
     mobile::{
-        AppMethod, Catalog, CatalogMono, CatalogProject, CatalogRequest, Event, Invite, MobileHost,
-        Push, Request, Status, WatchStart, notify, watch,
+        AppMethod, Attendance, Catalog, CatalogMono, CatalogProject, CatalogRequest, Event, Invite,
+        MobileHost, Push, Report, Request, Status, WatchStart, notify, watch,
     },
     transcript::Row,
 };
@@ -88,6 +90,7 @@ struct CatalogEntry {
     project: String,
     summary: Session,
     live: Option<mobile_catalog::LiveSession>,
+    draft: bool,
 }
 
 enum Receipt {
@@ -172,6 +175,7 @@ struct Snapshot<'a> {
     waiting: Option<&'static str>,
     mono: Option<String>,
     pending: Vec<turns::Pending>,
+    approvals: Value,
     /// A Mono's launched sessions, as the phone's cards show them.
     launches: &'a HashMap<i64, Value>,
     /// The question the agent waits on, as the phone's card shows it; null
@@ -236,11 +240,13 @@ fn mobile_models_context(
     cx: &App,
 ) -> (
     Vec<String>,
+    Vec<crate::settings::ModelChoice>,
     Vec<Value>,
     serde_json::Map<String, Value>,
     Vec<(Kind, monocode_core::accounts::Profile)>,
 ) {
     let hidden = hidden_providers(&shell.workspace.preferences, cwd);
+    let hidden_models = shell.workspace.preferences.hidden_models_for(cwd);
     let center = crate::accounts::get(cx).map(|c| c.read(cx));
     let account_kinds: Vec<Kind> = Kind::ALL
         .into_iter()
@@ -277,7 +283,7 @@ fn mobile_models_context(
             (k, profile)
         })
         .collect();
-    (hidden, accounts, selected, profiles)
+    (hidden, hidden_models, accounts, selected, profiles)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -288,6 +294,7 @@ fn build_mobile_models_payload(
     access: AccessMode,
     account: Option<String>,
     hidden: Vec<String>,
+    hidden_models: Vec<crate::settings::ModelChoice>,
     accounts: Vec<Value>,
     selected: serde_json::Map<String, Value>,
     profiles: Vec<(Kind, monocode_core::accounts::Profile)>,
@@ -308,10 +315,14 @@ fn build_mobile_models_payload(
             let rows = outside
                 .and_then(|outside| outside.models(*k, profile).ok())
                 .unwrap_or_default();
-            if *k == kind {
-                current_model = mobile_catalog::current_model_id(kind, model.as_deref(), &rows);
+            let current = (*k == kind)
+                .then(|| mobile_catalog::current_model_id(kind, model.as_deref(), &rows));
+            if let Some(id) = &current {
+                current_model = id.clone();
             }
-            rows.into_iter().map(move |m| catalog_model(*k, m))
+            mobile_catalog::visible_models(*k, current.as_deref(), rows, &hidden_models)
+                .into_iter()
+                .map(move |m| catalog_model(*k, m))
         })
         .collect();
     let mut current = json!({
@@ -560,6 +571,7 @@ impl Shell {
             .filter(|id| !self.sessions.is_sidebar_hidden(**id))
             .filter_map(|&id| {
                 let metadata = self.session_metadata(id, cx)?;
+                let draft = metadata.has_any_draft();
                 let summary = metadata.summary;
                 if summary.archived
                     || !summary.has_messages
@@ -599,6 +611,7 @@ impl Shell {
                     project: project_id(project),
                     summary: summary.clone(),
                     live,
+                    draft,
                 })
             })
             .collect()
@@ -796,14 +809,16 @@ impl Shell {
                 } else {
                     String::new()
                 };
-                sessions.push(mobile_catalog::session(
+                let mut session = mobile_catalog::session(
                     &entry.summary,
                     id,
                     &entry.project,
                     &metadata,
                     entry.live.as_ref(),
                     &branch,
-                ));
+                );
+                session.draft = entry.draft;
+                sessions.push(session);
             }
             sessions.sort_by_key(|s| std::cmp::Reverse(s.updated_at));
             let monos: Vec<CatalogMono> = monos
@@ -1009,6 +1024,7 @@ impl Shell {
                 request.reply(Ok(project::file_highlight(&job, from)));
             }
             AppMethod::ProjectGitAction => self.mobile_git_action(request, cx),
+            AppMethod::ComposerRead => self.mobile_composer_read(request, cx),
             AppMethod::ProjectChanges
             | AppMethod::ProjectWorktrees
             | AppMethod::ProjectFiles
@@ -1016,8 +1032,11 @@ impl Shell {
             | AppMethod::ProjectSearch
             | AppMethod::ProjectGit => self.mobile_project(request, cx),
             AppMethod::SessionStart
+            | AppMethod::SessionHandoff
             | AppMethod::ConversationSend
+            | AppMethod::ComposerWrite
             | AppMethod::SessionConfigure
+            | AppMethod::SessionRespondApproval
             | AppMethod::SessionResumeUsage
             | AppMethod::SessionResumeUsageAtReset
             | AppMethod::SessionAnswerQuestion
@@ -1186,6 +1205,7 @@ impl Shell {
                 "messages": turns::messages(snapshot.rows),
                 "turns": list.build(&source, start..ids.len()),
                 "busy": snapshot.busy,
+                "approvals": snapshot.approvals,
                 "usageLimit": snapshot.usage_limit,
                 "older": start > 0 || snapshot.history.is_some(),
                 "question": snapshot.question,
@@ -1305,6 +1325,7 @@ impl Shell {
             waiting,
             mono,
             pending: chat.mobile_pending(cx),
+            approvals: chat.mobile_approvals(),
             launches: &launches,
             question: chat.mobile_question(cx),
             history: chat.transcript().read(cx).older_history_cursor(),
@@ -1556,6 +1577,7 @@ impl Shell {
                     built,
                     snapshot.busy,
                     snapshot.question.clone(),
+                    snapshot.approvals.clone(),
                     snapshot.usage_limit.clone(),
                 )
             };
@@ -1581,16 +1603,19 @@ impl Shell {
             if live {
                 watch.saved = None;
             }
-            let (from, older, built, busy, question, usage_limit) = built;
+            let (from, older, built, busy, question, approvals, usage_limit) = built;
             watch.from = from;
             let Some((update, baseline)) = watch::update_arcs(
                 watch.baseline.as_ref(),
-                busy,
-                older,
-                &question,
-                &built,
+                watch::Conversation {
+                    busy,
+                    older,
+                    question: &question,
+                    turns: &built,
+                    approvals: &approvals,
+                    usage_limit: &usage_limit,
+                },
                 incremental,
-                &usage_limit,
             ) else {
                 continue;
             };
@@ -1711,6 +1736,7 @@ impl Shell {
         };
         match request.method {
             AppMethod::SessionStart => self.mobile_start(request, finish, cx),
+            AppMethod::SessionHandoff => self.mobile_handoff(request, finish, cx),
             AppMethod::ConversationSend => self.mobile_send(request, finish, cx),
             method => {
                 let result = self.mobile_session_command(method, &request.params, window, cx);
@@ -1821,12 +1847,24 @@ impl Shell {
                     .session_metadata(*id, cx)
                     .is_some_and(|m| !m.summary.archived)
                 {
-                    self.toggle_archive(*id, cx);
+                    self.set_archived(*id, true, false, cx);
                 }
                 Ok(reply)
             }
             (AppMethod::SessionDelete, Target::Session(id)) => {
                 self.delete_session(*id, window, cx);
+                Ok(reply)
+            }
+            (AppMethod::ComposerWrite, _) => self.mobile_composer_write(params, cx),
+            (AppMethod::SessionRespondApproval, target) => {
+                let view = match target {
+                    Target::Session(id) => self.sessions.view(*id).cloned(),
+                    Target::Mono(mono) => {
+                        self.monos.as_ref().and_then(|m| m.read(cx).open_chat(mono))
+                    }
+                }
+                .ok_or("Open this session on the desktop to respond")?;
+                view.update(cx, |v, cx| v.mobile_respond_approval(params, cx))?;
                 Ok(reply)
             }
             (AppMethod::SessionAnswerQuestion | AppMethod::SessionKeepQuestionOpen, target) => {
@@ -1870,6 +1908,8 @@ impl Shell {
             let text = message_text(&request.params)?;
             Ok::<_, String>((target, text))
         })();
+        // The composer revision the phone's text was based on.
+        let draft_rev = request.params["draftRev"].as_u64();
         let (target, text) = match staged {
             Ok(staged) => staged,
             Err(error) => return finish(self, request, Err(error)),
@@ -1883,7 +1923,10 @@ impl Shell {
                         let view = this
                             .ensure_session(*id, cx)
                             .ok_or("Session is no longer available")?;
-                        view.update(cx, |v, cx| v.mobile_submit(text, attachments, cx));
+                        view.update(cx, |v, cx| {
+                            v.clear_composer_text_sent_from_phone(&text, draft_rev, cx);
+                            v.mobile_submit(text, attachments, cx)
+                        });
                         this.mobile.started.insert(*id);
                         Ok(())
                     }
@@ -1905,6 +1948,118 @@ impl Shell {
                 });
                 let result = result.map(|()| json!({"sessionId": conversation}));
                 this.mark_target_watches_dirty(&target, cx);
+                finish(this, request, result);
+            });
+        })
+        .detach();
+    }
+
+    /// A reply handoff creates a draft, as the desktop response menu does.
+    fn mobile_handoff(
+        &mut self,
+        request: Request,
+        finish: impl FnOnce(&mut Shell, Request, Result<Value, String>) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let params = request.params.clone();
+        let prepared = (|| {
+            let target =
+                self.mobile_target(&string(&params, "conversationId").unwrap_or_default(), cx)?;
+            if !matches!(target, Target::Session(_)) {
+                return Err("A Mono's conversation can't be handed off".to_owned());
+            }
+            let kind = string(&params, "harness")
+                .as_deref()
+                .and_then(Kind::parse)
+                .ok_or("Choose another provider")?;
+            let model = string(&params, "model")
+                .filter(|m| !m.is_empty() && m.len() <= 256)
+                .ok_or("Choose a model")?;
+            let live = self.with_live_snapshot(&target, cx, |snapshot| {
+                let source = snapshot.source();
+                (snapshot.rows.to_vec(), handoff_turn(&source, &params))
+            });
+            let Target::Session(id) = target else {
+                unreachable!()
+            };
+            let summary = self
+                .sessions
+                .summary(id)
+                .ok_or("Session is no longer available")?;
+            let title = summary.title.clone();
+            let account = self.mobile_account(kind, &summary.cwd, &params, cx)?;
+            Ok::<_, String>((Target::Session(id), kind, model, live, title, account))
+        })();
+        let (target, kind, model, live, title, account) = match prepared {
+            Ok(value) => value,
+            Err(error) => return finish(self, request, Err(error)),
+        };
+        let saved = self.load_saved(&target, cx);
+        let store = self.store.clone();
+        let work = cx.background_executor().spawn(async move {
+            let saved = saved.await?;
+            if saved.settings.worktree_removed {
+                return Err("This working copy was removed".into());
+            }
+            let snapshot = saved_snapshot(&saved);
+            let source = snapshot.source();
+            let (rows, built) =
+                live.unwrap_or_else(|| (saved.rows.clone(), handoff_turn(&source, &params)));
+            let selected = built
+                .iter()
+                .find(|turn| turn["id"] == params["turnId"])
+                .filter(|turn| turn["footer"] == true)
+                .ok_or("This reply is no longer available for handoff")?;
+            let from = selected["handoffFrom"]
+                .as_str()
+                .ok_or("This reply can't be handed off")?;
+            if kind.id() == from {
+                return Err("Choose another provider".into());
+            }
+            let start = selected["id"]
+                .as_str()
+                .and_then(|id| id.strip_prefix('t'))
+                .and_then(|at| at.parse::<usize>().ok())
+                .ok_or("Invalid reply")?;
+            let mut settings = Settings {
+                account,
+                model: monocode_core::store::native_model(&model, kind.id()),
+                access: saved.settings.access,
+                worktree_cwd: saved.settings.worktree_cwd.clone(),
+                handoff: Some(monocode_core::agent::Handoff {
+                    from: from.into(),
+                    brief: monocode_core::response::handoff(handoff_rows_through(&rows, start)),
+                }),
+                ..Settings::default()
+            };
+            let mut chosen = model_settings(&params);
+            settings.effort = chosen.remove("effort");
+            settings.fast = chosen.remove("fast").as_deref() == Some("true");
+            settings.thinking = chosen.remove("thinking").map(|v| v == "true");
+            settings.model_settings = chosen;
+            let store = locked(&store)?;
+            let mut summary = store.create(kind.id(), &saved.cwd)?;
+            summary.title = title;
+            store.title(summary.id, &summary.title)?;
+            store.configure_agent(summary.id, kind.id(), &settings)?;
+            Ok::<_, String>((summary, settings))
+        });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| {
+                let result = result.map(|(summary, settings)| {
+                    let id = summary.id;
+                    this.add(summary, cx);
+                    if let Some(view) = this.sessions.view(id).cloned() {
+                        view.update(cx, |view, cx| view.install_transfer(settings, None, cx));
+                    }
+                    this.order.retain(|s| *s != id);
+                    this.order.insert(0, id);
+                    this.invalidate_chrome(cx);
+                    this.save(cx);
+                    cx.notify();
+                    json!({"sessionId": this.mobile_session_id(id)})
+                });
                 finish(this, request, result);
             });
         })
@@ -2126,25 +2281,74 @@ impl Shell {
         }
     }
 
-    fn send_mobile_notice(&self, category: &str, notice: notify::Notice, cx: &App) {
+    /// Hands a notice to the host, which sends it now or, while the user is
+    /// at this Mac, once they are away.
+    fn send_mobile_notice(
+        &mut self,
+        category: &str,
+        notice: notify::Notice,
+        cx: &mut Context<Self>,
+    ) {
         let Some(host) = self.mobile.host.clone() else {
             return;
         };
-        let tokens = host.push_tokens(category);
-        if tokens.is_empty() {
+        if host.push_tokens(category).is_empty() {
             return;
         }
-        cx.background_executor()
-            .spawn(async move {
-                match notify::send(&tokens, &notice) {
-                    Ok(gone) if !gone.is_empty() => {
-                        let _ = host.forget_push_tokens(&gone);
-                    }
-                    Ok(_) => {}
-                    Err(error) => eprintln!("Mobile notification not sent: {error}"),
+        // Refresh attendance right before handing the notice over so the first
+        // alert while at the desk is held without a background 1s poll.
+        self.poll_presence(cx);
+        host.notice(category, notice);
+        if host.has_held_notices() {
+            self.wake_mobile_presence(cx);
+        }
+    }
+
+    pub(super) fn has_held_mobile_notices(&self) -> bool {
+        self.mobile
+            .host
+            .as_ref()
+            .is_some_and(MobileHost::has_held_notices)
+    }
+
+    /// Tells the host where the user is, so phone notices wait for them to
+    /// leave: idle for the chosen time, or the screen locked.
+    pub(super) fn poll_presence(&mut self, cx: &App) {
+        let Some(host) = self.mobile.host.clone() else {
+            return;
+        };
+        let prefs = &self.workspace.preferences;
+        let attendance = match crate::notifications::platform::idle_seconds() {
+            Some(idle) if prefs.phone_alerts_when_away => {
+                let limit = f64::from(prefs.phone_away_minutes.max(1)) * 60.;
+                if idle >= limit || crate::notifications::platform::screen_locked() {
+                    Attendance::Away
+                } else {
+                    Attendance::AtDesk
                 }
-            })
-            .detach();
+            }
+            _ => Attendance::Ignore,
+        };
+        let mut report = Report {
+            attendance,
+            ..Report::default()
+        };
+        if attendance != Attendance::Ignore {
+            for view in self.notification_chats(cx) {
+                let chat = view.read(cx);
+                if chat.needs_approval() {
+                    let id = chat.summary().id;
+                    report.waiting.push(self.mobile_session_id(id));
+                }
+            }
+            if self.window_active
+                && let Some(id) = self.workspace.active
+                && self.notice_session_visible(id, cx)
+            {
+                report.viewing = Some(self.mobile_session_id(id));
+            }
+        }
+        host.set_presence(report);
     }
 
     /// The account a new session uses: the phone's pick, checked against the
@@ -2315,7 +2519,8 @@ impl Shell {
                 access,
                 account,
             } => {
-                let (hidden, accounts, selected, profiles) = mobile_models_context(self, &cwd, cx);
+                let (hidden, hidden_models, accounts, selected, profiles) =
+                    mobile_models_context(self, &cwd, cx);
                 let outside = crate::outside::get(cx);
                 let work = cx.background_executor().spawn(async move {
                     Ok(build_mobile_models_payload(
@@ -2325,6 +2530,7 @@ impl Shell {
                         access,
                         account,
                         hidden,
+                        hidden_models,
                         accounts,
                         selected,
                         profiles,
@@ -2335,7 +2541,8 @@ impl Shell {
                     .detach();
             }
             ResolvedTarget::SavedSession { id, cwd, kind } => {
-                let (hidden, accounts, selected, profiles) = mobile_models_context(self, &cwd, cx);
+                let (hidden, hidden_models, accounts, selected, profiles) =
+                    mobile_models_context(self, &cwd, cx);
                 let outside = crate::outside::get(cx);
                 let work = cx.background_executor().spawn(async move {
                     let settings = store.read(|s| s.agent_settings(id))?.unwrap_or_default();
@@ -2346,6 +2553,7 @@ impl Shell {
                         settings.access,
                         Some(settings.account.id.clone()),
                         hidden,
+                        hidden_models,
                         accounts,
                         selected,
                         profiles,
@@ -2373,8 +2581,8 @@ impl Shell {
                         Ok(loaded) => loaded,
                         Err(error) => return request.reply(Err(error)),
                     };
-                    let Ok(((hidden, accounts, selected, profiles), outside)) =
-                        this.read_with(cx, |this, cx| {
+                    let Ok(((hidden, hidden_models, accounts, selected, profiles), outside)) = this
+                        .read_with(cx, |this, cx| {
                             (
                                 mobile_models_context(this, &cwd, cx),
                                 crate::outside::get(cx),
@@ -2393,6 +2601,7 @@ impl Shell {
                                 settings.access,
                                 Some(settings.account.id.clone()),
                                 hidden,
+                                hidden_models,
                                 accounts,
                                 selected,
                                 profiles,
@@ -2703,6 +2912,7 @@ fn older_page(
                 waiting: None,
                 mono: look.mono.clone(),
                 pending: Vec::new(),
+                approvals: json!([]),
                 launches: &look.launches,
                 question: Value::Null,
                 history: page.before,
@@ -2736,6 +2946,10 @@ fn older_page(
             if let Some(id) = id {
                 turn["id"] = json!(id);
             }
+            // Handoffs use the loaded transcript; archived page IDs cannot be resolved there.
+            if let Some(turn) = turn.as_object_mut() {
+                turn.remove("handoffFrom");
+            }
         }
         return Ok(json!({"turns": built, "older": start > 0 || page.before.is_some()}));
     }
@@ -2764,6 +2978,7 @@ fn saved_snapshot(saved: &Saved) -> Snapshot<'_> {
         waiting: None,
         mono: saved.mono.clone(),
         pending: Vec::new(),
+        approvals: json!([]),
         launches: &saved.launches,
         question: Value::Null,
         history: saved.history,
@@ -2853,6 +3068,27 @@ fn model_settings(params: &Value) -> HashMap<String, String> {
             (key.len() <= 64 && value.len() <= 64).then(|| (key.clone(), value.to_owned()))
         })
         .collect()
+}
+
+/// A prompt can span several rows; the next turn starts after its response.
+fn handoff_rows_through(rows: &[Row], start: usize) -> &[Row] {
+    let response = (start..rows.len())
+        .find(|&at| !rows[at].is_prompt())
+        .unwrap_or(rows.len());
+    let end = (response..rows.len())
+        .find(|&at| rows[at].is_prompt())
+        .unwrap_or(rows.len());
+    &rows[..end]
+}
+
+/// Build only the selected turn, including its settled/provider metadata.
+fn handoff_turn(source: &turns::Source<'_>, params: &Value) -> Vec<Value> {
+    let list = turns::prepare(source);
+    list.ids()
+        .iter()
+        .position(|id| params["turnId"].as_str() == Some(id.as_str()))
+        .map(|at| list.build(source, at..at + 1))
+        .unwrap_or_default()
 }
 
 fn mobile_settings_of(settings: &Settings) -> HashMap<String, String> {
@@ -2951,6 +3187,83 @@ mod tests {
     use super::*;
 
     #[gpui::test]
+    fn approval_commands_report_missing_sessions_closed_monos_and_stale_requests(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (window, saved, _) = super::super::tests::window(cx);
+        window
+            .update(cx, |shell, window, cx| {
+                let command = AppMethod::SessionRespondApproval;
+                shell.mobile.ids.insert(saved, "saved".into());
+                let params = json!({"conversationId":"saved", "requestId":"7", "token":"old", "decision":"allow"});
+                assert!(
+                    shell
+                        .mobile_session_command(command, &params, window, cx)
+                        .unwrap_err()
+                        .contains("resolved or replaced")
+                );
+                let summary = shell.sessions.summary(saved).unwrap().clone();
+                shell.sessions.evict_view(saved, cx);
+                assert!(
+                    shell
+                        .mobile_session_command(command, &params, window, cx)
+                        .unwrap_err()
+                        .contains("Open this session")
+                );
+                shell.add_loaded(summary, cx);
+                assert!(
+                    shell
+                        .mobile_session_command(
+                            command,
+                            &json!({"conversationId":"missing"}),
+                            window,
+                            cx
+                        )
+                        .unwrap_err()
+                        .contains("no longer available")
+                );
+                let manager = shell.monos.clone().unwrap();
+                let id = manager.update(cx, |m, _| {
+                    m.create_test_mono(vec!["/work/monocode".into()]).id.clone()
+                });
+                assert!(
+                    shell
+                        .mobile_session_command(
+                            command,
+                            &json!({"conversationId":format!("mono:{id}")}),
+                            window,
+                            cx
+                        )
+                        .unwrap_err()
+                        .contains("Open this session")
+                );
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn reply_handoff_keeps_split_prompts_and_excludes_later_turns() {
+        let rows = [
+            ("user", "First part", true),
+            ("user", "Second part", false),
+            ("assistant", "First reply", true),
+            ("user", "Later request", true),
+            ("assistant", "Later reply", true),
+        ]
+        .into_iter()
+        .map(|(role, text, first)| Row {
+            role: role.into(),
+            text: text.into(),
+            first,
+            sent_at: None,
+            action: None,
+        })
+        .collect::<Vec<_>>();
+        assert_eq!(handoff_rows_through(&rows, 0), &rows[..3]);
+        assert_eq!(handoff_rows_through(&rows, 3), rows.as_slice());
+    }
+
+    #[gpui::test]
     fn mobile_catalog_matches_sidebar_visibility_for_saved_and_open_sessions(
         cx: &mut gpui::TestAppContext,
     ) {
@@ -2979,6 +3292,13 @@ mod tests {
                     entries[0].live.is_none(),
                     "history must not need an open desktop view"
                 );
+                shell.sessions.set_draft(saved, true);
+                assert!(shell.mobile_catalog_sessions(&paths, cx)[0].draft);
+                shell.sessions.set_draft(saved, false);
+                shell.sessions.set_composer_draft(saved, true);
+                assert!(shell.mobile_catalog_sessions(&paths, cx)[0].draft);
+                shell.sessions.set_composer_draft(saved, false);
+                assert!(!shell.mobile_catalog_sessions(&paths, cx)[0].draft);
                 shell.add_loaded(summary, cx);
                 let view = shell.sessions[&saved].clone();
                 shell.sessions.set_sidebar_hidden(saved, true);
@@ -3145,6 +3465,7 @@ mod tests {
             HashMap::new(),
             AccessMode::default(),
             None,
+            Vec::new(),
             Vec::new(),
             Vec::new(),
             serde_json::Map::new(),
@@ -3799,5 +4120,99 @@ mod tests {
 
         done_tx.send(()).unwrap();
         holder.join().unwrap();
+    }
+
+    #[gpui::test]
+    fn mobile_presence_scheduler_has_zero_idle_wakeups_and_releases_when_setting_turns_off(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (window, _, _) = crate::shell::tests::window(cx);
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+
+        // With no held notices, advancing the clock must never wake the presence job.
+        window
+            .update(visual, |shell, _, _| {
+                shell.notification_state.probe.presence_ticks = 0;
+            })
+            .unwrap();
+        cx.executor().advance_clock(Duration::from_secs(10));
+        visual.run_until_parked();
+        window
+            .update(visual, |shell, _, _| {
+                assert_eq!(
+                    shell.notification_state.probe.presence_ticks, 0,
+                    "presence scheduler must stay parked with zero wakeups when nothing is held"
+                );
+            })
+            .unwrap();
+
+        // Attach a paired host (disabled for push delivery so no network calls happen)
+        // and hold a notice while AtDesk; waking the scheduler polls until released.
+        let dir = crate::shell::scratch_dir::ScratchDir::new("mobile-presence");
+        let path = dir.join("mobile-access.json");
+        std::fs::write(
+            &path,
+            json!({
+                "enabled": true,
+                "devices": [{
+                    "id": "phone-1",
+                    "name": "iPhone",
+                    "fingerprint": "fp-1",
+                    "push": { "token": "ExponentPushToken[test]", "disabled": [] }
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let (host, _events) = MobileHost::open(path).unwrap();
+        host.set_presence(Report {
+            attendance: Attendance::AtDesk,
+            ..Report::default()
+        });
+        host.notice(
+            "agentFinished",
+            notify::Notice {
+                title: "Session".into(),
+                subtitle: None,
+                body: "Finished".into(),
+                data: json!({"sessionId": "s1"}),
+            },
+        );
+        assert!(host.has_held_notices());
+
+        // Disable delivery on the host before releasing so the test never hits the network.
+        host.configure(false, false, "").unwrap();
+
+        window
+            .update(visual, |shell, _, cx| {
+                shell.mobile.host = Some(host.clone());
+                assert!(shell.has_held_mobile_notices());
+                shell.update_preferences(cx, |p| p.phone_alerts_when_away = false);
+            })
+            .unwrap();
+        visual.run_until_parked();
+        window
+            .update(visual, |shell, _, _| {
+                assert!(
+                    !shell.has_held_mobile_notices(),
+                    "turning off phone_alerts_when_away immediately releases held notices"
+                );
+            })
+            .unwrap();
+
+        // After release, the scheduler returns to idle with zero wakeups.
+        window
+            .update(visual, |shell, _, _| {
+                shell.notification_state.probe.presence_ticks = 0;
+            })
+            .unwrap();
+        cx.executor().advance_clock(Duration::from_secs(10));
+        visual.run_until_parked();
+        window
+            .update(visual, |shell, _, _| {
+                assert_eq!(shell.notification_state.probe.presence_ticks, 0);
+            })
+            .unwrap();
     }
 }

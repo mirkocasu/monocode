@@ -59,6 +59,29 @@ pub struct RemoteSession {
     pub running: bool,
     #[serde(default)]
     pub needs_input: bool,
+    /// An app launch whose first turn the host has not confirmed yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch: Option<RemoteLaunch>,
+}
+
+/// An app launch's first turn, owed to the host until a receipt confirms it.
+/// It is the launch's one durable record: whoever sends it reads it under the
+/// session's operation lock, so a launch is sent, confirmed or given up once.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteLaunch {
+    pub text: String,
+    /// Send the prompt (`true`) or save it as a host draft.
+    pub send: bool,
+    /// When the launch was recorded (ms); its start deadline counts from here.
+    pub at: u64,
+    /// The first turn's command ID, once it is journaled in the outbox.
+    #[serde(default)]
+    pub command: Option<String>,
+    /// A request carrying its commands may have reached the host, so giving
+    /// up cannot claim that nothing ran.
+    #[serde(default)]
+    pub offered: bool,
 }
 /// A conversation a host listed, as the store now holds it.
 pub struct Registered {
@@ -100,6 +123,21 @@ impl RemoteSession {
             .ok_or_else(|| {
                 "Machine is no longer connected. Reconnect in Settings → Connections.".into()
             })
+    }
+    /// The host's current snapshot, with attachment paths qualified. A
+    /// conversation that has not sent its first turn has none yet.
+    pub fn host_snapshot(&self, client: &Connections) -> Result<Option<Value>, String> {
+        let Some(id) = self.session_id.as_deref() else {
+            return Ok(None);
+        };
+        let machine = self.machine(client)?;
+        let mut snapshot = client.load_session(&machine.id, id)?;
+        crate::remote::attachments::qualify_snapshot(
+            &mut snapshot,
+            &self.project.environment_id,
+            id,
+        );
+        Ok(Some(snapshot))
     }
 }
 fn host_settings(project: &RemoteProject, host: &Value) -> Settings {
@@ -317,6 +355,9 @@ impl Store {
     }
     pub(super) fn remote_sessions(&self) -> Result<BTreeMap<i64, RemoteSession>, String> {
         Ok(self.remote_index()?.all.clone())
+    }
+    pub(super) fn stored_remote_session_ids(&self) -> Result<Vec<i64>, String> {
+        Ok(self.remote_index()?.stored.keys().copied().collect())
     }
     pub fn remote_session(&self, id: i64) -> Result<Option<RemoteSession>, String> {
         let index = self.remote_index()?;
@@ -560,6 +601,7 @@ impl Store {
                 .map(|r| r.uploads.clone())
                 .unwrap_or_default(),
             rejected: prior.as_ref().and_then(|remote| remote.rejected.clone()),
+            launch: prior.as_ref().and_then(|remote| remote.launch.clone()),
             configuration,
             running: value["status"] == "running",
             needs_input: host["needsInput"] == true

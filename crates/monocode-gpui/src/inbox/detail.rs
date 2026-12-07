@@ -342,11 +342,17 @@ impl Inbox {
             return;
         }
         let data_dir = self.service.data_dir.clone();
+        let inbox = cx.weak_entity();
         match details {
             Ok(details) => {
                 if let Some(rows) = parsed.body.take() {
                     self.detail.document = Some(cx.new(|cx| {
-                        document::InboxDocument::from_parsed(rows, data_dir.clone(), cx)
+                        document::InboxDocument::from_parsed_linked(
+                            rows,
+                            data_dir.clone(),
+                            inbox.clone(),
+                            cx,
+                        )
                     }));
                 }
                 self.detail.details = Some(details);
@@ -365,7 +371,12 @@ impl Inbox {
                         Some((key, rows)) => (
                             key,
                             cx.new(|cx| {
-                                document::InboxDocument::from_parsed(rows, data_dir.clone(), cx)
+                                document::InboxDocument::from_parsed_linked(
+                                    rows,
+                                    data_dir.clone(),
+                                    inbox.clone(),
+                                    cx,
+                                )
                             }),
                         ),
                         None => match self.detail.documents.remove(&comment.id) {
@@ -441,15 +452,23 @@ impl Inbox {
 
     pub(super) fn detail_view(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(item) = self.item() else {
+            // A link can be loading or have failed with no row to show yet.
             return div()
                 .size_full()
                 .flex()
                 .flex_col()
-                .items_center()
-                .justify_center()
-                .gap(px(12.))
-                .child(icon("inbox", 24.).text_color(content(0.3)))
-                .child(message("Select an inbox item").text_size(px(13.)))
+                .when_some(self.link_notice_view(cx), |d, notice| d.child(notice))
+                .child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(12.))
+                        .child(icon("inbox", 24.).text_color(content(0.3)))
+                        .child(message("Select an inbox item").text_size(px(13.))),
+                )
                 .into_any_element();
         };
         let is_pr = item.kind == "pr";
@@ -504,6 +523,14 @@ impl Inbox {
                             .gap(px(8.))
                             .text_size(px(12.))
                             .text_color(content(0.5))
+                            .when(!self.list.back.is_empty(), |d| {
+                                d.child(
+                                    icon_action("inbox-back", "Back", "chevron-left")
+                                        .h(px(20.))
+                                        .px(px(4.))
+                                        .on_click(cx.listener(|this, _, _, cx| this.go_back(cx))),
+                                )
+                            })
                             .child(provider_mark(item.provider))
                             .child(if is_pr {
                                 sentence(item.provider.change_request())
@@ -806,9 +833,43 @@ impl Inbox {
             .flex()
             .flex_col()
             .child(title)
+            .when_some(self.link_notice_view(cx), |d, notice| d.child(notice))
             .when_some(self.detail.error.clone(), |d, text| d.child(error(text)))
             .child(body)
             .into_any_element()
+    }
+
+    fn link_notice_view(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        Some(match self.list.link_notice.as_ref()? {
+            super::list::LinkNotice::Loading(label) => {
+                message(format!("Opening {label}…")).into_any_element()
+            }
+            super::list::LinkNotice::Failed {
+                url,
+                message: reason,
+            } => {
+                let url = url.clone();
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .child(div().flex_1().min_w_0().child(error(reason.clone())))
+                    .child(
+                        action("inbox-link-browser", "Open in browser")
+                            .debug_selector(|| "inbox-link-browser".into())
+                            .on_click(move |_, _, cx| cx.open_url(&url)),
+                    )
+                    .child(
+                        action("inbox-link-dismiss", "Dismiss").on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.list.link_notice = None;
+                                cx.notify();
+                            },
+                        )),
+                    )
+                    .into_any_element()
+            }
+        })
     }
 
     /// Copy link, which turns into a green tick reading "Copied link" for a

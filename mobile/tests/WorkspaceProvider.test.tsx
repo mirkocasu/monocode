@@ -13,6 +13,7 @@ import type { Turn } from "@/features/workspace/types";
 const link = vi.hoisted(() => ({
   pairing: { desktop: { fingerprint: "desktop" } },
   command: vi.fn(),
+  makeCommandId: vi.fn(),
   refresh: vi.fn(),
   openWatch: vi.fn(),
   nextUpdates: vi.fn(),
@@ -41,7 +42,7 @@ vi.mock("@/features/connection/ConnectionProvider", () => ({
 }));
 vi.mock("@/features/connection/nativeLink", () => ({
   get hasNativeTranscript() { return link.nativeTranscript; },
-  makeCommandId: () => "request-id",
+  makeCommandId: link.makeCommandId,
   openWatch: link.openWatch,
   nextUpdates: link.nextUpdates,
   closeWatch: link.closeWatch,
@@ -56,8 +57,9 @@ vi.mock("@/features/sessions/attachments", () => ({
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
-  const promise = new Promise<T>((done) => { resolve = done; });
-  return { promise, resolve };
+  let reject!: (reason: unknown) => void;
+  const promise = new Promise<T>((done, fail) => { resolve = done; reject = fail; });
+  return { promise, resolve, reject };
 }
 
 describe("starting mobile sessions", () => {
@@ -83,6 +85,8 @@ describe("starting mobile sessions", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    link.makeCommandId.mockReset().mockReturnValue("request-id");
+    link.pairing = { desktop: { fingerprint: "desktop" } };
     link.nativeTranscript = false;
     link.storage.clear();
     vi.stubGlobal("__DEV__", false);
@@ -98,6 +102,31 @@ describe("starting mobile sessions", () => {
     act(() => root.unmount());
     vi.unstubAllGlobals();
     vi.useRealTimers();
+  });
+
+  it("preserves desktop mention tokens for both session start and follow-up", async () => {
+    link.command.mockResolvedValue({ sessionId: "session" });
+    render();
+    const text = "Review @docs/read-me.md and @src and @mobile/tests/file.ts";
+    await act(async () => {
+      await workspace.startSession("project", text, {
+        harness: "codex",
+        model: "codex:gpt",
+      });
+    });
+    expect(link.command).toHaveBeenCalledWith(
+      "session.start",
+      expect.objectContaining({ text, harness: "codex" }),
+      "request-id",
+    );
+    await act(async () => {
+      await workspace.sendMessage("session", text);
+    });
+    expect(link.command).toHaveBeenCalledWith(
+      "conversation.send",
+      expect.objectContaining({ text }),
+      "request-id",
+    );
   });
 
   it("passes the chosen account and model to the desktop when starting a session", async () => {
@@ -163,6 +192,155 @@ describe("starting mobile sessions", () => {
     expect(conversation.busy).toBe(true);
     act(() => workspace.nativeTranscriptStatus("session", { ...status, userCount: 4 }));
     expect(conversation.turns).toEqual([]); // Confirmed turns remain native.
+  });
+
+  it("flushes a pending model pick before sending a message", async () => {
+    vi.useFakeTimers();
+    link.nativeTranscript = true;
+    const configured = deferred<void>();
+    link.command.mockImplementation((method: string) =>
+      method === "session.configure" ? configured.promise : Promise.resolve(),
+    );
+    render("session");
+    let picked!: Promise<unknown>;
+    let sent!: Promise<void>;
+    await act(async () => {
+      picked = workspace.configureSession("session", { harness: "codex", model: "codex:new" });
+      expect(link.command).not.toHaveBeenCalled();
+      sent = workspace.sendMessage("session", "Use the selected model");
+    });
+
+    expect(link.command).toHaveBeenCalledTimes(1);
+    expect(link.command).toHaveBeenCalledWith("session.configure", {
+      conversationId: "session", harness: "codex", model: "codex:new",
+    }, "request-id");
+    expect(conversation.turns).toEqual([]);
+
+    await act(async () => {
+      configured.resolve(undefined);
+      await Promise.all([picked, sent]);
+    });
+    expect(link.command).toHaveBeenNthCalledWith(2, "conversation.send", {
+      conversationId: "session", text: "Use the selected model",
+    }, "request-id");
+  });
+
+  it("waits for the latest pick after an earlier in-flight pick fails", async () => {
+    vi.useFakeTimers();
+    link.nativeTranscript = true;
+    const first = deferred<void>();
+    const last = deferred<void>();
+    link.command.mockImplementation((method: string, params: { model?: string }) => {
+      if (method !== "session.configure") return Promise.resolve();
+      return params.model === "codex:first" ? first.promise : last.promise;
+    });
+    render("session");
+    let firstResult!: Promise<unknown>;
+    let middleResult!: Promise<unknown>;
+    let lastResult!: Promise<unknown>;
+    let sent!: Promise<void>;
+    await act(async () => {
+      firstResult = workspace.configureSession("session", { model: "codex:first" }).catch((reason) => reason);
+      await vi.advanceTimersByTimeAsync(400);
+      sent = workspace.sendMessage("session", "Wait for the latest pick");
+      middleResult = workspace.configureSession("session", { model: "codex:middle" });
+      lastResult = workspace.configureSession("session", { model: "codex:last" });
+    });
+    expect(link.command).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      first.reject(new Error("First model unavailable"));
+      expect(await firstResult).toBeInstanceOf(Error);
+      expect(await middleResult).toBe("superseded");
+    });
+    expect(link.command.mock.calls.map(([method, params]) => [method, params.model])).toEqual([
+      ["session.configure", "codex:first"],
+      ["session.configure", "codex:last"],
+    ]);
+
+    await act(async () => {
+      last.resolve(undefined);
+      await Promise.all([lastResult, sent]);
+    });
+    expect(link.command.mock.calls.at(-1)?.[0]).toBe("conversation.send");
+  });
+
+  it("reapplies an earlier model before sending when its first reply was lost", async () => {
+    vi.useFakeTimers();
+    link.nativeTranscript = true;
+    let nextRequest = 0;
+    link.makeCommandId.mockImplementation(() => `request-${++nextRequest}`);
+    const completed = new Set<string>();
+    let desktopModel: string | undefined;
+    let sentWithModel: string | undefined;
+    link.command.mockImplementation(async (method: string, params: { model?: string }, id: string) => {
+      if (method === "conversation.send") {
+        sentWithModel = desktopModel;
+      } else if (method === "session.configure" && !completed.has(id)) {
+        desktopModel = params.model;
+        completed.add(id);
+        if (completed.size === 1) throw new Error("The reply was lost");
+      }
+    });
+    render("session");
+
+    await act(async () => {
+      const picked = workspace.configureSession("session", { harness: "codex", model: "codex:a" });
+      const rejected = expect(picked).rejects.toThrow("The reply was lost");
+      await vi.advanceTimersByTimeAsync(400);
+      await rejected;
+    });
+    expect(desktopModel).toBe("codex:a");
+
+    await act(async () => {
+      const picked = workspace.configureSession("session", { harness: "codex", model: "codex:b" });
+      await vi.advanceTimersByTimeAsync(400);
+      expect(await picked).toBe("applied");
+    });
+    expect(desktopModel).toBe("codex:b");
+
+    await act(async () => {
+      const picked = workspace.configureSession("session", { harness: "codex", model: "codex:a" });
+      await workspace.sendMessage("session", "Use model A");
+      expect(await picked).toBe("applied");
+    });
+    expect(sentWithModel).toBe("codex:a");
+  });
+
+  it("keeps a failed model change from submitting a draft with the old model", async () => {
+    vi.useFakeTimers();
+    link.nativeTranscript = true;
+    link.command.mockImplementation(async (method: string) => {
+      if (method === "session.configure") throw new Error("Model unavailable");
+    });
+    render("session");
+    await act(async () => {
+      // This older local echo is still waiting for its native transcript.
+      await workspace.sendMessage("session", "Already sent");
+      const picked = workspace.configureSession("session", { model: "codex:missing" });
+      const sent = workspace.sendMessage("session", "Keep this draft");
+      await Promise.all([
+        expect(picked).rejects.toThrow("Model unavailable"),
+        expect(sent).rejects.toThrow("Model unavailable"),
+      ]);
+    });
+    expect(link.command.mock.calls.map(([method]) => method)).toEqual([
+      "conversation.send", "session.configure",
+    ]);
+    expect(conversation.turns[0].items[0]).toMatchObject({ text: "Already sent" });
+  });
+
+  it("does not apply a pending pick on a different desktop", async () => {
+    vi.useFakeTimers();
+    link.nativeTranscript = true;
+    render("session");
+    const picked = workspace.configureSession("session", { model: "codex:new" });
+    const rejected = expect(picked).rejects.toThrow("desktop connection changed");
+    link.pairing = { desktop: { fingerprint: "another" } };
+    render("session");
+    await act(async () => { await vi.advanceTimersByTimeAsync(400); });
+    await rejected;
+    expect(link.command).not.toHaveBeenCalled();
   });
 
   it("keeps a new native session busy during its temporary routing error", async () => {
@@ -251,6 +429,165 @@ describe("starting mobile sessions", () => {
     await act(async () => { render(null); });
     expect(JSON.parse(link.storage.get("monocode.mobile.desktop.turns.existing")!)).toEqual([latest]);
     expect(JSON.parse(link.storage.get("monocode.mobile.desktop.turns")!)).toEqual(["existing"]);
+  });
+
+  const approval = (token = "first") => ({ token, requestId: 7, title: "Run command?", detail: "git status",
+    decisions: [{ id: "allow" as const, label: "Allow once" }] });
+  it.each(["new", "cleared", "replaced", "batched"] as const)(
+    "keeps %s watch approvals when an older read completes",
+    async (transition) => {
+      const reading = deferred<object>();
+      link.command.mockImplementation(async (method: string) =>
+        method === "conversation.read" ? reading.promise : {});
+      await render("existing");
+      const before = transition === "new" ? [] : [approval("old")];
+      await frame([{ approvals: before }]);
+      let stopped!: Promise<void>;
+      await act(async () => { stopped = workspace.stop("existing"); });
+      expect(link.command).toHaveBeenCalledWith("conversation.read", { conversationId: "existing" });
+      const latest = transition === "cleared" ? [] : [approval("new")];
+      await frame(transition === "batched"
+        ? [{ approvals: [] }, { approvals: latest }]
+        : [{ approvals: latest }]);
+      const turns: Turn[] = [{ id: "read", items: [{ type: "text", id: "read:text", text: "Read result" }] }];
+      await act(async () => {
+        reading.resolve({ id: "existing", messages: [], turns, busy: false, approvals: before });
+        await stopped;
+      });
+      expect(conversation.approvals).toEqual(latest);
+      expect(conversation.turns).toEqual(turns); // Other read fields are still accepted.
+    },
+  );
+  it("accepts read approvals when intervening frames do not carry approval state", async () => {
+    const reading = deferred<object>();
+    link.command.mockImplementation(async (method: string) =>
+      method === "conversation.read" ? reading.promise : {});
+    await render("existing");
+    await frame([{ approvals: [approval("old")] }]);
+    let stopped!: Promise<void>;
+    await act(async () => { stopped = workspace.stop("existing"); });
+    await frame([{ busy: true }]);
+    await act(async () => {
+      reading.resolve({ id: "existing", messages: [], turns: [], busy: false, approvals: [approval("read")] });
+      await stopped;
+    });
+    expect(conversation.approvals).toEqual([approval("read")]);
+  });
+
+  it("responds once while in flight, keeps failures for retry, and suppresses pre-response frames", async () => {
+    link.command.mockResolvedValue({});
+    await render("existing");
+    await frame([{ approvals: [approval()] }]);
+    const response = deferred<object>();
+    link.command.mockReturnValueOnce(response.promise);
+    let sent!: Promise<void>;
+    act(() => {
+      sent = workspace.respondApproval("existing", approval(), "allow");
+      expect(workspace.respondApproval("existing", approval(), "deny")).toBe(sent);
+    });
+    expect(link.command.mock.calls.filter(([method]) => method === "session.respondApproval")).toHaveLength(1);
+    await act(async () => { response.resolve({}); await sent; });
+    expect(conversation.approvals).toEqual([]);
+    await frame([{ approvals: [approval()] }]);
+    expect(conversation.approvals).toEqual([]);
+    await frame([{ approvals: [approval("next")] }]);
+    link.command.mockRejectedValueOnce(new Error("Desktop disconnected"));
+    await act(async () => {
+      await expect(workspace.respondApproval("existing", approval("next"), "allow")).rejects.toThrow("Desktop disconnected");
+    });
+    expect(conversation.approvals).toEqual([approval("next")]);
+    link.command.mockResolvedValue({});
+    await act(async () => { await workspace.respondApproval("existing", approval("next"), "allow"); });
+    expect(conversation.approvals).toEqual([]);
+  });
+  it("keeps a newer approval with a reused ID when an old response finishes after batched updates", async () => {
+    link.command.mockResolvedValue({});
+    await render("existing");
+    await frame([{ approvals: [approval()] }]);
+    const response = deferred<object>();
+    link.command.mockReturnValueOnce(response.promise);
+    let sent!: Promise<void>;
+    act(() => { sent = workspace.respondApproval("existing", approval(), "allow"); });
+    await frame([{ approvals: [] }, { approvals: [approval("reused")] }]);
+    await act(async () => { response.resolve({}); await sent; });
+    expect(conversation.approvals).toEqual([approval("reused")]);
+    await frame([{ approvals: [] }]);
+    expect(conversation.approvals).toEqual([]);
+  });
+  it("accepts native transcript approval status, including replacements before a response completes", async () => {
+    link.nativeTranscript = true;
+    link.command.mockResolvedValue({});
+    await render("session");
+    const status = { busy: true, error: null, hasTurns: true, userCount: 1, pendingId: null };
+    act(() => workspace.nativeTranscriptStatus("session", { ...status, approvals: [approval()] }));
+    const response = deferred<object>();
+    link.command.mockReturnValueOnce(response.promise);
+    let sent!: Promise<void>;
+    act(() => { sent = workspace.respondApproval("session", approval(), "allow"); });
+    act(() => workspace.nativeTranscriptStatus("session", { ...status, approvals: [approval("new")] }));
+    await act(async () => { response.resolve({}); await sent; });
+    expect(conversation.approvals).toEqual([approval("new")]);
+    act(() => workspace.nativeTranscriptStatus("session", { ...status, approvals: [] }));
+    expect(conversation.approvals).toEqual([]);
+  });
+
+  it("withdraws the same approval from a Mono and its underlying session after a phone response", async () => {
+    link.nativeTranscript = true;
+    link.command.mockResolvedValue({});
+    await render("mono:one");
+    const status = { busy: true, error: null, hasTurns: true, userCount: 1, pendingId: null, approvals: [approval()] };
+    act(() => {
+      workspace.nativeTranscriptStatus("mono:one", status);
+      workspace.nativeTranscriptStatus("session", status);
+    });
+    await act(async () => { await workspace.respondApproval("mono:one", approval(), "allow"); });
+    expect(conversation.approvals).toEqual([]);
+    await render("session");
+    expect(conversation.approvals).toEqual([]);
+  });
+
+  it("retries a lost reply with the same receipt ID instead of delivering another decision", async () => {
+    link.nativeTranscript = true;
+    await render("session");
+    const status = { busy: true, error: null, hasTurns: true, userCount: 1, pendingId: null, approvals: [approval()] };
+    act(() => workspace.nativeTranscriptStatus("session", status));
+    // Model a desktop receipt: processing succeeded, but its first reply was lost.
+    let executions = 0;
+    const receipts = new Set<string>();
+    link.command.mockImplementation(async (_method, _params, id: string) => {
+      if (!receipts.has(id)) {
+        receipts.add(id);
+        executions++;
+        throw new Error("Reply lost");
+      }
+      return {};
+    });
+    await act(async () => {
+      await expect(workspace.respondApproval("session", approval(), "allow")).rejects.toThrow("Reply lost");
+    });
+    expect(conversation.approvals).toHaveLength(1);
+    await act(async () => { await workspace.respondApproval("session", approval(), "allow"); });
+    expect(executions).toBe(1);
+    expect(link.makeCommandId).toHaveBeenCalledTimes(1);
+    expect(conversation.approvals).toEqual([]);
+  });
+  it("ignores an old response after switching paired desktops", async () => {
+    link.nativeTranscript = true;
+    await render("session");
+    const status = { busy: true, error: null, hasTurns: true, userCount: 1, pendingId: null, approvals: [approval()] };
+    act(() => workspace.nativeTranscriptStatus("session", status));
+    const response = deferred<object>();
+    link.command.mockReturnValueOnce(response.promise);
+    let sent!: Promise<void>;
+    act(() => { sent = workspace.respondApproval("session", approval(), "allow"); });
+    const original = link.pairing;
+    link.pairing = { desktop: { fingerprint: "another-desktop" } };
+    try {
+      await render("session");
+      act(() => workspace.nativeTranscriptStatus("session", status));
+      await act(async () => { response.resolve({}); await sent; });
+      expect(conversation.approvals).toEqual([approval()]);
+    } finally { link.pairing = original; }
   });
 
   const question = (requestId: number) => ({

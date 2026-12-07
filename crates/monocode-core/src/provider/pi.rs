@@ -201,6 +201,7 @@ impl Protocol {
         {
             self.respond(
                 Control {
+                    approval_instance: None,
                     id,
                     decision: Decision::Deny,
                 },
@@ -929,6 +930,7 @@ impl Protocol {
                     if self.questions.contains_key(&id) {
                         self.respond(
                             Control {
+                                approval_instance: None,
                                 id: id.clone(),
                                 decision: Decision::Deny,
                             },
@@ -937,11 +939,15 @@ impl Protocol {
                         events.push(Event::QuestionResolved(id));
                     }
                 } else if method == "confirm" {
-                    self.approvals
-                        .insert(id.clone(), (v["id"].clone(), ApprovalReply::Pi, v.clone()));
+                    let instance = crate::agent::next_approval_instance();
+                    self.approvals.insert(
+                        id.clone(),
+                        (v["id"].clone(), ApprovalReply::Pi, v.clone(), instance),
+                    );
                     if self.pi.cancelling {
                         self.respond(
                             Control {
+                                approval_instance: None,
                                 id,
                                 decision: Decision::Deny,
                             },
@@ -949,13 +955,28 @@ impl Protocol {
                         )?;
                         return Ok(events);
                     }
+                    let title = v["title"].as_str().unwrap_or("Provider confirmation");
+                    let detail = v["message"].as_str().unwrap_or("");
+                    let subjects = super::grants::exact(title, &json!(detail))
+                        .into_iter()
+                        .collect();
+                    if self.offer(&id, subjects, title) {
+                        self.respond(
+                            Control {
+                                approval_instance: None,
+                                id,
+                                decision: Decision::Allow,
+                            },
+                            stdin,
+                        )?;
+                        return Ok(events);
+                    }
                     events.push(Event::Approval(Approval {
+                        instance,
+                        remember_scope: self.remember_scope(&id),
                         id,
-                        title: v["title"]
-                            .as_str()
-                            .unwrap_or("Provider confirmation")
-                            .into(),
-                        detail: v["message"].as_str().unwrap_or("").into(),
+                        title: title.into(),
+                        detail: detail.into(),
                         can_remember: false,
                     }));
                 } else if matches!(method, "select" | "input" | "editor") {
@@ -969,6 +990,7 @@ impl Protocol {
                     if self.pi.cancelling {
                         self.respond(
                             Control {
+                                approval_instance: None,
                                 id,
                                 decision: Decision::Deny,
                             },

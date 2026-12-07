@@ -28,6 +28,13 @@ fn latest_user(rows: &[Row]) -> Option<usize> {
     rows.iter()
         .rposition(|row| row.first && row.role == RowRole::User)
 }
+
+fn claude_boundary_usable(provider: &str, session_id: Option<&str>, turn_id: Option<&str>) -> bool {
+    if Kind::from_id(provider) != Kind::Claude {
+        return true;
+    }
+    turn_id.is_some_and(|id| provider::is_valid_claude_turn_boundary(session_id, id))
+}
 impl Conversation {
     pub(super) fn cancel_edit_last_turn(&mut self, cx: &mut Context<Self>) -> bool {
         if self.editing_last_turn.active || self.editing_last_turn.blocked {
@@ -118,6 +125,7 @@ impl Conversation {
             .turn
             .receipts()
             .iter()
+            .filter(|(row, _)| **row > turn)
             .max_by_key(|(row, _)| **row)
             .and_then(|(_, info)| info.provider_turn_id.clone());
         self.editing_last_turn.active = true;
@@ -127,7 +135,15 @@ impl Conversation {
         let id = self.summary.id;
         let binding = self.summary.provider_id.clone();
         let work = cx.background_executor().spawn(async move {
-            locked(&store)?.prepare_edit_last_turn(id, &rows, exact.as_deref())
+            let edit = locked(&store)?.prepare_edit_last_turn(id, &rows, exact.as_deref())?;
+            if !claude_boundary_usable(
+                edit.provider(),
+                Some(edit.provider_id.as_str()),
+                edit.provider_turn_id.as_deref(),
+            ) {
+                return Err("Claude Code cannot rewind this message".to_owned());
+            }
+            Ok(edit)
         });
         window.focus(&self.composer.input().focus_handle(cx), cx);
         cx.spawn(async move |this, cx| {
@@ -198,10 +214,9 @@ impl Conversation {
         let text = self.composer.input().read(cx).text().trim();
         if Builtin::Compact.is_typed(text)
             || Builtin::Mcp.is_typed(text)
-            || [Builtin::Btw, Builtin::Draft, Builtin::AddToFolder]
+            || [Builtin::Btw, Builtin::AddToFolder]
                 .iter()
                 .any(|command| command.consume(text).is_some())
-            || self.draft_active(cx)
         {
             self.turn
                 .set_status("Cancel message editing before running a local command");
@@ -290,7 +305,16 @@ impl Conversation {
             };
             // Provider confirmation is the only path to the destructive write.
             match locked(&store)?.finish_edit_last_turn(id, &edit, &binding) {
-                Ok(()) => Ok((edit, binding)),
+                Ok(()) => {
+                    if binding.is_empty() {
+                        locked(&store)?.reset_provider_id(id).map_err(|error| {
+                            format!(
+                                "Provider recovery required: Provider rewound, but local history changed: {error}"
+                            )
+                        })?;
+                    }
+                    Ok((edit, binding))
+                }
                 Err(error) => Err(format!(
                     "Provider recovery required: Provider rewound, but local history changed: {error}"
                 )),
@@ -304,7 +328,7 @@ impl Conversation {
                 match result {
                     Ok((edit,binding)) => {
                         this.editing_last_turn.prepared = None;
-                        this.summary.provider_id = Some(binding);
+                        this.summary.provider_id = (!binding.is_empty()).then_some(binding);
                         this.turn.retain_receipts(|row| row < edit.start);
                         this.transcript.update(cx,|view,cx| view.replace_history(edit.rows[..edit.start].to_vec(),cx));
                         this.summary.has_messages = edit.start > 0;
@@ -547,6 +571,69 @@ mod tests {
                 "Unsent edited prompt"
             );
             assert!(!chat.cancel_edit_last_turn(cx));
+        });
+    }
+
+    #[gpui::test]
+    fn claude_edit_requires_valid_turn_boundary_and_supports_rewind(cx: &mut TestAppContext) {
+        assert!(monocode_core::provider::supports_rewind(
+            monocode_core::provider::Kind::Claude
+        ));
+        assert!(!super::claude_boundary_usable("claude", Some("s"), None));
+        assert!(!super::claude_boundary_usable(
+            "claude",
+            Some("s"),
+            Some("turn-1")
+        ));
+        assert!(super::claude_boundary_usable(
+            "claude",
+            Some("s"),
+            Some("_p1")
+        ));
+        assert!(super::claude_boundary_usable(
+            "claude",
+            Some("s"),
+            Some("a1_p2")
+        ));
+        assert!(super::claude_boundary_usable(
+            "codex",
+            Some("s"),
+            Some("turn-1")
+        ));
+
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let mut session = store.create("claude", "/project").unwrap();
+        store.provider_id(session.id, "claude-sess").unwrap();
+        session.provider_id = Some("claude-sess".into());
+        let mut transcript = Transcript::default();
+        transcript.begin(RowRole::User);
+        transcript.append("Original");
+        transcript.begin(RowRole::Assistant);
+        transcript.append("Answer");
+        store.write_rows(session.id, 0, &transcript.rows).unwrap();
+
+        let chat = cx.new(|cx| Conversation::new(session, Database::new(store), cx));
+        let window = cx.add_window(|_, _| gpui::Empty);
+        window
+            .update(cx, |_, window, cx| {
+                chat.update(cx, |chat, cx| {
+                    chat.turn.set_loaded(true);
+                    chat.transcript
+                        .update(cx, |view, cx| view.patch(0, transcript.rows.clone(), cx));
+                    chat.begin_edit_last_turn(0, window, cx);
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+        chat.read_with(cx, |chat, _| {
+            assert!(!chat.editing_last_turn.pending());
+            assert!(
+                chat.turn
+                    .status()
+                    .contains("Claude Code cannot rewind this message"),
+                "unexpected status: {}",
+                chat.turn.status()
+            );
         });
     }
 }

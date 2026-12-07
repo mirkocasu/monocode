@@ -7,14 +7,22 @@ use crate::{
 use gpui::{AnyElement, Context, MouseButton, Role, Window, div, prelude::*, px};
 use monocode_core::agent::Decision;
 use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Default)]
 pub(super) struct State {
     current: RefCell<Option<String>>,
     motion: composer_shelf::Motion,
+    pub(super) saving: HashSet<String>,
+    pub(super) errors: HashMap<String, String>,
 }
 
 impl State {
+    pub(super) fn clear(&mut self) {
+        self.saving.clear();
+        self.errors.clear();
+    }
+
     fn sync(&self, id: Option<&str>, animate: bool) {
         let mut current = self.current.borrow_mut();
         if current.as_deref() != id {
@@ -44,10 +52,13 @@ impl Conversation {
         let deny_id = approval.id.clone();
         let session_id = approval.id.clone();
         let allow_id = approval.id.clone();
+        let always_id = approval.id.clone();
+        let saving = self.approval_ui.saving.contains(&approval.id);
         let actions = div()
             .flex_shrink_0()
             .flex()
             .items_center()
+            .when(saving, |d| d.opacity(0.5).cursor_default())
             .gap(px(6.))
             .child(
                 approval_button("approval-deny", "Deny")
@@ -65,6 +76,17 @@ impl Conversation {
                         .hover(|s| s.bg(content(0.1)))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.decide_notification_request(&session_id, Decision::Session, cx);
+                            window.focus(&this.composer_focus(cx), cx);
+                        })),
+                )
+            })
+            .when(approval.remember_scope.is_some(), |d| {
+                d.child(
+                    approval_button("approval-always", "Always allow")
+                        .bg(content(0.06))
+                        .hover(|s| s.bg(content(0.1)))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.decide_notification_request(&always_id, Decision::Always, cx);
                             window.focus(&this.composer_focus(cx), cx);
                         })),
                 )
@@ -101,6 +123,30 @@ impl Conversation {
                             .child(approval.title.clone()),
                     )
                     .child(actions),
+            )
+            .when_some(approval.remember_scope.clone(), |card, scope| {
+                card.child(
+                    div()
+                        .pb_1()
+                        .text_size(px(11.))
+                        .text_color(content(0.5))
+                        .child(scope),
+                )
+            })
+            .when_some(
+                self.approval_ui.errors.get(&approval.id).cloned(),
+                |card, error| {
+                    card.child(
+                        div()
+                            .id("approval-save-error")
+                            .debug_selector(|| "approval-save-error".into())
+                            .role(Role::Alert)
+                            .pb_1()
+                            .text_size(px(12.))
+                            .text_color(gpui::rgb(0xf87171))
+                            .child(error),
+                    )
+                },
             )
             .when(!approval.detail.is_empty(), |card| {
                 card.child(
@@ -188,10 +234,12 @@ mod tests {
 
     fn request(id: &str, can_remember: bool) -> Approval {
         Approval {
+            instance: monocode_core::agent::next_approval_instance(),
             id: id.into(),
             title: "Run a command?".into(),
             detail: "git status --short".into(),
             can_remember,
+            remember_scope: None,
         }
     }
 
@@ -308,6 +356,7 @@ mod tests {
             visual.refresh().unwrap();
             let control = receive.try_recv().unwrap();
             assert_eq!(control.id, id);
+            assert!(control.approval_instance.is_some());
             assert!(matches!(
                 (id, control.decision),
                 ("once", Decision::Allow)
@@ -320,6 +369,293 @@ mod tests {
         window
             .read_with(visual, |view, _| assert!(!view.turn.has_approvals()))
             .unwrap();
+    }
+
+    #[gpui::test]
+    fn always_allow_keeps_the_request_until_the_provider_confirms_saving(cx: &mut TestAppContext) {
+        let window = conversation(cx);
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let (send, receive) = std::sync::mpsc::channel();
+        window
+            .update(cx, |view, _, cx| {
+                view.turn.set_controls(send);
+                let mut approval = request("remember", false);
+                approval.remember_scope =
+                    Some("Remember this exact confirmation in this project.".into());
+                view.turn.push_approval(approval);
+                cx.notify();
+            })
+            .unwrap();
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        visual.refresh().unwrap();
+        assert!(visual.debug_bounds("approval-session").is_none());
+        let bounds = visual.debug_bounds("approval-always").unwrap();
+        visual.simulate_click(bounds.center(), Default::default());
+        visual.refresh().unwrap();
+        let control = receive.try_recv().unwrap();
+        assert_eq!(control.id, "remember");
+        assert!(matches!(control.decision, Decision::Always));
+        let deny = visual.debug_bounds("approval-deny").unwrap();
+        visual.simulate_click(deny.center(), Default::default());
+        visual.refresh().unwrap();
+        assert!(receive.try_recv().is_err());
+        window
+            .read_with(visual, |view, _| {
+                assert_eq!(view.turn.front_approval().unwrap().id, "remember");
+                assert_eq!(view.turn.status(), "Saving permission…");
+            })
+            .unwrap();
+        window
+            .update(visual, |view, _, cx| {
+                view.approval_ui.saving.remove("remember");
+                view.approval_ui.errors.insert(
+                    "remember".into(),
+                    "Cannot save permission. Try again or allow once.".into(),
+                );
+                view.turn.front_approval_mut().unwrap().remember_scope = None;
+                assert!(!view.decide_notification_request("remember", Decision::Always, cx));
+                cx.notify();
+            })
+            .unwrap();
+        visual.refresh().unwrap();
+        assert!(visual.debug_bounds("approval-always").is_none());
+        assert!(visual.debug_bounds("approval-save-error").is_some());
+        assert!(receive.try_recv().is_err());
+        let deny = visual.debug_bounds("approval-deny").unwrap();
+        visual.simulate_click(deny.center(), Default::default());
+        visual.refresh().unwrap();
+        assert!(matches!(
+            receive.try_recv().unwrap().decision,
+            Decision::Deny
+        ));
+        assert!(visual.debug_bounds("approval-shelf").is_none());
+    }
+
+    #[gpui::test]
+    fn mobile_approval_delivery_validates_instances_decisions_and_retries(cx: &mut TestAppContext) {
+        use serde_json::json;
+        let window = conversation(cx);
+        window
+            .update(cx, |view, _, cx| {
+                view.sync_approvals(vec![request("same", true), request("other", false)], vec![]);
+                let (send, receive) = std::sync::mpsc::channel();
+                view.turn.set_controls(send);
+                let old = view.mobile_approvals()[0].clone();
+                assert_eq!(old["detail"], "git status --short");
+                assert_eq!(old["decisions"].as_array().unwrap().len(), 3);
+                let mut params =
+                    json!({"requestId":"same", "token":old["token"], "decision":"bogus"});
+                assert!(view.mobile_respond_approval(&params, cx).is_err());
+                assert!(receive.try_recv().is_err());
+                params["decision"] = json!("session");
+                // The current instance, rather than just the provider's reusable ID.
+                view.sync_approvals(vec![request("same", true)], vec![]);
+                assert!(view.mobile_respond_approval(&params, cx).is_err());
+                let replacement = view.mobile_approvals()[0].clone();
+                assert_ne!(old["token"], replacement["token"]);
+                let reviewed_instance = view
+                    .turn
+                    .approvals()
+                    .iter()
+                    .find(|a| a.id == "same")
+                    .unwrap()
+                    .instance;
+                params["token"] = replacement["token"].clone();
+                assert!(view.mobile_respond_approval(&params, cx).is_ok());
+                let control = receive.try_recv().unwrap();
+                assert_eq!(control.id, "same");
+                assert_eq!(control.approval_instance, Some(reviewed_instance));
+                assert!(matches!(control.decision, Decision::Session));
+                assert!(view.mobile_respond_approval(&params, cx).is_err());
+                assert!(receive.try_recv().is_err());
+                let remaining = view.mobile_approvals()[0].clone();
+                params =
+                    json!({"requestId":"other", "token":remaining["token"], "decision":"session"});
+                assert!(view.mobile_respond_approval(&params, cx).is_err());
+                params["decision"] = json!("allow");
+                drop(receive);
+                assert!(view.mobile_respond_approval(&params, cx).is_err());
+                assert_eq!(
+                    view.turn.approvals().len(),
+                    1,
+                    "failed delivery retains the request"
+                );
+                let (send, receive) = std::sync::mpsc::channel();
+                view.turn.set_controls(send);
+                assert!(view.mobile_respond_approval(&params, cx).is_ok());
+                assert!(matches!(
+                    receive.try_recv().unwrap().decision,
+                    Decision::Allow
+                ));
+                assert_eq!(view.mobile_approvals(), json!([]));
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn desktop_resolution_withdraws_mobile_approval_and_remote_delivery_is_disabled(
+        cx: &mut TestAppContext,
+    ) {
+        use serde_json::json;
+        let window = conversation(cx);
+        window
+            .update(cx, |view, _, cx| {
+                let (send, receive) = std::sync::mpsc::channel();
+                view.turn.set_controls(send);
+                view.sync_approvals(vec![request("desktop", false)], vec![]);
+                let old = view.mobile_approvals()[0].clone();
+                assert!(view.decide_notification_request("desktop", Decision::Deny, cx));
+                assert!(matches!(
+                    receive.try_recv().unwrap().decision,
+                    Decision::Deny
+                ));
+                assert_eq!(view.mobile_approvals(), json!([]));
+                assert!(
+                    view.mobile_respond_approval(
+                        &json!({"requestId":"desktop", "token":old["token"], "decision":"allow"}),
+                        cx
+                    )
+                    .is_err()
+                );
+                view.sync_approvals(vec![request("remote", false)], vec![]);
+                view.summary.cwd = "remote://machine/project".into();
+                let remote = view.mobile_approvals()[0].clone();
+                assert_eq!(remote["decisions"], json!([]));
+                assert!(remote["unsupported"].is_string());
+                assert!(
+                    view.mobile_respond_approval(
+                        &json!({"requestId":"remote", "token":remote["token"], "decision":"allow"}),
+                        cx
+                    )
+                    .is_err()
+                );
+                assert!(receive.try_recv().is_err());
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn runtime_batches_reuse_ids_without_reordering_the_desktop_queue(cx: &mut TestAppContext) {
+        use crate::runtime::ApprovalUpdates;
+        use serde_json::json;
+        let window = conversation(cx);
+        window
+            .update(cx, |v, _, cx| {
+                let (send, receive) = std::sync::mpsc::channel();
+                v.turn.set_controls(send);
+                v.sync_approvals(vec![request("x", true), request("y", false)], vec![]);
+                let old = v.mobile_approvals()[0].clone();
+                // Repeated requests replace context in place, without moving the
+                // active shelf behind another pending request.
+                let mut replacement = request("x", false);
+                replacement.detail = "new command".into();
+                let mut batch = ApprovalUpdates::default();
+                batch.request(replacement.clone());
+                batch.resolve("x".into());
+                batch.request(replacement);
+                v.sync_approvals(batch.pending, batch.resolved);
+                assert_eq!(v.turn.approvals()[0].id, "x");
+                assert_eq!(v.turn.approvals()[0].detail, "new command");
+                assert!(
+                    v.mobile_respond_approval(
+                        &json!({"requestId":"x","token":old["token"],"decision":"allow"}),
+                        cx
+                    )
+                    .is_err()
+                );
+                let phone = v.mobile_approvals()[0].clone();
+                // A provider resolves the instance while a phone command is on
+                // the wire. This uses the same batch application as conversation.rs.
+                let mut batch = ApprovalUpdates::default();
+                batch.resolve("x".into());
+                v.sync_approvals(batch.pending, batch.resolved);
+                assert_eq!(v.turn.approvals()[0].id, "y");
+                assert!(
+                    v.mobile_respond_approval(
+                        &json!({"requestId":"x","token":phone["token"],"decision":"allow"}),
+                        cx
+                    )
+                    .is_err()
+                );
+                assert!(receive.try_recv().is_err());
+                let mut batch = ApprovalUpdates::default();
+                batch.resolve("x".into());
+                batch.request(request("x", true));
+                v.sync_approvals(batch.pending, batch.resolved);
+                assert_eq!(v.turn.approvals()[1].id, "x");
+                let current = v.mobile_approvals()[1].clone();
+                let params = json!({"requestId":"x","token":current["token"],"decision":"allow"});
+                assert!(v.mobile_respond_approval(&params, cx).is_ok());
+                assert!(
+                    v.mobile_respond_approval(&params, cx).is_err(),
+                    "a second phone cannot submit the same instance"
+                );
+                assert_eq!(receive.try_recv().unwrap().id, "x");
+                assert!(receive.try_recv().is_err());
+                let mut batch = ApprovalUpdates::default();
+                batch.request(request("y", false));
+                batch.resolve("y".into());
+                v.sync_approvals(batch.pending, batch.resolved);
+                assert!(!v.turn.has_approvals());
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn incomplete_mobile_context_has_no_decisions_and_cannot_be_submitted(cx: &mut TestAppContext) {
+        use serde_json::json;
+        let window = conversation(cx);
+        window
+            .update(cx, |v, _, cx| {
+                let (send, receive) = std::sync::mpsc::channel();
+                v.turn.set_controls(send);
+                let mut approval = request("large", true);
+                approval.detail = "👋\"\n".repeat(20_000);
+                v.sync_approvals(vec![approval], vec![]);
+                let prompts = v.mobile_approvals();
+                assert!(prompts.to_string().len() < 400_000);
+                assert_eq!(prompts[0]["decisions"], json!([]));
+                assert!(
+                    v.mobile_respond_approval(
+                        &json!({"requestId":"large","token":prompts[0]["token"],"decision":"allow"}),
+                        cx
+                    )
+                    .unwrap_err()
+                    .contains("too large")
+                );
+                assert!(receive.try_recv().is_err());
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn a_replaced_visible_desktop_shelf_updates_its_actions_without_moving_the_queue(
+        cx: &mut TestAppContext,
+    ) {
+        let window = conversation(cx);
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let (send, receive) = std::sync::mpsc::channel();
+        window
+            .update(cx, |v, _, cx| {
+                v.turn.set_controls(send);
+                v.sync_approvals(vec![request("x", true), request("y", false)], vec![]);
+                cx.notify();
+            })
+            .unwrap();
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        visual.refresh().unwrap();
+        assert!(visual.debug_bounds("approval-session").is_some());
+        window
+            .update(visual, |v, _, cx| {
+                v.sync_approvals(vec![request("x", false)], vec![]);
+                cx.notify();
+            })
+            .unwrap();
+        visual.refresh().unwrap();
+        assert!(visual.debug_bounds("approval-session").is_none());
+        let allow = visual.debug_bounds("approval-allow").unwrap();
+        visual.simulate_click(allow.center(), Default::default());
+        assert_eq!(receive.try_recv().unwrap().id, "x");
     }
 
     #[gpui::test]

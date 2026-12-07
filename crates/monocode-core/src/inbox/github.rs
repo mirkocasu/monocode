@@ -10,12 +10,26 @@ use super::{Status, Thread};
 use crate::scm::split_github_repo;
 use serde::Deserialize;
 use std::path::Path;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 const MAX_PR_DIFF_BYTES: usize = 2 * 1024 * 1024;
 /// `gh auth status` asks GitHub; a refresh and a heartbeat right after it do not.
 const STATUS_TTL: Duration = Duration::from_secs(60);
 static STATUS: Ttl<Status> = Ttl::new();
+/// The `gh` login, looked up once it succeeds.
+static VIEWER: Mutex<Option<String>> = Mutex::new(None);
+
+pub(super) fn viewer(cwd: &Path) -> Option<String> {
+    let mut cached = VIEWER.lock().ok()?;
+    if cached.is_none() {
+        *cached = super::run_gh(cwd, &["api", "user", "--jq", ".login"], false)
+            .ok()
+            .map(|login| login.trim().to_owned())
+            .filter(|login| !login.is_empty());
+    }
+    cached.clone()
+}
 
 pub(super) struct Github<'a> {
     pub cwd: &'a Path,
@@ -58,11 +72,17 @@ impl Adapter for Github<'_> {
     /// There is nothing to store: asking again is the whole of "connecting".
     fn connect(&self, _: Credentials) -> Result<Status, String> {
         STATUS.clear();
+        if let Ok(mut viewer) = VIEWER.lock() {
+            *viewer = None;
+        }
         self.status()
     }
 
     fn disconnect(&self, _url: &str) -> Result<Status, String> {
         STATUS.clear();
+        if let Ok(mut viewer) = VIEWER.lock() {
+            *viewer = None;
+        }
         self.status()
     }
 
@@ -83,6 +103,7 @@ impl Adapter for Github<'_> {
                     repo,
                     kind,
                     filters.assigned_to_me,
+                    filters.fetch_author().unwrap_or_default(),
                     filters.fetch_state(),
                     request.limit,
                 )
@@ -181,9 +202,9 @@ fn parse_github_repositories(json: &str) -> Result<Vec<String>, String> {
 
 fn item_fields(kind: &str) -> &'static str {
     if kind == "pr" {
-        "number,title,url,state,createdAt,updatedAt,labels,assignees,isDraft"
+        "number,title,url,state,createdAt,updatedAt,labels,assignees,author,isDraft"
     } else {
-        "number,title,url,state,stateReason,createdAt,updatedAt,labels,assignees"
+        "number,title,url,state,stateReason,createdAt,updatedAt,labels,assignees,author"
     }
 }
 
@@ -192,6 +213,7 @@ pub(super) fn git_github_work_items_for(
     repo: &str,
     kind: &str,
     assigned_to_me: bool,
+    author: &str,
     state: &str,
     limit: u32,
 ) -> Result<Vec<Item>, String> {
@@ -222,6 +244,11 @@ pub(super) fn git_github_work_items_for(
     if assigned_to_me {
         args.push("--assignee".into());
         args.push("@me".into());
+    }
+    let author = author.trim();
+    if !author.is_empty() {
+        args.push("--author".into());
+        args.push(author.to_string());
     }
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let json = super::run_gh(root, &refs, false)?;
@@ -1222,6 +1249,8 @@ fn parse_github_work_items(json: &str, kind: &str, repo: &str) -> Result<Vec<Ite
         #[serde(default)]
         assignees: Vec<RowAssignee>,
         #[serde(default)]
+        author: Option<RowAssignee>,
+        #[serde(default)]
         is_draft: bool,
     }
     let rows: Vec<Row> = serde_json::from_str(json).map_err(|error| error.to_string())?;
@@ -1253,6 +1282,13 @@ fn parse_github_work_items(json: &str, kind: &str, repo: &str) -> Result<Vec<Ite
                     login: assignee.login,
                 })
                 .collect(),
+            author: row
+                .author
+                .map(|author| Person {
+                    avatar_url: github_avatar_url(&author.login),
+                    login: author.login,
+                })
+                .unwrap_or_default(),
             draft: row.is_draft,
             repo: repo.to_string(),
             ..Item::default()
@@ -1419,5 +1455,17 @@ mod tests {
         )
         .unwrap();
         assert_eq!(repos, ["me/app", "acme/app"]);
+    }
+
+    #[test]
+    fn list_rows_carry_their_author() {
+        let json = r#"[
+            {"number":1,"title":"A","url":"u","state":"OPEN","author":{"login":"octocat"}},
+            {"number":2,"title":"B","url":"u","state":"OPEN","author":null}
+        ]"#;
+        let items = parse_github_work_items(json, "pr", "acme/app").unwrap();
+        assert_eq!(items[0].author.login, "octocat");
+        assert!(items[0].author.avatar_url.contains("octocat"));
+        assert_eq!(items[1].author, Person::default());
     }
 }

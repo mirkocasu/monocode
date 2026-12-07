@@ -352,6 +352,28 @@ impl Shell {
         self.show_app_view(AppView::Inbox, window, cx);
     }
 
+    /// A link to a work item: shown in the Inbox when it can show it, otherwise
+    /// in the browser.
+    pub(super) fn open_work_link(
+        &mut self,
+        url: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ensure_background_inbox(window, cx);
+        let Some(inbox) = self
+            .inbox
+            .clone()
+            .filter(|inbox| inbox.read(cx).can_open(url))
+        else {
+            cx.open_url(url);
+            return;
+        };
+        // Select before the view activates, so it does not pick a row first.
+        inbox.update(cx, |inbox, cx| inbox.open_url(url, cx));
+        self.open_inbox(window, cx);
+    }
+
     /// See [`inbox::Inbox::heartbeat_items`]; None while no Inbox exists.
     pub(crate) fn inbox_for_heartbeat(
         &self,

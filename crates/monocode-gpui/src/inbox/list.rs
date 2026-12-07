@@ -1,6 +1,6 @@
 use super::{
-    Event, Inbox,
-    detail::{Linked, attention_label, status_color, status_icon},
+    Event, Inbox, avatar,
+    detail::{Linked, Tab, attention_label, status_color, status_icon},
     ui::{
         action, caption, menu_row, message, notice, partial_summary, provider_mark, sentence,
         sentence_plural,
@@ -14,7 +14,7 @@ use crate::{
 };
 use gpui::{
     AnyElement, App, Context, CursorStyle, Entity, FontWeight, MouseButton, Role, SharedString,
-    div, prelude::*, px,
+    Window, div, prelude::*, px,
 };
 use monocode_core::inbox::{self as model, Item, Provider, Snapshot, ViewState};
 use std::{
@@ -30,9 +30,21 @@ const OPEN_FRESH: Duration = Duration::from_secs(20);
 /// the poll period of an Inbox nobody is looking at.
 const HEARTBEAT_FRESH: Duration = Duration::from_secs(300);
 
+/// Progress of a link that points at an item the list does not hold.
+pub(super) enum LinkNotice {
+    Loading(String),
+    Failed { url: String, message: String },
+}
+
+/// Links followed from item to item stop growing after this many steps.
+const BACK_LIMIT: usize = 20;
+
 pub(super) struct State {
     pub(super) state: ViewState,
     pub(super) snapshot: Snapshot,
+    /// Authors offered by the filter menu, most active first. Kept from the
+    /// last fetch that wasn't narrowed to one author.
+    pub(super) authors: Vec<model::Person>,
     pub(super) unread: usize,
     pub(super) item_index: HashMap<String, usize>,
     /// What each row shows that is derived from its item, one per item of the
@@ -41,6 +53,14 @@ pub(super) struct State {
     pub(super) linked: Vec<Linked>,
     pub(super) search: Entity<Input>,
     pub(super) selected: Option<String>,
+    /// The item opened from a link when the list does not contain it.
+    pub(super) pinned: Option<Item>,
+    /// The current row was picked by the inbox, not the reader, so following a
+    /// link from it leaves nothing to go back to.
+    pub(super) auto_selected: bool,
+    pub(super) back: Vec<Item>,
+    pub(super) link_notice: Option<LinkNotice>,
+    pub(super) link_request: u64,
     pub(super) loading: bool,
     pub(super) error: Option<String>,
     pub(super) filters_open: bool,
@@ -160,7 +180,30 @@ pub(super) fn merge(previous: &Snapshot, mut fresh: Snapshot) -> Snapshot {
     if kept {
         model::sort_newest_first(&mut fresh.items);
     }
+    for (&provider, login) in &previous.viewers {
+        fresh
+            .viewers
+            .entry(provider)
+            .or_insert_with(|| login.clone());
+    }
     fresh
+}
+
+/// Every author in `items`, most items first, then by login.
+fn authors(items: &[Item]) -> Vec<model::Person> {
+    let mut counts = HashMap::<String, (usize, model::Person)>::new();
+    for item in items
+        .iter()
+        .filter(|item| item.provider.has_authors() && !item.author.login.is_empty())
+    {
+        counts
+            .entry(item.author.login.to_lowercase())
+            .or_insert_with(|| (0, item.author.clone()))
+            .0 += 1;
+    }
+    let mut authors = counts.into_values().collect::<Vec<_>>();
+    authors.sort_by(|(a, x), (b, y)| b.cmp(a).then_with(|| x.login.cmp(&y.login)));
+    authors.into_iter().map(|(_, person)| person).collect()
 }
 
 fn matches_partial_failure(
@@ -312,8 +355,23 @@ impl Inbox {
             return;
         }
         let snapshot = merge(&self.list.snapshot, snapshot);
+        if self.list.state.filters.fetch_author().is_none() || self.list.authors.is_empty() {
+            self.list.authors = authors(&snapshot.items);
+        }
         self.list.state.seen.seed(&snapshot.items);
         self.set_snapshot(snapshot, cx);
+        cx.set_global(crate::inbox::Catalog {
+            items: self.list.snapshot.items.clone().into(),
+            at: Instant::now(),
+        });
+        if self
+            .list
+            .pinned
+            .as_ref()
+            .is_some_and(|p| self.list.item_index.contains_key(&p.key()))
+        {
+            self.list.pinned = None;
+        }
         self.list.fetched = Some((scope, started));
         self.connections_service.update(cx, |connections, cx| {
             connections.record(&self.list.snapshot, cx)
@@ -356,7 +414,7 @@ impl Inbox {
             && self.list.selected.is_none()
             && let Some(key) = self.first_visible_key(cx)
         {
-            self.select(key, cx);
+            self.auto_select(key, cx);
         }
         if std::mem::take(&mut self.list.refresh_queued) {
             self.refresh(cx);
@@ -412,6 +470,7 @@ impl Inbox {
         let age = monocode_core::time::now_ms().saturating_sub(*fetched);
         if *scope != self.fetch_scope()
             || filters.assigned_to_me
+            || filters.fetch_author().is_some()
             || filters.fetch_state() != "open"
             || *fetched <= since
             || age > HEARTBEAT_FRESH.as_millis() as u64
@@ -461,12 +520,20 @@ impl Inbox {
         )
     }
 
+    fn viewer(&self) -> &str {
+        self.list
+            .snapshot
+            .viewers
+            .get(&self.list.state.source)
+            .map_or("", String::as_str)
+    }
+
     /// Positions in `snapshot.items` of the items the filters and search let through.
     pub(super) fn visible_indices(&self, cx: &App) -> Vec<usize> {
         let matcher = self
             .list
             .state
-            .matcher(self.list.search.read(cx).text().as_ref());
+            .matcher(self.list.search.read(cx).text().as_ref(), self.viewer());
         self.list
             .snapshot
             .items
@@ -489,9 +556,169 @@ impl Inbox {
             .and_then(|&ix| items.get(ix))
             .filter(|item| &item.key() == key)
             .or_else(|| items.iter().find(|item| &item.key() == key))
+            .or(self.list.pinned.as_ref().filter(|item| &item.key() == key))
             .cloned()
     }
+    /// A row the reader picks replaces any link still loading.
     pub(super) fn select(&mut self, key: String, cx: &mut Context<Self>) {
+        self.cancel_link();
+        self.pick(key, cx);
+    }
+    /// The inbox picks a row itself, such as the first one once the list
+    /// loads. A link still loading replaces it when it arrives.
+    pub(super) fn auto_select(&mut self, key: String, cx: &mut Context<Self>) {
+        self.pick(key, cx);
+        self.list.auto_selected = true;
+    }
+    /// A row picked from the rail starts a fresh trail of linked items.
+    fn pick(&mut self, key: String, cx: &mut Context<Self>) {
+        if self.list.selected.as_ref() == Some(&key) {
+            return;
+        }
+        self.list.back.clear();
+        self.list.auto_selected = false;
+        if self
+            .list
+            .pinned
+            .as_ref()
+            .is_some_and(|item| item.key() != key)
+        {
+            self.list.pinned = None;
+        }
+        self.show(key, cx);
+    }
+    /// Whether `open_url` would show `url` here rather than leave it to the
+    /// browser.
+    pub(crate) fn can_open(&self, url: &str) -> bool {
+        model::link_target(url).is_some()
+            || model::find_linked(&self.list.snapshot.items, url).is_some()
+            || self
+                .list
+                .pinned
+                .as_ref()
+                .is_some_and(|item| model::find_linked(std::slice::from_ref(item), url).is_some())
+    }
+    /// Follow a link to a work item. Items the list holds open directly;
+    /// GitHub and Linear items it does not hold are fetched and shown without
+    /// joining the list. Returns false for links that belong to the browser.
+    pub(crate) fn open_url(&mut self, url: &str, cx: &mut Context<Self>) -> bool {
+        self.cancel_link();
+        let target = model::link_target(url);
+        let tab = match &target {
+            Some(model::LinkTarget::GitHub(work)) if work.kind == "pr" => {
+                let lower = url.to_ascii_lowercase();
+                if lower.contains("/files") {
+                    Tab::Code
+                } else if lower.contains("/checks") {
+                    Tab::Checks
+                } else {
+                    Tab::Summary
+                }
+            }
+            _ => Tab::Summary,
+        };
+        let known = model::find_linked(&self.list.snapshot.items, url)
+            .or(self
+                .list
+                .pinned
+                .as_ref()
+                .filter(|item| model::find_linked(std::slice::from_ref(*item), url).is_some()))
+            .cloned();
+        if let Some(item) = known {
+            self.go_to(item, tab, cx);
+            return true;
+        }
+        let Some(target) = target else {
+            return false;
+        };
+        let label = match &target {
+            model::LinkTarget::GitHub(work) => format!("{}#{}", work.repo, work.number),
+            model::LinkTarget::Linear { identifier, .. } => identifier.clone(),
+        };
+        let service = self.service.clone();
+        let projects = self.projects.clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { service.linked_item(&target, &projects) });
+        self.await_link(url.to_owned(), label, tab, task, cx);
+        true
+    }
+    /// Show the item `task` looks up once it arrives, unless the reader has
+    /// moved on by then.
+    pub(super) fn await_link(
+        &mut self,
+        url: String,
+        label: String,
+        tab: Tab,
+        task: gpui::Task<Result<Item, String>>,
+        cx: &mut Context<Self>,
+    ) {
+        let request = self.list.link_request;
+        self.list.link_notice = Some(LinkNotice::Loading(label));
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.list.link_request != request {
+                    return;
+                }
+                match result {
+                    Ok(item) => {
+                        this.list.link_notice = None;
+                        this.go_to(item, tab, cx);
+                    }
+                    Err(message) => {
+                        this.list.link_notice = Some(LinkNotice::Failed { url, message })
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+    /// Forget any lookup still in flight, so it cannot replace a selection
+    /// made after it started.
+    pub(super) fn cancel_link(&mut self) {
+        self.list.link_request += 1;
+        self.list.link_notice = None;
+    }
+    pub(super) fn go_to(&mut self, item: Item, tab: Tab, cx: &mut Context<Self>) {
+        if self.list.selected.as_ref() == Some(&item.key()) {
+            self.set_tab(tab, cx);
+            return;
+        }
+        let automatic = std::mem::take(&mut self.list.auto_selected);
+        if let Some(current) = self.item().filter(|_| !automatic) {
+            self.list.back.push(current);
+            if self.list.back.len() > BACK_LIMIT {
+                self.list.back.remove(0);
+            }
+        }
+        self.follow(item, tab, cx);
+    }
+    pub(super) fn go_back(&mut self, cx: &mut Context<Self>) {
+        self.cancel_link();
+        if let Some(item) = self.list.back.pop() {
+            self.follow(item, Tab::Summary, cx);
+        }
+    }
+    fn follow(&mut self, item: Item, tab: Tab, cx: &mut Context<Self>) {
+        let key = item.key();
+        self.list.pinned =
+            (!self.list.snapshot.items.iter().any(|i| i.key() == key)).then_some(item.clone());
+        if item.provider != self.list.state.source {
+            self.list.state.source = item.provider;
+            if !self.save.loaded {
+                self.save.edited.source = true;
+            }
+            self.save(cx);
+        }
+        self.show(key, cx);
+        if tab != Tab::Summary {
+            self.set_tab(tab, cx);
+        }
+    }
+    fn show(&mut self, key: String, cx: &mut Context<Self>) {
         if self.list.selected.as_ref() == Some(&key) {
             return;
         }
@@ -508,24 +735,39 @@ impl Inbox {
         self.load_detail(true, cx);
         cx.notify();
     }
+    /// Puts an item an action returned in place of the one it was run on,
+    /// whether that sits in the list or is pinned from outside it.
+    pub(super) fn replace_item(&mut self, key: &str, item: Item) {
+        if let Some(pinned) = self.list.pinned.as_mut().filter(|i| i.key() == key) {
+            *pinned = item.clone();
+        }
+        if let Some(old) = self.list.snapshot.items.iter_mut().find(|i| i.key() == key) {
+            *old = item;
+        }
+    }
     pub(super) fn deselect(&mut self, cx: &mut Context<Self>) {
         self.list.selected = None;
+        self.list.pinned = None;
+        self.list.back.clear();
         self.reset_detail(cx);
         cx.notify();
     }
 
     pub(super) fn change_source(&mut self, source: Provider, cx: &mut Context<Self>) {
+        self.cancel_link();
         self.list.state.source = source;
         if !self.save.loaded {
             self.save.edited.source = true;
         }
         self.list.selected = None;
+        self.list.pinned = None;
+        self.list.back.clear();
         self.reset_detail(cx);
         self.list
             .search
             .update(cx, |input, cx| input.set_text(String::new(), cx));
         if let Some(key) = self.first_visible_key(cx) {
-            self.select(key, cx);
+            self.auto_select(key, cx);
         }
         self.save(cx);
         cx.notify();
@@ -543,6 +785,14 @@ impl Inbox {
             })
             .collect::<Vec<_>>();
         let visible = self.visible_indices(cx);
+        // An item opened from a link leads the rail until another row is picked.
+        let show_pinned = self.list.pinned.as_ref().is_some_and(|pinned| {
+            pinned.provider == self.list.state.source
+                && visible
+                    .iter()
+                    .all(|&ix| self.list.rows[ix].key != pinned.key())
+        });
+        let rail_count = visible.len() + usize::from(show_pinned);
         let sources = div()
             .h(px(PANE_HEADER_HEIGHT))
             .px(px(8.))
@@ -751,7 +1001,7 @@ impl Inbox {
             .child(sources)
             .when(!connected.is_empty(), |d| d.child(tools))
             .children(notices)
-            .child(if visible.is_empty() {
+            .child(if rail_count == 0 {
                 div()
                     .id("inbox-list-scroll")
                     .role(Role::ListBox)
@@ -776,14 +1026,29 @@ impl Inbox {
                     .child(
                         gpui::uniform_list(
                             "inbox-list-scroll",
-                            visible.len(),
+                            rail_count,
                             cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
-                                visible[range]
-                                    .iter()
-                                    .filter_map(|&ix| Some((ix, this.list.snapshot.items.get(ix)?)))
-                                    // The gap between rows, under each row: rows keep one height.
-                                    .map(|(ix, item)| {
-                                        div().w_full().pb(px(2.)).child(this.list_row(ix, item, cx))
+                                let offset = usize::from(show_pinned);
+                                range
+                                    .filter_map(|pos| {
+                                        if show_pinned && pos == 0 {
+                                            let pinned = this.list.pinned.as_ref()?;
+                                            let key = pinned.key();
+                                            let sessions = this.related_sessions(pinned).len();
+                                            Some(div().w_full().pb(px(2.)).child(
+                                                this.list_row_data(key, sessions, pinned, cx),
+                                            ))
+                                        } else {
+                                            let ix = *visible.get(pos.checked_sub(offset)?)?;
+                                            let item = this.list.snapshot.items.get(ix)?;
+                                            // The gap between rows, under each row: rows keep one height.
+                                            Some(
+                                                div()
+                                                    .w_full()
+                                                    .pb(px(2.))
+                                                    .child(this.list_row(ix, item, cx)),
+                                            )
+                                        }
                                     })
                                     .collect()
                             }),
@@ -822,8 +1087,16 @@ impl Inbox {
 
     fn list_row(&self, ix: usize, item: &Item, cx: &mut Context<Self>) -> AnyElement {
         let RowData { key, sessions } = &self.list.rows[ix];
-        let key = key.clone();
-        let sessions = *sessions;
+        self.list_row_data(key.clone(), *sessions, item, cx)
+    }
+
+    fn list_row_data(
+        &self,
+        key: String,
+        sessions: usize,
+        item: &Item,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let active = self.list.selected.as_ref() == Some(&key);
         let unread = self.list.state.seen.unseen(item);
         let tracker = item.provider.is_tracker();
@@ -935,6 +1208,7 @@ impl Inbox {
     fn filters_active(&self) -> bool {
         let f = &self.list.state.filters;
         f.assigned_to_me
+            || (self.list.state.source.has_authors() && !f.authors.is_empty())
             || !f.hidden_projects.is_empty()
             || !f.hidden_linear_projects.is_empty()
             || !f.hidden_kinds.is_empty()
@@ -963,7 +1237,86 @@ impl Inbox {
         }
         cx.notify();
     }
-    pub(super) fn filters_menu(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// Only a change to the single fetched author needs a new fetch.
+    fn set_authors(&mut self, change: impl FnOnce(&mut Vec<String>), cx: &mut Context<Self>) {
+        let before = self.list.state.filters.fetch_author().map(str::to_owned);
+        change(&mut self.list.state.filters.authors);
+        let refetch = before.as_deref() != self.list.state.filters.fetch_author();
+        self.filters_changed(refetch, cx);
+    }
+    fn author_rows(&self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let source = self.list.state.source;
+        let f = &self.list.state.filters;
+        let viewer = self.viewer().to_owned();
+        let mut rows = vec![
+            caption("AUTHOR").into_any_element(),
+            menu_row("inbox-author-any", "Anyone", f.authors.is_empty())
+                .on_click(cx.listener(|this, _, _, cx| this.set_authors(Vec::clear, cx)))
+                .into_any_element(),
+            menu_row(
+                "inbox-author-me",
+                "Created by me",
+                f.authors.iter().any(|a| a == model::ME),
+            )
+            .when(!viewer.is_empty(), |row| {
+                row.child(avatar::image(source, &viewer, "", 14., window, cx))
+            })
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.set_authors(|authors| toggle(authors, model::ME.into()), cx)
+            }))
+            .into_any_element(),
+        ];
+        let mut people = self
+            .list
+            .authors
+            .iter()
+            .filter(|p| !p.login.eq_ignore_ascii_case(&viewer))
+            .take(10)
+            .cloned()
+            .collect::<Vec<_>>();
+        for login in &f.authors {
+            if login != model::ME && !people.iter().any(|p| p.login.eq_ignore_ascii_case(login)) {
+                people.push(model::Person {
+                    login: login.clone(),
+                    avatar_url: String::new(),
+                });
+            }
+        }
+        for (ix, person) in people.into_iter().enumerate() {
+            let login = person.login.clone();
+            rows.push(
+                menu_row(
+                    format!("inbox-author-{ix}"),
+                    person.login.clone(),
+                    f.authors.iter().any(|a| a.eq_ignore_ascii_case(&login)),
+                )
+                .child(avatar::image(
+                    source,
+                    &person.login,
+                    &person.avatar_url,
+                    14.,
+                    window,
+                    cx,
+                ))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let login = login.clone();
+                    this.set_authors(
+                        |authors| match authors.iter().position(|a| a.eq_ignore_ascii_case(&login))
+                        {
+                            Some(ix) => {
+                                authors.remove(ix);
+                            }
+                            None => authors.push(login),
+                        },
+                        cx,
+                    )
+                }))
+                .into_any_element(),
+            );
+        }
+        rows
+    }
+    pub(super) fn filters_menu(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let weak = cx.entity().downgrade();
         let f = &self.list.state.filters;
         let tracker = self.list.state.source.is_tracker();
@@ -983,8 +1336,11 @@ impl Inbox {
                 this.filters_changed(true, cx);
             }))
             .into_any_element(),
-            caption("UPDATED").into_any_element(),
         ];
+        if self.list.state.source.has_authors() {
+            rows.extend(self.author_rows(window, cx));
+        }
+        rows.push(caption("UPDATED").into_any_element());
         for (time, label) in [
             ("all", "Any time"),
             ("today", "Today"),

@@ -35,12 +35,17 @@ fn transport_error(message: String, mutating: bool) -> RewindError {
 }
 
 pub fn supports_rewind(kind: Kind) -> bool {
-    matches!(kind, Kind::Codex | Kind::Pi | Kind::Omp | Kind::OpenCode)
+    matches!(
+        kind,
+        Kind::Claude | Kind::Codex | Kind::Pi | Kind::Omp | Kind::OpenCode
+    )
 }
 
 /// Runs on a worker, after the caller has reserved its conversation. Returns the
 /// provider binding to persist with the confirmed local truncation. Pi forks to
-/// a new session; Codex keeps the current thread. No prompt is sent here.
+/// a new session; Codex keeps the current thread; Claude resumes truncated at
+/// the turn's boundary (or returns empty string for the first turn to start a
+/// fresh conversation). No prompt is sent here.
 pub fn rewind_last_turn(
     request: Request,
     before_turn: Option<&str>,
@@ -50,6 +55,9 @@ pub fn rewind_last_turn(
     }
     if request.kind == Kind::OpenCode {
         return super::opencode::rewind(&request, before_turn);
+    }
+    if request.kind == Kind::Claude {
+        return rewind_claude(&request, before_turn);
     }
     let session = request
         .provider_id
@@ -132,6 +140,74 @@ pub fn rewind_last_turn(
         json!({"threadId":session,"beforeTurnId":before_turn}),
     )?;
     Ok(session.into())
+}
+
+fn rewind_claude(request: &Request, before_turn: Option<&str>) -> Result<String, RewindError> {
+    let raw = before_turn
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .ok_or("Claude Code cannot rewind this message")?;
+    let session = request
+        .provider_id
+        .as_deref()
+        .filter(|id| !id.trim().is_empty());
+    let boundary = claude::parse_turn_boundary(raw)
+        .filter(|_| !session.is_some_and(|id| claude::is_sealed_boundary(id, raw)))
+        .ok_or("Claude Code cannot rewind this message")?;
+    if !boundary.resume_at.is_empty() && session.is_none() {
+        return Err("Claude Code cannot rewind this message".into());
+    }
+    parked::forget(&parked::Binding::request(request));
+    if let Some(session_id) = session {
+        claude::forget_session(session_id, &request.settings.account.id, &request.cwd);
+    }
+    if boundary.resume_at.is_empty() {
+        // Nothing comes before the first turn, so its replacement starts over.
+        return Ok(String::new());
+    }
+    let session = session.unwrap();
+    let mut command = launch::command(request)?;
+    claude::configure(&mut command, request, None, Some(&boundary));
+    let mut wire = parked::Wire::spawn(&mut command, request)?;
+    write_json(
+        &mut wire.stdin,
+        json!({"type":"control_request","request_id":"native-init","request":{"subtype":"initialize"}}),
+    )
+    .map_err(|_| RewindError::from("Claude Code could not rewind this conversation"))?;
+    let deadline = Instant::now() + deadlines::rewind_request(Kind::Claude, "initialize");
+    loop {
+        let Some(wait) = deadline.checked_duration_since(Instant::now()) else {
+            return Err("Claude Code could not rewind this conversation".into());
+        };
+        match wire.rx.recv_timeout(wait) {
+            Ok(Ok(line)) => {
+                let Ok(value) = serde_json::from_slice::<Value>(&line) else {
+                    continue;
+                };
+                if value["type"] == "control_response" {
+                    let request_id = &value["response"]["request_id"];
+                    if request_id.is_null() || request_id == "native-init" {
+                        if value["response"]["subtype"] == "error" {
+                            return Err("Claude Code could not rewind this conversation".into());
+                        }
+                        break;
+                    }
+                }
+                if value["type"] == "system"
+                    && matches!(value["subtype"].as_str(), Some("init" | "initialized"))
+                {
+                    break;
+                }
+            }
+            Ok(Err(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                // A refused resume makes Claude exit before it answers initialize.
+                return Err("Claude Code could not rewind this conversation".into());
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+    }
+    claude::record_rewind(request, session, boundary);
+    Ok(session.to_owned())
 }
 
 fn last_fork_entry(data: &Value) -> Result<String, String> {
@@ -340,5 +416,196 @@ mod tests {
         );
         assert_eq!(pi_binding(&json!({"sessionId":"/tmp/session.jsonl"})), None);
         assert_eq!(pi_binding(&json!({"sessionId":" "})), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claude_rewind_resumes_truncated_and_persists_boundary_until_replacement_replays() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("claude");
+        let log_path = dir.path().join("claude.log");
+        let counter_path = dir.path().join("turn.count");
+        let script = r#"#!/usr/bin/env python3
+import json, os, pathlib, sys
+log = pathlib.Path(os.environ["CLAUDE_LOG"])
+counter_file = pathlib.Path(os.environ["CLAUDE_COUNTER"])
+with log.open("a") as f:
+    f.write(json.dumps(sys.argv[1:]) + "\n")
+if "--resume" in sys.argv:
+    sess = sys.argv[sys.argv.index("--resume") + 1]
+else:
+    sess = sys.argv[sys.argv.index("--session-id") + 1]
+for line in sys.stdin:
+    frame = json.loads(line)
+    if frame.get("type") == "control_request" and frame.get("request", {}).get("subtype") == "initialize":
+        print(json.dumps({"type": "control_response", "response": {"subtype": "success", "request_id": frame["request_id"]}}), flush=True)
+    elif frame.get("type") == "user":
+        n = int(counter_file.read_text()) + 1 if counter_file.exists() else 1
+        counter_file.write_text(str(n))
+        print(json.dumps({"type": "user", "isReplay": True, "uuid": f"p{n}", "session_id": sess, "parent_tool_use_id": None, "message": {"role": "user", "content": [{"type": "text", "text": "hi"}]}}), flush=True)
+        print(json.dumps({"type": "assistant", "uuid": f"a{n}", "session_id": sess, "message": {"content": [{"type": "text", "text": f"reply {n}"}]}}), flush=True)
+        print(json.dumps({"type": "result", "subtype": "success", "num_turns": 1, "session_id": sess, "result": f"reply {n}"}), flush=True)
+"#;
+        std::fs::write(&binary, script).unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let make_request = |provider_id: Option<String>, model: Option<&str>| {
+            let mut turn = TurnRequest::default();
+            turn.environment
+                .insert("CLAUDE_LOG".into(), log_path.display().to_string());
+            turn.environment
+                .insert("CLAUDE_COUNTER".into(), counter_path.display().to_string());
+            Request {
+                owner: None,
+                kind: Kind::Claude,
+                binary: binary.clone(),
+                cwd: dir.path().into(),
+                prompt: "do it".into(),
+                provider_id,
+                model: model.map(str::to_owned),
+                settings: Settings::default(),
+                turn,
+            }
+        };
+
+        // Turn 1 -> boundary "_p1"
+        let mut session_id = None;
+        let mut turn_ids = Vec::new();
+        run(
+            make_request(None, Some("claude-sonnet-4-6")),
+            Arc::new(AtomicBool::new(false)),
+            |events| {
+                for event in events {
+                    match event {
+                        Event::SessionId(id) => session_id = Some(id),
+                        Event::TurnId(id) => turn_ids.push(id),
+                        _ => {}
+                    }
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        let session_id = session_id.expect("session id");
+        assert_eq!(turn_ids, vec!["_p1"]);
+
+        // Turn 2 -> boundary "a1_p2"
+        run(
+            make_request(Some(session_id.clone()), Some("claude-sonnet-4-6")),
+            Arc::new(AtomicBool::new(false)),
+            |events| {
+                for event in events {
+                    if let Event::TurnId(id) = event {
+                        turn_ids.push(id);
+                    }
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(turn_ids, vec!["_p1", "a1_p2"]);
+
+        // Rewind turn 2 -> verifies truncated resume and persists pending rewind.
+        let binding = rewind_last_turn(
+            make_request(Some(session_id.clone()), Some("claude-sonnet-4-6")),
+            Some("a1_p2"),
+        )
+        .unwrap();
+        assert_eq!(binding, session_id);
+
+        // Replacement turn (with model change) still passes --resume-session-at a1 --resume-drops-turn p2.
+        run(
+            make_request(Some(session_id.clone()), Some("claude-opus-4-6")),
+            Arc::new(AtomicBool::new(false)),
+            |events| {
+                for event in events {
+                    if let Event::TurnId(id) = event {
+                        turn_ids.push(id);
+                    }
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(turn_ids.last().map(String::as_str), Some("a1_p3"));
+
+        // Follow-up turn (with another model change to force a fresh spawn even
+        // when the warm pool is enabled) no longer passes --resume-session-at.
+        run(
+            make_request(Some(session_id.clone()), Some("claude-haiku-4-5")),
+            Arc::new(AtomicBool::new(false)),
+            |events| {
+                for event in events {
+                    if let Event::TurnId(id) = event {
+                        turn_ids.push(id);
+                    }
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(turn_ids.last().map(String::as_str), Some("a3_p4"));
+
+        let invocations: Vec<Vec<String>> = std::fs::read_to_string(&log_path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        // Last 3 cold spawns are: rewind verify, replacement turn 3, follow-up turn 4.
+        assert!(invocations.len() >= 4, "invocations: {invocations:?}");
+        let n = invocations.len();
+        for truncated in [&invocations[n - 3], &invocations[n - 2]] {
+            assert!(truncated
+                .windows(2)
+                .any(|w| w == ["--resume-session-at", "a1"]));
+            assert!(truncated
+                .windows(2)
+                .any(|w| w == ["--resume-drops-turn", "p2"]));
+        }
+        assert!(!invocations[n - 1]
+            .iter()
+            .any(|arg| arg == "--resume-session-at"));
+        forget_session(
+            Kind::Claude,
+            &session_id,
+            &crate::accounts::Profile::default().id,
+            dir.path(),
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claude_rewind_first_message_starts_fresh_and_refused_resume_fails_cleanly() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("claude");
+        std::fs::write(&binary, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let request = Request {
+            owner: None,
+            kind: Kind::Claude,
+            binary,
+            cwd: dir.path().into(),
+            prompt: String::new(),
+            provider_id: Some("sess-1".into()),
+            model: None,
+            settings: Settings::default(),
+            turn: TurnRequest::default(),
+        };
+
+        // First-turn edit does not spawn and returns empty binding to start fresh.
+        assert_eq!(rewind_last_turn(request.clone(), Some("_p1")).unwrap(), "");
+
+        // Refused truncated resume fails cleanly without mutating or leaving a pending rewind.
+        let err = rewind_last_turn(request.clone(), Some("a1_p2")).unwrap_err();
+        assert!(!err.provider_may_have_changed);
+        assert!(err.message.contains("could not rewind this conversation"));
+        assert!(claude::pending_rewind(&request).is_none());
+
+        // Missing or non-Claude turn boundary is rejected before spawning.
+        assert!(rewind_last_turn(request.clone(), None).is_err());
+        assert!(rewind_last_turn(request, Some("turn-1")).is_err());
     }
 }

@@ -5,9 +5,9 @@ use crate::{
     runtime::{End, Update},
     store::{Database, locked},
 };
-use gpui::{Context, TestAppContext, WindowHandle, prelude::*};
+use gpui::{Context, Focusable, TestAppContext, WindowHandle, prelude::*};
 use monocode_core::{
-    agent::Decision,
+    agent::{Control, Decision},
     provider::Kind,
     store::Store,
     transcript::{Role as RowRole, attachments},
@@ -35,6 +35,28 @@ fn conversation(cx: &mut TestAppContext) -> WindowHandle<Conversation> {
         })
         .unwrap()
     })
+}
+
+impl Conversation {
+    pub(crate) fn start_mock_mono_turn(
+        &mut self,
+        kind: Kind,
+    ) -> std::sync::mpsc::Receiver<Control> {
+        let (send, receive) = std::sync::mpsc::channel();
+        self.summary.provider = kind.id().into();
+        self.turn.set_controls(send);
+        self.turn.set_busy(true);
+        self.follow_ups.set_ready_for_test(true);
+        receive
+    }
+
+    pub(crate) fn finish_mock_mono_stop(&mut self, kind: Kind, cx: &mut Context<Self>) {
+        assert!(self.turn.stopping());
+        self.summary.provider = "fixture".into();
+        self.turn.set_stopping(false);
+        self.finish_pending_follow_up(kind, false, cx);
+        cx.emit(SessionChanged::Busy);
+    }
 }
 
 #[gpui::test]
@@ -99,6 +121,128 @@ fn mono_messages_steer_the_ready_provider_once_and_keep_their_send_time(cx: &mut
                 vec![(second.id, "Could not steer".into())]
             );
             assert!(!view.mono.has_sending_for_test());
+        })
+        .unwrap();
+}
+
+#[gpui::test]
+fn mono_refusal_leaves_the_outbox_head_eligible_for_the_next_turn(cx: &mut TestAppContext) {
+    use monocode_core::mono::{Message, Mono};
+    let window = conversation(cx);
+    let (send, received) = std::sync::mpsc::channel();
+    let messages = ["first", "second"].map(|text| Message {
+        id: text.into(),
+        text: text.into(),
+        sent_at: None,
+        internal: false,
+        error: None,
+        attachments: vec![],
+    });
+    window
+        .update(cx, |view, _, cx| {
+            view.configure_mono(
+                Mono {
+                    outbox: messages.to_vec(),
+                    ..Default::default()
+                },
+                std::env::temp_dir().join(monocode_core::util::ids::new_id()),
+                Default::default(),
+                cx,
+            );
+            view.summary.has_messages = true;
+            view.summary.provider = "codex".into();
+            view.turn.set_busy(true);
+            view.follow_ups.set_ready_for_test(true);
+            view.turn.set_controls(send);
+            let [head, next] = &messages;
+            assert!(view.mono_dispatch(head, cx));
+            let id = received.try_recv().unwrap().id;
+            assert_eq!(id, head.id);
+            view.follow_up_refused(&id, cx);
+            assert!(
+                view.mono_take_failures().is_empty(),
+                "a refusal must not mark the outbox head failed"
+            );
+            assert!(!view.mono_dispatch(head, cx));
+            assert!(!view.mono_dispatch(next, cx));
+            assert!(received.try_recv().is_err());
+            view.turn.set_busy(false);
+            view.summary.provider = "fixture".into();
+            assert!(view.mono_dispatch(head, cx));
+            assert!(!view.mono_dispatch(head, cx));
+            assert!(!view.mono_dispatch(next, cx));
+        })
+        .unwrap();
+    cx.run_until_parked();
+    window
+        .update(cx, |view, _, cx| {
+            assert!(view.mono_delivered().contains(&messages[0].id));
+            assert!(!view.mono_delivered().contains(&messages[1].id));
+            let rows = view.transcript.read(cx).source_rows();
+            assert_eq!(
+                rows.iter()
+                    .filter(|r| r.is_prompt())
+                    .map(|r| r.text.as_str())
+                    .collect::<Vec<_>>(),
+                ["first"]
+            );
+        })
+        .unwrap();
+}
+
+#[gpui::test]
+fn sending_a_picked_hash_item_links_an_unlinked_thread(cx: &mut TestAppContext) {
+    let window = conversation(cx);
+    let linear = monocode_core::inbox::Item {
+        provider: monocode_core::inbox::Provider::Linear,
+        kind: "linear".into(),
+        repo: "ENG".into(),
+        identifier: "ENG-12".into(),
+        number: 12,
+        title: "Crash on launch".into(),
+        url: "https://linear.app/acme/issue/ENG-12".into(),
+        state: "open".into(),
+        ..Default::default()
+    };
+    cx.update(|cx| {
+        crate::composer_completion::bind(cx);
+        crate::popover::bind(cx);
+        cx.set_global(crate::inbox::Catalog {
+            items: vec![linear.clone()].into(),
+            at: std::time::Instant::now(),
+        });
+    });
+    window
+        .update(cx, |view, window, cx| {
+            window.focus(&view.composer.input().focus_handle(cx), cx);
+            view.composer
+                .input()
+                .update(cx, |input, cx| input.set_text("Fix #crash".into(), cx));
+        })
+        .unwrap();
+    cx.run_until_parked();
+    cx.simulate_keystrokes(window.into(), "enter");
+    cx.run_until_parked();
+    window
+        .update(cx, |view, _, cx| {
+            assert_eq!(view.composer.input().read(cx).text(), "Fix #ENG-12 ");
+            assert_eq!(view.summary.work_item, None);
+            view.send(cx);
+            assert_eq!(view.summary.work_item, Some(linear.work_item()));
+        })
+        .unwrap();
+    cx.run_until_parked();
+    window
+        .update(cx, |view, _, _| {
+            let stored = locked(&view.store)
+                .unwrap()
+                .sessions()
+                .unwrap()
+                .into_iter()
+                .find(|s| s.id == view.summary.id)
+                .unwrap()
+                .work_item;
+            assert_eq!(stored, Some(linear.work_item()));
         })
         .unwrap();
 }
@@ -476,10 +620,12 @@ fn a_request_resolved_by_the_host_tells_observers_even_when_another_waits(cx: &m
     let view = window.root(cx).unwrap();
     let (marks, _subscription) = marks_seen(cx, &view);
     let approval = |id: &str| monocode_core::agent::Approval {
+        instance: monocode_core::agent::next_approval_instance(),
         id: id.into(),
         title: id.into(),
         detail: String::new(),
         can_remember: false,
+        remember_scope: None,
     };
     window
         .update(cx, |view, _, cx| {
@@ -536,15 +682,14 @@ fn answering_one_of_two_questions_tells_observers(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn composer_modes_exclude_each_other(cx: &mut TestAppContext) {
-    use input::Command::{Draft, Operator, Orchestrator, Plan};
+    use input::Command::{Operator, Orchestrator, Plan};
     let window = conversation(cx);
     window
         .update(cx, |view, _, cx| {
-            for mode in [Draft, Plan, Operator, Orchestrator] {
+            for mode in [Plan, Operator, Orchestrator] {
                 view.toggle_mode(mode, cx);
                 assert_eq!(view.mode(), Some(mode));
-                assert_eq!(view.turn_mode(), (mode != Draft).then_some(mode));
-                assert_eq!(view.follow_ups.draft_selected(), mode == Draft);
+                assert_eq!(view.turn_mode(), Some(mode));
                 assert_eq!(
                     (
                         view.settings.plan,
@@ -659,7 +804,7 @@ fn questions_leave_through_the_overlays_fade_however_they_end(cx: &mut TestAppCo
 }
 
 #[gpui::test]
-fn saving_a_draft_names_only_an_untitled_session(cx: &mut TestAppContext) {
+fn untitled_matches_only_placeholder_titles(cx: &mut TestAppContext) {
     let window = conversation(cx);
     window
         .update(cx, |view, _, cx| {
@@ -683,23 +828,6 @@ fn saving_a_draft_names_only_an_untitled_session(cx: &mut TestAppContext) {
             }
             view.rename("New parser plan".into(), cx);
             assert!(!view.untitled());
-            view.composer.input().update(cx, |input, cx| {
-                input.set_text("Rework the lexer".into(), cx)
-            });
-            view.save_message_draft(cx);
-            assert!(view.follow_ups.has_draft());
-            assert_eq!(view.summary.title, "New parser plan");
-        })
-        .unwrap();
-    let window = conversation(cx);
-    window
-        .update(cx, |view, _, cx| {
-            view.summary.title = title::placeholder(Kind::from_id(&view.summary.provider));
-            view.composer.input().update(cx, |input, cx| {
-                input.set_text("Rework the lexer".into(), cx)
-            });
-            view.save_message_draft(cx);
-            assert_eq!(view.summary.title, "Rework the lexer");
         })
         .unwrap();
 }

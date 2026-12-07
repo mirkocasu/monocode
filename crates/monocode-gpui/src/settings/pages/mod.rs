@@ -9,6 +9,7 @@ mod keybindings;
 mod mcp;
 mod mobile;
 mod monos;
+mod permissions;
 mod providers;
 mod skills;
 mod worktrees;
@@ -21,6 +22,7 @@ pub(super) use keybindings::KeybindingsState;
 pub(super) use mcp::{HEALTH_TTL, McpHealth};
 pub(super) use mcp::{McpState, mcp_profiles};
 pub(super) use mobile::MobileState;
+pub(super) use permissions::PermissionsState;
 pub(super) use providers::ProvidersState;
 pub(super) use skills::SkillsState;
 
@@ -38,6 +40,7 @@ impl SettingsView {
             }
             Section::Providers => self.watch_providers(cx),
             Section::Mcp => self.mcp_health(cx),
+            Section::Permissions => self.refresh_grants(cx),
             // The background may have moved since the page last showed.
             Section::Appearance => drop(self.appearance.chat_background_file.take()),
             _ => {}
@@ -70,6 +73,7 @@ impl SettingsView {
             Section::Chat => self.chat_page(cx),
             Section::Providers => self.providers_page(cx),
             Section::Mcp => self.mcp_page(cx),
+            Section::Permissions => self.permissions_page(cx),
             Section::Skills => self.skills_page(cx),
             Section::Monos => self.monos_page(cx),
             Section::Inbox => self.inbox_page(cx),

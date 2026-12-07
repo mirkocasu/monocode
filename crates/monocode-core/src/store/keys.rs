@@ -3,6 +3,7 @@
 
 pub const AGENT: &str = "agent:";
 pub const FOLLOW_UP: &str = "follow-up:";
+pub const IN_FLIGHT: &str = "in-flight:";
 pub const REMOTE_AGENT: &str = "remote-agent:";
 pub const STARTED_BY: &str = "started-by:";
 pub const ORCHESTRATION: &str = "orchestration:";
@@ -20,11 +21,14 @@ pub const VISUAL_DISCOVERY: &str = "visual-discovery:";
 pub const CONTRIBUTIONS_SCANNED: &str = crate::contributions::SCANNED;
 pub const LEGACY_CONTRIBUTIONS_SCANNED: &str = "contributions-scanned:";
 pub const SESSION_EDITS: &str = "session-edits:";
+pub const COMPOSER_DRAFT: &str = "composer-draft:";
+pub const CACHE_TTL: &str = "cache-ttl:";
 
 /// Each is `<prefix><session>` alone, or `<prefix><session>:<rest>`.
-pub(super) const OWNED: [&str; 16] = [
+pub(super) const OWNED: [&str; 19] = [
     AGENT,
     FOLLOW_UP,
+    IN_FLIGHT,
     REMOTE_AGENT,
     STARTED_BY,
     ORCHESTRATION,
@@ -39,6 +43,8 @@ pub(super) const OWNED: [&str; 16] = [
     LEGACY_CONTRIBUTIONS_SCANNED,
     WORK_STAMP,
     SESSION_EDITS,
+    COMPOSER_DRAFT,
+    CACHE_TTL,
 ];
 
 pub fn agent(session: i64) -> String {
@@ -46,6 +52,9 @@ pub fn agent(session: i64) -> String {
 }
 pub fn follow_up(session: i64) -> String {
     format!("{FOLLOW_UP}{session}")
+}
+pub fn in_flight(session: i64) -> String {
+    format!("{IN_FLIGHT}{session}")
 }
 pub fn remote_agent(session: i64) -> String {
     format!("{REMOTE_AGENT}{session}")
@@ -92,6 +101,12 @@ pub fn app_launch(caller: i64, request: &str) -> String {
 }
 pub fn side_questions(session: i64) -> String {
     format!("{SIDE_QUESTIONS}{session}")
+}
+pub fn composer_draft(session: i64) -> String {
+    format!("{COMPOSER_DRAFT}{session}")
+}
+pub fn cache_ttl(session: i64) -> String {
+    format!("{CACHE_TTL}{session}")
 }
 /// The provider session a visual discovery last ran for, per provider and account.
 pub fn visual_discovery(session: i64, provider: &str, account: &str) -> String {

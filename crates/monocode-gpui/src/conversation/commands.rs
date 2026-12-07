@@ -1,5 +1,9 @@
 //! Composer commands are handled before taking a draft or entering the turn queue.
-use super::{ComposerMenu, Conversation, SessionChanged, readiness::Blocker};
+use super::{
+    ComposerMenu, Conversation, SessionChanged,
+    readiness::Blocker,
+    turn::{Launch, Launched},
+};
 use crate::composer_completion::Builtin;
 use crate::pickers::{ModelPicked, remember_model};
 use crate::store::locked;
@@ -23,7 +27,7 @@ impl Conversation {
                 .update(cx, |completion, cx| completion.open_mcp(cx));
             return true;
         }
-        if self.git_action_command(&text, cx) {
+        if self.git_action_command(&text, cx) || self.pr_command(&text, cx) {
             return true;
         }
         if let Some(request) = Builtin::Visualize.consume(&text) {
@@ -96,7 +100,6 @@ impl Conversation {
             return false;
         };
         let is_composer_builtin = [
-            Builtin::Draft,
             Builtin::Orchestrator,
             Builtin::Operator,
             Builtin::Plan,
@@ -172,9 +175,97 @@ impl Conversation {
     }
 
     pub(super) fn compact_context(&mut self, cx: &mut Context<Self>) {
+        let _ = self.compact_context_then(None, cx);
+    }
+
+    /// Starts a turn, summarising a large thread first when Claude's prompt
+    /// cache has lapsed and would otherwise bill the whole history again.
+    pub(super) fn launch_prompt(
+        &mut self,
+        prompt: String,
+        launch: Launch,
+        cx: &mut Context<Self>,
+    ) -> Launched {
+        if !self.keep_full_history && self.cache_compaction_due(&prompt, &launch) {
+            self.compact_context_then(Some((prompt, launch)), cx)
+        } else {
+            self.start_prompt(prompt, launch, cx)
+        }
+    }
+
+    fn cache_compaction_due(&self, prompt: &str, launch: &Launch) -> bool {
+        !prompt.trim().is_empty()
+            && !prompt.trim_start().starts_with('/')
+            && launch.request.remote_action.is_none()
+            && !self.turn.stopping()
+            && !self.accounts.is_switching()
+            && self.history_ready()
+            && self.cache_compaction_pending()
+    }
+
+    /// Whether this thread can auto-compact at all, so the switch in the
+    /// session meter popover is worth showing. Claude Code's own switch turns it off.
+    pub(super) fn cache_compaction_available(&self) -> bool {
+        Kind::from_id(&self.summary.provider) == Kind::Claude
+            && !self.is_remote()
+            && self.summary.provider_id.is_some()
+            && monocode_core::util::env::home().is_some_and(|home| {
+                monocode_core::context::ClaudeAutoCompact::cached(&home, self.composer.model())
+                    .enabled
+            })
+    }
+
+    /// True when the next message will summarise the thread first. Also drives
+    /// the "Compacts next" indicator beside the session meter.
+    pub(super) fn cache_compaction_pending(&self) -> bool {
+        if self.turn.busy() || !self.cache_compaction_available() {
+            return false;
+        }
+        let (Some(context), Some(home)) =
+            (self.composer.context(), monocode_core::util::env::home())
+        else {
+            return false;
+        };
+        monocode_core::context::compact_before_send(
+            monocode_core::context::ClaudeAutoCompact::cached(&home, self.composer.model()),
+            context.used,
+            context.cache_ttl_ms,
+            self.summary.updated_at,
+            monocode_core::time::now_ms(),
+        )
+    }
+
+    /// `then` is the prompt to send once compaction settles. Whatever happens
+    /// to compaction, the message is never dropped.
+    fn compact_context_then(
+        &mut self,
+        then: Option<(String, Launch)>,
+        cx: &mut Context<Self>,
+    ) -> Launched {
+        match self.try_compact(then, cx) {
+            Ok(()) => Launched::Started,
+            Err(Some(next)) => {
+                let (prompt, launch) = *next;
+                self.start_prompt(prompt, launch, cx)
+            }
+            Err(None) => Launched::Refused,
+        }
+    }
+
+    /// Returns `Err(then)` when compaction did not start.
+    fn try_compact(
+        &mut self,
+        then: Option<(String, Launch)>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), Option<Box<(String, Launch)>>> {
         if !self.history_ready() {
-            self.defer_history_action(|this, cx| this.compact_context(cx), cx);
-            return;
+            self.defer_history_action(
+                move |this, cx| {
+                    let _ = this.compact_context_then(then, cx);
+                },
+                cx,
+            );
+            return Ok(());
         }
         if self.blocked_by(
             &[
@@ -188,37 +279,45 @@ impl Conversation {
             ],
             cx,
         ) {
-            return;
+            return Err(then.map(Box::new));
         }
         if self.blocked_by(&[Blocker::Busy, Blocker::QueuedMessages], cx) {
-            self.turn.set_status(
-                "Wait for the current turn and queued messages before compacting context.",
-            );
-            cx.notify();
-            return;
+            if then.is_none() {
+                self.turn.set_status(
+                    "Wait for the current turn and queued messages before compacting context.",
+                );
+                cx.notify();
+            }
+            return Err(then.map(Box::new));
         }
         let kind = Kind::from_id(&self.summary.provider);
         if !provider::supports_compact(kind) {
-            self.turn.set_status(format!(
-                "Context compaction is not supported by the native {} transport.",
-                kind.label()
-            ));
-            cx.notify();
-            return;
+            if then.is_none() {
+                self.turn.set_status(format!(
+                    "Context compaction is not supported by the native {} transport.",
+                    kind.label()
+                ));
+                cx.notify();
+            }
+            return Err(then.map(Box::new));
         }
         if self.summary.provider_id.is_none() {
-            self.turn
-                .set_status("Send a message before compacting this chat.");
-            cx.notify();
-            return;
+            if then.is_none() {
+                self.turn
+                    .set_status("Send a message before compacting this chat.");
+                cx.notify();
+            }
+            return Err(then.map(Box::new));
         }
         if self.settings.worktree_removed || self.turn.preparing_worktree() || !self.turn.loaded() {
-            return;
+            return Err(then.map(Box::new));
         }
         if let Some(reason) = self.store.edit_recovery_reason_cached(self.summary.id) {
-            self.turn.set_status(reason);
-            cx.notify();
-            return;
+            if then.is_none() {
+                self.turn.set_status(reason);
+                cx.notify();
+            }
+            return Err(then.map(Box::new));
         }
         self.attach_account(cx);
         let settings = self.settings.clone();
@@ -251,7 +350,7 @@ impl Conversation {
         });
         let compact_id = compact_tool.id.clone();
         let compact_draft = self.composer.input().read(cx).text().clone();
-        let clear_command = Builtin::Compact.is_typed(compact_draft.trim());
+        let clear_command = then.is_none() && Builtin::Compact.is_typed(compact_draft.trim());
         let store = self.store.clone();
         let session = self.summary.id;
         let source_provider = self.summary.provider.clone();
@@ -293,6 +392,10 @@ impl Conversation {
                     for event in events {
                         match event {
                             Event::Context { used, window } => context.merge(used, window),
+                            Event::CacheTtl(ttl) => context.merge_cache_ttl(ttl),
+                            Event::CompactionWindow(window) => {
+                                context.set_compaction_window(window)
+                            }
                             Event::Commands(discovered) => commands = Some(discovered),
                             _ => {}
                         }
@@ -365,6 +468,8 @@ impl Conversation {
                 if persisted && source_selected {
                     this.composer.set_context(Some(context));
                 }
+                let stopped =
+                    matches!(&result, Err(error) if monocode_core::provider::is_stopped(error));
                 this.turn.set_status(match result {
                     Ok(()) => {
                         if clear_command && *this.composer.input().read(cx).text() == compact_draft
@@ -378,6 +483,13 @@ impl Conversation {
                     Err(error) if monocode_core::provider::is_stopped(&error) => "Ready".into(),
                     Err(error) => error,
                 });
+                if let Some((prompt, launch)) = then.filter(|_| !stopped) {
+                    // A failed summary still sends the message, with full history.
+                    this.start_prompt(prompt, launch, cx);
+                    cx.emit(SessionChanged::Busy);
+                    cx.notify();
+                    return;
+                }
                 if this.is_ready() {
                     this.run_history_actions(cx);
                     this.pump_follow_ups(cx);
@@ -388,6 +500,7 @@ impl Conversation {
         })
         .detach();
         cx.notify();
+        Ok(())
     }
 }
 

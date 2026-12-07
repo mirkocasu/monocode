@@ -907,6 +907,36 @@ fn configuring_the_same_provider_preserves_its_resume_id() {
 }
 
 #[test]
+fn deferred_steer_is_visible_to_an_already_open_queue_reader() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("monocode.db");
+    let writer = Store::open(&path).unwrap();
+    let (id, _) = saved(&writer, json!([]));
+    let mut state = writer.follow_ups(id).unwrap();
+    for id in ["B", "C"] {
+        state.messages.push(crate::follow_up::Message {
+            id: id.into(),
+            ..Default::default()
+        });
+    }
+    writer.save_follow_ups(id, &state).unwrap();
+    let reader = Store::open(&path).unwrap();
+    let reader_id = reader.sessions().unwrap()[0].id;
+    assert!(!reader.follow_ups(reader_id).unwrap().messages[0].deferred);
+    state.messages[0].deferred = true;
+    state.revision += 1;
+    writer.save_follow_ups(id, &state).unwrap();
+    let messages = reader.follow_ups(reader_id).unwrap().messages;
+    assert_eq!(
+        messages
+            .iter()
+            .map(|m| (m.id.as_str(), m.deferred))
+            .collect::<Vec<_>>(),
+        [("B", true), ("C", false)]
+    );
+}
+
+#[test]
 fn concurrent_queue_changes_are_preserved_and_transaction_is_rolled_back() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("monocode.db");
@@ -1424,6 +1454,94 @@ fn fresh_native_turn_receipts_persist_source_fields_without_changing_saved_prove
 }
 
 #[test]
+fn turn_cost_fields_round_trip_through_turn_receipts() {
+    let store = Store::open(Path::new(":memory:")).unwrap();
+    let session = store.create("claude", "/project").unwrap();
+    let mut transcript = crate::transcript::Transcript::default();
+    let prompt = transcript.begin_prompt(Role::User, Some(1_000), "Hi");
+    let turn = prompt + 1;
+    transcript.begin(Role::Assistant);
+    transcript.append("Hello");
+    store.write_rows(session.id, 0, &transcript.rows).unwrap();
+    let mut receipts = crate::agent::TurnReceipts::default();
+    receipts.insert(
+        turn,
+        crate::agent::TurnInfo {
+            provider: "claude".into(),
+            model: "Opus".into(),
+            started_at: Some(1_000),
+            duration_ms: 2_000,
+            duration_known: true,
+            completed_at: Some(3_000),
+            metrics: Some(crate::agent::TurnMetrics {
+                input_tokens: 100,
+                output_tokens: 40,
+                cost_usd: Some(0.12),
+                total_cost_usd: Some(0.45),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    );
+    store.save_turn_receipts(session.id, &receipts).unwrap();
+    let restored = store.turn_receipts(session.id).unwrap();
+    let metrics = restored[&turn].metrics.unwrap();
+    assert_eq!(metrics.cost_usd, Some(0.12));
+    assert_eq!(metrics.total_cost_usd, Some(0.45));
+}
+
+#[test]
+fn reported_cache_lifetime_survives_reopening_the_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("monocode.db");
+    let store = Store::open(&path).unwrap();
+    let id = store.create("claude", "/project").unwrap().id;
+    let usage = crate::context::Usage {
+        used: 1_200,
+        window: Some(200_000),
+        cache_ttl_ms: Some(3_600_000),
+        cost_total_usd: None,
+        compaction_window: None,
+    };
+    store.save_context_usage(id, &usage).unwrap();
+    drop(store);
+    let store = Store::open(&path).unwrap();
+    assert_eq!(store.context_usage(id).unwrap(), Some(usage));
+}
+
+#[test]
+fn a_reloaded_five_minute_cache_still_compacts_after_it_lapses() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("monocode.db");
+    let store = Store::open(&path).unwrap();
+    let id = store.create("claude", "/project").unwrap().id;
+    let usage = crate::context::Usage {
+        used: 150_000,
+        window: Some(200_000),
+        cache_ttl_ms: Some(5 * 60_000),
+        cost_total_usd: None,
+        compaction_window: None,
+    };
+    store.save_context_usage(id, &usage).unwrap();
+    drop(store);
+    let store = Store::open(&path).unwrap();
+    let reloaded = store.context_usage(id).unwrap().unwrap();
+    assert_eq!(reloaded.cache_ttl_ms, Some(5 * 60_000));
+    let preferences = crate::context::ClaudeAutoCompact {
+        enabled: true,
+        window: None,
+    };
+    let last_activity = 1_000_000;
+    assert!(crate::context::compact_before_send(
+        preferences,
+        reloaded.used,
+        reloaded.cache_ttl_ms,
+        last_activity,
+        last_activity + 7 * 60_000,
+    ));
+}
+
+#[test]
 fn indexed_mono_turn_receipts_restore_and_save_in_the_original_block_table() {
     let store = Store::open(Path::new(":memory:")).unwrap();
     let (id, original) = saved(&store, json!([]));
@@ -1562,6 +1680,9 @@ fn every_session_key(id: i64) -> Vec<String> {
         format!("{}{id}", keys::LEGACY_CONTRIBUTIONS_SCANNED),
         keys::work_stamp(id),
         keys::session_edits(id),
+        keys::in_flight(id),
+        keys::composer_draft(id),
+        keys::cache_ttl(id),
     ]
 }
 
@@ -1928,6 +2049,7 @@ fn remote_sessions_answer_local_column_accessors_without_errors() {
             &crate::context::Usage {
                 used: 5,
                 window: None,
+                ..Default::default()
             },
         )
         .unwrap();

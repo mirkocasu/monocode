@@ -9,6 +9,7 @@ mod github_star;
 mod idle_agents;
 #[cfg(test)]
 mod image_lightbox_tests;
+mod interrupted_turns;
 mod layout;
 mod layout_mode;
 mod live_agents;
@@ -21,6 +22,7 @@ mod notifications;
 mod orchestration;
 mod overlays;
 mod panes;
+mod project_picker;
 mod project_removal;
 mod project_settings;
 mod quick_composer;
@@ -284,6 +286,7 @@ const MIN_CHAT_WIDTH: f32 = 420.;
 pub(crate) struct Shell {
     monos: Option<Entity<crate::monos::Monos>>,
     quick_open: Option<quick_open::Open>,
+    project_picker: Option<project_picker::Open>,
     image_lightbox: Option<(Entity<crate::image_lightbox::ImageLightbox>, Subscription)>,
     link_menus: Entity<crate::link_menu::LinkMenus>,
     app_bridge: Option<monocode_core::mono::bridge::Server>,
@@ -520,7 +523,18 @@ impl Shell {
         let app: &mut App = cx;
         app.on_app_quit(move |cx| {
             let snapshot = quit_owner
-                .update(cx, |this, cx| this.take_dirty_snapshot(cx))
+                .update(cx, |this, cx| {
+                    // Typing saves after a short pause; quitting must not wait for it.
+                    let views: Vec<_> = this
+                        .sessions
+                        .live_views()
+                        .map(|(_, view)| view.clone())
+                        .collect();
+                    for view in views {
+                        view.update(cx, |view, cx| view.flush_composer_draft(cx));
+                    }
+                    this.take_dirty_snapshot(cx)
+                })
                 .ok()
                 .flatten();
             let quit_state = quit_state.clone();
@@ -624,6 +638,7 @@ impl Shell {
         let mut this = Self {
             monos: None,
             quick_open: None,
+            project_picker: None,
             image_lightbox: None,
             link_menus: cx.new(|_| crate::link_menu::LinkMenus::default()),
             app_bridge: None,
@@ -884,6 +899,7 @@ impl Shell {
             this.order.push(summary.id);
             this.sessions.register_summary(summary);
         }
+        this.restore_usage_continuations(cx);
         this.init_mobile_host(cx);
         if let Some(id) = this.workspace.active {
             this.ensure_session(this.workspace.session_for_pane(id), cx);
@@ -898,6 +914,11 @@ impl Shell {
         this.apply_preferences(None, cx);
         this.poll_reminders(cx);
         this.initialize_automations(cx);
+        this.resume_interrupted_turns(cx);
+        cx.spawn(async move |this, cx| {
+            let _ = this.update(cx, |this, cx| this.resume_remote_launches(cx));
+        })
+        .detach();
         if crate::outside::live(cx) && crate::inbox::used_before(&this.store) {
             this.ensure_background_inbox(window, cx);
         }
@@ -976,12 +997,30 @@ impl Shell {
         let appearance = self.appearance(&summary.cwd, cx);
         let worktree = self.sessions.worktree(id).flatten().map(str::to_owned);
         let draft_hint = self.sessions.is_draft(id);
+        let composer_draft = self
+            .sessions
+            .has_composer_draft(id)
+            .then(|| {
+                locked(&self.store)
+                    .and_then(|s| s.composer_draft(id))
+                    .ok()
+                    .flatten()
+            })
+            .flatten();
+        let usage_limit = self.sessions.usage_limit(id).cloned();
         let view = cx.new(|cx| Conversation::new(summary, self.store.clone(), cx));
         view.update(cx, |view, cx| {
             // Events may arrive before the first asynchronous agent load. Seed
             // the indexed working directory so those events cannot erase it.
             view.restore_worktree(worktree, None, cx);
+            view.use_remote_connections(self.remote.clone());
             view.set_draft_hint(draft_hint);
+            if let Some(draft) = composer_draft {
+                view.restore_composer_draft(draft, cx);
+            }
+            if let Some(limit) = usage_limit {
+                view.seed_usage_limit(limit, cx);
+            }
             if let Some(bridge) = &self.app_bridge {
                 view.set_app_environment(bridge.environment(id));
             }
@@ -1057,8 +1096,12 @@ impl Shell {
                 cx.notify();
             }
             SessionChanged::Busy | SessionChanged::Summary | SessionChanged::Worktree => {
-                self.sessions
-                    .set_worktree(id, view.read(cx).settings().worktree_cwd.clone());
+                let (worktree, usage_limit) = {
+                    let settings = view.read(cx).settings();
+                    (settings.worktree_cwd.clone(), settings.usage_limit.clone())
+                };
+                self.sessions.set_worktree(id, worktree);
+                self.sessions.set_usage_limit(id, usage_limit);
                 // A finished turn may have edited files or moved to a worktree.
                 if self.active_session() == Some(id) {
                     self.sync_git(cx);
@@ -1121,7 +1164,7 @@ impl Shell {
         } else if self.sessions.set_busy(id, false) && !focused && !session.summary().archived {
             self.sessions.set_unseen_finished(id, true);
         }
-        if focused || session.summary().archived {
+        if focused || session.summary().archived || session.settings().usage_limit.is_some() {
             self.sessions.set_unseen_finished(id, false);
         }
         let state = if busy {
@@ -1152,10 +1195,20 @@ impl Shell {
         else {
             return;
         };
+        if archived && let Some((cwd, wt_path)) = self.unused_worktree_for_archive(id, cx) {
+            self.archive_with_worktree_check(id, cwd, wt_path, cx);
+            return;
+        }
         self.set_archived(id, archived, false, cx);
     }
     /// `reopen` brings the thread back into a tab once it is unarchived.
-    fn set_archived(&mut self, id: i64, archived: bool, reopen: bool, cx: &mut Context<Self>) {
+    pub(super) fn set_archived(
+        &mut self,
+        id: i64,
+        archived: bool,
+        reopen: bool,
+        cx: &mut Context<Self>,
+    ) {
         if !self.archiving.insert(id) {
             return;
         }
@@ -1170,40 +1223,7 @@ impl Shell {
                 this.archiving.remove(&id);
                 match result {
                     Ok(()) => {
-                        if let Some(summary) = this.sessions.summary_mut(id) {
-                            summary.archived = archived;
-                        }
-                        if let Some(view) = this.sessions.view(id).cloned() {
-                            view.update(cx, |session, cx| {
-                                session.set_archived(archived);
-                                if archived {
-                                    session.stop_if_busy(cx);
-                                }
-                            });
-                        }
-                        this.refresh_session_mark(id, cx);
-                        // Archiving hides the session without a render here, and
-                        // the badge would keep counting it until the next event.
-                        this.reconcile_dock_badge(cx);
-                        if archived {
-                            this.finish_linked_cleanup(id, true, cx);
-                        } else if this
-                            .sessions
-                            .summary(id)
-                            .is_some_and(crate::notifications::github_activity::has_linked_item)
-                        {
-                            this.ensure_linked_polling(cx);
-                        }
-                        let had_tab = this.workspace.tab_of(id).is_some();
-                        if archived && had_tab {
-                            this.close_pane(id, window, cx);
-                        } else if reopen {
-                            this.open(id, window, cx);
-                        } else {
-                            this.invalidate_chrome(cx);
-                            cx.notify();
-                        }
-                        this.remember_archive(id, archived, had_tab, window, cx);
+                        this.apply_archived_state(id, archived, reopen, true, window, cx);
                     }
                     Err(error) => {
                         this.finish_linked_cleanup(id, false, cx);
@@ -1216,6 +1236,51 @@ impl Shell {
         })
         .detach();
         self.invalidate_chrome(cx);
+    }
+    pub(super) fn apply_archived_state(
+        &mut self,
+        id: i64,
+        archived: bool,
+        reopen: bool,
+        offer_undo: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(summary) = self.sessions.summary_mut(id) {
+            summary.archived = archived;
+        }
+        if let Some(view) = self.sessions.view(id).cloned() {
+            view.update(cx, |session, cx| {
+                session.set_archived(archived);
+                if archived {
+                    session.stop_if_busy(cx);
+                    session.cancel_usage_resume(cx);
+                }
+            });
+        }
+        self.refresh_session_mark(id, cx);
+        // Archiving hides the session without a render here, and
+        // the badge would keep counting it until the next event.
+        self.reconcile_dock_badge(cx);
+        if archived {
+            self.finish_linked_cleanup(id, true, cx);
+        } else if self
+            .sessions
+            .summary(id)
+            .is_some_and(crate::notifications::github_activity::has_linked_item)
+        {
+            self.ensure_linked_polling(cx);
+        }
+        let had_tab = self.workspace.tab_of(id).is_some();
+        if archived && had_tab {
+            self.close_pane(id, window, cx);
+        } else if reopen {
+            self.open(id, window, cx);
+        } else {
+            self.invalidate_chrome(cx);
+            cx.notify();
+        }
+        self.remember_archive(id, archived && offer_undo, had_tab, window, cx);
     }
     fn transfer_response(&mut self, transfer: Transfer, cx: &mut Context<Self>) {
         use monocode_core::{
@@ -4111,6 +4176,11 @@ impl Shell {
                 }
             }))
             .on_action(
+                cx.listener(|this, event: &crate::inbox::OpenWorkLink, window, cx| {
+                    this.open_work_link(&event.0, window, cx)
+                }),
+            )
+            .on_action(
                 cx.listener(|this, event: &crate::file_editor::OpenPath, window, cx| {
                     this.open_path_link(&event.0, window, cx)
                 }),
@@ -4176,6 +4246,9 @@ impl Shell {
                 }),
             )
             .on_action(cx.listener(|this, _: &NewClaude, _, cx| this.create(Kind::Claude, cx)))
+            .on_action(cx.listener(|this, _: &NewInProject, window, cx| {
+                this.open_project_picker(window, cx)
+            }))
             .on_action(cx.listener(|this, _: &OpenProject, _, cx| this.open_project(cx)))
             .on_action(cx.listener(|this, _: &CloseTab, window, cx| {
                 // A pinned tab stays put: ⌘W only closes what sits inside
@@ -4300,6 +4373,10 @@ impl Shell {
                 }
                 if this.quick_open.is_some() {
                     this.close_quick_open(window, cx);
+                    return;
+                }
+                if this.project_picker.is_some() {
+                    this.close_project_picker(window, cx);
                     return;
                 }
                 if this.app_search.is_some() {
@@ -4513,6 +4590,7 @@ impl Shell {
             .children(self.action_modal(window, cx))
             .children(self.resource_modal(window, cx))
             .children(self.quick_open_modal(window, cx))
+            .children(self.project_picker_modal(window, cx))
             .children(self.search_modal(window, cx))
             .children(self.remote_project_modal(window, cx))
             .children(self.notice_modals(window, cx))

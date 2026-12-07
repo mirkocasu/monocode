@@ -388,12 +388,7 @@ impl QuickComposer {
             .or(p.default_provider.as_deref())
             .and_then(Kind::parse)
             .unwrap_or(self.kind);
-        let model = p
-            .project_providers
-            .get(&self.cwd)
-            .and_then(|v| v.models.get(kind.id()))
-            .or(p.default_models.get(kind.id()))
-            .cloned();
+        let model = p.model_for_new_chat(kind.id(), &self.cwd);
         self.set_model(kind, model, cx);
         self.load_git(cx);
         self.update_placeholder(cx);
@@ -1170,7 +1165,9 @@ impl QuickComposer {
                                 .overflow_hidden()
                                 .child(photo)
                                 .into_any_element(),
-                            None => crate::file_icons::file_type_icon(&label, false, false, 14.),
+                            None => {
+                                crate::file_icons::file_type_icon(&label, path.is_dir(), false, 14.)
+                            }
                         })
                         .child(div().max_w(px(190.)).truncate().child(label))
                         .when(!busy, |d| d.child(remove))
@@ -1182,7 +1179,6 @@ impl QuickComposer {
         let supported = self.attachments_supported();
         let name = model_name(self.kind, self.model.as_deref());
         let can_submit = self.can_submit(cx);
-        let draft = self.leading(cx) == Some(Command::Draft);
         // As the effort footer: only for a model that offers fast mode.
         let fast = self.fast
             && self.models.as_ref().is_some_and(|models| {
@@ -1316,7 +1312,7 @@ impl QuickComposer {
                         div()
                             .id("quick-send")
                             .role(Role::Button)
-                            .aria_label(if draft { "Save draft" } else { "Start" })
+                            .aria_label("Start")
                             .px(px(10.))
                             .py_1()
                             .rounded(px(6.))
@@ -1326,7 +1322,7 @@ impl QuickComposer {
                             .text_color(white(1.))
                             .when(!can_submit, |d| d.opacity(0.4))
                             .when(can_submit, |d| d.cursor_pointer())
-                            .child(if draft { "Save draft" } else { "Start" })
+                            .child("Start")
                             .on_click(cx.listener(|this, _, _, cx| this.launch(false, cx))),
                     ),
             )
@@ -2401,7 +2397,7 @@ mod tests {
                 view.workspace.base = Some("main".into());
                 view.access = AccessMode::FullAccess;
                 view.input
-                    .update(cx, |i, cx| i.set_text("/draft fix the build".into(), cx));
+                    .update(cx, |i, cx| i.set_text("/plan fix the build".into(), cx));
             })
             .unwrap();
         cx.run_until_parked();
@@ -2413,7 +2409,7 @@ mod tests {
             })
             .unwrap();
         let launch = launched.borrow_mut().take().expect("launched");
-        assert_eq!(launch.prompt, "/draft fix the build");
+        assert_eq!(launch.prompt, "/plan fix the build");
         assert!(launch.new_worktree);
         assert_eq!(launch.worktree_base.as_deref(), Some("main"));
         assert_eq!(launch.worktree_cwd, None);

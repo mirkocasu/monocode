@@ -1,7 +1,8 @@
 //! Persisted automations, scheduling, event deduplication, and run history.
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::Path;
 
+use chrono::{DateTime, Local, TimeZone};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
@@ -132,6 +133,10 @@ pub fn trigger_choices(kind: &str) -> Vec<(String, String)> {
         Some(TriggerKind::Time) => ScheduleKind::ALL
             .into_iter()
             .map(|k| (k.id().to_string(), k.label().to_string()))
+            .chain([
+                ("interval".to_string(), "Every…".to_string()),
+                ("custom".to_string(), "Custom".to_string()),
+            ])
             .collect(),
         Some(TriggerKind::Provider(provider)) => InboxEvent::for_provider(provider)
             .iter()
@@ -245,6 +250,8 @@ impl From<AutomationWire> for Automation {
                 minute: wire.minute,
                 time: wire.time,
                 day_of_week: wire.day_of_week,
+                interval_minutes: default_interval_minutes(),
+                cron: String::new(),
                 repos: Vec::new(),
                 repo: String::new(),
                 branch: String::new(),
@@ -350,6 +357,12 @@ pub struct AutomationTrigger {
     pub time: String,
     #[serde(default = "schedule::default_day_of_week_i64")]
     pub day_of_week: i64,
+    /// Step for the "interval" schedule, counted from local midnight on a fixed date.
+    #[serde(default = "default_interval_minutes")]
+    pub interval_minutes: i64,
+    /// Five-field cron expression, used when `schedule_kind` is `custom`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub cron: String,
     #[serde(default)]
     pub repos: Vec<String>,
     #[serde(default)]
@@ -394,6 +407,13 @@ fn default_trigger_kind() -> String {
 
 fn default_schedule_kind() -> String {
     ScheduleKind::Weekdays.id().into()
+}
+
+pub const MIN_INTERVAL_MINUTES: i64 = 5;
+pub const MAX_INTERVAL_MINUTES: i64 = 24 * 60;
+
+fn default_interval_minutes() -> i64 {
+    60
 }
 
 fn default_actor() -> String {
@@ -577,15 +597,29 @@ fn validate_trigger(trigger: &AutomationTrigger) -> Result<(), String> {
         return Err("Invalid automation trigger event.".into());
     }
     match kind {
-        TriggerKind::Time => {
-            schedule::validate(
-                &trigger.schedule_kind,
-                trigger.minute,
-                &trigger.time,
-                trigger.day_of_week,
-            )
-            .map_err(|_| "Invalid automation schedule or time.".to_string())?;
-        }
+        TriggerKind::Time => match trigger.schedule_kind.as_str() {
+            "interval" => {
+                if !(MIN_INTERVAL_MINUTES..=MAX_INTERVAL_MINUTES)
+                    .contains(&trigger.interval_minutes)
+                {
+                    return Err(
+                        "Automation intervals must be between 5 minutes and 24 hours.".into(),
+                    );
+                }
+            }
+            "custom" => {
+                parse_cron(&trigger.cron)?;
+            }
+            _ => {
+                schedule::validate(
+                    &trigger.schedule_kind,
+                    trigger.minute,
+                    &trigger.time,
+                    trigger.day_of_week,
+                )
+                .map_err(|_| "Invalid automation schedule or time.".to_string())?;
+            }
+        },
         TriggerKind::Provider(provider) => {
             if !InboxEvent::for_provider(provider)
                 .iter()
@@ -611,6 +645,7 @@ fn normalize_triggers(triggers: &mut [AutomationTrigger]) {
             trigger.id = new_id();
         }
         trigger.event = trigger.event.trim().to_string();
+        trigger.cron = trigger.cron.trim().to_string();
         trigger.repo = trigger.repo.trim().to_string();
         trigger.branch = trigger.branch.trim().to_string();
         trigger.actor = default_actor();
@@ -746,6 +781,29 @@ fn prune_prompts(conn: &Connection) -> Result<(), String> {
     )
     .map_err(|error| error.to_string())?;
     Ok(())
+}
+
+/// Runs older than a day are ignored so one stuck run can't stop the schedule forever.
+fn has_active_run(conn: &Connection, automation_id: &str, now: i64) -> Result<bool, String> {
+    let mut statement = conn
+        .prepare(
+            "SELECT run_json FROM automation_runs
+             WHERE automation_id = ?1 AND created_at >= ?2 AND status IN ('pending', 'running')",
+        )
+        .map_err(|error| error.to_string())?;
+    let rows = statement
+        .query_map(
+            params![automation_id, now.saturating_sub(86_400_000)],
+            |row| row.get::<_, String>(0),
+        )
+        .map_err(|error| error.to_string())?;
+    for raw in rows {
+        let raw = raw.map_err(|error| error.to_string())?;
+        if serde_json::from_str::<AutomationRun>(&raw).is_ok_and(|run| !run.status.is_finished()) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn new_run(
@@ -1227,19 +1285,115 @@ impl<'a> Service<'a> {
     }
 }
 
+/// True when the minute and hour fields are plain numbers or lists, like `30 1,3 * * *`.
+/// The built-in daily, weekday and weekly schedules are fixed times of this kind.
+fn is_fixed_time_cron(expression: &str) -> bool {
+    let mut fields = expression.split_whitespace();
+    let plain = |field: Option<&str>| {
+        field.is_some_and(|f| !f.is_empty() && f.chars().all(|c| c.is_ascii_digit() || c == ','))
+    };
+    plain(fields.next()) && plain(fields.next())
+}
+
+/// Next occurrence of a cron expression strictly after `start`, in `start`'s time zone.
+///
+/// A fixed-time expression runs once when its wall-clock time repeats at the end of
+/// daylight-saving time, like the built-in daily schedules. `croner` would run an hour
+/// list such as `30 1,3 * * *` on both passes. Wildcard and step expressions
+/// (`*/30 * * * *`, `0 6-20/2 * * *`) keep running on every pass.
+fn next_cron_at<Tz: TimeZone>(expression: &str, start: &DateTime<Tz>) -> Option<DateTime<Tz>> {
+    let cron = parse_cron(expression).ok()?;
+    if !is_fixed_time_cron(expression) {
+        return cron.find_next_occurrence(start, false).ok();
+    }
+
+    // Croner treats lists as interval jobs. Search each fixed time independently so
+    // repeated and missing wall times follow the same policy as daily schedules.
+    let fields: Vec<_> = expression.split_whitespace().collect();
+    let mut earliest = None;
+    for minute in fields[0].split(',') {
+        for hour in fields[1].split(',') {
+            let single = format!(
+                "{} {} {} {} {}",
+                minute, hour, fields[2], fields[3], fields[4]
+            );
+            if let Some(next) = parse_cron(&single)
+                .ok()
+                .and_then(|cron| cron.find_next_occurrence(start, false).ok())
+            {
+                if earliest.as_ref().is_none_or(|current| next < *current) {
+                    earliest = Some(next);
+                }
+            }
+        }
+    }
+    earliest
+}
+
+const MAX_CRON_LEN: usize = 200;
+
+fn cron_parser() -> croner::parser::CronParser {
+    croner::parser::CronParser::builder()
+        .seconds(croner::parser::Seconds::Disallowed)
+        .build()
+}
+
+/// Parses a standard five-field cron expression (minute hour day-of-month month day-of-week).
+pub fn parse_cron(expression: &str) -> Result<croner::Cron, String> {
+    let expression = expression.trim();
+    if expression.is_empty() {
+        return Err("Enter a cron expression, for example 0 9 * * 1-5.".into());
+    }
+    if expression.len() > MAX_CRON_LEN {
+        return Err("The cron expression is too long.".into());
+    }
+    cron_parser()
+        .parse(expression)
+        .map_err(|error| format!("Invalid cron expression: {error}"))
+}
+
+/// Plain-English description of a cron expression, or `None` when it does not parse.
+pub fn describe_cron(expression: &str) -> Option<String> {
+    parse_cron(expression).ok().map(|cron| cron.describe())
+}
+
+/// "15 minutes", "hour", "5 hours": reads after "Every".
+pub fn interval_label(minutes: i64) -> String {
+    match minutes {
+        60 => "hour".into(),
+        m if m % 60 == 0 => format!("{} hours", m / 60),
+        1 => "minute".into(),
+        m => format!("{m} minutes"),
+    }
+}
+
 impl AutomationTrigger {
     pub fn new(kind: &str, event: &str) -> Self {
+        let schedule_kind = if kind == "time" && matches!(event, "interval" | "custom") {
+            event.into()
+        } else if kind == "time" {
+            ScheduleKind::parse(event)
+                .unwrap_or(ScheduleKind::Weekdays)
+                .id()
+                .into()
+        } else {
+            ScheduleKind::Weekdays.id().into()
+        };
         Self {
             id: new_id(),
             kind: kind.into(),
             event: event.into(),
-            schedule_kind: ScheduleKind::parse(event)
-                .unwrap_or(ScheduleKind::Weekdays)
-                .id()
-                .into(),
+            schedule_kind,
             minute: 0,
             time: schedule::default_time(),
             day_of_week: schedule::DEFAULT_DAY_OF_WEEK as i64,
+            interval_minutes: default_interval_minutes(),
+            // A new custom schedule starts from a valid example instead of an empty field.
+            cron: if kind == "time" && event == "custom" {
+                "0 9 * * 1-5".into()
+            } else {
+                String::new()
+            },
             repos: Vec::new(),
             repo: String::new(),
             branch: String::new(),
@@ -1255,17 +1409,77 @@ impl AutomationTrigger {
         if !self.is_time() {
             return event_label(&self.kind, &self.event);
         }
-        schedule::label(
-            &self.schedule_kind,
-            self.minute.max(0) as u32,
-            &self.time,
-            self.day_of_week.max(0) as u32,
-        )
+        match self.schedule_kind.as_str() {
+            "interval" => format!("Every {}", interval_label(self.interval_minutes)),
+            "custom" => {
+                describe_cron(&self.cron).unwrap_or_else(|| format!("Cron: {}", self.cron.trim()))
+            }
+            _ => schedule::label(
+                &self.schedule_kind,
+                self.minute.max(0) as u32,
+                &self.time,
+                self.day_of_week.max(0) as u32,
+            ),
+        }
     }
 
     /// Calendar arithmetic in the user's time zone, including daylight-saving changes.
     pub fn next_at(&self, after: i64) -> i64 {
-        schedule::next_at(
+        self.next_at_in(&Local, after)
+    }
+
+    fn next_at_in<Tz: TimeZone>(&self, zone: &Tz, after: i64) -> i64 {
+        if self.schedule_kind == "custom" {
+            let Some(start) = zone.timestamp_millis_opt(after).single() else {
+                return after.saturating_add(86_400_000);
+            };
+            return next_cron_at(&self.cron, &start)
+                .map(|next| next.timestamp_millis())
+                // An unparsable or exhausted expression must not fire repeatedly.
+                .unwrap_or_else(|| after.saturating_add(365 * 86_400_000));
+        }
+        if self.schedule_kind == "interval" {
+            let Some(start) = zone.timestamp_millis_opt(after).single() else {
+                return after.saturating_add(86_400_000);
+            };
+            let step = self
+                .interval_minutes
+                .clamp(MIN_INTERVAL_MINUTES, MAX_INTERVAL_MINUTES);
+            let anchor = chrono::NaiveDate::from_ymd_opt(2024, 1, 1)
+                .and_then(|date| date.and_hms_opt(0, 0, 0))
+                .unwrap_or_default();
+            if (24 * 60) % step != 0 {
+                // Steps that don't divide a day walk around the clock anyway, so count
+                // elapsed time from a fixed instant to keep them exact across DST changes.
+                let origin = zone
+                    .from_local_datetime(&anchor)
+                    .earliest()
+                    .map_or(0, |date| date.timestamp_millis());
+                let step = step * 60_000;
+                return origin + ((after - origin).div_euclid(step) + 1) * step;
+            }
+            // Steps that divide a day count wall-clock minutes from a fixed local
+            // midnight, so they stay on the same clock times across DST changes.
+            let index = (start.naive_local() - anchor)
+                .num_minutes()
+                .div_euclid(step);
+            for offset in 0..1_000 {
+                let naive = anchor + chrono::Duration::minutes((index + offset) * step);
+                for gap in 0..=180 {
+                    let target = naive + chrono::Duration::minutes(gap);
+                    if let Some(candidate) = zone.from_local_datetime(&target).earliest() {
+                        let at = candidate.timestamp_millis();
+                        if at > after {
+                            return at;
+                        }
+                        break;
+                    }
+                }
+            }
+            return after.saturating_add(step * 60_000);
+        }
+        schedule::next_at_in_tz(
+            zone,
             &self.schedule_kind,
             self.minute,
             &self.time,
@@ -1447,9 +1661,9 @@ impl Service<'_> {
         automation: &Automation,
         now: i64,
     ) -> Result<Option<DueAutomationRun>, String> {
-        let mut occurrences = Vec::new();
+        let mut occurrences = VecDeque::new();
         let mut cursor = automation.next_run_at;
-        for _ in 0..1000 {
+        for _ in 0..100_000 {
             if cursor > now {
                 break;
             }
@@ -1457,7 +1671,10 @@ impl Service<'_> {
             if next <= cursor {
                 break;
             }
-            occurrences.push(cursor);
+            if occurrences.len() == MAX_RUNS_PER_AUTOMATION {
+                occurrences.pop_front();
+            }
+            occurrences.push_back(cursor);
             cursor = next;
         }
         if occurrences.is_empty() {
@@ -1481,13 +1698,20 @@ impl Service<'_> {
             get(&tx, &automation.id)?.ok_or_else(|| "Automation not found.".to_string())?;
         current.next_run_at = cursor;
 
+        // Never stack runs. The tick is dropped without a history entry so short
+        // intervals don't flood the run list while a long run is going.
+        if has_active_run(&tx, &current.id, now)? {
+            write_automation(&tx, &current)?;
+            tx.commit().map_err(|error| error.to_string())?;
+            return Ok(None);
+        }
+
         let grace_ms = current.missed_run_grace_minutes.saturating_mul(60_000);
         let all_caught_up = cursor > now;
         let last_ix = occurrences.len() - 1;
-        let keep_from = occurrences.len().saturating_sub(MAX_RUNS_PER_AUTOMATION);
         let mut dispatched = None;
 
-        for (ix, &scheduled_for) in occurrences.iter().enumerate().skip(keep_from) {
+        for (ix, &scheduled_for) in occurrences.iter().enumerate() {
             let in_grace = now.saturating_sub(scheduled_for) <= grace_ms;
             let mut run = new_run(
                 &current.id,
@@ -1643,7 +1867,7 @@ pub fn claim_inbox_events_retry(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
+    use chrono::{TimeZone, Timelike};
 
     fn claim_inbox_events(
         service: &mut Service,
@@ -1717,6 +1941,370 @@ mod tests {
         assert_eq!(
             next_run_at(&[weekdays, daily], local_at("2026-09-19T10:00:00")),
             local_at("2026-09-19T18:00:00")
+        );
+    }
+
+    #[test]
+    fn intervals_anchor_to_the_clock_and_keep_uneven_steps_exact() {
+        let every = |minutes| AutomationTrigger {
+            interval_minutes: minutes,
+            ..AutomationTrigger::new("time", "interval")
+        };
+        assert_eq!(
+            every(15).next_at(local_at("2026-09-19T10:20:00")),
+            local_at("2026-09-19T10:30:00")
+        );
+        assert_eq!(
+            every(15).next_at(local_at("2026-09-19T10:30:00")),
+            local_at("2026-09-19T10:45:00")
+        );
+        assert_eq!(
+            every(180).next_at(local_at("2026-09-19T10:00:00")),
+            local_at("2026-09-19T12:00:00")
+        );
+        // Five hours never divides a day, so occurrences walk around the clock
+        // while staying exactly five hours apart, including across midnight.
+        let five = every(300);
+        let first = five.next_at(local_at("2026-09-19T21:00:00"));
+        let second = five.next_at(first);
+        assert_eq!(second - first, 5 * 3_600_000);
+        assert_eq!(five.next_at(second) - second, 5 * 3_600_000);
+        assert_eq!(five.label(), "Every 5 hours");
+        assert_eq!(every(60).label(), "Every hour");
+        assert_eq!(every(15).label(), "Every 15 minutes");
+    }
+
+    /// US Eastern for 2026 only: clocks jump 02:00 -> 03:00 on March 8 and fall
+    /// back 02:00 -> 01:00 on November 1, independent of the machine's zone.
+    #[derive(Clone, Copy, Debug)]
+    struct Eastern2026;
+
+    impl Eastern2026 {
+        fn offset_at(utc: &chrono::NaiveDateTime) -> chrono::FixedOffset {
+            let at =
+                |text| chrono::NaiveDateTime::parse_from_str(text, "%Y-%m-%dT%H:%M:%S").unwrap();
+            let summer = *utc >= at("2026-03-08T07:00:00") && *utc < at("2026-11-01T06:00:00");
+            chrono::FixedOffset::west_opt(if summer { 4 } else { 5 } * 3600).unwrap()
+        }
+    }
+
+    impl TimeZone for Eastern2026 {
+        type Offset = chrono::FixedOffset;
+        fn from_offset(_: &chrono::FixedOffset) -> Self {
+            Eastern2026
+        }
+        fn offset_from_local_date(
+            &self,
+            local: &chrono::NaiveDate,
+        ) -> chrono::LocalResult<chrono::FixedOffset> {
+            self.offset_from_local_datetime(&local.and_hms_opt(12, 0, 0).unwrap())
+        }
+        fn offset_from_local_datetime(
+            &self,
+            local: &chrono::NaiveDateTime,
+        ) -> chrono::LocalResult<chrono::FixedOffset> {
+            // Summer time first, so an ambiguous wall time yields the earlier instant.
+            let valid: Vec<_> = [4, 5]
+                .into_iter()
+                .map(|hours| chrono::FixedOffset::west_opt(hours * 3600).unwrap())
+                .filter(|offset| Self::offset_at(&(*local - *offset)) == *offset)
+                .collect();
+            match valid[..] {
+                [] => chrono::LocalResult::None,
+                [offset] => chrono::LocalResult::Single(offset),
+                [earlier, later, ..] => chrono::LocalResult::Ambiguous(earlier, later),
+            }
+        }
+        fn offset_from_utc_date(&self, utc: &chrono::NaiveDate) -> chrono::FixedOffset {
+            Self::offset_at(&utc.and_hms_opt(12, 0, 0).unwrap())
+        }
+        fn offset_from_utc_datetime(&self, utc: &chrono::NaiveDateTime) -> chrono::FixedOffset {
+            Self::offset_at(utc)
+        }
+    }
+
+    fn eastern_at(value: &str) -> i64 {
+        let naive = chrono::NaiveDateTime::parse_from_str(value, "%Y-%m-%dT%H:%M:%S").unwrap();
+        Eastern2026
+            .from_local_datetime(&naive)
+            .earliest()
+            .unwrap()
+            .timestamp_millis()
+    }
+
+    /// Successive occurrences as (local clock hour, elapsed hours since the previous one).
+    fn eastern_steps(trigger: &AutomationTrigger, from: &str, count: usize) -> Vec<(u32, i64)> {
+        let mut at = eastern_at(from);
+        (0..count)
+            .map(|_| {
+                let next = trigger.next_at_in(&Eastern2026, at);
+                let gap = (next - at) / 3_600_000;
+                at = next;
+                (Eastern2026.timestamp_millis_opt(next).unwrap().hour(), gap)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn uneven_intervals_keep_elapsed_time_across_dst_changes() {
+        let five = AutomationTrigger {
+            interval_minutes: 300,
+            ..AutomationTrigger::new("time", "interval")
+        };
+        // Every step after the first is five elapsed hours, so the clock reads
+        // 21:00 -> 03:00 over spring-forward and 01:00 (EDT) -> 05:00 (EST) over fall-back.
+        assert_eq!(
+            eastern_steps(&five, "2026-03-07T18:00:00", 6),
+            [(21, 3), (3, 5), (8, 5), (13, 5), (18, 5), (23, 5)]
+        );
+        assert_eq!(
+            eastern_steps(&five, "2026-10-31T18:00:00", 6),
+            [(20, 2), (1, 5), (5, 5), (10, 5), (15, 5), (20, 5)]
+        );
+    }
+
+    #[test]
+    fn day_dividing_intervals_stay_on_clock_times_across_dst_changes() {
+        let six = AutomationTrigger {
+            interval_minutes: 360,
+            ..AutomationTrigger::new("time", "interval")
+        };
+        let spring = eastern_steps(&six, "2026-03-07T19:00:00", 5);
+        assert_eq!(
+            spring.iter().map(|(hour, _)| *hour).collect::<Vec<_>>(),
+            [0, 6, 12, 18, 0]
+        );
+        assert_eq!(spring[1].1, 5);
+        let fall = eastern_steps(&six, "2026-10-31T19:00:00", 5);
+        assert_eq!(
+            fall.iter().map(|(hour, _)| *hour).collect::<Vec<_>>(),
+            [0, 6, 12, 18, 0]
+        );
+        assert_eq!(fall[1].1, 7);
+    }
+
+    #[test]
+    fn interval_validation_rejects_steps_outside_five_minutes_to_a_day() {
+        let mut trigger = AutomationTrigger::new("time", "interval");
+        trigger.interval_minutes = 4;
+        assert!(validate_trigger(&trigger).is_err());
+        trigger.interval_minutes = 24 * 60 + 1;
+        assert!(validate_trigger(&trigger).is_err());
+        trigger.interval_minutes = 300;
+        assert!(validate_trigger(&trigger).is_ok());
+    }
+
+    #[test]
+    fn due_poll_runs_only_the_latest_missed_occurrence_and_never_stacks() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut service = Service::open(&directory.path().join("sessions.sqlite")).unwrap();
+        let trigger = AutomationTrigger {
+            interval_minutes: 5,
+            ..AutomationTrigger::new("time", "interval")
+        };
+        let mut automation = save(&mut service, vec![trigger]);
+        let now = crate::time::now_ms() as i64;
+        automation.next_run_at = now - 60 * 60_000;
+        write_automation(service.db.conn(), &automation).unwrap();
+
+        let (claimed, failure) = service.claim_due(now).unwrap();
+        assert_eq!(failure, None);
+        assert_eq!(claimed.len(), 1);
+        assert!(now - claimed[0].run.scheduled_for < 5 * 60_000);
+        let runs_after_first = service.runs(&automation.id).unwrap().len();
+        let next = get(service.db.conn(), &automation.id)
+            .unwrap()
+            .unwrap()
+            .next_run_at;
+        assert!(next > now);
+
+        // The first run is still pending, so the following tick is dropped without history.
+        let (second, failure) = service.claim_due(next).unwrap();
+        assert_eq!(failure, None);
+        assert!(second.is_empty());
+        assert_eq!(
+            service.runs(&automation.id).unwrap().len(),
+            runs_after_first
+        );
+        assert!(
+            get(service.db.conn(), &automation.id)
+                .unwrap()
+                .unwrap()
+                .next_run_at
+                > next
+        );
+    }
+
+    fn cron_trigger(expression: &str) -> AutomationTrigger {
+        AutomationTrigger {
+            schedule_kind: "custom".into(),
+            cron: expression.into(),
+            ..AutomationTrigger::new("time", "custom")
+        }
+    }
+
+    #[test]
+    fn custom_cron_finds_windowed_and_weekday_occurrences() {
+        let windowed = cron_trigger("0 6-20/2 * * *");
+        assert_eq!(
+            windowed.next_at(local_at("2026-09-19T07:10:00")),
+            local_at("2026-09-19T08:00:00")
+        );
+        assert_eq!(
+            windowed.next_at(local_at("2026-09-19T20:30:00")),
+            local_at("2026-09-20T06:00:00")
+        );
+        // The boundary is exclusive, like the built-in schedules.
+        assert_eq!(
+            windowed.next_at(local_at("2026-09-19T08:00:00")),
+            local_at("2026-09-19T10:00:00")
+        );
+        let mwf = cron_trigger("0 10 * * 1,3,5");
+        // 2026-09-18 is a Friday.
+        assert_eq!(
+            mwf.next_at(local_at("2026-09-18T11:00:00")),
+            local_at("2026-09-21T10:00:00")
+        );
+        let earliest = next_run_at(
+            &[AutomationTrigger::new("time", "weekdays"), windowed],
+            local_at("2026-09-19T07:10:00"),
+        );
+        assert_eq!(earliest, local_at("2026-09-19T08:00:00"));
+    }
+
+    #[test]
+    fn a_new_custom_trigger_starts_as_custom_with_a_valid_cron() {
+        let trigger = AutomationTrigger::new("time", "custom");
+        assert_eq!(trigger.schedule_kind, "custom");
+        assert!(validate_trigger(&trigger).is_ok());
+        assert_eq!(
+            AutomationTrigger::new("time", "daily").schedule_kind,
+            "daily"
+        );
+        assert_eq!(
+            AutomationTrigger::new("github", "custom").schedule_kind,
+            "weekdays"
+        );
+    }
+
+    #[test]
+    fn custom_cron_is_validated_described_and_labelled() {
+        for bad in ["", "   ", "61 * * * *", "* * * *", "0 0 9 * * *", "nope"] {
+            assert!(parse_cron(bad).is_err(), "{bad:?} should be rejected");
+            assert!(validate_trigger(&cron_trigger(bad)).is_err());
+        }
+        assert!(parse_cron(&"* ".repeat(200)).is_err());
+        assert!(validate_trigger(&cron_trigger("0 6-20/2 * * *")).is_ok());
+        let description = describe_cron("0 6-20/2 * * *").unwrap();
+        assert!(!description.is_empty());
+        assert_eq!(cron_trigger("0 6-20/2 * * *").label(), description);
+        assert_eq!(cron_trigger("nope").label(), "Cron: nope");
+        // An unparsable stored expression never reschedules into the past.
+        let after = local_at("2026-09-19T07:10:00");
+        assert!(cron_trigger("nope").next_at(after) > after);
+    }
+
+    #[test]
+    fn triggers_saved_before_custom_cron_still_load_and_round_trip() {
+        let old = r#"{"id":"t","kind":"time","event":"daily","scheduleKind":"daily","minute":0,"time":"18:00","dayOfWeek":1}"#;
+        let trigger: AutomationTrigger = serde_json::from_str(old).unwrap();
+        assert!(trigger.cron.is_empty());
+        assert!(!serde_json::to_string(&trigger).unwrap().contains("cron"));
+        let custom = serde_json::to_string(&cron_trigger("*/5 * * * *")).unwrap();
+        let back: AutomationTrigger = serde_json::from_str(&custom).unwrap();
+        assert_eq!(back.cron, "*/5 * * * *");
+    }
+
+    #[test]
+    fn custom_cron_automation_is_saved_claimed_when_due_and_rescheduled() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut service = Service::open(&directory.path().join("automations.db")).unwrap();
+        let saved = save(&mut service, vec![cron_trigger("*/2 * * * *")]);
+        assert_eq!(saved.triggers[0].schedule_kind, "custom");
+        let first = saved.next_run_at;
+        let now = crate::time::now_ms() as i64;
+        assert!(first > now && first <= now + 120_000);
+        assert_eq!(first % 60_000, 0);
+        let stored = service.list().unwrap();
+        assert_eq!(stored[0].triggers[0].cron, "*/2 * * * *");
+        let (claimed, failure) = service.claim_due(first).unwrap();
+        assert_eq!(failure, None);
+        assert_eq!(claimed.len(), 1);
+        let next = service.list().unwrap()[0].next_run_at;
+        assert_eq!(next, first + 120_000);
+    }
+
+    #[test]
+    fn fixed_time_cron_runs_once_in_a_repeated_dst_hour_like_the_built_in_schedules() {
+        use chrono_tz::America::New_York;
+        // 2026-11-01: clocks fall back from 02:00 EDT to 01:00 EST, so 01:30 happens twice.
+        let start = New_York.with_ymd_and_hms(2026, 11, 1, 0, 30, 0).unwrap();
+        let sequence = |expression: &str| {
+            let mut at = start;
+            (0..5)
+                .map(|_| {
+                    at = next_cron_at(expression, &at).unwrap();
+                    at.timestamp()
+                })
+                .collect::<Vec<_>>()
+        };
+        let list = sequence("30 1,3 * * *");
+        // Compare with the actual built-in daily scheduling path in the same timezone.
+        let mut one = AutomationTrigger::new("time", "custom");
+        one.schedule_kind = "daily".into();
+        one.time = "01:30".into();
+        let mut three = one.clone();
+        three.time = "03:30".into();
+        let mut cursor = start.timestamp_millis();
+        let daily: Vec<_> = (0..5)
+            .map(|_| {
+                cursor = one
+                    .next_at_in(&New_York, cursor)
+                    .min(three.next_at_in(&New_York, cursor));
+                cursor / 1000
+            })
+            .collect();
+        assert_eq!(list, daily);
+        let first = New_York
+            .with_ymd_and_hms(2026, 11, 1, 1, 30, 0)
+            .earliest()
+            .unwrap();
+        let repeated = New_York
+            .with_ymd_and_hms(2026, 11, 1, 1, 30, 0)
+            .latest()
+            .unwrap();
+        let after = New_York.with_ymd_and_hms(2026, 11, 1, 3, 30, 0).unwrap();
+        assert_eq!(list[..2], [first.timestamp(), after.timestamp()]);
+        assert_ne!(first.timestamp(), repeated.timestamp());
+
+        // Wildcard and step expressions still run on both passes.
+        let every_half_hour = sequence("*/30 * * * *");
+        assert!(every_half_hour.contains(&repeated.timestamp()));
+        let windowed = sequence("0 1-3/1 * * *");
+        let repeated_hour = New_York
+            .with_ymd_and_hms(2026, 11, 1, 1, 0, 0)
+            .latest()
+            .unwrap();
+        assert!(windowed.contains(&repeated_hour.timestamp()));
+    }
+
+    #[test]
+    fn fixed_time_cron_handles_dense_lists_and_spring_gap() {
+        use chrono_tz::America::New_York;
+        let start = New_York
+            .with_ymd_and_hms(2026, 11, 1, 1, 40, 0)
+            .earliest()
+            .unwrap();
+        let next = next_cron_at("0,5,10,15,20,25,30,35,40 1 * * *", &start).unwrap();
+        assert_eq!(
+            next,
+            New_York.with_ymd_and_hms(2026, 11, 2, 1, 0, 0).unwrap()
+        );
+        let start = New_York.with_ymd_and_hms(2026, 3, 8, 1, 30, 0).unwrap();
+        let next = next_cron_at("30 1,2 * * *", &start).unwrap();
+        assert_eq!(
+            next,
+            New_York.with_ymd_and_hms(2026, 3, 8, 3, 0, 0).unwrap()
         );
     }
 
@@ -1961,9 +2549,12 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let mut service = Service::open(&directory.path().join("sessions.sqlite")).unwrap();
         let mut healthy = save(&mut service, vec![AutomationTrigger::new("time", "daily")]);
+        let mut due_healthy = save(&mut service, vec![AutomationTrigger::new("time", "daily")]);
         let now = crate::time::now_ms() as i64;
         healthy.next_run_at = now - 1;
+        due_healthy.next_run_at = now - 1;
         write_automation(service.db.conn(), &healthy).unwrap();
+        write_automation(service.db.conn(), &due_healthy).unwrap();
         let pending = service.run_now(&healthy.id, now - 10).unwrap();
 
         service
@@ -1981,7 +2572,7 @@ mod tests {
             .execute(
                 "INSERT INTO automation_runs (id, automation_id, created_at, status, run_json)
                  VALUES ('bad-run', ?1, ?2, 'pending', '{not-json')",
-                params![healthy.id, now - 20],
+                params![due_healthy.id, now - 20],
             )
             .unwrap();
 
@@ -1992,8 +2583,8 @@ mod tests {
         assert!(poll
             .runs
             .iter()
-            .any(|d| d.automation.id == healthy.id && d.run.trigger == "scheduled"));
-        assert_eq!(service.list().unwrap().len(), 1);
+            .any(|d| d.automation.id == due_healthy.id && d.run.trigger == "scheduled"));
+        assert_eq!(service.list().unwrap().len(), 2);
     }
 
     #[test]

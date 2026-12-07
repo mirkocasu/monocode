@@ -50,6 +50,7 @@ pub(super) struct State {
     _tick: Option<Subscription>,
     _limited_watch: Option<crate::accounts::LimitedWatch>,
     last_usage_reset_label: Option<String>,
+    pending_usage_resume_cancel: bool,
     /// The armed handoff's brief, while it is still being read.
     handoff_brief: Option<HandoffBrief>,
 }
@@ -192,26 +193,30 @@ impl Conversation {
             self.settings.account.attach_root(None);
         }
     }
-    pub(super) fn set_settings(&mut self, settings: Settings, cx: &mut App) {
+    pub(super) fn set_settings(&mut self, mut settings: Settings, cx: &mut App) {
+        if self.accounts.pending_usage_resume_cancel
+            && let Some(limit) = &mut settings.usage_limit
+        {
+            limit.resume_at_reset = false;
+        }
         self.settings = settings;
         self.sync_usage_watch(cx);
     }
     pub(crate) fn sync_usage_watch(&mut self, cx: &mut App) {
-        if self.settings.usage_limit.is_some() {
-            if self.accounts._limited_watch.is_none() {
-                self.accounts._limited_watch = crate::accounts::get(cx)
-                    .map(|center| center.update(cx, |center, cx| center.watch_limited(cx)));
-            }
-            let now = monocode_core::time::now_ms() as i64;
-            self.accounts.last_usage_reset_label = self
-                .settings
-                .usage_limit
-                .as_ref()
-                .and_then(|l| usage_reset_label(l, now));
-        } else {
+        if let Some(center) = crate::accounts::get(cx) {
+            let limit = self.settings.usage_limit.clone();
+            center.update(cx, |center, cx| {
+                center.sync_limited_watch(&mut self.accounts._limited_watch, limit.as_ref(), cx)
+            });
+        } else if self.settings.usage_limit.is_none() {
             self.accounts._limited_watch = None;
-            self.accounts.last_usage_reset_label = None;
         }
+        let now = monocode_core::time::now_ms() as i64;
+        self.accounts.last_usage_reset_label = self
+            .settings
+            .usage_limit
+            .as_ref()
+            .map(|l| usage_label_key(l, now));
     }
     pub(crate) fn account_model(&self) -> Option<&str> {
         self.composer.active_model()
@@ -238,8 +243,8 @@ impl Conversation {
             if let Some(pending) = &mut self.settings.pending_provider_switch {
                 pending.skip_outgoing_recap = true;
             }
+            self.accounts.pending_usage_resume_cancel = false;
             self.settings.usage_limit = Some(limit);
-            self.sync_usage_watch(cx);
             self.save_settings(cx);
             self.follow_ups.pause();
             self.save_follow_ups(cx);
@@ -252,6 +257,7 @@ impl Conversation {
                 );
                 center.update(cx, |center, cx| center.refresh(key, true, cx));
             }
+            cx.emit(SessionChanged::Summary);
             self.tick_usage(cx);
         }
     }
@@ -274,12 +280,71 @@ impl Conversation {
                 Limit::from_error(&text)
             })
     }
-    pub(super) fn tick_usage(&mut self, cx: &mut Context<Self>) {
-        let Some(limit) = self.settings.usage_limit.clone() else {
-            self.accounts._limited_watch = None;
-            self.accounts.last_usage_reset_label = None;
+    pub(crate) fn cancel_usage_resume(&mut self, cx: &mut Context<Self>) {
+        let Some(limit) = &mut self.settings.usage_limit else {
             return;
         };
+        if !limit.resume_at_reset {
+            return;
+        }
+        limit.resume_at_reset = false;
+        if self.needs_history_restore() {
+            // Apply before any deferred automatic retry waiting on this load.
+            self.accounts.pending_usage_resume_cancel = true;
+            self.sync_usage_watch(cx);
+            self.defer_history_action(|this, cx| this.finish_cancelled_usage_resume(cx), cx);
+        } else {
+            self.accounts.pending_usage_resume_cancel = false;
+            self.save_settings(cx);
+        }
+        cx.emit(SessionChanged::Summary);
+        cx.notify();
+    }
+    fn finish_cancelled_usage_resume(&mut self, cx: &mut Context<Self>) {
+        self.accounts.pending_usage_resume_cancel = false;
+        if let Some(limit) = &mut self.settings.usage_limit {
+            limit.resume_at_reset = false;
+        }
+        self.save_settings(cx);
+        cx.emit(SessionChanged::Summary);
+        cx.notify();
+    }
+    fn toggle_usage_resume(&mut self, cx: &mut Context<Self>) {
+        let Some(limit) = &mut self.settings.usage_limit else {
+            return;
+        };
+        if limit.resume_at_reset {
+            self.cancel_usage_resume(cx);
+        } else if limit
+            .resets_at
+            .is_some_and(|at| at > monocode_core::time::now_ms() as i64)
+        {
+            self.accounts.pending_usage_resume_cancel = false;
+            limit.resume_at_reset = true;
+            self.save_settings(cx);
+            cx.emit(SessionChanged::Summary);
+            cx.notify();
+        } else {
+            self.resume_usage(cx);
+        }
+    }
+    pub(crate) fn tick_usage(&mut self, cx: &mut Context<Self>) {
+        let Some(limit) = self.settings.usage_limit.clone() else {
+            self.sync_usage_watch(cx);
+            return;
+        };
+        if self.needs_history_restore() {
+            if !self.turn.loading() {
+                self.defer_history_action(|this, cx| this.tick_usage(cx), cx);
+            }
+            return;
+        }
+        if self.summary.archived {
+            if limit.resume_at_reset {
+                self.cancel_usage_resume(cx);
+            }
+            return;
+        }
         let mut changed = false;
         if limit.resets_at.is_none() {
             let kind = Kind::from_id(&self.summary.provider);
@@ -301,6 +366,7 @@ impl Conversation {
             if let Some(at) = reset {
                 self.settings.usage_limit.as_mut().unwrap().resets_at = Some(at);
                 self.save_settings(cx);
+                cx.emit(SessionChanged::Summary);
                 changed = true;
             }
         }
@@ -318,7 +384,7 @@ impl Conversation {
             .settings
             .usage_limit
             .as_ref()
-            .and_then(|l| usage_reset_label(l, now));
+            .map(|l| usage_label_key(l, now));
         if changed || label != self.accounts.last_usage_reset_label {
             self.accounts.last_usage_reset_label = label;
             cx.notify();
@@ -483,10 +549,16 @@ impl Conversation {
         let armed = limit.resume_at_reset;
         let switching = self.accounts.switching;
         let kind = Kind::from_id(&self.summary.provider);
-        let reset = usage_reset_label(limit, now);
+        let description = crate::usage_limit::description(limit, now);
+        let heading_label = if armed {
+            crate::usage_limit::label(limit, now)
+        } else {
+            "Usage limit reached".into()
+        };
         let mut controls = div()
             .flex()
-            .when(!mono, |d| d.flex_shrink_0())
+            .min_w_0()
+            .flex_wrap()
             .items_center()
             .gap(px(if mono { 12. } else { 8. }))
             .when(mono, |d| d.flex_wrap().gap_y(px(6.)))
@@ -555,109 +627,88 @@ impl Conversation {
                 }),
             );
         }
-        let resume = if waiting {
-            if armed {
-                "Resuming at reset"
-            } else {
-                "Resume at reset"
-            }
+        let resume = if armed {
+            "Cancel auto-resume"
+        } else if waiting {
+            "Resume at reset"
         } else {
             "Resume"
         };
-        controls = controls
-            .child(
-                usage_button(
-                    "resume-usage-limit",
-                    if waiting && armed {
-                        "Cancel the automatic resume"
-                    } else {
-                        resume
-                    },
-                    waiting && armed,
-                    switching,
-                    false,
-                )
-                .when(mono && !(waiting && armed), |d| d.text_color(content(0.6)))
+        controls = controls.child(
+            usage_button("resume-usage-limit", resume, armed, switching, false)
+                .focusable()
+                .tab_stop(true)
                 .child(
-                    icon(if waiting { "clock" } else { "play" }, 14.)
-                        .text_color(if waiting && armed {
-                            gpui::rgb(crate::ui::WARNING).into()
+                    gpui::svg()
+                        .path(if armed {
+                            "close"
+                        } else if waiting {
+                            "clock"
                         } else {
-                            content(if mono { 0.6 } else { 0.55 })
+                            "play"
                         })
-                        .group_hover("resume-usage-limit", |s| s.text_color(content(1.))),
+                        .size(px(14.))
+                        .flex_shrink_0(),
                 )
                 .child(resume)
                 .when(!switching, |d| {
-                    d.on_click(cx.listener(move |this, _, _, cx| {
-                        if waiting {
-                            if let Some(limit) = &this.settings.usage_limit {
-                                let enabled = !limit.resume_at_reset;
-                                this.set_usage_resume_at_reset(enabled, cx);
+                    d.on_click(cx.listener(|this, _, _, cx| this.toggle_usage_resume(cx)))
+                        .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                            if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                                this.toggle_usage_resume(cx);
+                                cx.stop_propagation();
                             }
-                        } else {
-                            this.resume_usage(cx);
-                        }
-                    }))
+                        }))
                 }),
-            )
-            .when(!mono, |controls| {
-                controls.child(
-                    usage_button(
-                        "dismiss-usage-limit",
-                        "Dismiss usage limit notice",
-                        false,
-                        false,
-                        false,
-                    )
-                    .w(px(24.))
-                    .px_0()
-                    .child(
-                        icon("close", 14.)
-                            .text_color(content(0.55))
-                            .group_hover("dismiss-usage-limit", |s| s.text_color(content(1.))),
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.settings.usage_limit = None;
-                        this.sync_usage_watch(cx);
-                        this.save_settings(cx);
-                        cx.notify();
-                    })),
-                )
-            });
+        );
         let heading = div()
             .flex()
             .flex_shrink_0()
             .items_center()
             .gap(px(8.))
             .whitespace_nowrap()
-            .child(icon("gauge", 14.).text_color(gpui::rgb(crate::ui::WARNING)))
+            .child(
+                icon(if armed { "clock" } else { "gauge" }, 14.)
+                    .text_color(gpui::rgb(crate::ui::WARNING)),
+            )
             .child(
                 div()
                     .text_size(px(12.))
                     .text_color(content(0.85))
-                    .child(if mono {
-                        format!("{} usage limit reached", kind.label())
-                    } else {
-                        "Usage limit reached".into()
-                    }),
+                    .child(heading_label.clone()),
             );
         let notice = div()
             .id("usage-limit-notice")
             .debug_selector(|| "usage-limit-notice".into())
             .role(Role::Status)
-            .aria_label("Usage limit reached")
+            .aria_label(format!("{heading_label}. {description}"))
             .text_size(px(12.))
             .line_height(px(16.))
             .text_color(content(if mono { 0.6 } else { 0.55 }));
         Some(if mono {
-            notice.mx(px(6.)).mb(px(8.)).rounded(px(8.)).border_1().border_color(crate::ui::tinted(crate::ui::WARNING,0.2)).bg(crate::ui::tinted(crate::ui::WARNING,0.06))
-                .px(px(12.)).py(px(10.)).child(heading)
-                .child(div().pl(px(22.))
-                    .child(div().mt(px(4.)).text_size(px(12.)).line_height(px(19.5)).text_color(content(0.6))
-                        .child("Your conversation is saved. Choose another model or account to keep going."))
-                    .children(reset.map(|label| div().mt(px(4.)).text_color(content(0.45)).child(label)))
-                    .child(controls.mt(px(8.))))
+            notice
+                .mx(px(6.))
+                .mb(px(8.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(crate::ui::tinted(crate::ui::WARNING, 0.2))
+                .bg(crate::ui::tinted(crate::ui::WARNING, 0.06))
+                .px(px(12.))
+                .py(px(10.))
+                .child(heading)
+                .child(
+                    div()
+                        .pl(px(22.))
+                        .child(
+                            div()
+                                .mt(px(4.))
+                                .text_size(px(12.))
+                                .line_height(px(19.5))
+                                .text_color(content(0.6))
+                                .child(description),
+                        )
+                        .child(controls.mt(px(8.))),
+                )
                 .into_any_element()
         } else {
             notice
@@ -666,8 +717,10 @@ impl Conversation {
                     div()
                         .id("usage-limit-banner")
                         .debug_selector(|| "usage-limit-banner".into())
-                        .h(px(32.))
+                        .min_h(px(32.))
+                        .py(px(6.))
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .gap(px(8.))
                         .rounded_t(px(10.))
@@ -677,13 +730,7 @@ impl Conversation {
                         .bg(crate::ui::tinted(crate::ui::WARNING, 0.1))
                         .px(px(8.))
                         .child(heading)
-                        .child(
-                            div()
-                                .min_w_0()
-                                .flex_1()
-                                .truncate()
-                                .child(reset.unwrap_or_default()),
-                        )
+                        .child(div().min_w(px(180.)).flex_1().child(description))
                         .child(controls),
                 )
                 .into_any_element()
@@ -727,6 +774,15 @@ fn usage_button(
                     .text_color(content(1.))
             })
         })
+}
+
+fn usage_label_key(limit: &Limit, now: i64) -> String {
+    format!(
+        "{}|{}|{}",
+        crate::usage_limit::label(limit, now),
+        crate::usage_limit::description(limit, now),
+        usage_reset_label(limit, now).unwrap_or_default(),
+    )
 }
 
 /// Shared reset wording for desktop and its paired phone.
@@ -898,9 +954,46 @@ mod tests {
     }
 
     #[gpui::test]
-    fn usage_banner_matches_the_composer_and_can_arm_cancel_and_dismiss(
-        cx: &mut gpui::TestAppContext,
-    ) {
+    fn provider_round_trip_restores_the_usage_limit(cx: &mut gpui::TestAppContext) {
+        use crate::pickers::ModelPicked;
+        use monocode_core::transcript::Row;
+        let store =
+            Database::new(monocode_core::store::Store::open(Path::new(":memory:")).unwrap());
+        let summary = locked(&store)
+            .unwrap()
+            .create("claude", "/fixture")
+            .unwrap();
+        let view = cx.new(|cx| Conversation::new(summary, store, cx));
+        view.update(cx, |view, cx| {
+            let limit = Limit {
+                resets_at: Some(monocode_core::time::now_ms() as i64 + 3_600_000),
+                resume_at_reset: true,
+            };
+            view.settings.usage_limit = Some(limit.clone());
+            view.transcript.update(cx, |transcript, cx| {
+                transcript.patch(
+                    0,
+                    vec![Row {
+                        role: "user".into(),
+                        text: "Keep going".into(),
+                        first: true,
+                        sent_at: None,
+                        action: None,
+                    }],
+                    cx,
+                );
+            });
+            view.apply_model_pick(&ModelPicked(Kind::Codex, None), cx);
+            assert!(view.settings.usage_limit.is_none());
+            view.apply_model_pick(&ModelPicked(Kind::Claude, None), cx);
+            assert_eq!(view.settings.usage_limit, Some(limit));
+            assert!(view.follow_ups.paused_for_test());
+            assert!(view.usage_notice(false, cx).is_some());
+        });
+    }
+
+    #[gpui::test]
+    fn usage_banner_matches_the_composer_and_can_arm_and_cancel(cx: &mut gpui::TestAppContext) {
         let store =
             Database::new(monocode_core::store::Store::open(Path::new(":memory:")).unwrap());
         let mut summary = locked(&store)
@@ -935,15 +1028,13 @@ mod tests {
         let composer = visual.debug_bounds("composer-box").unwrap();
         let resume = visual.debug_bounds("resume-usage-limit").unwrap();
         let account = visual.debug_bounds("usage-account-picker").unwrap();
-        let dismiss = visual.debug_bounds("dismiss-usage-limit").unwrap();
-        assert_eq!(banner.size.height, px(32.));
+        assert!(visual.debug_bounds("dismiss-usage-limit").is_none());
+        assert!(banner.size.height >= px(32.));
         assert_eq!(resume.size.height, px(24.));
-        assert_eq!(dismiss.size, gpui::size(px(24.), px(24.)));
         assert_eq!(banner.bottom(), composer.top());
         assert_eq!(banner.left(), composer.left() + px(8.));
         assert_eq!(banner.right(), composer.right() - px(8.));
-        assert_eq!(account.right() + px(8.), resume.left());
-        assert_eq!(resume.right() + px(8.), dismiss.left());
+        assert!(account.right() <= resume.left());
         assert!(visual.debug_bounds("usage-model-picker").is_none());
         assert!(visual.debug_bounds("provider-status").is_none());
 
@@ -958,6 +1049,7 @@ mod tests {
                     .resume_at_reset)
                 .unwrap()
         );
+        visual.run_until_parked();
         assert!(
             locked(&saved)
                 .unwrap()
@@ -982,29 +1074,113 @@ mod tests {
                 .unwrap()
         );
 
-        // Unknown or elapsed reset times keep a manual Resume control and the
-        // same right-aligned actions.
+        // Unknown or elapsed reset times still offer a manual retry.
         for resets_at in [None, Some(monocode_core::time::now_ms() as i64 - 1_000)] {
             window
                 .update(visual, |v, _, cx| {
-                    v.settings.usage_limit.as_mut().unwrap().resets_at = resets_at;
+                    let limit = v.settings.usage_limit.as_mut().unwrap();
+                    limit.resets_at = resets_at;
+                    limit.resume_at_reset = true;
                     cx.notify();
                 })
                 .unwrap();
             visual.refresh().unwrap();
+            let cancel = visual.debug_bounds("resume-usage-limit").unwrap();
+            visual.simulate_click(cancel.center(), Default::default());
+            window
+                .update(visual, |view, _, _| {
+                    assert!(!view.settings.usage_limit.as_ref().unwrap().resume_at_reset);
+                    assert!(!view.turn.busy());
+                })
+                .unwrap();
+        }
+        assert!(visual.debug_bounds("usage-limit-notice").is_some());
+        assert!(visual.debug_bounds("dismiss-usage-limit").is_none());
+        window
+            .update(visual, |view, _, cx| {
+                view.settings.usage_limit = Some(Limit {
+                    resets_at: Some(monocode_core::time::now_ms() as i64 + 3_600_000),
+                    resume_at_reset: true,
+                });
+                cx.notify();
+            })
+            .unwrap();
+        for width in [240., 480.] {
+            visual.simulate_resize(gpui::size(px(width), px(700.)));
+            visual.refresh().unwrap();
+            let banner = visual.debug_bounds("usage-limit-banner").unwrap();
+            let resume = visual.debug_bounds("resume-usage-limit").unwrap();
+            assert!(resume.left() >= banner.left() && resume.right() <= banner.right());
+            assert!(resume.bottom() <= banner.bottom());
             assert_eq!(
-                visual.debug_bounds("resume-usage-limit").unwrap().right(),
-                resume.right()
+                banner.bottom(),
+                visual.debug_bounds("composer-box").unwrap().top()
             );
         }
-        visual.simulate_click(dismiss.center(), Default::default());
-        visual.refresh().unwrap();
-        assert!(visual.debug_bounds("usage-limit-notice").is_none());
-        assert!(
-            window
-                .update(visual, |v, _, _| v.settings.usage_limit.is_none())
+    }
+
+    #[gpui::test]
+    fn continuation_due_after_history_restore_rechecks_cancel_and_resumes_once(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        for cancel in [false, true] {
+            let store =
+                Database::new(monocode_core::store::Store::open(Path::new(":memory:")).unwrap());
+            let mut summary = locked(&store).unwrap().create("codex", "/fixture").unwrap();
+            summary.has_messages = true;
+            let id = summary.id;
+            let limit = Limit {
+                resets_at: Some(monocode_core::time::now_ms() as i64 - 31_000),
+                resume_at_reset: true,
+            };
+            locked(&store)
                 .unwrap()
-        );
+                .save_agent_settings(
+                    id,
+                    &monocode_core::agent::Settings {
+                        usage_limit: Some(limit.clone()),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            let resumed = std::rc::Rc::new(std::cell::Cell::new(0));
+            let view = cx.new(|cx| {
+                let mut view = Conversation::new(summary, store.clone(), cx);
+                view.settings.usage_limit = Some(limit);
+                view.mono
+                    .set_context_for_test(Some(monocode_core::agent::MonoContext {
+                        mono: Default::default(),
+                        root: "/fixture".into(),
+                        executable: "/fixture/binary".into(),
+                    }));
+                view
+            });
+            cx.update(|cx| {
+                let count = resumed.clone();
+                cx.subscribe(&view, move |_, _: &UsageResumed, _| {
+                    count.set(count.get() + 1)
+                })
+                .detach();
+            });
+            view.update(cx, |view, cx| {
+                view.tick_usage(cx);
+                assert!(view.turn.loading());
+                if cancel {
+                    view.cancel_usage_resume(cx);
+                }
+            });
+            cx.run_until_parked();
+            view.update(cx, |view, cx| {
+                assert!(view.history_loaded());
+                view.tick_usage(cx);
+                view.tick_usage(cx);
+                assert_eq!(resumed.get(), usize::from(!cancel));
+                assert_eq!(view.settings.usage_limit.is_some(), cancel);
+            });
+            cx.run_until_parked();
+            let saved = locked(&store).unwrap().agent_settings(id).unwrap().unwrap();
+            assert!(!saved.usage_limit.is_some_and(|limit| limit.resume_at_reset));
+        }
     }
 
     #[gpui::test]
@@ -1051,6 +1227,9 @@ mod tests {
         view.update(cx, |v, cx| {
             v.settings.usage_limit.as_mut().unwrap().resets_at =
                 Some(monocode_core::time::now_ms() as i64 - 31_000);
+            // Continuing after the reset is on by default; cancelling holds it.
+            assert!(v.settings.usage_limit.as_ref().unwrap().resume_at_reset);
+            v.cancel_usage_resume(cx);
             v.tick_usage(cx);
             assert!(v.settings.usage_limit.is_some());
             v.settings.usage_limit.as_mut().unwrap().resume_at_reset = true;
@@ -1165,16 +1344,17 @@ mod tests {
             .unwrap();
         let view = cx.new(|cx| Conversation::new(summary.clone(), store.clone(), cx));
 
-        // 1) Inheriting a usage limit via install_transfer wakes the idle clock.
-        let future_limit = Settings {
+        // 1) Inheriting an armed limit with unknown reset time via install_transfer
+        //    wakes the continuation scheduler to look up the reset time.
+        let armed_unknown_limit = Settings {
             usage_limit: Some(Limit {
-                resets_at: Some(monocode_core::time::now_ms() as i64 + 3_600_000),
-                resume_at_reset: false,
+                resets_at: None,
+                resume_at_reset: true,
             }),
             ..Default::default()
         };
         view.update(cx, |v, cx| {
-            v.install_transfer(future_limit.clone(), None, cx)
+            v.install_transfer(armed_unknown_limit.clone(), None, cx)
         });
         cx.run_until_parked();
         cx.executor().advance_clock(interval);
@@ -1182,7 +1362,7 @@ mod tests {
         let after_transfer = ticks.load(Ordering::SeqCst);
         assert!(
             after_transfer > 0,
-            "install_transfer with a usage limit must acquire the shared usage watch"
+            "install_transfer with an armed usage limit must acquire the shared usage watch"
         );
 
         // 2) Replacing with usage_limit: None via install_transfer releases the watch.
@@ -1196,12 +1376,12 @@ mod tests {
         assert_eq!(
             ticks.load(Ordering::SeqCst),
             after_clear,
-            "install_transfer clearing usage_limit must release the 30 s idle timer"
+            "install_transfer clearing usage_limit must release the idle timer"
         );
 
-        // 3) worktree_deleted preserving a usage limit acquires the watch and clearing releases it.
+        // 3) worktree_deleted preserving an armed limit acquires the watch and clearing releases it.
         view.update(cx, |v, cx| {
-            v.worktree_deleted(summary.clone(), future_limit.clone(), cx);
+            v.worktree_deleted(summary.clone(), armed_unknown_limit.clone(), cx);
         });
         cx.run_until_parked();
         cx.executor().advance_clock(interval);
@@ -1209,7 +1389,7 @@ mod tests {
         let after_worktree = ticks.load(Ordering::SeqCst);
         assert!(
             after_worktree > after_clear,
-            "worktree_deleted with a usage limit must acquire the shared usage watch"
+            "worktree_deleted with an armed usage limit must acquire the shared usage watch"
         );
 
         view.update(cx, |v, cx| {
@@ -1222,7 +1402,7 @@ mod tests {
         assert_eq!(
             ticks.load(Ordering::SeqCst),
             after_worktree_clear,
-            "worktree_deleted clearing usage_limit must release the 30 s idle timer"
+            "worktree_deleted clearing usage_limit must release the idle timer"
         );
 
         // 4) seed_new_settings acquires the watch and quick_submit clearing it releases it.
@@ -1231,14 +1411,14 @@ mod tests {
             .create("claude", "/fixture")
             .unwrap();
         let seeded = cx.new(|cx| Conversation::new(seeded_summary, store.clone(), cx));
-        seeded.update(cx, |v, cx| v.seed_new_settings(future_limit, cx));
+        seeded.update(cx, |v, cx| v.seed_new_settings(armed_unknown_limit, cx));
         cx.run_until_parked();
         cx.executor().advance_clock(interval);
         cx.run_until_parked();
         let after_seed = ticks.load(Ordering::SeqCst);
         assert!(
             after_seed > after_worktree_clear,
-            "seed_new_settings with a usage limit must acquire the shared usage watch"
+            "seed_new_settings with an armed usage limit must acquire the shared usage watch"
         );
 
         seeded.update(cx, |v, cx| {
@@ -1251,7 +1431,7 @@ mod tests {
         assert_eq!(
             ticks.load(Ordering::SeqCst),
             after_quick_clear,
-            "quick_submit clearing usage_limit must release the 30 s idle timer"
+            "quick_submit clearing usage_limit must release the idle timer"
         );
 
         // 5) An inherited due limit on a Mono conversation auto-resumes on UsageTick.

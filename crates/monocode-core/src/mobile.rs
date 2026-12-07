@@ -4,6 +4,7 @@
 pub mod catalog;
 pub mod host;
 pub mod notify;
+mod presence;
 mod router;
 pub mod watch;
 
@@ -13,3 +14,4 @@ pub use host::{
     Status, WatchStart,
 };
 pub use monocode_mobile_link::Address;
+pub use presence::{Attendance, Report};

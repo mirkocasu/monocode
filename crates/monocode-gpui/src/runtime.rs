@@ -1,5 +1,5 @@
 use crate::store::{Database, locked};
-use monocode_core::agent::{Control, Landing, Settings, TurnRequest};
+use monocode_core::agent::{Approval, Control, Landing, Settings, TurnRequest};
 #[cfg(test)]
 use monocode_core::store::Store;
 use monocode_core::transcript::{
@@ -7,6 +7,7 @@ use monocode_core::transcript::{
 };
 use monocode_core::{
     provider::{self, Event, Kind, Request},
+    shell_run,
     store::Session,
     transcript::{Row, Transcript},
 };
@@ -22,9 +23,13 @@ mod handoff;
 #[cfg(all(test, unix))]
 mod handoff_tests;
 #[cfg(all(test, unix))]
+mod in_flight_tests;
+#[cfg(all(test, unix))]
 mod mock_provider;
 mod persistence;
 pub(crate) mod remote;
+#[cfg(all(test, unix))]
+mod shell_tests;
 mod update;
 mod visual_discovery;
 #[cfg(all(test, unix))]
@@ -32,6 +37,26 @@ mod visual_tests;
 use persistence::PendingSave;
 pub(crate) use persistence::{recover_kept, show_kept};
 pub(crate) use update::{End, Update, coalesce};
+
+/// Final transition per provider request ID in one emitted update.
+#[derive(Default)]
+pub(crate) struct ApprovalUpdates {
+    pub(crate) pending: Vec<Approval>,
+    pub(crate) resolved: Vec<String>,
+}
+impl ApprovalUpdates {
+    pub(crate) fn request(&mut self, approval: Approval) {
+        self.resolved.retain(|id| id != &approval.id);
+        self.pending.retain(|a| a.id != approval.id);
+        self.pending.push(approval);
+    }
+    pub(crate) fn resolve(&mut self, id: String) {
+        self.pending.retain(|a| a.id != id);
+        if !self.resolved.contains(&id) {
+            self.resolved.push(id);
+        }
+    }
+}
 
 /// Runs a turn's worker, which blocks for the whole turn, on a thread of its
 /// own: a fixed-size background pool would otherwise starve behind long turns.
@@ -161,6 +186,19 @@ fn run_turn_using(
         .ok()
         .and_then(|s| s.context_usage(summary.id).ok().flatten())
         .unwrap_or_default();
+    // Context usage does not persist the running cost total, so the last
+    // recorded turn supplies the baseline for the next turn's delta.
+    if context.cost_total_usd.is_none() {
+        context.cost_total_usd = locked(&store)
+            .ok()
+            .and_then(|s| s.turn_receipts(summary.id).ok())
+            .and_then(|turns| {
+                turns
+                    .into_iter()
+                    .max_by_key(|(turn, _)| *turn)
+                    .and_then(|(_, info)| info.metrics?.total_cost_usd)
+            });
+    }
     let mut usage_limit = None;
     let result = (|| {
         // Launched just before the quit, this turn would only be cancelled, and
@@ -227,6 +265,21 @@ fn run_turn_using(
             match launch.mono_message_id.as_deref() {
                 Some(message) => store.deliver_follow_up(summary.id, start, rows, message)?,
                 None => store.write_rows(summary.id, start, rows)?,
+            }
+        }
+        if !launch.text_only {
+            let marker = monocode_core::store::InFlight {
+                cwd: summary.cwd.clone(),
+                started_at: monocode_core::time::now_ms(),
+                plan: settings.plan,
+                orchestrator: settings.orchestrator,
+                operator: settings.operator,
+                access: settings.access,
+                resume: launch.resume_after_restart && launch.mono.is_none(),
+            };
+            // Resume is best effort; a failed marker must not fail the turn.
+            if let Err(error) = locked(&store)?.mark_in_flight(summary.id, &marker) {
+                eprintln!("Could not record running turn {}: {error}", summary.id);
             }
         }
         let mut info =
@@ -366,6 +419,8 @@ fn run_turn_using(
         // These providers parse slash arguments themselves. App context before
         // the command would turn it into an ordinary message instead.
         let prompt = launch.prepared_prompt.take().unwrap_or(prompt);
+        // Shell runs since the last turn go with this prompt, not its history.
+        let shell_start = shell_run::pending_start(&transcript.rows[..turn_start]);
         let raw_native_command = provider::is_raw_command(kind, &prompt);
         let prompt = if raw_native_command {
             prompt
@@ -422,8 +477,8 @@ fn run_turn_using(
             format!("{intro}\n\n{brief}\n\n<local_time>{now}</local_time>\n{prompt}")
         } else if let Some(handoff) = &settings.handoff {
             monocode_core::response::wrap_handoff_prompt(&handoff.from, &handoff.brief, &prompt)
-        } else if provider_id.is_none() && turn_start > 0 {
-            let history = conversation_history(&transcript.rows[..turn_start]);
+        } else if provider_id.is_none() && shell_start > 0 {
+            let history = conversation_history(&transcript.rows[..shell_start]);
             format!(
                 "Continue this conversation, using the prior messages as context.\n\n{history}\nCurrent user message:\n{prompt}"
             )
@@ -451,6 +506,14 @@ fn run_turn_using(
             &launch.attachments,
             &launch.disabled_skill_paths,
         )?;
+        if !raw_native_command
+            && let Some(shell) = shell_run::context(
+                &shell_run::pending(&transcript.rows[..turn_start]),
+                !user_request.trim().is_empty(),
+            )
+        {
+            prompt = format!("{shell}\n\n{prompt}");
+        }
         if !raw_native_command && prompt.contains("@note:") {
             let notes = locked(&store)?.notes()?;
             for note in notes {
@@ -468,8 +531,13 @@ fn run_turn_using(
             }
         }
         if !raw_native_command && settings.orchestrator {
+            let inspection = if kind == Kind::Antigravity {
+                "\nFor shell inspection during planning, use simple pwd, ls, find (without actions), cat, head, tail, wc or grep commands. Shell scripts, pipelines, substitutions and other execution are denied; prefer native file/search tools."
+            } else {
+                ""
+            };
             prompt = format!(
-                "{}\n\nUser request:\n{prompt}",
+                "{}{inspection}\n\nUser request:\n{prompt}",
                 monocode_core::orchestration::INSTRUCTIONS
             );
         }
@@ -552,13 +620,14 @@ fn run_turn_using(
                 let mut context_changed = false;
                 let mut metrics = None;
                 let mut background = None;
-                let mut approvals = Vec::new();
-                let mut approvals_resolved = Vec::new();
+                let mut approvals = ApprovalUpdates::default();
+                let mut approvals_save_failed = Vec::new();
                 let mut questions = Vec::new();
                 let mut questions_resolved = Vec::new();
                 let mut handoff = None;
                 let mut turn_ready = false;
                 let mut follow_up_delivered = Vec::new();
+                let mut follow_up_refused = Vec::new();
                 let mut follow_up_errors = Vec::new();
                 let mut boundary = false;
                 let mut commands = None;
@@ -621,6 +690,7 @@ fn run_turn_using(
                             accepted_messages.push(message.id.clone());
                             follow_up_delivered.push(message.id);
                         }
+                        Event::FollowUpRefused { id, .. } => follow_up_refused.push(id),
                         Event::FollowUpFailed { id, error } => follow_up_errors.push((id, error)),
                         Event::BeginAssistant => {
                             if transcript
@@ -750,11 +820,29 @@ fn run_turn_using(
                             pending.changed(at);
                             boundary = true;
                         }
-                        Event::Metrics(reading) => {
+                        Event::Metrics(mut reading) => {
+                            let spent = turn_receipt
+                                .as_ref()
+                                .and_then(|(_, info)| info.metrics?.cost_usd)
+                                .unwrap_or(0.);
+                            context.apply_cost(&mut reading, spent);
+                            if reading.cost_usd.is_some() {
+                                context_changed = true;
+                                pending.context_changed();
+                            }
                             if let Some((_, info)) = &mut turn_receipt {
                                 info.metrics = Some(reading);
                             }
                             metrics = Some(reading);
+                        }
+                        Event::CacheTtl(ttl) => {
+                            context.merge_cache_ttl(ttl);
+                            context_changed = true;
+                            pending.context_changed();
+                        }
+                        Event::CompactionWindow(window) => {
+                            context.set_compaction_window(window);
+                            context_changed = true;
                         }
                         Event::Context { used, window } => {
                             context.merge(used, window);
@@ -763,11 +851,19 @@ fn run_turn_using(
                         }
                         Event::Approval(approval) => {
                             status = "Waiting for approval".into();
-                            approvals.push(approval);
+                            approvals_save_failed.retain(|(failed, _)| failed != &approval.id);
+                            approvals.request(approval);
                             boundary = true;
                         }
                         Event::ApprovalResolved(id) => {
-                            approvals_resolved.push(id);
+                            approvals_save_failed.retain(|(failed, _)| failed != &id);
+                            approvals.resolve(id);
+                            boundary = true;
+                        }
+                        Event::ApprovalSaveFailed { id, error } => {
+                            status = error.clone();
+                            approvals_save_failed.retain(|(failed, _)| failed != &id);
+                            approvals_save_failed.push((id, error));
                             boundary = true;
                         }
                         Event::Question(question) => {
@@ -827,6 +923,7 @@ fn run_turn_using(
                             provider_turn_id,
                             turn_ready,
                             follow_up_delivered,
+                            follow_up_refused,
                             follow_up_errors,
                             provider_id: changed_id,
                             model,
@@ -835,8 +932,9 @@ fn run_turn_using(
                             context: context_changed.then_some(context),
                             metrics,
                             background,
-                            approvals,
-                            approvals_resolved,
+                            approvals: approvals.pending,
+                            approvals_resolved: approvals.resolved,
+                            approvals_save_failed,
                             questions,
                             questions_resolved,
                             handoff,
@@ -873,13 +971,15 @@ fn run_turn_using(
         result
     })();
     // A provider killed or cancelled by the quit was interrupted, not failed.
-    // A turn that completed while the app was quitting is simply done.
+    // Its marker stays so the next launch can settle and continue it; a turn
+    // that completed while the app was quitting is simply done.
     let quitting = monocode_core::process::shutting_down() && result.is_err();
     let cancelled = quitting
         || cancel.load(Ordering::Relaxed)
         || result
             .as_ref()
             .is_err_and(|error| provider::is_stopped(error));
+    let steers_settled = result.is_ok() && !cancelled;
     let handoff = prepared_handoff.map(|mut ready| {
         if handoff_accepted {
             None
@@ -1037,6 +1137,9 @@ fn run_turn_using(
         status = format!("{status} · Saving handoff failed: {error}");
         end = End::Failed;
     }
+    if !quitting && let Err(error) = locked(&store).and_then(|s| s.clear_in_flight(summary.id)) {
+        eprintln!("Could not clear running turn {}: {error}", summary.id);
+    }
     // Final status must still arrive after cancellation. Dropping a window closes
     // the receiver, so the worker never keeps a closed viewport alive.
     let _ = tx.send_blocking(Update {
@@ -1049,6 +1152,7 @@ fn run_turn_using(
         usage_limit: if cancelled { None } else { usage_limit },
         handoff,
         kept_unsaved,
+        steers_settled: steers_settled && end == End::Ready,
         end: Some(end),
         ..Update::rows(start, &rows, status)
     });
@@ -1061,10 +1165,23 @@ fn conversation_history(rows: &[Row]) -> String {
     let mut messages = Vec::new();
     let mut size = 0;
     for at in (0..rows.len()).rev() {
-        if !rows[at].first || !matches!(rows[at].role, RowRole::User | RowRole::Assistant) {
+        if !rows[at].first
+            || !matches!(
+                rows[at].role,
+                RowRole::User | RowRole::Assistant | RowRole::Shell
+            )
+        {
             continue;
         }
-        let message = format!("{}: {}\n\n", rows[at].role, message_text(rows, at));
+        let body = if rows[at].role == RowRole::Shell {
+            match shell_run::ShellRun::parse(&message_text(rows, at)) {
+                Some(run) => shell_run::history_line(&run),
+                None => continue,
+            }
+        } else {
+            message_text(rows, at).into_owned()
+        };
+        let message = format!("{}: {body}\n\n", rows[at].role);
         if size + message.len() > LIMIT {
             break;
         }

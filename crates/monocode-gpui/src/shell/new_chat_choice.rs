@@ -16,23 +16,13 @@ pub(crate) struct NewChatChoice {
 }
 
 impl NewChatChoice {
-    /// A provider picked by the caller: the model follows project then Settings.
+    /// A provider picked by the caller: the model follows project then pinned default.
     pub(crate) fn explicit(prefs: &Preferences, cwd: &str, kind: Kind) -> Self {
-        Self::of(kind, default_model(prefs, cwd, kind))
+        Self::of(kind, prefs.stable_model(kind.id(), cwd))
     }
     fn of(kind: Kind, model: Option<String>) -> Self {
         Self { kind, model }
     }
-}
-
-/// The project's model for the provider, else the Settings default.
-fn default_model(prefs: &Preferences, cwd: &str, kind: Kind) -> Option<String> {
-    prefs
-        .project_providers
-        .get(cwd)
-        .and_then(|p| p.models.get(kind.id()))
-        .or(prefs.default_models.get(kind.id()))
-        .cloned()
 }
 
 /// Providers left out for `cwd`. Remote projects list them all.
@@ -60,17 +50,14 @@ pub(crate) fn resolve(prefs: &Preferences, cwd: &str) -> NewChatChoice {
         prefs.default_provider.as_deref(),
     ] {
         if let Some(kind) = id.and_then(Kind::parse).filter(|k| allowed(prefs, cwd, *k)) {
-            return NewChatChoice::of(kind, default_model(prefs, cwd, kind));
+            return NewChatChoice::of(kind, prefs.model_for_new_chat(kind.id(), cwd));
         }
     }
     // 3. The last model picked anywhere.
     if let Some(recent) = prefs.recent_models.first()
         && let Some(kind) = Kind::parse(&recent.provider).filter(|k| allowed(prefs, cwd, *k))
     {
-        return NewChatChoice::of(
-            kind,
-            default_model(prefs, cwd, kind).or_else(|| recent.model.clone()),
-        );
+        return NewChatChoice::of(kind, prefs.model_for_new_chat(kind.id(), cwd));
     }
     // 4. Codex, or the first provider left.
     let kind = [Kind::Codex]
@@ -78,7 +65,7 @@ pub(crate) fn resolve(prefs: &Preferences, cwd: &str) -> NewChatChoice {
         .chain(Kind::ALL)
         .find(|k| allowed(prefs, cwd, *k))
         .unwrap_or(Kind::Codex);
-    NewChatChoice::of(kind, default_model(prefs, cwd, kind))
+    NewChatChoice::of(kind, prefs.model_for_new_chat(kind.id(), cwd))
 }
 
 impl Shell {

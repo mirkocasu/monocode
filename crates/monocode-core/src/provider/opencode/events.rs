@@ -91,6 +91,7 @@ pub(super) fn forget_session(session: &str, account: &str, cwd: &Path) {
 }
 
 pub(super) struct Pending {
+    pub approval_instance: Option<u64>,
     pub session: String,
     pub wire: String,
     pub form: Option<Value>,
@@ -295,6 +296,7 @@ impl State {
                     .map(|(ui, _)| ui.clone())
                 {
                     self.approvals.remove(&ui);
+                    self.protocol.offers.remove(&ui);
                     events.push(Event::ApprovalResolved(ui));
                 }
             }
@@ -504,15 +506,28 @@ impl State {
                         client.permission(&session, id, matches!(decision, Decision::Allow))?;
                     } else {
                         let ui = format!("opencode-permission-{id}");
+                        let subjects = crate::provider::grants::opencode_subjects(
+                            &self.protocol.request.cwd,
+                            action,
+                            permission,
+                        );
+                        if self.protocol.offer(&ui, subjects, action) {
+                            client.permission(&session, id, true)?;
+                            return Ok(events);
+                        }
+                        let instance = crate::agent::next_approval_instance();
                         self.approvals.insert(
                             ui.clone(),
                             Pending {
+                                approval_instance: Some(instance),
                                 session: session.clone(),
                                 wire: id.into(),
                                 form: None,
                             },
                         );
                         events.push(Event::Approval(Approval {
+                            instance,
+                            remember_scope: self.protocol.remember_scope(&ui),
                             id: ui,
                             title: action.into(),
                             detail: permission.to_string(),
@@ -537,6 +552,7 @@ impl State {
                     self.questions.insert(
                         ui.clone(),
                         Pending {
+                            approval_instance: None,
                             session: session.clone(),
                             wire: id.into(),
                             form,
@@ -548,6 +564,7 @@ impl State {
                         self.respond(
                             client,
                             Control {
+                                approval_instance: None,
                                 id: ui,
                                 decision: Decision::Deny,
                             },
@@ -593,6 +610,7 @@ impl State {
             cache_write_tokens: tokens["cache"]["write"].as_u64().unwrap_or(0),
             cache_hit_percent: None,
             api_duration_ms: None,
+            ..Default::default()
         };
         if metrics.reported() {
             events.push(Event::Context {
@@ -810,16 +828,34 @@ impl State {
         }
     }
     pub fn respond(&mut self, client: &Client, control: Control) -> Result<Vec<Event>, String> {
+        if control.approval_instance.is_some_and(|instance| {
+            self.approvals
+                .get(&control.id)
+                .is_none_or(|pending| pending.approval_instance != Some(instance))
+        }) {
+            return Ok(Vec::new());
+        }
         if matches!(control.decision, Decision::KeepOpen) {
             return Ok(Vec::new());
         }
+        let always = matches!(control.decision, Decision::Always);
+        if always && self.approvals.contains_key(&control.id) {
+            if let Some(failed) = self.protocol.save_offer(&control.id) {
+                return Ok(vec![failed]);
+            }
+        }
         if let Some(pending) = self.approvals.remove(&control.id) {
+            self.protocol.offers.remove(&control.id);
             client.permission(
                 &pending.session,
                 &pending.wire,
-                matches!(control.decision, Decision::Allow | Decision::Session),
+                always || matches!(control.decision, Decision::Allow | Decision::Session),
             )?;
-            return Ok(Vec::new());
+            return Ok(if always {
+                vec![Event::ApprovalResolved(control.id)]
+            } else {
+                Vec::new()
+            });
         }
         if let Some(pending) = self.questions.remove(&control.id) {
             let answers = if let Decision::Answer(answers) = control.decision {
@@ -900,6 +936,7 @@ impl State {
         Ok(Vec::new())
     }
     pub fn cancel(&mut self, client: &Client) {
+        self.protocol.offers.clear();
         for (_, pending) in self.approvals.drain() {
             let _ = client.permission(&pending.session, &pending.wire, false);
         }
@@ -908,6 +945,7 @@ impl State {
             let _ = self.respond(
                 client,
                 Control {
+                    approval_instance: None,
                     id,
                     decision: Decision::Deny,
                 },
@@ -1190,5 +1228,58 @@ mod tests {
             assert_eq!(done, vec![Event::QuestionResolved(expected_id.into())]);
             assert!(state.questions.is_empty());
         }
+    }
+
+    #[test]
+    fn stale_approval_decisions_do_not_consume_reused_opencode_permissions() {
+        // An invalid endpoint ensures a stale control cannot make an HTTP request.
+        let client = Client::new("invalid://unused".into(), "/tmp".into(), false, None);
+        let mut state = State::new(
+            Request {
+                kind: Kind::OpenCode,
+                binary: "unused".into(),
+                cwd: "/tmp".into(),
+                prompt: "Hello".into(),
+                provider_id: None,
+                model: None,
+                settings: Default::default(),
+                turn: TurnRequest::default(),
+                owner: None,
+            },
+            "approval-instance-test".into(),
+            false,
+        );
+        let frame = json!({"type":"permission.asked", "properties":{"id":"same", "permission":"bash", "sessionID":"approval-instance-test"}});
+        let first = state.frame(&client, frame.clone(), true).unwrap();
+        let Event::Approval(first) = &first[0] else {
+            panic!("first approval")
+        };
+        // OpenCode ignores duplicate notifications while a request is pending.
+        assert!(state
+            .frame(&client, frame.clone(), true)
+            .unwrap()
+            .is_empty());
+        state.approvals.remove(&first.id);
+        let next = state.frame(&client, frame, true).unwrap();
+        let Event::Approval(next) = &next[0] else {
+            panic!("replacement approval")
+        };
+        assert_eq!(first.id, next.id);
+        assert_ne!(first.instance, next.instance);
+        assert!(state
+            .respond(
+                &client,
+                Control {
+                    id: first.id.clone(),
+                    approval_instance: Some(first.instance),
+                    decision: Decision::Allow,
+                }
+            )
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            state.approvals[&next.id].approval_instance,
+            Some(next.instance)
+        );
     }
 }

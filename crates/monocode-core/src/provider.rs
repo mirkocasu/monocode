@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 
 mod access;
 mod acp;
+mod antigravity;
 mod commands;
 pub use commands::{
     compact, discover_commands, is_raw_command, native_prompt, prepare_prompt, supports_compact,
@@ -33,6 +34,7 @@ mod deadlines;
 pub(crate) mod devin;
 mod discovery;
 mod follow_up;
+mod grants;
 mod kind;
 mod launch;
 mod lifecycle;
@@ -55,6 +57,9 @@ pub fn discard_worktree(path: &Path) {
     parked::discard_worktree(path);
 }
 pub fn forget_session(kind: Kind, provider_id: &str, account_id: &str, cwd: &Path) {
+    if kind == Kind::Claude {
+        claude::forget_session(provider_id, account_id, cwd);
+    }
     if kind == Kind::OpenCode {
         opencode::forget_session(provider_id, account_id, cwd);
     } else {
@@ -70,6 +75,7 @@ mod questions;
 mod rewind;
 mod shown;
 mod tasks;
+pub use claude::is_valid_turn_boundary as is_valid_claude_turn_boundary;
 pub use rewind::{rewind_last_turn, supports_rewind, RewindError};
 #[cfg(all(test, unix))]
 mod text_tests;
@@ -124,6 +130,10 @@ pub enum Event {
     Ready,
     Commands(Vec<NativeCommand>),
     FollowUp(crate::follow_up::Message),
+    FollowUpRefused {
+        id: String,
+        error: String,
+    },
     FollowUpFailed {
         id: String,
         error: String,
@@ -135,9 +145,15 @@ pub enum Event {
         used: Option<u64>,
         window: Option<u64>,
     },
+    CacheTtl(u64),
+    CompactionWindow(Option<u64>),
     Metrics(TurnMetrics),
     Approval(Approval),
     ApprovalResolved(String),
+    ApprovalSaveFailed {
+        id: String,
+        error: String,
+    },
     Question(crate::agent::Question),
     QuestionResolved(String),
     BeginAssistant,
@@ -266,6 +282,19 @@ pub fn resolve_auto(kind: Kind) -> Option<PathBuf> {
             .collect();
         candidates.extend(paths);
     }
+    if kind == Kind::Antigravity {
+        let local = if cfg!(windows) {
+            std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
+        } else {
+            None
+        };
+        antigravity::extend_candidates(&mut candidates, local.as_deref());
+    }
+    resolve_candidates(kind, candidates)
+}
+
+/// Choose the first executable matching the provider, including Windows launcher extensions.
+fn resolve_candidates(kind: Kind, candidates: Vec<PathBuf>) -> Option<PathBuf> {
     candidates.into_iter().find_map(|p| {
         #[cfg(windows)]
         for ext in ["exe", "cmd", "bat", "com"] {
@@ -281,17 +310,14 @@ fn executable(path: &Path) -> bool {
     let Ok(meta) = path.metadata() else {
         return false;
     };
-    if !meta.is_file() {
-        return false;
-    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
+        meta.is_file() && meta.permissions().mode() & 0o111 != 0
     }
     #[cfg(not(unix))]
     {
-        true
+        meta.is_file()
     }
 }
 
@@ -400,6 +426,8 @@ enum QuestionReply {
     Codex,
     /// Asked by an async Codex agent message; answered with `turn/steer`.
     CodexAsync,
+    /// Asked by Antigravity's `ask_question` tool; answered with the next prompt.
+    Antigravity,
     Claude,
     Cursor,
     Grok,
@@ -424,7 +452,10 @@ struct Protocol {
     active_compaction: Option<String>,
     activities: tasks::Activities,
     text_key: Option<String>,
-    approvals: HashMap<String, (Value, ApprovalReply, Value)>,
+    approvals: HashMap<String, (Value, ApprovalReply, Value, u64)>,
+    permissions: crate::permissions::Store,
+    /// What Always allow would save, by approval id.
+    offers: HashMap<String, Vec<crate::permissions::Grant>>,
     metrics: TurnMetrics,
     acp: acp::State,
     pi: pi::State,
@@ -454,6 +485,8 @@ impl Protocol {
             activities: tasks::Activities::default(),
             text_key: None,
             approvals: HashMap::new(),
+            permissions: Default::default(),
+            offers: HashMap::new(),
             metrics: TurnMetrics::default(),
             acp: Default::default(),
             pi: Default::default(),
@@ -583,12 +616,34 @@ impl Protocol {
                 .and_then(|p| serde_json::to_string_pretty(p).ok())
                 .unwrap_or_else(|| "The agent is requesting permission to continue.".into());
         }
-        self.approvals.insert(id.clone(), (wire, reply, request));
+        let subjects = self.approval_subjects(reply, &request);
+        let instance = crate::agent::next_approval_instance();
+        self.approvals
+            .insert(id.clone(), (wire, reply, request, instance));
         let asked = access::Asked::Native(codex);
         if let Some(decision) = access::decide(self.request.kind, &self.request.settings, asked) {
-            return self.respond(Control { id, decision }, stdin);
+            return self.respond(
+                Control {
+                    approval_instance: None,
+                    id,
+                    decision,
+                },
+                stdin,
+            );
+        }
+        if self.offer(&id, subjects, &title) {
+            return self.respond(
+                Control {
+                    approval_instance: None,
+                    id,
+                    decision: Decision::Allow,
+                },
+                stdin,
+            );
         }
         events.push(Event::Approval(Approval {
+            instance,
+            remember_scope: self.remember_scope(&id),
             id,
             title,
             detail,
@@ -598,6 +653,15 @@ impl Protocol {
         Ok(())
     }
     fn respond(&mut self, control: Control, stdin: &mut impl Write) -> Result<(), String> {
+        // A provider may replace an ID before its new event reaches the UI.
+        // Check the reviewed instance before consuming any pending request.
+        if control.approval_instance.is_some_and(|instance| {
+            self.approvals
+                .get(&control.id)
+                .is_none_or(|pending| pending.3 != instance)
+        }) {
+            return Ok(());
+        }
         if matches!(control.decision, Decision::KeepOpen) {
             if let Some((_, _, _, question)) = self.questions.get_mut(&control.id) {
                 question.auto_resolve_at = None;
@@ -607,6 +671,9 @@ impl Protocol {
         if let Some((wire, reply, request, mut question)) = self.questions.remove(&control.id) {
             if self.visible_question.as_deref() == Some(control.id.as_str()) {
                 self.visible_question = None;
+            }
+            if reply == QuestionReply::Antigravity {
+                return self.acp_answer_question(&wire, &question, control.decision, stdin);
             }
             if reply == QuestionReply::CodexAsync {
                 if let Decision::Answer(answers) = &control.decision {
@@ -636,7 +703,8 @@ impl Protocol {
             }
             return questions::respond(stdin, wire, reply, &request, &question, control.decision);
         }
-        let Some((wire, reply, request)) = self.approvals.remove(&control.id) else {
+        self.offers.remove(&control.id);
+        let Some((wire, reply, request, _)) = self.approvals.remove(&control.id) else {
             return Ok(());
         };
         let allow = matches!(control.decision, Decision::Allow | Decision::Session);
@@ -832,9 +900,13 @@ fn run_operation(
         Wire::Codex | Wire::Claude | Wire::Acp | Wire::Pi => {}
     }
     let can_recover_claude = request.kind == Kind::Claude
-        && request.provider_id.is_some()
+        && request
+            .provider_id
+            .as_deref()
+            .is_some_and(|id| !id.trim().is_empty())
         && !request.turn.text_only
-        && operation == Operation::Turn;
+        && operation == Operation::Turn
+        && claude::pending_rewind(&request).is_none();
     match run_operation_once(
         request.clone(),
         cancel.clone(),
@@ -864,9 +936,13 @@ fn run_operation_once(
     if cancel.load(Ordering::Relaxed) {
         return Err(STOPPED.to_owned().into());
     }
-    let claude_new_session =
-        (request.kind == Kind::Claude && request.provider_id.is_none() && !request.turn.text_only)
-            .then(lifecycle::claude_session_id);
+    let claude_new_session = (request.kind == Kind::Claude
+        && request
+            .provider_id
+            .as_deref()
+            .is_none_or(|id| id.trim().is_empty())
+        && !request.turn.text_only)
+        .then(lifecycle::claude_session_id);
     #[cfg(unix)]
     if tracing() {
         unsafe {
@@ -895,110 +971,15 @@ fn run_operation_once(
             codex::use_mono_home(&mut command, &request)?;
         }
         Kind::Claude => {
-            command.args([
-                "--verbose",
-                "--input-format",
-                "stream-json",
-                "--output-format",
-                "stream-json",
-                "--include-partial-messages",
-                "--permission-prompt-tool",
-                "stdio",
-            ]);
-            let settings = &request.settings;
-            let turn = &request.turn;
-            let mode = if settings.plan {
-                "plan"
-            } else {
-                access::claude(settings.access)
-            };
-            command.args(["--permission-mode", mode]);
-            if turn.text_only {
-                command.args([
-                    "--tools",
-                    "",
-                    "--max-turns",
-                    "1",
-                    "--no-session-persistence",
-                    "--strict-mcp-config",
-                    "--mcp-config",
-                    "{\"mcpServers\":{}}",
-                ]);
-            }
-            let visual_server = (!turn.text_only)
-                .then(|| crate::visual_bridge::mcp_server(&turn.environment))
+            let rewind = (!request.turn.text_only)
+                .then(|| claude::pending_rewind(&request))
                 .flatten();
-            let mut allowed = Vec::new();
-            if !turn.text_only && settings.access == AccessMode::ReadOnly {
-                command.args(["--tools", "Read,Glob,Grep,Bash"]);
-                allowed.push("Read,Glob,Grep,Bash(git status *),Bash(git diff *),Bash(git log *),Bash(git show *),Bash(pwd),Bash(ls *),Bash(rg *)");
-            }
-            let app_server = (!turn.text_only)
-                .then(|| {
-                    crate::mono::bridge::mcp_server(
-                        turn.mono.as_ref().map(|mono| mono.executable.as_path()),
-                        &turn.environment,
-                    )
-                })
-                .flatten();
-            let mut servers = serde_json::Map::new();
-            if let Some(server) = app_server {
-                servers.insert(crate::mono::bridge::MCP_SERVER.into(), server);
-                allowed.push(crate::mono::bridge::CLAUDE_ALLOWED_TOOLS);
-            }
-            let mut system = Vec::new();
-            if let Some(mono) = turn.mono.as_ref().filter(|_| !turn.text_only) {
-                system.push(crate::mono::instructions(&mono.mono, &mono.executable));
-            }
-            if let Some(server) = visual_server {
-                servers.insert(crate::visual_bridge::SERVER_NAME.into(), server);
-                allowed.push(crate::visual_bridge::CLAUDE_ALLOWED_TOOLS);
-                if let Some(instructions) =
-                    crate::visual_bridge::instructions(&turn.environment, true)
-                {
-                    system.push(instructions);
-                }
-            }
-            if !system.is_empty() {
-                command.args(["--append-system-prompt", &system.join("\n\n")]);
-            }
-            if !servers.is_empty() {
-                command.args(["--mcp-config", &json!({"mcpServers":servers}).to_string()]);
-            }
-            if !allowed.is_empty() {
-                command.args(["--allowedTools", &allowed.join(",")]);
-            }
-            if mode == "bypassPermissions" {
-                command.arg("--allow-dangerously-skip-permissions");
-            }
-            let mut config = json!({});
-            if turn.disable_claude_hooks || turn.text_only {
-                config["disableAllHooks"] = true.into();
-            }
-            if settings.fast {
-                config["fastMode"] = true.into();
-            }
-            if settings.thinking == Some(true) {
-                config["alwaysThinkingEnabled"] = true.into();
-            }
-            if let Some(effort) = settings.effort.as_deref().filter(|e| *e != "ultrathink") {
-                if effort == "ultracode" {
-                    config["ultracode"] = true.into();
-                }
-                command.args(["--effort", claude::effort(request.model.as_deref(), effort)]);
-            }
-            command.args(["--settings", &config.to_string()]);
-            if !turn.text_only {
-                command.arg("--setting-sources=user,project,local");
-            }
-            if let Some(id) = &request.provider_id {
-                command.args(["--resume", id]);
-            } else if let Some(id) = &claude_new_session {
-                command.args(["--session-id", id]);
-            }
-            if let Some(model) = &request.model {
-                command.args(["--model", &claude::model(model, settings)]);
-            }
+            claude::configure(
+                &mut command,
+                &request,
+                claude_new_session.as_deref(),
+                rewind.as_ref(),
+            );
         }
         kind if kind.is_pi() => pi::configure(&mut command, &request, operation),
         _ => acp::configure(&mut command, &request)?,
@@ -1036,6 +1017,10 @@ fn run_operation_once(
         protocol.acp = cached.acp;
         protocol.pi = cached.pi;
         protocol.codex.previous_turn = cached.codex.active_turn;
+        protocol
+            .claude
+            .context_usage
+            .carry_over(&cached.claude.context_usage);
         (wire, protocol, true)
     } else {
         if eligible {
@@ -1056,10 +1041,23 @@ fn run_operation_once(
     let mut pending = batch::Batch::new();
     // Hold a newly minted Claude `--session-id` until Claude initializes so a
     // startup crash never persists a dead id that wedges future `--resume`s.
-    protocol.claude.pending_session_id = claude_new_session;
+    protocol.claude.pending_session_id = claude_new_session.clone();
+    if protocol.request.kind == Kind::Claude && !protocol.request.turn.text_only {
+        protocol.claude_init_turn(claude_new_session.as_deref());
+    }
     let mut stop_confirmed = false;
     let result: Result<Option<Value>, AttemptError> = (|| {
         protocol.operation = operation;
+        if protocol.request.kind == Kind::Claude
+            && !protocol.request.turn.text_only
+            && matches!(operation, Operation::Turn | Operation::Compact)
+        {
+            if !warm {
+                pending.push(Event::CompactionWindow(None));
+            } else if let Some(window) = protocol.claude.context_usage.last_window() {
+                pending.push(Event::CompactionWindow(Some(window)));
+            }
+        }
         if warm {
             if protocol.request.kind.is_acp() {
                 protocol.acp_resume_warm(&mut stdin)?;
@@ -1109,6 +1107,10 @@ fn run_operation_once(
         loop {
             if cancel.load(Ordering::Relaxed) && !interrupted {
                 interrupted = true;
+                if protocol.request.kind == Kind::Claude {
+                    // The interrupt stores entries the muted stream never shows.
+                    protocol.claude_clear_leaf();
+                }
                 if let lifecycle::Stop::Return = protocol.interrupt(&mut stdin)? {
                     return Err(STOPPED.to_owned().into());
                 }
@@ -1122,6 +1124,12 @@ fn run_operation_once(
                                 Ok(events) => pending.extend(events),
                                 Err(error) => pending.extend([Event::FollowUpFailed { id, error }]),
                             }
+                        } else if matches!(control.decision, Decision::Always) {
+                            pending.extend(protocol.remember_approval(
+                                &control.id,
+                                control.approval_instance,
+                                &mut stdin,
+                            )?);
                         } else {
                             protocol.respond(control, &mut stdin)?;
                         }
@@ -1152,6 +1160,9 @@ fn run_operation_once(
                     // cancelled prompt to stdin.
                     if cancel.load(Ordering::Relaxed) && !interrupted {
                         interrupted = true;
+                        if protocol.request.kind == Kind::Claude {
+                            protocol.claude_clear_leaf();
+                        }
                         if let lifecycle::Stop::Return = protocol.interrupt(&mut stdin)? {
                             return Err(STOPPED.to_owned().into());
                         }
@@ -1224,6 +1235,7 @@ fn run_operation_once(
                             if let Event::Approval(approval) = &event {
                                 protocol.respond(
                                     Control {
+                                        approval_instance: None,
                                         id: approval.id.clone(),
                                         decision: Decision::Deny,
                                     },
@@ -1233,6 +1245,7 @@ fn run_operation_once(
                             if let Event::Question(question) = &event {
                                 protocol.respond(
                                     Control {
+                                        approval_instance: None,
                                         id: question.id.clone(),
                                         decision: Decision::Deny,
                                     },
@@ -1269,6 +1282,16 @@ fn run_operation_once(
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
+            if protocol.done {
+                // A written steer without a reply may already have reached the
+                // provider. Report it before the view pumps the next turn.
+                pending.extend(protocol.steering.drain().map(|(_, (message, _))| {
+                    Event::FollowUpFailed {
+                        id: message.id,
+                        error: "The turn ended without confirming delivery of this message".into(),
+                    }
+                }));
+            }
             if pending.due() || (protocol.done && !pending.is_empty()) {
                 emit(pending.take())?;
             }
@@ -1299,6 +1322,9 @@ fn run_operation_once(
     // Cancellation can arrive while publishing an event batch. Its callback
     // then returns Stopped before the next receive-loop iteration can interrupt.
     if cancel.load(Ordering::Relaxed) && protocol.interrupt_id.is_none() {
+        if protocol.request.kind == Kind::Claude {
+            protocol.claude_clear_leaf();
+        }
         let _ = protocol.interrupt(&mut wire.stdin);
     }
     if cancel.load(Ordering::Relaxed) && protocol.done {
@@ -1357,6 +1383,22 @@ mod tests {
             catalog_dir(None, || Ok("/work".into())).unwrap(),
             PathBuf::from("/work")
         );
+    }
+    #[test]
+    fn restart_continuation_never_falls_back_to_a_fresh_codex_thread() {
+        let missing = json!({"id":2,"error":{"message":"thread not found: saved"}});
+        let mut p = protocol(Kind::Codex);
+        p.request.provider_id = Some("saved".into());
+        let mut out = Vec::new();
+        assert!(p.frame(missing.clone(), &mut out).is_ok());
+        assert_eq!(p.request.provider_id, None);
+
+        let mut p = protocol(Kind::Codex);
+        p.request.provider_id = Some("saved".into());
+        p.request.turn.restart_continuation = true;
+        let error = p.frame(missing, &mut Vec::new()).unwrap_err();
+        assert!(error.contains("Codex thread was not found"));
+        assert_eq!(p.request.provider_id.as_deref(), Some("saved"));
     }
     #[test]
     fn codex_file_changes_retain_every_edited_path() {
@@ -1543,6 +1585,100 @@ mod tests {
             .contains("Resume failed"));
     }
     #[test]
+    fn stale_approval_decisions_cannot_answer_reused_provider_ids() {
+        for (kind, frame) in [
+            (
+                Kind::Codex,
+                json!({"id":"same", "method":"item/commandExecution/requestApproval", "params":{"command":"git status"}}),
+            ),
+            (
+                Kind::Claude,
+                json!({"type":"control_request", "request_id":"same", "request":{"subtype":"can_use_tool", "tool_name":"Bash", "input":{"command":"git status"}}}),
+            ),
+            (
+                Kind::Pi,
+                json!({"type":"extension_ui_request", "id":"same", "method":"confirm", "title":"Run?", "message":"git status"}),
+            ),
+            (
+                Kind::Codex,
+                json!({"id":"same", "method":"mcpServer/elicitation/request", "params":{"mode":"form", "requestedSchema":{"type":"object", "properties":{}}}}),
+            ),
+        ] {
+            let mut p = protocol(kind);
+            let mut out = Vec::new();
+            let first = p
+                .frame(frame.clone(), &mut out)
+                .unwrap()
+                .into_iter()
+                .find_map(|event| {
+                    if let Event::Approval(approval) = event {
+                        Some(approval)
+                    } else {
+                        None
+                    }
+                })
+                .expect("first approval");
+            // Even an identical request is a new instance. The UI still shows `first`.
+            let replacement = p
+                .frame(frame, &mut out)
+                .unwrap()
+                .into_iter()
+                .find_map(|event| {
+                    if let Event::Approval(approval) = event {
+                        Some(approval)
+                    } else {
+                        None
+                    }
+                })
+                .expect("replacement approval");
+            assert_eq!(first.id, replacement.id);
+            assert_ne!(first.instance, replacement.instance);
+            assert!(out.is_empty());
+            for decision in [Decision::Allow, Decision::Session, Decision::Deny] {
+                p.respond(
+                    Control {
+                        id: first.id.clone(),
+                        approval_instance: Some(first.instance),
+                        decision,
+                    },
+                    &mut out,
+                )
+                .unwrap();
+                assert!(
+                    out.is_empty(),
+                    "a stale decision must never reach the provider"
+                );
+                assert!(p.approvals.contains_key(&replacement.id));
+            }
+            p.respond(
+                Control {
+                    id: replacement.id.clone(),
+                    approval_instance: Some(replacement.instance),
+                    decision: Decision::Allow,
+                },
+                &mut out,
+            )
+            .unwrap();
+            assert!(!out.is_empty(), "the current instance remains answerable");
+            assert!(!p.approvals.contains_key(&replacement.id));
+            out.clear();
+            p.respond(
+                Control {
+                    id: replacement.id,
+                    approval_instance: Some(replacement.instance),
+                    decision: Decision::Allow,
+                },
+                &mut out,
+            )
+            .unwrap();
+            assert!(
+                out.is_empty(),
+                "duplicate delivery is ignored after resolution"
+            );
+        }
+    }
+
+    #[test]
     fn approvals_wait_for_a_decision_and_keep_the_requested_input() {
         let mut codex = protocol(Kind::Codex);
         let mut out = Vec::new();
@@ -1557,6 +1693,7 @@ mod tests {
         codex
             .respond(
                 Control {
+                    approval_instance: Some(approval.instance),
                     id: approval.id.clone(),
                     decision: Decision::Deny,
                 },
@@ -1577,6 +1714,7 @@ mod tests {
         claude
             .respond(
                 Control {
+                    approval_instance: Some(approval.instance),
                     id: approval.id.clone(),
                     decision: Decision::Allow,
                 },

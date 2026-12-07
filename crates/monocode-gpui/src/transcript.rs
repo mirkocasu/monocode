@@ -31,6 +31,7 @@ pub(crate) use presented::Presented;
 mod provider_switch;
 mod remote_plans;
 pub(crate) mod selection;
+mod shell;
 pub(crate) mod tasks;
 mod tools;
 mod user_links;
@@ -201,6 +202,7 @@ enum Body {
     Visual(Arc<monocode_core::visual::VisualDocument>),
     Plain(SharedString),
     Interjection(Arc<monocode_core::transcript::Interjection>),
+    Shell(Arc<monocode_core::shell_run::ShellRun>),
     MonoCard(Arc<serde_json::Value>),
     /// A queued message's bubble, by its index in `pending`.
     Pending(usize),
@@ -1076,6 +1078,7 @@ impl TranscriptView {
                     Body::Markdown(md) => markdown::row_text(md),
                     Body::Plain(text) => text.to_string(),
                     Body::Interjection(note) => note.text.clone(),
+                    Body::Shell(run) => format!("{}\n{}", run.command, run.output),
                     Body::Tool { .. } => query.to_owned(),
                     _ => String::new(),
                 };
@@ -3935,6 +3938,18 @@ impl TranscriptView {
                     self.rows
                         .push(UiRow::unkeyed(Body::Interjection(Arc::new(note)), message));
                 }
+            } else if role == RowRole::User
+                && text.trim().is_empty()
+                && attachments.is_empty()
+                && at > 0
+                && self.source[at - 1].role == RowRole::Shell
+            {
+                // A bare `!command`'s turn: its card above is the message.
+            } else if role == RowRole::Shell {
+                if let Some(run) = monocode_core::shell_run::ShellRun::parse(&text) {
+                    self.rows
+                        .push(UiRow::unkeyed(Body::Shell(Arc::new(run)), message));
+                }
             } else if role == RowRole::RemotePlan {
                 if let Ok(plan) = serde_json::from_str(&text) {
                     self.rows
@@ -5263,6 +5278,7 @@ impl TranscriptView {
                     })
                     .into_any_element()
             }
+            Body::Shell(ref run) => self.shell_row(run, message_start, cx),
             Body::MonoCard(ref value) => {
                 let chosen = row.message.and_then(|message| self.reply_after(message));
                 match self.mode.mono().map(|mono| mono.cards) {

@@ -7,6 +7,7 @@ use std::{borrow::Borrow, collections::HashMap, sync::Arc};
 #[derive(Clone, Debug, Default)]
 pub struct Baseline {
     busy: bool,
+    approvals: Value,
     older: bool,
     usage_limit: Value,
     /// The pending question as last sent; Null for none.
@@ -56,6 +57,16 @@ fn edits_between(before: &Value, after: &Value, path: &mut Vec<Value>, out: &mut
     }
 }
 
+/// Current conversation data to compare with the phone's last frame.
+pub struct Conversation<'a, T = Value> {
+    pub busy: bool,
+    pub older: bool,
+    pub question: &'a Value,
+    pub turns: &'a [T],
+    pub approvals: &'a Value,
+    pub usage_limit: &'a Value,
+}
+
 /// The next frame for a watched conversation. While a reply streams that is
 /// the one live turn, not the whole transcript. Capable phones opt into field
 /// edits and text suffixes instead of a growing turn. The pending question
@@ -64,21 +75,13 @@ fn edits_between(before: &Value, after: &Value, path: &mut Vec<Value>, out: &mut
 /// Usage state changes must publish even when no transcript row changes.
 pub fn update(
     baseline: Option<&Baseline>,
-    busy: bool,
-    older: bool,
-    question: &Value,
-    turns: &[Value],
+    conversation: Conversation<'_, Value>,
     incremental: bool,
-    usage_limit: &Value,
 ) -> Option<(Value, Baseline)> {
     update_with(
         baseline,
-        busy,
-        older,
-        question,
-        turns,
+        conversation,
         incremental,
-        usage_limit,
         |prev, turn| prev.as_ref() == turn,
         |turn| Arc::new(turn.clone()),
     )
@@ -88,38 +91,33 @@ pub fn update(
 /// turns so steady turns cost an `Arc::ptr_eq` check and no cloning.
 pub fn update_arcs(
     baseline: Option<&Baseline>,
-    busy: bool,
-    older: bool,
-    question: &Value,
-    turns: &[Arc<Value>],
+    conversation: Conversation<'_, Arc<Value>>,
     incremental: bool,
-    usage_limit: &Value,
 ) -> Option<(Value, Baseline)> {
     update_with(
         baseline,
-        busy,
-        older,
-        question,
-        turns,
+        conversation,
         incremental,
-        usage_limit,
         |prev, turn| Arc::ptr_eq(prev, turn) || prev.as_ref() == turn.as_ref(),
         Arc::clone,
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn update_with<T: Borrow<Value>>(
     baseline: Option<&Baseline>,
-    busy: bool,
-    older: bool,
-    question: &Value,
-    turns: &[T],
+    conversation: Conversation<'_, T>,
     incremental: bool,
-    usage_limit: &Value,
     same_turn: impl Fn(&Arc<Value>, &T) -> bool,
     into_arc: impl Fn(&T) -> Arc<Value>,
 ) -> Option<(Value, Baseline)> {
+    let Conversation {
+        busy,
+        older,
+        question,
+        turns,
+        approvals,
+        usage_limit,
+    } = conversation;
     let order: Vec<String> = turns
         .iter()
         .map(|turn| turn.borrow()["id"].as_str().unwrap_or_default().to_string())
@@ -136,6 +134,7 @@ fn update_with<T: Borrow<Value>>(
     if let Some(baseline) = baseline {
         if baseline.busy == busy
             && baseline.older == older
+            && baseline.approvals == *approvals
             && baseline.usage_limit == *usage_limit
             && baseline.question == *question
             && changed.is_empty()
@@ -180,6 +179,9 @@ fn update_with<T: Borrow<Value>>(
         })
         .collect();
     let mut frame = Map::new();
+    if baseline.is_none_or(|b| b.approvals != *approvals) {
+        frame.insert("approvals".into(), approvals.clone());
+    }
     frame.insert("usageLimit".into(), usage_limit.clone());
     frame.insert("busy".into(), json!(busy));
     frame.insert("older".into(), json!(older));
@@ -195,6 +197,7 @@ fn update_with<T: Borrow<Value>>(
         Value::Object(frame),
         Baseline {
             busy,
+            approvals: approvals.clone(),
             older,
             usage_limit: usage_limit.clone(),
             question: question.clone(),
@@ -241,37 +244,174 @@ mod tests {
     }
 
     #[test]
+    fn approvals_change_without_transcript_changes_and_clear_after_desktop_resolution() {
+        let approvals = json!([{"token":"first","requestId":"7","title":"Run?","detail":"git status","decisions":[{"id":"allow","label":"Allow once"}]}]);
+        let (first, baseline) = update(
+            None,
+            Conversation {
+                busy: true,
+                older: false,
+                question: &Value::Null,
+                turns: &[],
+                approvals: &approvals,
+                usage_limit: &Value::Null,
+            },
+            true,
+        )
+        .unwrap();
+        assert_eq!(first["approvals"], approvals);
+        assert!(update(
+            Some(&baseline),
+            Conversation {
+                busy: true,
+                older: false,
+                question: &Value::Null,
+                turns: &[],
+                approvals: &approvals,
+                usage_limit: &Value::Null,
+            },
+            true,
+        )
+        .is_none());
+        let mut replacement = approvals.clone();
+        replacement[0]["token"] = json!("second");
+        let (next, baseline) = update(
+            Some(&baseline),
+            Conversation {
+                busy: true,
+                older: false,
+                question: &Value::Null,
+                turns: &[],
+                approvals: &replacement,
+                usage_limit: &Value::Null,
+            },
+            true,
+        )
+        .unwrap();
+        assert_eq!(next["approvals"], replacement);
+        let (clear, _) = update(
+            Some(&baseline),
+            Conversation {
+                busy: true,
+                older: false,
+                question: &Value::Null,
+                turns: &[],
+                approvals: &json!([]),
+                usage_limit: &Value::Null,
+            },
+            true,
+        )
+        .unwrap();
+        assert_eq!(clear["approvals"], json!([]));
+    }
+
+    #[test]
+    fn questions_and_approvals_update_independently() {
+        let question = json!({"requestId": 7, "questions": []});
+        let approvals = json!([{"token": "approval"}]);
+        let (first, baseline) = update(
+            None,
+            Conversation {
+                busy: true,
+                older: false,
+                question: &question,
+                turns: &[],
+                approvals: &approvals,
+                usage_limit: &Value::Null,
+            },
+            true,
+        )
+        .unwrap();
+        assert_eq!(first["question"], question);
+        assert_eq!(first["approvals"], approvals);
+
+        let (answered, baseline) = update(
+            Some(&baseline),
+            Conversation {
+                busy: true,
+                older: false,
+                question: &Value::Null,
+                turns: &[],
+                approvals: &approvals,
+                usage_limit: &Value::Null,
+            },
+            true,
+        )
+        .unwrap();
+        assert!(answered["question"].is_null());
+        assert!(answered.get("approvals").is_none());
+
+        let (resolved, baseline) = update(
+            Some(&baseline),
+            Conversation {
+                busy: true,
+                older: false,
+                question: &Value::Null,
+                turns: &[],
+                approvals: &json!([]),
+                usage_limit: &Value::Null,
+            },
+            true,
+        )
+        .unwrap();
+        assert_eq!(resolved["approvals"], json!([]));
+        assert!(resolved.get("question").is_none());
+        assert!(update(
+            Some(&baseline),
+            Conversation {
+                busy: true,
+                older: false,
+                question: &Value::Null,
+                turns: &[],
+                approvals: &json!([]),
+                usage_limit: &Value::Null,
+            },
+            true,
+        )
+        .is_none());
+    }
+
+    #[test]
     fn unchanged_conversations_send_nothing_and_new_turns_send_only_themselves() {
         let none = Value::Null;
         let (first, baseline) = update(
             None,
-            true,
+            Conversation {
+                busy: true,
+                older: false,
+                question: &none,
+                turns: &[turn("1", "hi")],
+                approvals: &json!([]),
+                usage_limit: &Value::Null,
+            },
             false,
-            &none,
-            &[turn("1", "hi")],
-            false,
-            &Value::Null,
         )
         .unwrap();
         assert_eq!(first["turns"].as_array().unwrap().len(), 1);
         assert!(update(
             Some(&baseline),
-            true,
+            Conversation {
+                busy: true,
+                older: false,
+                question: &none,
+                turns: &[turn("1", "hi")],
+                approvals: &json!([]),
+                usage_limit: &Value::Null,
+            },
             false,
-            &none,
-            &[turn("1", "hi")],
-            false,
-            &Value::Null
         )
         .is_none());
         let (next, _) = update(
             Some(&baseline),
+            Conversation {
+                busy: false,
+                older: false,
+                question: &none,
+                turns: &[turn("1", "hi"), turn("2", "yo")],
+                approvals: &json!([]),
+                usage_limit: &Value::Null,
+            },
             false,
-            false,
-            &none,
-            &[turn("1", "hi"), turn("2", "yo")],
-            false,
-            &Value::Null,
         )
         .unwrap();
         assert_eq!(next["order"], json!(["1", "2"]));
@@ -285,23 +425,29 @@ mod tests {
         let none = Value::Null;
         let (_, baseline) = update(
             None,
+            Conversation {
+                busy: true,
+                older: false,
+                question: &none,
+                turns: &[turn("1", &long)],
+                approvals: &json!([]),
+                usage_limit: &Value::Null,
+            },
             true,
-            false,
-            &none,
-            &[turn("1", &long)],
-            true,
-            &Value::Null,
         )
         .unwrap();
         let grown = format!("{long} more");
         let (frame, _) = update(
             Some(&baseline),
+            Conversation {
+                busy: true,
+                older: false,
+                question: &none,
+                turns: &[turn("1", &grown)],
+                approvals: &json!([]),
+                usage_limit: &Value::Null,
+            },
             true,
-            false,
-            &none,
-            &[turn("1", &grown)],
-            true,
-            &Value::Null,
         )
         .unwrap();
         assert!(frame["turns"].as_array().unwrap().is_empty());
@@ -315,51 +461,74 @@ mod tests {
     fn the_pending_question_comes_first_and_again_only_when_it_changes() {
         let turns = [turn("1", "hi")];
         let question = json!({"requestId": 7, "questions": []});
-        let (first, asked) =
-            update(None, true, false, &question, &turns, false, &Value::Null).unwrap();
+        let (first, asked) = update(
+            None,
+            Conversation {
+                busy: true,
+                older: false,
+                question: &question,
+                turns: &turns,
+                approvals: &json!([]),
+                usage_limit: &Value::Null,
+            },
+            false,
+        )
+        .unwrap();
         assert_eq!(first["question"], question);
         // Unchanged: nothing to send, and a frame for other reasons omits it.
         assert!(update(
             Some(&asked),
-            true,
+            Conversation {
+                busy: true,
+                older: false,
+                question: &question,
+                turns: &turns,
+                approvals: &json!([]),
+                usage_limit: &Value::Null,
+            },
             false,
-            &question,
-            &turns,
-            false,
-            &Value::Null
         )
         .is_none());
         let (idle, _) = update(
             Some(&asked),
+            Conversation {
+                busy: false,
+                older: false,
+                question: &question,
+                turns: &turns,
+                approvals: &json!([]),
+                usage_limit: &Value::Null,
+            },
             false,
-            false,
-            &question,
-            &turns,
-            false,
-            &Value::Null,
         )
         .unwrap();
         assert!(idle.get("question").is_none());
         // Answered: null, so the phone drops its card.
         let (answered, cleared) = update(
             Some(&asked),
-            true,
+            Conversation {
+                busy: true,
+                older: false,
+                question: &Value::Null,
+                turns: &turns,
+                approvals: &json!([]),
+                usage_limit: &Value::Null,
+            },
             false,
-            &Value::Null,
-            &turns,
-            false,
-            &Value::Null,
         )
         .unwrap();
         assert!(answered["question"].is_null());
         assert!(update(
             Some(&cleared),
-            true,
+            Conversation {
+                busy: true,
+                older: false,
+                question: &Value::Null,
+                turns: &turns,
+                approvals: &json!([]),
+                usage_limit: &Value::Null,
+            },
             false,
-            &Value::Null,
-            &turns,
-            false,
-            &Value::Null
         )
         .is_none());
     }
@@ -377,39 +546,59 @@ mod tests {
     #[test]
     fn usage_state_changes_publish_without_transcript_changes() {
         let limit = json!({"token":"a", "resetsAt":123456, "resumeAtReset":false});
-        let (first, baseline) =
-            update(None, false, false, &Value::Null, &[], true, &limit).unwrap();
+        let (first, baseline) = update(
+            None,
+            Conversation {
+                busy: false,
+                older: false,
+                question: &Value::Null,
+                turns: &[],
+                approvals: &json!([]),
+                usage_limit: &limit,
+            },
+            true,
+        )
+        .unwrap();
         assert_eq!(first["usageLimit"], limit);
         assert!(update(
             Some(&baseline),
-            false,
-            false,
-            &Value::Null,
-            &[],
+            Conversation {
+                busy: false,
+                older: false,
+                question: &Value::Null,
+                turns: &[],
+                approvals: &json!([]),
+                usage_limit: &limit,
+            },
             true,
-            &limit
         )
         .is_none());
         let armed = json!({"token":"b", "resetsAt":123456, "resumeAtReset":true});
         let (next, baseline) = update(
             Some(&baseline),
-            false,
-            false,
-            &Value::Null,
-            &[],
+            Conversation {
+                busy: false,
+                older: false,
+                question: &Value::Null,
+                turns: &[],
+                approvals: &json!([]),
+                usage_limit: &armed,
+            },
             true,
-            &armed,
         )
         .unwrap();
         assert_eq!(next["usageLimit"], armed);
         let (cleared, _) = update(
             Some(&baseline),
-            false,
-            false,
-            &Value::Null,
-            &[],
+            Conversation {
+                busy: false,
+                older: false,
+                question: &Value::Null,
+                turns: &[],
+                approvals: &json!([]),
+                usage_limit: &Value::Null,
+            },
             true,
-            &Value::Null,
         )
         .unwrap();
         assert!(cleared["usageLimit"].is_null());
@@ -421,24 +610,30 @@ mod tests {
         let live = Arc::new(turn("2", "streaming"));
         let (_, baseline) = update_arcs(
             None,
+            Conversation {
+                busy: true,
+                older: false,
+                question: &Value::Null,
+                turns: &[Arc::clone(&settled), Arc::clone(&live)],
+                approvals: &json!([]),
+                usage_limit: &Value::Null,
+            },
             true,
-            false,
-            &Value::Null,
-            &[Arc::clone(&settled), Arc::clone(&live)],
-            true,
-            &Value::Null,
         )
         .unwrap();
         assert!(Arc::ptr_eq(&baseline.turns["1"], &settled));
         let grown = Arc::new(turn("2", "streaming more"));
         let (frame, next) = update_arcs(
             Some(&baseline),
+            Conversation {
+                busy: true,
+                older: false,
+                question: &Value::Null,
+                turns: &[Arc::clone(&settled), Arc::clone(&grown)],
+                approvals: &json!([]),
+                usage_limit: &Value::Null,
+            },
             true,
-            false,
-            &Value::Null,
-            &[Arc::clone(&settled), Arc::clone(&grown)],
-            true,
-            &Value::Null,
         )
         .unwrap();
         assert!(Arc::ptr_eq(&next.turns["1"], &settled));
@@ -447,12 +642,15 @@ mod tests {
         assert_eq!(frame["turns"][0]["id"], "2");
         assert!(update_arcs(
             Some(&next),
+            Conversation {
+                busy: true,
+                older: false,
+                question: &Value::Null,
+                turns: &[Arc::clone(&settled), Arc::clone(&grown)],
+                approvals: &json!([]),
+                usage_limit: &Value::Null,
+            },
             true,
-            false,
-            &Value::Null,
-            &[Arc::clone(&settled), Arc::clone(&grown)],
-            true,
-            &Value::Null,
         )
         .is_none());
     }

@@ -467,6 +467,7 @@ impl Store {
             contribution_cache_id: super::NEXT_STORE_ID
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             path: path.into(),
+            composer_draft_signal: Default::default(),
             shared: Shared {
                 columns,
                 ids: RefCell::new(Ids::default()),
@@ -858,6 +859,38 @@ impl Store {
         self.writer()?;
         settings::put(&self.shared.sidecar, key, value)
     }
+    /// Removes the settings named in `keys`, and those starting with `prefix`.
+    pub fn delete_settings(&self, keys: &[String], prefix: Option<&str>) -> Result<(), String> {
+        self.writer()?;
+        for key in keys {
+            sql(self
+                .shared
+                .sidecar
+                .execute("DELETE FROM settings WHERE key=?1", [key]))?;
+        }
+        if let Some(prefix) = prefix {
+            settings::remove(&self.shared.sidecar, prefix, prefix)?;
+        }
+        Ok(())
+    }
+    /// Runs `body` inside one sidecar transaction (joining an already open one).
+    pub(super) fn sidecar_transaction<T>(
+        &self,
+        body: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        self.writer()?;
+        let conn = &self.shared.sidecar;
+        if !conn.is_autocommit() {
+            return body();
+        }
+        let tx = sql(rusqlite::Transaction::new_unchecked(
+            conn,
+            rusqlite::TransactionBehavior::Immediate,
+        ))?;
+        let out = body()?;
+        sql(tx.commit())?;
+        Ok(out)
+    }
     /// Removes the settings under `prefix` whose value `stale` accepts.
     pub fn forget_settings_where(
         &self,
@@ -1134,6 +1167,12 @@ impl Store {
                     if let Some(api_duration_ms) = metrics.api_duration_ms {
                         value["apiDurationMs"] = json!(api_duration_ms);
                     }
+                    if let Some(cost_usd) = metrics.cost_usd {
+                        value["costUsd"] = json!(cost_usd);
+                    }
+                    if let Some(total_cost_usd) = metrics.total_cost_usd {
+                        value["totalCostUsd"] = json!(total_cost_usd);
+                    }
                     fields.push(("turnMetrics", value));
                 }
                 for (key, value) in fields {
@@ -1174,9 +1213,15 @@ impl Store {
             [self.persisted_session_id(id)?],
             |r| Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, Option<i64>>(1)?)),
         ))?;
+        let cache_ttl_ms = self
+            .setting(&keys::cache_ttl(id))?
+            .and_then(|ttl| ttl.parse().ok());
         Ok(used.filter(|u| *u >= 0).map(|used| Usage {
             used: used as u64,
             window: window.filter(|w| *w > 0).map(|w| w as u64),
+            cache_ttl_ms,
+            cost_total_usd: None,
+            compaction_window: None,
         }))
     }
     /// The blocks whose rows this store numbers: an indexed Mono's window, or
@@ -2153,6 +2198,11 @@ impl Store {
                 &format!("{prefix}{id}:"),
             )?;
         }
+        settings::remove(
+            &self.shared.sidecar,
+            &format!("{}{id}", super::app_access::APP_LAUNCH_DRAFT),
+            &format!("mono-delivered:{id}:"),
+        )?;
         Ok(())
     }
     pub fn detach_worktree(

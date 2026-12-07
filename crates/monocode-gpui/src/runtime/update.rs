@@ -25,6 +25,7 @@ pub(crate) struct Update {
     pub(crate) provider_turn_id: Option<String>,
     pub(crate) turn_ready: bool,
     pub(crate) follow_up_delivered: Vec<String>,
+    pub(crate) follow_up_refused: Vec<String>,
     pub(crate) follow_up_errors: Vec<(String, String)>,
     pub(crate) delivered: Option<String>,
     /// The first row of `rows`, which run to the end of the transcript.
@@ -45,6 +46,7 @@ pub(crate) struct Update {
     pub(crate) background: Option<Vec<provider::BackgroundTask>>,
     pub(crate) approvals: Vec<Approval>,
     pub(crate) approvals_resolved: Vec<String>,
+    pub(crate) approvals_save_failed: Vec<(String, String)>,
     pub(crate) questions: Vec<Question>,
     pub(crate) questions_resolved: Vec<String>,
     pub(crate) handoff: Option<Option<Handoff>>,
@@ -52,6 +54,8 @@ pub(crate) struct Update {
     /// The turn succeeded, but its rows wait for a later save (see
     /// `persistence::Unsaved`); a retry must not run it again.
     pub(crate) kept_unsaved: bool,
+    /// Clean local completion accounts for every steer written to the provider.
+    pub(crate) steers_settled: bool,
     /// Set on the turn's last update.
     pub(crate) end: Option<End>,
 }
@@ -104,6 +108,7 @@ impl Update {
             provider_turn_id,
             turn_ready,
             follow_up_delivered,
+            follow_up_refused,
             follow_up_errors,
             delivered,
             start,
@@ -120,11 +125,13 @@ impl Update {
             background,
             approvals,
             approvals_resolved,
+            approvals_save_failed,
             questions,
             questions_resolved,
             handoff,
             status,
             kept_unsaved,
+            steers_settled,
             end,
         } = next;
         // A patch overwrites its rows and leaves the ones after it, so held rows
@@ -147,6 +154,7 @@ impl Update {
         self.provider_turn_id = provider_turn_id.or(self.provider_turn_id.take());
         self.turn_ready |= turn_ready;
         self.follow_up_delivered.extend(follow_up_delivered);
+        self.follow_up_refused.extend(follow_up_refused);
         self.follow_up_errors.extend(follow_up_errors);
         self.delivered = self.delivered.take().or(delivered);
         self.provider_id = provider_id.or(self.provider_id.take());
@@ -161,8 +169,27 @@ impl Update {
         self.metrics = metrics.or(self.metrics.take());
         self.usage_limit = usage_limit.or(self.usage_limit.take());
         self.background = background.or(self.background.take());
-        self.approvals.extend(approvals);
-        self.approvals_resolved.extend(approvals_resolved);
+        let mut folded_approvals = crate::runtime::ApprovalUpdates {
+            pending: std::mem::take(&mut self.approvals),
+            resolved: std::mem::take(&mut self.approvals_resolved),
+        };
+        for id in approvals_resolved {
+            self.approvals_save_failed
+                .retain(|(failed, _)| failed != &id);
+            folded_approvals.resolve(id);
+        }
+        for approval in approvals {
+            self.approvals_save_failed
+                .retain(|(failed, _)| failed != &approval.id);
+            folded_approvals.request(approval);
+        }
+        self.approvals = folded_approvals.pending;
+        self.approvals_resolved = folded_approvals.resolved;
+        for (id, error) in approvals_save_failed {
+            self.approvals_save_failed
+                .retain(|(failed, _)| failed != &id);
+            self.approvals_save_failed.push((id, error));
+        }
         // The reducer dismisses resolved questions before it shows new ones, so
         // a question asked and resolved within the fold must not reach it.
         self.questions
@@ -172,6 +199,7 @@ impl Update {
         self.handoff = handoff.or(self.handoff.take());
         self.status = status;
         self.kept_unsaved |= kept_unsaved;
+        self.steers_settled |= steers_settled;
         self.end = end.or(self.end);
         None
     }

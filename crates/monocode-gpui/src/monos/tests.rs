@@ -4,6 +4,7 @@ use crate::input;
 use crate::shell::scratch_dir::ScratchDir;
 use gpui::{AppContext, Entity};
 use gpui::{TestAppContext, WindowHandle};
+use monocode_core::mono::Launch;
 use monocode_core::mono::habits::Habit;
 use monocode_core::store::Store;
 use serde_json::{Value, json};
@@ -2650,13 +2651,17 @@ fn app_actions_are_project_scoped_and_mutation_retries_are_idempotent(cx: &mut T
         assert_eq!(m.roster.get(&s.id).unwrap().launches.len(), 1);
         let owner = m.owner.upgrade().unwrap();
         let view = owner.read(cx).mono_session_entity(child).unwrap();
-        assert!(view.read(cx).has_saved_draft());
+        // A draft launch opens with its prompt in the composer.
+        assert!(view.read(cx).has_unsent_draft());
+        assert_eq!(
+            view.read(cx).input().read(cx).text().as_ref(),
+            "Review the project"
+        );
         assert_eq!(
             locked(&s.store)
                 .unwrap()
-                .follow_ups(child)
+                .composer_draft(child)
                 .unwrap()
-                .draft
                 .unwrap()
                 .text,
             "Review the project"
@@ -5971,4 +5976,727 @@ fn menu_bar_status_quit_uses_app_shutdown_hook(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     assert_eq!(cx.update(|cx| s.manager.read(cx).floating.windows.len()), 1);
+}
+
+/// A machine offering Codex with one project, until dropped. It refuses the
+/// commands the real host refuses, keeps one session's transcript, and
+/// records every command it accepts.
+struct DescribingHost {
+    url: String,
+    commands: Arc<Mutex<Vec<Value>>>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    server: Option<std::thread::JoinHandle<()>>,
+}
+impl DescribingHost {
+    fn new(environment: &str) -> Self {
+        use std::io::{BufRead, Read, Write};
+        use std::sync::atomic::Ordering;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let descriptor = json!({"protocolVersion": 1, "environmentId": environment, "name": "Test host", "providers": ["codex"], "capabilities": ["sessions.draft", "sessions.sync"]});
+        let commands = Arc::new(Mutex::new(Vec::new()));
+        let accepted = commands.clone();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done = stop.clone();
+        let server = std::thread::spawn(move || {
+            let mut snapshot: Option<Value> = None;
+            while !done.load(Ordering::Relaxed) {
+                let mut stream = match listener.accept() {
+                    Ok((stream, _)) => stream,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                        continue;
+                    }
+                    Err(error) => panic!("host accept: {error}"),
+                };
+                stream.set_nonblocking(false).unwrap();
+                let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some((key, value)) = line.split_once(':')
+                        && key.eq_ignore_ascii_case("content-length")
+                    {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; length];
+                if reader.read_exact(&mut body).is_err() {
+                    continue;
+                }
+                let request: Value = serde_json::from_slice(&body).unwrap_or_default();
+                let params = &request["params"];
+                let reply = match request["method"].as_str().unwrap_or("") {
+                    "environment.describe" => Ok(descriptor.clone()),
+                    "projects.list" => Ok(json!([{"id": "project", "cwd": "/home/me/project"}])),
+                    "models.list" => Ok(
+                        json!({"models": {"codex": [{"id": "gpt-test", "name": "GPT test"}]}, "errors": {}}),
+                    ),
+                    "sessions.sync" => snapshot
+                        .clone()
+                        .map(|value| json!({"kind": "snapshot", "value": value}))
+                        .ok_or("Session not found"),
+                    "commands.dispatch" => {
+                        let empty = json!({"session": {"blocks": []}});
+                        match crate::runtime::remote::fake_host::rejects(
+                            params,
+                            snapshot.as_ref().unwrap_or(&empty),
+                        ) {
+                            Some(error) => Err(error),
+                            None => {
+                                if params["type"] == "create" {
+                                    snapshot = Some(
+                                        json!({"projectId": "project", "revision": 1, "status": "idle", "updatedAt": 1,
+                                        "session": {"id": "host-session", "title": "New session", "harness": "codex", "model": params["model"], "runtimeMode": params["runtimeMode"], "modelSettings": {}, "blocks": []}}),
+                                    );
+                                }
+                                let value = snapshot.as_mut().unwrap();
+                                if matches!(params["type"].as_str(), Some("send" | "draft")) {
+                                    let mut block = json!({"id": params["commandId"], "role": "user", "text": params["text"]});
+                                    if params["type"] == "draft" {
+                                        block["draft"] = json!(true);
+                                    }
+                                    value["session"]["blocks"]
+                                        .as_array_mut()
+                                        .unwrap()
+                                        .push(block);
+                                }
+                                let revision = value["revision"].as_u64().unwrap() + 1;
+                                value["revision"] = json!(revision);
+                                accepted.lock().unwrap().push(params.clone());
+                                Ok(
+                                    json!({"commandId": params["commandId"], "sessionId": "host-session", "revision": revision}),
+                                )
+                            }
+                        }
+                    }
+                    _ => Ok(json!({})),
+                };
+                let body = match reply {
+                    Ok(result) => json!({"result": result}),
+                    Err(error) => json!({"error": error}),
+                }
+                .to_string();
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+            }
+        });
+        Self {
+            url,
+            commands,
+            stop,
+            server: Some(server),
+        }
+    }
+    /// Waits for the host to accept `count` commands.
+    fn wait_for(&self, count: usize, cx: &mut TestAppContext) -> Vec<Value> {
+        for _ in 0..5000 {
+            cx.run_until_parked();
+            let commands = self.commands.lock().unwrap().clone();
+            if commands.len() >= count {
+                return commands;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        panic!("host accepted only {:?}", self.commands.lock().unwrap());
+    }
+}
+impl Drop for DescribingHost {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(server) = self.server.take() {
+            let _ = server.join();
+        }
+    }
+}
+
+#[gpui::test]
+fn a_remote_launch_that_failed_its_start_check_runs_again_on_retry(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    let environment = format!("mono-launch-{}", monocode_core::util::ids::new_id());
+    let project = locked(&s.store)
+        .unwrap()
+        .remember_remote_project(
+            &environment,
+            &json!({"id": "project", "cwd": "/home/me/project", "name": "project"}),
+        )
+        .unwrap()
+        .key;
+    s.manager.update(cx, |m, _| {
+        m.roster.get_mut(&s.id).unwrap().projects = vec![project.clone()];
+    });
+    let input = json!({"project": project, "harness": "codex", "prompt": "Run hostname", "title": "Remote session smoke test"});
+    let remote_sessions = |s: &Setup| {
+        locked(&s.store)
+            .unwrap()
+            .sessions()
+            .unwrap()
+            .into_iter()
+            .filter(|session| session.cwd == project)
+            .count()
+    };
+    // Input refused before the background work stores no receipt either, so
+    // the corrected call with the same ID is not answered "different input".
+    let mut wrong = input.clone();
+    wrong["harness"] = json!("nope");
+    let error = call(&s, "smoke", "sessions.start", wrong, cx)
+        .try_recv()
+        .unwrap()
+        .unwrap_err();
+    assert!(error.contains("Unknown provider"), "{error}");
+    let receipt = monocode_core::store::keys::app_receipt(s.session, "smoke");
+    assert_eq!(locked(&s.store).unwrap().setting(&receipt).unwrap(), None);
+    // The machine is not connected yet, so the start check fails before any
+    // session exists: nothing may be left behind, and the ID stays unused.
+    let error = call(&s, "smoke", "sessions.start", input.clone(), cx)
+        .try_recv()
+        .unwrap()
+        .unwrap_err();
+    assert!(error.contains("Machine is no longer connected"), "{error}");
+    assert_eq!(
+        remote_sessions(&s),
+        0,
+        "a failed start leaves no placeholder"
+    );
+    let host = DescribingHost::new(&environment);
+    let connections = s
+        .window
+        .read_with(cx, |shell, _| shell.remote_connections())
+        .unwrap();
+    connections
+        .connect(String::new(), host.url.clone(), "a".repeat(43))
+        .unwrap();
+    // The retry runs the launch instead of replaying the failure.
+    let started = call(&s, "smoke", "sessions.start", input.clone(), cx)
+        .try_recv()
+        .unwrap()
+        .unwrap();
+    let child = started["sessionId"].as_i64().unwrap();
+    assert!(child < 0, "remote handles are negative");
+    assert_eq!(started["accepted"], true);
+    // Once it succeeded, the same ID answers with the same session.
+    let again = call(&s, "smoke", "sessions.start", input, cx)
+        .try_recv()
+        .unwrap()
+        .unwrap();
+    assert_eq!(again, started);
+    assert_eq!(remote_sessions(&s), 1);
+    // The launch reaches the host through the real send path, once.
+    let commands = host.wait_for(2, cx);
+    let kinds: Vec<_> = commands.iter().map(|c| c["type"].clone()).collect();
+    assert_eq!(kinds, [json!("create"), json!("send")], "{commands:?}");
+    assert_eq!(commands[1]["text"], "Run hostname");
+    assert_eq!(commands[0]["model"], "codex:gpt-test");
+    drop(host);
+}
+
+/// After a restart a Mono's hidden child has no view, so nothing would load
+/// its conversation: the window's startup sweep sends its unsent launch.
+#[gpui::test]
+fn a_hidden_remote_launch_left_unsent_is_sent_when_the_window_starts(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    let environment = format!("mono-launch-{}", monocode_core::util::ids::new_id());
+    let host = DescribingHost::new(&environment);
+    let connections = s
+        .window
+        .read_with(cx, |shell, _| shell.remote_connections())
+        .unwrap();
+    connections
+        .connect(String::new(), host.url.clone(), "a".repeat(43))
+        .unwrap();
+    // As `sessions.start` left it before the app quit: no view, no commands.
+    let child = {
+        let store = locked(&s.store).unwrap();
+        let project = store
+            .remember_remote_project(
+                &environment,
+                &json!({"id": "project", "cwd": "/home/me/project", "name": "project"}),
+            )
+            .unwrap();
+        let child = store.create("codex", &project.key).unwrap().id;
+        let settings = monocode_core::agent::Settings {
+            model: Some("gpt-test".into()),
+            ..Default::default()
+        };
+        store.configure_agent(child, "codex", &settings).unwrap();
+        store
+            .prepare_app_prompt(child, "launch", "Run hostname", false)
+            .unwrap();
+        child
+    };
+    s.window
+        .update(cx, |shell, _, cx| {
+            assert!(shell.mono_session_entity(child).is_none());
+            shell.resume_remote_launches(cx);
+        })
+        .unwrap();
+    let commands = host.wait_for(2, cx);
+    let kinds: Vec<_> = commands.iter().map(|c| c["type"].clone()).collect();
+    assert_eq!(kinds, [json!("create"), json!("send")], "{commands:?}");
+    assert_eq!(commands[1]["text"], "Run hostname");
+    // A second sweep finds nothing left to send.
+    s.window
+        .update(cx, |shell, _, cx| shell.resume_remote_launches(cx))
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(host.commands.lock().unwrap().len(), 2);
+}
+
+/// `s`'s Mono's record of its launch of `child`.
+fn launch_of(s: &Setup, child: i64, cx: &mut TestAppContext) -> Launch {
+    cx.update(|cx| {
+        s.manager
+            .read(cx)
+            .roster
+            .get(&s.id)
+            .unwrap()
+            .launches
+            .iter()
+            .find(|l| l.session_id == child)
+            .unwrap()
+            .clone()
+    })
+}
+
+/// A remote project for `s`'s Mono on a fresh environment.
+fn remote_project(s: &Setup, cx: &mut TestAppContext) -> (String, String) {
+    let environment = format!("mono-launch-{}", monocode_core::util::ids::new_id());
+    let project = locked(&s.store)
+        .unwrap()
+        .remember_remote_project(
+            &environment,
+            &json!({"id": "project", "cwd": "/home/me/project", "name": "project"}),
+        )
+        .unwrap()
+        .key;
+    s.manager.update(cx, |m, _| {
+        m.roster.get_mut(&s.id).unwrap().projects = vec![project.clone()];
+    });
+    (environment, project)
+}
+
+/// Field report, 8 Nov: with the host up, `sessions.start` answered
+/// `accepted: true` and nothing reached the host, because only a conversation
+/// view sent the prompt. The answer here comes from the background work,
+/// before any view for the child exists, and already reports the host's
+/// receipts. The process-wide connections know no machine, as when another
+/// window's are the default, so the send must use the Mono's window's own.
+#[gpui::test]
+fn a_mono_remote_launch_reaches_its_machine_without_any_view(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    let (environment, project) = remote_project(&s, cx);
+    let host = DescribingHost::new(&environment);
+    let connections = s
+        .window
+        .read_with(cx, |shell, _| shell.remote_connections())
+        .unwrap();
+    connections
+        .connect(String::new(), host.url.clone(), "a".repeat(43))
+        .unwrap();
+    let elsewhere = std::env::temp_dir().join(format!("no-machines-{environment}"));
+    monocode_core::remote::set_default_connections(Arc::new(
+        monocode_core::remote::Connections::new(&elsewhere),
+    ));
+    let started = call(
+        &s,
+        "field",
+        "sessions.start",
+        json!({"project": project, "harness": "codex", "prompt": "Run hostname", "notifyOnComplete": true}),
+        cx,
+    )
+    .try_recv()
+    .unwrap()
+    .unwrap();
+    monocode_core::remote::set_default_connections(connections.clone());
+    let _ = std::fs::remove_dir_all(&elsewhere);
+    assert_eq!(started["accepted"], true);
+    assert_eq!(started["started"], true, "{started}");
+    let commands = host.commands.lock().unwrap().clone();
+    let kinds: Vec<_> = commands.iter().map(|c| c["type"].clone()).collect();
+    assert_eq!(kinds, [json!("create"), json!("send")], "{commands:?}");
+    assert_eq!(commands[1]["text"], "Run hostname");
+    let child = started["sessionId"].as_i64().unwrap();
+    let store = locked(&s.store).unwrap();
+    let remote = store.remote_session(child).unwrap().unwrap();
+    assert_eq!(remote.session_id.as_deref(), Some("host-session"));
+    assert!(remote.outbox.is_empty());
+    assert!(store.follow_ups(child).unwrap().draft.is_none());
+}
+
+/// A launch its machine never confirms is offered again while the machine is
+/// away, sent once it answers, and otherwise abandoned after the deadline
+/// with a message to the Mono instead of silence.
+#[gpui::test]
+fn an_unconfirmed_remote_launch_is_offered_again_then_reported_if_it_never_starts(
+    cx: &mut TestAppContext,
+) {
+    let s = setup(cx);
+    let (environment, project) = remote_project(&s, cx);
+    // As `sessions.start` leaves a launch whose machine stopped answering.
+    let launch = |s: &Setup, request: &str, age_minutes: u64, cx: &mut TestAppContext| {
+        let child = {
+            let store = locked(&s.store).unwrap();
+            let child = store.create("codex", &project).unwrap().id;
+            store
+                .configure_agent(
+                    child,
+                    "codex",
+                    &monocode_core::agent::Settings {
+                        model: Some("gpt-test".into()),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            store
+                .prepare_app_prompt(child, request, "Run hostname", false)
+                .unwrap();
+            // The deadline counts from when the launch was recorded.
+            let mut remote = store.remote_session(child).unwrap().unwrap();
+            remote.launch.as_mut().unwrap().at -= age_minutes * 60_000;
+            store.save_remote_session(&remote).unwrap();
+            child
+        };
+        s.manager.update(cx, |m, _| {
+            m.roster.get_mut(&s.id).unwrap().launches.push(Launch {
+                session_id: child,
+                cwd: project.clone(),
+                title: format!("Launch {request}"),
+                harness: "codex".into(),
+                model: None,
+                origin: mono::Origin {
+                    session: s.session,
+                    turn: 0,
+                },
+                notify_on_complete: true,
+                completed: false,
+                dismissed: false,
+            });
+        });
+        child
+    };
+    let watch = |s: &Setup, cx: &mut TestAppContext| {
+        s.manager.update(cx, |m, cx| {
+            m.host.launch_watched = None;
+            m.watch_remote_launches(cx);
+        });
+        cx.run_until_parked();
+        assert!(!cx.update(|cx| s.manager.read(cx).host.launch_watching));
+    };
+    // Hold the Mono's queue so its internal report stays readable in the outbox
+    // instead of starting a provider turn: dispatch holds internal messages
+    // while the Mono's chat is busy.
+    let (steer_tx, _steer_rx) = std::sync::mpsc::channel();
+    s.manager.update(cx, |m, cx| {
+        m.roster.chats[&s.id].update(cx, |chat, _| chat.set_test_steerable(steer_tx));
+    });
+    let recent = launch(&s, "recent", 0, cx);
+    let stale = launch(&s, "stale", LAUNCH_START_MINUTES + 1, cx);
+    // The machine is away: the recent launch waits, the stale one ends.
+    watch(&s, cx);
+    assert!(!launch_of(&s, recent, cx).completed);
+    assert!(
+        locked(&s.store)
+            .unwrap()
+            .remote_app_launch(recent)
+            .unwrap()
+            .is_some(),
+        "an unconfirmed launch is still owed"
+    );
+    assert!(launch_of(&s, stale, cx).completed);
+    assert!(
+        locked(&s.store)
+            .unwrap()
+            .pending_remote_app_launches()
+            .unwrap()
+            == vec![recent]
+    );
+    let heard = cx.update(|cx| {
+        let manager = s.manager.read(cx);
+        manager
+            .roster
+            .get(&s.id)
+            .unwrap()
+            .outbox
+            .iter()
+            .map(|m| m.text.clone())
+            .chain(
+                manager
+                    .scheduler
+                    .running
+                    .values()
+                    .flat_map(|r| r.mailbox.clone()),
+            )
+            .collect::<Vec<_>>()
+    });
+    assert!(
+        heard
+            .iter()
+            .any(|text| text.starts_with("[Delegated session did not start]")
+                && text.contains(&format!("Session {stale}"))
+                && text.contains(&format!("within {LAUNCH_START_MINUTES} minutes"))),
+        "{heard:?}"
+    );
+    assert!(
+        !heard
+            .iter()
+            .any(|text| text.contains(&format!("Session {recent}")))
+    );
+    // The machine answers: the next watch sends the waiting launch, once.
+    let host = DescribingHost::new(&environment);
+    s.window
+        .read_with(cx, |shell, _| shell.remote_connections())
+        .unwrap()
+        .connect(String::new(), host.url.clone(), "a".repeat(43))
+        .unwrap();
+    watch(&s, cx);
+    let commands = host.commands.lock().unwrap().clone();
+    let kinds: Vec<_> = commands.iter().map(|c| c["type"].clone()).collect();
+    assert_eq!(kinds, [json!("create"), json!("send")], "{commands:?}");
+    watch(&s, cx);
+    assert_eq!(host.commands.lock().unwrap().len(), 2, "sent again");
+    assert!(!launch_of(&s, recent, cx).completed);
+}
+
+/// Review finding 5: the app quit after the host took a launch but before
+/// its receipt was stored. The retry with the same request ID resumes that
+/// child; it does not start a second one.
+#[gpui::test]
+fn a_start_retried_after_its_receipt_was_lost_resumes_the_same_child(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    let (environment, project) = remote_project(&s, cx);
+    let host = DescribingHost::new(&environment);
+    s.window
+        .read_with(cx, |shell, _| shell.remote_connections())
+        .unwrap()
+        .connect(String::new(), host.url.clone(), "a".repeat(43))
+        .unwrap();
+    let input = json!({"project": project, "harness": "codex", "prompt": "Run hostname", "notifyOnComplete": true});
+    let first = call(&s, "lost-receipt", "sessions.start", input.clone(), cx)
+        .try_recv()
+        .unwrap()
+        .unwrap();
+    let child = first["sessionId"].as_i64().unwrap();
+    // As after a crash before the receipt was written.
+    let receipt = monocode_core::store::keys::app_receipt(s.session, "lost-receipt");
+    locked(&s.store)
+        .unwrap()
+        .delete_settings(&[receipt], None)
+        .unwrap();
+    s.manager.update(cx, |m, _| m.host.ledger.forget_cached());
+    let retried = call(&s, "lost-receipt", "sessions.start", input, cx)
+        .try_recv()
+        .unwrap()
+        .unwrap();
+    assert_eq!(retried["sessionId"], child, "{retried}");
+    let commands = host.commands.lock().unwrap().clone();
+    let kinds: Vec<_> = commands.iter().map(|c| c["type"].clone()).collect();
+    assert_eq!(kinds, [json!("create"), json!("send")], "{commands:?}");
+    let launches = cx.update(|cx| {
+        s.manager
+            .read(cx)
+            .roster
+            .get(&s.id)
+            .unwrap()
+            .launches
+            .iter()
+            .filter(|l| l.cwd == project)
+            .count()
+    });
+    assert_eq!(launches, 1);
+}
+
+#[gpui::test]
+fn interrupted_steer_without_a_receipt_stays_failed_in_the_mono_outbox(cx: &mut TestAppContext) {
+    assert_interrupted_mono_steer(Kind::Codex, cx);
+}
+
+#[gpui::test]
+fn interrupted_opencode_steer_without_a_receipt_stays_failed_in_the_mono_outbox(
+    cx: &mut TestAppContext,
+) {
+    assert_interrupted_mono_steer(Kind::OpenCode, cx);
+}
+
+#[gpui::test]
+fn discarding_an_unconfirmed_steer_releases_its_hold_after_the_outbox_save(
+    cx: &mut TestAppContext,
+) {
+    let s = setup(cx);
+    let chat = s.manager.read_with(cx, |m, _| m.chat().unwrap());
+    let provider = chat.update(cx, |v, _| v.start_mock_mono_turn(Kind::OpenCode));
+    s.manager.update(cx, |m, cx| {
+        m.enqueue(&s.id, "Discard me".into(), vec![], false, cx)
+    });
+    cx.run_until_parked();
+    let sent = provider.try_recv().unwrap();
+    chat.update(cx, |v, cx| {
+        v.stop_if_busy(cx);
+        v.finish_mock_mono_stop(Kind::OpenCode, cx);
+    });
+    cx.run_until_parked();
+    // Check the ordering inside the background write, too.
+    let sidecar = PathBuf::from(&s.project).join("native.sqlite.gpui.sqlite3");
+    let trigger = std::process::Command::new("sqlite3")
+        .arg(&sidecar)
+        .arg(
+            "CREATE TRIGGER guard_discard BEFORE DELETE ON pending_mono_steers
+             WHEN instr((SELECT value FROM settings WHERE key='mono-roster'), OLD.message_id) > 0
+             BEGIN SELECT RAISE(ABORT, 'outbox entry still saved'); END;",
+        )
+        .output()
+        .expect("sqlite3 available");
+    assert!(
+        trigger.status.success(),
+        "sqlite3 failed: {}",
+        String::from_utf8_lossy(&trigger.stderr)
+    );
+    s.manager.update(cx, |m, cx| {
+        m.queue_changed(&s.id, &sent.id, true, cx);
+        let db = locked(&s.store).unwrap();
+        let roster = Roster::load(&db).unwrap();
+        assert_eq!(roster.get(&s.id).unwrap().outbox[0].id, sent.id);
+        assert!(
+            db.prepare_mono_dispatch(s.session, &sent.id, false)
+                .is_err()
+        );
+    });
+    cx.run_until_parked();
+    let reopened = Store::open(&PathBuf::from(&s.project).join("native.sqlite")).unwrap();
+    assert!(
+        Roster::load(&reopened)
+            .unwrap()
+            .get(&s.id)
+            .unwrap()
+            .outbox
+            .is_empty()
+    );
+    assert_eq!(
+        reopened.prepare_mono_dispatch(s.session, &sent.id, false),
+        Ok(true)
+    );
+}
+
+#[gpui::test]
+fn restart_after_stop_holds_unconfirmed_opencode_steer(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    let chat = s.manager.read_with(cx, |m, _| m.chat().unwrap());
+    let provider = chat.update(cx, |v, _| v.start_mock_mono_turn(Kind::OpenCode));
+    s.manager.update(cx, |m, cx| {
+        m.enqueue(&s.id, "Keep once".into(), vec![], false, cx)
+    });
+    cx.run_until_parked();
+    let sent = provider.try_recv().unwrap();
+    assert!(matches!(
+        sent.decision,
+        monocode_core::agent::Decision::Steer(_)
+    ));
+    chat.update(cx, |v, cx| v.stop_if_busy(cx));
+
+    // Reopen the same database without delivering the worker's completion.
+    let db = Store::open(&PathBuf::from(&s.project).join("native.sqlite")).unwrap();
+    db.change_provider(s.session, "fixture").unwrap();
+    let db = Database::new(db);
+    let reopened = cx.update(|cx| {
+        cx.open_window(Default::default(), |window, cx| {
+            cx.new(|cx| Shell::new(db.clone(), Vec::new(), s.project.clone(), None, window, cx))
+        })
+        .unwrap()
+    });
+    reopened
+        .update(cx, |shell, w, cx| {
+            shell
+                .mono_manager()
+                .update(cx, |m, cx| m.open(&s.id, w, cx));
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let store = locked(&db).unwrap();
+    assert!(
+        !store
+            .load(s.session)
+            .unwrap()
+            .rows
+            .iter()
+            .any(|r| r.is_prompt() && r.text == "Keep once"),
+        "reopening the outbox dispatched the unconfirmed steer"
+    );
+    let saved = Roster::load(&store).unwrap();
+    let pending = &saved.get(&s.id).unwrap().outbox;
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].id, sent.id);
+    assert!(
+        pending[0]
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("without confirming delivery")
+    );
+    drop(store);
+
+    reopened
+        .update(cx, |shell, _, cx| {
+            shell
+                .mono_manager()
+                .update(cx, |m, cx| m.queue_changed(&s.id, &sent.id, false, cx));
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let store = locked(&db).unwrap();
+    assert_eq!(
+        store
+            .load(s.session)
+            .unwrap()
+            .rows
+            .iter()
+            .filter(|r| r.is_prompt() && r.text == "Keep once")
+            .count(),
+        1
+    );
+    assert!(
+        store
+            .delivered_messages(s.session, &[sent.id.as_str()])
+            .unwrap()
+            .contains(&sent.id)
+    );
+}
+
+fn assert_interrupted_mono_steer(kind: Kind, cx: &mut TestAppContext) {
+    let s = setup(cx);
+    let chat = s.manager.read_with(cx, |m, _| m.chat().unwrap());
+    let provider = chat.update(cx, |view, _| view.start_mock_mono_turn(kind));
+    s.manager.update(cx, |m, cx| {
+        m.enqueue(&s.id, "Keep once".into(), vec![], false, cx)
+    });
+    cx.run_until_parked();
+    let sent = provider.try_recv().unwrap();
+    assert!(
+        matches!(sent.decision, monocode_core::agent::Decision::Steer(m) if m.text == "Keep once")
+    );
+    chat.update(cx, |view, cx| {
+        view.stop_if_busy(cx);
+        view.finish_mock_mono_stop(kind, cx);
+    });
+    cx.run_until_parked();
+    let store = locked(&s.store).unwrap();
+    let transcript = store.load(s.session).unwrap();
+    assert!(
+        !transcript
+            .rows
+            .iter()
+            .any(|r| r.is_prompt() && r.text == "Keep once"),
+        "the interrupted steer started another turn"
+    );
+    let roster = Roster::load(&store).unwrap();
+    let outbox = &roster.get(&s.id).unwrap().outbox;
+    assert_eq!(outbox.len(), 1);
+    assert_eq!(outbox[0].id, sent.id);
+    assert!(outbox[0].error.is_some());
 }

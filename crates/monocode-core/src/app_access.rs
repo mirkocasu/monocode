@@ -176,6 +176,7 @@ fn inherited(caller: Settings) -> Settings {
         operator: _,
         operator_enabled: _,
         orchestrator: _,
+        orchestration_worker: _,
         new_worktree: _,
         worktree_base,
         worktree_cwd,
@@ -394,12 +395,17 @@ pub fn start_session(store: &std::sync::Mutex<Store>, request: Start) -> Result<
     let (mut summary, fresh) =
         lock()?.create_app_session(caller, request_id, fingerprint, kind.id(), project)?;
     if !fresh {
+        if let Some(saved) = lock()?.agent_settings(summary.id)? {
+            settings = saved;
+        }
+        summary.has_messages = true;
         return Ok(Started {
             summary,
             settings,
             fresh,
         });
     }
+    let draft = input["draft"].as_bool().unwrap_or(false);
     let configure = |summary: &mut crate::store::Session, settings: &mut Settings| {
         // Worktree creation runs git, so the store is not held meanwhile.
         launch_checkout(input, project, summary.id, settings)?;
@@ -410,14 +416,19 @@ pub fn start_session(store: &std::sync::Mutex<Store>, request: Start) -> Result<
         if link_caller {
             db.save_started_link(summary.id, caller)?;
         }
-        db.prepare_app_prompt(summary.id, request_id, prompt)?;
+        db.prepare_app_prompt(summary.id, request_id, prompt, draft)?;
         summary.has_messages = true;
         Ok::<_, String>(())
     };
     if let Err(error) = configure(&mut summary, &mut settings) {
-        let deleted = lock()?.delete(summary.id);
-        if let Ok(recordings) = deleted {
-            recordings.forget();
+        if settings.worktree_cwd.is_none() {
+            let db = lock()?;
+            let deleted = db.delete(summary.id);
+            let _ = db.delete_settings(&[crate::store::keys::app_launch(caller, request_id)], None);
+            drop(db);
+            if let Ok(recordings) = deleted {
+                recordings.forget();
+            }
         }
         return Err(error);
     }

@@ -31,6 +31,7 @@ import { useModelCatalog } from "@/features/models/useModelCatalog";
 import { useOpenSessionAfterStarting } from "@/features/settings/newSessions";
 import type { Attachment } from "@/features/sessions/attachments";
 import { Composer } from "@/features/sessions/Composer";
+import { ApprovalCard } from "@/features/sessions/ApprovalCard";
 import { QuestionCard } from "@/features/sessions/QuestionCard";
 import { EmptySession } from "@/features/sessions/EmptySession";
 import {
@@ -39,6 +40,7 @@ import {
   useSessionErrorNotice,
 } from "@/features/sessions/sessionError";
 import { LiveSessions } from "@/features/sessions/LiveSessions";
+import { HandoffProvider } from "@/features/sessions/HandoffSheet";
 import { NativeTranscript } from "@/features/sessions/NativeTranscript";
 import { FileOpener } from "@/features/sessions/Markdown";
 import {
@@ -82,9 +84,8 @@ import { usePushedIn, usePushStarted } from "@/ui/usePushedIn";
  * A new session comes first, then the project's sessions to its right;
  * swiping left slides the sessions in (and the composer out with the new
  * session), the header switch following the finger; a swipe right from the
- * new session opens the drawer. The project's mascot opens it too, and the
- * button on the right settings; a session's
- * right has its changes and a menu of its actions instead. A session, or
+ * new session opens the drawer. The project's mascot opens it too; a session's
+ * right has its changes and a menu of its actions. A session, or
  * one just started, is pushed over it as a screen of its own: its chat under
  * the stack's native header (see the session route). With `sheet`, a session
  * is presented over a Mono's chat instead, and closes rather than goes back.
@@ -94,12 +95,15 @@ export function ProjectScreen({
   sessionId,
   sheet = false,
   title,
+  focusComposer = false,
 }: {
   project: Project;
   sessionId: string | undefined;
   sheet?: boolean;
   /** Its title until the session is in the catalog, which may leave it out. */
   title?: string;
+  /** Focus a freshly created handoff once the sheet has opened. */
+  focusComposer?: boolean;
 }) {
   const { startSession, sendMessage, stop } = useWorkspace();
   const [openAfterStarting] = useOpenSessionAfterStarting();
@@ -188,23 +192,28 @@ export function ProjectScreen({
           : project.branch);
 
   const harness =
-    chosen?.pick.harness ?? session?.harness ?? project.defaultHarness;
+    chosen?.pick.harness ?? session?.harness ?? catalog?.current.harness ?? project.defaultHarness;
   const model =
     chosen?.name ??
     session?.modelName ??
     session?.model ??
+    catalog?.models.find(
+      (entry) => entry.id === catalog.current.model && entry.harness === catalog.current.harness,
+    )?.name ??
+    catalog?.current.model ??
     project.defaultModelName ??
     project.defaultModel ??
     "";
   // The effort shown by the model's name, read from the desktop's models: for
   // a pick here or in Settings, else what the session or project runs with.
   const effortPick = chosen?.pick ?? catalog?.current;
-  const effort = effortPick
-    ? effortLabel(
-        catalog?.models.find((entry) => entry.id === effortPick.model),
-        effortPick,
-      )
-    : undefined;
+  const effort =
+    (effortPick
+      ? effortLabel(
+          catalog?.models.find((entry) => entry.id === effortPick.model),
+          effortPick,
+        )
+      : undefined) ?? chosen?.effort;
 
   // When opening a new session, the empty screen fades away and is back once
   // that session is closed again.
@@ -293,14 +302,6 @@ export function ProjectScreen({
       {unread ? <UnreadDot /> : null}
     </ProjectHeaderButton>
   );
-  const settingsButton = (
-    <ProjectHeaderButton
-      label="Settings"
-      onPress={openSettings}
-    >
-      <Icon name="settings" size={22} color={colors.content} />
-    </ProjectHeaderButton>
-  );
 
   const sessionTitle = sessionId ? (
     <SessionTitle
@@ -357,6 +358,9 @@ export function ProjectScreen({
       dockStyle={sessionId ? undefined : pages.slide}
       composer={
         <>
+          {sessionId && conversation.approvals?.length ? (
+            <ApprovalCard conversationId={sessionId} prompts={conversation.approvals} />
+          ) : null}
           {sessionId && conversation.question ? (
             <QuestionCard conversationId={sessionId} prompt={conversation.question} />
           ) : null}
@@ -365,9 +369,17 @@ export function ProjectScreen({
           ) : null}
           <Composer
             key={sessionId ?? project.id}
+            conversationId={sessionId}
             active={focused && (sessionId != null || pages.view === "chat")}
+            autoFocus={focusComposer && pushedIn}
             notice={sessionNotice}
             context={project.name}
+            projectId={
+              (sessionId && !pushedIn) || (offCheckout && !loaded)
+                ? undefined
+                : project.id
+            }
+            worktreePath={worktreePath}
             branch={sessionId ? (session?.branch ?? project.branch) : branch}
             model={model}
             effort={effort}
@@ -385,9 +397,9 @@ export function ProjectScreen({
               ? {
                   busy: conversation.busy,
                   onStop: () => stop(sessionId),
-                  onSend: (text: string, attachments: Attachment[]) => {
+                  onSend: (text: string, attachments: Attachment[], draftRev?: number) => {
                     markStartedHere(sessionId);
-                    return sendMessage(sessionId, text, attachments);
+                    return sendMessage(sessionId, text, attachments, draftRev);
                   },
                   workspace: (
                     <WorkspaceLine
@@ -432,7 +444,6 @@ export function ProjectScreen({
                   ? {
                       headerTitleAlign: "center" as const,
                       headerLeft: () => headerSurface(menuButton),
-                      headerRight: () => headerSurface(settingsButton),
                       headerBackVisible: false,
                     }
                   : {}),
@@ -449,16 +460,7 @@ export function ProjectScreen({
           <Stack.Toolbar.View>{menuButton}</Stack.Toolbar.View>
         </Stack.Toolbar>
       )}
-      {sessionId ? (
-        Platform.OS === "android" ? null : (
-          sessionToolbar
-        )
-      ) : Platform.OS === "android" ? null : (
-        <Stack.Toolbar placement="right">
-          {/* The app's own cog in the bar's glass, as the mascot on the left. */}
-          <Stack.Toolbar.View>{settingsButton}</Stack.Toolbar.View>
-        </Stack.Toolbar>
-      )}
+      {sessionId && Platform.OS !== "android" ? sessionToolbar : null}
       <SessionContent>
         {sessionId ? (
           <SessionTranscript
@@ -487,7 +489,7 @@ export function ProjectScreen({
               <Timed id="project sessions page">
                 <SessionsPage
                   projectId={project.id}
-                  active={pages.view === "sessions"}
+                  active={focused && pages.view === "sessions"}
                   worktree={
                     workspace.mode === "existing" ? workspace.worktree : undefined
                   }
@@ -577,19 +579,25 @@ function SessionTranscript({
   // Mounted with the screen, ahead of the spinner over it, so its scroll
   // view is the one iOS finds to blur under the native header.
   return (
-    <FileOpener value={openFile}>
-      {hasNativeTranscript ? <NativeTranscript key={sessionId} conversationId={sessionId} pushed /> : <Transcript
-        key={sessionId}
-        pushed
-        busy={busy}
-        turns={turns}
-        hasOlder={hasOlder}
-        loadOlder={loadOlder}
-      />}
-      {!hasNativeTranscript && turns.length === 0 && !failed ? (
-        <TranscriptLoading key={`loading:${sessionId}`} />
-      ) : null}
-    </FileOpener>
+    <HandoffProvider key={sessionId} conversationId={sessionId} projectId={projectId}>
+      <FileOpener value={openFile}>
+        {hasNativeTranscript ? (
+          <NativeTranscript key={sessionId} conversationId={sessionId} pushed />
+        ) : (
+          <Transcript
+            key={sessionId}
+            pushed
+            busy={busy}
+            turns={turns}
+            hasOlder={hasOlder}
+            loadOlder={loadOlder}
+          />
+        )}
+        {!hasNativeTranscript && turns.length === 0 && !failed ? (
+          <TranscriptLoading key={`loading:${sessionId}`} />
+        ) : null}
+      </FileOpener>
+    </HandoffProvider>
   );
 }
 

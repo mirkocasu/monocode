@@ -351,7 +351,7 @@ impl Shell {
             .cloned()
             .unwrap_or_default();
         self.sidebar.list.track_anchor(anchor.clone());
-        let draft = session.has_saved_draft();
+        let draft = session.shows_draft();
         let (model, branch, workspace_label) = if compact {
             (SharedString::default(), None, String::new())
         } else {
@@ -710,6 +710,16 @@ impl Shell {
         cx: &Context<Self>,
     ) -> AnyElement {
         let detailed = !compact;
+        if !session.needs_approval()
+            && !session.responding()
+            && let Some(limit) = session.usage_limit()
+        {
+            return crate::usage_limit::sidebar_status(
+                id,
+                limit,
+                self.workspace.sidebar_width() < 250.,
+            );
+        }
         if self.sidebar.session_hover == Some(id) {
             return self.session_archive_button(id, session, cx);
         }
@@ -749,7 +759,7 @@ impl Shell {
                     .child(icon("check-circle-2", 14.).text_color(rgb(crate::ui::DONE)))
                     .child("Done")
                     .into_any()
-            } else if session.has_saved_draft() {
+            } else if session.shows_draft() {
                 div()
                     .id(("session-draft", id as usize))
                     .role(Role::Image)
@@ -801,9 +811,10 @@ impl Shell {
             .filter_map(|&id| {
                 #[cfg(test)]
                 self.sidebar.list.count_listable_check();
-                let summary = self.session_metadata(id, cx)?.summary;
+                let meta = self.session_metadata(id, cx)?;
+                let summary = meta.summary;
                 (summary.cwd == self.workspace.project
-                    && summary.has_messages
+                    && (summary.has_messages || meta.has_composer_draft())
                     && !workers.contains(&id)
                     && !monos.is_some_and(|m| m.hidden_session(id))
                     && self.in_sidebar_worktree_scope(id, cx))

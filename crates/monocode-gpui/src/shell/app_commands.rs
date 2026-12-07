@@ -264,8 +264,8 @@ impl Shell {
                 let model = live
                     .and_then(crate::conversation::Conversation::model_for_app_list)
                     .unwrap_or_else(|| self.sessions.details(*id).and_then(|m| m.model.as_deref()));
-                let has_draft = live.is_some_and(|v| v.has_saved_draft() || !v.draft_is_empty(cx))
-                    || self.sessions.is_draft(*id);
+                let has_draft =
+                    metadata.has_any_draft() || live.is_some_and(|v| !v.draft_is_empty(cx));
                 Some(json!({
                     "id": id,
                     "sessionId": id,
@@ -329,8 +329,10 @@ impl Shell {
                 })();
                 let (prompt, kind, placement, settings) = match parsed {
                     Ok(p) => p,
+                    // Nothing exists yet, so a retry with this ID runs again.
                     Err(e) => {
-                        self.finish_app_call(call, Err(e), cx);
+                        self.app_ledger.release(call.session, &call.request_id);
+                        let _ = call.reply.send(Err(e));
                         return;
                     }
                 };
@@ -384,17 +386,23 @@ impl Shell {
                     Ok(id) => {
                         let busy = self.session_metadata(id, cx).is_some_and(|m| m.busy);
                         let draft = self
-                            .sessions
-                            .view(id)
-                            .is_some_and(|v| v.read(cx).has_saved_draft())
-                            || self.sessions.is_draft(id);
+                            .session_metadata(id, cx)
+                            .is_some_and(|m| m.has_any_draft());
+                        let remote = self.remote.clone();
                         self.app_background(
                             call,
                             move |store| {
-                                Ok((
-                                    locked(&store)?.app_conversation(id, &input, busy, draft)?,
-                                    Effect::None,
-                                ))
+                                // Release the store before a remote session's
+                                // host is asked for its blocks.
+                                let read = locked(&store)?.app_conversation(id)?;
+                                let page = read.page(
+                                    &remote,
+                                    monocode_core::store::REMOTE_READ_TIMEOUT,
+                                    &input,
+                                    busy,
+                                    draft,
+                                )?;
+                                Ok((page, Effect::None))
                             },
                             cx,
                         );
@@ -469,7 +477,7 @@ impl Shell {
                         } else {
                             view.update(cx, |v, cx| v.load(cx));
                             if !view.read(cx).ready_for_external(cx)
-                                || view.read(cx).has_saved_draft()
+                                || view.read(cx).has_unsent_draft()
                             {
                                 Err("Session is busy, loading, or has an unsent draft. Its draft was preserved.".into())
                             } else {

@@ -2,7 +2,7 @@
 use super::{
     Conversation, Launch, Launched, SessionChanged, composer_shelf, locked, readiness::Blocker,
 };
-use crate::{composer_completion::Builtin, input, theme::content, ui::icon};
+use crate::{input, theme::content, ui::icon};
 use gpui::{
     AnyElement, Context, Entity, Focusable, MouseButton, Role, SharedString, Subscription, Window,
     div, prelude::*, px,
@@ -11,8 +11,15 @@ use monocode_core::{
     agent::{Control, Decision, TurnRequest},
     follow_up::{Message, State},
     provider::Kind,
+    store::ComposerWrite,
 };
-use std::{path::Path, sync::atomic::Ordering};
+use std::{path::Path, sync::atomic::Ordering, time::Duration};
+
+/// How long after a keystroke here the phone's text waits, so it never lands
+/// under the person's fingers.
+const PHONE_HOLD: Duration = Duration::from_secs(2);
+/// Pause after typing before persisting the composer draft.
+const DRAFT_SAVE_DEBOUNCE: Duration = Duration::from_millis(150);
 
 #[derive(Default)]
 pub(super) struct FollowUps {
@@ -24,8 +31,16 @@ pub(super) struct FollowUps {
     continuations: std::collections::VecDeque<String>,
     resuming: bool,
     ready: bool,
-    draft_selected: bool,
     edit: Option<QueueEdit>,
+}
+/// The last composer draft written to the store, the one-shot save waiting on
+/// a pause in typing (dropped on re-type/flush/drop with zero idle wakeups),
+/// and when the person last changed it here.
+#[derive(Default)]
+pub(super) struct ComposerDraft {
+    pub saved: Option<Message>,
+    pub pending: Option<gpui::Task<()>>,
+    pub typed: Option<std::time::Instant>,
 }
 impl FollowUps {
     pub(super) fn is_empty(&self) -> bool {
@@ -39,9 +54,6 @@ impl FollowUps {
     }
     pub(super) fn draft(&self) -> Option<&Message> {
         self.state.draft.as_ref()
-    }
-    pub(super) fn draft_selected(&self) -> bool {
-        self.draft_selected
     }
     pub(super) fn ready(&self) -> bool {
         self.ready
@@ -71,9 +83,6 @@ impl FollowUps {
     }
     pub(super) fn set_ready(&mut self, ready: bool) {
         self.ready = ready;
-    }
-    pub(super) fn set_draft_selected(&mut self, selected: bool) {
-        self.draft_selected = selected;
     }
     pub(super) fn set_draft(&mut self, draft: Option<Message>) {
         self.state.draft = draft;
@@ -183,12 +192,6 @@ pub(super) struct QueueEdit {
 }
 
 impl Conversation {
-    pub(super) fn draft_active(&self, cx: &gpui::App) -> bool {
-        self.follow_ups.draft_selected
-            || Builtin::Draft
-                .consume(self.composer.input().read(cx).text())
-                .is_some()
-    }
     pub(super) fn message(
         &mut self,
         text: String,
@@ -304,68 +307,174 @@ impl Conversation {
             }
         }
     }
-    pub(super) fn save_message_draft(&mut self, cx: &mut Context<Self>) {
-        if self.is_remote() {
-            self.remote_save_draft(cx);
-            return;
-        }
-        if self.needs_history_restore() {
-            self.defer_history_action(|this, cx| this.save_message_draft(cx), cx);
-            return;
-        }
-        if self.turn.busy()
-            || self.follow_ups.state.draft.is_some()
-            || !self.turn.loaded()
-            || self.composer.attachments().reading
-            || self.composer.input().read(cx).is_composing()
+    /// The composer's unsent text and files: the thread's draft once it is left.
+    fn composer_draft(&self, cx: &gpui::App) -> Option<Message> {
+        let input = self.composer.input().read(cx);
+        (input.has_message_text() || !self.composer.attachments().is_empty()).then(|| Message {
+            text: input.text().to_string(),
+            attachments: self.composer.attachments().paths.clone(),
+            ..Default::default()
+        })
+    }
+    pub(crate) fn composer_has_draft(&self) -> bool {
+        self.composer.draft_has_value() || !self.composer.attachments().is_empty()
+    }
+    /// A launch's saved prompt, as an Operator launch that sends right away
+    /// leaves it until the turn is accepted.
+    #[cfg(test)]
+    pub(crate) fn hold_saved_draft(&mut self, draft: Message) {
+        self.follow_ups.state.draft = Some(draft);
+    }
+    /// A saved draft or unsent composer text that an Operator must not overwrite.
+    pub(crate) fn has_unsent_draft(&self) -> bool {
+        self.has_saved_draft() || self.composer_has_draft()
+    }
+    /// Saved drafts, from an Operator draft launch, a remote host or from
+    /// before drafts lived in the composer, open in the composer so a thread
+    /// has one kind of draft. A launch waiting to send its draft keeps it.
+    pub(super) fn adopt_saved_draft(&mut self, cx: &mut Context<Self>) {
+        let remote = self.is_remote();
+        if self.turn.has_history_actions()
+            || !self.composer.input().read(cx).text().is_empty()
+            || !self.composer.attachments().is_empty()
+            || (remote
+                && (self.turn.busy()
+                    || self.turn.stopping()
+                    || self.remote_state.pending()
+                    || !self.remote_state.online()))
         {
             return;
         }
-        let raw = self.composer.input().read(cx).text().to_string();
-        let text = Builtin::Draft.consume(&raw).unwrap_or(&raw).to_owned();
-        if text.trim().is_empty() && self.composer.attachments().is_empty() {
+        let Some(draft) = self.follow_ups.state.draft.clone() else {
             return;
-        }
+        };
+        self.composer.attachments_mut().paths = draft.attachments;
         self.composer
             .input()
-            .update(cx, |i, cx| i.set_text(String::new(), cx));
-        let attachments = self.composer.take_attachment_paths();
-        let mut message = self.message(text, attachments, None, cx);
-        message.at = self.transcript.read(cx).source_rows().len();
-        if self.untitled() {
-            self.summary.title = message
-                .label()
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-                .chars()
-                .take(42)
-                .collect();
-            let (store, id, title) = (
-                self.store.clone(),
-                self.summary.id,
-                self.summary.title.clone(),
-            );
-            cx.background_executor()
-                .spawn(async move {
-                    let _ = store.remote().set_title(id, &title);
-                })
-                .detach();
+            .update(cx, |input, cx| input.set_text(draft.text, cx));
+        // The composer's copy is written first, so a crash between the two
+        // writes cannot lose the draft.
+        self.save_composer_draft(cx);
+        if remote {
+            // Removing the host's copy leaves the composer's as the only one.
+            self.remote_draft_action(false, cx);
+            self.follow_ups.state.draft = None;
+        } else {
+            self.follow_ups.state.draft = None;
+            self.save_follow_ups(cx);
         }
-        if !self.summary.has_messages {
-            self.composer.capture_motion();
-        }
-        self.summary.has_messages = true;
-        self.set_mode(None);
-        self.save_settings(cx);
-        self.follow_ups.state.draft = Some(message.clone());
         self.transcript
-            .update(cx, |view, cx| view.introduce_saved_draft(message, cx));
+            .update(cx, |view, cx| view.set_saved_draft(None, cx));
+    }
+    /// Reopens the thread with what was left in its composer. Files that are
+    /// gone, such as pasted images cleared from the temp folder, are dropped.
+    pub(crate) fn restore_composer_draft(&mut self, mut draft: Message, cx: &mut Context<Self>) {
+        self.composer_draft.saved = Some(draft.clone());
+        if !self.composer.input().read(cx).text().is_empty()
+            || !self.composer.attachments().is_empty()
+        {
+            return;
+        }
+        draft.attachments.retain(|path| path.exists());
+        self.composer.attachments_mut().paths = draft.attachments;
         self.composer
-            .completion()
-            .update(cx, |completion, cx| completion.dismiss(cx));
-        self.save_follow_ups(cx);
-        cx.emit(SessionChanged::Summary);
+            .input()
+            .update(cx, |input, cx| input.set_text(draft.text, cx));
+    }
+    /// Typing saves the draft once it pauses. Leaving the composer and quitting
+    /// save it at once, so only a crash mid-word can lose the last keystrokes.
+    pub(super) fn queue_composer_draft(&mut self, cx: &mut Context<Self>) {
+        // The input also notifies for caret and focus changes.
+        if self.composer_draft.pending.is_none()
+            && self.composer_draft(cx) == self.composer_draft.saved
+        {
+            return;
+        }
+        self.composer_draft.typed = Some(cx.background_executor().now());
+        self.composer_draft.pending = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(DRAFT_SAVE_DEBOUNCE).await;
+            let _ = this.update(cx, |this, cx| this.save_composer_draft(cx));
+        }));
+    }
+    /// Writes a save still waiting on the typing pause.
+    pub(crate) fn flush_composer_draft(&mut self, cx: &mut Context<Self>) {
+        if self.composer_draft.pending.is_some() {
+            self.save_composer_draft(cx);
+        }
+    }
+    /// One small row, written in place so saves can never land out of order.
+    pub(super) fn save_composer_draft(&mut self, cx: &mut Context<Self>) {
+        self.composer_draft.pending = None;
+        let draft = self.composer_draft(cx);
+        if draft != self.composer_draft.saved
+            && locked(&self.store)
+                .and_then(|s| s.save_composer_draft(self.summary.id, draft.as_ref()))
+                .is_ok()
+        {
+            self.composer_draft.saved = draft;
+        }
+    }
+    /// The phone's composer text, written against the revision it was based
+    /// on (see docs/native/composer-drafts-sync.md). It lands here unless the
+    /// person typed here just now; the files here stay.
+    pub(crate) fn mobile_composer_write(
+        &mut self,
+        text: &str,
+        base: u64,
+        cx: &mut Context<Self>,
+    ) -> Result<ComposerWrite, String> {
+        // A save still waiting on the typing pause is the newer text.
+        self.flush_composer_draft(cx);
+        let id = self.summary.id;
+        if self.composer_draft.typed.is_some_and(|at| {
+            cx.background_executor().now().saturating_duration_since(at) < PHONE_HOLD
+        }) {
+            return locked(&self.store)?
+                .composer_text(id)
+                .map(ComposerWrite::Stale);
+        }
+        let write = locked(&self.store)?.write_composer_text(id, text, base)?;
+        if let ComposerWrite::Saved(saved) = &write
+            && self.composer.input().read(cx).text().as_ref() != saved.text
+        {
+            let typed = self.composer_draft.typed;
+            let text = saved.text.clone();
+            self.prompt_history_cursor = Default::default();
+            self.composer
+                .input()
+                .update(cx, |input, cx| input.set_text(text, cx));
+            // Already in the store; this is not typing here.
+            self.composer_draft.saved = self.composer_draft(cx);
+            self.composer_draft.pending = None;
+            self.composer_draft.typed = typed;
+        }
+        Ok(write)
+    }
+    /// A message sent from the phone uses up the composer text it was based
+    /// on, so it does not wait behind its own copy. Newer text typed here, and
+    /// the files, stay.
+    pub(crate) fn clear_composer_text_sent_from_phone(
+        &mut self,
+        sent: &str,
+        based_on: Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
+        self.flush_composer_draft(cx);
+        let Ok(current) = locked(&self.store).and_then(|s| s.composer_text(self.summary.id)) else {
+            return;
+        };
+        if !monocode_core::store::composer_sent_from(&current, sent, based_on)
+            || self.composer.input().read(cx).text().as_ref() != current.text
+        {
+            return;
+        }
+        let typed = self.composer_draft.typed;
+        self.prompt_history_cursor = Default::default();
+        self.composer
+            .input()
+            .update(cx, |input, cx| input.set_text(String::new(), cx));
+        self.save_composer_draft(cx);
+        self.composer_draft.typed = typed;
     }
     pub(super) fn draft_action(&mut self, send: bool, cx: &mut Context<Self>) {
         if self.is_remote() {
@@ -424,6 +533,84 @@ impl Conversation {
             self.save_follow_ups(cx);
         }
     }
+    pub(super) fn finish_pending_follow_up(
+        &mut self,
+        kind: Kind,
+        steers_settled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let uncertain = "The turn ended without confirming delivery of this message";
+        if let Some(id) = self.mono.take_sending() {
+            if steers_settled && kind != Kind::OpenCode {
+                self.release_mono_steer(&id);
+            } else {
+                self.mono_message_failed(id, uncertain.into());
+            }
+        }
+        // OpenCode can finish the stream while its steer POST is still pending.
+        if kind == Kind::OpenCode {
+            if let Some(id) = self.follow_ups.sending.clone() {
+                self.fail_follow_up(
+                    &id,
+                    "The turn ended before this message was accepted".into(),
+                    cx,
+                );
+            }
+            return;
+        }
+        if let Some(id) = self.follow_ups.sending.clone() {
+            // On clean completion the runtime has settled every written steer.
+            // A control still pending here never reached the provider.
+            if steers_settled {
+                self.defer_steer(&id, cx);
+            } else {
+                self.fail_follow_up(&id, uncertain.into(), cx);
+            }
+        }
+        if !steers_settled
+            && self
+                .follow_ups
+                .state
+                .messages
+                .iter()
+                .any(|m| m.deferred && self.follow_ups.requested.as_ref() == Some(&m.id))
+        {
+            // A failed or interrupted turn cannot release the paused queue.
+            self.follow_ups.requested = None;
+        }
+    }
+    pub(super) fn follow_up_refused(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.mono.is_active() {
+            if self.mono.sending_id() == Some(id) {
+                self.mono.clear_sending();
+                self.release_mono_steer(id);
+                self.follow_ups.ready = false;
+            }
+        } else if self.follow_ups.sending.as_deref() == Some(id) {
+            self.defer_steer(id, cx);
+        }
+    }
+    pub(super) fn defer_steer(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.follow_ups.sending = None;
+        // Keep later steers behind this message until the current turn finishes.
+        self.follow_ups.ready = false;
+        // An active queue resumes in order. A paused queue may release only
+        // the message the user explicitly selected.
+        if !self.follow_ups.state.paused && self.follow_ups.requested.as_deref() == Some(id) {
+            self.follow_ups.requested = None;
+        }
+        if let Some(message) = self
+            .follow_ups
+            .state
+            .messages
+            .iter_mut()
+            .find(|m| m.id == id)
+        {
+            message.steer = false;
+            message.deferred = true;
+            self.save_follow_ups(cx);
+        }
+    }
     pub(super) fn fail_follow_up(&mut self, id: &str, error: String, cx: &mut Context<Self>) {
         if let Some(message) = self
             .follow_ups
@@ -463,6 +650,13 @@ impl Conversation {
             // The load completion pumps the durable queue after restoring rows.
             return;
         }
+        // Queued messages carry the output of commands queued before them.
+        if self.shell_busy() {
+            if !self.turn.busy() {
+                self.pump_shell(cx);
+            }
+            return;
+        }
         if self.blocked_by(
             &[
                 Blocker::UsageLimit,
@@ -479,23 +673,33 @@ impl Conversation {
         {
             return;
         }
+        let messages = &self.follow_ups.state.messages;
+        // Paused queues allow explicit continuations after Stop. During normal
+        // delivery a later steer must wait for the deferred turn's receipt.
+        let available = if !self.follow_ups.state.paused
+            && let Some(index) = messages.iter().position(|m| m.deferred)
+        {
+            &messages[..=index]
+        } else {
+            messages.as_slice()
+        };
         // Once the agent has answered and only background work is left, which
         // may never end (a dev server), messages queued while the agent was
         // still working would wait behind it forever, so send them in queue order.
         let yielded = !self.background.is_empty();
-        let steers = |m: &Message| m.steer || (yielded && m.can_steer());
+        let steers = |m: &Message| m.steer || (yielded && m.can_steer() && !m.deferred);
         let message = self
             .follow_ups
             .requested
             .as_ref()
-            .and_then(|id| self.follow_ups.state.messages.iter().find(|m| &m.id == id))
+            .and_then(|id| available.iter().find(|m| &m.id == id))
             .or_else(|| {
                 self.turn
                     .busy()
-                    .then(|| self.follow_ups.state.messages.iter().find(|m| steers(m)))
+                    .then(|| available.iter().find(|m| steers(m)))
                     .flatten()
             })
-            .or_else(|| self.follow_ups.state.messages.first());
+            .or_else(|| available.first());
         let Some(message) = message.cloned() else {
             return;
         };
@@ -533,18 +737,21 @@ impl Conversation {
             if let Some(controls) = self.turn.controls() {
                 if controls
                     .send(Control {
+                        approval_instance: None,
                         id: message.id.clone(),
                         decision: Decision::Steer(message.clone()),
                     })
                     .is_ok()
                 {
                     self.follow_ups.sending = Some(message.id);
-                } else {
+                } else if Kind::from_id(&self.summary.provider) == Kind::OpenCode {
                     self.fail_follow_up(
                         &message.id,
                         "The provider disconnected before accepting this message".into(),
                         cx,
                     );
+                } else {
+                    self.defer_steer(&message.id, cx);
                 }
             }
         } else {
@@ -1305,11 +1512,21 @@ mod tests {
         store::{Database, locked},
     };
     use gpui::{Focusable, TestAppContext, WindowHandle, prelude::*};
-    use monocode_core::{agent::Decision, store::Store};
+    use monocode_core::{
+        agent::Decision,
+        follow_up::{Message, State},
+        provider::Kind,
+        store::Store,
+    };
     use std::path::Path;
 
     fn conversation(cx: &mut TestAppContext) -> WindowHandle<Conversation> {
-        let store = Store::open(Path::new(":memory:")).unwrap();
+        conversation_with_store(cx, Store::open(Path::new(":memory:")).unwrap())
+    }
+    fn conversation_with_store(
+        cx: &mut TestAppContext,
+        store: Store,
+    ) -> WindowHandle<Conversation> {
         let summary = store.create("codex", "/tmp").unwrap();
         cx.update(|cx| {
             input::bind(cx);
@@ -1652,7 +1869,237 @@ mod tests {
     }
 
     #[gpui::test]
-    fn a_rejected_steer_keeps_its_text_for_retry(cx: &mut TestAppContext) {
+    fn opencode_completion_with_a_pending_steer_pauses_for_retry(cx: &mut TestAppContext) {
+        let window = conversation(cx);
+        let (controls, received) = std::sync::mpsc::channel();
+        window
+            .update(cx, |view, _, cx| {
+                view.summary.provider = "opencode".into();
+                view.turn.set_busy(true);
+                view.turn.set_controls(controls);
+                view.follow_ups.ready = true;
+                view.enqueue_follow_up_inverted("keep once".into(), None, true, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let id = received.try_recv().unwrap().id;
+        window
+            .update(cx, |view, _, cx| {
+                view.turn.set_busy(false);
+                view.finish_pending_follow_up(Kind::OpenCode, true, cx);
+                assert!(view.follow_ups.state.paused);
+                let pending = &view.follow_ups.state.messages[0];
+                assert_eq!(pending.id, id);
+                assert!(pending.error.is_some());
+                assert!(!pending.deferred);
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn an_unaccepted_steer_starts_the_next_turn_once(cx: &mut TestAppContext) {
+        let window = conversation(cx);
+        let (controls, received) = std::sync::mpsc::channel();
+        window
+            .update(cx, |view, _, cx| {
+                // Let the retry write its receipt without launching a provider.
+                view.summary.cwd = "/missing/steer-test-project".into();
+                view.summary.has_messages = true;
+                view.turn.set_busy(true);
+                view.turn.set_controls(controls);
+                view.follow_ups.ready = true;
+                view.enqueue_follow_up_inverted("first".into(), None, true, cx);
+                view.enqueue_follow_up("second".into(), None, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let first = received.try_recv().unwrap().id;
+        window
+            .update(cx, |view, _, cx| {
+                view.turn.set_busy(false);
+                view.follow_ups.ready = false;
+                view.turn.set_status("Ready");
+                view.finish_pending_follow_up(Kind::Codex, true, cx);
+                assert!(!view.follow_ups.state.paused);
+                assert!(!view.follow_ups.state.messages[0].steer);
+                view.summary.provider = "fixture".into();
+                view.pump_follow_ups(cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, cx| {
+                let rows = view.transcript.read(cx).source_rows();
+                assert_eq!(
+                    rows.iter()
+                        .filter(|r| r.is_prompt())
+                        .map(|r| r.text.as_str())
+                        .collect::<Vec<_>>(),
+                    ["first"]
+                );
+                assert!(view.follow_ups.sending.is_none());
+                assert!(view.follow_ups.state.messages.iter().all(|m| m.id != first));
+                assert_eq!(view.follow_ups.state.messages.len(), 1);
+                assert_eq!(view.follow_ups.state.messages[0].text, "second");
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn a_refusal_before_finish_keeps_later_steers_in_order(cx: &mut TestAppContext) {
+        let window = conversation(cx);
+        let (controls, received) = std::sync::mpsc::channel();
+        cx.update(|cx| {
+            cx.update_global::<crate::settings::Preferences, _>(|prefs, _| {
+                prefs.follow_up = "steer".into();
+            })
+        });
+        window
+            .update(cx, |view, _, cx| {
+                view.turn.set_busy(true);
+                view.follow_ups.ready = true;
+                view.turn.set_controls(controls);
+                view.enqueue_follow_up_inverted("ordinary".into(), None, true, cx);
+                view.enqueue_follow_up("first".into(), None, cx);
+                view.enqueue_follow_up("second".into(), None, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let first = received.try_recv().unwrap().id;
+        window
+            .update(cx, |view, _, cx| view.defer_steer(&first, cx))
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, cx| {
+                assert!(received.try_recv().is_err());
+                assert!(!view.follow_ups.state.paused);
+                assert!(view.follow_ups.sending.is_none());
+                assert_eq!(view.follow_ups.state.messages[0].text, "ordinary");
+                assert_eq!(view.follow_ups.state.messages[1].id, first);
+                assert!(view.follow_ups.state.messages[1].error.is_none());
+                // The older ordinary turn starts and becomes ready for steers.
+                let older = view.follow_ups.state.messages[0].id.clone();
+                view.follow_up_delivered(&older, cx);
+                view.follow_ups.ready = true;
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, cx| {
+                assert!(
+                    received.try_recv().is_err(),
+                    "later steer overtook refused message"
+                );
+                view.follow_up_delivered(&first, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(
+            matches!(received.try_recv().unwrap().decision, Decision::Steer(m) if m.text == "second")
+        );
+    }
+
+    #[gpui::test]
+    fn restored_refusal_keeps_new_steers_behind_the_next_turn(cx: &mut TestAppContext) {
+        let window = conversation_with_store(cx, Store::open(Path::new(":memory:")).unwrap());
+        let (controls, received) = std::sync::mpsc::channel();
+        window
+            .update(cx, |view, _, cx| {
+                let store = locked(&view.store).unwrap();
+                let mut state = State::default();
+                for text in ["ordinary", "refused"] {
+                    state.messages.push(Message {
+                        id: text.into(),
+                        text: text.into(),
+                        deferred: text == "refused",
+                        ..Default::default()
+                    });
+                }
+                store.save_follow_ups(view.summary.id, &state).unwrap();
+                view.follow_ups.state = store.follow_ups(view.summary.id).unwrap();
+                drop(store);
+                assert!(view.follow_ups.state.paused);
+                // Resume: the ordinary turn has started and its receipt arrives.
+                view.follow_ups.state.paused = false;
+                view.turn.set_busy(true);
+                view.turn.set_controls(controls);
+                view.follow_ups.ready = true;
+                view.follow_up_delivered("ordinary", cx);
+                cx.update_global::<crate::settings::Preferences, _>(|prefs, _| {
+                    prefs.follow_up = "steer".into()
+                });
+                view.enqueue_follow_up("later".into(), None, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, cx| {
+                assert!(
+                    received.try_recv().is_err(),
+                    "new steer overtook the restored refusal"
+                );
+                view.follow_up_delivered("refused", cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(
+            matches!(received.try_recv().unwrap().decision, Decision::Steer(m) if m.text == "later")
+        );
+    }
+
+    #[gpui::test]
+    fn paused_queue_refusal_starts_only_the_selected_turn(cx: &mut TestAppContext) {
+        for clean_finish in [true, false] {
+            let window = conversation(cx);
+            let (controls, received) = std::sync::mpsc::channel();
+            window
+                .update(cx, |view, _, cx| {
+                    view.summary.has_messages = true;
+                    view.turn.set_busy(true);
+                    view.turn.set_controls(controls);
+                    view.follow_ups.ready = true;
+                    view.follow_ups.state.paused = true;
+                    view.enqueue_follow_up("older".into(), None, cx);
+                    view.enqueue_follow_up_inverted("selected".into(), None, true, cx);
+                })
+                .unwrap();
+            cx.run_until_parked();
+            let id = received.try_recv().unwrap().id;
+            window
+                .update(cx, |view, _, cx| {
+                    view.follow_up_refused(&id, cx);
+                    view.summary.provider = "fixture".into();
+                    view.turn.set_busy(false);
+                    view.finish_pending_follow_up(Kind::Codex, clean_finish, cx);
+                    view.pump_follow_ups(cx);
+                })
+                .unwrap();
+            cx.run_until_parked();
+            window
+                .update(cx, |view, _, cx| {
+                    let rows = view.transcript.read(cx).source_rows();
+                    let prompts: Vec<_> = rows
+                        .iter()
+                        .filter(|r| r.is_prompt())
+                        .map(|r| r.text.as_str())
+                        .collect();
+                    if clean_finish {
+                        assert_eq!(prompts, ["selected"]);
+                        assert_eq!(view.follow_ups.state.messages.len(), 1);
+                    } else {
+                        assert!(prompts.is_empty());
+                        assert_eq!(view.follow_ups.state.messages.len(), 2);
+                    }
+                    assert!(view.follow_ups.state.paused);
+                    assert_eq!(view.follow_ups.state.messages[0].text, "older");
+                })
+                .unwrap();
+        }
+    }
+
+    #[gpui::test]
+    fn a_steer_with_uncertain_delivery_keeps_its_text_for_retry(cx: &mut TestAppContext) {
         let window = conversation(cx);
         cx.update(|cx| {
             cx.update_global::<crate::settings::Preferences, _>(|prefs, _| {
@@ -1675,12 +2122,12 @@ mod tests {
         let id = received.try_recv().unwrap().id;
         window
             .update(cx, |view, _, cx| {
-                view.fail_follow_up(&id, "Rejected by provider".into(), cx);
+                view.fail_follow_up(&id, "Acknowledgement timed out".into(), cx);
                 assert!(view.follow_ups.state.paused);
                 assert_eq!(view.follow_ups.state.messages[0].text, "keep this");
                 assert_eq!(
                     view.follow_ups.state.messages[0].error.as_deref(),
-                    Some("Rejected by provider")
+                    Some("Acknowledgement timed out")
                 );
             })
             .unwrap();
@@ -1881,56 +2328,109 @@ mod tests {
     }
 
     #[gpui::test]
-    fn draft_commands_save_without_starting_an_agent_and_remove_restores_a_blank(
-        cx: &mut TestAppContext,
-    ) {
+    fn text_left_in_the_composer_becomes_the_threads_draft(cx: &mut TestAppContext) {
+        use std::time::Duration;
         let window = conversation(cx);
-        window
+        let saved = |cx: &mut TestAppContext| {
+            window
+                .update(cx, |view, _, _| {
+                    locked(&view.store)
+                        .unwrap()
+                        .composer_draft(view.summary.id)
+                        .unwrap()
+                })
+                .unwrap()
+        };
+        let type_text = |cx: &mut TestAppContext, text: &str| {
+            window
+                .update(cx, |view, _, cx| {
+                    view.composer
+                        .input()
+                        .update(cx, |input, cx| input.set_text(text.into(), cx))
+                })
+                .unwrap();
+            cx.run_until_parked();
+        };
+        type_text(cx, "half a thought");
+        assert_eq!(saved(cx), None, "it waits for a pause in typing");
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.run_until_parked();
+        assert_eq!(saved(cx).unwrap().text, "half a thought");
+
+        let (store, summary) = window
+            .update(cx, |view, _, _| (view.store.clone(), view.summary.clone()))
+            .unwrap();
+        let reopened = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|cx| Conversation::new(summary, store, cx))
+            })
+            .unwrap()
+        });
+        reopened
             .update(cx, |view, _, cx| {
-                view.composer.input().update(cx, |i, cx| {
-                    i.set_text(" /DRAFT Explore this later".into(), cx)
-                });
-                view.composer
-                    .attachments_mut()
-                    .paths
-                    .push("/tmp/note.txt".into());
-                view.send(cx);
-                assert!(!view.turn.busy());
-                assert!(view.summary.has_messages);
-                assert!(
-                    view.transcript.read(cx).source_rows().is_empty(),
-                    "saved drafts must never enter provider history"
-                );
-                assert_eq!(
-                    view.follow_ups.state.draft.as_ref().unwrap().text,
-                    "Explore this later"
-                );
-                assert!(view.composer.input().read(cx).text().is_empty());
+                let draft = locked(&view.store)
+                    .unwrap()
+                    .composer_draft(view.summary.id)
+                    .unwrap()
+                    .unwrap();
+                view.restore_composer_draft(draft, cx);
             })
             .unwrap();
         cx.run_until_parked();
+        reopened
+            .update(cx, |view, _, cx| {
+                assert_eq!(
+                    view.composer.input().read(cx).text().as_ref(),
+                    "half a thought"
+                );
+                assert!(view.composer_has_draft());
+            })
+            .unwrap();
+
+        type_text(cx, "more");
+        window
+            .update(cx, |view, _, cx| view.flush_composer_draft(cx))
+            .unwrap();
+        assert_eq!(saved(cx).unwrap().text, "more", "leaving saves at once");
+        type_text(cx, "");
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.run_until_parked();
+        assert_eq!(saved(cx), None, "an emptied composer clears the draft");
+    }
+
+    #[gpui::test]
+    fn a_saved_draft_opens_in_the_composer_instead_of_the_thread(cx: &mut TestAppContext) {
+        let window = conversation(cx);
         window
             .update(cx, |view, _, cx| {
-                let saved = locked(&view.store)
-                    .unwrap()
-                    .follow_ups(view.summary.id)
-                    .unwrap();
+                view.follow_ups.state.draft = Some(Message {
+                    id: "app-prompt".into(),
+                    text: "Review this project".into(),
+                    attachments: vec!["/tmp/note.txt".into()],
+                    ..Default::default()
+                });
+                view.adopt_saved_draft(cx);
                 assert_eq!(
-                    saved.draft.unwrap().attachments,
+                    view.composer.input().read(cx).text().as_ref(),
+                    "Review this project"
+                );
+                assert_eq!(
+                    view.composer.attachments().paths,
                     [std::path::PathBuf::from("/tmp/note.txt")]
                 );
-                view.composer
-                    .input()
-                    .update(cx, |i, cx| i.set_text("my next message".into(), cx));
-                view.draft_action(false, cx);
-                assert!(!view.summary.has_messages);
-                assert_eq!(view.composer.input().read(cx).text(), "my next message");
+                assert!(view.follow_ups.state.draft.is_none());
+                assert!(view.has_unsent_draft());
             })
             .unwrap();
         cx.run_until_parked();
         window
             .update(cx, |view, _, _| {
-                assert!(!locked(&view.store).unwrap().sessions().unwrap()[0].has_messages);
+                let store = locked(&view.store).unwrap();
+                assert!(store.follow_ups(view.summary.id).unwrap().draft.is_none());
+                assert_eq!(
+                    store.composer_draft(view.summary.id).unwrap().unwrap().text,
+                    "Review this project"
+                );
             })
             .unwrap();
     }
@@ -1946,10 +2446,11 @@ mod tests {
         let (controls, received) = std::sync::mpsc::channel();
         window
             .update(cx, |view, _, cx| {
-                view.composer
-                    .input()
-                    .update(cx, |i, cx| i.set_text("/draft send later".into(), cx));
-                view.send(cx);
+                view.follow_ups.state.draft = Some(Message {
+                    id: "saved".into(),
+                    text: "send later".into(),
+                    ..Default::default()
+                });
                 view.turn.set_busy(true);
                 view.follow_ups.ready = true;
                 view.turn.set_controls(controls);

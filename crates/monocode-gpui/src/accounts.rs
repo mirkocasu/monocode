@@ -294,14 +294,17 @@ impl Drop for UsageWatch {
     }
 }
 
-/// Keeps the shared limited-conversation clock active while a conversation is
-/// rate-limited.
+/// Keeps the shared limited-conversation scheduler informed of a
+/// conversation's active usage limit while it is alive.
 pub(crate) struct LimitedWatch {
-    count: Arc<AtomicUsize>,
+    id: u64,
+    limits: Arc<std::sync::Mutex<HashMap<u64, usage::Limit>>>,
 }
 impl Drop for LimitedWatch {
     fn drop(&mut self) {
-        self.count.fetch_sub(1, Ordering::Relaxed);
+        if let Ok(mut limits) = self.limits.lock() {
+            limits.remove(&self.id);
+        }
     }
 }
 
@@ -323,7 +326,8 @@ pub(crate) struct AccountData {
     watched_stamps: HashMap<Key, TimeStamp>,
     visible_job: crate::schedule::JobId,
     visible_job_active: bool,
-    limited_count: Arc<AtomicUsize>,
+    limited_limits: Arc<std::sync::Mutex<HashMap<u64, usage::Limit>>>,
+    next_limited_watch: u64,
     limited_job: Option<crate::schedule::JobId>,
     pub(super) reset_actions: HashMap<Key, resets::ResetAction>,
     pub(super) identities: HashMap<(Kind, String), accounts::Identity>,
@@ -343,6 +347,8 @@ pub(crate) struct AccountData {
     pub(crate) provider_loads: usize,
     #[cfg(test)]
     visible_ticks: usize,
+    #[cfg(test)]
+    pub(crate) limited_ticks: usize,
 }
 impl EventEmitter<AccountEvent> for AccountData {}
 impl EventEmitter<UsageTick> for AccountData {}
@@ -390,19 +396,7 @@ impl AccountData {
                 next
             },
         );
-        let limited_count = Arc::new(AtomicUsize::new(0));
-        let limited_job = Some(crate::schedule::every(
-            cx,
-            USAGE_CLOCK_INTERVAL,
-            crate::schedule::Rule::Always,
-            |this: &mut Self, _, cx| {
-                if this.limited_count.load(Ordering::Relaxed) == 0 {
-                    return crate::schedule::Next::Idle;
-                }
-                cx.emit(UsageTick);
-                crate::schedule::Next::Every
-            },
-        ));
+        let limited_limits = Arc::new(std::sync::Mutex::new(HashMap::new()));
         let mut this = Self {
             book,
             lists: HashMap::new(),
@@ -412,8 +406,9 @@ impl AccountData {
             watched_stamps: HashMap::new(),
             visible_job,
             visible_job_active: true,
-            limited_count,
-            limited_job,
+            limited_limits,
+            next_limited_watch: 0,
+            limited_job: None,
             reset_actions: HashMap::new(),
             identities: HashMap::new(),
             identity_loading: HashSet::new(),
@@ -432,6 +427,8 @@ impl AccountData {
             provider_loads: 0,
             #[cfg(test)]
             visible_ticks: 0,
+            #[cfg(test)]
+            limited_ticks: 0,
         };
         this.rebuild_lists();
         this
@@ -566,12 +563,23 @@ impl AccountData {
         self.watched_stamps = self.collect_watched_stamps(now_ms);
     }
 
+    fn has_armed_countdown(&self) -> bool {
+        let limits = self
+            .limited_limits
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        limits
+            .values()
+            .any(|limit| limit.resume_at_reset && limit.resets_at.is_some())
+    }
+
     fn needs_visible_tick(&self) -> bool {
         self.watches
             .values()
             .any(|count| count.load(Ordering::Relaxed) > 0)
             || !self.usage.is_empty()
             || !self.reset_actions.is_empty()
+            || self.has_armed_countdown()
     }
 
     pub(super) fn wake_visible_job(&mut self, cx: &mut App) {
@@ -603,11 +611,62 @@ impl AccountData {
             self.watched_stamps = stamps;
             cx.notify();
         }
+        if self.has_armed_countdown() {
+            cx.emit(UsageTick);
+        }
         if self.needs_visible_tick() {
             crate::schedule::Next::Every
         } else {
             crate::schedule::Next::Idle
         }
+    }
+
+    fn tick_limited(&mut self, cx: &mut Context<Self>) -> crate::schedule::Next {
+        #[cfg(test)]
+        {
+            self.limited_ticks += 1;
+        }
+        let now_ms = monocode_core::time::now_ms() as i64;
+        let (wait, needs_lookup) = {
+            let limits = self
+                .limited_limits
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let wait = crate::usage_limit::next_continuation_wait(
+                limits.values(),
+                now_ms,
+                USAGE_CLOCK_INTERVAL,
+            );
+            let needs_lookup = limits
+                .values()
+                .any(|limit| limit.resume_at_reset && limit.resets_at.is_none());
+            (wait, needs_lookup)
+        };
+        let Some(wait) = wait else {
+            return crate::schedule::Next::Idle;
+        };
+        if wait.is_zero() || needs_lookup {
+            cx.emit(UsageTick);
+            let now_ms = monocode_core::time::now_ms() as i64;
+            let next_wait = {
+                let limits = self
+                    .limited_limits
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                crate::usage_limit::next_continuation_wait(
+                    limits.values(),
+                    now_ms,
+                    USAGE_CLOCK_INTERVAL,
+                )
+            };
+            return match next_wait {
+                None => crate::schedule::Next::Idle,
+                // Back off if a due conversation is still busy or restoring history.
+                Some(w) if w.is_zero() => crate::schedule::Next::After(USAGE_CLOCK_INTERVAL),
+                Some(w) => crate::schedule::Next::After(w),
+            };
+        }
+        crate::schedule::Next::After(wait)
     }
 
     pub(crate) fn watch_key(&mut self, key: Key, cx: &mut App) -> UsageWatch {
@@ -618,19 +677,62 @@ impl AccountData {
             .clone();
         count.fetch_add(1, Ordering::Relaxed);
         self.refresh_watched_stamps();
-        self.wake_visible_job(cx);
+        self.visible_job_active = true;
+        crate::schedule::wake(self.visible_job, cx);
         UsageWatch { count }
     }
 
-    pub(crate) fn watch_limited(&self, cx: &mut App) -> LimitedWatch {
-        let prev = self.limited_count.fetch_add(1, Ordering::Relaxed);
-        if prev == 0
-            && let Some(job) = self.limited_job
-        {
-            crate::schedule::wake(job, cx);
+    pub(crate) fn sync_limited_watch(
+        &mut self,
+        watch: &mut Option<LimitedWatch>,
+        limit: Option<&usage::Limit>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(limit) = limit else {
+            if watch.take().is_some()
+                && let Some(job) = self.limited_job
+            {
+                crate::schedule::wake(job, cx);
+            }
+            return;
+        };
+        let id = match watch {
+            Some(existing) => existing.id,
+            None => {
+                self.next_limited_watch = self.next_limited_watch.wrapping_add(1);
+                let id = self.next_limited_watch;
+                *watch = Some(LimitedWatch {
+                    id,
+                    limits: self.limited_limits.clone(),
+                });
+                id
+            }
+        };
+        let changed = {
+            let mut limits = self
+                .limited_limits
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            limits.insert(id, limit.clone()).as_ref() != Some(limit)
+        };
+        if !changed {
+            return;
         }
-        LimitedWatch {
-            count: self.limited_count.clone(),
+        if limit.resume_at_reset {
+            let job = *self.limited_job.get_or_insert_with(|| {
+                crate::schedule::every(
+                    cx,
+                    USAGE_CLOCK_INTERVAL,
+                    crate::schedule::Rule::Always,
+                    |this: &mut Self, _, cx| this.tick_limited(cx),
+                )
+            });
+            crate::schedule::wake(job, cx);
+            if limit.resets_at.is_some() {
+                self.wake_visible_job(cx);
+            }
+        } else if let Some(job) = self.limited_job {
+            crate::schedule::wake(job, cx);
         }
     }
 

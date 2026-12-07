@@ -63,6 +63,7 @@ impl Conversation {
             && (update.turn_ready
                 || update.delivered.is_some()
                 || !update.follow_up_delivered.is_empty()
+                || !update.follow_up_refused.is_empty()
                 || !update.follow_up_errors.is_empty());
         this.transcript.update(cx, |v, cx| {
             v.patch(update.start, update.rows, cx);
@@ -152,6 +153,9 @@ impl Conversation {
                 this.follow_up_delivered(&id, cx);
             }
         }
+        for id in update.follow_up_refused {
+            this.follow_up_refused(&id, cx);
+        }
         for (id, error) in update.follow_up_errors {
             if this.mono.is_active() {
                 this.mono_message_failed(id, error);
@@ -177,10 +181,22 @@ impl Conversation {
             this.set_background(tasks, cx);
         }
         if !stopping {
-            this.turn.extend_approvals(update.approvals);
+            this.sync_approvals(update.approvals, update.approvals_resolved);
+        } else {
+            this.sync_approvals(Vec::new(), update.approvals_resolved);
         }
-        for id in update.approvals_resolved {
-            this.turn.retain_approvals(|approval| approval.id != id);
+        let mut approval_save_failed = false;
+        for (id, error) in update.approvals_save_failed {
+            if this.approval_ui.saving.remove(&id)
+                && this
+                    .turn
+                    .approvals()
+                    .iter()
+                    .any(|approval| approval.id == id)
+            {
+                this.approval_ui.errors.insert(id, error);
+                approval_save_failed = true;
+            }
         }
         for id in update.questions_resolved {
             this.dismiss_questions(|card, cx| card.read(cx).id() == id, cx);
@@ -202,6 +218,7 @@ impl Conversation {
                 if this.turn.controls().is_none_or(|controls| {
                     controls
                         .send(Control {
+                            approval_instance: None,
                             id: reply.id.clone(),
                             decision,
                         })
@@ -224,6 +241,7 @@ impl Conversation {
                 |this, _, request: &crate::questions::KeptOpen, cx| {
                     if let Some(controls) = this.turn.controls() {
                         let _ = controls.send(Control {
+                            approval_instance: None,
                             id: request.id.clone(),
                             decision: Decision::KeepOpen,
                         });
@@ -235,7 +253,10 @@ impl Conversation {
             this.turn.push_question(card, vec![events, keep_open]);
             this.turn.set_status(WAITING_FOR_ANSWER);
         }
-        if !finished && let Some(waiting) = this.waiting_status() {
+        if !finished
+            && !approval_save_failed
+            && let Some(waiting) = this.waiting_status()
+        {
             this.turn.set_status(waiting);
         }
         if finished {
@@ -244,6 +265,8 @@ impl Conversation {
             }
             this.summary.updated_at = monocode_core::time::now_ms();
             this.turn.finish_turn();
+            this.approval_ui.clear();
+            this.mobile_approval_tokens.clear();
             this.turn.set_reply_kept_unsaved(update.kept_unsaved);
             this.clear_background();
             if this.is_remote() {
@@ -274,13 +297,11 @@ impl Conversation {
             {
                 this.save_follow_ups(cx);
             }
-            if let Some(id) = this.follow_ups.sending_id().map(str::to_owned) {
-                this.fail_follow_up(
-                    &id,
-                    "The turn ended before this message was accepted".into(),
-                    cx,
-                );
-            }
+            this.finish_pending_follow_up(
+                Kind::from_id(&run.source_provider),
+                update.steers_settled && !stopping,
+                cx,
+            );
             if update.end != Some(End::Ready) && this.follow_ups.pause_if_non_empty() {
                 this.save_follow_ups(cx);
             }
@@ -339,6 +360,7 @@ fn carries_only_transcript(update: &Update) -> bool {
         provider_turn_id: _,
         turn_ready,
         follow_up_delivered,
+        follow_up_refused,
         follow_up_errors,
         delivered,
         start: _,
@@ -354,11 +376,13 @@ fn carries_only_transcript(update: &Update) -> bool {
         background,
         approvals,
         approvals_resolved,
+        approvals_save_failed,
         questions,
         questions_resolved,
         handoff,
         status: _,
         kept_unsaved,
+        steers_settled,
         end,
         truncate: _,
     } = update;
@@ -366,6 +390,7 @@ fn carries_only_transcript(update: &Update) -> bool {
         && commands.is_none()
         && !turn_ready
         && follow_up_delivered.is_empty()
+        && follow_up_refused.is_empty()
         && follow_up_errors.is_empty()
         && delivered.is_none()
         && provider_id.is_none()
@@ -378,9 +403,11 @@ fn carries_only_transcript(update: &Update) -> bool {
         && background.is_none()
         && approvals.is_empty()
         && approvals_resolved.is_empty()
+        && approvals_save_failed.is_empty()
         && questions.is_empty()
         && questions_resolved.is_empty()
         && handoff.is_none()
         && !kept_unsaved
+        && !steers_settled
         && end.is_none()
 }

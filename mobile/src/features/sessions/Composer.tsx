@@ -1,8 +1,9 @@
 import { ChoiceMenu } from "@/ui/ChoiceMenu";
-import { Button, Host, HStack, Menu, Spacer } from "@expo/ui/swift-ui";
+import { GlassMenuButton } from "@/ui/GlassMenuButton";
+import { Button } from "@expo/ui/swift-ui";
+import { isLiquidGlassAvailable } from "expo-glass-effect";
 import { useNavigation } from "expo-router";
-import { accessibilityLabel, contentShape, frame, shapes } from "@expo/ui/swift-ui/modifiers";
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Alert, Platform, Image, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
 import Animated, {
   Easing,
@@ -11,13 +12,19 @@ import Animated, {
   interpolate,
   useAnimatedStyle,
   useSharedValue,
+  withSpring,
   withTiming,
 } from "react-native-reanimated";
 
 import { PulsingDot, useOffline } from "@/features/connection/ConnectionNotice";
+import {
+  useMentionSearch,
+  type MentionFile,
+} from "@/features/connection/useMentionSearch";
 import type { Harness } from "@/features/workspace/types";
 import { FileTypeIcon } from "@/features/files/FileTypeIcon";
-import { Icon, type IconName } from "@/ui/Icon";
+import { GlassBacking } from "@/ui/GlassBacking";
+import { Icon } from "@/ui/Icon";
 import { LiquidView } from "@/ui/LiquidView";
 import { themedStyles, useColors, useScheme } from "@/ui/theme";
 
@@ -29,11 +36,28 @@ import {
   pickPhotos,
   type Attachment,
 } from "./attachments";
+import { ComposerAction } from "./ComposerAction";
+import {
+  ComposerMentionText,
+  ComposerTextRuns,
+  COMPOSER_TEXT_METRICS,
+} from "./ComposerMentionText";
+import { ComposerPills } from "./ComposerPills";
+import {
+  TAG_ICON_SLOT,
+  composerMentionParts,
+  updateComposerMentions,
+  prepareComposerMentions,
+  type ComposerMention,
+} from "./composerMentions";
 import { DictationBar } from "./DictationBar";
+import { cachedText } from "./composerDraft";
 import { canDictate, insertDictation } from "./dictation";
+import { FileMentionPicker } from "./FileMentionPicker";
+import { mentionTokenAt, replaceMentionToken } from "./mentionToken";
 import { TypingPostureFocus } from "./TypingPostureFocus";
-import { ProviderLogo } from "./ProviderLogo";
 import { COMPOSER_INPUT_ID } from "./SessionScreen";
+import { useComposerDraft } from "./useComposerDraft";
 
 export const COMPOSER_PLACEHOLDER = "Plan, ask, build…";
 /** Mid-turn the desktop steers with the message or queues it, as its setting says. */
@@ -64,6 +88,11 @@ const MARGIN_COLLAPSED = 20;
 const MARGIN_EXPANDED = 12;
 const MORPH = { duration: 280, easing: Easing.out(Easing.cubic) };
 const DICTATION_FADE = { duration: 180, easing: Easing.out(Easing.cubic) };
+/** The mic drawing out into the recording's capsule, and the add button's turn to a cross. */
+const DICTATION_STRETCH = { duration: 380, dampingRatio: 0.8 };
+/** The capsule leads; what's in it follows, and leaves before it closes. */
+const DICTATION_CONTENT_DELAY = 90;
+const DICTATION_CONTENT_OUT = 70;
 
 /**
  * The prompt field. At rest it's a single glass pill: add, the field and the
@@ -75,9 +104,14 @@ const DICTATION_FADE = { duration: 180, easing: Easing.out(Easing.cubic) };
  * While the desktop can't be reached, or the session's latest error stands,
  * the field gives way to a line saying so and nothing can be sent; a draft
  * waits under it.
+ * With `conversationId`, the text is the thread's: it follows the desktop
+ * composer's text for the same thread, and typing here changes it there.
  */
 export function Composer({
+  conversationId,
   context,
+  projectId,
+  worktreePath,
   branch,
   model,
   effort,
@@ -89,20 +123,33 @@ export function Composer({
   workspace,
   notice,
   active = true,
+  autoFocus = false,
   compact = false,
   reply,
   onClearReply,
 }: {
+  /** The thread whose composer text this shares with the desktop. */
+  conversationId?: string;
   /** Only the visible route may focus its composer in response to folding. */
   active?: boolean;
+  /** Focus once when the owning route has finished opening. */
+  autoFocus?: boolean;
   /** Where this runs: the project, or the mono. */
   context: string;
+  /** Scope on the paired desktop, shared with Files and Changes. */
+  projectId?: string;
+  worktreePath?: string;
   branch: string;
   model: string;
   /** The model's effort, shown dimmer after its name as on desktop. */
   effort?: string;
   harness?: Harness;
-  onSend: (text: string, attachments: Attachment[]) => void | Promise<void>;
+  onSend: (
+    text: string,
+    attachments: Attachment[],
+    /** The desktop composer revision the text was based on, which it clears. */
+    draftRev?: number,
+  ) => void | Promise<void>;
   busy?: boolean;
   onStop?: () => Promise<void>;
   /** Opens the model sheet. */
@@ -124,18 +171,110 @@ export function Composer({
   const scheme = useScheme();
   const colors = useColors();
   const styles = useStyles();
+  const glass = isLiquidGlassAvailable();
   const offline = useOffline();
   // Losing the desktop holds back only what needs it, Send and Stop; the
   // person can keep writing. An error waits until it's back.
   const blocked = !offline && !!notice;
   const input = useRef<TextInput>(null);
-  const [text, setText] = useState("");
+  const didAutoFocus = useRef(false);
+  useEffect(() => {
+    if (!autoFocus || !active || blocked || didAutoFocus.current) return;
+    didAutoFocus.current = true;
+    input.current?.focus();
+  }, [autoFocus, active, blocked]);
+  const [text, setText] = useState(() => cachedText(conversationId));
+  const [taggedFiles, setTaggedFiles] = useState<ComposerMention[]>([]);
+  // The desktop's text for this thread, while the person isn't typing here.
+  const showDesktopText = useCallback((next: string) => {
+    setTaggedFiles([]);
+    setText(next);
+  }, []);
+  const shared = useComposerDraft(conversationId, showDesktopText);
+  const mentionParts = useMemo(
+    () => composerMentionParts(text, taggedFiles),
+    [text, taggedFiles],
+  );
+  const hasMentions = mentionParts.some((part) => part.file);
   const [sending, setSending] = useState(false);
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const [inputHeight, setInputHeight] = useState(INPUT_MIN);
   const [dictating, setDictating] = useState(false);
   // Where dictated words go: the cursor, or the selection they replace.
   const selection = useRef({ start: 0, end: 0 });
+  const [cursor, setCursor] = useState(0);
+  const [rangeSelected, setRangeSelected] = useState(false);
+  const [inputSelection, setInputSelection] = useState<{
+    start: number;
+    end: number;
+  }>();
+  const [mentionFocused, setMentionFocused] = useState(false);
+  const [dismissedMention, setDismissedMention] = useState<string | null>(null);
+  const [activeChoice, setActiveChoice] = useState({ key: "", index: 0 });
+  const editingTag = taggedFiles.find(
+    (file) =>
+      file.start <= cursor &&
+      cursor <= file.end &&
+      text.slice(file.start + 1, file.end) === file.label,
+  );
+  const token = rangeSelected
+    ? null
+    : editingTag
+      ? {
+          start: editingTag.start,
+          end: editingTag.end,
+          query: text.slice(editingTag.start + 1, cursor),
+        }
+      : mentionTokenAt(text, cursor);
+  const mentionKey = JSON.stringify([projectId, worktreePath, token, cursor]);
+  const showMentions =
+    !!projectId &&
+    !!token &&
+    mentionFocused &&
+    !blocked &&
+    !offline &&
+    !dictating &&
+    dismissedMention !== mentionKey;
+  const mentionSearch = useMentionSearch(
+    projectId,
+    showMentions ? token!.query : null,
+    worktreePath,
+  );
+  const activeMention =
+    activeChoice.key === mentionKey ? activeChoice.index : 0;
+  const pickMention = (file: MentionFile) => {
+    if (!showMentions || !token || !mentionSearch.results.includes(file))
+      return;
+    const label = file.name;
+    const replaced = replaceMentionToken(text, token, label);
+    const next =
+      replaced.slice(0, token.start) +
+      TAG_ICON_SLOT +
+      replaced.slice(token.start + 1);
+    const nextTagged = [
+      ...updateComposerMentions(text, next, taggedFiles, {
+        start: token.start,
+        end: token.end,
+      }),
+      {
+        ...file,
+        label,
+        canonicalLabel: file.label,
+        start: token.start,
+        end: token.start + 1 + label.length,
+      },
+    ];
+    setTaggedFiles(nextTagged);
+    let position = token.start + 1 + label.length;
+    if (next[position] === " ") position += 1;
+    selection.current = { start: position, end: position };
+    setInputSelection(selection.current);
+    setCursor(position);
+    setRangeSelected(false);
+    setText(next);
+    shared.typed(prepareComposerMentions(next, nextTagged));
+    input.current?.focus();
+  };
   const canSend = (text.trim().length > 0 || attachments.length > 0) && !sending;
   // A draft, in words or files, keeps the card open.
   const hasText = text.length > 0 || attachments.length > 0;
@@ -212,7 +351,7 @@ export function Composer({
       bottom: interpolate(p, [0, 1], [EDGE, BOTTOM_ROW]),
     };
   });
-  // Dictation takes over the bottom row: its buttons, and the pill's field.
+  // Dictation takes over the bottom row: the model, and the pill's field.
   const dictation = useSharedValue(0);
   // Android still hit-tests transparent views. These absolute rows overlap the
   // collapsed input, so only their children may receive touches once the card
@@ -227,18 +366,16 @@ export function Composer({
         : "none" as const,
     } : {}),
   }));
+  const stretch = useSharedValue(0);
   useEffect(() => {
     dictation.set(withTiming(dictating ? 1 : 0, DICTATION_FADE));
-  }, [dictating, dictation]);
-  const undictated = useAnimatedStyle(() => ({
-    opacity: 1 - dictation.get(),
-    ...(Platform.OS === "android" ? {
-      pointerEvents: dictation.get() === 0 && !blocked ? "auto" as const : "none" as const,
-    } : {}),
-  }));
+    stretch.set(withSpring(dictating ? 1 : 0, DICTATION_STRETCH));
+  }, [dictating, dictation, stretch]);
   const fieldShown = useAnimatedStyle(() => ({
     opacity: 1 - dictation.get() * (1 - progress.get()),
   }));
+
+  const inputScroll = useSharedValue({ x: 0, y: 0 });
 
   const dictate = () => {
     if (!canDictate()) {
@@ -252,11 +389,13 @@ export function Composer({
   const endDictation = (words: string | null) => {
     setDictating(false);
     if (!words) return;
-    setText((current) => {
-      const next = insertDictation(current, words, selection.current);
-      selection.current = { start: next.cursor, end: next.cursor };
-      return next.text;
-    });
+    const next = insertDictation(text, words, selection.current);
+    const nextTagged = updateComposerMentions(text, next.text, taggedFiles);
+    setTaggedFiles(nextTagged);
+    selection.current = { start: next.cursor, end: next.cursor };
+    setCursor(next.cursor);
+    setText(next.text);
+    shared.typed(prepareComposerMentions(next.text, nextTagged));
   };
 
   const attach = async (pick: (room: number) => Promise<Attachment[]>) => {
@@ -283,10 +422,20 @@ export function Composer({
   const send = async () => {
     // The draft stays put until the desktop can take it.
     if (!canSend || blocked || offline) return;
-    const message = text.trim();
+    const draft = text;
+    const message = prepareComposerMentions(text, taggedFiles).trim();
+    const tags = taggedFiles;
     const files = attachments;
     setSending(true);
+    const draftRev = shared.sent();
+    setTaggedFiles([]);
+    inputScroll.set({ x: 0, y: 0 });
     setText("");
+    selection.current = { start: 0, end: 0 };
+    setCursor(0);
+    setInputSelection(undefined);
+    setRangeSelected(false);
+    setMentionFocused(false);
     setAttachments([]);
     morph(false);
     if (!compact) {
@@ -294,9 +443,14 @@ export function Composer({
       input.current?.blur();
     }
     try {
-      await onSend(message, files);
+      await onSend(message, files, draftRev);
     } catch (reason) {
-      setText((current) => current || message);
+      setTaggedFiles((current) => [...tags, ...current]);
+      setText((current) => {
+        const restored = current || draft;
+        shared.typed(current ? current : prepareComposerMentions(draft, tags));
+        return restored;
+      });
       setAttachments((current) => (current.length ? current : files));
       Alert.alert("Message not sent", reason instanceof Error ? reason.message : String(reason));
     } finally {
@@ -305,14 +459,36 @@ export function Composer({
   };
 
   return (
-    <Animated.View style={containerStyle}>
-      <TypingPostureFocus
-        enabled={active && !blocked && !dictating && !sending}
-        onEnterTypingPosture={() => input.current?.focus()}
-      />
-      <LiquidView fill row={false} borderRadius={RADIUS} style={StyleSheet.absoluteFill}>
-        <View />
-      </LiquidView>
+    <View pointerEvents="box-none">
+      {showMentions ? (
+        <FileMentionPicker
+          files={mentionSearch.results}
+          composerHeight={expandedHeight}
+          active={activeMention}
+          searching={mentionSearch.searching}
+          error={mentionSearch.error}
+          onPick={pickMention}
+          onDismiss={() => setDismissedMention(mentionKey)}
+        />
+      ) : null}
+      <Animated.View style={containerStyle}>
+        <TypingPostureFocus
+          enabled={active && !blocked && !dictating && !sending}
+          onEnterTypingPosture={() => input.current?.focus()}
+        />
+        <LiquidView
+          fill
+          row={false}
+          borderRadius={RADIUS}
+          tintColor={
+            Platform.OS === "android" && scheme === "light"
+              ? "rgba(255,255,255,0.88)"
+              : undefined
+          }
+          style={StyleSheet.absoluteFill}
+        >
+          <View />
+        </LiquidView>
 
       {topRow === TOP_ROW ? (
         <Animated.View style={[styles.contextRow, expandedOnly]}>
@@ -327,7 +503,10 @@ export function Composer({
       ) : null}
 
       {reply ? (
-        <Animated.View style={[styles.reply, { top: topRow - 2 }, expandedOnly]}>
+        <Animated.View
+          style={[styles.reply, !glass && styles.replyOutline, { top: topRow - 2 }, expandedOnly]}
+        >
+          {glass ? <GlassBacking /> : null}
           <Text style={styles.replyText} numberOfLines={1}>
             {reply.replace(/\s+/g, " ").trim()}
           </Text>
@@ -364,21 +543,104 @@ export function Composer({
       ) : null}
 
       <Animated.View style={[styles.inputSlot, inputStyle, fieldShown]}>
+        {hasMentions && !blocked ? (
+          <ComposerMentionText
+            text={text}
+            parts={mentionParts}
+            scroll={inputScroll}
+            iconsOnly={Platform.OS === "android"}
+          />
+        ) : null}
         <TextInput
           ref={input}
           nativeID={COMPOSER_INPUT_ID}
-          value={text}
+          value={Platform.OS === "android" ? undefined : text}
           editable={!dictating && !blocked}
-          onChangeText={setText}
+          selection={inputSelection}
+          onChangeText={(value) => {
+            // Native key events cannot cancel a text edit. Accept a hardware
+            // Tab from the text change itself so it cannot leave a stray tab.
+            const range = selection.current;
+            if (
+              showMentions &&
+              mentionSearch.results[activeMention] &&
+              value ===
+                `${text.slice(0, range.start)}\t${text.slice(range.end)}`
+            ) {
+              pickMention(mentionSearch.results[activeMention]);
+              return;
+            }
+            // Native selection follows text; predict it for this render.
+            const position = Math.max(
+              0,
+              Math.min(
+                value.length,
+                selection.current.end + value.length - text.length,
+              ),
+            );
+            selection.current = { start: position, end: position };
+            setCursor(position);
+            setRangeSelected(false);
+            setInputSelection(undefined);
+            const nextTagged = updateComposerMentions(text, value, taggedFiles, range);
+            setTaggedFiles(nextTagged);
+            setText(value);
+            shared.typed(prepareComposerMentions(value, nextTagged));
+            setMentionFocused(true);
+          }}
           onSelectionChange={(event) => {
             selection.current = event.nativeEvent.selection;
+            setCursor(selection.current.end);
+            setRangeSelected(
+              selection.current.start !== selection.current.end,
+            );
+            setInputSelection(undefined);
+            if (
+              focused.get() &&
+              (mentionTokenAt(text, selection.current.end) ||
+                taggedFiles.some(
+                  (file) =>
+                    file.start <= selection.current.end &&
+                    selection.current.end <= file.end,
+                ))
+            )
+              setMentionFocused(true);
+          }}
+          onKeyPress={(event) => {
+            if (!showMentions) return;
+            const key = event.nativeEvent.key;
+            if (key === "Escape") {
+              event.preventDefault();
+              setDismissedMention(mentionKey);
+            } else if (key === "ArrowDown" || key === "ArrowUp") {
+              event.preventDefault();
+              const count = mentionSearch.results.length;
+              if (count)
+                setActiveChoice({
+                  key: mentionKey,
+                  index:
+                    (activeMention + (key === "ArrowDown" ? 1 : count - 1)) %
+                    count,
+                });
+            } else if (
+              Platform.OS === "web" &&
+              key === "Tab" &&
+              mentionSearch.results[activeMention]
+            ) {
+              event.preventDefault();
+              pickMention(mentionSearch.results[activeMention]);
+            }
           }}
           onFocus={() => {
+            // Keep the UI-thread-only focus animation for an empty field.
+            if (token) setMentionFocused(true);
             focused.set(true);
             if (!compact) morph(true);
           }}
           onBlur={() => {
+            setMentionFocused(false);
             focused.set(false);
+            shared.flush();
             if (!opens) morph(false);
           }}
           onContentSizeChange={(event) =>
@@ -389,14 +651,30 @@ export function Composer({
               ),
             )
           }
+          onScroll={(event) =>
+            inputScroll.set(event.nativeEvent.contentOffset)
+          }
+          textBreakStrategy="simple"
+          lineBreakStrategyIOS="none"
+          underlineColorAndroid="transparent"
           placeholder={offline ? OFFLINE_PLACEHOLDER : busy ? BUSY_PLACEHOLDER : COMPOSER_PLACEHOLDER}
           placeholderTextColor={colors.muted}
           multiline
           keyboardAppearance={scheme}
           cursorColor={colors.accent}
           selectionColor={colors.accent}
-          style={[styles.input, blocked && styles.hidden]}
-        />
+          style={[
+            styles.input,
+            Platform.OS !== "android" &&
+              hasMentions &&
+              styles.transparentInput,
+            blocked && styles.hidden,
+          ]}
+        >
+          {Platform.OS === "android" ? (
+            <ComposerTextRuns parts={mentionParts} />
+          ) : null}
+        </TextInput>
         {blocked && notice ? (
           <Animated.View
             key="error"
@@ -420,14 +698,32 @@ export function Composer({
         ) : null}
       </Animated.View>
 
+      {compact ? null : (
+        <ComposerPills
+          progress={progress}
+          dictation={dictation}
+          written={expandedOnly}
+          size={BUTTON}
+          edge={EDGE}
+          model={model}
+          effort={effort}
+          harness={harness}
+          onModelPress={onModelPress}
+        />
+      )}
+
       {/* Bottom row, shared by both layouts: the buttons stay put as the card grows. */}
       <Animated.View
+        // Under a recording this is the cancel area's cross, which speaks for itself.
+        accessibilityElementsHidden={dictating}
+        importantForAccessibility={dictating ? "no-hide-descendants" : "auto"}
         pointerEvents={blocked ? "none" : "auto"}
-        style={[styles.button, styles.leading, undictated, blocked && styles.disabled]}
+        style={[styles.button, styles.leading, blocked && styles.disabled]}
       >
         <AddMenu
           onPhotos={() => void attach(pickPhotos)}
           onFiles={() => void attach(pickFiles)}
+          turned={dictating}
         />
       </Animated.View>
 
@@ -443,74 +739,74 @@ export function Composer({
         </Text>
       ) : null}
 
-      {compact ? null : (
-      <Animated.View
-        style={[styles.modelChip, expandedOnly]}
-      >
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={`Model: ${model || "Desktop default"}${effort ? `, ${effort} effort` : ""}`}
-          accessibilityHint="Choose the model, account, effort and permissions"
-          onPress={onModelPress}
-          style={({ pressed }) => [styles.modelPill, pressed && styles.pressed]}
+      <View pointerEvents="box-none" style={styles.actionLane}>
+        <ComposerAction
+          // A draft mid-turn sends; without one the button stops the turn.
+          primary={
+            dictating
+              ? null
+              : canSend
+                ? {
+                    kind: "send",
+                    label: "Send",
+                    hint: offline ? "Available once your desktop reconnects" : undefined,
+                    disabled: offline,
+                    onPress: () => void send(),
+                  }
+                : busy && onStop
+                  ? {
+                      kind: "stop",
+                      label: "Stop",
+                      disabled: offline,
+                      onPress: () => {
+                        void onStop().catch((reason) => Alert.alert("Could not stop", String(reason)));
+                      },
+                    }
+                  : null
+          }
+          dictating={dictating}
+          stretch={stretch}
+          blocked={blocked}
+          size={BUTTON}
+          onDictate={dictate}
         >
-          {harness ? <ProviderLogo harness={harness} size={16} color={colors.content} /> : null}
-          <Text style={styles.model} numberOfLines={1}>
-            {model || "Desktop default"}
-            {effort ? <Text style={styles.effort}> {effort}</Text> : null}
-          </Text>
-          <Icon name="chevronDown" size={14} color={colors.muted} />
-        </Pressable>
-      </Animated.View>
-      )}
-
-      <Animated.View
-        pointerEvents={blocked ? "none" : "auto"}
-        style={[styles.button, styles.trailing, undictated, blocked && styles.disabled]}
-      >
-        {/* A draft mid-turn sends; without one the button stops the turn. */}
-        {canSend ? (
-          <RoundButton
-            icon="send"
-            label="Send"
-            hint={offline ? "Available once your desktop reconnects" : undefined}
-            onPress={() => void send()}
-            primary
-            disabled={offline}
-          />
-        ) : busy && onStop ? (
-          <RoundButton label="Stop" onPress={() => { void onStop().catch(reason => Alert.alert("Could not stop", String(reason))); }} primary disabled={offline}>
-            <View style={styles.stop} />
-          </RoundButton>
-        ) : (
-          <RoundButton icon="mic" label="Dictate" onPress={dictate} />
-        )}
-        {offline && canSend ? (
-          <View pointerEvents="none" style={styles.sendStatus}>
-            <PulsingDot />
-          </View>
-        ) : null}
-      </Animated.View>
+          {/* The placeholder says why until there's a draft over it. */}
+          {offline && canSend ? (
+            <View pointerEvents="none" style={styles.sendStatus}>
+              <PulsingDot />
+            </View>
+          ) : null}
+        </ComposerAction>
+      </View>
 
       {dictating ? (
         <Animated.View
-          entering={FadeIn.duration(DICTATION_FADE.duration)}
-          exiting={FadeOut.duration(DICTATION_FADE.duration)}
+          entering={FadeIn.delay(DICTATION_CONTENT_DELAY).duration(DICTATION_FADE.duration)}
+          exiting={FadeOut.duration(DICTATION_CONTENT_OUT)}
           style={styles.dictation}
         >
           <DictationBar onClose={endDictation} />
         </Animated.View>
       ) : null}
-    </Animated.View>
+      </Animated.View>
+    </View>
   );
 }
 
 /**
- * The add button: a native menu to attach photos or files. The menu lies
- * over the button, its label an invisible box of the button's size, as in
- * SessionFilterMenu.
+ * The add button: a native menu to attach photos or files. The menu grows
+ * out of the button (see GlassMenuButton).
  */
-function AddMenu({ onPhotos, onFiles }: { onPhotos: () => void; onFiles: () => void }) {
+function AddMenu({
+  onPhotos,
+  onFiles,
+  turned,
+}: {
+  onPhotos: () => void;
+  onFiles: () => void;
+  /** Dictating, which needs iOS 26: the plus turns into the recording's cross. */
+  turned: boolean;
+}) {
   const styles = useStyles();
   const colors = useColors();
   if (Platform.OS === "android") return (
@@ -518,33 +814,16 @@ function AddMenu({ onPhotos, onFiles }: { onPhotos: () => void; onFiles: () => v
       { label: "Photo Library", icon: "image", onPress: onPhotos },
       { label: "Files", icon: "folder", onPress: onFiles },
     ]}>
-      <View style={styles.round}><Icon name="add" size={18} color={colors.content} /></View>
+      <LiquidView borderRadius={BUTTON / 2} innerStyle={styles.addSurface}>
+        <Icon name="add" size={18} color={colors.content} />
+      </LiquidView>
     </ChoiceMenu>
   );
   return (
-    <View>
-      <View style={styles.round}>
-        <Icon name="add" size={18} color={colors.content} />
-      </View>
-      <Host style={StyleSheet.absoluteFill}>
-        <Menu
-          modifiers={[accessibilityLabel("Add photos or files")]}
-          label={
-            <HStack
-              modifiers={[
-                frame({ width: BUTTON, height: BUTTON }),
-                contentShape(shapes.circle()),
-              ]}
-            >
-              <Spacer />
-            </HStack>
-          }
-        >
-          <Button label="Photo Library" systemImage="photo.on.rectangle" onPress={onPhotos} />
-          <Button label="Files" systemImage="folder" onPress={onFiles} />
-        </Menu>
-      </Host>
-    </View>
+    <GlassMenuButton icon="add" symbol="plus" label="Add photos or files" size={BUTTON} turned={turned}>
+      <Button label="Photo Library" systemImage="photo.on.rectangle" onPress={onPhotos} />
+      <Button label="Files" systemImage="folder" onPress={onFiles} />
+    </GlassMenuButton>
   );
 }
 
@@ -559,8 +838,10 @@ function AttachmentChip({
   const styles = useStyles();
   const colors = useColors();
   const image = isImage(attachment);
+  const glass = isLiquidGlassAvailable();
   return (
-    <View style={image ? styles.thumb : styles.fileChip}>
+    <View style={image ? styles.thumb : [styles.fileChip, !glass && styles.fileFill]}>
+      {!image && glass ? <GlassBacking radius={10} /> : null}
       {image ? (
         <Image source={{ uri: attachment.uri }} style={styles.thumbImage} resizeMode="cover" />
       ) : (
@@ -576,64 +857,20 @@ function AttachmentChip({
         accessibilityLabel={`Remove ${attachment.name}`}
         hitSlop={8}
         onPress={onRemove}
-        style={({ pressed }) => [styles.remove, pressed && styles.pressed]}
+        style={({ pressed }) => [
+          styles.remove,
+          !glass && styles.removeFill,
+          pressed && styles.pressed,
+        ]}
       >
+        {glass ? <GlassBacking round /> : null}
         <Icon name="close" size={10} color={colors.content} />
       </Pressable>
     </View>
   );
 }
 
-function RoundButton({
-  icon,
-  label,
-  hint,
-  onPress,
-  primary = false,
-  disabled = false,
-  children,
-}: {
-  icon?: IconName;
-  label: string;
-  hint?: string;
-  onPress?: () => void;
-  primary?: boolean;
-  disabled?: boolean;
-  children?: ReactNode;
-}) {
-  const colors = useColors();
-  const styles = useStyles();
-  return (
-    <Pressable
-      accessibilityRole="button"
-      accessibilityLabel={label}
-      accessibilityHint={hint}
-      accessibilityState={{ disabled }}
-      disabled={disabled}
-      hitSlop={4}
-      onPress={onPress}
-      style={({ pressed }) => [
-        styles.round,
-        primary && styles.roundPrimary,
-        pressed && styles.pressed,
-        disabled && styles.disabled,
-      ]}
-    >
-      {children ??
-        (icon ? (
-          <Icon name={icon} size={18} color={primary ? colors.inverse : colors.content} />
-        ) : null)}
-    </Pressable>
-  );
-}
-
 const useStyles = themedStyles((colors) => ({
-  stop: {
-    width: 12,
-    height: 12,
-    borderRadius: 3,
-    backgroundColor: colors.inverse,
-  },
   contextRow: {
     position: "absolute",
     top: 12,
@@ -674,6 +911,8 @@ const useStyles = themedStyles((colors) => ({
     paddingRight: 14,
     borderRadius: (REPLY_ROW - 8) / 2,
     borderCurve: "continuous",
+  },
+  replyOutline: {
     borderWidth: StyleSheet.hairlineWidth * 2,
     borderColor: colors.stroke,
   },
@@ -712,6 +951,8 @@ const useStyles = themedStyles((colors) => ({
     paddingLeft: 10,
     paddingRight: 14,
     borderRadius: 10,
+  },
+  fileFill: {
     backgroundColor: colors.fill,
   },
   fileName: {
@@ -729,6 +970,8 @@ const useStyles = themedStyles((colors) => ({
     borderRadius: 9,
     alignItems: "center",
     justifyContent: "center",
+  },
+  removeFill: {
     backgroundColor: colors.surfaceRaised,
   },
   input: {
@@ -736,10 +979,11 @@ const useStyles = themedStyles((colors) => ({
     paddingTop: 8,
     paddingBottom: 8,
     color: colors.content,
-    fontSize: 17,
-    lineHeight: 22,
+    backgroundColor: "transparent",
+    ...COMPOSER_TEXT_METRICS,
     textAlignVertical: "top",
   },
+  transparentInput: { color: "transparent" },
   measure: {
     position: "absolute",
     top: 0,
@@ -755,8 +999,13 @@ const useStyles = themedStyles((colors) => ({
   leading: {
     left: EDGE,
   },
-  trailing: {
+  // From past the add button to the composer's end: where the mic can reach.
+  actionLane: {
+    position: "absolute",
+    left: EDGE + BUTTON + 8,
     right: EDGE,
+    bottom: EDGE,
+    height: BUTTON,
   },
   // Over the bottom row, edge to edge between the pill's ends.
   dictation: {
@@ -766,44 +1015,9 @@ const useStyles = themedStyles((colors) => ({
     bottom: EDGE,
     height: BUTTON,
   },
-  modelChip: {
-    position: "absolute",
-    bottom: EDGE,
-    left: EDGE + BUTTON + 8,
-    right: EDGE + BUTTON + 8,
-    flexDirection: "row",
-  },
-  // Shaped like the round buttons beside it: their height, tint and full rounding.
-  modelPill: {
-    flexShrink: 1,
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 6,
-    height: BUTTON,
-    paddingHorizontal: 12,
-    borderRadius: BUTTON / 2,
-    backgroundColor: colors.fill,
-  },
-  model: {
-    flexShrink: 1,
-    color: colors.content,
-    fontSize: 15,
-    fontWeight: "500",
-  },
-  effort: {
-    color: colors.muted,
-    fontWeight: "400",
-  },
-  round: {
+  addSurface: {
     width: BUTTON,
     height: BUTTON,
-    borderRadius: BUTTON / 2,
-    alignItems: "center",
-    justifyContent: "center",
-    backgroundColor: colors.fill,
-  },
-  roundPrimary: {
-    backgroundColor: colors.inverseSurface,
   },
   pressed: {
     opacity: 0.6,

@@ -1,3 +1,4 @@
+import type { ModelCatalog, ModelPick } from "@/features/models/types";
 import { act, useState, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -9,9 +10,15 @@ import type { Workspace } from "@/features/workspace/WorkspaceMenu";
 import { GlassBlurTarget } from "@/ui/LiquidView";
 
 const desktop = vi.hoisted(() => ({
+  catalog: null as ModelCatalog | null,
+  chosen: null as { pick: ModelPick; name: string; effort?: string } | null,
   startSession: vi.fn(),
   sendMessage: vi.fn(),
+  respondApproval: vi.fn(),
+  approvals: [] as import("@/features/workspace/types").ApprovalPrompt[],
   offline: false,
+  sessionBranch: "main",
+  pushedIn: true,
   page: "chat",
   focused: true,
   os: "ios",
@@ -62,6 +69,7 @@ vi.mock("react-native", () => ({
     },
   },
   View: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+  ScrollView: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
   Text: ({ children }: { children?: ReactNode }) => <span>{children}</span>,
   Pressable: ({
     children,
@@ -164,13 +172,14 @@ vi.mock("@/features/mascots/ProjectMascot", () => ({
 }));
 vi.mock("@/features/models/sessionChoice", () => ({
   useSessionChoice: (_project: Project, sessionId?: string) => ({
-    session: sessionId ? { id: sessionId, branch: "main" } : undefined,
+    session: sessionId ? { id: sessionId, branch: desktop.sessionBranch } : undefined,
+    chosen: desktop.chosen,
     accounts: {},
   }),
   useForgetChoiceOnLeave: () => {},
 }));
 vi.mock("@/features/models/useModelCatalog", () => ({
-  useModelCatalog: () => ({}),
+  useModelCatalog: () => ({ catalog: desktop.catalog }),
 }));
 vi.mock("@/features/settings/newSessions", () => ({
   useOpenSessionAfterStarting: () => [false],
@@ -179,13 +188,34 @@ vi.mock("@/features/sessions/Composer", () => ({
   Composer: ({
     workspace,
     active,
+    model,
+    harness,
+    autoFocus,
+    effort,
+    projectId,
+    worktreePath,
     onSend,
   }: {
     workspace?: ReactNode;
     active?: boolean;
+    model?: string;
+    harness?: string;
+    autoFocus?: boolean;
+    effort?: string;
+    projectId?: string;
+    worktreePath?: string;
     onSend: (text: string, attachments: never[]) => Promise<void>;
   }) => (
-    <section data-composer data-active={String(active)}>
+    <section
+      data-composer
+      data-active={String(active)}
+      data-model={model}
+      data-effort={effort}
+      data-harness={harness}
+      data-auto-focus={String(autoFocus)}
+      data-project={projectId}
+      data-worktree={worktreePath}
+    >
       {workspace}
       <button onClick={() => void onSend("Build the app", [])}>Send</button>
     </section>
@@ -204,6 +234,9 @@ vi.mock("@/features/sessions/LiveSessions", () => ({
 }));
 vi.mock("@/features/sessions/NativeTranscript", () => ({
   NativeTranscript: () => null,
+}));
+vi.mock("@/features/sessions/HandoffSheet", () => ({
+  HandoffProvider: ({ children }: { children: ReactNode }) => children,
 }));
 vi.mock("@/features/sessions/Markdown", () => ({ FileOpener: () => null }));
 vi.mock("@/features/sessions/activityStore", () => ({
@@ -229,7 +262,9 @@ vi.mock("@/features/sessions/SessionScreen", () => ({
   ),
 }));
 vi.mock("@/features/sessions/SessionsPage", () => ({
-  SessionsPage: () => null,
+  SessionsPage: ({ active }: { active: boolean }) => (
+    <output data-sessions-active={String(active)} />
+  ),
 }));
 vi.mock("@/features/sessions/SessionToolbar", () => ({
   SessionTitle: () => null,
@@ -241,17 +276,18 @@ vi.mock("@/features/sessions/Transcript", () => ({
 }));
 vi.mock("@/features/workspace/ProjectPages", () => ({
   useProjectPages: () => ({ progress: { get: () => 0 }, view: desktop.page }),
-  ProjectPages: () => null,
+  ProjectPages: ({ sessions }: { sessions: ReactNode }) => sessions,
   ProjectSwitch: () => null,
 }));
 vi.mock("@/features/workspace/WorkspaceProvider", () => ({
   useWorkspace: () => ({
     startSession: desktop.startSession,
     sendMessage: desktop.sendMessage,
+    respondApproval: desktop.respondApproval,
     monos: ["first", "second"].map(id => ({ id, name: id, mascot: "cat", color: "blue", status: "idle" })),
   }),
   monoConversationId: (id: string) => `mono:${id}`,
-  useConversation: (id: string | null) => { desktop.watched = id; return { usageLimit: desktop.usageLimit }; },
+  useConversation: (id: string | null) => { desktop.watched = id; return { usageLimit: desktop.usageLimit, approvals: desktop.approvals }; },
   useConversationTurns: () => ({ turns: [], hasOlder: false }),
 }));
 vi.mock("@/features/workspace/WorkspaceMenu", () => ({
@@ -335,6 +371,7 @@ vi.mock("@/ui/LiquidView", async () => {
 vi.mock("@/ui/theme", () => {
   const colors = { content: "white", muted: "gray", fill: "gray" };
   return {
+    radii: { card: 22 },
     useColors: () => colors,
     useScheme: () => "dark",
     useAccent: () => "theme",
@@ -345,7 +382,7 @@ vi.mock("@/ui/theme", () => {
   };
 });
 vi.mock("@/ui/usePushedIn", () => ({
-  usePushedIn: () => true,
+  usePushedIn: () => desktop.pushedIn,
   usePushStarted: () => true,
 }));
 
@@ -367,9 +404,15 @@ const project: Project = {
 describe("new session composer workspace", () => {
   let container: HTMLDivElement;
   let root: ReturnType<typeof createRoot>;
-  const render = (sessionId?: string) =>
+  const render = (sessionId?: string, focusComposer = false) =>
     act(() =>
-      root.render(<ProjectScreen project={project} sessionId={sessionId} />),
+      root.render(
+        <ProjectScreen
+          project={project}
+          sessionId={sessionId}
+          focusComposer={focusComposer}
+        />,
+      ),
     );
   const button = (label: string) => {
     const found = Array.from(container.querySelectorAll("button")).find(
@@ -387,9 +430,15 @@ describe("new session composer workspace", () => {
       await Promise.resolve();
     });
   beforeEach(() => {
+    desktop.catalog = null;
+    desktop.chosen = null;
     desktop.startSession.mockReset().mockResolvedValue("started-session");
     desktop.sendMessage.mockReset().mockResolvedValue(undefined);
+    desktop.approvals = [];
+    desktop.respondApproval.mockReset().mockResolvedValue(undefined);
     desktop.offline = false;
+    desktop.sessionBranch = "main";
+    desktop.pushedIn = true;
     desktop.page = "chat";
     desktop.focused = true;
     desktop.os = "ios";
@@ -400,6 +449,51 @@ describe("new session composer workspace", () => {
     root = createRoot(container);
   });
   afterEach(() => act(() => root.unmount()));
+
+  it("shows the remembered handoff effort while its catalog is still loading", () => {
+    desktop.chosen = {
+      name: "Grok 4.7",
+      effort: "Low",
+      pick: { harness: "grok", model: "grok", modelSettings: { effort: "low" } },
+    };
+    render("handoff-draft", true);
+    const composer = container.querySelector("[data-composer]")!;
+    expect(composer.getAttribute("data-model")).toBe("Grok 4.7");
+    expect(composer.getAttribute("data-effort")).toBe("Low");
+  });
+
+  it("uses the draft session's catalog model before it appears in the session list", () => {
+    desktop.catalog = {
+      harnesses: [{ id: "grok", label: "Grok" }],
+      models: [{ id: "grok-4.7", harness: "grok", name: "Grok 4.7", settings: [] }],
+      runtimeModes: [],
+      current: {
+        harness: "grok",
+        model: "grok-4.7",
+        modelSettings: {},
+        runtimeMode: "supervised",
+      },
+    };
+    render("handoff-draft", true);
+    const composer = container.querySelector("[data-composer]")!;
+    expect(composer.getAttribute("data-model")).toBe("Grok 4.7");
+    expect(composer.getAttribute("data-harness")).toBe("grok");
+    expect(composer.getAttribute("data-auto-focus")).toBe("true");
+    render("handoff-draft");
+    expect(
+      container.querySelector("[data-composer]")!.getAttribute("data-auto-focus"),
+    ).toBe("false");
+  });
+
+  it("renders the real approval card and routes an ordinary session's decision", async () => {
+    const prompt = { token: "ordinary", requestId: 7, title: "Run?", detail: "git status",
+      decisions: [{ id: "allow" as const, label: "Allow once" }] };
+    desktop.approvals = [prompt];
+    render("existing-session");
+    expect(container.textContent).toContain("git status");
+    await act(async () => button("Allow once").click());
+    expect(desktop.respondApproval).toHaveBeenCalledExactlyOnceWith("existing-session", prompt, "allow");
+  });
 
   const usageLimit: UsageLimitState = { token: "paused", canResume: true, canAutoResume: false, resumeAtReset: false,
     resetLabel: "Reset time unknown", limitation: "Keep desktop running" };
@@ -426,6 +520,25 @@ describe("new session composer workspace", () => {
     expect(desktop.cardMounts).toBe(2);
   });
 
+  it("reactivates the sessions list after returning from a parent session and its handoffs", () => {
+    desktop.page = "sessions";
+    const active = () =>
+      container
+        .querySelector("[data-sessions-active]")!
+        .getAttribute("data-sessions-active");
+    render();
+    expect(active()).toBe("true");
+    desktop.focused = false;
+    render();
+    expect(active()).toBe("false");
+    desktop.focused = true;
+    render();
+    expect(active()).toBe("true");
+    desktop.page = "chat";
+    render();
+    expect(active()).toBe("false");
+  });
+
   it("permits posture focus only for a visible chat composer", () => {
     const active = () => container.querySelector("[data-composer]")!.getAttribute("data-active");
     render();
@@ -440,14 +553,39 @@ describe("new session composer workspace", () => {
     expect(active()).toBe("false");
   });
 
-  it("keeps circular Android project/settings controls after switching projects", () => {
+  it("defers root preloading until an existing session finishes pushing in", () => {
+    desktop.pushedIn = false;
+    render("existing-session");
+    expect(container.querySelector("[data-composer]")!.hasAttribute("data-project")).toBe(false);
+    desktop.pushedIn = true;
+    render("existing-session");
+    expect(container.querySelector("[data-composer]")!.getAttribute("data-project")).toBe(project.id);
+  });
+  it("preloads roots on the empty-session page without waiting for a session push", () => {
+    desktop.pushedIn = false;
+    render();
+    expect(container.querySelector("[data-composer]")!.getAttribute("data-project")).toBe(project.id);
+  });
+  it("keeps session mentions enabled when a saved branch no longer matches the checkout", () => {
+    desktop.sessionBranch = "old-feature-branch";
+    render("existing-session");
+    expect(container.querySelector("[data-composer]")!.getAttribute("data-project")).toBe(project.id);
+  });
+  it("scopes session mentions to the matching worktree when present", () => {
+    desktop.sessionBranch = desktop.existing.name;
+    render("existing-session");
+    expect(container.querySelector("[data-composer]")!.getAttribute("data-worktree")).toBe(desktop.existing.path);
+  });
+
+  it("keeps the circular Android drawer button after switching projects", () => {
     desktop.os = "android";
     render();
     // The drawer's button, where the project switcher was.
-    for (const label of ["Projects and monos", "Settings"]) {
-      expect(button(label).style.borderRadius).toBe("22px");
-      expect(button(label).hasAttribute("data-glass")).toBe(true);
-    }
+    expect(button("Projects and monos").style.borderRadius).toBe("22px");
+    expect(button("Projects and monos").hasAttribute("data-glass")).toBe(true);
+    // Settings lives in the drawer, not on the project's header.
+    expect(container.querySelector('[aria-label="Settings"]')).toBeNull();
+    expect(desktop.header.headerRight).toBeUndefined();
     act(() =>
       root.render(
         <ProjectScreen
@@ -457,7 +595,7 @@ describe("new session composer workspace", () => {
       ),
     );
     expect(button("Projects and monos").style.borderRadius).toBe("22px");
-    expect(button("Settings").hasAttribute("data-glass")).toBe(true);
+    expect(button("Projects and monos").hasAttribute("data-glass")).toBe(true);
     expect(desktop.header.headerTitleAlign).toBe("center");
   });
 
@@ -546,6 +684,8 @@ describe("new session composer workspace", () => {
     click("Current checkout");
     expect(container.querySelector('[aria-label="New worktree"]')).toBeNull();
     desktop.offline = false;
+    desktop.sessionBranch = "main";
+    desktop.pushedIn = true;
     desktop.page = "chat";
     desktop.focused = true;
     render("existing-session");
@@ -558,6 +698,7 @@ describe("new session composer workspace", () => {
       "existing-session",
       "Build the app",
       [],
+      undefined,
     );
     expect(desktop.startSession).not.toHaveBeenCalled();
   });

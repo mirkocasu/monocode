@@ -148,6 +148,19 @@ impl Adapter for Linear<'_> {
     }
 }
 
+/// One issue as an inbox row, looked up by id or identifier such as `ENG-42`.
+pub(super) fn linear_issue_lookup(data_dir: &Path, id: &str) -> Result<Item, String> {
+    let token = Linear { data_dir }.token()?;
+    let id = id.trim();
+    if !valid_linear_id(id) {
+        return Err("Invalid Linear issue".into());
+    }
+    let data = graphql_with_token(&token, ISSUE_LOOKUP_QUERY, json!({ "id": id }))?;
+    data.get("issue")
+        .and_then(parse_linear_issue)
+        .ok_or_else(|| "Linear did not return that issue".to_string())
+}
+
 /// Every team, a page at a time: with any team hidden, the visible ones become
 /// the issue filter, so a team missing here would lose its issues.
 fn fetch_linear_teams(
@@ -241,6 +254,23 @@ query InboxIssues($first: Int!, $after: String, $filter: IssueFilter) {
       labels { nodes { name color } }
       assignee { name displayName avatarUrl }
     }
+  }
+}
+"#;
+const ISSUE_LOOKUP_QUERY: &str = r#"
+query InboxIssueLookup($id: String!) {
+  issue(id: $id) {
+    id
+    identifier
+    number
+    title
+    url
+    updatedAt
+    state { name type }
+    team { id key name }
+    project { id name }
+    labels { nodes { name color } }
+    assignee { name displayName avatarUrl }
   }
 }
 "#;

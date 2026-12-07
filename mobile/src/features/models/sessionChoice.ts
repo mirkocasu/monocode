@@ -10,16 +10,20 @@ import type { Harness, Project } from "@/features/workspace/types";
 import { useWorkspace } from "@/features/workspace/WorkspaceProvider";
 
 import { DEFAULT_ACCESS } from "./access";
+import { ModelChangeError } from "./modelChange";
 import type { ModelPick, RuntimeMode } from "./types";
+
+type ChosenModel = { pick: ModelPick; name: string; effort?: string };
 
 /** What the model picker set for a session, or for a new one in a project. */
 type Picked = {
-  model: { pick: ModelPick; name: string } | null;
+  model: ChosenModel | null;
+  appliedModel: ChosenModel | null;
   access: RuntimeMode | null;
   accounts: Partial<Record<Harness, string>>;
 };
 
-const NOTHING: Picked = { model: null, access: null, accounts: {} };
+const NOTHING: Picked = { model: null, appliedModel: null, access: null, accounts: {} };
 
 const choiceScope = (
   desktop: string | undefined,
@@ -42,8 +46,25 @@ const set = (scope: string, next: Partial<Picked>) => {
   listeners.forEach((listener) => listener());
 };
 
-// A slider drag picks step after step; the desktop hears only where it stops.
-const applying = new Map<string, ReturnType<typeof setTimeout>>();
+/** A handoff's model is already configured on desktop before its screen opens. */
+export function rememberSessionModel(
+  desktop: string | undefined,
+  projectId: string,
+  sessionId: string,
+  pick: ModelPick,
+  name: string,
+  effort?: string,
+) {
+  const scope = choiceScope(desktop, projectId, sessionId);
+  const model = { pick, name, ...(effort ? { effort } : {}) };
+  set(scope, { model, appliedModel: model });
+  // Navigation can reject opening a project removed while the handoff was made.
+  return () => {
+    if (picks.get(scope)?.model !== model) return;
+    picks.delete(scope);
+    listeners.forEach((listener) => listener());
+  };
+}
 
 const failed = (reason: unknown) =>
   Alert.alert(
@@ -74,7 +95,7 @@ export function useSessionChoice(
   );
 
   // A new session starts on the phone's default model, if Providers set one.
-  const chosen = picked.model ?? (sessionId ? null : defaultModel);
+  const chosen: Picked["model"] = picked.model ?? (sessionId ? null : defaultModel);
   const access =
     picked.access ??
     (sessionId
@@ -83,15 +104,20 @@ export function useSessionChoice(
     DEFAULT_ACCESS;
 
   const pickModel = (pick: ModelPick, name: string) => {
-    set(scope, { model: { pick, name } });
+    const model = { pick, name };
+    set(scope, { model });
     if (!sessionId) return;
-    clearTimeout(applying.get(scope));
-    applying.set(
-      scope,
-      setTimeout(() => {
-        applying.delete(scope);
-        configureSession(sessionId, pick).catch(failed);
-      }, 400),
+    void configureSession(sessionId, pick).then(
+      (result) => {
+        if (result === "applied" && picks.has(scope)) set(scope, { appliedModel: model });
+      },
+      (reason: unknown) => {
+        const latest = picks.get(scope);
+        if (latest?.model !== model) return;
+        set(scope, { model: latest.appliedModel });
+        // The composer restores the draft and reports a failure that blocked Send.
+        if (!(reason instanceof ModelChangeError && reason.sending)) failed(reason);
+      },
     );
   };
   const pickAccess = (mode: RuntimeMode) => {
