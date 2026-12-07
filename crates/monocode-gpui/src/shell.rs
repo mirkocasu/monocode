@@ -1096,12 +1096,18 @@ impl Shell {
                 cx.notify();
             }
             SessionChanged::Busy | SessionChanged::Summary | SessionChanged::Worktree => {
-                let (worktree, usage_limit) = {
-                    let settings = view.read(cx).settings();
-                    (settings.worktree_cwd.clone(), settings.usage_limit.clone())
+                let (worktree, usage_limit, composer_draft) = {
+                    let chat = view.read(cx);
+                    let settings = chat.settings();
+                    (
+                        settings.worktree_cwd.clone(),
+                        settings.usage_limit.clone(),
+                        chat.composer_has_draft(),
+                    )
                 };
                 self.sessions.set_worktree(id, worktree);
                 self.sessions.set_usage_limit(id, usage_limit);
+                self.sessions.set_composer_draft(id, composer_draft);
                 // A finished turn may have edited files or moved to a worktree.
                 if self.active_session() == Some(id) {
                     self.sync_git(cx);
@@ -9823,6 +9829,55 @@ mod tests {
                 let saved = locked(&shell.store).unwrap().ui_state().unwrap().unwrap();
                 let restored = Workspace::restore(Some(&saved), &[], "/work/monocode");
                 assert!(!restored.sidebar_visible);
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn brand_new_chat_draft_save_and_clear_updates_sidebar_visibility(cx: &mut TestAppContext) {
+        let (window, _, b) = window(cx);
+        window
+            .update(cx, |shell, w, cx| {
+                assert!(!shell.sessions[&b].read(cx).summary().has_messages);
+                assert!(
+                    !shell.sidebar_session_ids(cx).contains(&b),
+                    "empty brand-new chat starts hidden from sidebar"
+                );
+                shell.sessions[&b].update(cx, |v, cx| {
+                    v.input().update(cx, |i, cx| {
+                        i.replace_text_in_range(None, "Unsent brand-new draft", w, cx)
+                    });
+                });
+            })
+            .unwrap();
+        // Once the draft save debounce settles, the brand-new chat appears in the sidebar.
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(200));
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        window
+            .update(cx, |shell, _, cx| {
+                assert!(
+                    shell.sidebar_session_ids(cx).contains(&b),
+                    "brand-new chat with saved composer draft must appear in sidebar"
+                );
+                assert!(shell.sessions.has_composer_draft(b));
+                shell.sessions[&b].update(cx, |v, cx| {
+                    v.input().update(cx, |i, cx| i.set_text(String::new(), cx));
+                });
+            })
+            .unwrap();
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(200));
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        window
+            .update(cx, |shell, _, cx| {
+                assert!(
+                    !shell.sidebar_session_ids(cx).contains(&b),
+                    "clearing the brand-new chat draft must remove it from sidebar"
+                );
+                assert!(!shell.sessions.has_composer_draft(b));
             })
             .unwrap();
     }

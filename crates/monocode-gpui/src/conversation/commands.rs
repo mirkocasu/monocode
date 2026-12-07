@@ -163,11 +163,15 @@ impl Conversation {
         }
         let request = self.composer.completion().read(cx).prepare_prompt(request);
         let attachments = self.composer.take_attachment_paths();
+        let had_attachments = !attachments.is_empty();
         let mut message = self.message(text.to_owned(), attachments, None, cx);
         message.prepared_prompt = Some(monocode_core::visual_bridge::requested_prompt(&request));
         self.composer.input().update(cx, |input, cx| {
             input.take(cx);
         });
+        if had_attachments {
+            self.save_composer_draft(cx);
+        }
         self.composer
             .completion()
             .update(cx, |completion, cx| completion.dismiss(cx));
@@ -183,10 +187,21 @@ impl Conversation {
     pub(super) fn launch_prompt(
         &mut self,
         prompt: String,
-        launch: Launch,
+        mut launch: Launch,
         cx: &mut Context<Self>,
     ) -> Launched {
         if !self.keep_full_history && self.cache_compaction_due(&prompt, &launch) {
+            if launch.mode.is_none() {
+                launch.mode = Some(self.turn_mode());
+            }
+            if !launch.own_attachments {
+                let taken = self.composer.take_attachment_paths();
+                if !taken.is_empty() {
+                    launch.request.attachments.extend(taken);
+                    self.save_composer_draft(cx);
+                }
+                launch.own_attachments = true;
+            }
             self.compact_context_then(Some((prompt, launch)), cx)
         } else {
             self.start_prompt(prompt, launch, cx)
@@ -196,6 +211,8 @@ impl Conversation {
     fn cache_compaction_due(&self, prompt: &str, launch: &Launch) -> bool {
         !prompt.trim().is_empty()
             && !prompt.trim_start().starts_with('/')
+            && !launch.skip_cache_compaction
+            && !launch.request.restart_continuation
             && launch.request.remote_action.is_none()
             && !self.turn.stopping()
             && !self.accounts.is_switching()
@@ -281,7 +298,13 @@ impl Conversation {
         ) {
             return Err(then.map(Box::new));
         }
-        if self.blocked_by(&[Blocker::Busy, Blocker::QueuedMessages], cx) {
+        let delivering_follow_up = then.as_ref().is_some_and(|(_, launch)| {
+            launch.request.mono_message_id.is_some()
+                && self.follow_ups.sending_id() == launch.request.mono_message_id.as_deref()
+        });
+        if self.blocked_by(&[Blocker::Busy], cx)
+            || (!delivering_follow_up && self.blocked_by(&[Blocker::QueuedMessages], cx))
+        {
             if then.is_none() {
                 self.turn.set_status(
                     "Wait for the current turn and queued messages before compacting context.",
@@ -454,8 +477,14 @@ impl Conversation {
                     }
                 });
                 if this.turn.submission_generation() != generation {
+                    if let Some((_, launch)) = &then
+                        && let Some(id) = launch.request.mono_message_id.as_deref()
+                    {
+                        this.follow_ups.clear_sending_if(id);
+                    }
                     return;
                 }
+                let was_stopping = this.turn.stopping();
                 this.turn.set_busy(false);
                 this.turn.set_stopping(false);
                 let source_selected = this.summary.provider == source_provider
@@ -468,27 +497,43 @@ impl Conversation {
                 if persisted && source_selected {
                     this.composer.set_context(Some(context));
                 }
-                let stopped =
-                    matches!(&result, Err(error) if monocode_core::provider::is_stopped(error));
-                this.turn.set_status(match result {
-                    Ok(()) => {
-                        if clear_command && *this.composer.input().read(cx).text() == compact_draft
-                        {
-                            this.composer.input().update(cx, |input, cx| {
-                                input.take(cx);
-                            });
+                let stopped = was_stopping
+                    || matches!(&result, Err(error) if monocode_core::provider::is_stopped(error));
+                this.turn.set_status(if stopped {
+                    "Ready".into()
+                } else {
+                    match result {
+                        Ok(()) => {
+                            if clear_command
+                                && *this.composer.input().read(cx).text() == compact_draft
+                            {
+                                this.composer.input().update(cx, |input, cx| {
+                                    input.take(cx);
+                                });
+                            }
+                            "Ready".into()
                         }
-                        "Ready".into()
+                        Err(error) => error,
                     }
-                    Err(error) if monocode_core::provider::is_stopped(&error) => "Ready".into(),
-                    Err(error) => error,
                 });
-                if let Some((prompt, launch)) = then.filter(|_| !stopped) {
-                    // A failed summary still sends the message, with full history.
-                    this.start_prompt(prompt, launch, cx);
-                    cx.emit(SessionChanged::Busy);
-                    cx.notify();
-                    return;
+                if let Some((prompt, launch)) = then {
+                    if stopped {
+                        this.turn.set_planning_orchestration(false);
+                        if let Some(id) = launch.request.mono_message_id.as_deref() {
+                            this.follow_ups.clear_sending_if(id);
+                        }
+                    } else {
+                        let message_id = launch.request.mono_message_id.clone();
+                        // A failed summary still sends the message, with full history.
+                        if this.start_prompt(prompt, launch, cx) == Launched::Refused
+                            && let Some(id) = message_id
+                        {
+                            this.fail_follow_up(&id, this.turn.status().to_owned(), cx);
+                        }
+                        cx.emit(SessionChanged::Busy);
+                        cx.notify();
+                        return;
+                    }
                 }
                 if this.is_ready() {
                     this.run_history_actions(cx);
@@ -805,6 +850,148 @@ mod tests {
                         "{allowed} must not be rejected as an unsupported Pi command"
                     );
                 }
+            })
+            .unwrap();
+    }
+
+    fn claude_cache_lapsed_window(cx: &mut TestAppContext) -> gpui::WindowHandle<Conversation> {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let mut summary = store.create("claude", "/missing/cache-compact").unwrap();
+        summary.provider_id = Some("claude-thread".into());
+        summary.updated_at = 1;
+        store.provider_id(summary.id, "claude-thread").unwrap();
+        cx.update(|cx| {
+            input::bind(cx);
+            crate::popover::bind(cx);
+            crate::outside::install(
+                std::sync::Arc::new(crate::outside::fake::Fake {
+                    missing: vec![Kind::Claude],
+                    ..Default::default()
+                }),
+                cx,
+            );
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|cx| {
+                    let mut view = Conversation::new(summary, Database::new(store), cx);
+                    view.turn.set_loaded(true);
+                    view.summary.has_messages = true;
+                    view.composer
+                        .set_context(Some(monocode_core::context::Usage {
+                            used: 100_000,
+                            window: Some(200_000),
+                            cache_ttl_ms: Some(1_000),
+                            ..Default::default()
+                        }));
+                    view
+                })
+            })
+            .unwrap()
+        })
+    }
+
+    #[gpui::test]
+    fn cache_auto_compaction_preserves_plan_mode_and_attachments(cx: &mut TestAppContext) {
+        let window = claude_cache_lapsed_window(cx);
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        let attachment = PathBuf::from("/tmp/plan-spec.md");
+        window
+            .update(visual, |view, _, cx| {
+                assert!(view.cache_compaction_pending());
+                view.toggle_mode(input::Command::Plan, cx);
+                assert!(view.settings.plan);
+                view.composer.attachments_mut().paths = vec![attachment.clone()];
+                view.save_composer_draft(cx);
+                view.composer.input().update(cx, |input, cx| {
+                    input.set_text("/plan Ship the architecture".into(), cx)
+                });
+                view.send(cx);
+                // While compaction runs, composer mode and attachments are already cleared.
+                assert!(view.turn.busy());
+                assert!(!view.settings.plan);
+                assert!(view.composer.attachments().is_empty());
+                assert!(
+                    crate::store::locked(&view.store)
+                        .unwrap()
+                        .composer_draft(view.summary.id)
+                        .unwrap()
+                        .is_none(),
+                    "composer draft must be cleared when compaction captures attachments"
+                );
+                assert_eq!(
+                    tool_call(view.transcript.read(cx).source_rows(), 0).map(|call| call.state),
+                    Some(ToolState::Running)
+                );
+            })
+            .unwrap();
+        // Compaction settles (missing fake binary -> failed summary) and runs the deferred prompt.
+        visual.run_until_parked();
+        window
+            .update(visual, |view, _, cx| {
+                assert!(
+                    view.turn.app_read_only(),
+                    "Plan mode must survive cache-lapsed auto-compaction"
+                );
+                let rows = view.transcript.read(cx).source_rows();
+                assert!(
+                    rows.iter()
+                        .any(|row| row.text.contains("Ship the architecture")),
+                    "prompt must launch after compaction settles"
+                );
+                assert!(
+                    rows.iter().any(|row| row.text.contains("plan-spec.md")),
+                    "attachments captured before compaction must be sent with the prompt"
+                );
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn stopping_during_follow_up_compaction_does_not_wedge_queue(cx: &mut TestAppContext) {
+        let window = claude_cache_lapsed_window(cx);
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        window
+            .update(visual, |view, _, cx| {
+                assert!(view.cache_compaction_pending());
+                view.follow_ups
+                    .set_messages_for_test(vec![monocode_core::follow_up::Message {
+                        id: "queued-1".into(),
+                        text: "Follow-up after lapse".into(),
+                        ..Default::default()
+                    }]);
+                view.follow_ups.set_revision_for_test(1, 1);
+                view.pump_follow_ups(cx);
+                assert!(view.turn.busy());
+                assert!(view.follow_ups.has_sending());
+                assert_eq!(
+                    tool_call(view.transcript.read(cx).source_rows(), 0).map(|call| call.state),
+                    Some(ToolState::Running)
+                );
+                // User clicks Stop while follow-up-triggered compaction is running.
+                view.stop(cx);
+            })
+            .unwrap();
+        visual.run_until_parked();
+        window
+            .update(visual, |view, _, cx| {
+                assert!(!view.turn.busy());
+                assert!(
+                    !view.follow_ups.has_sending(),
+                    "stopping during follow-up-triggered compaction must clear follow_ups.sending"
+                );
+                assert_eq!(view.follow_ups.messages_for_test().len(), 1);
+                assert!(view.follow_ups.paused_for_test());
+                // Resuming the queue launches the follow-up cleanly (not wedged).
+                view.keep_full_history = true;
+                view.follow_ups.resume_and_clear_errors();
+                view.pump_follow_ups(cx);
+                assert!(view.turn.busy());
+                assert!(
+                    view.transcript
+                        .read(cx)
+                        .source_rows()
+                        .iter()
+                        .any(|row| row.text.contains("Follow-up after lapse"))
+                );
             })
             .unwrap();
     }

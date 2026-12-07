@@ -65,6 +65,7 @@ impl Conversation {
             },
             mode: Some(restart_mode),
             own_attachments: true,
+            skip_cache_compaction: true,
         };
         self.launch_prompt(prompt, launch, cx);
         cx.emit(SessionChanged::Summary);
@@ -178,6 +179,57 @@ mod tests {
                 let rows = view.transcript.read(cx).source_rows().to_vec();
                 assert!(rows.iter().any(|row| row.text == "Fix the build"));
                 assert!(!rows.iter().any(|row| row.text == CONTINUE_PROMPT));
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn resume_after_restart_skips_cache_lapsed_compaction(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir();
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let mut summary = store.create("claude", dir.to_str().unwrap()).unwrap();
+        summary.provider_id = Some("saved-claude-thread".into());
+        summary.updated_at = 1;
+        store
+            .provider_id(summary.id, "saved-claude-thread")
+            .unwrap();
+        let window = cx.update(|cx| {
+            crate::input::bind(cx);
+            crate::outside::install(
+                std::sync::Arc::new(crate::outside::fake::Fake {
+                    missing: vec![monocode_core::provider::Kind::Claude],
+                    ..Default::default()
+                }),
+                cx,
+            );
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|cx| {
+                    let mut view = Conversation::new(summary, Database::new(store), cx);
+                    view.turn.set_loaded(true);
+                    view.summary.has_messages = true;
+                    view.composer
+                        .set_context(Some(monocode_core::context::Usage {
+                            used: 100_000,
+                            window: Some(200_000),
+                            cache_ttl_ms: Some(1_000),
+                            ..Default::default()
+                        }));
+                    view
+                })
+            })
+            .unwrap()
+        });
+        window
+            .update(cx, |view, _, cx| {
+                assert!(view.cache_compaction_pending());
+                view.resume_after_restart(plan_turn(), Interrupted::default(), cx);
+                assert!(view.turn.busy());
+                let rows = view.transcript.read(cx).source_rows();
+                assert!(
+                    monocode_core::transcript::tool_call(rows, 0).is_none(),
+                    "resume_after_restart must not trigger cache-lapsed compaction"
+                );
+                assert!(rows.iter().any(|row| row.text == CONTINUE_PROMPT));
             })
             .unwrap();
     }

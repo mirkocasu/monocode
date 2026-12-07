@@ -187,12 +187,16 @@ impl Conversation {
             .update(cx, |input, cx| input.take(cx))
             .unwrap_or_default();
         self.record_prompt_history(&raw_typed, cx);
+        let attachments = self.composer.take_attachment_paths();
+        if !attachments.is_empty() {
+            self.save_composer_draft(cx);
+        }
         self.shell.next_id += 1;
         self.shell.queue.push_back(Queued {
             id: self.shell.next_id,
             command,
             question,
-            attachments: self.composer.take_attachment_paths(),
+            attachments,
         });
         self.pump_shell(cx);
         cx.notify();

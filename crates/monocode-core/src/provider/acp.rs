@@ -1398,10 +1398,6 @@ impl Protocol {
                         result["stopReason"].as_str().unwrap_or("")
                     ));
                 }
-                if self.request.kind == Kind::Antigravity {
-                    self.clear_agy_background_state();
-                    self.sync_agy_background(&mut events);
-                }
                 // `end_turn` can be a yield when a question is open, a tool is
                 // still running, planning was denied without an answer, or the
                 // model yielded after reasoning/tools before speaking.
@@ -1442,8 +1438,10 @@ impl Protocol {
                     self.acp.background_poll = None;
                 } else {
                     self.done = true;
-                    self.clear_agy_background_state();
-                    self.sync_agy_background(&mut events);
+                    if self.request.kind == Kind::Antigravity {
+                        self.clear_agy_background_state();
+                        self.sync_agy_background(&mut events);
+                    }
                     events.push(Event::Done);
                 }
             }
@@ -4070,5 +4068,83 @@ mod tests {
             )
             .unwrap();
         assert_eq!(bg(&ended), Some(Vec::new()));
+    }
+
+    #[test]
+    fn antigravity_background_subagent_survives_prompt_to_drain_and_clears_when_drain_ends() {
+        let bg = |events: &[Event]| {
+            events.iter().rev().find_map(|event| match event {
+                Event::Background(tasks) => Some(tasks.clone()),
+                _ => None,
+            })
+        };
+        let update =
+            |u: Value| json!({"method":"session/update","params":{"sessionId":"s","update":u}});
+
+        let (mut p, _) = prompting(protocol(Kind::Antigravity));
+        // Launch a background subagent and promote it to published_background.
+        p.frame(
+            update(json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "sub-1",
+                "name": "invoke_subagent",
+                "status": "in_progress",
+                "rawInput": {"TypeName": "self", "Role": "Audit Worker", "Model": "pro"}
+            })),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        p.frame(
+            update(json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "sub-1",
+                "status": "completed",
+                "rawOutput": {"conversationId": "conv-sub-1"}
+            })),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        // A thought chunk promotes the subagent into published_background while
+        // keeping `last_text == false` and `saw_activity == true`, so `end_turn`
+        // yields into `Stage::Drain` instead of finishing the turn.
+        let promoted = p
+            .frame(
+                update(json!({
+                    "sessionUpdate": "agent_thought_chunk",
+                    "content": {"type": "text", "text": "Waiting for worker."}
+                })),
+                &mut Vec::new(),
+            )
+            .unwrap();
+        assert_eq!(bg(&promoted).unwrap().len(), 1);
+        assert_eq!(p.acp.published_background.len(), 1);
+
+        // `Stage::Prompt` yields `end_turn` -> enters `Stage::Drain`.
+        let drained = p
+            .frame(
+                json!({"id": p.acp.sequence, "result": {"stopReason": "end_turn"}}),
+                &mut Vec::new(),
+            )
+            .unwrap();
+        assert_eq!(p.acp.stage, Stage::Drain);
+        assert!(!p.done);
+        assert!(
+            bg(&drained).is_none(),
+            "entering Stage::Drain must not emit an empty Event::Background wipe"
+        );
+        assert_eq!(
+            p.acp.published_background.len(),
+            1,
+            "active background subagent must survive transition into Stage::Drain"
+        );
+        assert_eq!(p.acp.published_background[0].id, "sub-1");
+
+        // Once the drain quiet window expires, `Stage::Drain` finishes and clears it.
+        p.acp.drain_finish = Some(Instant::now() - Duration::from_millis(1));
+        let finished = p.acp_tick(&mut Vec::new()).unwrap();
+        assert!(p.done);
+        assert_eq!(bg(&finished), Some(Vec::new()));
+        assert!(p.acp.published_background.is_empty());
+        assert!(finished.iter().any(|event| matches!(event, Event::Done)));
     }
 }

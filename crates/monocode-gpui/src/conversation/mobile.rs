@@ -53,9 +53,13 @@ impl Conversation {
 
     pub(crate) fn mobile_approvals(&self) -> serde_json::Value {
         let mut remaining = 64_000;
-        let mut approvals = self
+        let active: Vec<_> = self
             .turn
             .approvals()
+            .iter()
+            .filter(|approval| !self.approval_ui.saving.contains(&approval.id))
+            .collect();
+        let mut approvals = active
             .iter()
             .take(64)
             .filter_map(|approval| {
@@ -96,7 +100,7 @@ impl Conversation {
                 }))
             })
             .collect::<Vec<_>>();
-        if self.turn.approvals().len() > 64 {
+        if active.len() > 64 {
             approvals.push(json!({
                 "token": "overflow",
                 "requestId": "",
@@ -934,5 +938,71 @@ mod question_tests {
         );
         assert!(question_answers(&request, &json!({"kind":"answered","answers":{}})).is_err());
         assert!(question_answers(&request, &json!({"kind":"maybe"})).is_err());
+    }
+}
+
+#[cfg(test)]
+mod approval_tests {
+    use crate::{
+        conversation::Conversation,
+        store::{Database, locked},
+    };
+    use gpui::prelude::*;
+    use monocode_core::agent::{Approval, Decision};
+    use serde_json::json;
+
+    #[gpui::test]
+    fn mobile_approvals_hides_approvals_while_desktop_always_allow_is_saving(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let store = Database::new(
+            monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap(),
+        );
+        let summary = locked(&store).unwrap().create("codex", "/fixture").unwrap();
+        let view = cx.new(|cx| Conversation::new(summary, store, cx));
+        let (send, _recv) = std::sync::mpsc::channel();
+        view.update(cx, |v, cx| {
+            v.turn.set_controls(send);
+            v.sync_approvals(
+                vec![Approval {
+                    instance: monocode_core::agent::next_approval_instance(),
+                    id: "req-always".into(),
+                    title: "Run command?".into(),
+                    detail: "git status".into(),
+                    can_remember: true,
+                    remember_scope: Some("Remember in this project".into()),
+                }],
+                Vec::new(),
+            );
+            let before = v.mobile_approvals();
+            let items = before.as_array().unwrap();
+            assert_eq!(items.len(), 1);
+            let token = items[0]["token"].clone();
+            assert!(!items[0]["decisions"].as_array().unwrap().is_empty());
+
+            // Desktop clicks "Always Allow", putting req-always into approval_ui.saving.
+            assert!(v.decide_notification_request("req-always", Decision::Always, cx));
+            assert!(v.approval_ui.saving.contains("req-always"));
+
+            // Mobile must not see active buttons for the saving approval and must reject replies.
+            let during = v.mobile_approvals();
+            assert_eq!(
+                during.as_array().unwrap().len(),
+                0,
+                "saving approvals must be excluded from mobile_approvals"
+            );
+            assert!(
+                v.mobile_respond_approval(
+                    &json!({
+                        "requestId": "req-always",
+                        "token": token,
+                        "decision": "allow",
+                    }),
+                    cx,
+                )
+                .is_err(),
+                "mobile must not be able to respond to an approval that desktop is saving"
+            );
+        });
     }
 }

@@ -131,6 +131,10 @@ pub(crate) struct Conversation {
     _shell_submission: Subscription,
     shell: shell::State,
     prompt_history_cursor: monocode_core::composer::PromptHistoryCursor,
+    /// `Input::text_revision()` last written by `step_prompt_history`, so
+    /// `draft_observation` preserves the walk cursor for that revision and
+    /// resets it on any manual edit (regardless of GPUI effect flush timing).
+    prompt_history_revision: Option<u64>,
     follow_ups: follow_up::FollowUps,
     background: background_tasks::BackgroundTasks,
     changes: changes_shelf::ChangesShelf,
@@ -628,6 +632,12 @@ impl Conversation {
                 return;
             }
             seen = Some(draft);
+            if this.prompt_history_revision == Some(draft.0) {
+                this.prompt_history_revision = None;
+            } else {
+                this.prompt_history_cursor = Default::default();
+                this.prompt_history_revision = None;
+            }
             let shell_mode = draft.2;
             let content = input.read(cx).text().clone();
             let folder = Builtin::AddToFolder.consume(&content);
@@ -754,6 +764,7 @@ impl Conversation {
             _shell_submission: shell_submission,
             shell: Default::default(),
             prompt_history_cursor: Default::default(),
+            prompt_history_revision: None,
             follow_ups: Default::default(),
             background: Default::default(),
             changes: Default::default(),
@@ -992,6 +1003,9 @@ impl Conversation {
                 .update(cx, |input, cx| input.take(cx))
                 .unwrap_or_default();
             let attachments = self.composer.take_attachment_paths();
+            if !attachments.is_empty() {
+                self.save_composer_draft(cx);
+            }
             if !text.trim().is_empty() || !attachments.is_empty() {
                 self.record_prompt_history(&text, cx);
                 cx.emit(mono::Submitted { text, attachments });
@@ -1129,10 +1143,7 @@ impl Conversation {
     fn start_prompt(&mut self, prompt: String, launch: Launch, cx: &mut Context<Self>) -> Launched {
         if self.turn.stopping() && launch.is_queueable() {
             let mode = launch.mode.unwrap_or_else(|| self.turn_mode());
-            let (composer, composer_error) = self.composer.stash_attachments();
-            self.composer.attachments_mut().paths = launch.request.attachments;
-            self.enqueue_follow_up(prompt, mode, cx);
-            self.composer.restore_attachments(composer, composer_error);
+            self.enqueue_follow_up_message(prompt, launch.request.attachments, mode, false, cx);
             self.continue_with_last_follow_up();
             return Launched::Deferred;
         }
@@ -1163,6 +1174,7 @@ impl Conversation {
             request,
             mode,
             own_attachments,
+            skip_cache_compaction: _,
         } = launch;
         let previous = mode.map(|mode| {
             let previous = self.turn_mode();
@@ -1312,9 +1324,11 @@ impl Conversation {
                     || action["type"] == "draft"
             })
         {
-            request
-                .attachments
-                .extend(self.composer.take_attachment_paths());
+            let taken = self.composer.take_attachment_paths();
+            if !taken.is_empty() {
+                request.attachments.extend(taken);
+                self.save_composer_draft(cx);
+            }
         }
         if request
             .remote_action

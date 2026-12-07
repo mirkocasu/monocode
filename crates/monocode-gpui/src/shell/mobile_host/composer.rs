@@ -76,7 +76,15 @@ impl Shell {
             return Err("Draft is too long".into());
         }
         match self.sessions.view(session).cloned() {
-            Some(view) => view.update(cx, |view, cx| view.mobile_composer_write(text, base, cx)),
+            Some(view) => {
+                let write =
+                    view.update(cx, |view, cx| view.mobile_composer_write(text, base, cx))?;
+                let has_draft = view.read(cx).composer_has_draft();
+                self.sessions.set_composer_draft(session, has_draft);
+                self.invalidate_chrome(cx);
+                cx.notify();
+                Ok(write)
+            }
             None => {
                 let (write, has_draft) = {
                     let store = locked(&self.store)?;
@@ -204,6 +212,78 @@ mod tests {
         window
             .update(cx, |shell, _, cx| {
                 assert!(shell.mobile_composer_write(&mono, cx).is_err())
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn mobile_draft_write_on_live_non_active_tab_updates_sidebar_draft_badge(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (window, other, active) = crate::shell::tests::window(cx);
+        let sidebar = window
+            .read_with(cx, |shell, _| shell.sidebar_frame.clone())
+            .unwrap();
+        let conversation = window
+            .update(cx, |shell, _, cx| {
+                assert_ne!(other, active);
+                assert_eq!(shell.workspace.active, Some(active));
+                assert!(shell.sessions.is_live(other));
+                assert!(!shell.session_metadata(other, cx).unwrap().shows_draft());
+                shell.mobile_session_id(other)
+            })
+            .unwrap();
+        let before_renders = sidebar.read_with(cx, |v, _| v.renders);
+
+        let saved = window
+            .update(cx, |shell, _, cx| {
+                let params = json!({
+                    "conversationId": conversation,
+                    "text": "Draft from phone on background tab",
+                    "base": 0,
+                });
+                shell.mobile_composer_write(&params, cx).unwrap()
+            })
+            .unwrap();
+        assert_eq!(saved["accepted"], true);
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+
+        window
+            .update(cx, |shell, _, cx| {
+                assert!(
+                    shell.sessions.has_composer_draft(other),
+                    "live non-active session registry must track mobile draft"
+                );
+                assert!(
+                    shell.session_metadata(other, cx).unwrap().shows_draft(),
+                    "desktop sidebar Draft badge must activate immediately for live non-active tab"
+                );
+            })
+            .unwrap();
+        assert!(
+            sidebar.read_with(cx, |v, _| v.renders) > before_renders,
+            "sidebar must repaint when mobile draft changes on live non-active tab"
+        );
+
+        let cleared = window
+            .update(cx, |shell, _, cx| {
+                let params = json!({
+                    "conversationId": conversation,
+                    "text": "",
+                    "base": saved["rev"],
+                });
+                shell.mobile_composer_write(&params, cx).unwrap()
+            })
+            .unwrap();
+        assert_eq!(cleared["accepted"], true);
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+
+        window
+            .update(cx, |shell, _, cx| {
+                assert!(!shell.sessions.has_composer_draft(other));
+                assert!(!shell.session_metadata(other, cx).unwrap().shows_draft());
             })
             .unwrap();
     }

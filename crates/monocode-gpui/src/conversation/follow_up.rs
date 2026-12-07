@@ -76,6 +76,14 @@ impl FollowUps {
     pub(super) fn has_requested(&self) -> bool {
         self.requested.is_some()
     }
+    pub(super) fn clear_sending_if(&mut self, id: &str) {
+        if self.sending.as_deref() == Some(id) {
+            self.sending = None;
+        }
+        if self.requested.as_deref() == Some(id) {
+            self.requested = None;
+        }
+    }
     pub(super) fn load(&mut self, state: State) -> Option<Message> {
         self.persisted = state.revision;
         self.state = state;
@@ -285,6 +293,19 @@ impl Conversation {
         cx: &mut Context<Self>,
     ) {
         let attachments = self.composer.take_attachment_paths();
+        if !attachments.is_empty() {
+            self.save_composer_draft(cx);
+        }
+        self.enqueue_follow_up_message(prompt, attachments, mode, invert, cx);
+    }
+    pub(super) fn enqueue_follow_up_message(
+        &mut self,
+        prompt: String,
+        attachments: Vec<std::path::PathBuf>,
+        mode: Option<input::Command>,
+        invert: bool,
+        cx: &mut Context<Self>,
+    ) {
         let mut message = self.message(prompt, attachments, mode, cx);
         message.steer = message.can_steer() && self.steers_follow_up(invert, cx);
         if invert && self.turn.busy() && message.steer {
@@ -348,10 +369,14 @@ impl Conversation {
         let Some(draft) = self.follow_ups.state.draft.clone() else {
             return;
         };
+        self.prompt_history_cursor = Default::default();
+        self.prompt_history_revision = None;
         self.composer.attachments_mut().paths = draft.attachments;
-        self.composer
-            .input()
-            .update(cx, |input, cx| input.set_text(draft.text, cx));
+        let has_value = self.composer.input().update(cx, |input, cx| {
+            input.set_text(draft.text, cx);
+            input.has_message_text()
+        });
+        self.composer.set_draft_has_value(has_value);
         // The composer's copy is written first, so a crash between the two
         // writes cannot lose the draft.
         self.save_composer_draft(cx);
@@ -376,10 +401,14 @@ impl Conversation {
             return;
         }
         draft.attachments.retain(|path| path.exists());
+        self.prompt_history_cursor = Default::default();
+        self.prompt_history_revision = None;
         self.composer.attachments_mut().paths = draft.attachments;
-        self.composer
-            .input()
-            .update(cx, |input, cx| input.set_text(draft.text, cx));
+        let has_value = self.composer.input().update(cx, |input, cx| {
+            input.set_text(draft.text, cx);
+            input.has_message_text()
+        });
+        self.composer.set_draft_has_value(has_value);
     }
     /// Typing saves the draft once it pauses. Leaving the composer and quitting
     /// save it at once, so only a crash mid-word can lose the last keystrokes.
@@ -405,6 +434,7 @@ impl Conversation {
     /// One small row, written in place so saves can never land out of order.
     pub(super) fn save_composer_draft(&mut self, cx: &mut Context<Self>) {
         self.composer_draft.pending = None;
+        let had_draft = self.composer_draft.saved.is_some();
         let draft = self.composer_draft(cx);
         if draft != self.composer_draft.saved
             && locked(&self.store)
@@ -412,6 +442,10 @@ impl Conversation {
                 .is_ok()
         {
             self.composer_draft.saved = draft;
+            let has_draft = self.composer_draft.saved.is_some();
+            if !self.summary.has_messages && had_draft != has_draft {
+                cx.emit(SessionChanged::Summary);
+            }
         }
     }
     /// The phone's composer text, written against the revision it was based
@@ -440,9 +474,12 @@ impl Conversation {
             let typed = self.composer_draft.typed;
             let text = saved.text.clone();
             self.prompt_history_cursor = Default::default();
-            self.composer
-                .input()
-                .update(cx, |input, cx| input.set_text(text, cx));
+            self.prompt_history_revision = None;
+            let has_value = self.composer.input().update(cx, |input, cx| {
+                input.set_text(text, cx);
+                input.has_message_text()
+            });
+            self.composer.set_draft_has_value(has_value);
             // Already in the store; this is not typing here.
             self.composer_draft.saved = self.composer_draft(cx);
             self.composer_draft.pending = None;
@@ -470,9 +507,12 @@ impl Conversation {
         }
         let typed = self.composer_draft.typed;
         self.prompt_history_cursor = Default::default();
-        self.composer
-            .input()
-            .update(cx, |input, cx| input.set_text(String::new(), cx));
+        self.prompt_history_revision = None;
+        let has_value = self.composer.input().update(cx, |input, cx| {
+            input.set_text(String::new(), cx);
+            input.has_message_text()
+        });
+        self.composer.set_draft_has_value(has_value);
         self.save_composer_draft(cx);
         self.composer_draft.typed = typed;
     }
@@ -797,6 +837,7 @@ impl Conversation {
             },
             mode: Some(message.mode.as_deref().and_then(input::Command::from_name)),
             own_attachments: true,
+            ..Default::default()
         };
         self.launch_prompt(message.text, launch, cx)
     }
@@ -2698,5 +2739,71 @@ mod tests {
                 );
             })
             .unwrap();
+    }
+
+    #[gpui::test]
+    fn attachment_only_send_clears_saved_composer_draft(cx: &mut TestAppContext) {
+        let window = conversation(cx);
+        cx.run_until_parked();
+        let file = std::env::temp_dir().join(format!(
+            "monocode-attach-only-draft-{}.txt",
+            monocode_core::util::ids::new_id()
+        ));
+        std::fs::write(&file, "payload").unwrap();
+
+        // 1) Idle attachment-only send clears the SQLite composer draft.
+        window
+            .update(cx, |view, _, cx| {
+                view.summary.has_messages = true;
+                view.composer.attachments_mut().paths = vec![file.clone()];
+                view.save_composer_draft(cx);
+                let saved = locked(&view.store)
+                    .unwrap()
+                    .composer_draft(view.summary.id)
+                    .unwrap();
+                assert_eq!(
+                    saved.as_ref().map(|d| d.attachments.as_slice()),
+                    Some(std::slice::from_ref(&file))
+                );
+                assert!(view.composer.input().read(cx).text().is_empty());
+                view.send(cx);
+                assert!(view.composer.attachments().is_empty());
+                assert!(
+                    locked(&view.store)
+                        .unwrap()
+                        .composer_draft(view.summary.id)
+                        .unwrap()
+                        .is_none(),
+                    "attachment-only turn send must clear the saved SQLite composer draft"
+                );
+            })
+            .unwrap();
+
+        // 2) Busy attachment-only follow-up enqueue also clears the SQLite composer draft.
+        window
+            .update(cx, |view, _, cx| {
+                view.turn.set_busy(true);
+                view.composer.attachments_mut().paths = vec![file.clone()];
+                view.save_composer_draft(cx);
+                assert!(
+                    locked(&view.store)
+                        .unwrap()
+                        .composer_draft(view.summary.id)
+                        .unwrap()
+                        .is_some()
+                );
+                view.send(cx);
+                assert!(view.composer.attachments().is_empty());
+                assert!(
+                    locked(&view.store)
+                        .unwrap()
+                        .composer_draft(view.summary.id)
+                        .unwrap()
+                        .is_none(),
+                    "attachment-only follow-up send must clear the saved SQLite composer draft"
+                );
+            })
+            .unwrap();
+        let _ = std::fs::remove_file(&file);
     }
 }

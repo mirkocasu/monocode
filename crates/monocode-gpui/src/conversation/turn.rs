@@ -35,6 +35,8 @@ pub(super) struct Launch {
     pub(super) mode: Option<Option<input::Command>>,
     /// The turn is a queued message's own: files in the composer stay there.
     pub(super) own_attachments: bool,
+    /// Skip cache-lapsed auto-compaction (used for automatic continuations).
+    pub(super) skip_cache_compaction: bool,
 }
 
 impl Launch {

@@ -1060,6 +1060,7 @@ impl Conversation {
     /// this conversation's walk cursor.
     pub(super) fn record_prompt_history(&mut self, text: &str, cx: &mut Context<Self>) {
         self.prompt_history_cursor = Default::default();
+        self.prompt_history_revision = None;
         let history = cx.default_global::<PromptHistory>();
         let next = monocode_core::composer::push_prompt_history(
             &history.entries,
@@ -1129,9 +1130,11 @@ impl Conversation {
         );
         self.prompt_history_cursor = step.cursor;
         if step.text != current {
-            self.composer
-                .input()
-                .update(cx, |input, cx| input.set_text(step.text, cx));
+            let revision = self.composer.input().update(cx, |input, cx| {
+                input.set_text(step.text, cx);
+                input.text_revision()
+            });
+            self.prompt_history_revision = Some(revision);
         }
         true
     }
@@ -1311,6 +1314,90 @@ mod prompt_history_tests {
         window
             .update(cx, |view, _, cx| {
                 assert_eq!(view.composer.input().read(cx).text(), "");
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn manual_edit_and_draft_restore_reset_prompt_history_cursor(cx: &mut TestAppContext) {
+        let window = conversation(cx);
+        window
+            .update(cx, |view, _, cx| {
+                view.record_prompt_history("first prompt", cx);
+                view.record_prompt_history("second prompt", cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        // Up walks to "second prompt", then a manual edit must reset the cursor
+        // so Down does NOT clobber the user's edited text.
+        cx.simulate_keystrokes(window.into(), "up");
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, cx| {
+                assert_eq!(view.composer.input().read(cx).text(), "second prompt");
+                assert!(view.prompt_history_cursor.index.is_some());
+                view.composer.input().update(cx, |input, cx| {
+                    input.set_text("second prompt edited".into(), cx)
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, cx| {
+                assert!(
+                    view.prompt_history_cursor.index.is_none(),
+                    "manual edit must reset prompt_history_cursor"
+                );
+                assert!(
+                    !view.step_prompt_history(monocode_core::composer::HistoryDirection::Down, cx),
+                    "Down after manual edit must not restore old draft"
+                );
+                assert_eq!(
+                    view.composer.input().read(cx).text(),
+                    "second prompt edited"
+                );
+            })
+            .unwrap();
+
+        // Restoring a composer draft or adopting a saved draft also resets the cursor.
+        window
+            .update(cx, |view, _, cx| {
+                view.composer
+                    .input()
+                    .update(cx, |input, cx| input.set_text(String::new(), cx));
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.simulate_keystrokes(window.into(), "up");
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, cx| {
+                assert!(view.prompt_history_cursor.index.is_some());
+                view.composer
+                    .input()
+                    .update(cx, |input, cx| input.set_text(String::new(), cx));
+                // Force a stale cursor before restore_composer_draft.
+                view.prompt_history_cursor.index = Some(0);
+                view.restore_composer_draft(
+                    monocode_core::follow_up::Message {
+                        text: "restored draft".into(),
+                        ..Default::default()
+                    },
+                    cx,
+                );
+                assert!(view.prompt_history_cursor.index.is_none());
+
+                view.composer
+                    .input()
+                    .update(cx, |input, cx| input.set_text(String::new(), cx));
+                view.hold_saved_draft(monocode_core::follow_up::Message {
+                    text: "adopted draft".into(),
+                    ..Default::default()
+                });
+                view.prompt_history_cursor.index = Some(0);
+                view.adopt_saved_draft(cx);
+                assert!(view.prompt_history_cursor.index.is_none());
             })
             .unwrap();
     }

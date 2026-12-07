@@ -413,7 +413,12 @@ impl Conversation {
         }
         self.launch_prompt(
             "Continue from where you left off.".into(),
-            Launch::default(),
+            Launch {
+                mode: Some(None),
+                own_attachments: true,
+                skip_cache_compaction: true,
+                ..Launch::default()
+            },
             cx,
         );
         cx.emit(SessionChanged::Busy);
@@ -1518,5 +1523,84 @@ mod tests {
                 "Select a branch or worktree to continue this conversation."
             );
         });
+    }
+
+    #[gpui::test]
+    fn resume_usage_preserves_staged_composer_mode_and_attachments_and_skips_cache_compaction(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let store = monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap();
+        let mut summary = store.create("claude", "/fixture").unwrap();
+        summary.provider_id = Some("saved-claude-thread".into());
+        summary.updated_at = 1;
+        store
+            .provider_id(summary.id, "saved-claude-thread")
+            .unwrap();
+        let db = Database::new(store);
+        let window = cx.update(|cx| {
+            crate::input::bind(cx);
+            crate::outside::install(
+                Arc::new(crate::outside::fake::Fake {
+                    missing: vec![Kind::Claude],
+                    ..Default::default()
+                }),
+                cx,
+            );
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|cx| {
+                    let mut view = Conversation::new(summary, db, cx);
+                    view.turn.set_loaded(true);
+                    view.summary.has_messages = true;
+                    view.settings.usage_limit = Some(Limit::default());
+                    view.composer
+                        .set_context(Some(monocode_core::context::Usage {
+                            used: 100_000,
+                            window: Some(200_000),
+                            cache_ttl_ms: Some(1_000),
+                            ..Default::default()
+                        }));
+                    view
+                })
+            })
+            .unwrap()
+        });
+        let staged = std::path::PathBuf::from("/tmp/staged-by-user.png");
+        window
+            .update(cx, |view, _, cx| {
+                assert!(view.cache_compaction_pending());
+                view.settings.plan = true;
+                view.composer.attachments_mut().paths = vec![staged.clone()];
+                view.resume_usage(cx);
+                assert!(view.turn.busy());
+                assert!(
+                    view.settings.plan,
+                    "resume_usage must leave staged Plan mode untouched"
+                );
+                assert_eq!(
+                    view.composer.attachments().paths,
+                    vec![staged.clone()],
+                    "resume_usage must not steal staged composer attachments"
+                );
+                assert!(
+                    !view.turn.app_read_only(),
+                    "resume_usage continuation must not inherit staged Plan mode"
+                );
+                let rows = view.transcript.read(cx).source_rows();
+                assert!(
+                    monocode_core::transcript::tool_call(rows, 0).is_none(),
+                    "resume_usage must not trigger cache-lapsed compaction"
+                );
+                assert!(
+                    rows.iter()
+                        .any(|row| row.text == "Continue from where you left off.")
+                );
+                assert!(
+                    !rows
+                        .iter()
+                        .any(|row| row.text.contains("staged-by-user.png")),
+                    "continuation prompt must not include staged composer attachments"
+                );
+            })
+            .unwrap();
     }
 }

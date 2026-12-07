@@ -615,7 +615,7 @@ impl Shell {
             !s.summary.archived
                 && !s.summary.has_messages
                 && !s.busy
-                && !s.has_saved_draft()
+                && !s.has_any_draft()
                 && s.live.is_none_or(|v| v.draft_is_empty(cx))
         }) && self.review_state(id, cx).is_none_or(|r| r.tabs.is_empty())
     }
@@ -1834,5 +1834,29 @@ mod tests {
             )
             .unwrap();
         assert!(store.agent_settings(summary.id).unwrap().unwrap().plan);
+    }
+
+    #[gpui::test]
+    fn non_live_session_with_saved_composer_draft_is_not_blank(cx: &mut TestAppContext) {
+        let (window, other, _) = crate::shell::tests::restored_window(cx);
+        window
+            .update(cx, |shell, _, cx| {
+                assert!(
+                    shell.sessions.view(other).is_none(),
+                    "test requires a non-live session"
+                );
+                shell.sessions.summary_mut(other).unwrap().has_messages = false;
+                shell.sessions.set_composer_draft(other, true);
+                assert!(
+                    !shell.is_blank_session(other, cx),
+                    "non-live session with a saved composer draft must not be treated as blank"
+                );
+                shell.sessions.set_composer_draft(other, false);
+                assert!(
+                    shell.is_blank_session(other, cx),
+                    "clearing the saved composer draft makes the empty non-live session blank again"
+                );
+            })
+            .unwrap();
     }
 }
