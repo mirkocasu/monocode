@@ -91,6 +91,16 @@ pub(super) struct State {
     /// One sign-in per turn, so a rejected authenticate fails instead of looping.
     auth_attempted: bool,
 }
+#[cfg(test)]
+impl State {
+    /// A session already past `session/new`, answering permission requests.
+    pub(super) fn prompting() -> Self {
+        Self {
+            stage: Stage::Prompt,
+            ..Default::default()
+        }
+    }
+}
 
 /// Antigravity's ACP server answers a missing sign-in on `session/new` with
 /// -32000 and "Authentication required". Other -32000 failures must not start OAuth.
@@ -296,7 +306,8 @@ impl Protocol {
         self.clear_agy_background_state();
         self.acp.published_background.clear();
         if matches!(self.request.kind, Kind::Antigravity | Kind::Devin) {
-            for (_, (wire, _, _)) in self.approvals.drain() {
+            self.offers.clear();
+            for (_, (wire, _, _, _)) in self.approvals.drain() {
                 write_json(
                     stdin,
                     json!({"jsonrpc":"2.0","id":wire,"result":{"outcome":{"outcome":"cancelled"}}}),
@@ -312,6 +323,7 @@ impl Protocol {
         {
             self.respond(
                 Control {
+                    approval_instance: None,
                     id,
                     decision: Decision::Deny,
                 },
@@ -1089,6 +1101,7 @@ impl Protocol {
                     let detail = known
                         .map(|call| format!("{}\n{}\n{}", call.name, call.input, call.output))
                         .unwrap_or_else(|| serde_json::to_string_pretty(tool).unwrap_or_default());
+                    let subjects = self.acp_subjects(tool, kind);
                     let id = v["id"].to_string();
                     let mut permission = request.clone();
                     if self.request.kind == Kind::Devin
@@ -1096,14 +1109,16 @@ impl Protocol {
                     {
                         permission["_monocodeOneTime"] = true.into();
                     }
+                    let instance = crate::agent::next_approval_instance();
                     self.approvals.insert(
                         id.clone(),
-                        (v["id"].clone(), ApprovalReply::Acp, permission),
+                        (v["id"].clone(), ApprovalReply::Acp, permission, instance),
                     );
                     if !matches!(self.acp.stage, Stage::Prompt | Stage::Drain)
                         || self.acp.cancelling
                     {
                         self.approvals.remove(&id);
+                        self.offers.remove(&id);
                         write_json(
                             stdin,
                             json!({"jsonrpc":"2.0","id":v["id"],"result":{"outcome":{"outcome":"cancelled"}}}),
@@ -1123,9 +1138,27 @@ impl Protocol {
                     let decided = access::decide(self.request.kind, &self.request.settings, asked);
                     if let Some(decision) = decided {
                         self.acp.planning_denied |= planning && matches!(decision, Decision::Deny);
-                        self.respond(Control { id, decision }, stdin)?;
+                        self.respond(
+                            Control {
+                                approval_instance: None,
+                                id,
+                                decision,
+                            },
+                            stdin,
+                        )?;
+                    } else if self.offer(&id, subjects, &title) {
+                        self.respond(
+                            Control {
+                                approval_instance: None,
+                                id,
+                                decision: Decision::Allow,
+                            },
+                            stdin,
+                        )?;
                     } else {
                         events.push(Event::Approval(Approval {
+                            instance,
+                            remember_scope: self.remember_scope(&id),
                             id,
                             title,
                             detail,
@@ -2532,9 +2565,11 @@ pub(super) fn respond(
     let preference = match &decision {
         Decision::Allow => ["allow_once", "allow_always"],
         Decision::Session => ["allow_always", "allow_once"],
-        Decision::Deny | Decision::KeepOpen | Decision::Answer(_) | Decision::Steer(_) => {
-            ["reject_once", "reject_always"]
-        }
+        Decision::Deny
+        | Decision::Always
+        | Decision::KeepOpen
+        | Decision::Answer(_)
+        | Decision::Steer(_) => ["reject_once", "reject_always"],
     };
     let options: Vec<_> = request["options"]
         .as_array()
@@ -2813,6 +2848,43 @@ mod tests {
         assert_eq!(p.acp.session, "replacement");
         assert_eq!(last(&mut out)["method"], "session/prompt");
     }
+    #[test]
+    fn stale_approval_decisions_do_not_answer_replaced_acp_permissions() {
+        let mut p = protocol(Kind::Cursor);
+        p.acp.stage = Stage::Prompt;
+        let frame = json!({"id":"same", "method":"session/request_permission", "params":{"toolCall":{"kind":"execute"},"options":[{"kind":"allow_once","optionId":"yes"},{"kind":"reject_once","optionId":"no"}]}});
+        let mut out = Vec::new();
+        let first = p.frame(frame.clone(), &mut out).unwrap();
+        let Event::Approval(first) = &first[0] else {
+            panic!("first approval")
+        };
+        let next = p.frame(frame, &mut out).unwrap();
+        let Event::Approval(next) = &next[0] else {
+            panic!("replacement approval")
+        };
+        assert_ne!(first.instance, next.instance);
+        p.respond(
+            Control {
+                id: first.id.clone(),
+                approval_instance: Some(first.instance),
+                decision: Decision::Allow,
+            },
+            &mut out,
+        )
+        .unwrap();
+        assert!(out.is_empty());
+        p.respond(
+            Control {
+                id: next.id.clone(),
+                approval_instance: Some(next.instance),
+                decision: Decision::Deny,
+            },
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(last(&mut out)["result"]["outcome"]["optionId"], "no");
+    }
+
     #[test]
     fn permissions_use_semantic_kinds_and_never_guess_opaque_allow_options() {
         let params = json!({"options":[{"optionId":"opaque-deny","kind":"reject_once"},{"optionId":"opaque-allow","kind":"allow_once"},{"optionId":"opaque-session","kind":"allow_always"}]});
@@ -3430,6 +3502,7 @@ mod tests {
         );
         p.respond(
             Control {
+                approval_instance: None,
                 id: question.id,
                 decision: Decision::Answer(vec![vec!["Blue".into()], vec!["Print".into()]]),
             },

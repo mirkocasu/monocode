@@ -177,10 +177,22 @@ impl Conversation {
             this.set_background(tasks, cx);
         }
         if !stopping {
-            this.turn.extend_approvals(update.approvals);
+            this.sync_approvals(update.approvals, update.approvals_resolved);
+        } else {
+            this.sync_approvals(Vec::new(), update.approvals_resolved);
         }
-        for id in update.approvals_resolved {
-            this.turn.retain_approvals(|approval| approval.id != id);
+        let mut approval_save_failed = false;
+        for (id, error) in update.approvals_save_failed {
+            if this.approval_ui.saving.remove(&id)
+                && this
+                    .turn
+                    .approvals()
+                    .iter()
+                    .any(|approval| approval.id == id)
+            {
+                this.approval_ui.errors.insert(id, error);
+                approval_save_failed = true;
+            }
         }
         for id in update.questions_resolved {
             this.dismiss_questions(|card, cx| card.read(cx).id() == id, cx);
@@ -202,6 +214,7 @@ impl Conversation {
                 if this.turn.controls().is_none_or(|controls| {
                     controls
                         .send(Control {
+                            approval_instance: None,
                             id: reply.id.clone(),
                             decision,
                         })
@@ -224,6 +237,7 @@ impl Conversation {
                 |this, _, request: &crate::questions::KeptOpen, cx| {
                     if let Some(controls) = this.turn.controls() {
                         let _ = controls.send(Control {
+                            approval_instance: None,
                             id: request.id.clone(),
                             decision: Decision::KeepOpen,
                         });
@@ -235,7 +249,10 @@ impl Conversation {
             this.turn.push_question(card, vec![events, keep_open]);
             this.turn.set_status(WAITING_FOR_ANSWER);
         }
-        if !finished && let Some(waiting) = this.waiting_status() {
+        if !finished
+            && !approval_save_failed
+            && let Some(waiting) = this.waiting_status()
+        {
             this.turn.set_status(waiting);
         }
         if finished {
@@ -244,6 +261,8 @@ impl Conversation {
             }
             this.summary.updated_at = monocode_core::time::now_ms();
             this.turn.finish_turn();
+            this.approval_ui.clear();
+            this.mobile_approval_tokens.clear();
             this.turn.set_reply_kept_unsaved(update.kept_unsaved);
             this.clear_background();
             if this.is_remote() {
@@ -354,6 +373,7 @@ fn carries_only_transcript(update: &Update) -> bool {
         background,
         approvals,
         approvals_resolved,
+        approvals_save_failed,
         questions,
         questions_resolved,
         handoff,
@@ -378,6 +398,7 @@ fn carries_only_transcript(update: &Update) -> bool {
         && background.is_none()
         && approvals.is_empty()
         && approvals_resolved.is_empty()
+        && approvals_save_failed.is_empty()
         && questions.is_empty()
         && questions_resolved.is_empty()
         && handoff.is_none()

@@ -21,6 +21,7 @@ pub mod mobile;
 pub mod mono;
 pub mod notes;
 pub mod orphans;
+pub mod permissions;
 pub mod prefs_schema;
 pub mod process;
 pub mod project_appearance;

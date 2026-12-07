@@ -27,6 +27,7 @@ pub enum AppMethod {
     ModelsList,
     AccountsUsage,
     SessionConfigure,
+    SessionRespondApproval,
     SessionHandoff,
     ProjectChanges,
     ProjectWorktrees,
@@ -57,12 +58,13 @@ pub enum AppMethod {
 }
 
 impl AppMethod {
-    pub const ALL: [Self; 32] = [
+    pub const ALL: [Self; 33] = [
         Self::ConversationRead,
         Self::ConversationOlder,
         Self::ModelsList,
         Self::AccountsUsage,
         Self::SessionConfigure,
+        Self::SessionRespondApproval,
         Self::SessionHandoff,
         Self::ProjectChanges,
         Self::ProjectWorktrees,
@@ -99,6 +101,7 @@ impl AppMethod {
             Self::ModelsList => "models.list",
             Self::AccountsUsage => "accounts.usage",
             Self::SessionConfigure => "session.configure",
+            Self::SessionRespondApproval => "session.respondApproval",
             Self::SessionHandoff => "session.handoff",
             Self::ProjectChanges => "project.changes",
             Self::ProjectWorktrees => "project.worktrees",
@@ -1448,6 +1451,28 @@ mod tests {
         let params = json!({"certificate":phone.certificate,"proof":phone.proof(&key).unwrap()});
         host.enroll(&key, &params).unwrap();
         (host, events, phone.fingerprint().unwrap(), dir)
+    }
+
+    #[tokio::test]
+    async fn approval_responses_require_pairing_and_reach_the_existing_command_channel() {
+        let (host, events, peer, _dir) = paired();
+        let request = json!({"version":VERSION,"id":"approval","method":"session.respondApproval", "params":{"conversationId":"mono:m","requestId":"7","token":"instance","decision":"session"}});
+        assert!(host.handle("stranger", request.clone()).await.is_err());
+        assert!(events.try_recv().is_err());
+        let answering = tokio::spawn(async move {
+            let Ok(Event::Request(request)) = events.recv().await else {
+                panic!("expected approval command")
+            };
+            assert_eq!(request.method, AppMethod::SessionRespondApproval);
+            assert_eq!(request.params["conversationId"], "mono:m");
+            assert_eq!(request.params["token"], "instance");
+            request.reply(Ok(json!({"sessionId":"mono:m"})));
+        });
+        assert_eq!(
+            host.handle(&peer, request).await.unwrap()["sessionId"],
+            "mono:m"
+        );
+        answering.await.unwrap();
     }
 
     #[tokio::test]

@@ -533,10 +533,12 @@ fn a_request_resolved_by_the_host_tells_observers_even_when_another_waits(cx: &m
     let view = window.root(cx).unwrap();
     let (marks, _subscription) = marks_seen(cx, &view);
     let approval = |id: &str| monocode_core::agent::Approval {
+        instance: monocode_core::agent::next_approval_instance(),
         id: id.into(),
         title: id.into(),
         detail: String::new(),
         can_remember: false,
+        remember_scope: None,
     };
     window
         .update(cx, |view, _, cx| {

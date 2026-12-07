@@ -1803,10 +1803,12 @@ mod tests {
                 chat_a.update(cx, |chat, cx| {
                     chat.push_approval_for_test(
                         monocode_core::agent::Approval {
+                            instance: monocode_core::agent::next_approval_instance(),
                             id: "req-1".into(),
                             title: "Run tests".into(),
                             detail: "cargo test".into(),
                             can_remember: true,
+                            remember_scope: None,
                         },
                         cx,
                     );
@@ -2337,10 +2339,12 @@ mod tests {
                 chat_a.update(cx, |chat, cx| {
                     chat.push_approval_for_test(
                         monocode_core::agent::Approval {
+                            instance: monocode_core::agent::next_approval_instance(),
                             id: "req-finish".into(),
                             title: "Run tests".into(),
                             detail: "cargo test".into(),
                             can_remember: true,
+                            remember_scope: None,
                         },
                         cx,
                     );

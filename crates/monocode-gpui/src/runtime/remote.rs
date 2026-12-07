@@ -778,6 +778,8 @@ pub(crate) fn approvals(snapshot: &Value) -> Vec<Approval> {
                 return None;
             }
             Some(Approval {
+                // Remote delivery uses the bridge request ID rather than the native protocol.
+                instance: 0,
                 id: approval["requestId"].as_i64()?.to_string(),
                 title: block["tool"]["title"]
                     .as_str()
@@ -790,6 +792,7 @@ pub(crate) fn approvals(snapshot: &Value) -> Vec<Approval> {
                     .unwrap_or("")
                     .into(),
                 can_remember: false,
+                remember_scope: None,
             })
         })
         .collect()
@@ -1069,6 +1072,9 @@ pub(crate) fn run_with_client(
                         next["reply"] = reply(question, answers);
                     }
                     Decision::KeepOpen => continue,
+                    Decision::Always => {
+                        return Err("This remote host cannot remember permissions".into());
+                    }
                     Decision::Steer(_) => {
                         return Err("Steering is not supported by this remote host".into());
                     }

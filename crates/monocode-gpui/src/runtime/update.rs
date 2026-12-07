@@ -45,6 +45,7 @@ pub(crate) struct Update {
     pub(crate) background: Option<Vec<provider::BackgroundTask>>,
     pub(crate) approvals: Vec<Approval>,
     pub(crate) approvals_resolved: Vec<String>,
+    pub(crate) approvals_save_failed: Vec<(String, String)>,
     pub(crate) questions: Vec<Question>,
     pub(crate) questions_resolved: Vec<String>,
     pub(crate) handoff: Option<Option<Handoff>>,
@@ -120,6 +121,7 @@ impl Update {
             background,
             approvals,
             approvals_resolved,
+            approvals_save_failed,
             questions,
             questions_resolved,
             handoff,
@@ -161,8 +163,27 @@ impl Update {
         self.metrics = metrics.or(self.metrics.take());
         self.usage_limit = usage_limit.or(self.usage_limit.take());
         self.background = background.or(self.background.take());
-        self.approvals.extend(approvals);
-        self.approvals_resolved.extend(approvals_resolved);
+        let mut folded_approvals = crate::runtime::ApprovalUpdates {
+            pending: std::mem::take(&mut self.approvals),
+            resolved: std::mem::take(&mut self.approvals_resolved),
+        };
+        for id in approvals_resolved {
+            self.approvals_save_failed
+                .retain(|(failed, _)| failed != &id);
+            folded_approvals.resolve(id);
+        }
+        for approval in approvals {
+            self.approvals_save_failed
+                .retain(|(failed, _)| failed != &approval.id);
+            folded_approvals.request(approval);
+        }
+        self.approvals = folded_approvals.pending;
+        self.approvals_resolved = folded_approvals.resolved;
+        for (id, error) in approvals_save_failed {
+            self.approvals_save_failed
+                .retain(|(failed, _)| failed != &id);
+            self.approvals_save_failed.push((id, error));
+        }
         // The reducer dismisses resolved questions before it shows new ones, so
         // a question asked and resolved within the fold must not reach it.
         self.questions

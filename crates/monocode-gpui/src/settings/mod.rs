@@ -197,6 +197,7 @@ pub(crate) struct SettingsView {
     keybindings: pages::KeybindingsState,
     management: management::State,
     mcp: pages::McpState,
+    permissions: pages::PermissionsState,
     discovery: DiscoveryState,
     connections: pages::ConnectionsState,
     skills: pages::SkillsState,
@@ -362,6 +363,7 @@ impl SettingsView {
             },
             management: management::State::default(),
             mcp: pages::McpState::new(pages::mcp_profiles(cx, &selected_project)),
+            permissions: pages::PermissionsState::default(),
             discovery: DiscoveryState {
                 data: data::Discovery::default(),
                 discovered: Default::default(),
@@ -415,6 +417,9 @@ impl SettingsView {
         self.mcp.health = None;
         self.mcp.health_cache = None;
         self.mcp.accounts = pages::mcp_profiles(cx, &self.discovery.selected_project);
+        if self.section == Section::Permissions {
+            self.refresh_grants(cx);
+        }
         self.appearance.chat_background_file.take();
         self.discover_page(cx);
         cx.notify();

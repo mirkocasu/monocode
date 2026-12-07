@@ -138,6 +138,7 @@ pub(crate) struct Conversation {
     project_appearance: monocode_core::project_appearance::ProjectAppearance,
     accounts: accounts::State,
     approval_ui: approvals::State,
+    mobile_approval_tokens: std::collections::HashMap<String, String>,
     git: git_actions::State,
     response_menu: response_menu::State,
     pending_menu: Option<ComposerMenu>,
@@ -294,7 +295,9 @@ impl Conversation {
     }
     /// What the status line says while a turn waits on the user.
     fn waiting_status(&self) -> Option<&'static str> {
-        if self.turn.has_approvals() {
+        if !self.approval_ui.saving.is_empty() {
+            Some("Saving permission…")
+        } else if self.turn.has_approvals() {
             Some(WAITING_FOR_APPROVAL)
         } else if self.turn.has_questions() {
             Some(WAITING_FOR_ANSWER)
@@ -758,6 +761,7 @@ impl Conversation {
             project_appearance: Default::default(),
             accounts: accounts::State::new(account_usage, account_tick),
             approval_ui: Default::default(),
+            mobile_approval_tokens: Default::default(),
             git: git_actions::State::new(git),
             response_menu: Default::default(),
             pending_menu: None,
@@ -1341,6 +1345,8 @@ impl Conversation {
         let (controls, control_rx) = std::sync::mpsc::channel();
         self.turn.set_controls(controls);
         self.turn.clear_approvals();
+        self.approval_ui.clear();
+        self.mobile_approval_tokens.clear();
         self.turn.clear_questions();
         let (tx, rx) = async_channel::bounded(8);
         let mut run = run;
@@ -2874,6 +2880,8 @@ impl Conversation {
             return;
         }
         self.turn.stop_state();
+        self.approval_ui.clear();
+        self.mobile_approval_tokens.clear();
         self.cancel_usage_resume(cx);
         if self.follow_ups.pause_on_stop() {
             self.save_follow_ups(cx);

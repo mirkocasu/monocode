@@ -172,6 +172,7 @@ struct Snapshot<'a> {
     waiting: Option<&'static str>,
     mono: Option<String>,
     pending: Vec<turns::Pending>,
+    approvals: Value,
     /// A Mono's launched sessions, as the phone's cards show them.
     launches: &'a HashMap<i64, Value>,
     /// The question the agent waits on, as the phone's card shows it; null
@@ -1026,6 +1027,7 @@ impl Shell {
             | AppMethod::SessionHandoff
             | AppMethod::ConversationSend
             | AppMethod::SessionConfigure
+            | AppMethod::SessionRespondApproval
             | AppMethod::SessionResumeUsage
             | AppMethod::SessionResumeUsageAtReset
             | AppMethod::SessionAnswerQuestion
@@ -1194,6 +1196,7 @@ impl Shell {
                 "messages": turns::messages(snapshot.rows),
                 "turns": list.build(&source, start..ids.len()),
                 "busy": snapshot.busy,
+                "approvals": snapshot.approvals,
                 "usageLimit": snapshot.usage_limit,
                 "older": start > 0 || snapshot.history.is_some(),
                 "question": snapshot.question,
@@ -1313,6 +1316,7 @@ impl Shell {
             waiting,
             mono,
             pending: chat.mobile_pending(cx),
+            approvals: chat.mobile_approvals(),
             launches: &launches,
             question: chat.mobile_question(cx),
             history: chat.transcript().read(cx).older_history_cursor(),
@@ -1564,6 +1568,7 @@ impl Shell {
                     built,
                     snapshot.busy,
                     snapshot.question.clone(),
+                    snapshot.approvals.clone(),
                     snapshot.usage_limit.clone(),
                 )
             };
@@ -1589,16 +1594,19 @@ impl Shell {
             if live {
                 watch.saved = None;
             }
-            let (from, older, built, busy, question, usage_limit) = built;
+            let (from, older, built, busy, question, approvals, usage_limit) = built;
             watch.from = from;
             let Some((update, baseline)) = watch::update_arcs(
                 watch.baseline.as_ref(),
-                busy,
-                older,
-                &question,
-                &built,
+                watch::Conversation {
+                    busy,
+                    older,
+                    question: &question,
+                    turns: &built,
+                    approvals: &approvals,
+                    usage_limit: &usage_limit,
+                },
                 incremental,
-                &usage_limit,
             ) else {
                 continue;
             };
@@ -1836,6 +1844,17 @@ impl Shell {
             }
             (AppMethod::SessionDelete, Target::Session(id)) => {
                 self.delete_session(*id, window, cx);
+                Ok(reply)
+            }
+            (AppMethod::SessionRespondApproval, target) => {
+                let view = match target {
+                    Target::Session(id) => self.sessions.view(*id).cloned(),
+                    Target::Mono(mono) => {
+                        self.monos.as_ref().and_then(|m| m.read(cx).open_chat(mono))
+                    }
+                }
+                .ok_or("Open this session on the desktop to respond")?;
+                view.update(cx, |v, cx| v.mobile_respond_approval(params, cx))?;
                 Ok(reply)
             }
             (AppMethod::SessionAnswerQuestion | AppMethod::SessionKeepQuestionOpen, target) => {
@@ -2878,6 +2897,7 @@ fn older_page(
                 waiting: None,
                 mono: look.mono.clone(),
                 pending: Vec::new(),
+                approvals: json!([]),
                 launches: &look.launches,
                 question: Value::Null,
                 history: page.before,
@@ -2943,6 +2963,7 @@ fn saved_snapshot(saved: &Saved) -> Snapshot<'_> {
         waiting: None,
         mono: saved.mono.clone(),
         pending: Vec::new(),
+        approvals: json!([]),
         launches: &saved.launches,
         question: Value::Null,
         history: saved.history,
@@ -3149,6 +3170,61 @@ fn start_model(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn approval_commands_report_missing_sessions_closed_monos_and_stale_requests(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (window, saved, _) = super::super::tests::window(cx);
+        window
+            .update(cx, |shell, window, cx| {
+                let command = AppMethod::SessionRespondApproval;
+                shell.mobile.ids.insert(saved, "saved".into());
+                let params = json!({"conversationId":"saved", "requestId":"7", "token":"old", "decision":"allow"});
+                assert!(
+                    shell
+                        .mobile_session_command(command, &params, window, cx)
+                        .unwrap_err()
+                        .contains("resolved or replaced")
+                );
+                let summary = shell.sessions.summary(saved).unwrap().clone();
+                shell.sessions.evict_view(saved, cx);
+                assert!(
+                    shell
+                        .mobile_session_command(command, &params, window, cx)
+                        .unwrap_err()
+                        .contains("Open this session")
+                );
+                shell.add_loaded(summary, cx);
+                assert!(
+                    shell
+                        .mobile_session_command(
+                            command,
+                            &json!({"conversationId":"missing"}),
+                            window,
+                            cx
+                        )
+                        .unwrap_err()
+                        .contains("no longer available")
+                );
+                let manager = shell.monos.clone().unwrap();
+                let id = manager.update(cx, |m, _| {
+                    m.create_test_mono(vec!["/work/monocode".into()]).id.clone()
+                });
+                assert!(
+                    shell
+                        .mobile_session_command(
+                            command,
+                            &json!({"conversationId":format!("mono:{id}")}),
+                            window,
+                            cx
+                        )
+                        .unwrap_err()
+                        .contains("Open this session")
+                );
+            })
+            .unwrap();
+    }
 
     #[test]
     fn reply_handoff_keeps_split_prompts_and_excludes_later_turns() {

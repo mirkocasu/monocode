@@ -362,6 +362,7 @@ impl Conversation {
             if self.turn.controls().is_some_and(|controls| {
                 controls
                     .send(Control {
+                        approval_instance: None,
                         id: message.id.clone(),
                         decision: Decision::Steer(steer),
                     })

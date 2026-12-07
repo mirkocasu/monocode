@@ -2,11 +2,10 @@
 //! `TranscriptView` does, so the phone and the desktop follow one set of
 //! rules. Pure: rows and turn provenance in, the phone's `Turn` JSON out.
 //!
-//! Known gaps, because native rows do not carry them: approvals are not
-//! persisted, so only the live ones (`Source::pending`) get a "Waiting for
-//! approval on desktop" notice; there are no Mono habits, operator prompts or
-//! background-task labels; and assignment wrappers stay in user text, as the
-//! desktop shows them.
+//! Known gaps, because native rows do not carry them: saved rows do not
+//! retain pending approvals. Live snapshots supply approval notices and cards
+//! separately. There are no Mono habits, operator prompts or background-task
+//! labels; and assignment wrappers stay in user text, as the desktop shows them.
 use crate::activity::Kind;
 pub(crate) use crate::notifications::approvals::PendingInput as Pending;
 use crate::transcript::{self as desk, Presented, attachments, dates, phases, projection};

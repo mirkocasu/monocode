@@ -61,9 +61,12 @@ impl Conversation {
         };
         if !matches!(
             decision,
-            Decision::Allow | Decision::Session | Decision::Deny
+            Decision::Allow | Decision::Session | Decision::Always | Decision::Deny
         ) || (matches!(decision, Decision::Session)
             && !self.turn.approvals()[index].can_remember)
+            || (matches!(decision, Decision::Always)
+                && self.turn.approvals()[index].remember_scope.is_none())
+            || self.approval_ui.saving.contains(request_id)
         {
             return false;
         }
@@ -73,8 +76,10 @@ impl Conversation {
             cx.notify();
             return false;
         };
+        let remembering = matches!(decision, Decision::Always);
         if controls
             .send(Control {
+                approval_instance: Some(self.turn.approvals()[index].instance),
                 id: request_id.to_owned(),
                 decision,
             })
@@ -85,8 +90,18 @@ impl Conversation {
             cx.notify();
             return false;
         }
-        self.turn.remove_approval(index);
-        self.turn.set_status(self.turn_status());
+        if remembering {
+            self.approval_ui.saving.insert(request_id.to_owned());
+        } else {
+            self.turn.remove_approval(index);
+            self.mobile_approval_tokens.remove(request_id);
+        }
+        self.approval_ui.errors.remove(request_id);
+        self.turn.set_status(if remembering {
+            "Saving permission…"
+        } else {
+            self.turn_status()
+        });
         // Request-level observers need an update even if another request remains.
         cx.emit(SessionChanged::Marks);
         cx.notify();

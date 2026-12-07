@@ -636,6 +636,7 @@ impl Protocol {
             let id = v["request_id"].to_string();
             let mut events = Vec::new();
             if self.approvals.remove(&id).is_some() {
+                self.offers.remove(&id);
                 events.push(Event::ApprovalResolved(id.clone()));
             }
             if self.questions.remove(&id).is_some() {

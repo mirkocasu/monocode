@@ -1,5 +1,5 @@
 use crate::store::{Database, locked};
-use monocode_core::agent::{Control, Landing, Settings, TurnRequest};
+use monocode_core::agent::{Approval, Control, Landing, Settings, TurnRequest};
 #[cfg(test)]
 use monocode_core::store::Store;
 use monocode_core::transcript::{
@@ -35,6 +35,26 @@ mod visual_tests;
 use persistence::PendingSave;
 pub(crate) use persistence::{recover_kept, show_kept};
 pub(crate) use update::{End, Update, coalesce};
+
+/// Final transition per provider request ID in one emitted update.
+#[derive(Default)]
+pub(crate) struct ApprovalUpdates {
+    pub(crate) pending: Vec<Approval>,
+    pub(crate) resolved: Vec<String>,
+}
+impl ApprovalUpdates {
+    pub(crate) fn request(&mut self, approval: Approval) {
+        self.resolved.retain(|id| id != &approval.id);
+        self.pending.retain(|a| a.id != approval.id);
+        self.pending.push(approval);
+    }
+    pub(crate) fn resolve(&mut self, id: String) {
+        self.pending.retain(|a| a.id != id);
+        if !self.resolved.contains(&id) {
+            self.resolved.push(id);
+        }
+    }
+}
 
 /// Runs a turn's worker, which blocks for the whole turn, on a thread of its
 /// own: a fixed-size background pool would otherwise starve behind long turns.
@@ -583,8 +603,8 @@ fn run_turn_using(
                 let mut context_changed = false;
                 let mut metrics = None;
                 let mut background = None;
-                let mut approvals = Vec::new();
-                let mut approvals_resolved = Vec::new();
+                let mut approvals = ApprovalUpdates::default();
+                let mut approvals_save_failed = Vec::new();
                 let mut questions = Vec::new();
                 let mut questions_resolved = Vec::new();
                 let mut handoff = None;
@@ -812,11 +832,19 @@ fn run_turn_using(
                         }
                         Event::Approval(approval) => {
                             status = "Waiting for approval".into();
-                            approvals.push(approval);
+                            approvals_save_failed.retain(|(failed, _)| failed != &approval.id);
+                            approvals.request(approval);
                             boundary = true;
                         }
                         Event::ApprovalResolved(id) => {
-                            approvals_resolved.push(id);
+                            approvals_save_failed.retain(|(failed, _)| failed != &id);
+                            approvals.resolve(id);
+                            boundary = true;
+                        }
+                        Event::ApprovalSaveFailed { id, error } => {
+                            status = error.clone();
+                            approvals_save_failed.retain(|(failed, _)| failed != &id);
+                            approvals_save_failed.push((id, error));
                             boundary = true;
                         }
                         Event::Question(question) => {
@@ -884,8 +912,9 @@ fn run_turn_using(
                             context: context_changed.then_some(context),
                             metrics,
                             background,
-                            approvals,
-                            approvals_resolved,
+                            approvals: approvals.pending,
+                            approvals_resolved: approvals.resolved,
+                            approvals_save_failed,
                             questions,
                             questions_resolved,
                             handoff,

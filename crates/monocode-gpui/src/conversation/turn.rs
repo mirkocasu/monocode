@@ -282,6 +282,18 @@ impl State {
     pub(super) fn front_approval(&self) -> Option<&Approval> {
         self.approvals.front()
     }
+    #[cfg(test)]
+    pub(super) fn front_approval_mut(&mut self) -> Option<&mut Approval> {
+        self.approvals.front_mut()
+    }
+    pub(super) fn upsert_approval(&mut self, approval: Approval) {
+        if let Some(current) = self.approvals.iter_mut().find(|a| a.id == approval.id) {
+            *current = approval;
+        } else {
+            self.approvals.push_back(approval);
+        }
+    }
+    #[cfg(test)]
     pub(super) fn extend_approvals(&mut self, approvals: impl IntoIterator<Item = Approval>) {
         self.approvals.extend(approvals);
     }

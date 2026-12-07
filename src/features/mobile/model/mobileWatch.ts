@@ -8,6 +8,7 @@ export type WatchBaseline = {
   older: boolean;
   /** The pending question as last sent, as JSON; "null" for none. */
   question: string;
+  approvals?: string;
   usageLimit?: string;
   order: string[];
   turns: Map<string, string>;
@@ -80,12 +81,14 @@ export function watchUpdate(
     older: boolean;
     turns: MobileTurn[];
     question?: UserQuestionPrompt | null;
+    approvals?: unknown[];
     usageLimit?: MobileUsageLimit | null;
   },
   incremental = false,
 ): { update: object; baseline: WatchBaseline } | null {
   const usageLimit = JSON.stringify(conversation.usageLimit ?? null);
   const question = JSON.stringify(conversation.question ?? null);
+  const approvals = JSON.stringify(conversation.approvals ?? []);
   const turns = new Map(
     conversation.turns.map((turn) => [turn.id, JSON.stringify(turn)]),
   );
@@ -98,6 +101,7 @@ export function watchUpdate(
     baseline.busy === conversation.busy &&
     baseline.older === conversation.older &&
     baseline.question === question &&
+    baseline.approvals === approvals &&
     baseline.usageLimit === usageLimit &&
     changed.length === 0 &&
     baseline.order.length === order.length &&
@@ -131,12 +135,13 @@ export function watchUpdate(
       order,
       turns: replaced,
       ...(patches.length ? { patches } : {}),
+      ...(baseline?.approvals !== approvals ? { approvals: conversation.approvals ?? [] } : {}),
       ...(baseline?.usageLimit !== usageLimit ? { usageLimit: conversation.usageLimit ?? null } : {}),
       ...(baseline?.question !== question
         ? { question: conversation.question ?? null }
         : {}),
     },
-    baseline: { busy, older, question, usageLimit, order, turns },
+    baseline: { busy, older, question, approvals, usageLimit, order, turns },
   };
 }
 
