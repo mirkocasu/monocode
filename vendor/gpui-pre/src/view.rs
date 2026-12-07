@@ -309,9 +309,10 @@ impl<V: View> IntoElement for ViewElement<V> {
     }
 }
 
-struct ViewElementState {
-    prepaint_range: Range<PrepaintStateIndex>,
-    paint_range: Range<PaintIndex>,
+pub(crate) struct ViewElementState {
+    pub(crate) frame_number: u64,
+    pub(crate) prepaint_range: Range<PrepaintStateIndex>,
+    pub(crate) paint_range: Range<PaintIndex>,
     cache_key: ViewElementCacheKey,
     accessed_entities: FxHashSet<EntityId>,
 }
@@ -534,6 +535,7 @@ fn prepaint_view(
                 let text_style = window.text_style();
 
                 if let Some(mut element_state) = element_state
+                    && element_state.frame_number.checked_add(1) == Some(window.frame_number)
                     && element_state.cache_key.bounds == bounds
                     && element_state.cache_key.content_mask == content_mask
                     && element_state.cache_key.text_style == text_style
@@ -549,6 +551,7 @@ fn prepaint_view(
                         .extend_accessed(&element_state.accessed_entities);
                     let prepaint_end = window.prepaint_index();
                     element_state.prepaint_range = prepaint_start..prepaint_end;
+                    element_state.frame_number = 0;
 
                     return (None, element_state);
                 }
@@ -568,6 +571,7 @@ fn prepaint_view(
                 (
                     Some(element),
                     ViewElementState {
+                        frame_number: 0,
                         accessed_entities,
                         prepaint_range: prepaint_start..prepaint_end,
                         paint_range: PaintIndex::default()..PaintIndex::default(),
@@ -608,8 +612,9 @@ fn paint_view(
     window.with_rendered_view(entity_id, |window| {
         let caching_disabled = window.is_inspector_picking(cx);
         if cached && !caching_disabled {
+            let global_id = global_id.unwrap();
             window.with_element_state::<ViewElementState, _>(
-                global_id.unwrap(),
+                global_id,
                 |element_state, window| {
                     let mut element_state = element_state.unwrap();
 
@@ -625,6 +630,10 @@ fn paint_view(
 
                     let paint_end = window.paint_index();
                     element_state.paint_range = paint_start..paint_end;
+                    element_state.frame_number = window.frame_number;
+                    if window.painting_root_element {
+                        window.current_root_cached_views.push(global_id.clone());
+                    }
 
                     ((), element_state)
                 },

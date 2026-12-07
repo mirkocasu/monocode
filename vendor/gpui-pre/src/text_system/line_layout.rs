@@ -494,6 +494,46 @@ pub(crate) struct LineLayoutIndex {
     wrapped_lines_by_hash_index: usize,
 }
 
+impl LineLayoutIndex {
+    pub(crate) fn font_generation(&self) -> usize {
+        self.font_generation
+    }
+
+    pub(crate) fn remap(&self, old_base: &Self, old_end: &Self, new_base: &Self) -> Option<Self> {
+        if self.font_generation != old_base.font_generation
+            || self.font_generation != old_end.font_generation
+            || old_base.font_generation != new_base.font_generation
+        {
+            return None;
+        }
+        if self.lines_index > old_end.lines_index
+            || self.wrapped_lines_index > old_end.wrapped_lines_index
+            || self.lines_by_hash_index > old_end.lines_by_hash_index
+            || self.wrapped_lines_by_hash_index > old_end.wrapped_lines_by_hash_index
+        {
+            return None;
+        }
+        Some(Self {
+            font_generation: new_base.font_generation,
+            lines_index: new_base
+                .lines_index
+                .checked_add(self.lines_index.checked_sub(old_base.lines_index)?)?,
+            wrapped_lines_index: new_base.wrapped_lines_index.checked_add(
+                self.wrapped_lines_index
+                    .checked_sub(old_base.wrapped_lines_index)?,
+            )?,
+            lines_by_hash_index: new_base.lines_by_hash_index.checked_add(
+                self.lines_by_hash_index
+                    .checked_sub(old_base.lines_by_hash_index)?,
+            )?,
+            wrapped_lines_by_hash_index: new_base.wrapped_lines_by_hash_index.checked_add(
+                self.wrapped_lines_by_hash_index
+                    .checked_sub(old_base.wrapped_lines_by_hash_index)?,
+            )?,
+        })
+    }
+}
+
 impl LineLayoutCache {
     pub fn new(
         platform_text_system: Arc<dyn PlatformTextSystem>,

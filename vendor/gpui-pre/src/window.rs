@@ -1110,6 +1110,13 @@ struct RootFrame {
     size: Size<Pixels>,
     prepaint: Range<PrepaintStateIndex>,
     paint: Range<PaintIndex>,
+    cached_views: Vec<GlobalElementId>,
+}
+
+struct PaintIntervalMap {
+    old_start: PaintIndex,
+    old_end: PaintIndex,
+    new_start: PaintIndex,
 }
 
 pub(crate) struct Frame {
@@ -1148,6 +1155,44 @@ pub(crate) struct PrepaintStateIndex {
     line_layout_index: LineLayoutIndex,
 }
 
+impl PrepaintStateIndex {
+    fn remap(&self, old_base: &Self, old_end: &Self, new_base: &Self) -> Option<Self> {
+        if self.hitboxes_index > old_end.hitboxes_index
+            || self.tooltips_index > old_end.tooltips_index
+            || self.deferred_draws_index > old_end.deferred_draws_index
+            || self.dispatch_tree_index > old_end.dispatch_tree_index
+            || self.accessed_element_states_index > old_end.accessed_element_states_index
+        {
+            return None;
+        }
+        Some(Self {
+            hitboxes_index: new_base
+                .hitboxes_index
+                .checked_add(self.hitboxes_index.checked_sub(old_base.hitboxes_index)?)?,
+            tooltips_index: new_base
+                .tooltips_index
+                .checked_add(self.tooltips_index.checked_sub(old_base.tooltips_index)?)?,
+            deferred_draws_index: new_base.deferred_draws_index.checked_add(
+                self.deferred_draws_index
+                    .checked_sub(old_base.deferred_draws_index)?,
+            )?,
+            dispatch_tree_index: new_base.dispatch_tree_index.checked_add(
+                self.dispatch_tree_index
+                    .checked_sub(old_base.dispatch_tree_index)?,
+            )?,
+            accessed_element_states_index: new_base.accessed_element_states_index.checked_add(
+                self.accessed_element_states_index
+                    .checked_sub(old_base.accessed_element_states_index)?,
+            )?,
+            line_layout_index: self.line_layout_index.remap(
+                &old_base.line_layout_index,
+                &old_end.line_layout_index,
+                &new_base.line_layout_index,
+            )?,
+        })
+    }
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct PaintIndex {
     scene_index: usize,
@@ -1160,6 +1205,65 @@ pub(crate) struct PaintIndex {
     tab_handle_index: usize,
     line_layout_index: LineLayoutIndex,
     live_segments_index: usize,
+}
+
+impl PaintIndex {
+    fn remap(&self, base_live: usize, intervals: &[PaintIntervalMap]) -> Option<Self> {
+        let interval = intervals.get(self.live_segments_index.checked_sub(base_live)?)?;
+        let old = &interval.old_start;
+        let old_end = &interval.old_end;
+        let new = &interval.new_start;
+        if self.scene_index > old_end.scene_index
+            || self.mouse_listeners_index > old_end.mouse_listeners_index
+            || self.input_handlers_index > old_end.input_handlers_index
+            || self.cursor_styles_index > old_end.cursor_styles_index
+            || self.accessed_element_states_index > old_end.accessed_element_states_index
+            || self.tab_handle_index > old_end.tab_handle_index
+        {
+            return None;
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        if self.debug_bounds_index > old_end.debug_bounds_index {
+            return None;
+        }
+        Some(Self {
+            scene_index: new
+                .scene_index
+                .checked_add(self.scene_index.checked_sub(old.scene_index)?)?,
+            #[cfg(any(test, feature = "test-support"))]
+            debug_bounds_index: new
+                .debug_bounds_index
+                .checked_add(self.debug_bounds_index.checked_sub(old.debug_bounds_index)?)?,
+            mouse_listeners_index: new.mouse_listeners_index.checked_add(
+                self.mouse_listeners_index
+                    .checked_sub(old.mouse_listeners_index)?,
+            )?,
+            input_handlers_index: new.input_handlers_index.checked_add(
+                self.input_handlers_index
+                    .checked_sub(old.input_handlers_index)?,
+            )?,
+            cursor_styles_index: new.cursor_styles_index.checked_add(
+                self.cursor_styles_index
+                    .checked_sub(old.cursor_styles_index)?,
+            )?,
+            accessed_element_states_index: new.accessed_element_states_index.checked_add(
+                self.accessed_element_states_index
+                    .checked_sub(old.accessed_element_states_index)?,
+            )?,
+            tab_handle_index: new
+                .tab_handle_index
+                .checked_add(self.tab_handle_index.checked_sub(old.tab_handle_index)?)?,
+            line_layout_index: self.line_layout_index.remap(
+                &old.line_layout_index,
+                &old_end.line_layout_index,
+                &new.line_layout_index,
+            )?,
+            live_segments_index: new.live_segments_index.checked_add(
+                self.live_segments_index
+                    .checked_sub(old.live_segments_index)?,
+            )?,
+        })
+    }
 }
 
 impl Frame {
@@ -1341,6 +1445,9 @@ pub struct Window {
     /// Views whose live paint runs again this frame, see [`Window::paint_live`].
     pub(crate) live_views: FxHashSet<EntityId>,
     painting_live: bool,
+    pub(crate) frame_number: u64,
+    pub(crate) painting_root_element: bool,
+    pub(crate) current_root_cached_views: Vec<GlobalElementId>,
     root_frame: Option<RootFrame>,
     focus_listeners: SubscriberSet<(), AnyWindowFocusListener>,
     pub(crate) focus_lost_listeners: SubscriberSet<(), AnyObserver>,
@@ -2251,6 +2358,9 @@ impl Window {
             layout_dirty_views: FxHashSet::default(),
             live_views: FxHashSet::default(),
             painting_live: false,
+            frame_number: 0,
+            painting_root_element: false,
+            current_root_cached_views: Vec::new(),
             root_frame: None,
             focus_listeners: SubscriberSet::new(),
             focus_lost_listeners: SubscriberSet::new(),
@@ -3610,6 +3720,10 @@ impl Window {
                 self.rendered_frame.input_handlers.push(Some(input_handler));
             }
         }
+        self.frame_number = self.frame_number.wrapping_add(1);
+        if self.frame_number == 0 {
+            self.frame_number = 1;
+        }
         if !cx.mode.skip_drawing() {
             self.draw_roots(cx);
             #[cfg(feature = "profiler")]
@@ -3622,6 +3736,8 @@ impl Window {
                     scale_factor,
                 );
             }
+        } else {
+            self.root_frame = None;
         }
         self.dirty_views.clear();
         self.layout_dirty_views.clear();
@@ -3866,18 +3982,20 @@ impl Window {
         let request_layout_start = Instant::now();
         // A frame that only runs live paint again keeps everything the root
         // drew, see `Window::paint_live`.
-        let replay = self
-            .root_frame
-            .take()
-            .filter(|root| {
-                root.size == root_size
-                    && self.dirty_views.is_empty()
-                    && !self.refreshing
-                    && !self.live_views.is_empty()
-                    && self.prompt.is_none()
-                    && cx.active_drag.is_none()
-                    && !self.a11y.is_active()
-            });
+        let font_generation = self.text_system.layout_index().font_generation();
+        let replay = self.root_frame.take().filter(|root| {
+            root.size == root_size
+                && self.dirty_views.is_empty()
+                && !self.refreshing
+                && !self.live_views.is_empty()
+                && self.prompt.is_none()
+                && cx.active_drag.is_none()
+                && !self.a11y.is_active()
+                && root.prepaint.start.line_layout_index.font_generation() == font_generation
+                && root.prepaint.end.line_layout_index.font_generation() == font_generation
+                && root.paint.start.line_layout_index.font_generation() == font_generation
+                && root.paint.end.line_layout_index.font_generation() == font_generation
+        });
         let root_prepaint_start = self.prepaint_index();
         let mut root_element = None;
         if let Some(previous) = replay.as_ref() {
@@ -3940,15 +4058,24 @@ impl Window {
         let paint_start = Instant::now();
         self.invalidator.set_phase(DrawPhase::Paint);
         let root_paint_start = self.paint_index();
-        if let Some(mut element) = root_element {
+        let cached_views = if let Some(mut element) = root_element {
+            self.current_root_cached_views.clear();
+            self.painting_root_element = true;
             element.paint(self, cx);
+            self.painting_root_element = false;
+            mem::take(&mut self.current_root_cached_views)
         } else if let Some(previous) = replay {
-            self.reuse_paint(previous.paint, cx);
-        }
+            let mut intervals = Vec::new();
+            self.reuse_paint_impl(previous.paint.clone(), Some(&mut intervals), cx);
+            self.rebase_root_cached_views(&previous, &root_prepaint, &intervals)
+        } else {
+            Vec::new()
+        };
         self.root_frame = Some(RootFrame {
             size: root_size,
             prepaint: root_prepaint,
             paint: root_paint_start..self.paint_index(),
+            cached_views,
         });
 
         #[cfg(any(feature = "inspector", debug_assertions))]
@@ -4269,6 +4396,22 @@ impl Window {
     /// the views notified with [`App::notify_live`] in place of their old
     /// output.
     pub(crate) fn reuse_paint(&mut self, range: Range<PaintIndex>, cx: &mut App) {
+        self.reuse_paint_impl(range, None, cx);
+    }
+
+    fn reuse_paint_impl(
+        &mut self,
+        range: Range<PaintIndex>,
+        mut intervals: Option<&mut Vec<PaintIntervalMap>>,
+        cx: &mut App,
+    ) {
+        if let Some(intervals) = intervals.as_deref_mut() {
+            let count = range
+                .end
+                .live_segments_index
+                .saturating_sub(range.start.live_segments_index);
+            intervals.reserve(count + 1);
+        }
         let mut cursor = range.start.clone();
         for ix in range.start.live_segments_index..range.end.live_segments_index {
             let segment = &self.rendered_frame.live_segments[ix];
@@ -4278,6 +4421,13 @@ impl Window {
             let opacity = segment.opacity;
             let paint = segment.paint.clone();
             let old = segment.paint_range.clone();
+            if let Some(intervals) = intervals.as_deref_mut() {
+                intervals.push(PaintIntervalMap {
+                    old_start: cursor.clone(),
+                    old_end: old.start.clone(),
+                    new_start: self.paint_index(),
+                });
+            }
             self.reuse_paint_operations(cursor..old.start.clone());
             if self.live_views.contains(&view) {
                 self.content_mask_stack.push(content_mask);
@@ -4294,7 +4444,66 @@ impl Window {
             }
             cursor = old.end;
         }
+        if let Some(intervals) = intervals.as_deref_mut() {
+            intervals.push(PaintIntervalMap {
+                old_start: cursor.clone(),
+                old_end: range.end.clone(),
+                new_start: self.paint_index(),
+            });
+        }
         self.reuse_paint_operations(cursor..range.end);
+    }
+
+    fn rebase_root_cached_views(
+        &mut self,
+        previous: &RootFrame,
+        new_prepaint: &Range<PrepaintStateIndex>,
+        intervals: &[PaintIntervalMap],
+    ) -> Vec<GlobalElementId> {
+        let state_type = TypeId::of::<crate::view::ViewElementState>();
+        let base_live = previous.paint.start.live_segments_index;
+        let mut rebased = Vec::with_capacity(previous.cached_views.len());
+        for global_id in &previous.cached_views {
+            let key = (global_id.clone(), state_type);
+            let Some(state_box) = self
+                .next_frame
+                .element_states
+                .get_mut(&key)
+                .or_else(|| self.rendered_frame.element_states.get_mut(&key))
+            else {
+                continue;
+            };
+            let Some(Some(state)) = state_box
+                .inner
+                .downcast_mut::<Option<crate::view::ViewElementState>>()
+            else {
+                continue;
+            };
+            if state.frame_number.checked_add(1) != Some(self.frame_number) {
+                continue;
+            }
+            let (Some(prepaint_start), Some(prepaint_end), Some(paint_start), Some(paint_end)) = (
+                state.prepaint_range.start.remap(
+                    &previous.prepaint.start,
+                    &previous.prepaint.end,
+                    &new_prepaint.start,
+                ),
+                state.prepaint_range.end.remap(
+                    &previous.prepaint.start,
+                    &previous.prepaint.end,
+                    &new_prepaint.start,
+                ),
+                state.paint_range.start.remap(base_live, intervals),
+                state.paint_range.end.remap(base_live, intervals),
+            ) else {
+                continue;
+            };
+            state.prepaint_range = prepaint_start..prepaint_end;
+            state.paint_range = paint_start..paint_end;
+            state.frame_number = self.frame_number;
+            rebased.push(global_id.clone());
+        }
+        rebased
     }
 
     /// Paints with `paint` now, and keeps it so that [`App::notify_live`] on
@@ -9929,6 +10138,467 @@ mod tests {
                 );
             })
             .unwrap();
+    }
+
+    #[gpui::test]
+    fn test_live_replay_rebases_cached_view_paint_ranges_when_live_text_and_scene_shift(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::{Entity, StyleRefinement, quad};
+
+        struct CachedChrome {
+            renders: usize,
+            inner_quads: Rc<Cell<usize>>,
+        }
+
+        impl Render for CachedChrome {
+            fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+                self.renders += 1;
+                let inner_quads = self.inner_quads.clone();
+                div()
+                    .size_full()
+                    .child("cached chrome heading")
+                    .child(
+                        canvas(
+                            |_, _, _| {},
+                            move |bounds, _, window, cx| {
+                                let style = window.text_style();
+                                let font_size = style.font_size.to_pixels(window.rem_size());
+                                let run = style.to_run("chrome-paint-line".len());
+                                let _ = window.text_system().shape_line(
+                                    "chrome-paint-line".into(),
+                                    font_size,
+                                    &[run],
+                                    None,
+                                );
+                                let inner_quads = inner_quads.clone();
+                                window.paint_live(
+                                    bounds,
+                                    move |bounds, window, _| {
+                                        for _ in 0..inner_quads.get() {
+                                            window.paint_quad(quad(
+                                                bounds,
+                                                px(0.),
+                                                hsla(0.3, 0.5, 0.5, 1.),
+                                                px(0.),
+                                                hsla(0., 0., 0., 0.),
+                                                crate::BorderStyle::Solid,
+                                            ));
+                                        }
+                                    },
+                                    cx,
+                                );
+                            },
+                        )
+                        .size(px(40.)),
+                    )
+                    .child("cached chrome tail")
+            }
+        }
+
+        struct LiveShell {
+            renders: usize,
+            live_lines: Rc<Cell<usize>>,
+            live_quads: Rc<Cell<usize>>,
+            chrome: Entity<CachedChrome>,
+        }
+
+        impl Render for LiveShell {
+            fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+                self.renders += 1;
+                let live_lines = self.live_lines.clone();
+                let live_quads = self.live_quads.clone();
+                div()
+                    .size_full()
+                    .flex()
+                    .child(
+                        canvas(
+                            |_, _, _| {},
+                            move |bounds, _, window, cx| {
+                                let style = window.text_style();
+                                let font_size = style.font_size.to_pixels(window.rem_size());
+                                let live_lines = live_lines.clone();
+                                let live_quads = live_quads.clone();
+                                window.paint_live(
+                                    bounds,
+                                    move |bounds, window, _| {
+                                        for ix in 0..live_lines.get() {
+                                            let text = format!("live-line-{ix}");
+                                            let run = style.to_run(text.len());
+                                            let _ = window.text_system().shape_line(
+                                                text.into(),
+                                                font_size,
+                                                &[run],
+                                                None,
+                                            );
+                                        }
+                                        for _ in 0..live_quads.get() {
+                                            window.paint_quad(quad(
+                                                bounds,
+                                                px(0.),
+                                                hsla(0.1, 0.5, 0.5, 1.),
+                                                px(0.),
+                                                hsla(0., 0., 0., 0.),
+                                                crate::BorderStyle::Solid,
+                                            ));
+                                        }
+                                    },
+                                    cx,
+                                );
+                            },
+                        )
+                        .size(px(40.)),
+                    )
+                    .child(
+                        self.chrome
+                            .clone()
+                            .cached(StyleRefinement::default().size(px(200.))),
+                    )
+            }
+        }
+
+        let live_lines = Rc::new(Cell::new(3));
+        let live_quads = Rc::new(Cell::new(4));
+        let inner_quads = Rc::new(Cell::new(2));
+        let window = cx.add_window(|_, cx| {
+            let chrome = cx.new(|_| CachedChrome {
+                renders: 0,
+                inner_quads: inner_quads.clone(),
+            });
+            LiveShell {
+                renders: 0,
+                live_lines: live_lines.clone(),
+                live_quads: live_quads.clone(),
+                chrome,
+            }
+        });
+
+        // Frame 1: initial draw renders both shell and cached chrome.
+        cx.run_until_parked();
+        let (shell_renders_1, chrome_renders_1, quads_1) = window
+            .read_with(cx, |shell, cx| (shell.renders, shell.chrome.read(cx).renders))
+            .map(|(s, c)| {
+                let quads = cx
+                    .update_window(window.into(), |_, window, _| window.rendered_scene().quads.len())
+                    .unwrap();
+                (s, c, quads)
+            })
+            .unwrap();
+        assert_eq!(chrome_renders_1, 1);
+        assert_eq!(quads_1, 4 + 2);
+
+        // Frame 2: live-only replay frame shrinks live line layouts (3 -> 0) and quads (4 -> 1)
+        // before the cached chrome view, shifting indices in `rendered_frame` and `LineLayoutCache`.
+        live_lines.set(0);
+        live_quads.set(1);
+        inner_quads.set(5);
+        window
+            .update(cx, |shell, _, cx| {
+                cx.notify_live();
+                shell.chrome.update(cx, |_, cx| cx.notify_live());
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let (shell_renders_2, chrome_renders_2) = window
+            .read_with(cx, |shell, cx| (shell.renders, shell.chrome.read(cx).renders))
+            .unwrap();
+        let quads_2 = cx
+            .update_window(window.into(), |_, window, _| window.rendered_scene().quads.len())
+            .unwrap();
+        assert_eq!(shell_renders_2, shell_renders_1, "live frame replays root");
+        assert_eq!(chrome_renders_2, 1, "live frame does not re-render chrome");
+        assert_eq!(quads_2, 1 + 5, "live frame updates both live segments");
+
+        // Frame 3: root becomes dirty while cached chrome stays clean (like opening a handoff).
+        // Chrome reuses its cached paint without panicking or unnecessarily re-rendering.
+        window.update(cx, |_, _, cx| cx.notify()).unwrap();
+        cx.run_until_parked();
+        let (shell_renders_3, chrome_renders_3) = window
+            .read_with(cx, |shell, cx| (shell.renders, shell.chrome.read(cx).renders))
+            .unwrap();
+        let quads_3 = cx
+            .update_window(window.into(), |_, window, _| window.rendered_scene().quads.len())
+            .unwrap();
+        assert_eq!(shell_renders_3, shell_renders_2 + 1);
+        assert_eq!(chrome_renders_3, 1, "cached chrome stays cached after live replay");
+        assert_eq!(quads_3, 1 + 5, "reused chrome keeps exact scene primitives");
+
+        // Frames 4-6: grow live counts across consecutive live-only frames, then dirty root again.
+        live_lines.set(4);
+        live_quads.set(6);
+        inner_quads.set(1);
+        window
+            .update(cx, |shell, _, cx| {
+                cx.notify_live();
+                shell.chrome.update(cx, |_, cx| cx.notify_live());
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        live_lines.set(1);
+        live_quads.set(2);
+        window.update(cx, |_, _, cx| cx.notify_live()).unwrap();
+        cx.run_until_parked();
+
+        window.update(cx, |_, _, cx| cx.notify()).unwrap();
+        cx.run_until_parked();
+        let chrome_renders_6 = window
+            .read_with(cx, |shell, cx| shell.chrome.read(cx).renders)
+            .unwrap();
+        let quads_6 = cx
+            .update_window(window.into(), |_, window, _| window.rendered_scene().quads.len())
+            .unwrap();
+        assert_eq!(
+            chrome_renders_6, 1,
+            "cached chrome stays cached across multiple live replays"
+        );
+        assert_eq!(quads_6, 2 + 1, "scene primitives stay exact across multiple live replays");
+    }
+
+    #[gpui::test]
+    fn test_live_replay_rebases_cached_view_when_tooltip_disappears_between_frames(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::{AnyTooltip, Entity, StyleRefinement, TooltipId};
+
+        struct TooltipText;
+        impl Render for TooltipText {
+            fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .child("tooltip line one")
+                    .child("tooltip line two")
+                    .child("tooltip line three")
+            }
+        }
+
+        struct CachedChrome {
+            renders: usize,
+        }
+        impl Render for CachedChrome {
+            fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+                self.renders += 1;
+                div().size_full().child(
+                    canvas(
+                        |_, _, _| {},
+                        |_, _, window, _| {
+                            let style = window.text_style();
+                            let font_size = style.font_size.to_pixels(window.rem_size());
+                            for ix in 0..3 {
+                                let text = format!("chrome-tooltip-shift-{ix}");
+                                let run = style.to_run(text.len());
+                                let _ = window.text_system().shape_line(
+                                    text.into(),
+                                    font_size,
+                                    &[run],
+                                    None,
+                                );
+                            }
+                        },
+                    )
+                    .size(px(100.)),
+                )
+            }
+        }
+
+        struct TooltipShell {
+            chrome: Entity<CachedChrome>,
+            tooltip_visible: Rc<Cell<bool>>,
+            tooltip_view: Entity<TooltipText>,
+        }
+        impl Render for TooltipShell {
+            fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+                let tooltip_visible = self.tooltip_visible.clone();
+                let tooltip_view = self.tooltip_view.clone();
+                div()
+                    .size_full()
+                    .child(
+                        canvas(
+                            move |_, window, _| -> TooltipId {
+                                let visible = tooltip_visible.clone();
+                                window.set_tooltip(AnyTooltip {
+                                    view: tooltip_view.clone().into(),
+                                    mouse_position: point(px(10.), px(10.)),
+                                    check_visible_and_update: Rc::new(move |_, _, _| visible.get()),
+                                })
+                            },
+                            |bounds, _, window, cx| {
+                                window.paint_live(bounds, |_, _, _| {}, cx);
+                            },
+                        )
+                        .size(px(20.)),
+                    )
+                    .child(
+                        self.chrome
+                            .clone()
+                            .cached(StyleRefinement::default().size(px(150.))),
+                    )
+            }
+        }
+
+        let tooltip_visible = Rc::new(Cell::new(true));
+        let window = cx.add_window(|_, cx| TooltipShell {
+            chrome: cx.new(|_| CachedChrome { renders: 0 }),
+            tooltip_visible: tooltip_visible.clone(),
+            tooltip_view: cx.new(|_| TooltipText),
+        });
+
+        // Frame 1: tooltip prepaints 3 lines before root paint.
+        cx.run_until_parked();
+        assert_eq!(
+            window
+                .read_with(cx, |shell, cx| shell.chrome.read(cx).renders)
+                .unwrap(),
+            1
+        );
+
+        // Frame 2: tooltip hides and a live-only replay frame runs, shifting root paint's
+        // starting line_layout_index down by the tooltip's 3 lines.
+        tooltip_visible.set(false);
+        window.update(cx, |_, _, cx| cx.notify_live()).unwrap();
+        cx.run_until_parked();
+
+        // Frame 3: root becomes dirty while chrome stays clean.
+        window.update(cx, |_, _, cx| cx.notify()).unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            window
+                .read_with(cx, |shell, cx| shell.chrome.read(cx).renders)
+                .unwrap(),
+            1,
+            "cached chrome stays cached when tooltip disappears on live replay"
+        );
+    }
+
+    #[gpui::test]
+    fn test_stale_cached_view_inside_deferred_draw_rerenders_instead_of_reusing_old_frame(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::{Entity, StyleRefinement, deferred};
+
+        struct InnerCached {
+            renders: usize,
+        }
+        impl Render for InnerCached {
+            fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+                self.renders += 1;
+                div().size_full().child(
+                    canvas(
+                        |_, _, _| {},
+                        |_, _, window, _| {
+                            let style = window.text_style();
+                            let font_size = style.font_size.to_pixels(window.rem_size());
+                            for ix in 0..3 {
+                                let text = format!("deferred-inner-{ix}");
+                                let run = style.to_run(text.len());
+                                let _ = window.text_system().shape_line(
+                                    text.into(),
+                                    font_size,
+                                    &[run],
+                                    None,
+                                );
+                            }
+                        },
+                    )
+                    .size(px(80.)),
+                )
+            }
+        }
+
+        struct OuterCached {
+            inner: Entity<InnerCached>,
+        }
+        impl Render for OuterCached {
+            fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(deferred(
+                    div().child(
+                        self.inner
+                            .clone()
+                            .cached(StyleRefinement::default().size(px(80.))),
+                    ),
+                ))
+            }
+        }
+
+        struct DeferredRoot {
+            extra_lines: usize,
+            outer: Entity<OuterCached>,
+        }
+        impl Render for DeferredRoot {
+            fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+                let extra_lines = self.extra_lines;
+                div()
+                    .size_full()
+                    .child(
+                        canvas(
+                            |_, _, _| {},
+                            move |_, _, window, _| {
+                                let style = window.text_style();
+                                let font_size = style.font_size.to_pixels(window.rem_size());
+                                for ix in 0..extra_lines {
+                                    let text = format!("prefix-line-{ix}");
+                                    let run = style.to_run(text.len());
+                                    let _ = window.text_system().shape_line(
+                                        text.into(),
+                                        font_size,
+                                        &[run],
+                                        None,
+                                    );
+                                }
+                            },
+                        )
+                        .size(px(20.)),
+                    )
+                    .child(
+                        self.outer
+                            .clone()
+                            .cached(StyleRefinement::default().size(px(120.))),
+                    )
+            }
+        }
+
+        let window = cx.add_window(|_, cx| {
+            let inner = cx.new(|_| InnerCached { renders: 0 });
+            let outer = cx.new(|_| OuterCached { inner });
+            DeferredRoot {
+                extra_lines: 5,
+                outer,
+            }
+        });
+
+        // Frame 1: outer and inner (inside deferred draw) render fresh.
+        cx.run_until_parked();
+        assert_eq!(
+            window
+                .read_with(cx, |root, cx| root.outer.read(cx).inner.read(cx).renders)
+                .unwrap(),
+            1
+        );
+
+        // Frame 2: root shrinks prefix lines (5 -> 0) while outer reuses its cache.
+        // Inner's ViewElementState is preserved via the reused DeferredDraw without running.
+        window
+            .update(cx, |root, _, cx| {
+                root.extra_lines = 0;
+                cx.notify();
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        // Frame 3: outer becomes dirty and creates a fresh DeferredDraw containing inner.
+        // Because `window.refreshing` is restored before `prepaint_deferred_draws`, inner
+        // must detect its stale frame_number and re-render instead of panicking in reuse_layouts.
+        window
+            .update(cx, |root, _, cx| {
+                root.outer.update(cx, |_, cx| cx.notify());
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            window
+                .read_with(cx, |root, cx| root.outer.read(cx).inner.read(cx).renders)
+                .unwrap(),
+            2
+        );
     }
 }
 
