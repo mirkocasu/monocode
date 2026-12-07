@@ -1166,6 +1166,12 @@ impl Store {
                     if let Some(api_duration_ms) = metrics.api_duration_ms {
                         value["apiDurationMs"] = json!(api_duration_ms);
                     }
+                    if let Some(cost_usd) = metrics.cost_usd {
+                        value["costUsd"] = json!(cost_usd);
+                    }
+                    if let Some(total_cost_usd) = metrics.total_cost_usd {
+                        value["totalCostUsd"] = json!(total_cost_usd);
+                    }
                     fields.push(("turnMetrics", value));
                 }
                 for (key, value) in fields {
@@ -1206,9 +1212,15 @@ impl Store {
             [self.persisted_session_id(id)?],
             |r| Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, Option<i64>>(1)?)),
         ))?;
+        let cache_ttl_ms = self
+            .setting(&format!("cache-ttl:{id}"))?
+            .and_then(|ttl| ttl.parse().ok());
         Ok(used.filter(|u| *u >= 0).map(|used| Usage {
             used: used as u64,
             window: window.filter(|w| *w > 0).map(|w| w as u64),
+            cache_ttl_ms,
+            cost_total_usd: None,
+            compaction_window: None,
         }))
     }
     /// The blocks whose rows this store numbers: an indexed Mono's window, or

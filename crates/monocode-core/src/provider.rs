@@ -140,6 +140,8 @@ pub enum Event {
         used: Option<u64>,
         window: Option<u64>,
     },
+    CacheTtl(u64),
+    CompactionWindow(Option<u64>),
     Metrics(TurnMetrics),
     Approval(Approval),
     ApprovalResolved(String),
@@ -969,6 +971,10 @@ fn run_operation_once(
         protocol.acp = cached.acp;
         protocol.pi = cached.pi;
         protocol.codex.previous_turn = cached.codex.active_turn;
+        protocol
+            .claude
+            .context_usage
+            .carry_over(&cached.claude.context_usage);
         (wire, protocol, true)
     } else {
         if eligible {
@@ -996,6 +1002,16 @@ fn run_operation_once(
     let mut stop_confirmed = false;
     let result: Result<Option<Value>, AttemptError> = (|| {
         protocol.operation = operation;
+        if protocol.request.kind == Kind::Claude
+            && !protocol.request.turn.text_only
+            && matches!(operation, Operation::Turn | Operation::Compact)
+        {
+            if !warm {
+                pending.push(Event::CompactionWindow(None));
+            } else if let Some(window) = protocol.claude.context_usage.last_window() {
+                pending.push(Event::CompactionWindow(Some(window)));
+            }
+        }
         if warm {
             if protocol.request.kind.is_acp() {
                 protocol.acp_resume_warm(&mut stdin)?;

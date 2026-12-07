@@ -151,6 +151,15 @@ pub(crate) struct Conversation {
     /// `/pr` is checking the branch or opening the pull request.
     pr_busy: bool,
     work_item_write: Option<async_channel::Receiver<()>>,
+    meter_open: bool,
+    /// Whether the last paint showed only the ring, and how many times the
+    /// capsule has grown out of that: each growth is one morph animation.
+    meter_morph: std::cell::Cell<(Option<bool>, u32)>,
+    stats_anchor: AnchorSlot,
+    stats_countdown: crate::context_meter::CacheCountdown,
+    /// The auto-compact switch was turned off: messages keep the full history
+    /// even after the cache lapses.
+    keep_full_history: bool,
 }
 
 /// Saves a response as a note in the background and reports the outcome on
@@ -761,6 +770,11 @@ impl Conversation {
             worker_catalog_error: None,
             pr_busy: false,
             work_item_write: None,
+            meter_open: false,
+            meter_morph: Default::default(),
+            stats_anchor: AnchorSlot::default(),
+            stats_countdown: Default::default(),
+            keep_full_history: false,
             summary,
             remote_state: remote::State::default(),
             remote_plans: remote_plans::State::default(),
@@ -1103,12 +1117,7 @@ impl Conversation {
     /// it; the launch is parked whole, so it still carries its request and
     /// mode when it runs. A plain launch that meets a stop waits as a queued
     /// follow-up instead, which the user sees.
-    fn launch_prompt(
-        &mut self,
-        prompt: String,
-        launch: Launch,
-        cx: &mut Context<Self>,
-    ) -> Launched {
+    fn start_prompt(&mut self, prompt: String, launch: Launch, cx: &mut Context<Self>) -> Launched {
         if self.turn.stopping() && launch.is_queueable() {
             let mode = launch.mode.unwrap_or_else(|| self.turn_mode());
             let (composer, composer_error) = self.composer.stash_attachments();
@@ -3132,6 +3141,527 @@ impl Conversation {
             .child(self.workspace_bar(cx))
             .into_any_element()
     }
+    fn current_cache_state(&self) -> Option<monocode_core::context::CacheState> {
+        let stats = monocode_core::context::SessionStats::from_turns(self.turn.receipts().values());
+        stats.started_at?;
+        let ttl = self.composer.context().and_then(|usage| usage.cache_ttl_ms);
+        monocode_core::context::cache_state(
+            &stats,
+            ttl,
+            monocode_core::time::now_ms(),
+            self.turn.busy(),
+        )
+    }
+
+    /// The footer's session meter: context ring, spend and prompt-cache state
+    /// in one capsule, with the details and the auto-compact switch in a
+    /// popover. Each part is hidden when the provider cannot tell.
+    fn session_meter(
+        &self,
+        show_context: bool,
+        can_compact: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        use monocode_core::context::{self as stats_mod, CacheState};
+        /// How long the ring takes to grow into the full capsule.
+        const METER_MORPH: std::time::Duration = std::time::Duration::from_millis(320);
+        /// The widest the cost and cache values get; the unroll opens up to it.
+        const METER_VALUES_MAX: f32 = 140.;
+
+        let stats = stats_mod::SessionStats::from_turns(self.turn.receipts().values());
+        let has_stats = stats.started_at.is_some();
+        let now = monocode_core::time::now_ms();
+        let context = self.composer.context();
+        let ttl = context.and_then(|usage| usage.cache_ttl_ms);
+        let cache = has_stats
+            .then(|| stats_mod::cache_state(&stats, ttl, now, self.turn.busy()))
+            .flatten();
+        let amber: gpui::Hsla = gpui::rgb(crate::ui::WARNING).into();
+        let green: gpui::Hsla = gpui::rgb(crate::ui::SUCCESS).into();
+        let approx = if stats.cost_partial { "≥" } else { "" };
+        let cost = has_stats
+            .then(|| {
+                stats
+                    .cost_usd
+                    .map(|usd| format!("{approx}{}", stats_mod::format_cost(usd)))
+            })
+            .flatten();
+        // The capsule shows the state as a dot and a short value; the words
+        // live in the popover and the accessible label.
+        let (cache_label, cache_dot): (Option<String>, Option<(String, gpui::Hsla, bool)>) =
+            match cache {
+                Some(CacheState::Live) => (
+                    Some("cache live".into()),
+                    Some(("live".into(), green, false)),
+                ),
+                Some(CacheState::Cold) => (
+                    Some("cache cold".into()),
+                    Some(("cold".into(), content(0.35), true)),
+                ),
+                Some(CacheState::Warm {
+                    remaining_ms,
+                    warning,
+                }) => {
+                    let short = stats_mod::format_countdown(remaining_ms);
+                    (
+                        Some(format!("cache {short}")),
+                        Some((short, if warning { amber } else { content(0.35) }, false)),
+                    )
+                }
+                None => (None, None),
+            };
+        self.stats_countdown.sync(
+            cache,
+            cx,
+            |this| this.current_cache_state(),
+            |this| &this.stats_countdown,
+        );
+        let auto_available = self.cache_compaction_available();
+        let auto_on = auto_available && !self.keep_full_history;
+        let pending = auto_on && self.cache_compaction_pending();
+        let ratio = context.and_then(|usage| usage.meter_ratio());
+        if !show_context && cost.is_none() && cache_dot.is_none() && !auto_available {
+            return None;
+        }
+        let open = self.meter_open;
+        let tooltip = context.map(|usage| usage.tooltip());
+        let headline = tooltip
+            .as_ref()
+            .map(|t| t.headline.clone())
+            .unwrap_or_else(|| "No context used yet".into());
+        let detail = tooltip.as_ref().map(|t| t.detail.clone());
+        let capacity = tooltip.as_ref().and_then(|t| t.capacity.clone());
+        let summary = cost
+            .iter()
+            .chain(cache_label.iter())
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let aria = [
+            show_context.then(|| headline.clone()),
+            show_context.then(|| detail.clone()).flatten(),
+            show_context.then(|| capacity.clone()).flatten(),
+            (!summary.is_empty()).then_some(summary),
+            auto_available.then(|| {
+                if auto_on {
+                    "auto-compact on".to_string()
+                } else {
+                    "auto-compact off".to_string()
+                }
+            }),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(", ");
+        let separator = || {
+            div()
+                .w(px(1.))
+                .h(px(10.))
+                .flex_shrink_0()
+                .bg(content(0.12))
+                .into_any_element()
+        };
+        let mut extras: Vec<gpui::AnyElement> = Vec::new();
+        if let Some(cost) = cost.clone() {
+            extras.push(
+                div()
+                    .text_color(content(1.))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .child(cost)
+                    .into_any_element(),
+            );
+        }
+        if let Some((short, color, hollow)) = cache_dot.clone() {
+            extras.push(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .child(
+                        div()
+                            .size(px(6.))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .when(hollow, |d| d.border(px(1.25)).border_color(color))
+                            .when(!hollow, |d| d.bg(color)),
+                    )
+                    .child(
+                        div()
+                            .when(color == amber, |d| d.text_color(amber))
+                            .child(short),
+                    )
+                    .into_any_element(),
+            );
+        }
+        // With only the ring (and maybe the bolt) there is nothing to frame:
+        // the outline and the lopsided padding made it a pill around one dot.
+        let bare = extras.is_empty();
+        // The first paint, and a paint that shrinks back to the ring, take no
+        // animation. Growing into the pill morphs: the outline fades in and the
+        // values unroll beside the ring.
+        let (was_bare, morphs) = self.meter_morph.get();
+        let morphs = if was_bare.is_some_and(|was| was != bare) {
+            morphs + 1
+        } else {
+            morphs
+        };
+        self.meter_morph.set((Some(bare), morphs));
+        let animate = morphs > 0 && !bare && !cx.reduce_motion();
+        let lead = show_context;
+        let mut capsule_children: Vec<gpui::AnyElement> = Vec::new();
+        if show_context {
+            capsule_children
+                .push(crate::context_meter::labeled_ring(ratio.unwrap_or(0.)).into_any_element());
+        }
+        if !extras.is_empty() {
+            let mut row = div()
+                .flex()
+                .items_center()
+                .flex_shrink_0()
+                .gap(px(7.))
+                .overflow_hidden()
+                .when(lead, |d| d.pl(px(7.)));
+            for (ix, part) in extras.into_iter().enumerate() {
+                if lead || ix > 0 {
+                    row = row.child(separator());
+                }
+                row = row.child(part);
+            }
+            // The values clip to a width that opens up to their own.
+            capsule_children.push(if animate {
+                gpui::AnimationExt::with_animation(
+                    row,
+                    ("session-meter-values", morphs),
+                    gpui::Animation::new(METER_MORPH).with_easing(gpui::ease_out_quint()),
+                    |el, t| {
+                        if t >= 1. {
+                            el
+                        } else {
+                            el.max_w(px(METER_VALUES_MAX * t)).opacity(t)
+                        }
+                    },
+                )
+                .into_any_element()
+            } else {
+                row.into_any_element()
+            });
+        }
+        // The bolt marks auto-compact as on, beside the last value.
+        if auto_on {
+            capsule_children.push(
+                div()
+                    .when(!bare || lead, |d| d.ml(px(7.)))
+                    .child(icon("zap", 12.).text_color(content(0.7)))
+                    .into_any_element(),
+            );
+        }
+        let capsule = div()
+            .id("session-meter")
+            .role(Role::Button)
+            .aria_label(format!("Session meter: {aria}"))
+            .aria_expanded(open)
+            .child(self.stats_anchor.probe())
+            .flex_shrink_0()
+            .h(px(26.))
+            .rounded_full()
+            .border_1()
+            .border_color(if bare {
+                gpui::transparent_black()
+            } else {
+                content(0.12)
+            })
+            .when(bare, |d| d.px(px(5.)))
+            .when(!bare, |d| d.pl(px(6.)).pr(px(10.)))
+            .flex()
+            .items_center()
+            .text_size(px(11.))
+            .text_color(content(0.7))
+            .font_features(crate::ui::tabular())
+            .cursor_pointer()
+            .when(open, |d| d.bg(content(0.08)).text_color(content(1.)))
+            .hover(|s| s.bg(content(0.08)).text_color(content(1.)))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .children(capsule_children)
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.meter_open = !this.meter_open;
+                cx.notify();
+            }));
+        let capsule = if animate {
+            gpui::AnimationExt::with_animation(
+                capsule,
+                ("session-meter-shell", morphs),
+                gpui::Animation::new(METER_MORPH).with_easing(gpui::ease_out_quint()),
+                |el, t| {
+                    el.border_color(content(0.12 * t))
+                        .pl(px(5. + t))
+                        .pr(px(5. + 5. * t))
+                },
+            )
+            .into_any_element()
+        } else {
+            capsule.into_any_element()
+        };
+
+        let popover_body = open.then(|| {
+            let percent = |hit: Option<f64>| hit.map_or("n/a".to_string(), |h| format!("{h:.0}%"));
+            let rewrite = (cache == Some(CacheState::Cold))
+                .then(|| context.map(|usage| usage.used))
+                .flatten()
+                .filter(|used| *used > 0)
+                .map(|used| {
+                    format!(
+                        "Next message re-writes ~{} tokens to cache",
+                        stats_mod::format_tokens(used)
+                    )
+                });
+            let ring_color = match ratio {
+                Some(r) if r >= 0.9 => gpui::rgb(crate::ui::DANGER).into(),
+                Some(r) if r >= 0.75 => amber,
+                _ => content(0.6),
+            };
+            let mut sections: Vec<gpui::AnyElement> = Vec::new();
+            if show_context {
+                sections.push(
+                    meter_section("Context")
+                        .child(meter_row(
+                            headline.clone(),
+                            detail.clone().unwrap_or_default(),
+                            true,
+                        ))
+                        .child(
+                            div()
+                                .h(px(4.))
+                                .my(px(6.))
+                                .rounded(px(2.))
+                                .bg(content(0.1))
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(gpui::relative(ratio.unwrap_or(0.)))
+                                        .rounded(px(2.))
+                                        .bg(ring_color),
+                                ),
+                        )
+                        .when_some(capacity.clone(), |d, capacity| {
+                            d.child(
+                                div()
+                                    .text_size(px(11.))
+                                    .line_height(px(16.))
+                                    .text_color(content(0.5))
+                                    .font_features(crate::ui::tabular())
+                                    .child(capacity),
+                            )
+                        })
+                        .when(can_compact, |d| {
+                            d.child(
+                                div()
+                                    .id("compact-context")
+                                    .role(Role::Button)
+                                    .aria_label("Compact context")
+                                    .mt(px(8.))
+                                    .h(px(24.))
+                                    .px(px(8.))
+                                    .rounded_md()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .text_size(px(11.))
+                                    .text_color(content(0.8))
+                                    .bg(content(0.08))
+                                    .hover(|s| s.bg(content(0.14)).text_color(content(1.)))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .child("Compact context")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.meter_open = false;
+                                        this.compact_context(cx);
+                                    })),
+                            )
+                        })
+                        .into_any_element(),
+                );
+            }
+            if has_stats {
+                sections.push(
+                    meter_section("Prompt cache")
+                        .when_some(cache_label.clone(), |d, label| {
+                            d.child(meter_row(
+                                "Status".into(),
+                                label.trim_start_matches("cache ").to_string(),
+                                false,
+                            ))
+                        })
+                        .child(meter_row(
+                            "Hit rate".into(),
+                            format!(
+                                "{} session · {} last turn",
+                                percent(stats.session_hit_percent),
+                                percent(stats.last_hit_percent)
+                            ),
+                            false,
+                        ))
+                        .child(meter_row(
+                            "Tokens".into(),
+                            format!(
+                                "{} read · {} written",
+                                stats_mod::format_tokens(stats.cache_read_tokens),
+                                stats_mod::format_tokens(stats.cache_write_tokens)
+                            ),
+                            false,
+                        ))
+                        .children(rewrite.map(|text| {
+                            div()
+                                .mt(px(4.))
+                                .text_size(px(11.))
+                                .line_height(px(16.))
+                                .text_color(amber)
+                                .child(text)
+                        }))
+                        .into_any_element(),
+                );
+                sections.push(
+                    meter_section("Session")
+                        .when_some(cost.clone(), |d, cost| {
+                            d.child(meter_row("Cost (API list price)".into(), cost, false))
+                        })
+                        .child(meter_row(
+                            "Agent worked".into(),
+                            stats_mod::format_span(stats.working_ms),
+                            false,
+                        ))
+                        .into_any_element(),
+                );
+            }
+            if auto_available {
+                let accent = accent_color();
+                sections.push(
+                    meter_section_bare()
+                        .child(
+                            div()
+                                .id("auto-compact")
+                                .role(Role::Switch)
+                                .aria_label("Auto-compact")
+                                .aria_description(
+                                    "Compact a large thread when the prompt cache expires.",
+                                )
+                                .flex()
+                                .items_start()
+                                .gap(px(10.))
+                                .cursor_pointer()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .child(
+                                    div()
+                                        .mt(px(1.))
+                                        .relative()
+                                        .w(px(28.))
+                                        .h(px(16.))
+                                        .flex_shrink_0()
+                                        .rounded_full()
+                                        .bg(if auto_on { accent } else { content(0.18) })
+                                        .child(
+                                            div()
+                                                .absolute()
+                                                .top(px(2.))
+                                                .left(px(if auto_on { 14. } else { 2. }))
+                                                .size(px(12.))
+                                                .rounded_full()
+                                                .bg(gpui::white()),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .child(
+                                            div()
+                                                .text_size(px(12.))
+                                                .line_height(px(18.))
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(content(1.))
+                                                .child("Auto-compact"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .line_height(px(15.))
+                                                .text_color(content(0.5))
+                                                .child(
+                                                    "Compact a large thread when the prompt cache expires.",
+                                                ),
+                                        ),
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.keep_full_history = !this.keep_full_history;
+                                    cx.notify();
+                                })),
+                        )
+                        .into_any_element(),
+                );
+            }
+            let mut body = div().flex().flex_col();
+            for (ix, section) in sections.into_iter().enumerate() {
+                body = body.child(
+                    div()
+                        .when(ix > 0, |d| {
+                            d.mt(px(11.))
+                                .pt(px(11.))
+                                .border_t_1()
+                                .border_color(content(0.1))
+                        })
+                        .child(section),
+                );
+            }
+            body
+        });
+        Some(
+            div()
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .gap(px(8.))
+                .when(pending, |d| {
+                    d.child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(content(0.45))
+                            .child("Compacts next"),
+                    )
+                })
+                .child(capsule)
+                .when_some(popover_body, |d, body| {
+                    d.child(
+                        popover(
+                            "session-meter-popover",
+                            Anchor::Slot(self.stats_anchor.clone()),
+                        )
+                        .side(Side::Top)
+                        .align(crate::popover::Align::End)
+                        .gap(7.)
+                        .width(290.)
+                        .padding(12.)
+                        .ignore(self.stats_anchor.clone())
+                        .on_dismiss({
+                            let this = cx.entity().downgrade();
+                            move |_, cx| {
+                                let _ = this.update(cx, |this, cx| {
+                                    this.meter_open = false;
+                                    cx.notify();
+                                });
+                            }
+                        })
+                        .child(body),
+                    )
+                })
+                .into_any_element(),
+        )
+    }
+
     fn workspace_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let draft = !self.summary.has_messages;
         let can_pick_workspace = draft || self.settings.worktree_removed;
@@ -3204,12 +3734,15 @@ impl Conversation {
         } else {
             self.git.branch_cloned()
         };
-        let show_context = self
+        let ratio = self
             .composer
             .context()
-            .and_then(|usage| usage.ratio())
-            .is_some()
-            || draft;
+            .and_then(|usage| usage.meter_ratio());
+        let show_context = ratio.is_some_and(|ratio| ratio > 0.);
+        let can_compact = !new
+            && !self.turn.busy()
+            && self.summary.provider_id.is_some()
+            && monocode_core::provider::supports_compact(Kind::from_id(&self.summary.provider));
         div()
             .min_w_0()
             .flex()
@@ -3250,6 +3783,8 @@ impl Conversation {
                 div()
                     .ml_auto()
                     .flex_shrink_0()
+                    // The session meter's height, so the bar holds still when it appears.
+                    .min_h(px(26.))
                     .flex()
                     .items_center()
                     .gap(px(8.))
@@ -3287,9 +3822,7 @@ impl Conversation {
                             )
                         },
                     )
-                    .when(show_context, |d| {
-                        d.child(self.context_meter("context-meter", "context-tooltip", cx))
-                    }),
+                    .children(self.session_meter(show_context, can_compact, cx)),
             )
     }
 
@@ -4068,6 +4601,41 @@ fn composer_surface(radius: f32) -> impl IntoElement {
     .top_0()
     .left_0()
     .size_full()
+}
+/// A titled block inside the session meter's popover.
+fn meter_section(title: &'static str) -> gpui::Div {
+    div().flex().flex_col().child(
+        div()
+            .mb(px(6.))
+            .text_size(px(11.))
+            .line_height(px(14.))
+            .font_weight(gpui::FontWeight::MEDIUM)
+            .text_color(content(0.5))
+            .child(title),
+    )
+}
+fn meter_section_bare() -> gpui::Div {
+    div().flex().flex_col()
+}
+/// A label and value, `strong` for the block's headline figure.
+fn meter_row(name: String, value: String, strong: bool) -> gpui::Div {
+    div()
+        .flex()
+        .justify_between()
+        .gap(px(12.))
+        .text_size(px(12.))
+        .line_height(px(18.))
+        .child(
+            div()
+                .text_color(if strong { content(1.) } else { content(0.5) })
+                .child(name),
+        )
+        .child(
+            div()
+                .text_size(px(11.))
+                .text_color(if strong { content(0.5) } else { content(1.) })
+                .child(value),
+        )
 }
 // The quiet controls in the bar under the box.
 fn bar_trigger(
