@@ -194,7 +194,7 @@ struct Saved {
 enum Stream {
     BeginAssistant,
     Text(String),
-    Tool(monocode_core::tool::ToolCall),
+    Tool(Box<monocode_core::tool::ToolCall>),
     Finished(Result<(), String>),
 }
 /// One answer's stream: the thread's size so far, active tool rows, and whether it was cut.
@@ -861,7 +861,7 @@ impl Btw {
                             Event::BeginAssistant => tx.send_blocking(Stream::BeginAssistant).map_err(|_| "Side question closed".to_owned())?,
                             Event::Text(text) => tx.send_blocking(Stream::Text(text)).map_err(|_| "Side question closed".to_owned())?,
                             Event::Tool(tool) if allow_tools && is_read_only_side_tool(&tool) => {
-                                tx.send_blocking(Stream::Tool(tool)).map_err(|_| "Side question closed".to_owned())?;
+                                tx.send_blocking(Stream::Tool(Box::new(tool))).map_err(|_| "Side question closed".to_owned())?;
                             }
                             Event::Tool(_) | Event::Approval(_) | Event::Question(_) => return Err("The side-question provider attempted to use tools or request input.".into()),
                             _ => {}
@@ -999,6 +999,7 @@ impl Btw {
                         }
                     }
                     Stream::Tool(tool) => {
+                        let tool = *tool;
                         let ix = if let Some(&ix) = progress
                             .tool_rows
                             .get(&tool.id)
@@ -3031,10 +3032,10 @@ mod tests {
         let mut grep = monocode_core::tool::ToolCall::new("toolu_1", "Grep");
         grep.input = r#"{"pattern":"auth"}"#.into();
         tx.try_send(Stream::Text("Let me check.".into())).unwrap();
-        tx.try_send(Stream::Tool(grep.clone())).unwrap();
+        tx.try_send(Stream::Tool(Box::new(grep.clone()))).unwrap();
         grep.state = monocode_core::tool::ToolState::Completed;
         grep.output = "src/auth.ts".into();
-        tx.try_send(Stream::Tool(grep)).unwrap();
+        tx.try_send(Stream::Tool(Box::new(grep))).unwrap();
         tx.try_send(Stream::BeginAssistant).unwrap();
         tx.try_send(Stream::Text("Auth is in src/auth.ts.".into()))
             .unwrap();

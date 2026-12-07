@@ -1037,7 +1037,7 @@ impl Conversation {
         });
         cx.spawn(async move |_, cx| {
             let raw = work.await;
-            let _ = cx.update(|cx| {
+            cx.update(|cx| {
                 let history = cx.default_global::<PromptHistory>();
                 if history.hydrated {
                     return;
