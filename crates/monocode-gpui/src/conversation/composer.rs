@@ -209,6 +209,9 @@ impl State {
     pub(super) fn set_context_hovered(&mut self, hovered: bool) {
         self.context_hovered = hovered;
     }
+    pub(super) fn draft_has_value(&self) -> bool {
+        self.draft_has_value
+    }
     pub(super) fn set_draft_has_value(&mut self, has_value: bool) -> bool {
         let changed = self.draft_has_value != has_value;
         self.draft_has_value = has_value;

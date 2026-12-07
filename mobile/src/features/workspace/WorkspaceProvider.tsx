@@ -77,7 +77,13 @@ type Workspace = {
     choice?: StartChoice,
     attachments?: Attachment[],
   ) => Promise<string>;
-  sendMessage: (conversationId: string, text: string, attachments?: Attachment[]) => Promise<void>;
+  sendMessage: (
+    conversationId: string,
+    text: string,
+    attachments?: Attachment[],
+    /** The desktop composer revision the text was based on. */
+    draftRev?: number,
+  ) => Promise<void>;
   stop: (conversationId: string) => Promise<void>;
   respondApproval: (
     conversationId: string,
@@ -525,7 +531,12 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   );
   // The message shows at once, as its own turn, until the desktop's transcript
   // has one more user message than when it was sent.
-  const sendMessage = useCallback(async (conversationId: string, text: string, attachments: Attachment[] = []) => {
+  const sendMessage = useCallback(async (
+    conversationId: string,
+    text: string,
+    attachments: Attachment[] = [],
+    draftRev?: number,
+  ) => {
     const changes = modelChanges.current;
     const scope = modelChangeScope(desktop, conversationId);
     for (let change = changes.get(scope); change; change = changes.get(scope)) {
@@ -569,6 +580,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         conversationId,
         text,
         ...(attachments.length ? { attachments: toWire(attachments) } : {}),
+        ...(draftRev !== undefined ? { draftRev } : {}),
       });
     } catch (reason) {
       setPending((previous) => withoutKey(previous, conversationId));

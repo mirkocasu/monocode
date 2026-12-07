@@ -1,6 +1,8 @@
 //! A paired phone browses and drives this workspace. The core host pairs and
 //! serves devices; the shell answers their requests from its own state, through
 //! the same paths as the sidebar, composer and Changes panel.
+mod composer;
+
 use super::{new_chat_choice::hidden_providers, *};
 use crate::{
     accounts::Tone,
@@ -88,6 +90,7 @@ struct CatalogEntry {
     project: String,
     summary: Session,
     live: Option<mobile_catalog::LiveSession>,
+    draft: bool,
 }
 
 enum Receipt {
@@ -568,6 +571,7 @@ impl Shell {
             .filter(|id| !self.sessions.is_sidebar_hidden(**id))
             .filter_map(|&id| {
                 let metadata = self.session_metadata(id, cx)?;
+                let draft = metadata.has_any_draft();
                 let summary = metadata.summary;
                 if summary.archived
                     || !summary.has_messages
@@ -607,6 +611,7 @@ impl Shell {
                     project: project_id(project),
                     summary: summary.clone(),
                     live,
+                    draft,
                 })
             })
             .collect()
@@ -804,14 +809,16 @@ impl Shell {
                 } else {
                     String::new()
                 };
-                sessions.push(mobile_catalog::session(
+                let mut session = mobile_catalog::session(
                     &entry.summary,
                     id,
                     &entry.project,
                     &metadata,
                     entry.live.as_ref(),
                     &branch,
-                ));
+                );
+                session.draft = entry.draft;
+                sessions.push(session);
             }
             sessions.sort_by_key(|s| std::cmp::Reverse(s.updated_at));
             let monos: Vec<CatalogMono> = monos
@@ -1017,6 +1024,7 @@ impl Shell {
                 request.reply(Ok(project::file_highlight(&job, from)));
             }
             AppMethod::ProjectGitAction => self.mobile_git_action(request, cx),
+            AppMethod::ComposerRead => self.mobile_composer_read(request, cx),
             AppMethod::ProjectChanges
             | AppMethod::ProjectWorktrees
             | AppMethod::ProjectFiles
@@ -1026,6 +1034,7 @@ impl Shell {
             AppMethod::SessionStart
             | AppMethod::SessionHandoff
             | AppMethod::ConversationSend
+            | AppMethod::ComposerWrite
             | AppMethod::SessionConfigure
             | AppMethod::SessionRespondApproval
             | AppMethod::SessionResumeUsage
@@ -1846,6 +1855,7 @@ impl Shell {
                 self.delete_session(*id, window, cx);
                 Ok(reply)
             }
+            (AppMethod::ComposerWrite, _) => self.mobile_composer_write(params, cx),
             (AppMethod::SessionRespondApproval, target) => {
                 let view = match target {
                     Target::Session(id) => self.sessions.view(*id).cloned(),
@@ -1898,6 +1908,8 @@ impl Shell {
             let text = message_text(&request.params)?;
             Ok::<_, String>((target, text))
         })();
+        // The composer revision the phone's text was based on.
+        let draft_rev = request.params["draftRev"].as_u64();
         let (target, text) = match staged {
             Ok(staged) => staged,
             Err(error) => return finish(self, request, Err(error)),
@@ -1911,7 +1923,10 @@ impl Shell {
                         let view = this
                             .ensure_session(*id, cx)
                             .ok_or("Session is no longer available")?;
-                        view.update(cx, |v, cx| v.mobile_submit(text, attachments, cx));
+                        view.update(cx, |v, cx| {
+                            v.clear_composer_text_sent_from_phone(&text, draft_rev, cx);
+                            v.mobile_submit(text, attachments, cx)
+                        });
                         this.mobile.started.insert(*id);
                         Ok(())
                     }
@@ -3277,6 +3292,13 @@ mod tests {
                     entries[0].live.is_none(),
                     "history must not need an open desktop view"
                 );
+                shell.sessions.set_draft(saved, true);
+                assert!(shell.mobile_catalog_sessions(&paths, cx)[0].draft);
+                shell.sessions.set_draft(saved, false);
+                shell.sessions.set_composer_draft(saved, true);
+                assert!(shell.mobile_catalog_sessions(&paths, cx)[0].draft);
+                shell.sessions.set_composer_draft(saved, false);
+                assert!(!shell.mobile_catalog_sessions(&paths, cx)[0].draft);
                 shell.add_loaded(summary, cx);
                 let view = shell.sessions[&saved].clone();
                 shell.sessions.set_sidebar_hidden(saved, true);

@@ -226,6 +226,7 @@ function sameRow(a: SessionSummary, b: SessionSummary) {
     (a.id === b.id &&
       a.title === b.title &&
       a.busy === b.busy &&
+      a.draft === b.draft &&
       a.updatedAt === b.updatedAt &&
       a.workItem?.kind === b.workItem?.kind &&
       a.workItem?.number === b.workItem?.number &&

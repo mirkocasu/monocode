@@ -100,7 +100,6 @@ impl Conversation {
             return false;
         };
         let is_composer_builtin = [
-            Builtin::Draft,
             Builtin::Orchestrator,
             Builtin::Operator,
             Builtin::Plan,

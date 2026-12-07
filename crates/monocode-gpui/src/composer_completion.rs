@@ -60,7 +60,6 @@ enum Glyph {
 /// The composer's own slash commands.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(crate) enum Builtin {
-    Draft,
     Orchestrator,
     Operator,
     Plan,
@@ -78,7 +77,6 @@ pub(crate) enum Builtin {
 impl Builtin {
     pub(crate) const fn name(self) -> &'static str {
         match self {
-            Self::Draft => "draft",
             Self::Orchestrator => "orchestrator",
             Self::Operator => "operator",
             Self::Plan => "plan",
@@ -107,7 +105,6 @@ impl Builtin {
     /// The composer mode picking this command turns on.
     pub(crate) fn mode(self) -> Option<input::Command> {
         match self {
-            Self::Draft => Some(input::Command::Draft),
             Self::Orchestrator => Some(input::Command::Orchestrator),
             Self::Operator => Some(input::Command::Operator),
             Self::Plan => Some(input::Command::Plan),
@@ -147,16 +144,6 @@ const fn entry(id: Builtin, label: &'static str, detail: &'static str) -> Entry 
 
 /// In the bare slash menu's order.
 const BUILTINS: &[Entry] = &[
-    Entry {
-        mode: true,
-        known: false,
-        glyph: Glyph::Mode(input::Command::Draft),
-        ..entry(
-            Builtin::Draft,
-            "Draft",
-            "Save this message without starting the agent",
-        )
-    },
     Entry {
         mode: true,
         glyph: Glyph::Mode(input::Command::Orchestrator),
@@ -1632,7 +1619,7 @@ mod tests {
             Builtin::AddToFolder.consume("/add-to-folder  Work"),
             Some("Work")
         );
-        assert_eq!(Builtin::Draft.consume("/drafts"), None);
+        assert_eq!(Builtin::Plan.consume("/plans"), None);
         assert!(Builtin::Compact.is_typed("/Compact"));
         assert!(!Builtin::Compact.is_typed("/compact now"));
         assert!(Builtin::Mcp.is_typed("/mcp"));
@@ -1756,7 +1743,6 @@ mod tests {
                 assert_eq!(
                     commands,
                     [
-                        "/draft",
                         "/orchestrator",
                         "/operator",
                         "/plan",
@@ -1812,7 +1798,7 @@ mod tests {
             .unwrap();
         window
             .update(cx, |view, _, cx| {
-                view.skills = ["zebra", "alpha", "plan", "draft"]
+                view.skills = ["zebra", "alpha", "plan", "operator"]
                     .into_iter()
                     .map(|name| DiscoveredSkill {
                         name: name.into(),

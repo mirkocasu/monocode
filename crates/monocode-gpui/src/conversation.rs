@@ -127,6 +127,7 @@ pub(crate) struct Conversation {
     _review_events: Subscription,
     _review_observation: Subscription,
     composer: composer::State,
+    composer_draft: follow_up::ComposerDraft,
     _shell_submission: Subscription,
     shell: shell::State,
     prompt_history_cursor: monocode_core::composer::PromptHistoryCursor,
@@ -649,6 +650,7 @@ impl Conversation {
             if this.composer.set_draft_has_value(has_value) || shell_changed {
                 cx.notify();
             }
+            this.queue_composer_draft(cx);
             this.open_typed_btw(cx);
         });
         input.update(cx, |input, _| input.set_alternate_submit(true));
@@ -748,6 +750,7 @@ impl Conversation {
             _review_events: review_events,
             _review_observation: review_observation,
             composer,
+            composer_draft: Default::default(),
             _shell_submission: shell_submission,
             shell: Default::default(),
             prompt_history_cursor: Default::default(),
@@ -860,6 +863,8 @@ impl Conversation {
                 if draft.is_some() {
                     this.summary.has_messages = true;
                 }
+                this.adopt_saved_draft(cx);
+                let draft = this.follow_ups.draft().cloned();
                 this.transcript
                     .update(cx, |view, cx| view.set_saved_draft(draft, cx));
                 // The composer may have a newer revision while history loads;
@@ -1003,10 +1008,6 @@ impl Conversation {
         if !self.turn.loaded()
             || (self.turn.preparing_worktree() && !self.turn.busy() && !self.turn.stopping())
         {
-            return;
-        }
-        if self.draft_active(cx) {
-            self.save_message_draft(cx);
             return;
         }
         if !self.composer.folder_selected()
@@ -2673,15 +2674,10 @@ impl Conversation {
                             .icon_color(crate::ui::tinted(FUCHSIA_300, 0.65))
                             .badge("v1")
                             .description("Plan and coordinate agent work"),
-                        MenuAction::new("draft", "Draft")
-                            .icon("circle-dashed-hi")
-                            .description("Save this message without starting the agent")
-                            .disabled(self.turn.busy() || self.follow_ups.has_draft()),
                     ]
                     .into_iter()
                     .map(|action| {
                         let checked = match input::Command::from_name(&action.id) {
-                            Some(input::Command::Draft) => self.draft_active(cx),
                             Some(input::Command::Operator) => {
                                 self.turn_mode() == Some(input::Command::Operator)
                                     || self.operator_enabled_in_thread()
@@ -3865,20 +3861,18 @@ impl Conversation {
     // A solid submit, dimmed while empty; Stop while busy.
     fn action(&self, has_value: bool, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let busy = (self.responding() || self.shell_running()) && !has_value;
-        let draft = self.draft_active(cx);
         let modifiers = window.modifiers();
         let alternate = if cfg!(target_os = "macos") {
             modifiers.platform
         } else {
             modifiers.control
         };
-        let follow_up = (has_value && !draft)
+        let follow_up = has_value
             .then(|| self.follow_up_action(alternate, cx))
             .flatten();
         let enabled = !self.composer.attachments().reading
             && (!self.turn.preparing_worktree() || self.turn.busy() || self.turn.stopping())
-            && (busy || (has_value && self.turn.loaded()))
-            && (busy || !draft || (!self.turn.busy() && !self.follow_ups.has_draft()));
+            && (busy || (has_value && self.turn.loaded()));
         let shell = !busy && self.composer.input().read(cx).shell_mode();
         if shell {
             let can_run = enabled && self.composer.input().read(cx).shell_command().is_some();
@@ -3922,8 +3916,6 @@ impl Conversation {
         let face = crate::send_morph::Face {
             action: if busy {
                 Action::Stop
-            } else if draft {
-                Action::SaveDraft
             } else {
                 follow_up.unwrap_or(Action::Send)
             },
@@ -4472,7 +4464,10 @@ impl Render for Conversation {
             let focus = self.composer.input().focus_handle(cx);
             self.composer.set_input_focus([
                 cx.on_focus(&focus, window, |_, _, cx| cx.notify()),
-                cx.on_blur(&focus, window, |_, _, cx| cx.notify()),
+                cx.on_blur(&focus, window, |this, _, cx| {
+                    this.flush_composer_draft(cx);
+                    cx.notify();
+                }),
             ]);
         }
         if !self.response_menu.has_events() {

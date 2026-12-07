@@ -43,7 +43,7 @@ pub(super) fn turn_mode(settings: &Settings) -> Option<input::Command> {
         None
     }
 }
-/// Draft is the composer's own selection and sets no turn mode.
+/// Sets the next turn's mode.
 pub(super) fn set_turn_mode(settings: &mut Settings, mode: Option<input::Command>) {
     settings.plan = mode == Some(input::Command::Plan);
     settings.operator = mode == Some(input::Command::Operator);
@@ -496,17 +496,11 @@ impl Conversation {
     pub(super) fn turn_mode(&self) -> Option<input::Command> {
         turn_mode(&self.settings)
     }
-    /// The composer's selection: Draft, or the next turn's mode.
+    /// The composer's selected turn mode.
     pub(super) fn mode(&self) -> Option<input::Command> {
-        if self.follow_ups.draft_selected() {
-            Some(input::Command::Draft)
-        } else {
-            self.turn_mode()
-        }
+        self.turn_mode()
     }
     pub(super) fn set_mode(&mut self, mode: Option<input::Command>) {
-        self.follow_ups
-            .set_draft_selected(mode == Some(input::Command::Draft));
         set_turn_mode(&mut self.settings, mode);
     }
     pub(crate) fn enable_mode(&mut self, mode: input::Command, cx: &mut Context<Self>) {
@@ -624,17 +618,19 @@ impl Conversation {
                 .thread_attachments_dir(id)?
                 .unwrap_or_else(|| std::env::temp_dir().join("monocode-attachments")))
         };
-        self.composer.attachments_mut().paste(
+        self.composer.attachments_mut().paste_with(
             clipboard,
             dir,
             |this: &mut Self| this.composer.attachments_mut(),
+            Self::queue_composer_draft,
             cx,
         )
     }
     pub(super) fn add_attachments(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
-        self.composer.attachments_mut().add(
+        self.composer.attachments_mut().add_with(
             paths,
             |this: &mut Self| this.composer.attachments_mut(),
+            Self::queue_composer_draft,
             cx,
         );
     }
@@ -700,6 +696,7 @@ impl Conversation {
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
                                     if this.composer.attachments_mut().remove(ix).is_some() {
+                                        this.queue_composer_draft(cx);
                                         cx.notify();
                                     }
                                 }));

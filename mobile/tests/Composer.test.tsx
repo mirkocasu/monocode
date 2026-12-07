@@ -282,6 +282,9 @@ vi.mock("@/features/sessions/attachments", () => ({
   isImage: () => false,
 }));
 vi.mock("@/ui/Icon", () => ({ Icon: () => null }));
+vi.mock("@/features/sessions/useComposerDraft", () => ({
+  useComposerDraft: () => ({ typed: () => {}, flush: () => {}, sent: () => undefined }),
+}));
 vi.mock("@/ui/LiquidView", () => ({
   LiquidView: ({
     children,
@@ -388,7 +391,7 @@ it("excludes the hidden model from Android touches, then permits only its contro
   act(() => button("Model: GPT").click());
   expect(model).toHaveBeenCalledOnce();
   await act(async () => button("Send").click());
-  expect(send).toHaveBeenCalledWith("Hello", []);
+  expect(send).toHaveBeenCalledWith("Hello", [], undefined);
   expect(modelTouches()).toBe("none");
 });
 
@@ -495,7 +498,7 @@ it("keeps the field open while the desktop is away and holds the message until i
   expect(button("Send").disabled).toBe(false);
   expect(container.querySelector('[data-testid="pulsing-dot"]')).toBeNull();
   await act(async () => button("Send").click());
-  expect(send).toHaveBeenCalledWith("Written on the train", []);
+  expect(send).toHaveBeenCalledWith("Written on the train", [], undefined);
 });
 
 it("can't stop a turn while the desktop is away, but dictation still works", () => {
@@ -590,7 +593,7 @@ it.each(["android", "ios"])(
     act(() => button("src/").click());
     expect(input.value).toBe("Look at \u2003read me.md and \u2003src ");
     await act(async () => button("Send").click());
-    expect(send).toHaveBeenCalledWith("Look at @docs/read-me.md and @src", []);
+    expect(send).toHaveBeenCalledWith("Look at @docs/read-me.md and @src", [], undefined);
   },
 );
 it("dismisses suggestions without changing ordinary text and reopens on query edits", () => {
@@ -674,7 +677,7 @@ it.each(["ios", "android"])(
     act(() => button("docs/read me.md").click());
     expect(input.value).toBe("Review \u2003read me.md ");
     await act(async () => button("Send").click());
-    expect(send).toHaveBeenCalledWith("Review `docs/read me.md`", []);
+    expect(send).toHaveBeenCalledWith("Review `docs/read me.md`", [], undefined);
   },
 );
 
@@ -729,6 +732,7 @@ it.each(["ios", "android"])(
     expect(send).toHaveBeenCalledWith(
       "Compare @web/src/main.tsx and @host/main.tsx",
       [],
+      undefined,
     );
   },
 );

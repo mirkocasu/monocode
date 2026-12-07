@@ -133,6 +133,7 @@ pub(crate) fn session(
         updated_at: summary.updated_at,
         busy: live.is_some_and(|live| live.busy),
         live: live.is_some(),
+        draft: false,
         mono_id: None,
         worktree_path: (!metadata.worktree_removed)
             .then(|| metadata.worktree_cwd.clone())

@@ -2954,7 +2954,7 @@ fn a_saved_draft_survives_a_rebuild_beside_a_cancelled_agent_run(cx: &mut TestAp
             cx,
         );
         view.stop_streaming(cx);
-        view.introduce_saved_draft(draft(2), cx);
+        view.set_saved_draft(Some(draft(2)), cx);
         assert!(matches!(view.rows.last().unwrap().body, Body::SavedDraft));
     });
 }

@@ -523,7 +523,18 @@ impl Shell {
         let app: &mut App = cx;
         app.on_app_quit(move |cx| {
             let snapshot = quit_owner
-                .update(cx, |this, cx| this.take_dirty_snapshot(cx))
+                .update(cx, |this, cx| {
+                    // Typing saves after a short pause; quitting must not wait for it.
+                    let views: Vec<_> = this
+                        .sessions
+                        .live_views()
+                        .map(|(_, view)| view.clone())
+                        .collect();
+                    for view in views {
+                        view.update(cx, |view, cx| view.flush_composer_draft(cx));
+                    }
+                    this.take_dirty_snapshot(cx)
+                })
                 .ok()
                 .flatten();
             let quit_state = quit_state.clone();
@@ -986,6 +997,16 @@ impl Shell {
         let appearance = self.appearance(&summary.cwd, cx);
         let worktree = self.sessions.worktree(id).flatten().map(str::to_owned);
         let draft_hint = self.sessions.is_draft(id);
+        let composer_draft = self
+            .sessions
+            .has_composer_draft(id)
+            .then(|| {
+                locked(&self.store)
+                    .and_then(|s| s.composer_draft(id))
+                    .ok()
+                    .flatten()
+            })
+            .flatten();
         let usage_limit = self.sessions.usage_limit(id).cloned();
         let view = cx.new(|cx| Conversation::new(summary, self.store.clone(), cx));
         view.update(cx, |view, cx| {
@@ -994,6 +1015,9 @@ impl Shell {
             view.restore_worktree(worktree, None, cx);
             view.use_remote_connections(self.remote.clone());
             view.set_draft_hint(draft_hint);
+            if let Some(draft) = composer_draft {
+                view.restore_composer_draft(draft, cx);
+            }
             if let Some(limit) = usage_limit {
                 view.seed_usage_limit(limit, cx);
             }

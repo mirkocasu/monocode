@@ -264,8 +264,8 @@ impl Shell {
                 let model = live
                     .and_then(crate::conversation::Conversation::model_for_app_list)
                     .unwrap_or_else(|| self.sessions.details(*id).and_then(|m| m.model.as_deref()));
-                let has_draft = live.is_some_and(|v| v.has_saved_draft() || !v.draft_is_empty(cx))
-                    || self.sessions.is_draft(*id);
+                let has_draft =
+                    metadata.has_any_draft() || live.is_some_and(|v| !v.draft_is_empty(cx));
                 Some(json!({
                     "id": id,
                     "sessionId": id,
@@ -386,10 +386,8 @@ impl Shell {
                     Ok(id) => {
                         let busy = self.session_metadata(id, cx).is_some_and(|m| m.busy);
                         let draft = self
-                            .sessions
-                            .view(id)
-                            .is_some_and(|v| v.read(cx).has_saved_draft())
-                            || self.sessions.is_draft(id);
+                            .session_metadata(id, cx)
+                            .is_some_and(|m| m.has_any_draft());
                         let remote = self.remote.clone();
                         self.app_background(
                             call,
@@ -479,7 +477,7 @@ impl Shell {
                         } else {
                             view.update(cx, |v, cx| v.load(cx));
                             if !view.read(cx).ready_for_external(cx)
-                                || view.read(cx).has_saved_draft()
+                                || view.read(cx).has_unsent_draft()
                             {
                                 Err("Session is busy, loading, or has an unsent draft. Its draft was preserved.".into())
                             } else {

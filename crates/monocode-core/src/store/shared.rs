@@ -467,6 +467,7 @@ impl Store {
             contribution_cache_id: super::NEXT_STORE_ID
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             path: path.into(),
+            composer_draft_signal: Default::default(),
             shared: Shared {
                 columns,
                 ids: RefCell::new(Ids::default()),

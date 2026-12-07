@@ -10,6 +10,9 @@ pub(super) struct Metadata<'a> {
     pub busy: bool,
     pub live: Option<&'a Conversation>,
     draft: bool,
+    /// Unsent composer text, saved or live.
+    composer_draft: bool,
+    open: bool,
     remote_waiting: bool,
     usage_limit: Option<&'a monocode_core::usage::Limit>,
 }
@@ -30,6 +33,19 @@ impl Metadata<'_> {
     pub(super) fn has_saved_draft(&self) -> bool {
         self.live.map_or(self.draft, Conversation::has_saved_draft)
     }
+    pub(super) fn has_composer_draft(&self) -> bool {
+        self.composer_draft
+    }
+    /// The sidebar's Draft mark: a saved draft, or text left in the composer
+    /// of a thread other than the open one.
+    pub(super) fn shows_draft(&self) -> bool {
+        self.has_saved_draft() || (self.composer_draft && !self.open)
+    }
+    /// The phone's Draft mark. The thread open here isn't open there, so its
+    /// composer text counts.
+    pub(super) fn has_any_draft(&self) -> bool {
+        self.has_saved_draft() || self.composer_draft
+    }
 }
 
 pub(super) struct SessionMarks {
@@ -43,6 +59,7 @@ pub(super) struct SessionEntry {
     subscriptions: Vec<Subscription>,
     pub(super) marks: Option<SessionMarks>,
     pub(super) draft: bool,
+    pub(super) composer_draft: bool,
     pub(super) usage_limit: Option<monocode_core::usage::Limit>,
     pub(super) busy: bool,
     pub(super) unseen_finished: bool,
@@ -64,6 +81,7 @@ impl SessionEntry {
             subscriptions: Vec::new(),
             marks: None,
             draft: false,
+            composer_draft: false,
             usage_limit: None,
             busy: false,
             unseen_finished: false,
@@ -86,6 +104,8 @@ pub(super) struct SessionRegistry {
     entries: HashMap<i64, SessionEntry>,
     live_ids: HashSet<i64>,
     pending_drafts: HashSet<i64>,
+    /// Threads with unsent composer text saved at startup, until they load.
+    pending_composer_drafts: HashSet<i64>,
     pending_usage_limits: HashMap<i64, monocode_core::usage::Limit>,
     pending_sidebar_hidden: HashSet<i64>,
     pending_worktrees: HashMap<i64, Option<String>>,
@@ -107,6 +127,7 @@ impl SessionRegistry {
             entries: HashMap::new(),
             live_ids: HashSet::new(),
             pending_drafts: metadata.drafts,
+            pending_composer_drafts: metadata.composer_drafts,
             pending_usage_limits: metadata.usage_limits,
             pending_sidebar_hidden: metadata.sidebar_hidden,
             pending_worktrees: metadata.worktrees,
@@ -127,6 +148,9 @@ impl SessionRegistry {
         let mut entry = SessionEntry::new(summary);
         if self.pending_drafts.remove(&id) {
             entry.draft = true;
+        }
+        if self.pending_composer_drafts.remove(&id) {
+            entry.composer_draft = true;
         }
         if let Some(limit) = self.pending_usage_limits.remove(&id) {
             entry.usage_limit = Some(limit);
@@ -176,6 +200,7 @@ impl SessionRegistry {
             let chat = view.read(cx);
             entry.summary = chat.summary().clone();
             entry.draft = chat.has_saved_draft();
+            entry.composer_draft = chat.composer_has_draft();
             entry.usage_limit = chat.settings().usage_limit.clone();
             entry.worktree = Some(chat.settings().worktree_cwd.clone());
             // The sidebar row falls back to these once the live view is gone.
@@ -195,6 +220,7 @@ impl SessionRegistry {
         self.entries.remove(&id);
         self.live_ids.remove(&id);
         self.pending_drafts.remove(&id);
+        self.pending_composer_drafts.remove(&id);
         self.pending_usage_limits.remove(&id);
         self.pending_sidebar_hidden.remove(&id);
         self.pending_worktrees.remove(&id);
@@ -286,6 +312,25 @@ impl SessionRegistry {
             self.pending_drafts.insert(id)
         } else {
             self.pending_drafts.remove(&id)
+        }
+    }
+
+    pub(super) fn has_composer_draft(&self, id: i64) -> bool {
+        self.entries.get(&id).map_or_else(
+            || self.pending_composer_drafts.contains(&id),
+            |entry| entry.composer_draft,
+        )
+    }
+
+    pub(super) fn set_composer_draft(&mut self, id: i64, draft: bool) -> bool {
+        if let Some(entry) = self.entries.get_mut(&id) {
+            let changed = entry.composer_draft != draft;
+            entry.composer_draft = draft;
+            changed
+        } else if draft {
+            self.pending_composer_drafts.insert(id)
+        } else {
+            self.pending_composer_drafts.remove(&id)
         }
     }
 
@@ -551,6 +596,8 @@ impl Shell {
             ),
             live,
             draft: entry.draft,
+            composer_draft: live.map_or(entry.composer_draft, Conversation::composer_has_draft),
+            open: self.workspace.active == Some(id),
             remote_waiting: entry.remote_mark.is_some_and(|state| state.1),
         })
     }
@@ -638,6 +685,7 @@ impl Shell {
                     break;
                 }
                 let ok = view.update(cx, |chat, cx| {
+                    chat.flush_composer_draft(cx);
                     !chat.history_loaded() || chat.unload_history(cx)
                 });
                 if ok && self.sessions.evict_view(id, cx) {

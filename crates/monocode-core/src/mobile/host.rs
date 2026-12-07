@@ -47,6 +47,8 @@ pub enum AppMethod {
     SessionRename,
     SessionDelete,
     SessionArchive,
+    ComposerRead,
+    ComposerWrite,
     MonoDocument,
     MonoProfile,
     MonoUpdate,
@@ -58,7 +60,7 @@ pub enum AppMethod {
 }
 
 impl AppMethod {
-    pub const ALL: [Self; 33] = [
+    pub const ALL: [Self; 35] = [
         Self::ConversationRead,
         Self::ConversationOlder,
         Self::ModelsList,
@@ -84,6 +86,8 @@ impl AppMethod {
         Self::SessionRename,
         Self::SessionDelete,
         Self::SessionArchive,
+        Self::ComposerRead,
+        Self::ComposerWrite,
         Self::MonoDocument,
         Self::MonoProfile,
         Self::MonoUpdate,
@@ -121,6 +125,8 @@ impl AppMethod {
             Self::SessionRename => "session.rename",
             Self::SessionDelete => "session.delete",
             Self::SessionArchive => "session.archive",
+            Self::ComposerRead => "composer.read",
+            Self::ComposerWrite => "composer.write",
             Self::MonoDocument => "mono.document",
             Self::MonoProfile => "mono.profile",
             Self::MonoUpdate => "mono.update",

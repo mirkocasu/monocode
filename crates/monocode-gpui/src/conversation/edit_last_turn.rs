@@ -214,10 +214,9 @@ impl Conversation {
         let text = self.composer.input().read(cx).text().trim();
         if Builtin::Compact.is_typed(text)
             || Builtin::Mcp.is_typed(text)
-            || [Builtin::Btw, Builtin::Draft, Builtin::AddToFolder]
+            || [Builtin::Btw, Builtin::AddToFolder]
                 .iter()
                 .any(|command| command.consume(text).is_some())
-            || self.draft_active(cx)
         {
             self.turn
                 .set_status("Cancel message editing before running a local command");

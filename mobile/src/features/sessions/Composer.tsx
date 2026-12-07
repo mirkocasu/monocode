@@ -3,7 +3,7 @@ import { GlassMenuButton } from "@/ui/GlassMenuButton";
 import { Button } from "@expo/ui/swift-ui";
 import { isLiquidGlassAvailable } from "expo-glass-effect";
 import { useNavigation } from "expo-router";
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Alert, Platform, Image, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
 import Animated, {
   Easing,
@@ -51,11 +51,13 @@ import {
   type ComposerMention,
 } from "./composerMentions";
 import { DictationBar } from "./DictationBar";
+import { cachedText } from "./composerDraft";
 import { canDictate, insertDictation } from "./dictation";
 import { FileMentionPicker } from "./FileMentionPicker";
 import { mentionTokenAt, replaceMentionToken } from "./mentionToken";
 import { TypingPostureFocus } from "./TypingPostureFocus";
 import { COMPOSER_INPUT_ID } from "./SessionScreen";
+import { useComposerDraft } from "./useComposerDraft";
 
 export const COMPOSER_PLACEHOLDER = "Plan, ask, build…";
 /** Mid-turn the desktop steers with the message or queues it, as its setting says. */
@@ -102,8 +104,11 @@ const DICTATION_CONTENT_OUT = 70;
  * While the desktop can't be reached, or the session's latest error stands,
  * the field gives way to a line saying so and nothing can be sent; a draft
  * waits under it.
+ * With `conversationId`, the text is the thread's: it follows the desktop
+ * composer's text for the same thread, and typing here changes it there.
  */
 export function Composer({
+  conversationId,
   context,
   projectId,
   worktreePath,
@@ -123,6 +128,8 @@ export function Composer({
   reply,
   onClearReply,
 }: {
+  /** The thread whose composer text this shares with the desktop. */
+  conversationId?: string;
   /** Only the visible route may focus its composer in response to folding. */
   active?: boolean;
   /** Focus once when the owning route has finished opening. */
@@ -137,7 +144,12 @@ export function Composer({
   /** The model's effort, shown dimmer after its name as on desktop. */
   effort?: string;
   harness?: Harness;
-  onSend: (text: string, attachments: Attachment[]) => void | Promise<void>;
+  onSend: (
+    text: string,
+    attachments: Attachment[],
+    /** The desktop composer revision the text was based on, which it clears. */
+    draftRev?: number,
+  ) => void | Promise<void>;
   busy?: boolean;
   onStop?: () => Promise<void>;
   /** Opens the model sheet. */
@@ -171,8 +183,14 @@ export function Composer({
     didAutoFocus.current = true;
     input.current?.focus();
   }, [autoFocus, active, blocked]);
-  const [text, setText] = useState("");
+  const [text, setText] = useState(() => cachedText(conversationId));
   const [taggedFiles, setTaggedFiles] = useState<ComposerMention[]>([]);
+  // The desktop's text for this thread, while the person isn't typing here.
+  const showDesktopText = useCallback((next: string) => {
+    setTaggedFiles([]);
+    setText(next);
+  }, []);
+  const shared = useComposerDraft(conversationId, showDesktopText);
   const mentionParts = useMemo(
     () => composerMentionParts(text, taggedFiles),
     [text, taggedFiles],
@@ -233,8 +251,8 @@ export function Composer({
       replaced.slice(0, token.start) +
       TAG_ICON_SLOT +
       replaced.slice(token.start + 1);
-    setTaggedFiles((current) => [
-      ...updateComposerMentions(text, next, current, {
+    const nextTagged = [
+      ...updateComposerMentions(text, next, taggedFiles, {
         start: token.start,
         end: token.end,
       }),
@@ -245,7 +263,8 @@ export function Composer({
         start: token.start,
         end: token.start + 1 + label.length,
       },
-    ]);
+    ];
+    setTaggedFiles(nextTagged);
     let position = token.start + 1 + label.length;
     if (next[position] === " ") position += 1;
     selection.current = { start: position, end: position };
@@ -253,6 +272,7 @@ export function Composer({
     setCursor(position);
     setRangeSelected(false);
     setText(next);
+    shared.typed(prepareComposerMentions(next, nextTagged));
     input.current?.focus();
   };
   const canSend = (text.trim().length > 0 || attachments.length > 0) && !sending;
@@ -370,12 +390,12 @@ export function Composer({
     setDictating(false);
     if (!words) return;
     const next = insertDictation(text, words, selection.current);
-    setTaggedFiles((current) =>
-      updateComposerMentions(text, next.text, current),
-    );
+    const nextTagged = updateComposerMentions(text, next.text, taggedFiles);
+    setTaggedFiles(nextTagged);
     selection.current = { start: next.cursor, end: next.cursor };
     setCursor(next.cursor);
     setText(next.text);
+    shared.typed(prepareComposerMentions(next.text, nextTagged));
   };
 
   const attach = async (pick: (room: number) => Promise<Attachment[]>) => {
@@ -407,6 +427,7 @@ export function Composer({
     const tags = taggedFiles;
     const files = attachments;
     setSending(true);
+    const draftRev = shared.sent();
     setTaggedFiles([]);
     inputScroll.set({ x: 0, y: 0 });
     setText("");
@@ -422,10 +443,14 @@ export function Composer({
       input.current?.blur();
     }
     try {
-      await onSend(message, files);
+      await onSend(message, files, draftRev);
     } catch (reason) {
       setTaggedFiles((current) => [...tags, ...current]);
-      setText((current) => current || draft);
+      setText((current) => {
+        const restored = current || draft;
+        shared.typed(current ? current : prepareComposerMentions(draft, tags));
+        return restored;
+      });
       setAttachments((current) => (current.length ? current : files));
       Alert.alert("Message not sent", reason instanceof Error ? reason.message : String(reason));
     } finally {
@@ -557,10 +582,10 @@ export function Composer({
             setCursor(position);
             setRangeSelected(false);
             setInputSelection(undefined);
-            setTaggedFiles((current) =>
-              updateComposerMentions(text, value, current, range),
-            );
+            const nextTagged = updateComposerMentions(text, value, taggedFiles, range);
+            setTaggedFiles(nextTagged);
             setText(value);
+            shared.typed(prepareComposerMentions(value, nextTagged));
             setMentionFocused(true);
           }}
           onSelectionChange={(event) => {
@@ -615,6 +640,7 @@ export function Composer({
           onBlur={() => {
             setMentionFocused(false);
             focused.set(false);
+            shared.flush();
             if (!opens) morph(false);
           }}
           onContentSizeChange={(event) =>

@@ -682,15 +682,14 @@ fn answering_one_of_two_questions_tells_observers(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn composer_modes_exclude_each_other(cx: &mut TestAppContext) {
-    use input::Command::{Draft, Operator, Orchestrator, Plan};
+    use input::Command::{Operator, Orchestrator, Plan};
     let window = conversation(cx);
     window
         .update(cx, |view, _, cx| {
-            for mode in [Draft, Plan, Operator, Orchestrator] {
+            for mode in [Plan, Operator, Orchestrator] {
                 view.toggle_mode(mode, cx);
                 assert_eq!(view.mode(), Some(mode));
-                assert_eq!(view.turn_mode(), (mode != Draft).then_some(mode));
-                assert_eq!(view.follow_ups.draft_selected(), mode == Draft);
+                assert_eq!(view.turn_mode(), Some(mode));
                 assert_eq!(
                     (
                         view.settings.plan,
@@ -805,7 +804,7 @@ fn questions_leave_through_the_overlays_fade_however_they_end(cx: &mut TestAppCo
 }
 
 #[gpui::test]
-fn saving_a_draft_names_only_an_untitled_session(cx: &mut TestAppContext) {
+fn untitled_matches_only_placeholder_titles(cx: &mut TestAppContext) {
     let window = conversation(cx);
     window
         .update(cx, |view, _, cx| {
@@ -829,23 +828,6 @@ fn saving_a_draft_names_only_an_untitled_session(cx: &mut TestAppContext) {
             }
             view.rename("New parser plan".into(), cx);
             assert!(!view.untitled());
-            view.composer.input().update(cx, |input, cx| {
-                input.set_text("Rework the lexer".into(), cx)
-            });
-            view.save_message_draft(cx);
-            assert!(view.follow_ups.has_draft());
-            assert_eq!(view.summary.title, "New parser plan");
-        })
-        .unwrap();
-    let window = conversation(cx);
-    window
-        .update(cx, |view, _, cx| {
-            view.summary.title = title::placeholder(Kind::from_id(&view.summary.provider));
-            view.composer.input().update(cx, |input, cx| {
-                input.set_text("Rework the lexer".into(), cx)
-            });
-            view.save_message_draft(cx);
-            assert_eq!(view.summary.title, "Rework the lexer");
         })
         .unwrap();
 }

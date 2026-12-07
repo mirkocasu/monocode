@@ -87,6 +87,8 @@ pub struct CatalogSession {
     pub updated_at: u64,
     pub busy: bool,
     pub live: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub draft: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mono_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -88,10 +88,6 @@ fn remote_capability_and_command_guards_keep_composer_and_attachments(cx: &mut T
             assert!(view.remote_send_guard(cx));
             assert!(view.turn.status().contains("Plan mode"));
             view.settings.plan = false;
-            view.follow_ups.set_draft_selected(true);
-            assert!(view.remote_send_guard(cx));
-            assert!(view.turn.status().contains("save drafts"));
-            view.follow_ups.set_draft_selected(false);
             for command in [
                 "/operator delegate this",
                 "/orchestrate a task",
@@ -327,13 +323,16 @@ impl HostFixture {
         self.sync_by_revision.lock().unwrap().insert(asked, next);
     }
     fn conversation(&self, cx: &mut TestAppContext) -> Entity<Conversation> {
+        self.conversation_typing(cx, "Keep this next message")
+    }
+    fn conversation_typing(&self, cx: &mut TestAppContext, typed: &str) -> Entity<Conversation> {
         cx.update(|cx| {
             cx.new(|cx| {
                 let mut view = Conversation::new(self.summary.clone(), self.store.clone(), cx);
                 view.remote_state.set_client_for_test(self.client.clone());
-                view.composer.input().update(cx, |input, cx| {
-                    input.set_text("Keep this next message".into(), cx)
-                });
+                view.composer
+                    .input()
+                    .update(cx, |input, cx| input.set_text(typed.into(), cx));
                 view.load_remote(cx);
                 view
             })
@@ -444,6 +443,26 @@ fn a_host_title_change_reaches_the_busy_view_without_a_rename_request(cx: &mut T
             .summary
             .title,
         "Named by the host"
+    );
+}
+
+#[gpui::test]
+fn a_host_draft_moves_into_an_empty_composer_and_off_the_host(cx: &mut TestAppContext) {
+    let host = HostFixture::new(false, true);
+    let view = host.conversation_typing(cx, "");
+    host.wait(&view, cx, true);
+    cx.update(|cx| {
+        assert_eq!(
+            view.read(cx).composer.input().read(cx).text(),
+            "Saved host draft"
+        );
+    });
+    assert!(
+        host.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| r["method"] == "commands.dispatch" && r.to_string().contains("removeDraft"))
     );
 }
 

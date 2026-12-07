@@ -916,7 +916,7 @@ impl Shell {
                     .workspace
                     .iter_tab_leaf_ids(id)
                     .filter_map(|pane| self.session_metadata(pane, cx))
-                    .any(|meta| meta.has_saved_draft());
+                    .any(|meta| meta.shows_draft());
                 let tab = div()
                     .id(("tab", id as usize))
                     .debug_selector(move || format!("title-tab-{id}"))

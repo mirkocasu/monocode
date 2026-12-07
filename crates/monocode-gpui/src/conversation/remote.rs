@@ -372,6 +372,7 @@ impl Conversation {
         self.follow_ups.set_draft(draft.clone());
         self.transcript
             .update(cx, |view, cx| view.set_saved_draft(draft, cx));
+        self.adopt_saved_draft(cx);
     }
     pub(super) fn remote_send_guard(&mut self, cx: &mut Context<Self>) -> bool {
         let error = if !self.turn.loaded() {
@@ -417,12 +418,6 @@ impl Conversation {
             cx.notify();
             return true;
         }
-        if self.draft_active(cx) && !self.remote_state.capabilities.contains("sessions.draft") {
-            self.turn
-                .set_status("Update MonoCode Host in Connections settings to save drafts.");
-            cx.notify();
-            return true;
-        }
         let text = self.composer.input().read(cx).text().trim();
         if text == "/compact" {
             self.composer
@@ -431,14 +426,9 @@ impl Conversation {
             self.launch_prompt("/compact".into(), Launch::default(), cx);
             return true;
         }
-        if text.starts_with('/')
-            && !["/plan", "/draft"]
-                .iter()
-                .any(|command| text == *command || text.starts_with(&format!("{command} ")))
-        {
-            self.turn.set_status(
-                "Only /plan, /compact and saved drafts are supported by this remote host.",
-            );
+        if text.starts_with('/') && text != "/plan" && !text.starts_with("/plan ") {
+            self.turn
+                .set_status("Only /plan and /compact are supported by this remote host.");
             cx.notify();
             return true;
         }
@@ -526,23 +516,6 @@ impl Conversation {
             });
         })
         .detach();
-    }
-    pub(super) fn remote_save_draft(&mut self, cx: &mut Context<Self>) {
-        if self.remote_send_guard(cx) {
-            return;
-        }
-        let raw = self.composer.input().read(cx).text().to_string();
-        let prompt = monocode_core::composer::consume_command(&raw, "draft")
-            .unwrap_or(&raw)
-            .to_owned();
-        if prompt.trim().is_empty() && self.composer.attachments().is_empty() {
-            return;
-        }
-        self.composer
-            .input()
-            .update(cx, |input, cx| input.set_text(String::new(), cx));
-        self.follow_ups.set_draft_selected(false);
-        self.launch_prompt(prompt, Launch::remote(json!({"type":"draft"})), cx);
     }
     pub(super) fn remote_notice(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !self.is_remote()
