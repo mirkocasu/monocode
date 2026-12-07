@@ -1,6 +1,7 @@
 use super::*;
 use crate::{follow_up::State, notes::NoteUpsert};
 use std::path::Path;
+use std::time::Duration;
 
 fn model() -> Model {
     Model {
@@ -352,7 +353,7 @@ fn launch_identity_and_unsent_prompt_survive_reopen_without_duplicate_sessions()
         assert!(fresh);
         store.save_started_link(child.id, caller.id).unwrap();
         store
-            .prepare_app_prompt(child.id, "start", "Saved request")
+            .prepare_app_prompt(child.id, "start", "Saved request", false)
             .unwrap();
         assert!(store.draft_sessions().unwrap().contains(&child.id));
         assert!(!store
@@ -375,7 +376,15 @@ fn launch_identity_and_unsent_prompt_survive_reopen_without_duplicate_sessions()
             .create_app_session(caller.id, "start", "different", "codex", "/project")
             .is_err());
         let page = store
-            .app_conversation(child.id, &json!({}), false, true)
+            .app_conversation(child.id)
+            .unwrap()
+            .page(
+                &no_machines(),
+                Duration::from_secs(1),
+                &json!({}),
+                false,
+                true,
+            )
             .unwrap();
         assert_eq!(page["hasDraft"], true);
         store
@@ -475,4 +484,221 @@ fn the_operator_prompt_and_validator_offer_the_same_actions() {
         assert_eq!(validated.is_ok(), spec.operator, "{}", spec.name);
     }
     assert!(prompt.contains("monocode app ACTION"));
+}
+
+fn no_machines() -> std::sync::Arc<crate::remote::Connections> {
+    let dir = tempfile::tempdir().unwrap();
+    std::sync::Arc::new(crate::remote::Connections::new(dir.path()))
+}
+
+#[test]
+fn a_remote_session_reads_through_its_negative_handle_before_its_first_turn() {
+    let store = Store::open(Path::new(":memory:")).unwrap();
+    let project = store
+        .remember_remote_project("env", &json!({"id":"project","cwd":"/host/repo"}))
+        .unwrap();
+    let session = store.create("claude", &project.key).unwrap();
+    assert!(session.id < 0);
+    // No machine is connected: a session that has not run asks no host.
+    let page = store
+        .app_conversation(session.id)
+        .unwrap()
+        .page(
+            &no_machines(),
+            Duration::from_secs(1),
+            &json!({}),
+            false,
+            false,
+        )
+        .unwrap();
+    assert_eq!(page["turns"], json!([]));
+    assert_eq!(page["sessionId"], session.id);
+    assert_eq!(page["title"], session.title);
+}
+
+#[test]
+fn a_remote_read_asks_its_host_only_after_leaving_the_store_and_gives_up_in_time() {
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+    use std::time::Instant;
+    // A host that accepts the request and never answers.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    let client = Arc::new(crate::remote::Connections::new(dir.path()));
+    client.add_test_machine("m", "env", &endpoint);
+    let store = Arc::new(Mutex::new(Store::open(Path::new(":memory:")).unwrap()));
+    let id = {
+        let db = store.lock().unwrap();
+        let project = db
+            .remember_remote_project("env", &json!({"id":"project","cwd":"/host/repo"}))
+            .unwrap();
+        let session = db.create("claude", &project.key).unwrap();
+        let mut remote = db.remote_session(session.id).unwrap().unwrap();
+        remote.session_id = Some("host-session".into());
+        db.save_remote_session(&remote).unwrap();
+        session.id
+    };
+    listener.set_nonblocking(true).unwrap();
+    let read = store.lock().unwrap().app_conversation(id).unwrap();
+    // Taking the read from the store contacts no host.
+    assert!(listener.accept().is_err());
+    let started = Instant::now();
+    let reader = std::thread::spawn({
+        let client = client.clone();
+        move || {
+            read.page(
+                &client,
+                Duration::from_millis(500),
+                &json!({}),
+                false,
+                false,
+            )
+        }
+    });
+    // The store stays free while the host is asked.
+    let mut held = Vec::new();
+    while held.is_empty() && started.elapsed() < Duration::from_secs(5) {
+        if let Ok((stream, _)) = listener.accept() {
+            held.push(stream);
+        }
+        assert!(store.try_lock().is_ok());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!held.is_empty(), "the host was never asked");
+    let error = reader.join().unwrap().unwrap_err();
+    assert!(error.contains("did not return this session"), "{error}");
+    assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
+fn deleting_a_remote_handle_removes_its_settings() {
+    // sessions.start writes these for the handle before a failure deletes it.
+    let store = Store::open(Path::new(":memory:")).unwrap();
+    let project = store
+        .remember_remote_project("env", &json!({"id":"project","cwd":"/host/repo"}))
+        .unwrap();
+    let caller = store.create("codex", "/project").unwrap();
+    let mut handles = Vec::new();
+    for request in ["first", "second"] {
+        let session = store.create("claude", &project.key).unwrap();
+        store
+            .configure_agent(session.id, "claude", &Default::default())
+            .unwrap();
+        store.save_started_link(session.id, caller.id).unwrap();
+        store
+            .prepare_app_prompt(session.id, request, "Prompt", true)
+            .unwrap();
+        store
+            .save_setting(&format!("mono-delivered:{}:message", session.id), "1")
+            .unwrap();
+        // A remote launch is recorded on its binding now; an earlier
+        // version's local prompt may still be stored.
+        for key in ["follow-up", "app-launch-draft"] {
+            store
+                .save_setting(&format!("{key}:{}", session.id), "{}")
+                .unwrap();
+        }
+        handles.push(session.id);
+    }
+    let keys = |id: i64| {
+        vec![
+            format!("remote-agent:{id}"),
+            format!("started-by:{id}"),
+            format!("follow-up:{id}"),
+            format!("app-launch-draft:{id}"),
+            format!("mono-delivered:{id}:message"),
+        ]
+    };
+    for key in keys(handles[0]) {
+        assert!(
+            store.setting(&key).unwrap().is_some(),
+            "{key} was not written"
+        );
+    }
+    let _ = store.delete(handles[0]).unwrap();
+    for key in keys(handles[0]) {
+        assert_eq!(store.setting(&key).unwrap(), None, "{key} was left behind");
+    }
+    for key in keys(handles[1]) {
+        assert!(
+            store.setting(&key).unwrap().is_some(),
+            "{key} of another handle was removed"
+        );
+    }
+}
+
+#[test]
+fn a_remote_launch_is_recorded_on_its_binding_until_the_host_confirms_it() {
+    let store = Store::open(Path::new(":memory:")).unwrap();
+    let project = store
+        .remember_remote_project("env", &json!({"id":"project","cwd":"/host/repo"}))
+        .unwrap();
+    let session = store.create("claude", &project.key).unwrap();
+    store
+        .prepare_app_prompt(session.id, "request", "Run the tests", false)
+        .unwrap();
+    // Not a local draft: a remote view never loads those.
+    assert!(store.follow_ups(session.id).unwrap().draft.is_none());
+    for _ in 0..2 {
+        let launch = store.remote_app_launch(session.id).unwrap().unwrap();
+        assert_eq!((launch.text.as_str(), launch.send), ("Run the tests", true));
+        assert_eq!((launch.command, launch.offered), (None, false));
+    }
+    // A second prepare (a replayed request) does not replace it.
+    store
+        .prepare_app_prompt(session.id, "request", "Something else", true)
+        .unwrap();
+    let launch = store.remote_app_launch(session.id).unwrap().unwrap();
+    assert_eq!(launch.text, "Run the tests");
+    assert_eq!(
+        store.pending_remote_app_launches().unwrap(),
+        vec![session.id]
+    );
+}
+
+/// Earlier versions kept a remote launch's prompt as a local follow-up draft.
+#[test]
+fn a_remote_launch_saved_by_an_earlier_version_is_adopted_once() {
+    let store = Store::open(Path::new(":memory:")).unwrap();
+    let project = store
+        .remember_remote_project("env", &json!({"id":"project","cwd":"/host/repo"}))
+        .unwrap();
+    let legacy = |store: &Store, draft: bool| {
+        let session = store.create("claude", &project.key).unwrap();
+        let mut state = store.follow_ups(session.id).unwrap();
+        state.draft = Some(crate::follow_up::Message {
+            id: "app-prompt-legacy".to_string(),
+            text: "Run the tests".into(),
+            ..Default::default()
+        });
+        store.save_follow_ups(session.id, &state).unwrap();
+        if draft {
+            store
+                .save_setting(&format!("app-launch-draft:{}", session.id), "1")
+                .unwrap();
+        }
+        session.id
+    };
+    let unsent = legacy(&store, true);
+    let launch = store.remote_app_launch(unsent).unwrap().unwrap();
+    assert_eq!(
+        (launch.text.as_str(), launch.send),
+        ("Run the tests", false)
+    );
+    assert!(store.follow_ups(unsent).unwrap().draft.is_none());
+    assert_eq!(
+        store
+            .setting(&format!("app-launch-draft:{unsent}"))
+            .unwrap(),
+        None
+    );
+    // One whose commands the outbox already holds is the outbox's.
+    let journaled = legacy(&store, false);
+    let mut remote = store.remote_session(journaled).unwrap().unwrap();
+    remote.outbox.push(json!({"type":"create","commandId":"c"}));
+    store.save_remote_session(&remote).unwrap();
+    assert_eq!(store.remote_app_launch(journaled).unwrap(), None);
+    assert!(store.follow_ups(journaled).unwrap().draft.is_none());
+    assert_eq!(store.pending_remote_app_launches().unwrap(), vec![unsent]);
 }

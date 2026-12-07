@@ -34,7 +34,8 @@ pub fn remote_catalog_blocking(cwd: &str) -> Result<RemoteCatalog, String> {
     remote_catalog_with(&connections, cwd)
 }
 
-fn remote_catalog_with(
+/// [`remote_catalog_blocking`] through the caller's own connections.
+pub fn remote_catalog_with(
     connections: &crate::remote::Connections,
     cwd: &str,
 ) -> Result<RemoteCatalog, String> {
@@ -57,8 +58,18 @@ fn remote_catalog_with(
 }
 
 pub fn remote_models_blocking(cwd: &str, provider: &str) -> Result<Vec<Model>, String> {
+    let connections = crate::remote::default_connections()?;
+    remote_models_with(&connections, cwd, provider)
+}
+
+/// [`remote_models_blocking`] through the caller's own connections.
+pub fn remote_models_with(
+    connections: &crate::remote::Connections,
+    cwd: &str,
+    provider: &str,
+) -> Result<Vec<Model>, String> {
     let kind = Kind::parse(provider).ok_or("Unknown remote provider")?;
-    let mut catalog = remote_catalog_blocking(cwd)?;
+    let mut catalog = remote_catalog_with(connections, cwd)?;
     if !catalog.providers.contains(&kind) {
         return Err(format!(
             "{} CLI is not installed on this machine",

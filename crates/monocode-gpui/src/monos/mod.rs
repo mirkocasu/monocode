@@ -169,6 +169,10 @@ impl MonoStatus {
         }
     }
 }
+/// How long a remote launch may go unconfirmed by its machine before it is
+/// abandoned and its Mono told.
+pub(crate) const LAUNCH_START_MINUTES: u64 = 5;
+
 pub(crate) struct Monos {
     #[cfg(all(target_os = "macos", not(test)))]
     status: Option<status::Status>,

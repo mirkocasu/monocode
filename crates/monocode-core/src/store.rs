@@ -10,7 +10,10 @@ mod read_cache;
 pub use read_cache::ReadCache;
 mod remote;
 mod remote_legacy;
-pub use remote::{Registered, RemoteProject, RemoteSession, RemoteUpload, HOST_OWNED};
+pub use app_access::{AppConversation, REMOTE_READ_TIMEOUT};
+pub use remote::{
+    Registered, RemoteLaunch, RemoteProject, RemoteSession, RemoteUpload, HOST_OWNED,
+};
 pub(crate) use shared::handle as desktop_session_handle;
 mod session_edits;
 mod session_metadata;

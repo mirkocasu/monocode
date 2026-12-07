@@ -4,6 +4,7 @@ use gpui::{App, Context, Entity, SharedString, Window};
 use monocode_core::agent::Settings;
 use monocode_core::store::Session;
 use std::collections::HashSet;
+use std::sync::Arc;
 pub(crate) struct MonoSession {
     pub id: i64,
     pub title: String,
@@ -59,6 +60,49 @@ impl Shell {
     }
     pub(super) fn mono_active(&self, cx: &App) -> bool {
         self.monos.as_ref().is_some_and(|m| m.read(cx).has_active())
+    }
+    /// Sends remote app launches the host does not have yet, such as a
+    /// hidden Mono child the app quit before sending, from the background
+    /// through this window's connections; no view has to load. Each one's
+    /// conversation is then loaded so its progress and completion are seen.
+    pub(crate) fn resume_remote_launches(&mut self, cx: &mut Context<Self>) {
+        let store = self.store.clone();
+        let remote = self.remote.clone();
+        let sent = cx.background_executor().spawn(async move {
+            let ids = locked(&store)?.pending_remote_app_launches()?;
+            for &id in &ids {
+                // A failure stays in the outbox, or the prompt stays local;
+                // the Mono's launch watch offers it again.
+                let _ = crate::runtime::remote::send_app_launch(&remote, &store, id);
+            }
+            Ok::<_, String>(ids)
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(ids) = sent.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                for id in ids {
+                    this.mono_load_session(id, cx);
+                }
+            });
+        })
+        .detach();
+    }
+    /// Materializes a (possibly hidden) conversation and loads it.
+    pub(crate) fn mono_load_session(&mut self, id: i64, cx: &mut Context<Self>) {
+        let view = self.ensure_session(id, cx).or_else(|| {
+            let summary = locked(&self.store).ok()?.session(id).ok()??;
+            self.add_loaded(summary, cx);
+            self.sessions.view(id).cloned()
+        });
+        if let Some(view) = view {
+            view.update(cx, |view, cx| view.load(cx));
+        }
+    }
+    /// This window's machine connections, for a Mono's remote launch check.
+    pub(crate) fn remote_connections(&self) -> Arc<monocode_core::remote::Connections> {
+        self.remote.clone()
     }
     /// A session as a Mono's panels show it. A Mono's launches are usually
     /// hidden from the sidebar, so most are known by summary only.

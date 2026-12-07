@@ -156,6 +156,11 @@ impl Conversation {
             );
             return;
         }
+        if self.is_remote() {
+            // The launch recorded whether to send or save its prompt.
+            self.install_remote_app_launch(settings, cx);
+            return;
+        }
         self.install_transfer(settings, None, cx);
         if send {
             self.draft_action(true, cx);

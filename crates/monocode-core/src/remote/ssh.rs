@@ -435,6 +435,99 @@ pub struct Tunnel {
     child: Child,
     pub port: u16,
     stderr: Arc<Mutex<String>>,
+    forwards: Arc<ForwardLog>,
+}
+
+/// Why the SSH server would not open a forwarded channel to the host's port,
+/// from OpenSSH's `channel N: open failed: <reason>: <message>` line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ForwardRefusal {
+    /// `connect failed`: the server tried the port and nothing listens there.
+    NotListening,
+    /// `administratively prohibited`: sshd does not allow this forward
+    /// (`AllowTcpForwarding`, `DisableForwarding` or `PermitOpen`).
+    Prohibited,
+    /// Any other reason, such as `resource shortage`, as OpenSSH words it.
+    Other(String),
+}
+
+impl ForwardRefusal {
+    fn parse(line: &str) -> Option<Self> {
+        let (_, rest) = line.split_once(": open failed: ")?;
+        let reason = rest.split(": ").next().unwrap_or(rest).trim();
+        Some(match reason {
+            "connect failed" => Self::NotListening,
+            "administratively prohibited" => Self::Prohibited,
+            reason => Self::Other(reason.chars().take(120).collect()),
+        })
+    }
+}
+
+/// Refused forwards seen on one tunnel: how many, and the latest reason.
+#[derive(Default)]
+pub struct ForwardLog {
+    state: Mutex<(u64, Option<ForwardRefusal>)>,
+}
+
+impl ForwardLog {
+    fn record(&self, refusal: ForwardRefusal) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.0 += 1;
+        state.1 = Some(refusal);
+    }
+    fn count(&self) -> u64 {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).0
+    }
+    fn latest_since(&self, before: u64) -> Option<ForwardRefusal> {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        (state.0 > before).then(|| state.1.clone()).flatten()
+    }
+}
+
+/// Copies OpenSSH's stderr into `buffer` (bounded) and records forwarded
+/// connections the remote side refused. OpenSSH accepts every local
+/// connection on a `-L` forward, so when the server cannot open the host's
+/// port the client only sees a reset; this line is the one proof of why.
+fn watch_stderr(reader: impl Read, buffer: &Mutex<String>, forwards: &ForwardLog) {
+    use std::io::BufRead;
+    let mut reader = std::io::BufReader::new(reader);
+    let mut line = Vec::new();
+    while let Ok(count) = reader.read_until(b'\n', &mut line) {
+        if count == 0 {
+            break;
+        }
+        let text = String::from_utf8_lossy(&line);
+        if let Some(refusal) = ForwardRefusal::parse(&text) {
+            forwards.record(refusal);
+        }
+        let mut buffer = buffer.lock().unwrap_or_else(PoisonError::into_inner);
+        if buffer.len() < 8192 {
+            buffer.push_str(&text);
+        }
+        line.clear();
+    }
+}
+#[cfg(all(test, unix))]
+impl Tunnel {
+    /// A tunnel to `port` whose OpenSSH stderr is `stderr`, kept alive by a
+    /// placeholder process, for testing how requests read the forward log.
+    pub(crate) fn for_test(port: u16, stderr: impl Read + Send + 'static) -> Self {
+        let child = Command::new("sleep")
+            .arg("60")
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap();
+        let buffer = Arc::new(Mutex::new(String::new()));
+        let forwards = Arc::new(ForwardLog::default());
+        let (errors, log) = (buffer.clone(), forwards.clone());
+        std::thread::spawn(move || watch_stderr(stderr, &errors, &log));
+        Self {
+            child,
+            port,
+            stderr: buffer,
+            forwards,
+        }
+    }
 }
 impl Drop for Tunnel {
     fn drop(&mut self) {
@@ -501,27 +594,20 @@ impl Tunnel {
         let mut child = command
             .spawn()
             .map_err(|e| failed(format!("Could not start OpenSSH: {e}")))?;
-        let mut reader = child.stderr.take().unwrap();
+        let reader = child.stderr.take().unwrap();
         let stderr = Arc::new(Mutex::new(String::new()));
-        let errors = stderr.clone();
+        let forwards = Arc::new(ForwardLog::default());
+        let (errors, log) = (stderr.clone(), forwards.clone());
         let (read_all, stderr_done) = std::sync::mpsc::channel::<()>();
         std::thread::spawn(move || {
-            let mut buffer = [0; 2048];
-            while let Ok(count) = reader.read(&mut buffer) {
-                if count == 0 {
-                    break;
-                }
-                let mut errors = errors.lock().unwrap();
-                if errors.len() < 8192 {
-                    errors.push_str(&String::from_utf8_lossy(&buffer[..count]));
-                }
-            }
+            watch_stderr(reader, &errors, &log);
             drop(read_all);
         });
         let mut tunnel = Self {
             child,
             port,
             stderr,
+            forwards,
         };
         let deadline = Instant::now() + Duration::from_secs(if job.is_some() { 150 } else { 20 });
         loop {
@@ -531,7 +617,7 @@ impl Tunnel {
             if !tunnel.alive() {
                 // ssh's last words can still be on their way.
                 let _ = stderr_done.recv_timeout(Duration::from_secs(1));
-                let errors = tunnel.stderr.lock().unwrap();
+                let errors = tunnel.stderr.lock().unwrap_or_else(PoisonError::into_inner);
                 let port_taken =
                     errors.contains("Address already in use") || errors.contains("cannot listen");
                 return Err((
@@ -596,6 +682,29 @@ pub struct TunnelLease {
     pub endpoint: String,
     slot: Arc<SlotCell>,
     generation: u64,
+    forwards: Arc<ForwardLog>,
+}
+
+impl TunnelLease {
+    pub fn forward_failures(&self) -> u64 {
+        self.forwards.count()
+    }
+    /// The latest forward OpenSSH refused after `before`. It may log the line
+    /// just after closing the local socket, so wait briefly for it. The log is
+    /// shared by every request on the tunnel, so a refusal here may belong to
+    /// a concurrent request.
+    pub fn forward_refused_since(&self, before: u64) -> Option<ForwardRefusal> {
+        let deadline = Instant::now() + Duration::from_millis(500);
+        loop {
+            if let Some(refusal) = self.forwards.latest_since(before) {
+                return Some(refusal);
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
 }
 
 /// Each machine has its own slot: restarting one machine's tunnel must not
@@ -638,12 +747,14 @@ impl Tunnels {
         let slot = self.slots().entry(id.into()).or_default().clone();
         let mut current = slot.lock();
         loop {
+            let generation = current.generation;
             if let Some(tunnel) = current.tunnel.as_mut() {
                 if tunnel.alive() {
                     return Ok(TunnelLease {
                         endpoint: format!("http://127.0.0.1:{}", tunnel.port),
                         slot: slot.clone(),
-                        generation: current.generation,
+                        generation,
+                        forwards: tunnel.forwards.clone(),
                     });
                 }
             }
@@ -669,6 +780,7 @@ impl Tunnels {
         match started {
             Ok(tunnel) => {
                 let endpoint = format!("http://127.0.0.1:{}", tunnel.port);
+                let forwards = tunnel.forwards.clone();
                 current.failure = None;
                 current.generation = current.generation.wrapping_add(1);
                 current.tunnel = Some(tunnel);
@@ -676,6 +788,7 @@ impl Tunnels {
                     endpoint,
                     slot: slot.clone(),
                     generation: current.generation,
+                    forwards,
                 })
             }
             Err(error) => {
@@ -761,6 +874,7 @@ mod tests {
             endpoint: String::new(),
             slot: old,
             generation: 1,
+            forwards: Default::default(),
         };
         let newer = slot(2);
         tunnels.slots().insert("host".into(), newer.clone());
@@ -770,6 +884,7 @@ mod tests {
             endpoint: String::new(),
             slot: newer.clone(),
             generation: 1,
+            forwards: Default::default(),
         };
         tunnels.invalidate("host", &stale_lease);
         assert!(newer.lock().failure.is_some());
@@ -808,6 +923,7 @@ mod tests {
                 endpoint: String::new(),
                 slot: slot.clone(),
                 generation: 0,
+                forwards: Default::default(),
             },
         );
         let second = std::thread::spawn({
@@ -872,6 +988,51 @@ mod tests {
         .unwrap();
         assert!(error.contains("Permission denied"));
         assert_eq!(count(), 1);
+    }
+
+    #[test]
+    fn refused_forwards_are_recorded_with_openssh_reason() {
+        // OpenSSH's own wording, delivered in pieces as a pipe would.
+        struct Chunks(Vec<&'static [u8]>);
+        impl Read for Chunks {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                if self.0.is_empty() {
+                    return Ok(0);
+                }
+                let chunk = self.0.remove(0);
+                buffer[..chunk.len()].copy_from_slice(chunk);
+                Ok(chunk.len())
+            }
+        }
+        let read = |chunks| {
+            let buffer = Mutex::new(String::new());
+            let forwards = ForwardLog::default();
+            watch_stderr(Chunks(chunks), &buffer, &forwards);
+            let buffer = buffer.into_inner().unwrap();
+            (forwards, buffer)
+        };
+        let (forwards, buffer) = read(vec![
+            b"Warning: Permanently added '[127.0.0.1]:62183' (ED25519) to the list of known hosts.\nchannel 1: open fai",
+            b"led: connect failed: Connection refused\n",
+            b"channel 2: open failed: connect failed: Connection refused\n",
+        ]);
+        assert_eq!(forwards.count(), 2);
+        assert_eq!(forwards.latest_since(1), Some(ForwardRefusal::NotListening));
+        assert_eq!(forwards.latest_since(2), None);
+        assert!(buffer.contains("channel 2: open failed"));
+        // sshd with `AllowTcpForwarding no`, `DisableForwarding yes` or a
+        // `PermitOpen` without the host's port: the host may well be running.
+        let (forwards, _) = read(vec![
+            b"channel 2: open failed: administratively prohibited: open failed\n",
+        ]);
+        assert_eq!(forwards.latest_since(0), Some(ForwardRefusal::Prohibited));
+        let (forwards, _) = read(vec![b"channel 3: open failed: resource shortage: \n"]);
+        assert_eq!(
+            forwards.latest_since(0),
+            Some(ForwardRefusal::Other("resource shortage".into()))
+        );
+        let (forwards, _) = read(vec![b"Connection to vps closed by remote host.\n"]);
+        assert_eq!(forwards.count(), 0);
     }
 
     // scripts/test-remote-ssh.py creates an isolated sshd, host and keypair.

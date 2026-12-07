@@ -3,7 +3,7 @@ use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use monocode_core::{
     agent::{Approval, Decision, Question, QuestionItem, QuestionOption},
-    store::{RemoteSession, RemoteUpload},
+    store::{RemoteLaunch, RemoteSession, RemoteUpload},
     util::limits::{HOST_ATTACHMENT_BYTES, HOST_ATTACHMENT_CHUNK_BYTES},
 };
 use serde_json::{Value, json};
@@ -18,6 +18,37 @@ fn update(status: impl Into<String>, end: Option<End>) -> Update {
         end,
         ..Update::status(status)
     }
+}
+fn offers_provider(
+    client: &monocode_core::remote::Connections,
+    machine: &str,
+    provider: &str,
+) -> Result<(), String> {
+    let descriptor = client.request(machine, "environment.describe", json!({}))?;
+    if descriptor["providers"]
+        .as_array()
+        .is_some_and(|providers| providers.iter().any(|p| p.as_str() == Some(provider)))
+    {
+        Ok(())
+    } else {
+        Err(format!("{provider} is not installed on this machine"))
+    }
+}
+/// An app launch into a remote project answers only once the project's machine
+/// responds and offers the harness, so the caller gets the reason instead of a
+/// session that never starts.
+pub(crate) fn check_launch(
+    client: &monocode_core::remote::Connections,
+    project: &str,
+    provider: &str,
+) -> Result<(), String> {
+    let path = monocode_core::util::paths::parse_remote_path(project)
+        .ok_or("Open this folder on its machine again to restore its project identity")?;
+    let machine = client
+        .machine_for_environment(&path.environment_id)
+        .map_err(|_| "Machine is no longer connected. Reconnect in Settings → Connections.")?;
+    offers_provider(client, &machine.id, provider)
+        .map_err(|error| format!("Cannot start a session on {}: {error}", machine.name))
 }
 fn command(kind: &str, session_id: Option<&str>) -> Value {
     let mut value = json!({"type":kind,"commandId":monocode_core::util::ids::new_id()});
@@ -116,6 +147,21 @@ pub(crate) fn configure_saved(store: Database, id: i64) -> Result<(), String> {
     dispatch_outbox(&client, &machine.id, &store, &mut binding).map(|_| ())
 }
 
+/// Records what observing the host learned, on the durable binding: an
+/// observer holds no operation lock, so writing back its whole copy could
+/// restore commands or a launch another worker has since settled.
+fn observed(store: &Database, binding: &RemoteSession) -> Result<(), String> {
+    let db = locked(store)?;
+    let Some(mut durable) = db.remote_session(binding.summary.id)? else {
+        return Ok(());
+    };
+    durable.running = binding.running;
+    durable.needs_input = binding.needs_input;
+    durable.summary.title = binding.summary.title.clone();
+    durable.summary.provider_id = binding.summary.provider_id.clone();
+    durable.summary.updated_at = binding.summary.updated_at;
+    db.save_remote_session(&durable)
+}
 fn journal(store: &Database, binding: &RemoteSession) -> Result<(), String> {
     locked(store)?.save_remote_session(binding)
 }
@@ -194,10 +240,298 @@ fn dispatch_outbox(
         if next["type"] == "create" {
             durable.session_id = Some(id.into());
         }
+        if durable
+            .launch
+            .as_ref()
+            .is_some_and(|launch| launch.command.as_deref() == next["commandId"].as_str())
+        {
+            // The first turn is confirmed: the launch is done.
+            durable.launch = None;
+        }
         durable.outbox.remove(0);
         commit(store, binding, durable)?;
     }
     Ok(starts_at)
+}
+
+/// Records a new turn's commands in the session's durable outbox, creating
+/// its host session first if it has none. Nothing is sent yet.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "The turn's identity, settings and transport, as the worker holds them"
+)]
+fn journal_turn(
+    client: &monocode_core::remote::Connections,
+    machine: &str,
+    store: &Database,
+    binding: &mut RemoteSession,
+    summary: &Session,
+    settings: &mut Settings,
+    prompt: &str,
+    attachments: &[std::path::PathBuf],
+    action: &Value,
+    launch: bool,
+) -> Result<(), String> {
+    if !launch
+        && binding
+            .launch
+            .as_ref()
+            .is_some_and(|launch| launch.command.is_none())
+    {
+        return Err(
+            "This conversation's first turn is still being sent to its machine. Wait for it to start."
+                .into(),
+        );
+    }
+    if !binding.outbox.is_empty() {
+        return Err(
+            "A remote command needs confirmation. Choose Retry before sending another message."
+                .into(),
+        );
+    }
+    if settings.operator || settings.orchestrator {
+        return Err("Operator and orchestration are not available on remote projects".into());
+    }
+    if settings
+        .model
+        .as_deref()
+        .is_none_or(|value| value.trim().is_empty())
+    {
+        let models =
+            monocode_core::catalog::remote_models_with(client, &summary.cwd, &summary.provider)?;
+        if let Some(model) = models
+            .iter()
+            .find(|model| model.default)
+            .or_else(|| models.first())
+        {
+            settings.model = Some(model.id.clone());
+            if settings.effort.is_none() {
+                settings.effort = model.default_effort.clone();
+            }
+            for control in &model.controls {
+                settings
+                    .model_settings
+                    .entry(control.id.clone())
+                    .or_insert_with(|| control.current.clone());
+            }
+        }
+    }
+    if binding.session_id.is_none() {
+        let mut create = configured_command("create", &summary.provider, settings, None)?;
+        create["projectId"] = json!(binding.project.project_id);
+        create["harness"] = json!(summary.provider);
+        if let Some(path) = &settings.worktree_cwd {
+            let remote = monocode_core::util::paths::parse_remote_path(path)
+                .ok_or("Invalid remote worktree")?;
+            if remote.environment_id != binding.project.environment_id {
+                return Err("Worktree belongs to another machine".into());
+            }
+            create["worktreeCwd"] = json!(remote.host_path);
+        }
+        binding.outbox.push(create);
+    } else {
+        binding.outbox.push(configured_command(
+            "configure",
+            &summary.provider,
+            settings,
+            binding.session_id.as_deref(),
+        )?);
+    }
+    let operation = action["type"].as_str().unwrap_or("send");
+    let operation = if prompt.trim() == "/compact" {
+        "compact"
+    } else {
+        operation
+    };
+    let mut send = command(operation, binding.session_id.as_deref());
+    if matches!(operation, "send" | "draft") {
+        send["text"] = json!(prompt);
+        let (references, uploads) = prepare_for_session(
+            client,
+            machine,
+            &binding.project.environment_id,
+            attachments,
+            send["commandId"]
+                .as_str()
+                .ok_or("Remote command identity is missing")?,
+        )?;
+        send["attachments"] = json!(references);
+        binding.uploads.extend(uploads);
+        if settings.plan {
+            send["intent"] = json!("plan");
+        }
+        for key in ["draftBlockId", "planBlockId", "intent"] {
+            if let Some(value) = action.get(key) {
+                send[key] = value.clone();
+            }
+        }
+    } else if operation == "removeDraft" {
+        send["draftBlockId"] = action["draftBlockId"].clone();
+    }
+    if launch && let Some(launch) = binding.launch.as_mut() {
+        // Journaled with its commands, in one write.
+        launch.command = send["commandId"].as_str().map(str::to_owned);
+    }
+    binding.outbox.push(send);
+    binding.rejected = None;
+    binding.summary.has_messages = true;
+    binding.summary.updated_at = monocode_core::time::now_ms();
+    journal(store, binding)?;
+    offers_provider(client, machine, &summary.provider)
+}
+
+/// How often a launch's first turn is offered to its machine before the
+/// launch gives up. The host keeps one receipt per command ID, so offering the
+/// same journaled commands again cannot run the turn twice.
+const LAUNCH_ATTEMPTS: usize = 3;
+
+/// Sends an app launch's first turn to its machine. This is the one sender of
+/// a launch's first turn: `sessions.start`, the startup sweep, the Mono's
+/// launch watch and a conversation view all call it, and none sends the
+/// prompt any other way. A Mono's children are hidden, and nothing may ever
+/// open them, so it needs no view.
+///
+/// It holds the session's operation lock throughout and reads the launch
+/// ([`RemoteLaunch`]) under it, so concurrent callers and
+/// [`end_app_launch`] serialize: the second finds the launch journaled (and
+/// offers the same command IDs, which the host answers from its receipts),
+/// confirmed, or ended. The commands are journaled before any I/O.
+///
+/// Returns `Ok(true)` once the host has confirmed the first turn, and
+/// `Ok(false)` when no launch is owed.
+pub(crate) fn send_app_launch(
+    client: &monocode_core::remote::Connections,
+    store: &Database,
+    id: i64,
+) -> Result<bool, String> {
+    let operation = operation_lock(store, id);
+    let _guard = operation
+        .lock()
+        .map_err(|_| "Remote session is unavailable")?;
+    let (mut binding, mut settings) = {
+        let db = locked(store)?;
+        db.remote_app_launch(id)?;
+        (
+            db.remote_session(id)?
+                .ok_or("Remote session no longer exists")?,
+            db.agent_settings(id)?.unwrap_or_default(),
+        )
+    };
+    let Some(launch) = binding.launch.clone() else {
+        return Ok(false);
+    };
+    if let Some(error) = launch_refusal(&binding) {
+        return Err(error);
+    }
+    let machine = binding.machine(client)?;
+    if launch.command.is_none() {
+        let summary = binding.summary.clone();
+        let action = json!({"type": if launch.send { "send" } else { "draft" }});
+        journal_turn(
+            client,
+            &machine.id,
+            store,
+            &mut binding,
+            &summary,
+            &mut settings,
+            &launch.text,
+            &[],
+            &action,
+            true,
+        )?;
+    }
+    if let Some(launch) = binding.launch.as_ref().filter(|launch| !launch.offered) {
+        let mut durable = binding.clone();
+        durable.launch = Some(RemoteLaunch {
+            offered: true,
+            ..launch.clone()
+        });
+        commit(store, &mut binding, durable)?;
+    }
+    offer_outbox(client, &machine.id, store, &mut binding).map(|()| true)
+}
+
+/// The host's refusal of a launch's first turn, if it refused it.
+fn launch_refusal(binding: &RemoteSession) -> Option<String> {
+    let command = binding.launch.as_ref()?.command.as_deref()?;
+    let rejected = binding.rejected.as_ref()?;
+    rejected["commands"]
+        .as_array()?
+        .iter()
+        .any(|c| c["commandId"].as_str() == Some(command))
+        .then(|| {
+            rejected["error"]
+                .as_str()
+                .unwrap_or("Its machine refused it")
+                .to_owned()
+        })
+}
+
+/// How an app launch ended without its machine confirming it.
+#[derive(Debug, PartialEq)]
+pub(crate) enum LaunchEnd {
+    /// The host refused its first turn, which therefore never ran.
+    Refused(String),
+    /// Nothing carrying it ever left this desktop; it is dropped.
+    NeverSent,
+    /// It was offered and never confirmed, so it may have started. Its
+    /// commands stay journaled for an explicit Retry, which reuses their IDs;
+    /// nothing offers them on its own again.
+    Unconfirmed,
+}
+
+/// Ends an unconfirmed app launch, so nothing sends it again. Waits for a
+/// sender that holds the launch (see [`send_app_launch`]); returns `None`,
+/// changing nothing, if that sender got it confirmed meanwhile.
+pub(crate) fn end_app_launch(store: &Database, id: i64) -> Result<Option<LaunchEnd>, String> {
+    let operation = operation_lock(store, id);
+    let _guard = operation
+        .lock()
+        .map_err(|_| "Remote session is unavailable")?;
+    let db = locked(store)?;
+    db.remote_app_launch(id)?;
+    let Some(mut binding) = db.remote_session(id)? else {
+        return Ok(None);
+    };
+    let refusal = launch_refusal(&binding);
+    let Some(launch) = binding.launch.take() else {
+        return Ok(None);
+    };
+    let end = if let Some(error) = refusal {
+        LaunchEnd::Refused(error)
+    } else if launch.offered {
+        LaunchEnd::Unconfirmed
+    } else {
+        binding.outbox.clear();
+        binding.uploads.clear();
+        LaunchEnd::NeverSent
+    };
+    db.save_remote_session(&binding)?;
+    Ok(Some(end))
+}
+
+/// Sends a launch's journaled commands, a few times if the result is unknown.
+fn offer_outbox(
+    client: &monocode_core::remote::Connections,
+    machine: &str,
+    store: &Database,
+    binding: &mut RemoteSession,
+) -> Result<(), String> {
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        let sent = upload_pending(client, machine, store, binding)
+            .and_then(|()| dispatch_outbox(client, machine, store, binding).map(|_| ()));
+        match sent {
+            Ok(()) => return Ok(()),
+            Err(error)
+                if attempt < LAUNCH_ATTEMPTS && !error.starts_with("Host rejected request:") =>
+            {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 /// How many polls, 750 ms apart, the observer waits for a run the host has
@@ -553,108 +887,18 @@ pub(crate) fn run_with_client(
         }
         let machine = binding.machine(&client)?;
         if !attaching && !retrying {
-            if !binding.outbox.is_empty() {
-                return Err("A remote command needs confirmation. Choose Retry before sending another message.".into());
-            }
-            if settings.operator || settings.orchestrator {
-                return Err(
-                    "Operator and orchestration are not available on remote projects".into(),
-                );
-            }
-            if settings
-                .model
-                .as_deref()
-                .is_none_or(|value| value.trim().is_empty())
-            {
-                let models = monocode_core::catalog::remote_models_blocking(
-                    &summary.cwd,
-                    &summary.provider,
-                )?;
-                if let Some(model) = models
-                    .iter()
-                    .find(|model| model.default)
-                    .or_else(|| models.first())
-                {
-                    settings.model = Some(model.id.clone());
-                    if settings.effort.is_none() {
-                        settings.effort = model.default_effort.clone();
-                    }
-                    for control in &model.controls {
-                        settings
-                            .model_settings
-                            .entry(control.id.clone())
-                            .or_insert_with(|| control.current.clone());
-                    }
-                }
-            }
-            if binding.session_id.is_none() {
-                let mut create = configured_command("create", &summary.provider, &settings, None)?;
-                create["projectId"] = json!(binding.project.project_id);
-                create["harness"] = json!(summary.provider);
-                if let Some(path) = &settings.worktree_cwd {
-                    let remote = monocode_core::util::paths::parse_remote_path(path)
-                        .ok_or("Invalid remote worktree")?;
-                    if remote.environment_id != binding.project.environment_id {
-                        return Err("Worktree belongs to another machine".into());
-                    }
-                    create["worktreeCwd"] = json!(remote.host_path);
-                }
-                binding.outbox.push(create);
-            } else {
-                binding.outbox.push(configured_command(
-                    "configure",
-                    &summary.provider,
-                    &settings,
-                    binding.session_id.as_deref(),
-                )?);
-            }
-            let operation = action["type"].as_str().unwrap_or("send");
-            let operation = if prompt.trim() == "/compact" {
-                "compact"
-            } else {
-                operation
-            };
-            let mut send = command(operation, binding.session_id.as_deref());
-            if matches!(operation, "send" | "draft") {
-                send["text"] = json!(prompt);
-                let (references, uploads) = prepare_for_session(
-                    &client,
-                    &machine.id,
-                    &binding.project.environment_id,
-                    &turn.attachments,
-                    send["commandId"]
-                        .as_str()
-                        .ok_or("Remote command identity is missing")?,
-                )?;
-                send["attachments"] = json!(references);
-                binding.uploads.extend(uploads);
-                if settings.plan {
-                    send["intent"] = json!("plan");
-                }
-                for key in ["draftBlockId", "planBlockId", "intent"] {
-                    if let Some(value) = action.get(key) {
-                        send[key] = value.clone();
-                    }
-                }
-            } else if operation == "removeDraft" {
-                send["draftBlockId"] = action["draftBlockId"].clone();
-            }
-            binding.outbox.push(send);
-            binding.rejected = None;
-            binding.summary.has_messages = true;
-            binding.summary.updated_at = monocode_core::time::now_ms();
-            journal(&store, &binding)?;
-            let descriptor = client.request(&machine.id, "environment.describe", json!({}))?;
-            if !descriptor["providers"].as_array().is_some_and(|providers| {
-                providers
-                    .iter()
-                    .any(|provider| provider.as_str() == Some(&summary.provider))
-            }) {
-                return Err(format!(
-                    "{} is not installed on this machine",
-                    summary.provider
-                ));
-            }
+            journal_turn(
+                &client,
+                &machine.id,
+                &store,
+                &mut binding,
+                &summary,
+                &mut settings,
+                &prompt,
+                &turn.attachments,
+                &action,
+                false,
+            )?;
         }
         let mut run_starts_at = None;
         if !attaching {
@@ -770,7 +1014,7 @@ pub(crate) fn run_with_client(
                 binding.summary.updated_at = snapshot["updatedAt"]
                     .as_u64()
                     .unwrap_or(binding.summary.updated_at);
-                journal(&store, &binding)?;
+                observed(&store, &binding)?;
                 tx.send_blocking(next).map_err(|_| WINDOW_CLOSED)?;
                 last_revision = revision;
                 last_running = running;
@@ -831,6 +1075,13 @@ pub(crate) fn run_with_client(
                 }
                 control_commands.push(next);
             }
+            if !control_commands.is_empty() {
+                // Commands are prepared against the durable binding, never
+                // this worker's copy from before it observed anything.
+                binding = locked(&store)?
+                    .remote_session(summary.id)?
+                    .ok_or("Remote session no longer exists")?;
+            }
             for command in control_commands.drain(..) {
                 binding.outbox.push(command);
                 journal(&store, &binding)?;
@@ -851,5 +1102,7 @@ pub(crate) fn run_with_client(
     }
 }
 
+#[cfg(test)]
+pub(crate) mod fake_host;
 #[cfg(test)]
 mod tests;

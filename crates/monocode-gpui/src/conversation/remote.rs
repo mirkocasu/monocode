@@ -11,6 +11,8 @@ pub(super) struct State {
     client: Option<Arc<monocode_core::remote::Connections>>,
     refresh_generation: u64,
     refreshing: bool,
+    /// The launch's first turn is with the launch sender.
+    launching: bool,
     pending: bool,
     online: bool,
     error: Option<String>,
@@ -42,6 +44,10 @@ impl State {
     }
     pub(super) fn refreshing(&self) -> bool {
         self.refreshing
+    }
+    #[cfg(test)]
+    pub(super) fn launching(&self) -> bool {
+        self.launching
     }
     fn begin_refresh(&mut self) -> u64 {
         self.refresh_generation = self.refresh_generation.wrapping_add(1);
@@ -95,6 +101,17 @@ impl State {
 impl Conversation {
     pub(crate) fn is_remote(&self) -> bool {
         is_remote_path(&self.summary.cwd)
+    }
+    /// Reach this conversation's machine through its window's connections,
+    /// as that window's launch check and launch send do, rather than the
+    /// process-wide default, which belongs to whichever window opened last.
+    pub(crate) fn use_remote_connections(
+        &mut self,
+        client: Arc<monocode_core::remote::Connections>,
+    ) {
+        if self.is_remote() {
+            self.remote_state.client = Some(client);
+        }
     }
     pub(crate) fn remote_connection_error(&mut self, error: &str, cx: &mut Context<Self>) {
         if self.is_remote()
@@ -316,6 +333,14 @@ impl Conversation {
                             );
                         } else {
                             this.run_history_actions(cx);
+                            if initial {
+                                // A launch from before a restart, or one no
+                                // sender has confirmed yet.
+                                this.resume_remote_app_launch(cx);
+                            }
+                            // A Mono's send to an unloaded remote conversation
+                            // waits for this load, as a local one does.
+                            this.mono_flush_external(cx);
                         }
                     }
                     Err(error) => {
@@ -450,6 +475,57 @@ impl Conversation {
             json!({"type":"removeDraft","draftBlockId":draft.id})
         };
         self.launch_prompt(prompt, Launch::remote(action), cx);
+    }
+    /// An app launch into a remote project records its first turn on the
+    /// session's binding. A remote conversation's drafts live on its host, so
+    /// it is handed to the launch sender instead of the composer.
+    pub(super) fn install_remote_app_launch(
+        &mut self,
+        settings: monocode_core::agent::Settings,
+        cx: &mut Context<Self>,
+    ) {
+        self.install_transfer(settings, None, cx);
+        self.resume_remote_app_launch(cx);
+        cx.emit(SessionChanged::Summary);
+    }
+    /// Has [`crate::runtime::remote::send_app_launch`], the one sender of a
+    /// launch's first turn, send it if the host has not confirmed it: when
+    /// the launch is installed, and on the conversation's first load, so a
+    /// launch the app quit or crashed before sending still runs.
+    ///
+    /// The view never takes the prompt itself, so a view that read it before
+    /// another sender sent it cannot send it again as a new turn.
+    pub(super) fn resume_remote_app_launch(&mut self, cx: &mut Context<Self>) {
+        if self.remote_state.launching {
+            return;
+        }
+        if self.remote_state.client.is_none() {
+            self.remote_state.client = monocode_core::remote::default_connections().ok();
+        }
+        let Some(client) = self.remote_state.client.clone() else {
+            return;
+        };
+        self.remote_state.launching = true;
+        let store = self.store.clone();
+        let id = self.summary.id;
+        let work = cx
+            .background_executor()
+            .spawn(async move { crate::runtime::remote::send_app_launch(&client, &store, id) });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| {
+                this.remote_state.launching = false;
+                match result {
+                    Ok(false) => return,
+                    Ok(true) => {}
+                    Err(error) => this.turn.set_status(error),
+                }
+                // Show the turn the host now has, or the pending command.
+                this.refresh_remote_snapshot(cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
     pub(super) fn remote_save_draft(&mut self, cx: &mut Context<Self>) {
         if self.remote_send_guard(cx) {

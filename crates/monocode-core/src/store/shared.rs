@@ -858,6 +858,38 @@ impl Store {
         self.writer()?;
         settings::put(&self.shared.sidecar, key, value)
     }
+    /// Removes the settings named in `keys`, and those starting with `prefix`.
+    pub fn delete_settings(&self, keys: &[String], prefix: Option<&str>) -> Result<(), String> {
+        self.writer()?;
+        for key in keys {
+            sql(self
+                .shared
+                .sidecar
+                .execute("DELETE FROM settings WHERE key=?1", [key]))?;
+        }
+        if let Some(prefix) = prefix {
+            settings::remove(&self.shared.sidecar, prefix, prefix)?;
+        }
+        Ok(())
+    }
+    /// Runs `body` inside one sidecar transaction (joining an already open one).
+    pub(super) fn sidecar_transaction<T>(
+        &self,
+        body: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        self.writer()?;
+        let conn = &self.shared.sidecar;
+        if !conn.is_autocommit() {
+            return body();
+        }
+        let tx = sql(rusqlite::Transaction::new_unchecked(
+            conn,
+            rusqlite::TransactionBehavior::Immediate,
+        ))?;
+        let out = body()?;
+        sql(tx.commit())?;
+        Ok(out)
+    }
     /// Removes the settings under `prefix` whose value `stale` accepts.
     pub fn forget_settings_where(
         &self,
@@ -2153,6 +2185,11 @@ impl Store {
                 &format!("{prefix}{id}:"),
             )?;
         }
+        settings::remove(
+            &self.shared.sidecar,
+            &format!("{}{id}", super::app_access::APP_LAUNCH_DRAFT),
+            &format!("mono-delivered:{id}:"),
+        )?;
         Ok(())
     }
     pub fn detach_worktree(
