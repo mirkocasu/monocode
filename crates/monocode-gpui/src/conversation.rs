@@ -471,7 +471,7 @@ impl Conversation {
         self.mono.set_context_for_test(mono);
     }
     pub(crate) fn responding(&self) -> bool {
-        self.turn.responding()
+        self.turn.responding() && !self.background.is_yielded()
     }
     pub(crate) fn sidebar_details(&self) -> Option<(SharedString, Option<String>)> {
         self.turn
@@ -544,7 +544,7 @@ impl Conversation {
                             })
                             .child(if self.needs_approval() {
                                 "Needs approval".to_owned()
-                            } else if self.turn.busy() {
+                            } else if self.responding() {
                                 "Working…".to_owned()
                             } else if done {
                                 "Done".to_owned()
@@ -2920,13 +2920,14 @@ impl Conversation {
         if self.mono.is_active() || !crate::settings::Preferences::composer_mascot_in(cx) {
             return None;
         }
+        let active = self.responding();
         let runner = self
             .composer
-            .get_or_create_runner(self.turn.busy(), &self.transcript, cx)?;
+            .get_or_create_runner(active, &self.transcript, cx)?;
         let name = monocode_core::project_appearance::MASCOTS
             [self.project_appearance.mascot(&self.summary.cwd)];
         let color = self.project_appearance.color(&self.summary.cwd);
-        runner.update(cx, |r, cx| r.configure(self.turn.busy(), name, color, cx));
+        runner.update(cx, |r, cx| r.configure(active, name, color, cx));
         Some(runner)
     }
     fn composer(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {

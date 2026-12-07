@@ -176,15 +176,16 @@ impl Conversation {
                 this.follow_up_delivered(&id, cx);
             }
         }
+        if let Some(tasks) = update.background.filter(|_| !stopping) {
+            this.set_background(tasks, cx);
+        }
+        let yielded_changed = this.sync_background_yielded(cx);
         if !stopping || finished {
             let live_status = (!stopping && !finished && is_live_transcript_status(&update.status))
                 .then(|| SharedString::from(update.status.clone()));
             this.turn.set_status(update.status);
             this.transcript
                 .update(cx, |v, cx| v.set_live_status(live_status, cx));
-        }
-        if let Some(tasks) = update.background.filter(|_| !stopping) {
-            this.set_background(tasks, cx);
         }
         if !stopping {
             this.sync_approvals(update.approvals, update.approvals_resolved);
@@ -332,12 +333,14 @@ impl Conversation {
         } else if incoming_notification_input
             || resolved_notification_input
             || mono_queue_changed
+            || yielded_changed
             || needed_approval != this.needs_approval()
         {
             cx.emit(SessionChanged::Marks);
         }
         this.pump_follow_ups(cx);
         if composer_changed
+            || yielded_changed
             || this.turn.status() != status
             || this.follow_ups.sending_id() != sending.as_deref()
         {
@@ -352,9 +355,11 @@ fn is_live_transcript_status(status: &str) -> bool {
             status,
             "Working…"
                 | "Thinking…"
+                | "Streaming…"
                 | "Ready"
                 | "Waiting for approval"
                 | "Waiting for your answer"
+                | "Waiting for background tasks…"
                 | "Compacting context…"
         )
 }

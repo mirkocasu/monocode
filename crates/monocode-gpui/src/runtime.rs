@@ -175,6 +175,7 @@ fn run_turn_using(
     let mut provider_id = summary.provider_id.clone();
     let mut turn_start = 0;
     let mut turn_receipt: Option<(usize, monocode_core::agent::TurnInfo)> = None;
+    let mut yielded_completed_at: Option<u64> = None;
     let mut mono_fingerprint = None;
     let mut visual_introduction = None;
     let mut prepared_handoff = None;
@@ -594,6 +595,7 @@ fn run_turn_using(
         };
         let mut tool_rows = std::collections::HashMap::new();
         let mut provider_done = false;
+        let mut has_background = false;
         let result = provider::run_with_controls(
             request,
             cancel.clone(),
@@ -655,6 +657,7 @@ fn run_turn_using(
                             }
                         }
                         Event::FollowUp(message) => {
+                            yielded_completed_at = None;
                             let at = transcript.begin_prompt(
                                 RowRole::User,
                                 message.sent_at,
@@ -712,6 +715,9 @@ fn run_turn_using(
                                 start = start.min(transcript.begin(RowRole::Assistant));
                             }
                             let at = transcript.append(&text);
+                            if has_background && !text.trim().is_empty() {
+                                yielded_completed_at = Some(monocode_core::time::now_ms());
+                            }
                             start = start.min(at);
                             pending.changed(at);
                         }
@@ -719,6 +725,7 @@ fn run_turn_using(
                             if text.is_empty() {
                                 continue;
                             }
+                            yielded_completed_at = None;
                             if transcript
                                 .rows
                                 .last()
@@ -731,6 +738,7 @@ fn run_turn_using(
                             pending.changed(at);
                         }
                         Event::Tool(tool) => {
+                            yielded_completed_at = None;
                             if tool.is_compaction() {
                                 status = if tool.state == monocode_core::tool::ToolState::Running {
                                     "Compacting context…"
@@ -877,11 +885,18 @@ fn run_turn_using(
                         }
                         Event::Status(text) => status = text,
                         Event::Background(tasks) => {
-                            if !tasks.is_empty()
-                                && let Some(at) = mark_yielded_answer(&mut transcript)
-                            {
-                                start = start.min(at);
-                                pending.changed(at);
+                            has_background = !tasks.is_empty();
+                            if has_background {
+                                if let Some(at) = mark_yielded_answer(&mut transcript) {
+                                    start = start.min(at);
+                                    pending.changed(at);
+                                    yielded_completed_at = Some(monocode_core::time::now_ms());
+                                } else if transcript_ends_with_assistant(&transcript) {
+                                    yielded_completed_at
+                                        .get_or_insert_with(monocode_core::time::now_ms);
+                                }
+                            } else {
+                                yielded_completed_at = None;
                             }
                             if mono_session
                                 && let Some(at) =
@@ -1124,7 +1139,7 @@ fn run_turn_using(
     // Settle provenance in storage before notifying the view, including when
     // its window has closed or the provider was cancelled.
     if let Some((turn, mut info)) = turn_receipt {
-        let completed = monocode_core::time::now_ms();
+        let completed = yielded_completed_at.unwrap_or_else(monocode_core::time::now_ms);
         info.duration_ms = info.started_at.map_or(0, |at| completed.saturating_sub(at));
         info.duration_known = true;
         info.completed_at = info.started_at.map(|_| completed);
@@ -1295,6 +1310,34 @@ mod publish_tests {
         );
         assert!(rx.try_recv().is_err());
     }
+}
+
+/// Whether the latest non-system, non-background-tool message in the transcript
+/// is an assistant reply with visible text.
+fn transcript_ends_with_assistant(transcript: &Transcript) -> bool {
+    let mut end = transcript.rows.len();
+    while end > 0 {
+        let start = (0..end)
+            .rev()
+            .find(|&i| transcript.rows[i].first)
+            .unwrap_or(0);
+        let role = &transcript.rows[start].role;
+        if *role == RowRole::Tool
+            && tool_call(&transcript.rows, start).is_some_and(|call| call.is_background())
+        {
+            end = start;
+            continue;
+        }
+        if matches!(*role, RowRole::System | RowRole::Attachments) {
+            end = start;
+            continue;
+        }
+        return *role == RowRole::Assistant
+            && transcript.rows[start..end]
+                .iter()
+                .any(|row| !row.text.trim().is_empty());
+    }
+    false
 }
 
 /// The agent yielded while background work still runs, so the message it left

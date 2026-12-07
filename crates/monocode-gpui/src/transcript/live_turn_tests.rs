@@ -374,3 +374,82 @@ fn live_status_row_updates_in_place_and_clears_on_output_or_finish(cx: &mut Test
         .unwrap();
     render(window, cx);
 }
+
+#[gpui::test]
+fn background_yielded_reply_freezes_work_line_clock_and_clears_live_status(
+    cx: &mut TestAppContext,
+) {
+    use std::time::Duration;
+    let window = open(cx, Layout::Chat);
+    window
+        .update(cx, |view, _, cx| {
+            view.identity("antigravity", "Gemini 4 Neon Medium");
+            view.patch(0, earlier(), cx);
+            view.streaming(true, cx);
+            view.patch(
+                2,
+                vec![
+                    row("user", "Avvia il watcher"),
+                    row("reasoning", "Lancio il watcher e controllo #llm"),
+                ],
+                cx,
+            );
+            // Background task already started while the agent is still thinking:
+            // not yielded yet because no assistant answer exists.
+            view.set_background_waiting(true, cx);
+            assert!(!view.yielded_to_background());
+            assert!(view.work_line_live(3));
+
+            // Once the assistant finishes writing its reply, the turn yields:
+            // WorkLine switches out of live mode, clock stops, actions settle,
+            // and transient live status is hidden.
+            view.set_live_status(Some("Background notice".into()), cx);
+            view.patch(4, vec![row("assistant", "Attendo tue istruzioni.")], cx);
+            assert!(view.yielded_to_background());
+            assert!(!view.work_line_live(3));
+            assert!(view.working_clock.is_none());
+            assert!(
+                view.rows
+                    .iter()
+                    .all(|r| !matches!(r.body, Body::LiveStatus(_)))
+            );
+            assert!(
+                view.rows
+                    .iter()
+                    .any(|r| matches!(r.body, Body::Actions { complete: true, .. }))
+            );
+            assert!(view.indexed.elapsed.contains_key(&3));
+        })
+        .unwrap();
+    let ticks_before = window.read_with(cx, |view, _| view.working_ticks).unwrap();
+    cx.executor().advance_clock(Duration::from_secs(5));
+    cx.run_until_parked();
+    let ticks_after = window.read_with(cx, |view, _| view.working_ticks).unwrap();
+    assert_eq!(
+        ticks_after, ticks_before,
+        "working_clock must not tick while waiting on background tasks"
+    );
+
+    // If the background task wakes the agent back up with new reasoning/tools,
+    // the turn immediately returns to active working mode.
+    window
+        .update(cx, |view, _, cx| {
+            view.patch(5, vec![row("reasoning", "Nuova menzione ricevuta")], cx);
+            assert!(!view.yielded_to_background());
+            assert!(view.work_line_live(3));
+            assert!(view.working_clock.is_some());
+
+            // Yielding again after the follow-up answer settles the header again,
+            // and finishing the turn preserves the frozen elapsed duration.
+            view.patch(6, vec![row("assistant", "Gestita la menzione.")], cx);
+            assert!(view.yielded_to_background());
+            assert!(!view.work_line_live(3));
+            let frozen = Duration::from_secs(12);
+            view.indexed.elapsed.insert(3, frozen);
+            view.streaming(false, cx);
+            assert_eq!(view.indexed.elapsed.get(&3).copied(), Some(frozen));
+            assert_eq!(view.turns.get(&3).map(|t| t.duration_ms), Some(12_000));
+        })
+        .unwrap();
+    render(window, cx);
+}

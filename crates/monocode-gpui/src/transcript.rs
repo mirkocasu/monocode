@@ -915,6 +915,9 @@ pub(crate) struct TranscriptView {
     messages: Vec<Message>,
     rows: Vec<UiRow>,
     streaming: bool,
+    /// The active turn has background tasks running (e.g., dev server, watcher,
+    /// or subagent) while the provider process stays alive.
+    background_waiting: bool,
     /// Redraws the working time each second of a run.
     working_clock: Option<crate::schedule::JobId>,
     #[cfg(test)]
@@ -1495,6 +1498,7 @@ impl TranscriptView {
     fn mono_activity(&self) -> Option<(usize, String)> {
         if !self.mode.is_mono()
             || !self.streaming
+            || self.yielded_to_background()
             || (self.source.len() <= self.live_start && self.awaiting_first_row().is_none())
         {
             return None;
@@ -2065,9 +2069,44 @@ impl TranscriptView {
             user_link: None,
         });
     }
+    /// Whether the active turn has already produced a visible reply and is now
+    /// only waiting on background tasks.
+    pub(crate) fn yielded_to_background(&self) -> bool {
+        if !self.streaming || !self.background_waiting {
+            return false;
+        }
+        let turn = turn_key(&self.source);
+        if turn < self.live_start || turn >= self.source.len() {
+            return false;
+        }
+        let mut end = self.source.len();
+        while end > turn {
+            let start = (turn..end)
+                .rev()
+                .find(|&i| self.source[i].first)
+                .unwrap_or(turn);
+            let role = &self.source[start].role;
+            if *role == RowRole::Tool
+                && tool_call(&self.source, start).is_some_and(|call| call.is_background())
+            {
+                end = start;
+                continue;
+            }
+            if matches!(*role, RowRole::System | RowRole::Attachments) {
+                end = start;
+                continue;
+            }
+            return *role == RowRole::Assistant
+                && self.source[start..end]
+                    .iter()
+                    .any(|row| !row.text.trim().is_empty());
+        }
+        false
+    }
     /// The WorkLine of the response starting at `start` belongs to the live turn.
     fn work_line_live(&self, start: usize) -> bool {
         self.streaming
+            && !self.yielded_to_background()
             && start >= self.live_start
             && self.source[start..].iter().all(|r| !r.is_prompt())
     }
@@ -2867,6 +2906,7 @@ impl TranscriptView {
             messages: Vec::new(),
             rows: Vec::new(),
             streaming: false,
+            background_waiting: false,
             working_clock: None,
             #[cfg(test)]
             working_ticks: 0,
@@ -2996,6 +3036,47 @@ impl TranscriptView {
     pub(crate) fn streaming(&mut self, streaming: bool, cx: &mut Context<Self>) {
         self.set_streaming(streaming, cx);
     }
+    pub(crate) fn set_background_waiting(&mut self, waiting: bool, cx: &mut Context<Self>) {
+        if self.background_waiting == waiting {
+            return;
+        }
+        let was_yielded = self.yielded_to_background();
+        self.background_waiting = waiting;
+        let now_yielded = self.yielded_to_background();
+        if now_yielded && let Some(started) = self.started {
+            let turn = turn_key(&self.source);
+            self.indexed.elapsed.insert(turn, started.elapsed());
+        }
+        if was_yielded != now_yielded {
+            self.sync_working_clock(cx);
+            let from = turn_key(&self.source);
+            self.rebuild(from, cx);
+        }
+    }
+    fn sync_working_clock(&mut self, cx: &mut Context<Self>) {
+        if self.streaming && !self.yielded_to_background() {
+            if self.working_clock.is_none() {
+                // The title's clock only matters while the tab is in view.
+                self.working_clock = Some(crate::schedule::every(
+                    cx,
+                    std::time::Duration::from_secs(1),
+                    crate::schedule::Rule::Visible,
+                    |this: &mut Self, _, cx| {
+                        #[cfg(test)]
+                        {
+                            this.working_ticks += 1;
+                        }
+                        if this.visible {
+                            cx.notify_live();
+                        }
+                        crate::schedule::Next::Every
+                    },
+                ));
+            }
+        } else if let Some(clock) = self.working_clock.take() {
+            crate::schedule::cancel(clock, cx);
+        }
+    }
     /// Shows or clears a transient status row (such as API retry backoff)
     /// inside the active turn.
     pub(crate) fn set_live_status(&mut self, status: Option<SharedString>, cx: &mut Context<Self>) {
@@ -3009,7 +3090,7 @@ impl TranscriptView {
         cx.notify();
     }
     fn push_live_status(&mut self) {
-        if !self.streaming {
+        if !self.streaming || self.yielded_to_background() {
             return;
         }
         let Some(text) = self.live_status.clone() else {
@@ -3094,12 +3175,14 @@ impl TranscriptView {
         } else {
             HashSet::new()
         };
+        let was_yielded = self.yielded_to_background();
         let awaiting_turn = if !streaming {
             self.awaiting_first_row()
         } else {
             None
         };
         self.streaming = streaming;
+        self.background_waiting = false;
         self.live_status = None;
         if streaming {
             self.active_provider_turn_id = None;
@@ -3117,40 +3200,32 @@ impl TranscriptView {
             if let Some(clock) = self.working_clock.take() {
                 crate::schedule::cancel(clock, cx);
             }
-            // The title's clock only matters while the tab is in view.
-            self.working_clock = Some(crate::schedule::every(
-                cx,
-                std::time::Duration::from_secs(1),
-                crate::schedule::Rule::Visible,
-                |this: &mut Self, _, cx| {
-                    #[cfg(test)]
-                    {
-                        this.working_ticks += 1;
-                    }
-                    if this.visible {
-                        cx.notify_live();
-                    }
-                    crate::schedule::Next::Every
-                },
-            ));
+            self.sync_working_clock(cx);
         } else {
-            if let Some(clock) = self.working_clock.take() {
-                crate::schedule::cancel(clock, cx);
-            }
+            self.sync_working_clock(cx);
             self.follow.until =
                 Some(crate::motion::now(cx) + std::time::Duration::from_millis(1200));
             if let Some(started) = self.started.take()
                 && let Some(turn) = self.active_turn().or(awaiting_turn)
             {
-                self.indexed.elapsed.insert(turn, started.elapsed());
+                let elapsed = if was_yielded {
+                    self.indexed
+                        .elapsed
+                        .get(&turn)
+                        .copied()
+                        .unwrap_or_else(|| started.elapsed())
+                } else {
+                    started.elapsed()
+                };
+                self.indexed.elapsed.insert(turn, elapsed);
                 let completed_at = monocode_core::time::now_ms();
-                let started_at =
-                    Some(completed_at.saturating_sub(started.elapsed().as_millis() as u64));
+                let duration_ms = elapsed.as_millis() as u64;
+                let started_at = Some(completed_at.saturating_sub(duration_ms));
                 let info = self.turns.entry(turn).or_default();
                 info.provider = self.provider.clone();
                 info.model = self.model.clone();
                 info.started_at = started_at;
-                info.duration_ms = started.elapsed().as_millis() as u64;
+                info.duration_ms = duration_ms;
                 info.duration_known = true;
                 info.completed_at = started_at.and_then(|at| at.checked_add(info.duration_ms));
             }
@@ -3318,6 +3393,7 @@ impl TranscriptView {
             start <= self.source.len(),
             "transcript patches must be contiguous"
         );
+        let was_yielded = self.yielded_to_background();
         let known = self.source.len();
         let patches_visual = rows.iter().any(|row| row.role == RowRole::Visual);
         let source = Arc::make_mut(&mut self.source);
@@ -3498,9 +3574,23 @@ impl TranscriptView {
                 }
             }
         }
+        if steered.is_some() && was_yielded {
+            self.started = Some(std::time::Instant::now());
+        }
+        let now_yielded = self.yielded_to_background();
+        if now_yielded && let Some(started) = self.started {
+            let turn = turn_key(&self.source);
+            self.indexed.elapsed.insert(turn, started.elapsed());
+        }
+        let yielded_changed = was_yielded != now_yielded;
+        if yielded_changed {
+            self.sync_working_clock(cx);
+        }
         // A newly placed visual leaves its own row earlier in the turn, so the
         // whole turn rebuilds rather than just the changed suffix.
-        let start = if placed {
+        let start = if yielded_changed {
+            turn_key(&self.source).min(start)
+        } else if placed {
             turn_key(&self.source[..start])
         } else {
             start
@@ -3724,6 +3814,7 @@ impl TranscriptView {
             .map(|m| (m.start, m))
             .collect();
         self.rows.truncate(display_start);
+        let actively_streaming = self.streaming && !self.yielded_to_background();
         let activity = if is_mono {
             phases::Phases::default()
         } else {
@@ -3732,7 +3823,7 @@ impl TranscriptView {
                 &mut self.tool_cache,
                 self.file_link_base.as_deref(),
             );
-            phases::collect(source, source_start, self.streaming, |at| {
+            phases::collect(source, source_start, actively_streaming, |at| {
                 cache.get(source, at, cwd)
             })
         };
@@ -3793,7 +3884,7 @@ impl TranscriptView {
                     .rev()
                     .find(|&i| self.source[i].role == RowRole::Assistant && self.source[i].first)
                     .filter(|&i| !self.answer_visible(i));
-                let turn_settled = !self.streaming || turn_end < self.source.len();
+                let turn_settled = !actively_streaming || turn_end < self.source.len();
                 final_answer =
                     projection::fold_answer(&self.source, turn, turn_end, turn_settled, |i| {
                         self.answer_visible(i)
@@ -3868,7 +3959,7 @@ impl TranscriptView {
                 group.steps > 1 || (group.calls.len() == 1 && !group.calls[0].is_milestone())
             });
             let active = phase.is_some_and(|group| {
-                self.streaming
+                actively_streaming
                     && (group.end == self.source.len() || awaiting_answer == Some(group.end))
             });
             let phase_open = phase.is_none_or(|group| {
@@ -4193,7 +4284,7 @@ impl TranscriptView {
                 under_line: has_work
                     && final_answer == Some(at)
                     && fold_work
-                    && !(self.streaming && turn_end == self.source.len()),
+                    && !(actively_streaming && turn_end == self.source.len()),
                 turn: if is_mono {
                     self.mono_group_start(turn)
                 } else {
@@ -4252,7 +4343,7 @@ impl TranscriptView {
                         } else {
                             turn
                         },
-                        complete: !self.streaming || end < self.source.len(),
+                        complete: !actively_streaming || end < self.source.len(),
                     },
                     Some(message),
                 ));

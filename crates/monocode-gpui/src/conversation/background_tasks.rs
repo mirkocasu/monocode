@@ -18,6 +18,7 @@ const LIVE: u32 = 0x4ade80;
 #[derive(Default)]
 pub(super) struct BackgroundTasks {
     tasks: Vec<BackgroundTask>,
+    yielded: bool,
     collapsed: bool,
     motion: composer_shelf::Motion,
     /// Each task's clock, by task id.
@@ -27,9 +28,22 @@ impl BackgroundTasks {
     pub(super) fn is_empty(&self) -> bool {
         self.tasks.is_empty()
     }
+    pub(super) fn is_yielded(&self) -> bool {
+        self.yielded && !self.tasks.is_empty()
+    }
 }
 
 impl Conversation {
+    pub(super) fn sync_background_yielded(&mut self, cx: &gpui::App) -> bool {
+        let yielded =
+            !self.background.is_empty() && self.transcript.read(cx).yielded_to_background();
+        if self.background.yielded == yielded {
+            return false;
+        }
+        self.background.yielded = yielded;
+        true
+    }
+
     pub(super) fn set_background(&mut self, tasks: Vec<BackgroundTask>, cx: &mut Context<Self>) {
         let animate = !cx.reduce_motion();
         for task in &tasks {
@@ -47,12 +61,19 @@ impl Conversation {
                 .entry(task.id.clone())
                 .or_insert_with(|| cx.new(|cx| ElapsedClock::new(started_at, cx)));
         }
+        let waiting = !tasks.is_empty();
         self.background.tasks = tasks;
+        self.transcript
+            .update(cx, |v, cx| v.set_background_waiting(waiting, cx));
+        if self.sync_background_yielded(cx) {
+            cx.emit(super::SessionChanged::Marks);
+        }
         cx.notify();
     }
 
     pub(super) fn clear_background(&mut self) {
         self.background.tasks.clear();
+        self.background.yielded = false;
         self.background.clocks.clear();
     }
 
@@ -465,5 +486,94 @@ mod tests {
     #[test]
     fn a_command_shows_its_first_line() {
         assert_eq!(first_line("\n  npm run dev\nsecond"), "npm run dev");
+    }
+
+    #[gpui::test]
+    fn yielded_background_reply_clears_responding_and_never_shows_streaming_status(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::conversation::Run;
+        use crate::runtime::Update;
+        use monocode_core::transcript::{Role as RowRole, Row};
+
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let summary = store.create("antigravity", "/tmp").unwrap();
+        let window = cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|cx| {
+                    let mut view = Conversation::new(summary, Database::new(store), cx);
+                    view.turn.set_loaded(true);
+                    view.summary.has_messages = true;
+                    view.turn.set_busy(true);
+                    view.transcript.update(cx, |t, cx| t.streaming(true, cx));
+                    view
+                })
+            })
+            .unwrap()
+        });
+        let mut run = window
+            .read_with(cx, |view, _| Run {
+                generation: view.turn.submission_generation(),
+                source_provider: "antigravity".into(),
+                source_account: String::new(),
+                model_id: None,
+                worktree_message: String::new(),
+            })
+            .unwrap();
+        let make_row = |role: RowRole, text: &str| Row {
+            role,
+            text: text.into(),
+            first: true,
+            sent_at: None,
+            action: None,
+        };
+        window
+            .update(cx, |view, _, cx| {
+                // Default "Streaming…" status must never render a live status row.
+                let mut update = Update::rows(
+                    0,
+                    &[
+                        make_row(RowRole::User, "Bootstrap"),
+                        make_row(
+                            RowRole::Assistant,
+                            "Bootstrap completato. Attendo tue istruzioni.",
+                        ),
+                    ],
+                    "Streaming…",
+                );
+                update.background = Some(vec![task("watcher", false)]);
+                view.apply_update(update, &mut run, cx);
+                assert!(view.is_busy(), "turn stays alive for Stop and follow-ups");
+                assert!(
+                    !view.responding(),
+                    "agent is no longer actively working once reply yielded to background task"
+                );
+                assert!(view.transcript.read(cx).yielded_to_background());
+
+                // Claude's "Waiting for background tasks…" status also stays out of the transcript.
+                let waiting = Update::status("Waiting for background tasks…");
+                view.apply_update(waiting, &mut run, cx);
+                assert!(!view.responding());
+            })
+            .unwrap();
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        visual.refresh().unwrap();
+        assert!(
+            visual.debug_bounds("transcript-live-status").is_none(),
+            "Streaming… / Waiting for background tasks… must not render a live status row"
+        );
+        assert!(visual.debug_bounds("background-tasks-header").is_some());
+
+        // When background tasks clear while the turn continues, responding resumes.
+        window
+            .update(visual, |view, _, cx| {
+                let mut resumed = Update::status("Streaming…");
+                resumed.background = Some(Vec::new());
+                view.apply_update(resumed, &mut run, cx);
+                assert!(view.responding());
+                assert!(!view.transcript.read(cx).yielded_to_background());
+            })
+            .unwrap();
     }
 }
