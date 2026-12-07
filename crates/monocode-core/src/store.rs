@@ -201,7 +201,7 @@ impl Store {
         // in native metadata so a reopened chat keeps its countdown.
         if !self.is_remote_id(id)? {
             if let Some(ttl) = usage.cache_ttl_ms {
-                let key = format!("cache-ttl:{id}");
+                let key = keys::cache_ttl(id);
                 let value = ttl.to_string();
                 if self.setting(&key)?.as_deref() != Some(value.as_str()) {
                     self.save_setting(&key, &value)?;

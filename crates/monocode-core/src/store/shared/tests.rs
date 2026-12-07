@@ -1680,6 +1680,9 @@ fn every_session_key(id: i64) -> Vec<String> {
         format!("{}{id}", keys::LEGACY_CONTRIBUTIONS_SCANNED),
         keys::work_stamp(id),
         keys::session_edits(id),
+        keys::in_flight(id),
+        keys::composer_draft(id),
+        keys::cache_ttl(id),
     ]
 }
 

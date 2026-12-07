@@ -22,9 +22,10 @@ pub const CONTRIBUTIONS_SCANNED: &str = crate::contributions::SCANNED;
 pub const LEGACY_CONTRIBUTIONS_SCANNED: &str = "contributions-scanned:";
 pub const SESSION_EDITS: &str = "session-edits:";
 pub const COMPOSER_DRAFT: &str = "composer-draft:";
+pub const CACHE_TTL: &str = "cache-ttl:";
 
 /// Each is `<prefix><session>` alone, or `<prefix><session>:<rest>`.
-pub(super) const OWNED: [&str; 18] = [
+pub(super) const OWNED: [&str; 19] = [
     AGENT,
     FOLLOW_UP,
     IN_FLIGHT,
@@ -43,6 +44,7 @@ pub(super) const OWNED: [&str; 18] = [
     WORK_STAMP,
     SESSION_EDITS,
     COMPOSER_DRAFT,
+    CACHE_TTL,
 ];
 
 pub fn agent(session: i64) -> String {
@@ -102,6 +104,9 @@ pub fn side_questions(session: i64) -> String {
 }
 pub fn composer_draft(session: i64) -> String {
     format!("{COMPOSER_DRAFT}{session}")
+}
+pub fn cache_ttl(session: i64) -> String {
+    format!("{CACHE_TTL}{session}")
 }
 /// The provider session a visual discovery last ran for, per provider and account.
 pub fn visual_discovery(session: i64, provider: &str, account: &str) -> String {

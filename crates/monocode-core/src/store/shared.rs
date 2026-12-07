@@ -1214,7 +1214,7 @@ impl Store {
             |r| Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, Option<i64>>(1)?)),
         ))?;
         let cache_ttl_ms = self
-            .setting(&format!("cache-ttl:{id}"))?
+            .setting(&keys::cache_ttl(id))?
             .and_then(|ttl| ttl.parse().ok());
         Ok(used.filter(|u| *u >= 0).map(|used| Usage {
             used: used as u64,
