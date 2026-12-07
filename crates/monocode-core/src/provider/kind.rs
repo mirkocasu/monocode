@@ -351,6 +351,7 @@ impl Kind {
     /// The providers this build can run, in picker order.
     pub const ALL: [Self; 11] = [
         Self::Claude,
+        Self::Antigravity,
         Self::Codex,
         Self::Cursor,
         Self::Grok,
@@ -359,7 +360,6 @@ impl Kind {
         Self::Omp,
         Self::Fx,
         Self::Hermes,
-        Self::Antigravity,
         Self::Devin,
     ];
     pub const fn facts(self) -> &'static Facts {
@@ -587,7 +587,7 @@ mod tests {
         };
         assert_eq!(
             without(|f| f.side_threads),
-            [Kind::Fx, Kind::Hermes, Kind::Antigravity]
+            [Kind::Antigravity, Kind::Fx, Kind::Hermes]
         );
         assert_eq!(without(|f| f.attachments), [Kind::Fx]);
         assert_eq!(without(|f| f.access_modes), [Kind::Pi, Kind::Omp, Kind::Fx]);
@@ -636,11 +636,11 @@ mod tests {
         assert_eq!(
             acp,
             [
+                Kind::Antigravity,
                 Kind::Cursor,
                 Kind::Grok,
                 Kind::Fx,
                 Kind::Hermes,
-                Kind::Antigravity,
                 Kind::Devin
             ]
         );

@@ -101,7 +101,7 @@ fn hidden_providers_are_skipped_step_by_step() {
     assert_eq!(pick(&prefs, LOCAL), (Kind::Codex, None));
     // The first provider left when Codex is hidden too.
     prefs.hidden_providers.push("codex".into());
-    assert_eq!(pick(&prefs, LOCAL).0, Kind::Cursor);
+    assert_eq!(pick(&prefs, LOCAL).0, Kind::Antigravity);
     // Everything hidden falls back to Codex.
     prefs.hidden_providers = Kind::ALL.iter().map(|k| k.id().into()).collect();
     assert_eq!(pick(&prefs, LOCAL).0, Kind::Codex);
