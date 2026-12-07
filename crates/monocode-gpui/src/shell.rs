@@ -993,8 +993,7 @@ impl Shell {
             view.use_remote_connections(self.remote.clone());
             view.set_draft_hint(draft_hint);
             if let Some(limit) = usage_limit {
-                view.settings_mut().usage_limit = Some(limit);
-                view.sync_usage_watch(cx);
+                view.seed_usage_limit(limit, cx);
             }
             if let Some(bridge) = &self.app_bridge {
                 view.set_app_environment(bridge.environment(id));

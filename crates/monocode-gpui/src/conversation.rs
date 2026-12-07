@@ -422,6 +422,14 @@ impl Conversation {
     pub(crate) fn summary_mut(&mut self) -> &mut Session {
         &mut self.summary
     }
+    pub(crate) fn seed_usage_limit(
+        &mut self,
+        limit: monocode_core::usage::Limit,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings.usage_limit = Some(limit);
+        self.sync_usage_watch(cx);
+    }
     #[cfg(test)]
     pub(crate) fn settings_mut(&mut self) -> &mut Settings {
         &mut self.settings
