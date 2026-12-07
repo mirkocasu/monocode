@@ -453,6 +453,16 @@ pub struct TurnMetrics {
         skip_serializing_if = "Option::is_none"
     )]
     pub api_duration_ms: Option<u64>,
+    /// API list-price cost of this turn, from the provider's running total.
+    #[serde(default, alias = "costUsd", skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
+    /// Provider's running session total after this turn; `cost_usd` is its delta.
+    #[serde(
+        default,
+        alias = "totalCostUsd",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub total_cost_usd: Option<f64>,
 }
 impl TurnMetrics {
     pub fn reported(self) -> bool {

@@ -191,7 +191,19 @@ impl Store {
                 ("context_used", serde_json::json!(usage.used)),
                 ("context_window", serde_json::json!(usage.window)),
             ],
-        )
+        )?;
+        // The desktop schema has no column for the cache lifetime; keep it
+        // in native metadata so a reopened chat keeps its countdown.
+        if !self.is_remote_id(id)? {
+            if let Some(ttl) = usage.cache_ttl_ms {
+                let key = format!("cache-ttl:{id}");
+                let value = ttl.to_string();
+                if self.setting(&key)?.as_deref() != Some(value.as_str()) {
+                    self.save_setting(&key, &value)?;
+                }
+            }
+        }
+        Ok(())
     }
     pub fn notes(&self) -> Result<Vec<crate::response::Note>, String> {
         Ok(self

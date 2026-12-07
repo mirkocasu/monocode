@@ -296,6 +296,154 @@ pub(super) struct State {
     pub blocks: super::shown::Blocks,
     /// A `system/api_retry` status is currently showing for the active request.
     pub api_retrying: bool,
+    /// Live `get_context_usage` control-request state for auto-compaction window display.
+    pub context_usage: ContextUsageTracker,
+}
+
+const CONTEXT_USAGE_PREFIX: &str = "monocode_context_";
+const CONTEXT_USAGE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Result of inspecting a `control_response` frame for a `get_context_usage` request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ContextResponse {
+    /// Not a `monocode_context_*` reply; handle normally.
+    Unrelated,
+    /// A stale, timed-out, or transiently failed reply; consume quietly.
+    Ignored,
+    /// Publish an updated auto-compaction window (`None` clears it).
+    Publish(Option<u64>),
+}
+
+/// Extracts `rawMaxTokens` from Claude's `get_context_usage` control response
+/// when auto-compaction is enabled.
+pub(super) fn compaction_window_from_context_usage(value: &Value) -> Option<u64> {
+    if value["isAutoCompactEnabled"].as_bool() != Some(true) {
+        return None;
+    }
+    let raw = &value["rawMaxTokens"];
+    if let Some(window) = raw.as_u64() {
+        return (window > 0).then_some(window);
+    }
+    raw.as_f64()
+        .filter(|window| window.is_finite() && *window > 0. && window.fract() == 0.)
+        .map(|window| window as u64)
+}
+
+fn is_unsupported_context_usage_error(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    if let Some(pos) = lower.find("get_context_usage") {
+        let rest = &lower[pos + "get_context_usage".len()..];
+        if rest.contains("not supported") || rest.contains("not recognized") {
+            return true;
+        }
+    }
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .filter(|w| !w.is_empty())
+        .collect();
+    for window in words.windows(2) {
+        if matches!(window[0], "unknown" | "unsupported" | "unrecognized")
+            && matches!(window[1], "request" | "subtype")
+        {
+            return true;
+        }
+    }
+    for window in words.windows(3) {
+        if matches!(window[0], "unknown" | "unsupported" | "unrecognized")
+            && window[1] == "control"
+            && matches!(window[2], "request" | "subtype")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Non-blocking tracker for Claude Code's `get_context_usage` control request.
+#[derive(Default)]
+pub(super) struct ContextUsageTracker {
+    sequence: u64,
+    pending: Option<(String, Instant)>,
+    unsupported: bool,
+    last_window: Option<u64>,
+}
+
+impl ContextUsageTracker {
+    pub(super) fn carry_over(&mut self, previous: &Self) {
+        self.sequence = previous.sequence;
+        self.unsupported = previous.unsupported;
+        self.last_window = previous.last_window;
+    }
+
+    pub(super) fn last_window(&self) -> Option<u64> {
+        self.last_window
+    }
+
+    pub(super) fn refresh(&mut self, stdin: &mut impl Write) {
+        self.refresh_at(stdin, Instant::now());
+    }
+
+    fn refresh_at(&mut self, stdin: &mut impl Write, now: Instant) {
+        if self.unsupported {
+            return;
+        }
+        self.sequence += 1;
+        let id = format!("{CONTEXT_USAGE_PREFIX}{}", self.sequence);
+        let request = json!({
+            "type": "control_request",
+            "request_id": id,
+            "request": { "subtype": "get_context_usage" }
+        });
+        if write_json(stdin, request).is_ok() {
+            self.pending = Some((id, now));
+        } else {
+            self.pending = None;
+        }
+    }
+
+    pub(super) fn handle_response(&mut self, v: &Value) -> ContextResponse {
+        self.handle_response_at(v, Instant::now())
+    }
+
+    fn handle_response_at(&mut self, v: &Value, now: Instant) -> ContextResponse {
+        if v["type"] != "control_response" {
+            return ContextResponse::Unrelated;
+        }
+        let response = &v["response"];
+        let Some(request_id) = response["request_id"].as_str() else {
+            return ContextResponse::Unrelated;
+        };
+        if !request_id.starts_with(CONTEXT_USAGE_PREFIX) {
+            return ContextResponse::Unrelated;
+        }
+        if let Some((_, sent_at)) = &self.pending {
+            if now.saturating_duration_since(*sent_at) >= CONTEXT_USAGE_TIMEOUT {
+                self.pending = None;
+            }
+        }
+        let matches = self
+            .pending
+            .as_ref()
+            .is_some_and(|(id, _)| id == request_id);
+        if !matches {
+            return ContextResponse::Ignored;
+        }
+        self.pending = None;
+        if response["subtype"] == "success" {
+            let window = compaction_window_from_context_usage(&response["response"]);
+            self.last_window = window;
+            ContextResponse::Publish(window)
+        } else {
+            let error = response["error"].as_str().unwrap_or("");
+            if is_unsupported_context_usage_error(error) {
+                self.unsupported = true;
+                self.last_window = None;
+                ContextResponse::Publish(None)
+            } else {
+                ContextResponse::Ignored
+            }
+        }
+    }
 }
 
 /// A JSON object that arrives in pieces. It notices where the object closes
@@ -500,6 +648,13 @@ impl Protocol {
             return Ok(Some(events));
         }
         if v["type"] == "control_response" {
+            match self.claude.context_usage.handle_response(v) {
+                ContextResponse::Publish(window) => {
+                    return Ok(Some(vec![Event::CompactionWindow(window)]));
+                }
+                ContextResponse::Ignored => return Ok(Some(Vec::new())),
+                ContextResponse::Unrelated => {}
+            }
             if v["response"]["request_id"] == "native-init" && v["response"]["subtype"] == "error" {
                 let message = v["response"]["error"]
                     .as_str()
@@ -508,11 +663,23 @@ impl Protocol {
                 return Err(message.to_owned());
             }
             self.initialized = true;
+            if !self.claude.prompt_sent
+                && !self.request.turn.text_only
+                && self.operation == Operation::Turn
+            {
+                self.claude.context_usage.refresh(stdin);
+            }
             self.claude_prompt(stdin)?;
         } else if v["type"] == "system"
             && matches!(v["subtype"].as_str(), Some("init" | "initialized"))
         {
             self.initialized = true;
+            if !self.claude.prompt_sent
+                && !self.request.turn.text_only
+                && self.operation == Operation::Turn
+            {
+                self.claude.context_usage.refresh(stdin);
+            }
             self.claude_prompt(stdin)?;
         }
         let starts_message = v["parent_tool_use_id"].is_null()
@@ -811,6 +978,8 @@ impl Protocol {
                         && input + read + write > 0)
                         .then(|| read as f64 / (input + read + write) as f64 * 100.),
                     api_duration_ms,
+                    total_cost_usd: v["total_cost_usd"].as_f64(),
+                    ..Default::default()
                 };
                 if metrics.reported() {
                     events.push(Event::Metrics(metrics));
@@ -849,6 +1018,20 @@ impl Protocol {
                 let window = window_from_model_usage(&v["modelUsage"], main_model);
                 if used.is_some() || window.is_some() {
                     events.push(Event::Context { used, window });
+                }
+                let last_usage = iterations
+                    .and_then(|iterations| iterations.last())
+                    .unwrap_or(&v["usage"]);
+                if let Some(ttl) = crate::context::claude_cache_ttl_ms(last_usage)
+                    .or_else(|| crate::context::claude_cache_ttl_ms(&v["usage"]))
+                {
+                    events.push(Event::CacheTtl(ttl));
+                }
+                if v["parent_tool_use_id"].is_null()
+                    && !self.request.turn.text_only
+                    && self.operation == Operation::Turn
+                {
+                    self.claude.context_usage.refresh(stdin);
                 }
                 if v["subtype"] == "error_max_turns" {
                     return Err("Claude used too many tool steps to answer.".into());
@@ -1383,6 +1566,7 @@ mod tests {
                 cache_write_tokens: 0,
                 cache_hit_percent: None,
                 api_duration_ms: Some(2_500),
+                ..Default::default()
             })
         );
 
@@ -1843,5 +2027,244 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(err, "Claude used too many tool steps to answer.");
+    }
+
+    #[test]
+    fn result_reports_total_cost_and_cache_ttl() {
+        let mut claude = claude_protocol();
+        let events = claude
+            .frame(
+                json!({
+                    "type": "result",
+                    "num_turns": 1,
+                    "total_cost_usd": 0.42,
+                    "usage": {
+                        "input_tokens": 200,
+                        "output_tokens": 50,
+                        "cache_creation": {
+                            "ephemeral_5m_input_tokens": 1_000
+                        }
+                    }
+                }),
+                &mut Vec::new(),
+            )
+            .unwrap();
+        assert!(events.iter().any(|event| matches!(
+            event,
+            Event::Metrics(metrics) if metrics.total_cost_usd == Some(0.42)
+        )));
+        assert!(events.contains(&Event::CacheTtl(5 * 60_000)));
+
+        let mut hourly = claude_protocol();
+        let events = hourly
+            .frame(
+                json!({
+                    "type": "result",
+                    "num_turns": 1,
+                    "usage": {
+                        "input_tokens": 100,
+                        "iterations": [{
+                            "input_tokens": 100,
+                            "cache_creation": {
+                                "ephemeral_1h_input_tokens": 5_000
+                            }
+                        }]
+                    }
+                }),
+                &mut Vec::new(),
+            )
+            .unwrap();
+        assert!(events.contains(&Event::CacheTtl(60 * 60_000)));
+    }
+
+    #[test]
+    fn compaction_window_from_context_usage_validates_payloads() {
+        assert_eq!(
+            compaction_window_from_context_usage(&json!({
+                "rawMaxTokens": 400_000,
+                "maxTokens": 400_000,
+                "autoCompactThreshold": 367_000,
+                "isAutoCompactEnabled": true
+            })),
+            Some(400_000)
+        );
+        for invalid in [
+            json!({"rawMaxTokens": 400_000, "isAutoCompactEnabled": false}),
+            json!({"rawMaxTokens": 400_000}),
+            json!({"isAutoCompactEnabled": true}),
+            json!({"rawMaxTokens": "400000", "isAutoCompactEnabled": true}),
+            json!({"rawMaxTokens": 0, "isAutoCompactEnabled": true}),
+            json!({"rawMaxTokens": -1, "isAutoCompactEnabled": true}),
+            json!(null),
+        ] {
+            assert_eq!(
+                compaction_window_from_context_usage(&invalid),
+                None,
+                "expected None for {invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn context_usage_tracker_handles_replies_timeouts_and_errors() {
+        let native_payload = json!({
+            "rawMaxTokens": 400_000,
+            "isAutoCompactEnabled": true
+        });
+        let reply = |id: &str, payload: Value| {
+            json!({
+                "type": "control_response",
+                "response": { "subtype": "success", "request_id": id, "response": payload }
+            })
+        };
+        let failure = |id: &str, error: &str| {
+            json!({
+                "type": "control_response",
+                "response": { "subtype": "error", "request_id": id, "error": error }
+            })
+        };
+        let parse_sent = |buf: &[u8]| -> Vec<Value> {
+            String::from_utf8_lossy(buf)
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect()
+        };
+
+        // Asks before prompt without blocking, publishes window, ignores stale/unrelated replies.
+        let mut claude = claude_protocol();
+        let mut out = Vec::new();
+        let events = claude
+            .frame(
+                json!({
+                    "type": "control_response",
+                    "response": { "subtype": "success", "request_id": "native-init" }
+                }),
+                &mut out,
+            )
+            .unwrap();
+        assert!(events.is_empty());
+        let sent = parse_sent(&out);
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0]["type"], "control_request");
+        assert_eq!(sent[0]["request"]["subtype"], "get_context_usage");
+        assert_eq!(sent[1]["type"], "user");
+        let first_id = sent[0]["request_id"].as_str().unwrap().to_owned();
+        assert!(first_id.starts_with(CONTEXT_USAGE_PREFIX));
+
+        // Unrelated response is not claimed; matching response publishes window; duplicate is ignored.
+        let events = claude
+            .frame(reply(&first_id, native_payload.clone()), &mut out)
+            .unwrap();
+        assert_eq!(events, vec![Event::CompactionWindow(Some(400_000))]);
+        let dup = claude
+            .frame(reply(&first_id, native_payload.clone()), &mut out)
+            .unwrap();
+        assert!(dup.is_empty());
+
+        // Subagent result does not refresh; main result does refresh and disabled turns it off.
+        out.clear();
+        let _ = claude
+            .frame(
+                json!({
+                    "type": "result",
+                    "subtype": "success",
+                    "parent_tool_use_id": "toolu_agent",
+                    "num_turns": 1
+                }),
+                &mut out,
+            )
+            .unwrap();
+        assert!(out.is_empty());
+        let _ = claude
+            .frame(
+                json!({
+                    "type": "result",
+                    "subtype": "success",
+                    "num_turns": 1
+                }),
+                &mut out,
+            )
+            .unwrap();
+        let sent = parse_sent(&out);
+        assert_eq!(sent.len(), 1);
+        let second_id = sent[0]["request_id"].as_str().unwrap().to_owned();
+        assert_ne!(first_id, second_id);
+        let events = claude
+            .frame(
+                reply(
+                    &second_id,
+                    json!({"rawMaxTokens": 400_000, "isAutoCompactEnabled": false}),
+                ),
+                &mut out,
+            )
+            .unwrap();
+        assert_eq!(events, vec![Event::CompactionWindow(None)]);
+
+        // Timeout ignores late reply and keeps last window; a later refresh succeeds.
+        let t0 = Instant::now();
+        let mut tracker = ContextUsageTracker::default();
+        let mut buf = Vec::new();
+        tracker.refresh_at(&mut buf, t0);
+        let id1 = parse_sent(&buf)[0]["request_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(
+            tracker.handle_response_at(&reply(&id1, native_payload.clone()), t0),
+            ContextResponse::Publish(Some(400_000))
+        );
+        buf.clear();
+        tracker.refresh_at(&mut buf, t0);
+        let id2 = parse_sent(&buf)[0]["request_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(
+            tracker.handle_response_at(
+                &reply(&id2, native_payload.clone()),
+                t0 + CONTEXT_USAGE_TIMEOUT
+            ),
+            ContextResponse::Ignored
+        );
+        assert_eq!(tracker.last_window(), Some(400_000));
+
+        // Transient errors keep the last window and allow retry.
+        for error in ["temporarily busy", "Unknown error while reading context"] {
+            buf.clear();
+            tracker.refresh_at(&mut buf, t0);
+            let id = parse_sent(&buf)[0]["request_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            assert_eq!(
+                tracker.handle_response_at(&failure(&id, error), t0),
+                ContextResponse::Ignored
+            );
+            assert_eq!(tracker.last_window(), Some(400_000));
+        }
+
+        // Explicit unsupported errors clear the window and stop further requests (even after carry_over).
+        for error in [
+            "Unknown request subtype",
+            "Unsupported control request: get_context_usage",
+            "Unrecognized subtype",
+        ] {
+            let mut t = ContextUsageTracker::default();
+            let mut b = Vec::new();
+            t.refresh_at(&mut b, t0);
+            let id = parse_sent(&b)[0]["request_id"].as_str().unwrap().to_owned();
+            assert_eq!(
+                t.handle_response_at(&failure(&id, error), t0),
+                ContextResponse::Publish(None)
+            );
+            b.clear();
+            t.refresh_at(&mut b, t0);
+            assert!(b.is_empty(), "must stop asking after: {error}");
+
+            let mut next = ContextUsageTracker::default();
+            next.carry_over(&t);
+            next.refresh_at(&mut b, t0);
+            assert!(b.is_empty(), "unsupported state must survive warm reuse");
+        }
     }
 }
