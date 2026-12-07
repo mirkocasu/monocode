@@ -245,7 +245,10 @@ impl Conversation {
     ) -> Launched {
         match self.try_compact(then, cx) {
             Ok(()) => Launched::Started,
-            Err(Some((prompt, launch))) => self.start_prompt(prompt, launch, cx),
+            Err(Some(next)) => {
+                let (prompt, launch) = *next;
+                self.start_prompt(prompt, launch, cx)
+            }
             Err(None) => Launched::Refused,
         }
     }
@@ -255,7 +258,7 @@ impl Conversation {
         &mut self,
         then: Option<(String, Launch)>,
         cx: &mut Context<Self>,
-    ) -> Result<(), Option<(String, Launch)>> {
+    ) -> Result<(), Option<Box<(String, Launch)>>> {
         if !self.history_ready() {
             self.defer_history_action(
                 move |this, cx| {
@@ -277,7 +280,7 @@ impl Conversation {
             ],
             cx,
         ) {
-            return Err(then);
+            return Err(then.map(Box::new));
         }
         if self.blocked_by(&[Blocker::Busy, Blocker::QueuedMessages], cx) {
             if then.is_none() {
@@ -286,7 +289,7 @@ impl Conversation {
                 );
                 cx.notify();
             }
-            return Err(then);
+            return Err(then.map(Box::new));
         }
         let kind = Kind::from_id(&self.summary.provider);
         if !provider::supports_compact(kind) {
@@ -297,7 +300,7 @@ impl Conversation {
                 ));
                 cx.notify();
             }
-            return Err(then);
+            return Err(then.map(Box::new));
         }
         if self.summary.provider_id.is_none() {
             if then.is_none() {
@@ -305,17 +308,17 @@ impl Conversation {
                     .set_status("Send a message before compacting this chat.");
                 cx.notify();
             }
-            return Err(then);
+            return Err(then.map(Box::new));
         }
         if self.settings.worktree_removed || self.turn.preparing_worktree() || !self.turn.loaded() {
-            return Err(then);
+            return Err(then.map(Box::new));
         }
         if let Some(reason) = self.store.edit_recovery_reason_cached(self.summary.id) {
             if then.is_none() {
                 self.turn.set_status(reason);
                 cx.notify();
             }
-            return Err(then);
+            return Err(then.map(Box::new));
         }
         self.attach_account(cx);
         let settings = self.settings.clone();
