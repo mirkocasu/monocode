@@ -23,6 +23,8 @@ mod session_preview;
 pub use session_preview::SessionPreviewData;
 mod edit;
 mod follow_ups;
+mod in_flight;
+pub use in_flight::{InFlight, Interrupted, TURN_INTERRUPTED};
 pub mod keys;
 mod shared;
 mod side_threads;

@@ -266,6 +266,7 @@ fn message(value: &Value) -> Message {
         mode: value["intent"].as_str().map(str::to_owned),
         error: value["error"].as_str().map(str::to_owned),
         steer: value["steer"].as_bool().unwrap_or(false),
+        deferred: value["deferred"].as_bool().unwrap_or(false),
         sent_at: value["sentAt"].as_u64(),
         ..Default::default()
     }
@@ -300,6 +301,7 @@ fn update_message(value: &mut Value, message: &Message, manifest: &[Value]) {
         message.error.as_ref().map(|error| json!(error)),
     );
     set_or_clear(value, "steer", message.steer.then(|| json!(true)));
+    set_or_clear(value, "deferred", message.deferred.then(|| json!(true)));
     set_or_clear(value, "sentAt", message.sent_at.map(|at| json!(at)));
     if value["attachments"].is_null() {
         value["attachments"] = json!(manifest);

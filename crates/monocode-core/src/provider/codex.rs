@@ -136,6 +136,10 @@ impl Protocol {
                 if self.request.turn.mono.is_some() {
                     return Err("The saved Mono Codex context could not be resumed. Retry to keep its saved context.".into());
                 }
+                if self.request.turn.restart_continuation {
+                    // A fresh thread would receive "Continue" with no context.
+                    return Err("The saved Codex thread was not found, so the interrupted turn could not continue. Send your request again to start over.".into());
+                }
                 self.request.provider_id = None;
                 return self.frame(json!({"id":1,"result":{}}), stdin);
             }

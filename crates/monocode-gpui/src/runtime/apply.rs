@@ -63,6 +63,7 @@ impl Conversation {
             && (update.turn_ready
                 || update.delivered.is_some()
                 || !update.follow_up_delivered.is_empty()
+                || !update.follow_up_refused.is_empty()
                 || !update.follow_up_errors.is_empty());
         this.transcript.update(cx, |v, cx| {
             v.patch(update.start, update.rows, cx);
@@ -151,6 +152,9 @@ impl Conversation {
             } else {
                 this.follow_up_delivered(&id, cx);
             }
+        }
+        for id in update.follow_up_refused {
+            this.follow_up_refused(&id, cx);
         }
         for (id, error) in update.follow_up_errors {
             if this.mono.is_active() {
@@ -293,13 +297,11 @@ impl Conversation {
             {
                 this.save_follow_ups(cx);
             }
-            if let Some(id) = this.follow_ups.sending_id().map(str::to_owned) {
-                this.fail_follow_up(
-                    &id,
-                    "The turn ended before this message was accepted".into(),
-                    cx,
-                );
-            }
+            this.finish_pending_follow_up(
+                Kind::from_id(&run.source_provider),
+                update.steers_settled && !stopping,
+                cx,
+            );
             if update.end != Some(End::Ready) && this.follow_ups.pause_if_non_empty() {
                 this.save_follow_ups(cx);
             }
@@ -358,6 +360,7 @@ fn carries_only_transcript(update: &Update) -> bool {
         provider_turn_id: _,
         turn_ready,
         follow_up_delivered,
+        follow_up_refused,
         follow_up_errors,
         delivered,
         start: _,
@@ -379,6 +382,7 @@ fn carries_only_transcript(update: &Update) -> bool {
         handoff,
         status: _,
         kept_unsaved,
+        steers_settled,
         end,
         truncate: _,
     } = update;
@@ -386,6 +390,7 @@ fn carries_only_transcript(update: &Update) -> bool {
         && commands.is_none()
         && !turn_ready
         && follow_up_delivered.is_empty()
+        && follow_up_refused.is_empty()
         && follow_up_errors.is_empty()
         && delivered.is_none()
         && provider_id.is_none()
@@ -403,5 +408,6 @@ fn carries_only_transcript(update: &Update) -> bool {
         && questions_resolved.is_empty()
         && handoff.is_none()
         && !kept_unsaved
+        && !steers_settled
         && end.is_none()
 }

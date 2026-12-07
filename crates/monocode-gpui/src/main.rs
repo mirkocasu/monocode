@@ -80,6 +80,7 @@ mod quick_composer;
 mod quick_open;
 mod resource_pressure;
 mod response_actions;
+mod restart_resume;
 mod reveal;
 mod review;
 mod right_panel;
@@ -409,14 +410,6 @@ fn main() {
     let seeded = seeds.seed(&db, &cwd);
     #[cfg(not(feature = "dev"))]
     let seeded = false;
-    // A crash, force-quit or kill leaves provider processes running. Stop them
-    // off the launch path.
-    std::thread::spawn(|| {
-        let reaped = monocode_core::orphans::reap();
-        if reaped > 0 {
-            eprintln!("Stopped {reaped} provider processes left by the previous run");
-        }
-    });
     // The fixtures add sessions, so only an unseeded store reuses the first read.
     let mut sessions = match saved_sessions.filter(|_| !seeded) {
         Some(sessions) => sessions,
@@ -435,6 +428,9 @@ fn main() {
     let db = store::Database::new(db);
     // Save the replies an earlier run couldn't, before any turn starts.
     runtime::recover_kept(&db);
+    if let Ok(store) = store::locked(&db) {
+        restart_resume::prepare(&store, &sessions);
+    }
     let sidebar_metadata = services::sidebar_metadata(&db, &workspace);
     services::start_core(
         database.parent().unwrap_or(std::path::Path::new(".")),

@@ -6,6 +6,70 @@ use crate::transcript::{Role, Row};
 use rusqlite::OptionalExtension;
 
 impl Store {
+    fn pending_steers_db(&self) -> Result<&rusqlite::Connection, String> {
+        self.writer()?;
+        let db = self.native_db();
+        self.ensure_once("pending_mono_steers", || {
+            db.execute_batch(
+                "CREATE TABLE IF NOT EXISTS pending_mono_steers(
+                session_id INTEGER NOT NULL, message_id TEXT NOT NULL,
+                PRIMARY KEY(session_id, message_id))",
+            )
+            .map_err(|e| e.to_string())
+        })?;
+        Ok(db)
+    }
+
+    /// Returns false for a recorded receipt. Claim a steer before handing its
+    /// control to the worker, or hold a prior unconfirmed attempt for Retry.
+    pub fn prepare_mono_dispatch(
+        &self,
+        session: i64,
+        id: &str,
+        steer: bool,
+    ) -> Result<bool, String> {
+        let db = self.pending_steers_db()?;
+        let key = rusqlite::params![session, id];
+        let pending = if steer {
+            let inserted = db
+                .execute(
+                    "INSERT OR IGNORE INTO pending_mono_steers(session_id,message_id) VALUES(?1,?2)",
+                    key,
+                )
+                .map_err(|e| e.to_string())?;
+            inserted == 0
+        } else {
+            db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pending_mono_steers WHERE session_id=?1 AND message_id=?2)",
+                key,
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?
+        };
+        if !self.delivered_messages(session, &[id])?.is_empty()
+            || self
+                .setting(&format!("mono-delivered:{session}:{id}"))?
+                .is_some()
+        {
+            self.release_mono_steer(session, id)?;
+            return Ok(false);
+        }
+        if pending {
+            return Err("The turn ended without confirming delivery of this message".into());
+        }
+        Ok(true)
+    }
+
+    pub fn release_mono_steer(&self, session: i64, id: &str) -> Result<(), String> {
+        self.pending_steers_db()?
+            .execute(
+                "DELETE FROM pending_mono_steers WHERE session_id=?1 AND message_id=?2",
+                rusqlite::params![session, id],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     /// Counts a write of `blocks` only when its work blocks differ from the
     /// last one's. Called by every history write; a session that never had
     /// work blocks keeps no stamp.
@@ -344,6 +408,29 @@ impl Store {
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn another_open_store_holds_a_pending_steer_until_its_receipt() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sessions.db");
+        let writer = Store::open(&path).unwrap();
+        let session = writer.create("opencode", "/project").unwrap().id;
+        let reader = Store::open(&path).unwrap();
+        assert!(writer.prepare_mono_dispatch(session, "one", true).unwrap());
+        assert!(reader.prepare_mono_dispatch(session, "one", true).is_err());
+        assert!(reader.prepare_mono_dispatch(session, "one", false).is_err());
+        let prompt = Row {
+            role: Role::User,
+            text: "Keep once".into(),
+            first: true,
+            sent_at: None,
+            action: None,
+        };
+        writer
+            .deliver_follow_up(session, 0, &[prompt], "one")
+            .unwrap();
+        assert!(!reader.prepare_mono_dispatch(session, "one", false).unwrap());
+    }
 
     #[test]
     fn recent_turns_keep_the_last_exchanges_of_a_session() {

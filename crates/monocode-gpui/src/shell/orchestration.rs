@@ -514,6 +514,7 @@ impl Shell {
                             }
                             if let Some(view) = this.sessions.view(id).cloned() {
                                 view.update(cx, |v, cx| {
+                                    v.managed = true;
                                     v.install_transfer(settings, Some(prompt), cx)
                                 });
                             }

@@ -1,6 +1,6 @@
 use super::{
     COMPOSER_COLUMN, COMPOSER_RADIUS, ComposerMenu, Conversation, Launch, SessionChanged,
-    composer_surface, model_control_toggle, readiness::Blocker,
+    composer_surface, locked, model_control_toggle, readiness::Blocker,
 };
 use crate::{
     input,
@@ -68,6 +68,15 @@ impl State {
     }
     pub(super) fn clear_setting_anchors(&mut self) {
         self.setting_anchors.clear();
+    }
+    pub(super) fn sending_id(&self) -> Option<&str> {
+        self.sending.as_deref()
+    }
+    pub(super) fn take_sending(&mut self) -> Option<String> {
+        self.sending.take()
+    }
+    pub(super) fn clear_sending(&mut self) {
+        self.sending = None;
     }
     #[cfg(test)]
     pub(super) fn set_context_for_test(&mut self, mono: Option<monocode_core::agent::MonoContext>) {
@@ -306,6 +315,25 @@ impl Conversation {
         self.transcript
             .update(cx, |t, cx| t.set_pending(pending, cx));
     }
+    fn prepare_mono_dispatch(&mut self, id: &str, steer: bool, cx: &mut Context<Self>) -> bool {
+        let prepared =
+            locked(&self.store).and_then(|db| db.prepare_mono_dispatch(self.summary.id, id, steer));
+        match prepared {
+            Ok(true) => return true,
+            Ok(false) => self.mono_message_delivered(id.into(), cx),
+            Err(error) => self.mono_message_failed(id.into(), error),
+        }
+        cx.notify();
+        false
+    }
+
+    pub(super) fn release_mono_steer(&mut self, id: &str) {
+        let result = locked(&self.store).and_then(|db| db.release_mono_steer(self.summary.id, id));
+        if let Err(error) = result {
+            self.mono_message_failed(id.into(), error);
+        }
+    }
+
     pub(crate) fn mono_dispatch(&mut self, message: &Message, cx: &mut Context<Self>) -> bool {
         // A quit cancels running turns; the outbox must survive it untouched.
         if monocode_core::process::shutting_down() {
@@ -328,19 +356,20 @@ impl Conversation {
         if self.settings.pending_provider_switch.is_some() && self.turn.busy() {
             self.stop(cx);
         }
-        if self.blocked_by(
-            &[
-                Blocker::Stopping,
-                Blocker::UsageLimit,
-                Blocker::AccountSwitch,
-            ],
-            cx,
-        ) {
+        if self.mono.sending.is_some()
+            || self.blocked_by(
+                &[
+                    Blocker::Stopping,
+                    Blocker::UsageLimit,
+                    Blocker::AccountSwitch,
+                ],
+                cx,
+            )
+        {
             return false;
         }
         if self.turn.busy() {
-            if self.mono.sending.is_some()
-                || !self.follow_ups.ready()
+            if !self.follow_ups.ready()
                 || !Kind::from_id(&self.summary.provider).can_steer()
                 || self
                     .turn
@@ -359,21 +388,29 @@ impl Conversation {
                 steer: true,
                 ..Default::default()
             };
-            if self.turn.controls().is_some_and(|controls| {
-                controls
-                    .send(Control {
-                        approval_instance: None,
-                        id: message.id.clone(),
-                        decision: Decision::Steer(steer),
-                    })
-                    .is_ok()
-            }) {
+            let Some(controls) = self.turn.controls().cloned() else {
+                return false;
+            };
+            if !self.prepare_mono_dispatch(&message.id, true, cx) {
+                return false;
+            }
+            if controls
+                .send(Control {
+                    approval_instance: None,
+                    id: message.id.clone(),
+                    decision: Decision::Steer(steer),
+                })
+                .is_ok()
+            {
                 self.mono.sending = Some(message.id.clone());
                 return true;
             }
+            self.release_mono_steer(&message.id);
             return false;
         }
-        self.mono.sending = None;
+        if !self.prepare_mono_dispatch(&message.id, false, cx) {
+            return false;
+        }
         let launch = Launch {
             request: TurnRequest {
                 mono_message_id: Some(message.id.clone()),
@@ -560,6 +597,7 @@ impl Conversation {
     pub(super) fn mono_message_delivered(&mut self, id: String, cx: &mut Context<Self>) {
         if self.mono.sending.as_ref() == Some(&id) {
             self.mono.sending = None;
+            self.release_mono_steer(&id);
         }
         self.mono.delivered.insert(id);
         self.sync_mono_pending(cx);

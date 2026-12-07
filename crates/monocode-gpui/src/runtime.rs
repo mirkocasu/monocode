@@ -23,6 +23,8 @@ mod handoff;
 #[cfg(all(test, unix))]
 mod handoff_tests;
 #[cfg(all(test, unix))]
+mod in_flight_tests;
+#[cfg(all(test, unix))]
 mod mock_provider;
 mod persistence;
 pub(crate) mod remote;
@@ -263,6 +265,21 @@ fn run_turn_using(
             match launch.mono_message_id.as_deref() {
                 Some(message) => store.deliver_follow_up(summary.id, start, rows, message)?,
                 None => store.write_rows(summary.id, start, rows)?,
+            }
+        }
+        if !launch.text_only {
+            let marker = monocode_core::store::InFlight {
+                cwd: summary.cwd.clone(),
+                started_at: monocode_core::time::now_ms(),
+                plan: settings.plan,
+                orchestrator: settings.orchestrator,
+                operator: settings.operator,
+                access: settings.access,
+                resume: launch.resume_after_restart && launch.mono.is_none(),
+            };
+            // Resume is best effort; a failed marker must not fail the turn.
+            if let Err(error) = locked(&store)?.mark_in_flight(summary.id, &marker) {
+                eprintln!("Could not record running turn {}: {error}", summary.id);
             }
         }
         let mut info =
@@ -610,6 +627,7 @@ fn run_turn_using(
                 let mut handoff = None;
                 let mut turn_ready = false;
                 let mut follow_up_delivered = Vec::new();
+                let mut follow_up_refused = Vec::new();
                 let mut follow_up_errors = Vec::new();
                 let mut boundary = false;
                 let mut commands = None;
@@ -672,6 +690,7 @@ fn run_turn_using(
                             accepted_messages.push(message.id.clone());
                             follow_up_delivered.push(message.id);
                         }
+                        Event::FollowUpRefused { id, .. } => follow_up_refused.push(id),
                         Event::FollowUpFailed { id, error } => follow_up_errors.push((id, error)),
                         Event::BeginAssistant => {
                             if transcript
@@ -904,6 +923,7 @@ fn run_turn_using(
                             provider_turn_id,
                             turn_ready,
                             follow_up_delivered,
+                            follow_up_refused,
                             follow_up_errors,
                             provider_id: changed_id,
                             model,
@@ -951,13 +971,15 @@ fn run_turn_using(
         result
     })();
     // A provider killed or cancelled by the quit was interrupted, not failed.
-    // A turn that completed while the app was quitting is simply done.
+    // Its marker stays so the next launch can settle and continue it; a turn
+    // that completed while the app was quitting is simply done.
     let quitting = monocode_core::process::shutting_down() && result.is_err();
     let cancelled = quitting
         || cancel.load(Ordering::Relaxed)
         || result
             .as_ref()
             .is_err_and(|error| provider::is_stopped(error));
+    let steers_settled = result.is_ok() && !cancelled;
     let handoff = prepared_handoff.map(|mut ready| {
         if handoff_accepted {
             None
@@ -1115,6 +1137,9 @@ fn run_turn_using(
         status = format!("{status} · Saving handoff failed: {error}");
         end = End::Failed;
     }
+    if !quitting && let Err(error) = locked(&store).and_then(|s| s.clear_in_flight(summary.id)) {
+        eprintln!("Could not clear running turn {}: {error}", summary.id);
+    }
     // Final status must still arrive after cancellation. Dropping a window closes
     // the receiver, so the worker never keeps a closed viewport alive.
     let _ = tx.send_blocking(Update {
@@ -1127,6 +1152,7 @@ fn run_turn_using(
         usage_limit: if cancelled { None } else { usage_limit },
         handoff,
         kept_unsaved,
+        steers_settled: steers_settled && end == End::Ready,
         end: Some(end),
         ..Update::rows(start, &rows, status)
     });

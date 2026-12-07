@@ -130,6 +130,10 @@ pub enum Event {
     Ready,
     Commands(Vec<NativeCommand>),
     FollowUp(crate::follow_up::Message),
+    FollowUpRefused {
+        id: String,
+        error: String,
+    },
     FollowUpFailed {
         id: String,
         error: String,
@@ -1278,6 +1282,16 @@ fn run_operation_once(
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
+            if protocol.done {
+                // A written steer without a reply may already have reached the
+                // provider. Report it before the view pumps the next turn.
+                pending.extend(protocol.steering.drain().map(|(_, (message, _))| {
+                    Event::FollowUpFailed {
+                        id: message.id,
+                        error: "The turn ended without confirming delivery of this message".into(),
+                    }
+                }));
+            }
             if pending.due() || (protocol.done && !pending.is_empty()) {
                 emit(pending.take())?;
             }
@@ -1369,6 +1383,22 @@ mod tests {
             catalog_dir(None, || Ok("/work".into())).unwrap(),
             PathBuf::from("/work")
         );
+    }
+    #[test]
+    fn restart_continuation_never_falls_back_to_a_fresh_codex_thread() {
+        let missing = json!({"id":2,"error":{"message":"thread not found: saved"}});
+        let mut p = protocol(Kind::Codex);
+        p.request.provider_id = Some("saved".into());
+        let mut out = Vec::new();
+        assert!(p.frame(missing.clone(), &mut out).is_ok());
+        assert_eq!(p.request.provider_id, None);
+
+        let mut p = protocol(Kind::Codex);
+        p.request.provider_id = Some("saved".into());
+        p.request.turn.restart_continuation = true;
+        let error = p.frame(missing, &mut Vec::new()).unwrap_err();
+        assert!(error.contains("Codex thread was not found"));
+        assert_eq!(p.request.provider_id.as_deref(), Some("saved"));
     }
     #[test]
     fn codex_file_changes_retain_every_edited_path() {

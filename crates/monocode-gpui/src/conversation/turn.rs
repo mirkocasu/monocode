@@ -48,6 +48,7 @@ impl Launch {
             && request.mono_message_id.is_none()
             && request.mono_sent_at.is_none()
             && !request.internal_message
+            && !request.restart_continuation
     }
     pub(super) fn remote(action: serde_json::Value) -> Self {
         Self {

@@ -224,6 +224,8 @@ pub(super) fn key(request: &Request) -> String {
         internal_message: _,
         action: _,
         attachments: _,
+        resume_after_restart: _,
+        restart_continuation: _,
     } = &request.turn;
     // Claude takes the Mono's instructions as a launch argument, so a warm
     // process keeps the old ones after the Mono is edited.

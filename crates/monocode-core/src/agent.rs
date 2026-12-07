@@ -296,6 +296,11 @@ pub struct TurnRequest {
     /// The app action that sent the prompt, which its row records.
     pub action: Option<String>,
     pub attachments: Vec<std::path::PathBuf>,
+    /// A relaunch may continue this turn if MonoCode stops while it runs.
+    pub resume_after_restart: bool,
+    /// This turn continues one a restart cut short. It must keep the saved
+    /// provider context rather than start a fresh session without it.
+    pub restart_continuation: bool,
 }
 
 impl TurnRequest {

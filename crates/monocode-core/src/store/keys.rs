@@ -3,6 +3,7 @@
 
 pub const AGENT: &str = "agent:";
 pub const FOLLOW_UP: &str = "follow-up:";
+pub const IN_FLIGHT: &str = "in-flight:";
 pub const REMOTE_AGENT: &str = "remote-agent:";
 pub const STARTED_BY: &str = "started-by:";
 pub const ORCHESTRATION: &str = "orchestration:";
@@ -22,9 +23,10 @@ pub const LEGACY_CONTRIBUTIONS_SCANNED: &str = "contributions-scanned:";
 pub const SESSION_EDITS: &str = "session-edits:";
 
 /// Each is `<prefix><session>` alone, or `<prefix><session>:<rest>`.
-pub(super) const OWNED: [&str; 16] = [
+pub(super) const OWNED: [&str; 17] = [
     AGENT,
     FOLLOW_UP,
+    IN_FLIGHT,
     REMOTE_AGENT,
     STARTED_BY,
     ORCHESTRATION,
@@ -46,6 +48,9 @@ pub fn agent(session: i64) -> String {
 }
 pub fn follow_up(session: i64) -> String {
     format!("{FOLLOW_UP}{session}")
+}
+pub fn in_flight(session: i64) -> String {
+    format!("{IN_FLIGHT}{session}")
 }
 pub fn remote_agent(session: i64) -> String {
     format!("{REMOTE_AGENT}{session}")

@@ -25,6 +25,7 @@ pub(crate) struct Update {
     pub(crate) provider_turn_id: Option<String>,
     pub(crate) turn_ready: bool,
     pub(crate) follow_up_delivered: Vec<String>,
+    pub(crate) follow_up_refused: Vec<String>,
     pub(crate) follow_up_errors: Vec<(String, String)>,
     pub(crate) delivered: Option<String>,
     /// The first row of `rows`, which run to the end of the transcript.
@@ -53,6 +54,8 @@ pub(crate) struct Update {
     /// The turn succeeded, but its rows wait for a later save (see
     /// `persistence::Unsaved`); a retry must not run it again.
     pub(crate) kept_unsaved: bool,
+    /// Clean local completion accounts for every steer written to the provider.
+    pub(crate) steers_settled: bool,
     /// Set on the turn's last update.
     pub(crate) end: Option<End>,
 }
@@ -105,6 +108,7 @@ impl Update {
             provider_turn_id,
             turn_ready,
             follow_up_delivered,
+            follow_up_refused,
             follow_up_errors,
             delivered,
             start,
@@ -127,6 +131,7 @@ impl Update {
             handoff,
             status,
             kept_unsaved,
+            steers_settled,
             end,
         } = next;
         // A patch overwrites its rows and leaves the ones after it, so held rows
@@ -149,6 +154,7 @@ impl Update {
         self.provider_turn_id = provider_turn_id.or(self.provider_turn_id.take());
         self.turn_ready |= turn_ready;
         self.follow_up_delivered.extend(follow_up_delivered);
+        self.follow_up_refused.extend(follow_up_refused);
         self.follow_up_errors.extend(follow_up_errors);
         self.delivered = self.delivered.take().or(delivered);
         self.provider_id = provider_id.or(self.provider_id.take());
@@ -193,6 +199,7 @@ impl Update {
         self.handoff = handoff.or(self.handoff.take());
         self.status = status;
         self.kept_unsaved |= kept_unsaved;
+        self.steers_settled |= steers_settled;
         self.end = end.or(self.end);
         None
     }

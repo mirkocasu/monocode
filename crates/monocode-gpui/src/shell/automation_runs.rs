@@ -569,6 +569,7 @@ impl Shell {
                         let Some(view) = this.sessions.view(id).cloned() else {
                             return;
                         };
+                        view.update(cx, |view, _| view.managed = true);
                         if let Some(linked) = linked {
                             view.update(cx, |view, _| view.set_work_item(Some(linked)));
                         }

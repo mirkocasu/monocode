@@ -22,6 +22,7 @@ mod readiness;
 mod remote;
 pub(crate) mod remote_plans;
 mod response_menu;
+mod restart;
 pub(crate) use response_menu::{Request as ResponseRequest, Transfer};
 #[path = "runtime/apply.rs"]
 mod apply;
@@ -161,6 +162,8 @@ pub(crate) struct Conversation {
     /// The auto-compact switch was turned off: messages keep the full history
     /// even after the cache lapses.
     keep_full_history: bool,
+    /// Run by an automation or orchestration; its owner handles recovery.
+    pub(crate) managed: bool,
 }
 
 /// Saves a response as a note in the background and reports the outcome on
@@ -779,6 +782,7 @@ impl Conversation {
             stats_anchor: AnchorSlot::default(),
             stats_countdown: Default::default(),
             keep_full_history: false,
+            managed: false,
             summary,
             remote_state: remote::State::default(),
             remote_plans: remote_plans::State::default(),
@@ -1274,6 +1278,7 @@ impl Conversation {
                 || self.settings.access == AccessMode::ReadOnly,
         );
         let mut settings = self.settings.clone();
+        request.resume_after_restart = !self.managed;
         let handoff_brief = self.accounts.take_handoff_brief();
         if let Some(model) = self.model_info() {
             for control in &model.controls {

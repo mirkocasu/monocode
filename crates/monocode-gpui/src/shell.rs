@@ -9,6 +9,7 @@ mod github_star;
 mod idle_agents;
 #[cfg(test)]
 mod image_lightbox_tests;
+mod interrupted_turns;
 mod layout;
 mod layout_mode;
 mod live_agents;
@@ -902,6 +903,7 @@ impl Shell {
         this.apply_preferences(None, cx);
         this.poll_reminders(cx);
         this.initialize_automations(cx);
+        this.resume_interrupted_turns(cx);
         cx.spawn(async move |this, cx| {
             let _ = this.update(cx, |this, cx| this.resume_remote_launches(cx));
         })
