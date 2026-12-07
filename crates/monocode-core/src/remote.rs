@@ -134,6 +134,21 @@ impl Connections {
         }
         self.tunnels.clear();
     }
+    /// Records a machine reached directly at `endpoint`, as `connect` would
+    /// after pairing, for tests elsewhere in the crate.
+    #[cfg(test)]
+    pub(crate) fn add_test_machine(&self, id: &str, environment_id: &str, endpoint: &str) {
+        let mut machines = read(&self.store_path()).unwrap();
+        machines.push(StoredMachine {
+            id: id.into(),
+            name: id.into(),
+            endpoint: endpoint.into(),
+            environment_id: environment_id.into(),
+            token: "t".into(),
+            ssh: None,
+        });
+        write(&self.store_path(), &machines).unwrap();
+    }
     fn job(&self, id: &str) -> Result<Arc<Job>, String> {
         self.jobs
             .lock()
@@ -250,6 +265,64 @@ fn write(path: &Path, machines: &[StoredMachine]) -> Result<(), String> {
     crate::util::fsx::write_private(path, &bytes).map_err(|e| e.to_string())
 }
 
+const INCOMPLETE: &str = "The host request did not complete. Retry to confirm its result.";
+
+/// Explains a request through an SSH tunnel that was reset before any
+/// response, using the forward OpenSSH refused meanwhile (`refusal`).
+///
+/// The refusal log is shared by every request on the tunnel, so it may belong
+/// to a concurrent request. A read-only request is rewritten to name the cause.
+/// A request that may change something keeps its "retry to confirm" advice,
+/// because it may have reached the host before another request was refused;
+/// the cause is only added as a likely reason.
+fn explain_incomplete(
+    error: String,
+    machine: &StoredMachine,
+    read_only: bool,
+    refusal: impl FnOnce() -> Option<ssh::ForwardRefusal>,
+) -> String {
+    use ssh::ForwardRefusal;
+    let Some(target) = machine.ssh.as_ref() else {
+        return error;
+    };
+    if error != INCOMPLETE {
+        return error;
+    }
+    let Some(refusal) = refusal() else {
+        return error;
+    };
+    let (name, port) = (&machine.name, target.remote_port);
+    if !read_only {
+        let cause = match refusal {
+            ForwardRefusal::NotListening => {
+                format!("nothing answers on port {port}, so MonoCode Host may not be running")
+            }
+            ForwardRefusal::Prohibited => {
+                format!("its SSH server does not allow forwarding to port {port}")
+            }
+            ForwardRefusal::Other(reason) => {
+                format!("its SSH server could not open port {port} ({reason})")
+            }
+        };
+        return format!("{INCOMPLETE} OpenSSH reported that on {name} {cause}.");
+    }
+    match refusal {
+        ForwardRefusal::NotListening => format!(
+            "MonoCode Host is not running on {name}. SSH connects, but nothing answers on the host's port {port}. \
+             Start it on the machine with `monocode-host service install --port {port}`, then retry."
+        ),
+        ForwardRefusal::Prohibited => format!(
+            "The SSH server on {name} does not allow forwarding to the host's port {port} \
+             (OpenSSH: administratively prohibited). Allow TCP forwarding for this account \
+             (`AllowTcpForwarding`, and `PermitOpen` must include 127.0.0.1:{port}), then reconnect."
+        ),
+        ForwardRefusal::Other(reason) => format!(
+            "The SSH server on {name} could not open the host's port {port} (OpenSSH: {reason}). \
+             Retry, or reconnect from Settings → Connections."
+        ),
+    }
+}
+
 /// Hosts split large session syncs into pieces below this cap, so it bounds
 /// memory without limiting transcripts.
 const MAX_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
@@ -289,9 +362,7 @@ fn rpc(
                 "Machine is unreachable. Check the host and SSH tunnel, then reconnect.".into(),
             )
         }
-        Err(_) => {
-            return Err("The host request did not complete. Retry to confirm its result.".into())
-        }
+        Err(_) => return Err(INCOMPLETE.into()),
     };
     let status = response.status();
     let mut bytes = Vec::new();
@@ -498,6 +569,10 @@ impl Connections {
             .as_ref()
             .map(|lease| lease.endpoint.as_str())
             .unwrap_or(&machine.endpoint);
+        let read_only = commands::only_reads(method, &params);
+        let before = tunnel_lease
+            .as_ref()
+            .map(ssh::TunnelLease::forward_failures);
         let response = rpc(
             &self.agent,
             endpoint,
@@ -505,7 +580,15 @@ impl Connections {
             Some(&machine.environment_id),
             method,
             params,
-        );
+        )
+        .map_err(|error| {
+            explain_incomplete(error, &machine, read_only, || {
+                tunnel_lease
+                    .as_ref()
+                    .zip(before)
+                    .and_then(|(lease, before)| lease.forward_refused_since(before))
+            })
+        });
         if response
             .as_ref()
             .err()
@@ -991,6 +1074,214 @@ mod tests {
             std::fs::read_to_string(connections.store_path()).unwrap(),
             "invalid"
         );
+    }
+
+    #[test]
+    fn a_refused_ssh_forward_says_the_host_is_not_running() {
+        use std::{net::TcpListener, thread, time::Duration};
+        // OpenSSH accepts the local connection, then resets it when the host
+        // port refuses. The client sees an incomplete request, not a refusal.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            // Read-only requests retry once on connection close; reset both attempts.
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let _ = stream.read(&mut [0; 1]);
+                drop(stream);
+            }
+        });
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(5))
+            .timeout_read(Duration::from_secs(5))
+            .timeout_write(Duration::from_secs(5))
+            .build();
+        let error = rpc(
+            &agent,
+            &url,
+            "t",
+            Some("env"),
+            "environment.describe",
+            json!({}),
+        )
+        .unwrap_err();
+        server.join().unwrap();
+        assert_eq!(error, INCOMPLETE);
+        let machine = |ssh| StoredMachine {
+            id: "m".into(),
+            name: "VPS".into(),
+            endpoint: "ssh://vps".into(),
+            environment_id: "env".into(),
+            token: String::new(),
+            ssh,
+        };
+        let tunneled = machine(Some(SshTarget {
+            target: "vps".into(),
+            port: None,
+            remote_port: 3774,
+        }));
+        use ssh::ForwardRefusal::{NotListening, Other, Prohibited};
+        let explain = |error: &str, machine: &StoredMachine, method, refusal| {
+            explain_incomplete(
+                error.into(),
+                machine,
+                commands::only_reads(method, &json!({})),
+                || refusal,
+            )
+        };
+        let explained = explain(
+            &error,
+            &tunneled,
+            "environment.describe",
+            Some(NotListening),
+        );
+        assert!(
+            explained.starts_with("MonoCode Host is not running on VPS.")
+                && explained.contains("port 3774")
+                && explained.contains("service install --port 3774")
+                && !explained.contains("Retry to confirm"),
+            "{explained}"
+        );
+        // A server that forbids the forward says nothing about the host.
+        let explained = explain(&error, &tunneled, "sessions.list", Some(Prohibited));
+        assert!(
+            explained.contains("does not allow forwarding to the host's port 3774")
+                && explained.contains("AllowTcpForwarding")
+                && !explained.contains("not running"),
+            "{explained}"
+        );
+        let explained = explain(
+            &error,
+            &tunneled,
+            "models.list",
+            Some(Other("resource shortage".into())),
+        );
+        assert!(
+            explained.contains("resource shortage") && !explained.contains("not running"),
+            "{explained}"
+        );
+        // A request that may have changed something keeps its retry advice:
+        // the refusal may belong to another request on the same tunnel.
+        for method in ["commands.dispatch", "sessions.update", "sessions.delete"] {
+            let explained = explain(&error, &tunneled, method, Some(NotListening));
+            assert!(
+                explained.starts_with(INCOMPLETE)
+                    && explained.contains("MonoCode Host may not be running"),
+                "{method}: {explained}"
+            );
+        }
+        // Without OpenSSH's proof the result stays unknown, so keep the retry advice.
+        assert_eq!(
+            explain(&error, &tunneled, "environment.describe", None),
+            INCOMPLETE
+        );
+        assert_eq!(
+            explain(
+                &error,
+                &machine(None),
+                "environment.describe",
+                Some(NotListening)
+            ),
+            INCOMPLETE
+        );
+        assert_eq!(
+            explain(
+                "Host returned HTTP 500",
+                &tunneled,
+                "environment.describe",
+                Some(NotListening)
+            ),
+            "Host returned HTTP 500"
+        );
+    }
+
+    /// `Connections::request` through a tunnel: OpenSSH's refusal line
+    /// arriving after the reset is attributed to the request, by reason and
+    /// method, and a refusal from before the request is not.
+    #[cfg(unix)]
+    #[test]
+    fn a_tunneled_request_reads_the_refusal_openssh_logs_for_it() {
+        use std::{io::Write as _, net::TcpListener, thread};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (stderr, mut openssh) = std::io::pipe().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let connections = Connections::new(dir.path());
+        write(
+            &connections.store_path(),
+            &[StoredMachine {
+                id: "m".into(),
+                name: "VPS".into(),
+                endpoint: "ssh://vps".into(),
+                environment_id: "env".into(),
+                token: "t".into(),
+                ssh: Some(SshTarget {
+                    target: "vps".into(),
+                    port: None,
+                    remote_port: 3774,
+                }),
+            }],
+        )
+        .unwrap();
+        connections
+            .tunnels
+            .insert("m".into(), Tunnel::for_test(port, stderr));
+        // A refusal logged before the request belongs to an earlier one.
+        writeln!(
+            openssh,
+            "channel 1: open failed: connect failed: Connection refused"
+        )
+        .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        // Each accepted connection is reset, then OpenSSH logs `lines[i]`.
+        // Read-only methods retry once on close (2 attempts); commands.dispatch does 1.
+        let rounds = [
+            (2, None),
+            (
+                2,
+                Some("channel 2: open failed: connect failed: Connection refused"),
+            ),
+            (
+                2,
+                Some("channel 3: open failed: administratively prohibited: open failed"),
+            ),
+            (
+                1,
+                Some("channel 4: open failed: connect failed: Connection refused"),
+            ),
+        ];
+        let server = thread::spawn(move || {
+            for (attempts, line) in rounds {
+                for attempt in 0..attempts {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let _ = stream.read(&mut [0; 1]);
+                    drop(stream);
+                    if attempt + 1 == attempts {
+                        if let Some(line) = line {
+                            writeln!(openssh, "{line}").unwrap();
+                        }
+                    }
+                }
+            }
+        });
+        let request = |method| connections.request("m", method, json!({})).unwrap_err();
+        assert_eq!(request("sessions.list"), INCOMPLETE);
+        let error = request("sessions.list");
+        assert!(
+            error.starts_with("MonoCode Host is not running on VPS."),
+            "{error}"
+        );
+        let error = request("environment.describe");
+        assert!(
+            error.contains("does not allow forwarding") && !error.contains("not running"),
+            "{error}"
+        );
+        let error = request("commands.dispatch");
+        assert!(
+            error.starts_with(INCOMPLETE) && error.contains("may not be running"),
+            "{error}"
+        );
+        server.join().unwrap();
     }
 
     #[test]

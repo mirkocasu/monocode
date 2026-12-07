@@ -72,6 +72,7 @@ impl Store {
             configuration: None,
             running: false,
             needs_input: false,
+            launch: None,
         })?;
         Ok(summary)
     }

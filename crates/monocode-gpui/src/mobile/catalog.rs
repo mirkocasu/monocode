@@ -115,6 +115,12 @@ pub(crate) fn session(
             .then(|| metadata.worktree_cwd.clone())
             .flatten(),
         waiting: live.and_then(|live| live.waiting).map(str::to_owned),
+        work_item: summary.work_item.as_ref().map(|item| {
+            monocode_core::mobile::catalog::CatalogWorkItem {
+                kind: item.kind.clone(),
+                number: item.number,
+            }
+        }),
     }
 }
 
@@ -231,6 +237,35 @@ mod tests {
         assert_eq!(changed.runtime_mode, "full-access");
         assert_eq!(changed.waiting.as_deref(), Some("approval"));
         assert!(changed.busy);
+    }
+
+    #[test]
+    fn a_linked_pull_request_reaches_the_phone_row() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let mut summary = store.create("claude", "/project").unwrap();
+        let card = |summary: &Session| {
+            let saved = MobileSessionMetadata::default();
+            serde_json::to_value(session(
+                summary,
+                "id",
+                "project",
+                &metadata(&saved, None),
+                None,
+                "main",
+            ))
+            .unwrap()
+        };
+        assert!(card(&summary).get("workItem").is_none());
+        summary.work_item = Some(monocode_core::session_groups::WorkItem {
+            kind: "pr".into(),
+            repo: "owner/repo".into(),
+            number: 1330,
+            url: "https://github.com/owner/repo/pull/1330".into(),
+        });
+        assert_eq!(
+            card(&summary)["workItem"],
+            serde_json::json!({"kind":"pr","number":1330})
+        );
     }
 
     #[test]

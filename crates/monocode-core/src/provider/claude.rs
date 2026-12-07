@@ -1,9 +1,275 @@
 //! Claude Code `stream-json` with its control protocol.
 use super::*;
+use std::collections::HashSet;
+use std::sync::OnceLock;
+
+/// Read-only `/btw` side answers may use tools, but stay bounded.
+pub(super) const READ_ONLY_SIDE_MAX_TURNS: &str = "8";
+/// Read-only tools available to Claude `/btw` side answers (never mutating).
+pub(super) const READ_ONLY_SIDE_TOOLS: &str = "Read,Glob,Grep,LS,WebFetch,WebSearch";
+
+/// Interactive `/btw` side questions run with `text_only: true`, `text_deadline: None`,
+/// and `AccessMode::ReadOnly`, unlike background `run_text` chores which carry a deadline
+/// and stay strictly single-turn without tools.
+pub(super) fn is_read_only_side_question(request: &Request) -> bool {
+    request.kind == Kind::Claude
+        && request.turn.text_only
+        && request.turn.text_deadline.is_none()
+        && request.settings.access == AccessMode::ReadOnly
+}
+
+/// Where a user turn sits in a Claude transcript: the entry it continued from
+/// (empty for a conversation's first turn) and the uuid of its prompt.
+/// `--resume-session-at` keeps the transcript up to `resume_at`, and
+/// `--resume-drops-turn` refuses that resume if anything other than this
+/// prompt's turn would be cut.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TurnBoundary {
+    pub resume_at: String,
+    pub prompt: String,
+}
+
+/// Stored as the user block's `providerTurnId`; uuids never contain `_`.
+pub fn format_turn_boundary(boundary: &TurnBoundary) -> String {
+    format!("{}_{}", boundary.resume_at, boundary.prompt)
+}
+
+pub fn parse_turn_boundary(provider_turn_id: &str) -> Option<TurnBoundary> {
+    let (resume_at, prompt) = provider_turn_id.rsplit_once('_')?;
+    if prompt.is_empty() {
+        return None;
+    }
+    Some(TurnBoundary {
+        resume_at: resume_at.to_owned(),
+        prompt: prompt.to_owned(),
+    })
+}
+
+/// True when `provider_turn_id` is a well-formed Claude turn boundary that has
+/// not been sealed by a subsequent compaction on `session_id`.
+pub fn is_valid_turn_boundary(session_id: Option<&str>, provider_turn_id: &str) -> bool {
+    parse_turn_boundary(provider_turn_id).is_some()
+        && !session_id.is_some_and(|id| is_sealed_boundary(id, provider_turn_id))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) struct SessionKey {
+    session_id: String,
+    account_id: String,
+    cwd: PathBuf,
+}
+
+impl SessionKey {
+    pub(super) fn new(session_id: &str, account_id: &str, cwd: &Path) -> Self {
+        Self {
+            session_id: session_id.to_owned(),
+            account_id: account_id.to_owned(),
+            cwd: cwd.to_path_buf(),
+        }
+    }
+
+    pub(super) fn from_request(request: &Request, session_id: &str) -> Self {
+        Self::new(session_id, &request.settings.account.id, &request.cwd)
+    }
+}
+
+#[derive(Default)]
+struct SessionTracker {
+    /// Last transcript entry UUID streamed for each Claude session.
+    /// Empty string for a fresh conversation with no entries yet.
+    /// Absent when unknown (after app restart, compaction, or interrupt).
+    leaves: HashMap<SessionKey, String>,
+    /// Pending rewind whose replacement turn has not been replayed yet.
+    rewinds: HashMap<SessionKey, TurnBoundary>,
+    /// Turn boundaries emitted for each session since its last compaction.
+    emitted_turns: HashMap<SessionKey, Vec<String>>,
+    /// Turn boundaries sealed by compaction per Claude session id, which Claude
+    /// cannot rewind across.
+    sealed_boundaries: HashMap<String, HashSet<String>>,
+}
+
+fn tracker() -> std::sync::MutexGuard<'static, SessionTracker> {
+    static TRACKER: OnceLock<Mutex<SessionTracker>> = OnceLock::new();
+    TRACKER
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+pub(super) fn is_sealed_boundary(session_id: &str, provider_turn_id: &str) -> bool {
+    tracker()
+        .sealed_boundaries
+        .get(session_id)
+        .is_some_and(|sealed| sealed.contains(provider_turn_id))
+}
+
+pub(super) fn pending_rewind(request: &Request) -> Option<TurnBoundary> {
+    let session_id = request
+        .provider_id
+        .as_deref()
+        .filter(|id| !id.trim().is_empty())?;
+    let key = SessionKey::from_request(request, session_id);
+    tracker().rewinds.get(&key).cloned()
+}
+
+pub(super) fn record_rewind(request: &Request, session_id: &str, boundary: TurnBoundary) {
+    let key = SessionKey::from_request(request, session_id);
+    let mut state = tracker();
+    state.leaves.insert(key.clone(), boundary.resume_at.clone());
+    state.rewinds.insert(key, boundary);
+}
+
+pub(super) fn forget_session(session_id: &str, account_id: &str, cwd: &Path) {
+    let key = SessionKey::new(session_id, account_id, cwd);
+    let mut state = tracker();
+    state.leaves.remove(&key);
+    state.rewinds.remove(&key);
+    state.emitted_turns.remove(&key);
+    state.sealed_boundaries.remove(session_id);
+}
+
+/// Configure Claude Code CLI arguments for interactive turns, isolated text
+/// chores, read-only `/btw` side answers, and truncated rewind resumes.
+pub(super) fn configure(
+    command: &mut Command,
+    request: &Request,
+    new_session_id: Option<&str>,
+    rewind: Option<&TurnBoundary>,
+) {
+    command.args([
+        "--verbose",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--include-partial-messages",
+        "--permission-prompt-tool",
+        "stdio",
+    ]);
+    let settings = &request.settings;
+    let turn = &request.turn;
+    if !turn.text_only {
+        // Replayed prompts carry the uuid Claude stored them under, which a
+        // later rewind needs to name the turn it drops.
+        command.arg("--replay-user-messages");
+    }
+    let mode = if settings.plan {
+        "plan"
+    } else {
+        access::claude(settings.access)
+    };
+    command.args(["--permission-mode", mode]);
+    let side_read_only = is_read_only_side_question(request);
+    if turn.text_only {
+        if side_read_only {
+            command.args([
+                "--tools",
+                READ_ONLY_SIDE_TOOLS,
+                "--max-turns",
+                READ_ONLY_SIDE_MAX_TURNS,
+            ]);
+        } else {
+            command.args(["--tools", "", "--max-turns", "1"]);
+        }
+        command.args([
+            "--no-session-persistence",
+            "--strict-mcp-config",
+            "--mcp-config",
+            "{\"mcpServers\":{}}",
+        ]);
+    }
+    let visual_server = (!turn.text_only)
+        .then(|| crate::visual_bridge::mcp_server(&turn.environment))
+        .flatten();
+    let mut allowed = Vec::new();
+    if side_read_only {
+        allowed.push(READ_ONLY_SIDE_TOOLS);
+    } else if !turn.text_only && settings.access == AccessMode::ReadOnly {
+        command.args(["--tools", "Read,Glob,Grep,Bash"]);
+        allowed.push("Read,Glob,Grep,Bash(git status *),Bash(git diff *),Bash(git log *),Bash(git show *),Bash(pwd),Bash(ls *),Bash(rg *)");
+    }
+    let app_server = (!turn.text_only)
+        .then(|| {
+            crate::mono::bridge::mcp_server(
+                turn.mono.as_ref().map(|mono| mono.executable.as_path()),
+                &turn.environment,
+            )
+        })
+        .flatten();
+    let mut servers = serde_json::Map::new();
+    if let Some(server) = app_server {
+        servers.insert(crate::mono::bridge::MCP_SERVER.into(), server);
+        allowed.push(crate::mono::bridge::CLAUDE_ALLOWED_TOOLS);
+    }
+    let mut system = Vec::new();
+    if let Some(mono) = turn.mono.as_ref().filter(|_| !turn.text_only) {
+        system.push(crate::mono::instructions(&mono.mono, &mono.executable));
+    }
+    if let Some(server) = visual_server {
+        servers.insert(crate::visual_bridge::SERVER_NAME.into(), server);
+        allowed.push(crate::visual_bridge::CLAUDE_ALLOWED_TOOLS);
+        if let Some(instructions) = crate::visual_bridge::instructions(&turn.environment, true) {
+            system.push(instructions);
+        }
+    }
+    if !system.is_empty() {
+        command.args(["--append-system-prompt", &system.join("\n\n")]);
+    }
+    if !servers.is_empty() {
+        command.args(["--mcp-config", &json!({"mcpServers":servers}).to_string()]);
+    }
+    if !allowed.is_empty() {
+        command.args(["--allowedTools", &allowed.join(",")]);
+    }
+    if mode == "bypassPermissions" {
+        command.arg("--allow-dangerously-skip-permissions");
+    }
+    let mut config = json!({});
+    if turn.disable_claude_hooks || turn.text_only {
+        config["disableAllHooks"] = true.into();
+    }
+    if settings.fast {
+        config["fastMode"] = true.into();
+    }
+    if settings.thinking == Some(true) {
+        config["alwaysThinkingEnabled"] = true.into();
+    }
+    if let Some(effort_value) = settings.effort.as_deref().filter(|e| *e != "ultrathink") {
+        if effort_value == "ultracode" {
+            config["ultracode"] = true.into();
+        }
+        command.args(["--effort", effort(request.model.as_deref(), effort_value)]);
+    }
+    command.args(["--settings", &config.to_string()]);
+    if !turn.text_only {
+        command.arg("--setting-sources=user,project,local");
+    }
+    let resume = request
+        .provider_id
+        .as_deref()
+        .filter(|id| !id.trim().is_empty());
+    if let Some(id) = resume {
+        command.args(["--resume", id]);
+        if let Some(boundary) = rewind.filter(|b| !b.resume_at.is_empty()) {
+            command.args([
+                "--resume-session-at",
+                &boundary.resume_at,
+                "--resume-drops-turn",
+                &boundary.prompt,
+            ]);
+        }
+    } else if let Some(id) = new_session_id {
+        command.args(["--session-id", id]);
+    }
+    if let Some(selected_model) = &request.model {
+        command.args(["--model", &model(selected_model, settings)]);
+    }
+}
 
 #[derive(Default)]
 pub(super) struct State {
     pub prompt_sent: bool,
+    pub prompt_replay_seen: bool,
     pub result_seen: bool,
     pub context_compacted: bool,
     pub assistant_context_seen: bool,
@@ -11,6 +277,11 @@ pub(super) struct State {
     /// Newly generated `--session-id` held until Claude initializes so a failed
     /// startup never persists a poisoned session id.
     pub pending_session_id: Option<String>,
+    /// Active Claude session id for tracking transcript leaves and rewinds.
+    pub active_session_id: Option<String>,
+    /// Last transcript entry UUID observed for this session; empty for a fresh
+    /// conversation, `None` when unknown (after restart, compaction, or stop).
+    pub transcript_leaf: Option<String>,
     /// Mid-turn steered user messages sent before the current query emitted its
     /// `result`; each arms the follow-up window when the earlier result arrives.
     pub pending_steers: usize,
@@ -101,6 +372,111 @@ pub(super) fn model(model: &str, settings: &Settings) -> String {
 }
 
 impl Protocol {
+    pub(super) fn claude_init_turn(&mut self, new_session_id: Option<&str>) {
+        if self.request.turn.text_only {
+            return;
+        }
+        let resume = self
+            .request
+            .provider_id
+            .as_deref()
+            .filter(|id| !id.trim().is_empty());
+        if let Some(id) = resume {
+            let key = SessionKey::from_request(&self.request, id);
+            self.claude.active_session_id = Some(id.to_owned());
+            self.claude.transcript_leaf = tracker().leaves.get(&key).cloned();
+        } else {
+            self.claude.active_session_id = new_session_id.map(str::to_owned);
+            self.claude.transcript_leaf = Some(String::new());
+        }
+    }
+
+    pub(super) fn claude_clear_leaf(&mut self) {
+        self.claude.transcript_leaf = None;
+        if let Some(key) = self.claude_session_key() {
+            tracker().leaves.remove(&key);
+        }
+    }
+
+    fn claude_session_key(&self) -> Option<SessionKey> {
+        let session_id = self
+            .claude
+            .active_session_id
+            .as_deref()
+            .or(self.request.provider_id.as_deref())
+            .filter(|id| !id.trim().is_empty())?;
+        Some(SessionKey::from_request(&self.request, session_id))
+    }
+
+    fn note_claude_transcript_entry(&mut self, v: &Value) {
+        if self.request.turn.text_only || !v["parent_tool_use_id"].is_null() {
+            return;
+        }
+        let Some(uuid) = v["uuid"].as_str().filter(|id| !id.is_empty()) else {
+            return;
+        };
+        self.claude.transcript_leaf = Some(uuid.to_owned());
+        if let Some(key) = self.claude_session_key() {
+            tracker().leaves.insert(key, uuid.to_owned());
+        }
+    }
+
+    fn claude_seal_compaction(&mut self) {
+        self.claude.transcript_leaf = None;
+        if let Some(key) = self.claude_session_key() {
+            let mut state = tracker();
+            state.leaves.remove(&key);
+            if let Some(turns) = state.emitted_turns.remove(&key) {
+                state
+                    .sealed_boundaries
+                    .entry(key.session_id)
+                    .or_default()
+                    .extend(turns);
+            }
+        }
+    }
+
+    /// Claude echoes each prompt written to it under the uuid it stored.
+    fn handle_claude_replayed_prompt(&mut self, v: &Value, events: &mut Vec<Event>) {
+        let Some(prompt) = v["uuid"].as_str().filter(|id| !id.is_empty()) else {
+            return;
+        };
+        let key = self.claude_session_key();
+        if let Some(key) = &key {
+            // The replacement turn is stored now, so a plain resume finds it.
+            tracker().rewinds.remove(key);
+        }
+        let resume_at = self.claude.transcript_leaf.clone();
+        self.claude.transcript_leaf = Some(prompt.to_owned());
+        if let Some(key) = &key {
+            tracker().leaves.insert(key.clone(), prompt.to_owned());
+        }
+        // Steered messages join the running turn rather than start one.
+        if self.operation != Operation::Turn
+            || self.request.turn.text_only
+            || !self.claude.prompt_sent
+            || self.claude.prompt_replay_seen
+        {
+            return;
+        }
+        self.claude.prompt_replay_seen = true;
+        let Some(resume_at) = resume_at else {
+            return;
+        };
+        let boundary = format_turn_boundary(&TurnBoundary {
+            resume_at,
+            prompt: prompt.to_owned(),
+        });
+        if let Some(key) = key {
+            tracker()
+                .emitted_turns
+                .entry(key)
+                .or_default()
+                .push(boundary.clone());
+        }
+        events.push(Event::TurnId(boundary));
+    }
+
     /// Control frames answered before the turn sees them, and the start of a
     /// new message after a result.
     pub(super) fn claude_intercept(
@@ -179,6 +555,8 @@ impl Protocol {
             if v["parent_tool_use_id"].is_null() {
                 if v["subtype"] == "compact_boundary" {
                     self.claude.context_compacted = true;
+                    // Claude cannot resume at an entry from before the compaction.
+                    self.claude_seal_compaction();
                 }
                 if let Some(used) = crate::context::claude_compacted(v) {
                     events.push(Event::Context {
@@ -207,9 +585,26 @@ impl Protocol {
         if let Some(id) = v["session_id"].as_str().filter(|id| !id.is_empty()) {
             self.initialized = true;
             self.claude.pending_session_id = None;
+            let changed = self
+                .claude
+                .active_session_id
+                .as_deref()
+                .is_some_and(|current| current != id);
+            if changed {
+                if let Some(old_key) = self.claude_session_key() {
+                    let mut state = tracker();
+                    state.leaves.remove(&old_key);
+                    state.rewinds.remove(&old_key);
+                }
+                if self.request.provider_id.is_some() || self.claude.prompt_sent {
+                    self.claude.transcript_leaf = None;
+                }
+            }
+            self.claude.active_session_id = Some(id.into());
             events.push(Event::SessionId(id.into()));
         } else if self.initialized {
             if let Some(id) = self.claude.pending_session_id.take() {
+                self.claude.active_session_id = Some(id.clone());
                 events.push(Event::SessionId(id));
             }
         }
@@ -338,10 +733,17 @@ impl Protocol {
                         self.claude.blocks.frame(text);
                     }
                 }
+                self.note_claude_transcript_entry(&v);
             }
             "user" => {
+                if v["isReplay"] == true {
+                    self.handle_claude_replayed_prompt(&v, &mut events);
+                    return Ok(events);
+                }
+                let mut had_tool_result = false;
                 for block in v["message"]["content"].as_array().into_iter().flatten() {
                     if block["type"] == "tool_result" {
+                        had_tool_result = true;
                         // A background Agent's launch receipt is not its final report.
                         if block["is_error"] != true
                             && block["tool_use_id"]
@@ -379,6 +781,12 @@ impl Protocol {
                         }
                     }
                 }
+                if had_tool_result {
+                    self.claude.message += 1;
+                    self.claude.blocks.clear();
+                    self.end_answer();
+                }
+                self.note_claude_transcript_entry(&v);
             }
             "result" if claude_turn_result(&v) => {
                 if self.operation == Operation::Compact
@@ -441,6 +849,9 @@ impl Protocol {
                 let window = window_from_model_usage(&v["modelUsage"], main_model);
                 if used.is_some() || window.is_some() {
                     events.push(Event::Context { used, window });
+                }
+                if v["subtype"] == "error_max_turns" {
+                    return Err("Claude used too many tool steps to answer.".into());
                 }
                 if v["is_error"] == true {
                     let error = v["result"]
@@ -1142,5 +1553,295 @@ mod tests {
             )
             .unwrap();
         assert!(!claude.claude.api_retrying);
+    }
+
+    fn command_args(command: &Command) -> Vec<String> {
+        command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn claude_turn_boundary_round_trips_and_rejects_other_harnesses() {
+        for boundary in [
+            TurnBoundary {
+                resume_at: "8e232498-1f4c-4f2b-9a0e-5d8a4c3b2a10".into(),
+                prompt: "197b5ed0-082f-4f62-b9a1-40014adedd27".into(),
+            },
+            TurnBoundary {
+                resume_at: String::new(),
+                prompt: "197b5ed0-082f-4f62-b9a1-40014adedd27".into(),
+            },
+        ] {
+            let encoded = format_turn_boundary(&boundary);
+            assert_eq!(parse_turn_boundary(&encoded), Some(boundary));
+            assert!(is_valid_turn_boundary(Some("sess-round-trip"), &encoded));
+        }
+        assert_eq!(parse_turn_boundary("turn-1"), None);
+        assert_eq!(parse_turn_boundary("a1_"), None);
+        assert!(!is_valid_turn_boundary(Some("sess-round-trip"), "turn-1"));
+    }
+
+    #[test]
+    fn claude_spawn_args_replay_interactive_only_and_apply_rewind_on_resume() {
+        let base = Request {
+            owner: None,
+            kind: Kind::Claude,
+            binary: "claude".into(),
+            cwd: "/tmp".into(),
+            prompt: "hi".into(),
+            provider_id: None,
+            model: None,
+            settings: Default::default(),
+            turn: Default::default(),
+        };
+        let mut interactive = Command::new("claude");
+        configure(&mut interactive, &base, Some("new-sess"), None);
+        let args = command_args(&interactive);
+        assert!(args.iter().any(|a| a == "--replay-user-messages"));
+        assert!(args.windows(2).any(|w| w == ["--session-id", "new-sess"]));
+
+        let rewind = TurnBoundary {
+            resume_at: "a1".into(),
+            prompt: "p2".into(),
+        };
+        let mut resumed = Command::new("claude");
+        let mut resume_req = base.clone();
+        resume_req.provider_id = Some("sess-1".into());
+        configure(&mut resumed, &resume_req, None, Some(&rewind));
+        let args = command_args(&resumed);
+        assert!(args.windows(2).any(|w| w == ["--resume", "sess-1"]));
+        assert!(args.windows(2).any(|w| w == ["--resume-session-at", "a1"]));
+        assert!(args.windows(2).any(|w| w == ["--resume-drops-turn", "p2"]));
+
+        // Fresh session ignores rewind flags.
+        let mut fresh = Command::new("claude");
+        configure(&mut fresh, &base, Some("sess-1"), Some(&rewind));
+        let args = command_args(&fresh);
+        assert!(!args.iter().any(|a| a == "--resume-session-at"));
+        assert!(!args.iter().any(|a| a == "--resume-drops-turn"));
+
+        // Isolated text_only omits --replay-user-messages.
+        let mut isolated = Command::new("claude");
+        let mut iso_req = base;
+        iso_req.turn.text_only = true;
+        configure(&mut isolated, &iso_req, None, None);
+        assert!(!command_args(&isolated)
+            .iter()
+            .any(|a| a == "--replay-user-messages"));
+    }
+
+    #[test]
+    fn claude_read_only_side_question_uses_bounded_read_only_tools_while_background_text_stays_single_turn(
+    ) {
+        let mut side = Request {
+            owner: None,
+            kind: Kind::Claude,
+            binary: "claude".into(),
+            cwd: "/tmp".into(),
+            prompt: "where is auth?".into(),
+            provider_id: None,
+            model: None,
+            settings: Settings {
+                access: AccessMode::ReadOnly,
+                ..Default::default()
+            },
+            turn: TurnRequest {
+                text_only: true,
+                text_deadline: None,
+                disable_claude_hooks: true,
+                ..Default::default()
+            },
+        };
+        assert!(is_read_only_side_question(&side));
+        let mut side_cmd = Command::new("claude");
+        configure(&mut side_cmd, &side, None, None);
+        let side_args = command_args(&side_cmd);
+        assert!(side_args
+            .windows(2)
+            .any(|w| w == ["--permission-mode", "plan"]));
+        assert!(side_args
+            .windows(2)
+            .any(|w| w == ["--max-turns", READ_ONLY_SIDE_MAX_TURNS]));
+        assert!(!side_args.windows(2).any(|w| w == ["--max-turns", "1"]));
+        assert!(side_args
+            .windows(2)
+            .any(|w| w == ["--tools", READ_ONLY_SIDE_TOOLS]));
+        assert!(side_args
+            .windows(2)
+            .any(|w| w == ["--allowedTools", READ_ONLY_SIDE_TOOLS]));
+        assert!(!side_args.windows(2).any(|w| w == ["--tools", ""]));
+
+        // Background text chore with deadline stays single-turn without tools.
+        side.turn.text_deadline = Some(deadlines::TEXT_ONLY);
+        assert!(!is_read_only_side_question(&side));
+        let mut bg_cmd = Command::new("claude");
+        configure(&mut bg_cmd, &side, None, None);
+        let bg_args = command_args(&bg_cmd);
+        assert!(bg_args.windows(2).any(|w| w == ["--max-turns", "1"]));
+        assert!(bg_args.windows(2).any(|w| w == ["--tools", ""]));
+    }
+
+    #[test]
+    fn claude_replayed_prompt_emits_turn_boundary_and_compaction_seals_it() {
+        let sid = "claude-boundary-test-sess";
+        forget_session(
+            sid,
+            &crate::accounts::Profile::default().id,
+            Path::new("/tmp"),
+        );
+        let mut p1 = claude_protocol();
+        p1.claude_init_turn(Some(sid));
+        p1.claude.prompt_sent = true;
+        let events = p1
+            .frame(
+                json!({
+                    "type": "user",
+                    "isReplay": true,
+                    "uuid": "p1",
+                    "session_id": sid,
+                    "parent_tool_use_id": null,
+                    "message": {"role": "user", "content": [{"type": "text", "text": "hello"}]}
+                }),
+                &mut Vec::new(),
+            )
+            .unwrap();
+        assert!(events.contains(&Event::TurnId("_p1".into())));
+
+        // A steered replay in the same turn does not emit a second TurnId.
+        let steered = p1
+            .frame(
+                json!({
+                    "type": "user",
+                    "isReplay": true,
+                    "uuid": "p1-steer",
+                    "session_id": sid,
+                    "parent_tool_use_id": null,
+                    "message": {"role": "user", "content": [{"type": "text", "text": "more"}]}
+                }),
+                &mut Vec::new(),
+            )
+            .unwrap();
+        assert!(!steered.iter().any(|e| matches!(e, Event::TurnId(_))));
+
+        // Assistant message updates the leaf to a1.
+        p1.frame(
+            json!({
+                "type": "assistant",
+                "uuid": "a1",
+                "session_id": sid,
+                "message": {"content": [{"type": "text", "text": "hi"}]}
+            }),
+            &mut Vec::new(),
+        )
+        .unwrap();
+
+        // Next turn picks up leaf a1 and emits a1_p2.
+        let mut p2 = claude_protocol();
+        p2.request.provider_id = Some(sid.into());
+        p2.claude_init_turn(None);
+        p2.claude.prompt_sent = true;
+        let events = p2
+            .frame(
+                json!({
+                    "type": "user",
+                    "isReplay": true,
+                    "uuid": "p2",
+                    "session_id": sid,
+                    "parent_tool_use_id": null,
+                    "message": {"role": "user", "content": [{"type": "text", "text": "next"}]}
+                }),
+                &mut Vec::new(),
+            )
+            .unwrap();
+        assert!(events.contains(&Event::TurnId("a1_p2".into())));
+        assert!(is_valid_turn_boundary(Some(sid), "a1_p2"));
+
+        // Compaction seals prior turn boundaries and clears the leaf.
+        p2.frame(
+            json!({
+                "type": "system",
+                "subtype": "compact_boundary",
+                "session_id": sid
+            }),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        assert!(!is_valid_turn_boundary(Some(sid), "_p1"));
+        assert!(!is_valid_turn_boundary(Some(sid), "a1_p2"));
+        assert!(is_valid_turn_boundary(Some("other-session"), "a1_p2"));
+
+        let mut p3 = claude_protocol();
+        p3.request.provider_id = Some(sid.into());
+        p3.claude_init_turn(None);
+        p3.claude.prompt_sent = true;
+        let events = p3
+            .frame(
+                json!({
+                    "type": "user",
+                    "isReplay": true,
+                    "uuid": "p3",
+                    "session_id": sid,
+                    "parent_tool_use_id": null,
+                    "message": {"role": "user", "content": [{"type": "text", "text": "after"}]}
+                }),
+                &mut Vec::new(),
+            )
+            .unwrap();
+        assert!(!events.iter().any(|e| matches!(e, Event::TurnId(_))));
+        forget_session(
+            sid,
+            &crate::accounts::Profile::default().id,
+            Path::new("/tmp"),
+        );
+    }
+
+    #[test]
+    fn claude_error_max_turns_and_tool_result_message_separation() {
+        let mut claude = claude_protocol();
+        let mut events = Vec::new();
+        for frame in [
+            json!({
+                "type": "stream_event",
+                "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Let me check."}}
+            }),
+            json!({
+                "type": "assistant",
+                "message": {"content": [{"type": "text", "text": "Let me check."}]}
+            }),
+            json!({
+                "type": "stream_event",
+                "event": {"type": "content_block_start", "index": 1, "content_block": {"type": "tool_use", "id": "toolu_1", "name": "Grep"}}
+            }),
+            json!({
+                "type": "user",
+                "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "src/auth.ts"}]}
+            }),
+            json!({
+                "type": "stream_event",
+                "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Auth is in src/auth.ts."}}
+            }),
+        ] {
+            events.extend(claude.frame(frame, &mut Vec::new()).unwrap());
+        }
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, Event::BeginAssistant))
+                .count(),
+            2
+        );
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Event::Tool(tool) if tool.id == "toolu_1" && tool.state == ToolState::Completed
+        )));
+        let err = claude
+            .frame(
+                json!({"type": "result", "subtype": "error_max_turns"}),
+                &mut Vec::new(),
+            )
+            .unwrap_err();
+        assert_eq!(err, "Claude used too many tool steps to answer.");
     }
 }

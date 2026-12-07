@@ -31,6 +31,11 @@ pub(super) struct State {
     pub(super) ledger: monocode_core::app_access::ledger::Ledger,
     /// When expired receipts are next deleted from the store.
     pub(super) receipts_due: Option<std::time::Instant>,
+    /// Remote launch watch: whether a pass is running, when the last began,
+    /// and each unconfirmed launch's latest error.
+    pub(super) launch_watching: bool,
+    pub(super) launch_watched: Option<std::time::Instant>,
+    pub(super) launch_errors: HashMap<i64, String>,
 }
 
 impl State {
@@ -47,6 +52,9 @@ impl State {
                 monocode_core::store::keys::app_receipt,
             ),
             receipts_due: None,
+            launch_watching: false,
+            launch_watched: None,
+            launch_errors: HashMap::new(),
         }
     }
 
@@ -70,6 +78,25 @@ enum Effect {
     Groups(String, Groups),
     Document(Document),
 }
+/// Why an action failed, and whether it changed anything before it did.
+struct Failure {
+    error: String,
+    committed: bool,
+}
+impl Failure {
+    fn committed(error: String) -> Self {
+        Self {
+            error,
+            committed: true,
+        }
+    }
+    fn uncommitted(error: String) -> Self {
+        Self {
+            error,
+            committed: false,
+        }
+    }
+}
 fn text(v: &Value, key: &str, max: usize) -> Result<String, String> {
     v.get(key)
         .and_then(Value::as_str)
@@ -77,10 +104,11 @@ fn text(v: &Value, key: &str, max: usize) -> Result<String, String> {
         .map(str::to_owned)
         .ok_or_else(|| format!("Provide {key} (up to {max} bytes)"))
 }
+/// Session handles are nonzero; remote sessions' handles are negative.
 fn id(v: &Value, key: &str) -> Result<i64, String> {
     v.get(key)
         .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()))
-        .filter(|n| *n > 0)
+        .filter(|n| *n != 0)
         .ok_or_else(|| format!("Provide {key}"))
 }
 fn flag(v: &Value, key: &str, default: bool) -> bool {
@@ -156,11 +184,31 @@ impl Monos {
             let _ = call.reply.send(saved.and(result));
         });
     }
+    /// Answers a failure that changed nothing without a receipt, so a retry
+    /// with the same request ID runs the action again instead of replaying it.
+    fn finish_uncommitted(&mut self, call: Call, error: String) {
+        self.host.ledger.release(call.session, &call.request_id);
+        let _ = call.reply.send(Err(error));
+    }
     fn call_work(
         &mut self,
         call: Call,
         mono_id: String,
         work: impl FnOnce(Database) -> Result<(Value, Effect), String> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        self.call_work_retryable(
+            call,
+            mono_id,
+            move |store| work(store).map_err(Failure::committed),
+            cx,
+        );
+    }
+    fn call_work_retryable(
+        &mut self,
+        call: Call,
+        mono_id: String,
+        work: impl FnOnce(Database) -> Result<(Value, Effect), Failure> + Send + 'static,
         cx: &mut Context<Self>,
     ) {
         let store = self.store.clone();
@@ -199,6 +247,10 @@ impl Monos {
                                 owner.mono_apply_groups(project, groups, cx)
                             });
                         }
+                        Effect::Start(summary, _, _, _, _)
+                            if this.roster.get(&mono_id).is_some_and(|mono| {
+                                mono.launches.iter().any(|l| l.session_id == summary.id)
+                            }) => {}
                         Effect::Start(summary, settings, _prompt, draft, placement) => {
                             let id = summary.id;
                             let caller = call.session;
@@ -250,7 +302,13 @@ impl Monos {
                     this.changed(cx);
                     value
                 });
-                this.finish_call(call, result, cx);
+                match result {
+                    Err(Failure {
+                        error,
+                        committed: false,
+                    }) => this.finish_uncommitted(call, error),
+                    result => this.finish_call(call, result.map_err(|f| f.error), cx),
+                }
             });
         })
         .detach();
@@ -388,12 +446,17 @@ impl Monos {
                             owner.app_placement(&input, call.session, &project, cx)
                         })
                         .map_err(|e| e.to_string())??;
-                    Ok::<_, String>((prompt, kind, source_provider, settings, placement))
+                    let remote = self
+                        .owner
+                        .read_with(cx, |owner, _| owner.remote_connections())
+                        .map_err(|e| e.to_string())?;
+                    Ok::<_, String>((prompt, kind, source_provider, settings, placement, remote))
                 })();
-                let (prompt, kind, source_provider, settings, placement) = match parsed {
+                let (prompt, kind, source_provider, settings, placement, remote) = match parsed {
                     Ok(value) => value,
+                    // Nothing exists yet, so a retry runs again.
                     Err(error) => {
-                        self.finish_call(call, Err(error), cx);
+                        self.finish_uncommitted(call, error);
                         return;
                     }
                 };
@@ -401,58 +464,120 @@ impl Monos {
                 let request = call.request_id.clone();
                 let caller = call.session;
                 let fingerprint = app::ledger::fingerprint(&name, &input);
-                self.call_work(
+                self.call_work_retryable(
                     call,
                     target,
                     move |store| {
+                        if project.starts_with("remote://") {
+                            crate::runtime::remote::check_launch(&remote, &project, kind.id())
+                                .map_err(Failure::uncommitted)?;
+                        }
                         let app::Started {
                             summary,
                             settings,
                             fresh,
-                        } = store.app_start_session(app::Start {
-                            input: &input,
-                            prompt: &prompt,
-                            project: &project,
-                            kind,
-                            source_provider: &source_provider,
-                            settings,
-                            caller,
-                            request: &request,
-                            fingerprint: &fingerprint,
-                            link_caller: false,
-                        })?;
-                        let value =
-                            json!({"sessionId":summary.id,"accepted":true,"project":project});
-                        // A request that already started its session (its
-                        // receipt expired) answers as a replay would.
-                        let effect = if fresh {
-                            Effect::Start(summary, Box::new(settings), prompt, draft, placement)
-                        } else {
-                            Effect::None
+                        } = store
+                            .app_start_session(app::Start {
+                                input: &input,
+                                prompt: &prompt,
+                                project: &project,
+                                kind,
+                                source_provider: &source_provider,
+                                settings,
+                                caller,
+                                request: &request,
+                                fingerprint: &fingerprint,
+                                link_caller: false,
+                            })
+                            .map_err(Failure::uncommitted)?;
+                        let reservation = monocode_core::store::keys::app_launch(caller, &request);
+                        // Removes a child nothing was sent for, with its
+                        // reservation, so the request ID is unused again.
+                        let forget = |error: String, id: i64| {
+                            let cleanup = locked(&store).and_then(|db| {
+                                let recordings = db.delete(id)?;
+                                db.delete_settings(std::slice::from_ref(&reservation), None)?;
+                                Ok(recordings)
+                            });
+                            match cleanup {
+                                Ok(recordings) => {
+                                    recordings.forget();
+                                    Failure::uncommitted(error)
+                                }
+                                Err(cleanup) => Failure::committed(format!(
+                                    "{error} Session {id} was left behind and could not be removed: {cleanup}"
+                                )),
+                            }
                         };
-                        Ok((value, effect))
+                        let mut value =
+                            json!({"sessionId":summary.id,"accepted":true,"project":project});
+                        if project.starts_with("remote://") {
+                            // Send the first turn now, from here: a Mono's
+                            // children are hidden, and no view may ever load.
+                            if let Err(error) =
+                                crate::runtime::remote::send_app_launch(&remote, &store, summary.id)
+                            {
+                                let unsent = locked(&store)
+                                    .and_then(|db| db.remote_session(summary.id))
+                                    .ok()
+                                    .flatten()
+                                    .and_then(|r| r.launch)
+                                    .is_some_and(|launch| !launch.offered);
+                                if fresh && unsent {
+                                    // Nothing reached the host, as when the
+                                    // start check fails.
+                                    return Err(forget(
+                                        format!("Cannot start a session on its machine: {error}"),
+                                        summary.id,
+                                    ));
+                                }
+                                // Offered, so the host may have it.
+                                value["started"] = json!(false);
+                                value["status"] = json!(format!(
+                                    "The machine has not confirmed the first turn yet ({error}). It is offered again for {} minutes; if it never starts, you are told.",
+                                    crate::monos::LAUNCH_START_MINUTES
+                                ));
+                            } else {
+                                value["started"] = json!(true);
+                            }
+                        }
+                        Ok((
+                            value,
+                            Effect::Start(summary, Box::new(settings), prompt, draft, placement),
+                        ))
                     },
                     cx,
                 );
                 return;
             }
             Action::SessionsList | Action::SessionsRead => {
-                let busy = self
+                let (busy, remote) = self
                     .owner
                     .upgrade()
-                    .map(|owner| owner.read(cx).mono_busy_sessions(cx))
+                    .map(|owner| {
+                        let owner = owner.read(cx);
+                        (
+                            owner.mono_busy_sessions(cx),
+                            Some(owner.remote_connections()),
+                        )
+                    })
                     .unwrap_or_default();
                 self.call_work(call,target,move|store|{
                     let db=locked(&store)?;let all=db.sessions()?;
                     let sessions:Vec<_>=all.iter().filter(|s|!hidden.contains(&s.id)&&s.cwd==project).collect();
-                    let value=if action==Action::SessionsList {
+                    if action==Action::SessionsList {
                         let drafts=db.draft_sessions()?;let metadata=db.mobile_session_metadata()?;
-                        json!({"cwd":project,"sessions":sessions.iter().map(|s|json!({"id":s.id,"sessionId":s.id,"title":s.title,"harness":s.provider,"model":metadata.get(&s.id).and_then(|m|m.model.clone()),"busy":busy.contains(&s.id),"hasDraft":drafts.contains(&s.id),"archived":s.archived})).collect::<Vec<_>>()})
-                    }else{
-                        let session=if let Some(id)=input["sessionId"].as_str(){db.resolve_session_id(id)?}else{id(&input,"sessionId")?};
-                        if !sessions.iter().any(|s|s.id==session){return Err("Session is outside the assigned project".into());}
-                        db.app_conversation(session,&input,busy.contains(&session),db.draft_sessions()?.contains(&session))?
-                    };
+                        return Ok((json!({"cwd":project,"sessions":sessions.iter().map(|s|json!({"id":s.id,"sessionId":s.id,"title":s.title,"harness":s.provider,"model":metadata.get(&s.id).and_then(|m|m.model.clone()),"busy":busy.contains(&s.id),"hasDraft":drafts.contains(&s.id),"archived":s.archived})).collect::<Vec<_>>()}),Effect::None));
+                    }
+                    let session=if let Some(id)=input["sessionId"].as_str(){db.resolve_session_id(id)?}else{id(&input,"sessionId")?};
+                    if !sessions.iter().any(|s|s.id==session){return Err("Session is outside the assigned project".into());}
+                    let draft=db.draft_sessions()?.contains(&session);
+                    let read=db.app_conversation(session)?;
+                    // Release the store before a remote session's host is
+                    // asked for its blocks.
+                    drop(db);
+                    let remote=remote.ok_or("The window is closing")?;
+                    let value=read.page(&remote,monocode_core::store::REMOTE_READ_TIMEOUT,&input,busy.contains(&session),draft)?;
                     Ok((value,Effect::None))
                 },cx);
                 return;
@@ -922,8 +1047,187 @@ if let Some(enabled)=input.get("enabled").and_then(Value::as_bool){h.enabled=ena
             .spawn(async move { locked(&store)?.save_groups(&project, &groups) });
         self.surface(work, cx);
     }
+    /// Offers remote launches their machine has not confirmed again, and ends
+    /// a Mono's launch after `LAUNCH_START_MINUTES` (or once its machine
+    /// refused it), telling the Mono, so a launch never ends in silence. A
+    /// started launch's conversation is loaded so its completion can be seen.
+    ///
+    /// Candidates are the store's unconfirmed launches, not the roster's, so
+    /// a launch the app quit before recording in the roster is offered too.
+    /// Only a Mono's launches have a deadline; any other (the app CLI's, or a
+    /// child no roster records) is offered with its same command IDs until
+    /// its machine answers.
+    pub(super) fn watch_remote_launches(&mut self, cx: &mut Context<Self>) {
+        if self.host.launch_watching
+            || self
+                .host
+                .launch_watched
+                .is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(15))
+        {
+            return;
+        }
+        let Some(remote) = self
+            .owner
+            .upgrade()
+            .map(|owner| owner.read(cx).remote_connections())
+        else {
+            return;
+        };
+        let rostered: HashSet<i64> = self
+            .roster
+            .data
+            .monos
+            .iter()
+            .flat_map(|mono| &mono.launches)
+            .map(|l| l.session_id)
+            .collect();
+        self.host.launch_watching = true;
+        self.host.launch_watched = Some(std::time::Instant::now());
+        let store = self.store.clone();
+        let errors: HashMap<i64, String> = self.host.launch_errors.clone();
+        let work = cx.background_executor().spawn(async move {
+            use crate::monos::LAUNCH_START_MINUTES;
+            use crate::runtime::remote::{LaunchEnd, end_app_launch, send_app_launch};
+            let deadline = LAUNCH_START_MINUTES * 60_000;
+            let (mut started, mut ended, mut latest) = (Vec::new(), Vec::new(), Vec::new());
+            let pending = locked(&store)
+                .and_then(|db| db.pending_remote_app_launches())
+                .unwrap_or_default();
+            for id in pending {
+                let Some(at) = locked(&store)
+                    .and_then(|db| db.remote_app_launch(id))
+                    .ok()
+                    .flatten()
+                    .map(|launch| launch.at)
+                else {
+                    continue;
+                };
+                let late = rostered.contains(&id) && now_ms().saturating_sub(at) >= deadline;
+                let refused = if late {
+                    None
+                } else {
+                    match send_app_launch(&remote, &store, id) {
+                        Ok(true) => {
+                            started.push(id);
+                            continue;
+                        }
+                        Ok(false) => continue,
+                        Err(error) if error.starts_with("Host rejected request:") => Some(error),
+                        Err(error) => {
+                            latest.push((id, error));
+                            continue;
+                        }
+                    }
+                };
+                if refused.is_none() && !late {
+                    continue;
+                }
+                // Waits for any sender still holding the launch, and changes
+                // nothing if that sender got it confirmed.
+                match end_app_launch(&store, id) {
+                    Ok(Some(end)) => ended.push((id, end)),
+                    Ok(None) => started.push(id),
+                    Err(error) => latest.push((id, error)),
+                }
+            }
+            let last = |id: i64| {
+                errors
+                    .get(&id)
+                    .map(|error| format!(" Last error: {error}"))
+                    .unwrap_or_default()
+            };
+            let ended: Vec<_> = ended
+                .into_iter()
+                .map(|(id, end)| {
+                    let (heading, reason) = match end {
+                        LaunchEnd::Refused(error) => (
+                            "did not start",
+                            format!(
+                                "never started: its machine refused it: {error} Nothing ran there, and it will not be sent again. Start it again once the cause is fixed."
+                            ),
+                        ),
+                        LaunchEnd::NeverSent => (
+                            "did not start",
+                            format!(
+                                "never started: its machine did not answer within {LAUNCH_START_MINUTES} minutes.{} Nothing reached it, and it will not be sent again. Start it again once its machine answers.",
+                                last(id)
+                            ),
+                        ),
+                        LaunchEnd::Unconfirmed => (
+                            "may not have started",
+                            format!(
+                                "was offered to its machine, which did not confirm it within {LAUNCH_START_MINUTES} minutes.{} It may have started there, so it is not offered again. Read the session before starting it again; opening it and choosing Retry reuses the same command, which cannot run twice.",
+                                last(id)
+                            ),
+                        ),
+                    };
+                    (id, heading, reason)
+                })
+                .collect();
+            (started, ended, latest)
+        });
+        cx.spawn(async move |this, cx| {
+            let (started, ended, latest) = work.await;
+            let _ = this.update(cx, |this, cx| {
+                this.host.launch_watching = false;
+                this.host.launch_errors.extend(latest);
+                for id in started {
+                    this.host.launch_errors.remove(&id);
+                    if let Some(owner) = this.owner.upgrade() {
+                        owner.update(cx, |owner, cx| owner.mono_load_session(id, cx));
+                    }
+                }
+                for (id, heading, reason) in ended {
+                    this.host.launch_errors.remove(&id);
+                    this.report_unstarted(id, heading, &reason, cx);
+                }
+            });
+        })
+        .detach();
+    }
+    /// Ends a launch whose first turn its machine never confirmed, telling
+    /// its Mono if it asked to hear when the launch finished.
+    fn report_unstarted(
+        &mut self,
+        session: i64,
+        heading: &str,
+        reason: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let mut report = None;
+        for mono in &mut self.roster.data.monos {
+            for launch in &mut mono.launches {
+                if launch.session_id == session && !launch.completed {
+                    launch.completed = true;
+                    if launch.notify_on_complete && !launch.dismissed {
+                        report = Some((
+                            mono.id.clone(),
+                            launch.origin.session,
+                            format!(
+                                "[Delegated session {heading}]\nSession {session}: {} {reason}",
+                                launch.title
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+        if let Some((id, source, message)) = report {
+            if let Some(run) = self.scheduler.running.get_mut(&source) {
+                run.mailbox.push(message);
+                self.habit_changed(source, cx);
+            } else {
+                self.enqueue(&id, message, Vec::new(), true, cx);
+                self.ensure_chat(&id, cx);
+            }
+        }
+        self.save(cx);
+        self.changed(cx);
+    }
     pub(super) fn check_completions(&mut self, cx: &mut Context<Self>) {
+        self.watch_remote_launches(cx);
         let owner = self.owner.upgrade();
+        let remote = owner.as_ref().map(|o| o.read(cx).remote_connections());
         let mut ready = Vec::new();
         for mono in &self.roster.data.monos {
             let groups: HashSet<_> = mono
@@ -950,12 +1254,22 @@ if let Some(enabled)=input.get("enabled").and_then(Value::as_bool){h.enabled=ena
                         l.origin == group && l.notify_on_complete && !l.completed && !l.dismissed
                     })
                     .collect();
+                // A remote child whose first turn its machine has not
+                // confirmed has not run yet, so it has not finished either.
+                let owed = |id: i64| {
+                    id < 0
+                        && locked(&self.store)
+                            .ok()
+                            .and_then(|db| db.remote_session(id).ok().flatten())
+                            .is_some_and(|remote| remote.launch.is_some())
+                };
                 if !children.is_empty()
                     && children.iter().all(|l| {
-                        owner
-                            .as_ref()
-                            .and_then(|o| o.read(cx).mono_session_view(l.session_id, cx))
-                            .is_none_or(|v| !v.busy && v.has_messages)
+                        !owed(l.session_id)
+                            && owner
+                                .as_ref()
+                                .and_then(|o| o.read(cx).mono_session_view(l.session_id, cx))
+                                .is_none_or(|v| !v.busy && v.has_messages)
                     })
                     && !self
                         .host
@@ -976,12 +1290,30 @@ if let Some(enabled)=input.get("enabled").and_then(Value::as_bool){h.enabled=ena
         for (id, group, children) in ready {
             self.host.completion_work.insert((id.clone(), group));
             let store = self.store.clone();
+            let remote = remote.clone();
             let work = cx.background_executor().spawn(async move {
                 children
                     .into_iter()
                     .map(|(id, title)| {
-                        let rows = store
-                            .read(|db| db.load(id))
+                        let remote_session = store.read(|db| db.remote_session(id)).ok().flatten();
+                        let transcript = if let Some(remote_session) = remote_session {
+                            remote
+                                .as_ref()
+                                .ok_or_else(|| "The window is closing".to_owned())
+                                .and_then(|client| remote_session.host_snapshot(client))
+                                .and_then(|snapshot| match snapshot {
+                                    Some(snapshot) => {
+                                        monocode_core::store::Store::project_remote_history(
+                                            &snapshot,
+                                        )
+                                        .map(|(history, _)| history)
+                                    }
+                                    None => Ok(Default::default()),
+                                })
+                        } else {
+                            store.read(|db| db.load(id))
+                        };
+                        let rows = transcript
                             .map(|t| monocode_core::response::prose(&t.rows))
                             .unwrap_or_else(|_| "Session was removed".into());
                         format!(
@@ -1024,5 +1356,18 @@ mod tests {
             }
         }
         assert_eq!(folder_color(0x123456), None);
+    }
+
+    #[test]
+    fn remote_session_handles_are_ids() {
+        for input in [
+            json!({"sessionId":-3720842865355117_i64}),
+            json!({"sessionId":"-3720842865355117"}),
+        ] {
+            assert_eq!(id(&input, "sessionId"), Ok(-3720842865355117));
+        }
+        assert_eq!(id(&json!({"sessionId":7}), "sessionId"), Ok(7));
+        assert!(id(&json!({"sessionId":0}), "sessionId").is_err());
+        assert!(id(&json!({}), "sessionId").is_err());
     }
 }

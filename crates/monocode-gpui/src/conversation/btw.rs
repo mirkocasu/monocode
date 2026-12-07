@@ -56,6 +56,23 @@ const TRUNCATED_NOTE: &str = "\n\n*Answer truncated at 256 KB.*";
 pub(crate) fn supported(kind: Kind) -> bool {
     kind.facts().side_threads
 }
+fn allows_read_only_tools(kind: Kind) -> bool {
+    kind == Kind::Claude
+}
+fn is_read_only_side_tool(tool: &monocode_core::tool::ToolCall) -> bool {
+    tool.is_compaction()
+        || [
+            "Read",
+            "Glob",
+            "Grep",
+            "LS",
+            "WebFetch",
+            "WebSearch",
+            "NotebookRead",
+        ]
+        .iter()
+        .any(|allowed| tool.name.eq_ignore_ascii_case(allowed))
+}
 fn bounded(text: &str, chars: usize) -> String {
     text.chars().take(chars).collect()
 }
@@ -175,13 +192,18 @@ struct Saved {
     threads: Vec<Arc<Thread>>,
 }
 enum Stream {
+    BeginAssistant,
     Text(String),
+    Tool(monocode_core::tool::ToolCall),
     Finished(Result<(), String>),
 }
-/// One answer's stream: the thread's size so far and whether it was cut.
+/// One answer's stream: the thread's size so far, active tool rows, and whether it was cut.
 struct Progress {
     bytes: usize,
     truncated: bool,
+    tool_rows: HashMap<String, usize>,
+    has_text: bool,
+    needs_assistant_row: bool,
 }
 pub(super) struct Btw {
     session: i64,
@@ -832,10 +854,15 @@ impl Btw {
                     settings.account.attach_root(data_dir.as_deref());
                 }
                 let binary = outside.and_then(|outside| outside.binary(provider)).ok_or_else(|| provider.unavailable_hint())?;
+                let allow_tools = allows_read_only_tools(provider);
                 provider::run(Request { kind:provider, binary, cwd:cwd.into(), prompt, provider_id:None, model, settings, turn, owner:None }, cancel.clone(), |events| {
                     for event in events {
                         match event {
+                            Event::BeginAssistant => tx.send_blocking(Stream::BeginAssistant).map_err(|_| "Side question closed".to_owned())?,
                             Event::Text(text) => tx.send_blocking(Stream::Text(text)).map_err(|_| "Side question closed".to_owned())?,
+                            Event::Tool(tool) if allow_tools && is_read_only_side_tool(&tool) => {
+                                tx.send_blocking(Stream::Tool(tool)).map_err(|_| "Side question closed".to_owned())?;
+                            }
                             Event::Tool(_) | Event::Approval(_) | Event::Question(_) => return Err("The side-question provider attempted to use tools or request input.".into()),
                             _ => {}
                         }
@@ -861,29 +888,41 @@ impl Btw {
                     thread.rows.iter().map(|row| row.text.len()).sum()
                 }),
             truncated: false,
+            tool_rows: HashMap::new(),
+            has_text: false,
+            needs_assistant_row: false,
         };
         cx.spawn(async move |this, cx| {
             while let Ok(event) = rx.recv().await {
-                let (mut text, mut result) = match event {
-                    Stream::Text(text) => (text, None),
-                    Stream::Finished(result) => (String::new(), Some(result)),
-                };
+                let mut batch = Vec::new();
+                let mut result = None;
+                match event {
+                    Stream::Finished(finished) => result = Some(finished),
+                    other => batch.push(other),
+                }
                 if result.is_none() {
                     crate::pulse::beat(cx).await;
                     while let Ok(event) = rx.try_recv() {
                         match event {
-                            Stream::Text(more) => text.push_str(&more),
+                            Stream::Text(more) => {
+                                if let Some(Stream::Text(last)) = batch.last_mut() {
+                                    last.push_str(&more);
+                                } else {
+                                    batch.push(Stream::Text(more));
+                                }
+                            }
                             Stream::Finished(finished) => {
                                 result = Some(finished);
                                 break;
                             }
+                            other => batch.push(other),
                         }
                     }
                 }
                 let finished = result.is_some();
                 if this
                     .update(cx, |this, cx| {
-                        this.apply_stream(&id, &text, result, &mut progress, cx)
+                        this.apply_stream(&id, batch, result, &mut progress, cx)
                     })
                     .is_err()
                     || finished
@@ -897,7 +936,7 @@ impl Btw {
     fn apply_stream(
         &mut self,
         id: &str,
-        text: &str,
+        batch: Vec<Stream>,
         result: Option<Result<(), String>>,
         progress: &mut Progress,
         cx: &mut Context<Self>,
@@ -910,27 +949,84 @@ impl Btw {
         else {
             return;
         };
-        let tail = thread.rows.len().saturating_sub(1);
-        let grew = !text.is_empty() && !progress.truncated;
-        if grew {
+        let mut earliest: Option<usize> = None;
+        let mut note_change = |ix: usize| {
+            earliest = Some(earliest.map_or(ix, |prev| prev.min(ix)));
+        };
+        if !batch.is_empty() && !progress.truncated {
             let mut transcript = Transcript {
                 rows: std::mem::take(&mut thread.rows),
             };
-            if progress.bytes > ANSWER_BYTES {
-                progress.truncated = true;
-                transcript.append(TRUNCATED_NOTE);
-                if let Some(cancel) = self.cancel.get(id) {
-                    cancel.store(true, Ordering::Relaxed);
+            for event in batch {
+                if progress.truncated {
+                    break;
                 }
-            } else {
-                transcript.append(text);
-                progress.bytes += text.len();
+                match event {
+                    Stream::BeginAssistant => {
+                        if progress.has_text
+                            || transcript.rows.last().is_none_or(|row| {
+                                row.role != RowRole::Assistant || !row.text.is_empty()
+                            })
+                        {
+                            progress.needs_assistant_row = true;
+                        }
+                    }
+                    Stream::Text(text) if !text.is_empty() => {
+                        if progress.bytes > ANSWER_BYTES {
+                            let tail = transcript.rows.len().saturating_sub(1);
+                            progress.truncated = true;
+                            transcript.append(TRUNCATED_NOTE);
+                            note_change(tail);
+                            if let Some(cancel) = self.cancel.get(id) {
+                                cancel.store(true, Ordering::Relaxed);
+                            }
+                        } else {
+                            if progress.needs_assistant_row
+                                || transcript
+                                    .rows
+                                    .last()
+                                    .is_none_or(|row| row.role != RowRole::Assistant)
+                            {
+                                let ix = transcript.begin(RowRole::Assistant);
+                                note_change(ix);
+                                progress.needs_assistant_row = false;
+                            } else {
+                                note_change(transcript.rows.len().saturating_sub(1));
+                            }
+                            transcript.append(&text);
+                            progress.has_text = true;
+                            progress.bytes += text.len();
+                        }
+                    }
+                    Stream::Tool(tool) => {
+                        let ix = if let Some(&ix) = progress
+                            .tool_rows
+                            .get(&tool.id)
+                            .filter(|&&ix| ix < transcript.rows.len())
+                        {
+                            ix
+                        } else {
+                            if transcript.rows.last().is_some_and(|row| {
+                                row.first && row.role == RowRole::Assistant && row.text.is_empty()
+                            }) {
+                                transcript.rows.pop();
+                            }
+                            let ix = transcript.begin(RowRole::Tool);
+                            progress.tool_rows.insert(tool.id.clone(), ix);
+                            ix
+                        };
+                        monocode_core::transcript::set_tool_call(&mut transcript.rows, ix, &tool);
+                        note_change(ix);
+                        progress.needs_assistant_row = true;
+                    }
+                    Stream::Text(_) | Stream::Finished(_) => {}
+                }
             }
             thread.rows = transcript.rows;
         }
         let Some(result) = result else {
-            if grew {
-                self.refresh_from(id, tail, cx);
+            if let Some(start) = earliest {
+                self.refresh_from(id, start, cx);
             }
             return;
         };
@@ -2912,6 +3008,61 @@ mod tests {
             assert_eq!(thread.provider, "claude");
             assert_eq!(thread.model.as_deref(), Some("claude-sonnet-4-6"));
             assert!(thread.model_settings.is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn claude_side_questions_allow_read_only_tools_and_separate_messages(cx: &mut TestAppContext) {
+        assert!(super::allows_read_only_tools(Kind::Claude));
+        assert!(!super::allows_read_only_tools(Kind::Codex));
+        for allowed in ["Read", "Glob", "Grep", "LS", "WebFetch", "WebSearch"] {
+            assert!(super::is_read_only_side_tool(
+                &monocode_core::tool::ToolCall::new("t1", allowed)
+            ));
+        }
+        for blocked in ["Bash", "Edit", "Write", "MultiEdit", "Agent"] {
+            assert!(!super::is_read_only_side_tool(
+                &monocode_core::tool::ToolCall::new("t1", blocked)
+            ));
+        }
+
+        let btw = new_sheet(cx);
+        let (id, tx) = ask(&btw, cx);
+        let mut grep = monocode_core::tool::ToolCall::new("toolu_1", "Grep");
+        grep.input = r#"{"pattern":"auth"}"#.into();
+        tx.try_send(Stream::Text("Let me check.".into())).unwrap();
+        tx.try_send(Stream::Tool(grep.clone())).unwrap();
+        grep.state = monocode_core::tool::ToolState::Completed;
+        grep.output = "src/auth.ts".into();
+        tx.try_send(Stream::Tool(grep)).unwrap();
+        tx.try_send(Stream::BeginAssistant).unwrap();
+        tx.try_send(Stream::Text("Auth is in src/auth.ts.".into()))
+            .unwrap();
+        tx.try_send(Stream::Finished(Ok(()))).unwrap();
+        cx.run_until_parked();
+
+        btw.read_with(cx, |btw, cx| {
+            let thread = btw.threads.iter().find(|t| t.id == id).unwrap();
+            assert_eq!(thread.status, "completed");
+            assert_eq!(thread.error, None);
+            let roles: Vec<&RowRole> = thread.rows.iter().map(|r| &r.role).collect();
+            assert_eq!(
+                roles,
+                vec![
+                    &RowRole::User,
+                    &RowRole::Assistant,
+                    &RowRole::Tool,
+                    &RowRole::Assistant,
+                ]
+            );
+            assert_eq!(thread.rows[1].text, "Let me check.");
+            assert_eq!(thread.rows[3].text, "Auth is in src/auth.ts.");
+            let tool = monocode_core::transcript::decode_tool(&thread.rows[2].text).unwrap();
+            assert_eq!(tool.id, "toolu_1");
+            assert_eq!(tool.state, monocode_core::tool::ToolState::Completed);
+            assert_eq!(btw.transcript.read(cx).source_rows(), thread.rows);
+            // Ondata 1 #1071 preserved: interactive /btw keeps text_deadline = None.
+            assert_eq!(Btw::turn_request(thread).text_deadline, None);
         });
     }
 }

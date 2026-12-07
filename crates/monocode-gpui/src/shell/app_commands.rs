@@ -329,8 +329,10 @@ impl Shell {
                 })();
                 let (prompt, kind, placement, settings) = match parsed {
                     Ok(p) => p,
+                    // Nothing exists yet, so a retry with this ID runs again.
                     Err(e) => {
-                        self.finish_app_call(call, Err(e), cx);
+                        self.app_ledger.release(call.session, &call.request_id);
+                        let _ = call.reply.send(Err(e));
                         return;
                     }
                 };
@@ -388,13 +390,21 @@ impl Shell {
                             .view(id)
                             .is_some_and(|v| v.read(cx).has_saved_draft())
                             || self.sessions.is_draft(id);
+                        let remote = self.remote.clone();
                         self.app_background(
                             call,
                             move |store| {
-                                Ok((
-                                    locked(&store)?.app_conversation(id, &input, busy, draft)?,
-                                    Effect::None,
-                                ))
+                                // Release the store before a remote session's
+                                // host is asked for its blocks.
+                                let read = locked(&store)?.app_conversation(id)?;
+                                let page = read.page(
+                                    &remote,
+                                    monocode_core::store::REMOTE_READ_TIMEOUT,
+                                    &input,
+                                    busy,
+                                    draft,
+                                )?;
+                                Ok((page, Effect::None))
                             },
                             cx,
                         );

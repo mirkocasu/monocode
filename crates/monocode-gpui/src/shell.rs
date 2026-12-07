@@ -901,6 +901,10 @@ impl Shell {
         this.apply_preferences(None, cx);
         this.poll_reminders(cx);
         this.initialize_automations(cx);
+        cx.spawn(async move |this, cx| {
+            let _ = this.update(cx, |this, cx| this.resume_remote_launches(cx));
+        })
+        .detach();
         if crate::outside::live(cx) && crate::inbox::used_before(&this.store) {
             this.ensure_background_inbox(window, cx);
         }
@@ -984,6 +988,7 @@ impl Shell {
             // Events may arrive before the first asynchronous agent load. Seed
             // the indexed working directory so those events cannot erase it.
             view.restore_worktree(worktree, None, cx);
+            view.use_remote_connections(self.remote.clone());
             view.set_draft_hint(draft_hint);
             if let Some(bridge) = &self.app_bridge {
                 view.set_app_environment(bridge.environment(id));

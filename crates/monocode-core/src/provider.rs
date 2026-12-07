@@ -56,6 +56,9 @@ pub fn discard_worktree(path: &Path) {
     parked::discard_worktree(path);
 }
 pub fn forget_session(kind: Kind, provider_id: &str, account_id: &str, cwd: &Path) {
+    if kind == Kind::Claude {
+        claude::forget_session(provider_id, account_id, cwd);
+    }
     if kind == Kind::OpenCode {
         opencode::forget_session(provider_id, account_id, cwd);
     } else {
@@ -71,6 +74,7 @@ mod questions;
 mod rewind;
 mod shown;
 mod tasks;
+pub use claude::is_valid_turn_boundary as is_valid_claude_turn_boundary;
 pub use rewind::{rewind_last_turn, supports_rewind, RewindError};
 #[cfg(all(test, unix))]
 mod text_tests;
@@ -851,9 +855,13 @@ fn run_operation(
         Wire::Codex | Wire::Claude | Wire::Acp | Wire::Pi => {}
     }
     let can_recover_claude = request.kind == Kind::Claude
-        && request.provider_id.is_some()
+        && request
+            .provider_id
+            .as_deref()
+            .is_some_and(|id| !id.trim().is_empty())
         && !request.turn.text_only
-        && operation == Operation::Turn;
+        && operation == Operation::Turn
+        && claude::pending_rewind(&request).is_none();
     match run_operation_once(
         request.clone(),
         cancel.clone(),
@@ -883,9 +891,13 @@ fn run_operation_once(
     if cancel.load(Ordering::Relaxed) {
         return Err(STOPPED.to_owned().into());
     }
-    let claude_new_session =
-        (request.kind == Kind::Claude && request.provider_id.is_none() && !request.turn.text_only)
-            .then(lifecycle::claude_session_id);
+    let claude_new_session = (request.kind == Kind::Claude
+        && request
+            .provider_id
+            .as_deref()
+            .is_none_or(|id| id.trim().is_empty())
+        && !request.turn.text_only)
+        .then(lifecycle::claude_session_id);
     #[cfg(unix)]
     if tracing() {
         unsafe {
@@ -914,110 +926,15 @@ fn run_operation_once(
             codex::use_mono_home(&mut command, &request)?;
         }
         Kind::Claude => {
-            command.args([
-                "--verbose",
-                "--input-format",
-                "stream-json",
-                "--output-format",
-                "stream-json",
-                "--include-partial-messages",
-                "--permission-prompt-tool",
-                "stdio",
-            ]);
-            let settings = &request.settings;
-            let turn = &request.turn;
-            let mode = if settings.plan {
-                "plan"
-            } else {
-                access::claude(settings.access)
-            };
-            command.args(["--permission-mode", mode]);
-            if turn.text_only {
-                command.args([
-                    "--tools",
-                    "",
-                    "--max-turns",
-                    "1",
-                    "--no-session-persistence",
-                    "--strict-mcp-config",
-                    "--mcp-config",
-                    "{\"mcpServers\":{}}",
-                ]);
-            }
-            let visual_server = (!turn.text_only)
-                .then(|| crate::visual_bridge::mcp_server(&turn.environment))
+            let rewind = (!request.turn.text_only)
+                .then(|| claude::pending_rewind(&request))
                 .flatten();
-            let mut allowed = Vec::new();
-            if !turn.text_only && settings.access == AccessMode::ReadOnly {
-                command.args(["--tools", "Read,Glob,Grep,Bash"]);
-                allowed.push("Read,Glob,Grep,Bash(git status *),Bash(git diff *),Bash(git log *),Bash(git show *),Bash(pwd),Bash(ls *),Bash(rg *)");
-            }
-            let app_server = (!turn.text_only)
-                .then(|| {
-                    crate::mono::bridge::mcp_server(
-                        turn.mono.as_ref().map(|mono| mono.executable.as_path()),
-                        &turn.environment,
-                    )
-                })
-                .flatten();
-            let mut servers = serde_json::Map::new();
-            if let Some(server) = app_server {
-                servers.insert(crate::mono::bridge::MCP_SERVER.into(), server);
-                allowed.push(crate::mono::bridge::CLAUDE_ALLOWED_TOOLS);
-            }
-            let mut system = Vec::new();
-            if let Some(mono) = turn.mono.as_ref().filter(|_| !turn.text_only) {
-                system.push(crate::mono::instructions(&mono.mono, &mono.executable));
-            }
-            if let Some(server) = visual_server {
-                servers.insert(crate::visual_bridge::SERVER_NAME.into(), server);
-                allowed.push(crate::visual_bridge::CLAUDE_ALLOWED_TOOLS);
-                if let Some(instructions) =
-                    crate::visual_bridge::instructions(&turn.environment, true)
-                {
-                    system.push(instructions);
-                }
-            }
-            if !system.is_empty() {
-                command.args(["--append-system-prompt", &system.join("\n\n")]);
-            }
-            if !servers.is_empty() {
-                command.args(["--mcp-config", &json!({"mcpServers":servers}).to_string()]);
-            }
-            if !allowed.is_empty() {
-                command.args(["--allowedTools", &allowed.join(",")]);
-            }
-            if mode == "bypassPermissions" {
-                command.arg("--allow-dangerously-skip-permissions");
-            }
-            let mut config = json!({});
-            if turn.disable_claude_hooks || turn.text_only {
-                config["disableAllHooks"] = true.into();
-            }
-            if settings.fast {
-                config["fastMode"] = true.into();
-            }
-            if settings.thinking == Some(true) {
-                config["alwaysThinkingEnabled"] = true.into();
-            }
-            if let Some(effort) = settings.effort.as_deref().filter(|e| *e != "ultrathink") {
-                if effort == "ultracode" {
-                    config["ultracode"] = true.into();
-                }
-                command.args(["--effort", claude::effort(request.model.as_deref(), effort)]);
-            }
-            command.args(["--settings", &config.to_string()]);
-            if !turn.text_only {
-                command.arg("--setting-sources=user,project,local");
-            }
-            if let Some(id) = &request.provider_id {
-                command.args(["--resume", id]);
-            } else if let Some(id) = &claude_new_session {
-                command.args(["--session-id", id]);
-            }
-            if let Some(model) = &request.model {
-                command.args(["--model", &claude::model(model, settings)]);
-            }
+            claude::configure(
+                &mut command,
+                &request,
+                claude_new_session.as_deref(),
+                rewind.as_ref(),
+            );
         }
         kind if kind.is_pi() => pi::configure(&mut command, &request, operation),
         _ => acp::configure(&mut command, &request)?,
@@ -1075,7 +992,10 @@ fn run_operation_once(
     let mut pending = batch::Batch::new();
     // Hold a newly minted Claude `--session-id` until Claude initializes so a
     // startup crash never persists a dead id that wedges future `--resume`s.
-    protocol.claude.pending_session_id = claude_new_session;
+    protocol.claude.pending_session_id = claude_new_session.clone();
+    if protocol.request.kind == Kind::Claude && !protocol.request.turn.text_only {
+        protocol.claude_init_turn(claude_new_session.as_deref());
+    }
     let mut stop_confirmed = false;
     let result: Result<Option<Value>, AttemptError> = (|| {
         protocol.operation = operation;
@@ -1128,6 +1048,10 @@ fn run_operation_once(
         loop {
             if cancel.load(Ordering::Relaxed) && !interrupted {
                 interrupted = true;
+                if protocol.request.kind == Kind::Claude {
+                    // The interrupt stores entries the muted stream never shows.
+                    protocol.claude_clear_leaf();
+                }
                 if let lifecycle::Stop::Return = protocol.interrupt(&mut stdin)? {
                     return Err(STOPPED.to_owned().into());
                 }
@@ -1171,6 +1095,9 @@ fn run_operation_once(
                     // cancelled prompt to stdin.
                     if cancel.load(Ordering::Relaxed) && !interrupted {
                         interrupted = true;
+                        if protocol.request.kind == Kind::Claude {
+                            protocol.claude_clear_leaf();
+                        }
                         if let lifecycle::Stop::Return = protocol.interrupt(&mut stdin)? {
                             return Err(STOPPED.to_owned().into());
                         }
@@ -1318,6 +1245,9 @@ fn run_operation_once(
     // Cancellation can arrive while publishing an event batch. Its callback
     // then returns Stopped before the next receive-loop iteration can interrupt.
     if cancel.load(Ordering::Relaxed) && protocol.interrupt_id.is_none() {
+        if protocol.request.kind == Kind::Claude {
+            protocol.claude_clear_leaf();
+        }
         let _ = protocol.interrupt(&mut wire.stdin);
     }
     if cancel.load(Ordering::Relaxed) && protocol.done {

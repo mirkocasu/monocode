@@ -1,7 +1,8 @@
 //! UI invariants around the host-owned conversation and the next local draft.
 use super::{Conversation, SessionChanged};
-use crate::store::Database;
+use crate::store::{Database, locked};
 use gpui::{Entity, TestAppContext, prelude::*};
+use monocode_core::agent::Settings;
 use serde_json::json;
 use std::{
     path::{Path, PathBuf},
@@ -256,15 +257,31 @@ impl HostFixture {
                     }
                     "commands.dispatch" => {
                         let command = &request["params"];
-                        // A host's snapshot reaches the revision it receipted.
-                        server_snapshot.lock().unwrap()["revision"] = json!(2);
-                        json!({"commandId": command["commandId"], "sessionId": "host-session", "revision": 2})
+                        let mut snapshot = server_snapshot.lock().unwrap();
+                        match crate::runtime::remote::fake_host::rejects(command, &snapshot) {
+                            Some(error) => json!({"error": error}),
+                            None => {
+                                // As a host does, a sent message becomes a transcript block.
+                                if command["type"] == "send"
+                                    && command["draftBlockId"].is_null()
+                                    && let Some(blocks) =
+                                        snapshot["session"]["blocks"].as_array_mut()
+                                {
+                                    blocks.push(json!({"id": command["commandId"], "role": "user", "text": command["text"]}));
+                                }
+                                // A host's snapshot reaches the revision it receipted.
+                                snapshot["revision"] = json!(2);
+                                json!({"commandId": command["commandId"], "sessionId": "host-session", "revision": 2})
+                            }
+                        }
                     }
                     _ => json!({}),
                 };
                 let body =
                     if request["method"] == "sessions.sync" && refuses.load(Ordering::Relaxed) {
                         json!({"error": "The host is busy"})
+                    } else if result.get("error").is_some() {
+                        result
                     } else {
                         json!({"result": result})
                     }
@@ -328,7 +345,10 @@ impl HostFixture {
             let view = view.read(cx);
             assert!(
                 view.turn.loaded()
-                    && (!settled || (!view.turn.busy() && !view.remote_state.refreshing())),
+                    && (!settled
+                        || (!view.turn.busy()
+                            && !view.remote_state.refreshing()
+                            && !view.remote_state.launching())),
                 "remote conversation did not settle: {}",
                 view.turn.status()
             )
@@ -956,4 +976,283 @@ fn unload_history_during_non_initial_remote_poll_never_leaves_chat_blank(cx: &mu
             "Saved answer"
         );
     });
+}
+
+fn dispatched(host: &HostFixture) -> Vec<serde_json::Value> {
+    host.requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|request| request["method"] == "commands.dispatch")
+        .map(|request| request["params"].clone())
+        .collect()
+}
+
+#[gpui::test]
+fn an_app_launch_sends_its_prompt_as_the_new_remote_conversations_first_turn(
+    cx: &mut TestAppContext,
+) {
+    let host = HostFixture::new(false, false);
+    // As sessions.start leaves it: a blank host handle whose prompt is recorded
+    // on its binding, recoverable if the app exits before the host has it.
+    let (summary, settings) = {
+        let store = locked(&host.store).unwrap();
+        let mut summary = store.create("codex", &host.summary.cwd).unwrap();
+        let settings = Settings {
+            model: Some("gpt-test".into()),
+            ..Default::default()
+        };
+        store
+            .configure_agent(summary.id, "codex", &settings)
+            .unwrap();
+        store
+            .prepare_app_prompt(summary.id, "request", "Report the current branch", false)
+            .unwrap();
+        summary.has_messages = true;
+        (summary, settings)
+    };
+    assert!(summary.id < 0, "remote handles are negative");
+    let view = cx.update(|cx| {
+        cx.new(|cx| {
+            let mut view = Conversation::new(summary.clone(), host.store.clone(), cx);
+            view.remote_state.set_client_for_test(host.client.clone());
+            view.install_app_launch(settings, true, cx);
+            view
+        })
+    });
+    host.wait(&view, cx, true);
+    let commands = dispatched(&host);
+    let kinds: Vec<_> = commands
+        .iter()
+        .map(|c| c["type"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, ["create", "send"], "{commands:?}");
+    assert_eq!(commands[1]["text"], "Report the current branch");
+    // The local draft's ID is not a host block; naming it would be refused.
+    assert!(commands[1].get("draftBlockId").is_none(), "{commands:?}");
+    cx.update(|cx| {
+        let view = view.read(cx);
+        // A Mono's completion check waits for a settled child with messages.
+        assert!(!view.turn.busy());
+        assert!(view.summary.has_messages);
+        assert!(view.composer.input().read(cx).text().is_empty());
+    });
+    let store = locked(&host.store).unwrap();
+    assert!(store.follow_ups(summary.id).unwrap().draft.is_none());
+    assert_eq!(
+        store
+            .remote_session(summary.id)
+            .unwrap()
+            .unwrap()
+            .session_id
+            .as_deref(),
+        Some("host-session")
+    );
+}
+
+#[gpui::test]
+fn a_mono_send_waits_for_the_remote_conversation_to_load(cx: &mut TestAppContext) {
+    let host = HostFixture::new(false, false);
+    let view = cx.update(|cx| {
+        cx.new(|cx| {
+            let mut view = Conversation::new(host.summary.clone(), host.store.clone(), cx);
+            view.remote_state.set_client_for_test(host.client.clone());
+            view.mono_external_send("Check the logs".into(), false, cx)
+                .unwrap();
+            view
+        })
+    });
+    host.wait(&view, cx, true);
+    let commands = dispatched(&host);
+    assert!(
+        commands
+            .iter()
+            .any(|c| c["type"] == "send" && c["text"] == "Check the logs"),
+        "{commands:?}"
+    );
+    cx.update(|cx| assert!(!view.read(cx).mono_external_pending()));
+}
+
+/// The app quit after `sessions.start` answered `accepted: true` and before
+/// the prompt reached the host: the next load of the conversation sends it,
+/// once, and a later load does not send it again.
+#[gpui::test]
+fn a_remote_launch_left_unsent_by_a_restart_is_sent_on_load(cx: &mut TestAppContext) {
+    let host = HostFixture::new(false, false);
+    let summary = {
+        let store = locked(&host.store).unwrap();
+        let summary = store.create("codex", &host.summary.cwd).unwrap();
+        let settings = Settings {
+            model: Some("gpt-test".into()),
+            ..Default::default()
+        };
+        store
+            .configure_agent(summary.id, "codex", &settings)
+            .unwrap();
+        store
+            .prepare_app_prompt(summary.id, "request", "Report the current branch", false)
+            .unwrap();
+        summary
+    };
+    // No install_app_launch: the view that would have called it is gone.
+    let open = |cx: &mut TestAppContext| {
+        let view = cx.update(|cx| {
+            cx.new(|cx| {
+                let mut view = Conversation::new(summary.clone(), host.store.clone(), cx);
+                view.remote_state.set_client_for_test(host.client.clone());
+                view.load_remote(cx);
+                view
+            })
+        });
+        host.wait(&view, cx, true);
+        view
+    };
+    let view = open(cx);
+    let commands = dispatched(&host);
+    let kinds: Vec<_> = commands
+        .iter()
+        .map(|c| c["type"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, ["create", "send"], "{commands:?}");
+    assert_eq!(commands[1]["text"], "Report the current branch");
+    cx.update(|cx| {
+        let view = view.read(cx);
+        assert!(view.summary.has_messages, "{}", view.turn.status());
+        assert!(view.composer.input().read(cx).text().is_empty());
+    });
+    {
+        let store = locked(&host.store).unwrap();
+        assert!(store.follow_ups(summary.id).unwrap().draft.is_none());
+        assert!(!store.draft_sessions().unwrap().contains(&summary.id));
+    }
+    drop(view);
+    open(cx);
+    assert_eq!(dispatched(&host).len(), 2, "the launch was sent again");
+}
+
+/// A launch whose commands reached the outbox before the app quit is offered
+/// again with those same command IDs, which the host answers from its
+/// receipts; it is never journaled a second time with new ones.
+#[gpui::test]
+fn a_remote_launch_already_in_the_outbox_is_not_sent_twice(cx: &mut TestAppContext) {
+    let host = HostFixture::new(false, false);
+    let summary = {
+        let store = locked(&host.store).unwrap();
+        let summary = store.create("codex", &host.summary.cwd).unwrap();
+        store
+            .prepare_app_prompt(summary.id, "request", "Report the current branch", false)
+            .unwrap();
+        let mut remote = store.remote_session(summary.id).unwrap().unwrap();
+        remote.outbox = vec![
+            json!({"type":"create","commandId":"journaled-create","projectId":"project","harness":"codex","model":"codex:gpt-test","modelSettings":{},"runtimeMode":"supervised"}),
+            json!({"type":"send","commandId":"journaled-send","text":"Report the current branch","attachments":[]}),
+        ];
+        let launch = remote.launch.as_mut().unwrap();
+        launch.command = Some("journaled-send".into());
+        launch.offered = true;
+        store.save_remote_session(&remote).unwrap();
+        summary
+    };
+    let view = cx.update(|cx| {
+        cx.new(|cx| {
+            let mut view = Conversation::new(summary.clone(), host.store.clone(), cx);
+            view.remote_state.set_client_for_test(host.client.clone());
+            view.load_remote(cx);
+            view
+        })
+    });
+    host.wait(&view, cx, true);
+    let ids: Vec<_> = dispatched(&host)
+        .iter()
+        .map(|c| c["commandId"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(ids, ["journaled-create", "journaled-send"]);
+    let store = locked(&host.store).unwrap();
+    let remote = store.remote_session(summary.id).unwrap().unwrap();
+    assert!(remote.outbox.is_empty() && remote.launch.is_none());
+}
+
+/// A draft launch (`draft: true`) resumed after a restart is saved as a host
+/// draft, as it would have been, not sent.
+#[gpui::test]
+fn a_remote_draft_launch_left_unsent_is_saved_as_a_draft_on_load(cx: &mut TestAppContext) {
+    let host = HostFixture::new(false, false);
+    let summary = {
+        let store = locked(&host.store).unwrap();
+        let summary = store.create("codex", &host.summary.cwd).unwrap();
+        store
+            .configure_agent(
+                summary.id,
+                "codex",
+                &Settings {
+                    model: Some("gpt-test".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        store
+            .prepare_app_prompt(summary.id, "request", "Draft the release notes", true)
+            .unwrap();
+        summary
+    };
+    let view = cx.update(|cx| {
+        cx.new(|cx| {
+            let mut view = Conversation::new(summary.clone(), host.store.clone(), cx);
+            view.remote_state.set_client_for_test(host.client.clone());
+            view.load_remote(cx);
+            view
+        })
+    });
+    host.wait(&view, cx, true);
+    let commands = dispatched(&host);
+    let kinds: Vec<_> = commands
+        .iter()
+        .map(|c| c["type"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, ["create", "draft"], "{commands:?}");
+    assert_eq!(commands[1]["text"], "Draft the release notes");
+}
+
+/// Review finding 4: two views (or a view and the startup sweep) that load
+/// the same unsent launch at once send its first turn once, not once each.
+#[gpui::test]
+fn two_views_loading_one_unsent_launch_send_it_once(cx: &mut TestAppContext) {
+    let host = HostFixture::new(false, false);
+    let summary = {
+        let store = locked(&host.store).unwrap();
+        let summary = store.create("codex", &host.summary.cwd).unwrap();
+        let settings = Settings {
+            model: Some("gpt-test".into()),
+            ..Default::default()
+        };
+        store
+            .configure_agent(summary.id, "codex", &settings)
+            .unwrap();
+        store
+            .prepare_app_prompt(summary.id, "request", "Report the current branch", false)
+            .unwrap();
+        summary
+    };
+    let views: Vec<_> = (0..2)
+        .map(|_| {
+            cx.update(|cx| {
+                cx.new(|cx| {
+                    let mut view = Conversation::new(summary.clone(), host.store.clone(), cx);
+                    view.remote_state.set_client_for_test(host.client.clone());
+                    view.load_remote(cx);
+                    view
+                })
+            })
+        })
+        .collect();
+    for view in &views {
+        host.wait(view, cx, true);
+    }
+    cx.run_until_parked();
+    let sends: Vec<_> = dispatched(&host)
+        .into_iter()
+        .filter(|c| c["type"] == "send")
+        .collect();
+    assert_eq!(sends.len(), 1, "{sends:?}");
+    assert_eq!(sends[0]["text"], "Report the current branch");
 }

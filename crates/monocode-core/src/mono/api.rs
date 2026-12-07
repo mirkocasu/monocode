@@ -27,6 +27,10 @@ impl Ty {
             Ty::Text => value.is_string(),
             Ty::Flag => value.is_boolean(),
             Ty::Count => value.as_u64().is_some(),
+            // Remote sessions have negative desktop handles.
+            Ty::Id if matches!(key, "sessionId" | "besideSessionId") => {
+                value.is_string() || value.as_i64().is_some()
+            }
             Ty::Id | Ty::Turn => value.is_string() || value.as_u64().is_some(),
             Ty::Strings => value
                 .as_object()
@@ -799,5 +803,24 @@ mod tests {
         assert!(read_only("notes.read"));
         assert!(!read_only("notes.write"));
         assert!(!read_only("unknown.action"));
+    }
+
+    #[test]
+    fn session_ids_include_negative_remote_handles() {
+        for input in [
+            json!({"sessionId":-3720842865355117_i64}),
+            json!({"sessionId":"-3720842865355117"}),
+            json!({"sessionId":42}),
+        ] {
+            assert!(validate("sessions.read", &input).is_ok(), "{input}");
+        }
+        assert!(validate(
+            "sessions.start",
+            &json!({"prompt":"x","placement":"right","besideSessionId":-7})
+        )
+        .is_ok());
+        assert!(validate("sessions.read", &json!({"sessionId":1.5})).is_err());
+        assert!(validate("sessions.read", &json!({"sessionId":true})).is_err());
+        assert!(validate("notes.read", &json!({"id":-1})).is_err());
     }
 }
