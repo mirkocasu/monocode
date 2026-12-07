@@ -27,6 +27,7 @@ pub enum AppMethod {
     ModelsList,
     AccountsUsage,
     SessionConfigure,
+    SessionHandoff,
     ProjectChanges,
     ProjectWorktrees,
     ProjectFiles,
@@ -56,12 +57,13 @@ pub enum AppMethod {
 }
 
 impl AppMethod {
-    pub const ALL: [Self; 31] = [
+    pub const ALL: [Self; 32] = [
         Self::ConversationRead,
         Self::ConversationOlder,
         Self::ModelsList,
         Self::AccountsUsage,
         Self::SessionConfigure,
+        Self::SessionHandoff,
         Self::ProjectChanges,
         Self::ProjectWorktrees,
         Self::ProjectFiles,
@@ -97,6 +99,7 @@ impl AppMethod {
             Self::ModelsList => "models.list",
             Self::AccountsUsage => "accounts.usage",
             Self::SessionConfigure => "session.configure",
+            Self::SessionHandoff => "session.handoff",
             Self::ProjectChanges => "project.changes",
             Self::ProjectWorktrees => "project.worktrees",
             Self::ProjectFiles => "project.files",
