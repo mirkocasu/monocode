@@ -1006,3 +1006,315 @@ impl Conversation {
 fn worker_thinking_key(key: &str) -> bool {
     control::is_effort_control(key)
 }
+
+const PROMPT_HISTORY_KEY: &str = "composer_prompt_history_v1";
+
+/// Sent prompts shared across conversations (capped at 100 entries) and
+/// persisted in the store's settings table.
+#[derive(Default)]
+pub(super) struct PromptHistory {
+    pub(super) entries: Vec<String>,
+    hydrated: bool,
+}
+impl gpui::Global for PromptHistory {}
+
+impl Conversation {
+    /// Hydrates shared prompt history from the store once per app session
+    /// without taking a store lock on the UI thread.
+    pub(super) fn hydrate_prompt_history(&self, cx: &mut Context<Self>) {
+        if cx
+            .try_global::<PromptHistory>()
+            .is_some_and(|history| history.hydrated)
+        {
+            return;
+        }
+        let store = self.store.clone();
+        let work = cx.background_executor().spawn(async move {
+            store
+                .read(|db| db.setting(PROMPT_HISTORY_KEY))
+                .ok()
+                .flatten()
+        });
+        cx.spawn(async move |_, cx| {
+            let raw = work.await;
+            let _ = cx.update(|cx| {
+                let history = cx.default_global::<PromptHistory>();
+                if history.hydrated {
+                    return;
+                }
+                history.hydrated = true;
+                if let Some(raw) = raw {
+                    let mut merged = monocode_core::composer::parse_prompt_history(&raw);
+                    for entry in &history.entries {
+                        merged = monocode_core::composer::push_prompt_history(
+                            &merged,
+                            entry,
+                            monocode_core::composer::PROMPT_HISTORY_LIMIT,
+                        );
+                    }
+                    history.entries = merged;
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Records a successfully submitted prompt in shared history and resets
+    /// this conversation's walk cursor.
+    pub(super) fn record_prompt_history(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.prompt_history_cursor = Default::default();
+        let history = cx.default_global::<PromptHistory>();
+        let next = monocode_core::composer::push_prompt_history(
+            &history.entries,
+            text,
+            monocode_core::composer::PROMPT_HISTORY_LIMIT,
+        );
+        if next == history.entries {
+            return;
+        }
+        history.entries = next.clone();
+        if let Ok(json) = serde_json::to_string(&next) {
+            self.store
+                .write(cx, move |db| db.save_setting(PROMPT_HISTORY_KEY, &json))
+                .detach();
+        }
+    }
+
+    pub(super) fn has_open_composer_picker(&self, cx: &gpui::App) -> bool {
+        self.composer.completion().read(cx).is_open()
+            || self.composer.menu_open()
+            || self.orchestration_menu.is_some()
+            || self.git.picker().is_some()
+            || self.mono.models_open()
+    }
+
+    /// Walks shared prompt history on unmodified Up (first line) / Down (last
+    /// line) when no composer picker, IME composition, selection, or last-turn
+    /// edit is active. Returns `true` when the keystroke was handled.
+    pub(super) fn step_prompt_history(
+        &mut self,
+        direction: monocode_core::composer::HistoryDirection,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        use monocode_core::composer::HistoryDirection;
+        if self.editing_last_turn.pending() || self.has_open_composer_picker(cx) {
+            return false;
+        }
+        let (current, eligible) = {
+            let input = self.composer.input().read(cx);
+            if input.is_composing() || !input.selection_range().is_empty() {
+                return false;
+            }
+            let at_edge = match direction {
+                HistoryDirection::Up => input.on_first_line(),
+                HistoryDirection::Down => input.on_last_line(),
+            };
+            (input.text().to_string(), at_edge)
+        };
+        if !eligible {
+            return false;
+        }
+        if direction == HistoryDirection::Down && self.prompt_history_cursor.index.is_none() {
+            return false;
+        }
+        let entries = cx
+            .try_global::<PromptHistory>()
+            .map(|history| history.entries.clone())
+            .unwrap_or_default();
+        if entries.is_empty() {
+            return false;
+        }
+        let step = monocode_core::composer::step_prompt_history(
+            &entries,
+            &self.prompt_history_cursor,
+            direction,
+            &current,
+        );
+        self.prompt_history_cursor = step.cursor;
+        if step.text != current {
+            self.composer
+                .input()
+                .update(cx, |input, cx| input.set_text(step.text, cx));
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod prompt_history_tests {
+    use super::*;
+    use crate::store::Database;
+    use gpui::{TestAppContext, WindowHandle};
+    use monocode_core::store::Store;
+    use std::path::Path;
+
+    fn conversation(cx: &mut TestAppContext) -> WindowHandle<Conversation> {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let mut summary = store.create("codex", "/tmp").unwrap();
+        summary.provider = "fixture".into();
+        let window = cx.update(|cx| {
+            input::bind(cx);
+            crate::composer_completion::bind(cx);
+            crate::popover::bind(cx);
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|cx| {
+                    let mut view = Conversation::new(summary, Database::new(store), cx);
+                    view.turn.set_loaded(true);
+                    view
+                })
+            })
+            .unwrap()
+        });
+        window
+            .update(cx, |view, window, cx| {
+                window.focus(&view.composer.input().focus_handle(cx), cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+    }
+
+    #[gpui::test]
+    fn composer_prompt_history_walks_sent_prompts_stashes_draft_and_shares_across_sessions(
+        cx: &mut TestAppContext,
+    ) {
+        let window = conversation(cx);
+        window
+            .update(cx, |view, _, cx| {
+                view.composer
+                    .input()
+                    .update(cx, |input, cx| input.set_text("first prompt".into(), cx));
+                view.send(cx);
+                view.composer
+                    .input()
+                    .update(cx, |input, cx| input.set_text("second prompt".into(), cx));
+                view.send(cx);
+                assert_eq!(view.composer.input().read(cx).text(), "");
+                view.composer
+                    .input()
+                    .update(cx, |input, cx| input.set_text("half typed".into(), cx));
+                view.composer
+                    .input()
+                    .update(cx, |input, cx| input.set_cursor_for_test(0, cx));
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.simulate_keystrokes(window.into(), "up");
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, cx| {
+                assert_eq!(view.composer.input().read(cx).text(), "second prompt");
+            })
+            .unwrap();
+        cx.simulate_keystrokes(window.into(), "up");
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, cx| {
+                assert_eq!(view.composer.input().read(cx).text(), "first prompt");
+            })
+            .unwrap();
+        cx.simulate_keystrokes(window.into(), "down");
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, cx| {
+                assert_eq!(view.composer.input().read(cx).text(), "second prompt");
+            })
+            .unwrap();
+        cx.simulate_keystrokes(window.into(), "down");
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, cx| {
+                assert_eq!(view.composer.input().read(cx).text(), "half typed");
+            })
+            .unwrap();
+
+        // A second session in the same app shares the recorded history.
+        let second = conversation(cx);
+        cx.simulate_keystrokes(second.into(), "up");
+        cx.run_until_parked();
+        second
+            .update(cx, |view, _, cx| {
+                assert_eq!(view.composer.input().read(cx).text(), "second prompt");
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn composer_prompt_history_respects_multiline_cursor_and_completion_picker(
+        cx: &mut TestAppContext,
+    ) {
+        let window = conversation(cx);
+        window
+            .update(cx, |view, _, cx| {
+                view.record_prompt_history("older prompt", cx);
+                view.composer.input().update(cx, |input, cx| {
+                    input.set_text("line one\nline two".into(), cx);
+                    input.set_cursor_for_test("line one\n".len(), cx);
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+        // Caret on line 2: Up must NOT recall history.
+        cx.simulate_keystrokes(window.into(), "up");
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, cx| {
+                assert_eq!(view.composer.input().read(cx).text(), "line one\nline two");
+                // Caret on line 1: Up recalls history.
+                view.composer
+                    .input()
+                    .update(cx, |input, cx| input.set_cursor_for_test(2, cx));
+            })
+            .unwrap();
+        cx.simulate_keystrokes(window.into(), "up");
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, cx| {
+                assert_eq!(view.composer.input().read(cx).text(), "older prompt");
+                // Open slash completion menu: Up/Down must yield to the picker.
+                view.composer
+                    .input()
+                    .update(cx, |input, cx| input.set_text("/".into(), cx));
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, cx| {
+                assert!(view.composer.completion().read(cx).is_open());
+            })
+            .unwrap();
+        cx.simulate_keystrokes(window.into(), "up");
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, cx| {
+                assert_eq!(view.composer.input().read(cx).text(), "/");
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn composer_prompt_history_skips_rejected_sends(cx: &mut TestAppContext) {
+        let window = conversation(cx);
+        window
+            .update(cx, |view, _, cx| {
+                view.settings.worktree_removed = true;
+                view.composer
+                    .input()
+                    .update(cx, |input, cx| input.set_text("blocked send".into(), cx));
+                view.send(cx);
+                assert_eq!(view.composer.input().read(cx).text(), "blocked send");
+                view.composer
+                    .input()
+                    .update(cx, |input, cx| input.set_text(String::new(), cx));
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.simulate_keystrokes(window.into(), "up");
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, cx| {
+                assert_eq!(view.composer.input().read(cx).text(), "");
+            })
+            .unwrap();
+    }
+}

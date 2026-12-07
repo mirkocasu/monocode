@@ -360,6 +360,10 @@ impl Inbox {
         }
         self.list.state.seen.seed(&snapshot.items);
         self.set_snapshot(snapshot, cx);
+        cx.set_global(crate::inbox::Catalog {
+            items: self.list.snapshot.items.clone().into(),
+            at: Instant::now(),
+        });
         if self
             .list
             .pinned

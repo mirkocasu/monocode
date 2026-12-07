@@ -85,6 +85,8 @@ actions!(
     ]
 );
 pub struct Submitted;
+/// Enter on a composer draft that opens with `!`.
+pub struct ShellSubmitted;
 /// Cmd/Ctrl+Enter in a composer that sends either way, asking for the
 /// opposite of its usual follow-up behavior.
 pub struct AlternateSubmitted;
@@ -274,6 +276,8 @@ pub struct Input {
     marked: Option<Range<usize>>,
     composer_tokens: Vec<Range<usize>>,
     inline_commands: bool,
+    /// `!command` drafts submit as `ShellSubmitted`; only a thread's composer runs them.
+    shell_commands: bool,
     selected_command: Option<Command>,
     lines: Vec<WrappedLine>,
     bounds: Option<Bounds<Pixels>>,
@@ -287,6 +291,7 @@ pub struct Input {
     autoscroll: Option<gpui::Task<()>>,
 }
 impl EventEmitter<Submitted> for Input {}
+impl EventEmitter<ShellSubmitted> for Input {}
 impl EventEmitter<AlternateSubmitted> for Input {}
 impl EventEmitter<Changed> for Input {}
 impl EventEmitter<Rejected> for Input {}
@@ -333,6 +338,7 @@ impl Input {
             marked: None,
             composer_tokens: Vec::new(),
             inline_commands: false,
+            shell_commands: false,
             selected_command: None,
             lines: Vec::new(),
             bounds: None,
@@ -567,6 +573,36 @@ impl Input {
         let origin =
             bounds.origin + self.position(self.cursor()) - point(self.scroll_x, self.scroll_y);
         Some(Bounds::new(origin, size(px(1.), self.row_height())))
+    }
+    pub(crate) fn on_first_line(&self) -> bool {
+        let at = self.cursor();
+        if !monocode_core::composer::is_prompt_history_up_position(&self.content, at) {
+            return false;
+        }
+        if self.content.is_empty() || self.lines.is_empty() {
+            return true;
+        }
+        self.position(at).y < self.row_height()
+    }
+    pub(crate) fn on_last_line(&self) -> bool {
+        let at = self.cursor();
+        if !monocode_core::composer::is_prompt_history_down_position(&self.content, at) {
+            return false;
+        }
+        if self.content.is_empty() || self.lines.is_empty() {
+            return true;
+        }
+        let total_height = self.lines.iter().fold(px(0.), |height, line| {
+            height + line.size(self.row_height()).height
+        });
+        self.position(at).y + self.row_height() >= total_height
+    }
+    #[cfg(test)]
+    pub(crate) fn set_cursor_for_test(&mut self, at: usize, cx: &mut Context<Self>) {
+        let at = self.clip_offset(at);
+        self.selection = at..at;
+        self.reversed = false;
+        cx.notify();
     }
     pub(crate) fn completion_token(&self) -> Option<monocode_core::composer::Token> {
         if self.is_composing() || !self.selection.is_empty() {
@@ -1016,13 +1052,13 @@ impl Input {
                 self.replace_text_in_range(None, "\n", w, cx);
             }
         } else if self.marked.is_none() {
-            cx.emit(Submitted);
+            self.emit_submitted(cx);
         }
     }
     fn submit_secondary(&mut self, _: &SubmitSecondary, _: &mut Window, cx: &mut Context<Self>) {
         if self.secondary_submit {
             if self.marked.is_none() {
-                cx.emit(Submitted);
+                self.emit_submitted(cx);
             }
         } else if self.alternate_submit {
             if self.marked.is_none() {
@@ -1237,6 +1273,7 @@ impl EntityInputHandler for Input {
         let enabled = !self.secret
             && !self.single_line
             && self.inline_commands
+            && !self.shell_mode()
             && self.code.is_none()
             && crate::settings::Preferences::autocorrect_in(cx);
         gpui::TextInputConfiguration {
@@ -1299,6 +1336,7 @@ impl EntityInputHandler for Input {
             && !self.single_line
             && self.code.is_none()
             && self.marked.is_none()
+            && !self.shell_mode()
             && r.start == r.end
             && text.len() == 1
             && text.chars().all(char::is_whitespace)
@@ -1657,6 +1695,10 @@ impl Element for InputElement {
         if let Some(command) = command {
             boundaries.extend([command.icon_range().end, command.name_range().end]);
         }
+        let shell = !placeholder && i.shell_mode();
+        if shell {
+            boundaries.push(1);
+        }
         boundaries.sort_unstable();
         boundaries.dedup();
         let runs: Vec<_> = boundaries
@@ -1666,6 +1708,8 @@ impl Element for InputElement {
                 let at = pair[0];
                 let color = if command.is_some_and(|c| c.icon_range().contains(&at)) {
                     crate::theme::content(0.)
+                } else if shell && at == 0 {
+                    Input::shell_color()
                 } else if let Some(command) = command.filter(|c| c.name_range().contains(&at)) {
                     command.mode.color()
                 } else if let Some((_, mention)) =

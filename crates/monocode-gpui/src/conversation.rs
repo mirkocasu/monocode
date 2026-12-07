@@ -25,6 +25,7 @@ mod response_menu;
 pub(crate) use response_menu::{Request as ResponseRequest, Transfer};
 #[path = "runtime/apply.rs"]
 mod apply;
+mod shell;
 #[cfg(test)]
 mod submission_tests;
 mod title;
@@ -125,6 +126,9 @@ pub(crate) struct Conversation {
     _review_events: Subscription,
     _review_observation: Subscription,
     composer: composer::State,
+    _shell_submission: Subscription,
+    shell: shell::State,
+    prompt_history_cursor: monocode_core::composer::PromptHistoryCursor,
     follow_ups: follow_up::FollowUps,
     background: background_tasks::BackgroundTasks,
     changes: changes_shelf::ChangesShelf,
@@ -186,6 +190,7 @@ fn save_note(
 impl Drop for Conversation {
     fn drop(&mut self) {
         self.turn.cancel_worktree_name();
+        self.cancel_shell();
         if !is_remote_path(&self.summary.cwd) {
             self.turn.cancel_active();
         }
@@ -588,15 +593,18 @@ impl Conversation {
             }
         });
         let mut seen = None;
+        let mut was_shell = false;
         let draft_observation = cx.observe(&input, move |this, input, cx| {
             let draft = (
                 input.read(cx).text_revision(),
                 input.read(cx).is_composing(),
+                input.read(cx).shell_mode(),
             );
             if seen == Some(draft) {
                 return;
             }
             seen = Some(draft);
+            let shell_mode = draft.2;
             let content = input.read(cx).text().clone();
             let folder = Builtin::AddToFolder.consume(&content);
             if folder.is_none() {
@@ -613,7 +621,9 @@ impl Conversation {
                 this.request_folder(cx);
             }
             let has_value = input.read(cx).has_message_text();
-            if this.composer.set_draft_has_value(has_value) {
+            let shell_changed = was_shell != shell_mode;
+            was_shell = shell_mode;
+            if this.composer.set_draft_has_value(has_value) || shell_changed {
                 cx.notify();
             }
             this.open_typed_btw(cx);
@@ -624,6 +634,9 @@ impl Conversation {
             .subscribe(&input, |this, _, _: &input::AlternateSubmitted, cx| {
                 this.send_follow_up(true, cx)
             });
+        let shell_submission = cx.subscribe(&input, |this, _, _: &input::ShellSubmitted, cx| {
+            this.submit_shell(cx)
+        });
         let review =
             cx.new(|_| crate::session_review::SessionReview::new(summary.id, summary.cwd.clone()));
         let review_events = cx.subscribe(&review, |this, review, event, cx| match event {
@@ -702,7 +715,7 @@ impl Conversation {
         );
         #[cfg(feature = "dev")]
         perf_prompt(cx);
-        Self {
+        let this = Self {
             editing_last_turn: Default::default(),
             btw: Default::default(),
             store,
@@ -712,6 +725,9 @@ impl Conversation {
             _review_events: review_events,
             _review_observation: review_observation,
             composer,
+            _shell_submission: shell_submission,
+            shell: Default::default(),
+            prompt_history_cursor: Default::default(),
             follow_ups: Default::default(),
             background: Default::default(),
             changes: Default::default(),
@@ -740,7 +756,9 @@ impl Conversation {
             summary,
             remote_state: remote::State::default(),
             remote_plans: remote_plans::State::default(),
-        }
+        };
+        this.hydrate_prompt_history(cx);
+        this
     }
     #[cfg(test)]
     pub(crate) fn empty_canvas_active(&self) -> bool {
@@ -940,6 +958,7 @@ impl Conversation {
                 .unwrap_or_default();
             let attachments = self.composer.take_attachment_paths();
             if !text.trim().is_empty() || !attachments.is_empty() {
+                self.record_prompt_history(&text, cx);
                 cx.emit(mono::Submitted { text, attachments });
                 cx.notify();
             }
@@ -982,15 +1001,22 @@ impl Conversation {
             .input()
             .update(cx, |i, cx| i.take(cx))
             .unwrap_or_default();
+        let typed = raw.clone();
         let raw = Builtin::AddToFolder
             .consume(&raw)
             .map(str::to_owned)
             .unwrap_or(raw);
+        // `\!` sends a message that starts with a literal `!`.
+        let raw = match raw.strip_prefix("\\!") {
+            Some(rest) => format!("!{rest}"),
+            None => raw,
+        };
         self.composer.set_folder_selected(false);
         let prompt = self.consume_mode_command(raw, cx);
         if prompt.trim().is_empty() && self.composer.attachments().is_empty() {
             return;
         }
+        self.record_prompt_history(&typed, cx);
         self.composer
             .completion()
             .update(cx, |completion, cx| completion.dismiss(cx));
@@ -1025,6 +1051,7 @@ impl Conversation {
     fn sends_as_follow_up(&self) -> bool {
         self.turn.stopping()
             || self.turn.busy()
+            || self.shell_busy()
             || self.settings.pending_provider_switch.is_some()
             || self.follow_ups.has_active_queue()
     }
@@ -1164,6 +1191,15 @@ impl Conversation {
         self.settings.usage_limit = None;
         self.sync_usage_watch(cx);
         self.attach_account(cx);
+        if let Some(item) = self
+            .composer
+            .completion()
+            .read(cx)
+            .picked_item(&prompt)
+            .map(|item| item.work_item())
+        {
+            self.link_first_work_item(item, cx);
+        }
         let composer: &[std::path::PathBuf] = if own_attachments {
             &[]
         } else {
@@ -2769,13 +2805,15 @@ impl Conversation {
             })
             .collect()
     }
-    /// `Session: Stop` on Escape: cancels a running turn.
+    /// `Session: Stop` on Escape: cancels a running turn or `!command`.
     pub(crate) fn stop_if_busy(&mut self, cx: &mut Context<Self>) {
         if self.cancel_edit_last_turn(cx) {
             return;
         }
         if self.turn.busy() {
             self.stop(cx);
+        } else if self.shell_running() {
+            self.cancel_shell();
         }
     }
     fn stop(&mut self, cx: &mut Context<Self>) {
@@ -2817,13 +2855,26 @@ impl Conversation {
     fn composer(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let radius = COMPOSER_RADIUS;
         let command = self.mode();
-        self.composer
-            .input()
-            .update(cx, |input, cx| input.selected_command(command, cx));
+        let shell_available = self.shell_available();
+        self.composer.input().update(cx, |input, cx| {
+            input.selected_command(command, cx);
+            input.set_shell_commands(shell_available, cx);
+        });
         let runner = self.composer_runner(cx);
-        let pills = self.model_and_access_pills("composer-model", "composer-access", cx);
         let input = self.composer.input().read(cx);
         let has_value = input.has_message_text() || !self.composer.attachments().is_empty();
+        let shell_mode = input.shell_mode();
+        let (border, fading) = self.shell_border(
+            composer_border(self.composer.input().focus_handle(cx).is_focused(window)),
+            shell_mode,
+            cx,
+        );
+        if fading {
+            window.request_animation_frame();
+        }
+        let shell_progress = self.shell_progress();
+        let pills = (!shell_mode)
+            .then(|| self.model_and_access_pills("composer-model", "composer-access", cx));
         self.composer.completion().update(cx, |completion, cx| {
             completion.set_cwd(self.execution_cwd(), cx)
         });
@@ -2870,6 +2921,7 @@ impl Conversation {
             .children(if self.is_remote() { None } else { self.usage_notice(false, cx) })
             .child(self.changes_shelf(window, cx))
             .child(self.background_shelf(window, cx))
+            .children(self.shell_queue(cx))
             .child(self.message_queue(window, cx))
             .children(if self.is_remote() { None } else { self.auth_notice(cx) })
             .when(self.settings.worktree_removed, |d| {
@@ -2967,12 +3019,26 @@ impl Conversation {
                             cx.stop_propagation();
                         }
                     }))
+                    .capture_action(cx.listener(|this, _: &input::Up, _, cx| {
+                        if this.step_prompt_history(
+                            monocode_core::composer::HistoryDirection::Up,
+                            cx,
+                        ) {
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .capture_action(cx.listener(|this, _: &input::Down, _, cx| {
+                        if this.step_prompt_history(
+                            monocode_core::composer::HistoryDirection::Down,
+                            cx,
+                        ) {
+                            cx.stop_propagation();
+                        }
+                    }))
                     .relative()
                     .rounded(px(radius))
                     .border_1()
-                    .border_color(composer_border(
-                        self.composer.input().focus_handle(cx).is_focused(window),
-                    ))
+                    .border_color(border)
                     .shadow(composer_shadow())
                     .when(self.composer.file_drag(), |d| {
                         d.border_color(accent_color().opacity(0.6))
@@ -3027,7 +3093,12 @@ impl Conversation {
                                     ),
                             )
                             .children(self.operator_pill())
-                            .child(pills)
+                            .child(match pills {
+                                Some(pills) => pills
+                                    .when(shell_progress > 0., |d| d.opacity(1. - shell_progress))
+                                    .into_any_element(),
+                                None => self.shell_chip(shell_progress).into_any_element(),
+                            })
                             .child(self.action(has_value, window, cx)),
                     )
                     .children(self.attachment_drop_overlay(12.)),
@@ -3201,8 +3272,8 @@ impl Conversation {
     }
 
     // A solid submit, dimmed while empty; Stop while busy.
-    fn action(&self, has_value: bool, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let busy = self.responding() && !has_value;
+    fn action(&self, has_value: bool, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let busy = (self.responding() || self.shell_running()) && !has_value;
         let draft = self.draft_active(cx);
         let modifiers = window.modifiers();
         let alternate = if cfg!(target_os = "macos") {
@@ -3217,6 +3288,43 @@ impl Conversation {
             && (!self.turn.preparing_worktree() || self.turn.busy() || self.turn.stopping())
             && (busy || (has_value && self.turn.loaded()))
             && (busy || !draft || (!self.turn.busy() && !self.follow_ups.has_draft()));
+        let shell = !busy && self.composer.input().read(cx).shell_mode();
+        if shell {
+            let can_run = enabled && self.composer.input().read(cx).shell_command().is_some();
+            let ink = input::Input::shell_color();
+            return div()
+                .id("send-or-stop")
+                .role(Role::Button)
+                .aria_label("Run command")
+                .flex_shrink_0()
+                .h(px(26.))
+                .px(px(10.))
+                .rounded(px(7.))
+                .border_1()
+                .border_color(ink.opacity(if can_run { 0.45 } else { 0.18 }))
+                .bg(ink.opacity(if can_run { 0.2 } else { 0.08 }))
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .text_size(px(12.))
+                .text_color(ink.opacity(if can_run { 1. } else { 0.45 }))
+                .when(can_run, |d| {
+                    d.cursor_pointer().hover(move |s| s.bg(ink.opacity(0.28)))
+                })
+                .child(icon("terminal", 14.).text_color(ink.opacity(if can_run {
+                    1.
+                } else {
+                    0.45
+                })))
+                .child("Run command")
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if can_run {
+                        this.submit_shell(cx);
+                    }
+                }))
+                .into_any_element();
+        }
         // Something to send grows the button into a pill naming the action;
         // empty or stopping, it rests as a square.
         use crate::send_morph::Action;
@@ -3260,8 +3368,12 @@ impl Conversation {
                 if !enabled {
                     return;
                 }
-                if busy {
+                if busy && this.shell_running() && !this.turn.busy() {
+                    this.cancel_shell();
+                } else if busy {
                     this.stop(cx);
+                } else if this.composer.input().read(cx).shell_mode() {
+                    this.submit_shell(cx);
                 } else {
                     let modifiers = event.modifiers();
                     let alternate = if cfg!(target_os = "macos") {
@@ -3272,6 +3384,7 @@ impl Conversation {
                     this.send_follow_up(alternate, cx);
                 }
             }))
+            .into_any_element()
     }
     /// The empty session's canvases hold a game engine and ink grids, so they
     /// go once the session or its preference no longer shows them. A game in

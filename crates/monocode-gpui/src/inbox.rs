@@ -12,6 +12,11 @@ mod ui;
 pub(crate) use avatar::image as avatar_image;
 pub(crate) use ui::provider_icon;
 
+/// A provider's 14px mark for compact menus such as the composer's `#` picker.
+pub(crate) fn provider_mark(provider: monocode_core::inbox::Provider) -> gpui::Svg {
+    ui::provider_mark(provider)
+}
+
 use crate::inbox_service::InboxService;
 use crate::ui::{AnchorSlot, Feedback};
 use crate::{
@@ -96,6 +101,13 @@ const SAVE_DELAY: Duration = Duration::from_millis(400);
 pub(crate) fn used_before(store: &Database) -> bool {
     locked(store).is_ok_and(|db| ViewState::load(&db).seen.seeded)
 }
+
+/// The latest Inbox rows, for the composer's `#` picker.
+pub(crate) struct Catalog {
+    pub items: std::sync::Arc<Vec<Item>>,
+    pub at: Instant,
+}
+impl gpui::Global for Catalog {}
 
 pub(crate) enum Event {
     Close,

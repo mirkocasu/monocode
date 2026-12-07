@@ -58,6 +58,8 @@ pub enum Trigger {
     Mention,
     /// `$` only finds skills; picking one still inserts its `/name`.
     SkillSearch,
+    /// `#` finds Inbox work items: issues and pull requests.
+    WorkItem,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Token {
@@ -82,18 +84,20 @@ pub fn token_at(text: &str, cursor: usize) -> Option<Token> {
         '/' => Trigger::Skill,
         '@' => Trigger::Mention,
         '$' => Trigger::SkillSearch,
+        '#' => Trigger::WorkItem,
         _ => return None,
     };
     let query = &fragment[1..];
-    // Prices and shell variables ($5, $HOME/x) are ordinary text.
+    // Prices and shell variables ($5, $HOME/x) and markdown headings (##) stay text.
     if query.contains(['@', '\n', '\r'])
         || (trigger != Trigger::Mention && query.contains(['/', '.', '\\']))
         || (trigger == Trigger::SkillSearch
             && (query.contains('$') || query.starts_with(|c: char| !c.is_ascii_alphabetic())))
+        || (trigger == Trigger::WorkItem && query.contains('#'))
     {
         return None;
     }
-    if !live_text(text)[start..].starts_with(['/', '@', '$']) {
+    if !live_text(text)[start..].starts_with(['/', '@', '$', '#']) {
         return None;
     }
     let end = text[cursor..]
@@ -447,8 +451,10 @@ pub fn highlight_ranges_with(
 ) -> Vec<Range<usize>> {
     static TOKENS: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let pattern = TOKENS.get_or_init(|| {
-        regex::Regex::new(r#"(?m)(?:^|\s)(/[a-z0-9][a-z0-9:-]*|@"(?:\\.|[^"\r\n])*"|@[^\s]+)"#)
-            .expect("composer token pattern")
+        regex::Regex::new(
+            r#"(?m)(?:^|\s)(/[a-z0-9][a-z0-9:-]*|@"(?:\\.|[^"\r\n])*"|@[^\s]+|#[^\s]+)"#,
+        )
+        .expect("composer token pattern")
     });
     pattern
         .captures_iter(&live_text(text))
@@ -489,6 +495,144 @@ fn mentions_in_line(text: &str) -> Vec<String> {
     result
 }
 
+/// Maximum number of sent prompts retained in shared composer prompt history.
+pub const PROMPT_HISTORY_LIMIT: usize = 100;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HistoryDirection {
+    Up,
+    Down,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PromptHistoryCursor {
+    /// Index into the stored prompt list, or `None` when showing the live draft.
+    pub index: Option<usize>,
+    pub stash: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PromptHistoryStep {
+    pub cursor: PromptHistoryCursor,
+    pub text: String,
+}
+
+/// Normalizes CRLF/CR line endings, drops blank prompts and consecutive
+/// duplicates, and retains the newest `limit` entries.
+pub fn push_prompt_history(entries: &[String], text: &str, limit: usize) -> Vec<String> {
+    let value = text.replace("\r\n", "\n").replace('\r', "\n");
+    if value.trim().is_empty() || limit == 0 {
+        return entries.to_vec();
+    }
+    if entries.last().is_some_and(|last| last == &value) {
+        return entries.to_vec();
+    }
+    let mut next = entries.to_vec();
+    next.push(value);
+    if next.len() > limit {
+        let excess = next.len() - limit;
+        next.drain(..excess);
+    }
+    next
+}
+
+/// Parses a persisted JSON array of prompt history strings, discarding any
+/// non-string or blank elements and enforcing the history limit.
+pub fn parse_prompt_history(raw: &str) -> Vec<String> {
+    let Ok(serde_json::Value::Array(items)) = serde_json::from_str(raw) else {
+        return Vec::new();
+    };
+    let mut entries = Vec::new();
+    for item in items {
+        if let Some(text) = item.as_str() {
+            entries = push_prompt_history(&entries, text, PROMPT_HISTORY_LIMIT);
+        }
+    }
+    entries
+}
+
+/// Whether `cursor` is on the first logical line of `text`.
+pub fn is_prompt_history_up_position(text: &str, cursor: usize) -> bool {
+    let mut at = cursor.min(text.len());
+    while at > 0 && !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    !text[..at].contains('\n')
+}
+
+/// Whether `cursor` is on the last logical line of `text`.
+pub fn is_prompt_history_down_position(text: &str, cursor: usize) -> bool {
+    let mut at = cursor.min(text.len());
+    while at < text.len() && !text.is_char_boundary(at) {
+        at += 1;
+    }
+    !text[at..].contains('\n')
+}
+
+/// Steps through `entries` in `direction`, stashing the live draft on the
+/// first Up step and restoring it when walking Down past the newest entry.
+pub fn step_prompt_history(
+    entries: &[String],
+    cursor: &PromptHistoryCursor,
+    direction: HistoryDirection,
+    current_text: &str,
+) -> PromptHistoryStep {
+    if entries.is_empty() {
+        return PromptHistoryStep {
+            cursor: cursor.clone(),
+            text: current_text.to_owned(),
+        };
+    }
+    match direction {
+        HistoryDirection::Up => match cursor.index {
+            None => {
+                let index = entries.len() - 1;
+                PromptHistoryStep {
+                    cursor: PromptHistoryCursor {
+                        index: Some(index),
+                        stash: current_text.to_owned(),
+                    },
+                    text: entries[index].clone(),
+                }
+            }
+            Some(0) => PromptHistoryStep {
+                cursor: cursor.clone(),
+                text: current_text.to_owned(),
+            },
+            Some(index) => {
+                let next = index.min(entries.len()).saturating_sub(1);
+                PromptHistoryStep {
+                    cursor: PromptHistoryCursor {
+                        index: Some(next),
+                        stash: cursor.stash.clone(),
+                    },
+                    text: entries[next].clone(),
+                }
+            }
+        },
+        HistoryDirection::Down => match cursor.index {
+            None => PromptHistoryStep {
+                cursor: cursor.clone(),
+                text: current_text.to_owned(),
+            },
+            Some(index) if index + 1 >= entries.len() => PromptHistoryStep {
+                cursor: PromptHistoryCursor::default(),
+                text: cursor.stash.clone(),
+            },
+            Some(index) => {
+                let next = index + 1;
+                PromptHistoryStep {
+                    cursor: PromptHistoryCursor {
+                        index: Some(next),
+                        stash: cursor.stash.clone(),
+                    },
+                    text: entries[next].clone(),
+                }
+            }
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -525,6 +669,82 @@ mod tests {
         for text in ["costs $5", "$1.99", "a$b", "$HOME/bin", "$$", "> $rev"] {
             assert!(token_at(text, text.len()).is_none(), "{text}");
         }
+    }
+    #[test]
+    fn hash_finds_work_items_but_not_headings() {
+        let token = token_at("fix #ENG-12", 11).unwrap();
+        assert_eq!(token.trigger, Trigger::WorkItem);
+        assert_eq!((token.range, token.query.as_str()), (4..11, "ENG-12"));
+        assert_eq!(token_at("#", 1).unwrap().query, "");
+        for text in ["##", "a#b", "#a.b", "> #12", "C#"] {
+            assert!(token_at(text, text.len()).is_none(), "{text}");
+        }
+        let known = ["#12".to_owned()].into_iter().collect();
+        assert_eq!(highlight_ranges("see #12 and #13", &known), vec![4..7]);
+    }
+    #[test]
+    fn prompt_history_deduplicates_normalizes_caps_and_walks_with_draft_stash() {
+        assert!(push_prompt_history(&[], "  \n", PROMPT_HISTORY_LIMIT).is_empty());
+        assert_eq!(
+            push_prompt_history(&["hello".into()], "hello", PROMPT_HISTORY_LIMIT),
+            vec!["hello"]
+        );
+        assert_eq!(
+            push_prompt_history(&["hello".into()], "Hello", PROMPT_HISTORY_LIMIT),
+            vec!["hello", "Hello"]
+        );
+        assert_eq!(
+            push_prompt_history(&[], "a\r\nb", PROMPT_HISTORY_LIMIT),
+            vec!["a\nb"]
+        );
+        let filled: Vec<String> = (0..PROMPT_HISTORY_LIMIT).map(|i| format!("p{i}")).collect();
+        let capped = push_prompt_history(&filled, "newest", PROMPT_HISTORY_LIMIT);
+        assert_eq!(capped.len(), PROMPT_HISTORY_LIMIT);
+        assert_eq!(capped[0], "p1");
+        assert_eq!(capped.last().unwrap(), "newest");
+
+        assert!(is_prompt_history_up_position("ab\ncd", 1));
+        assert!(!is_prompt_history_up_position("ab\ncd", 3));
+        assert!(is_prompt_history_down_position("ab\ncd", 4));
+        assert!(!is_prompt_history_down_position("ab\ncd", 1));
+
+        let entries: Vec<String> = ["first", "second", "third"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let start = step_prompt_history(
+            &entries,
+            &PromptHistoryCursor::default(),
+            HistoryDirection::Up,
+            "draft",
+        );
+        assert_eq!(start.text, "third");
+        assert_eq!(start.cursor.index, Some(2));
+        assert_eq!(start.cursor.stash, "draft");
+
+        let older = step_prompt_history(&entries, &start.cursor, HistoryDirection::Up, &start.text);
+        assert_eq!(older.text, "second");
+
+        let oldest =
+            step_prompt_history(&entries, &older.cursor, HistoryDirection::Up, &older.text);
+        assert_eq!(oldest.text, "first");
+        assert_eq!(oldest.cursor.index, Some(0));
+
+        let clamped =
+            step_prompt_history(&entries, &oldest.cursor, HistoryDirection::Up, &oldest.text);
+        assert_eq!(clamped, oldest);
+
+        let back =
+            step_prompt_history(&entries, &start.cursor, HistoryDirection::Down, &start.text);
+        assert_eq!(back.text, "draft");
+        assert_eq!(back.cursor, PromptHistoryCursor::default());
+
+        assert_eq!(parse_prompt_history("{"), Vec::<String>::new());
+        assert_eq!(parse_prompt_history("null"), Vec::<String>::new());
+        assert_eq!(
+            parse_prompt_history(r#"["ok", 1, "", "also"]"#),
+            vec!["ok", "also"]
+        );
     }
     #[test]
     fn replacement_and_commands_have_exact_boundaries() {

@@ -7,6 +7,7 @@ use monocode_core::transcript::{
 };
 use monocode_core::{
     provider::{self, Event, Kind, Request},
+    shell_run,
     store::Session,
     transcript::{Row, Transcript},
 };
@@ -25,6 +26,8 @@ mod handoff_tests;
 mod mock_provider;
 mod persistence;
 pub(crate) mod remote;
+#[cfg(all(test, unix))]
+mod shell_tests;
 mod update;
 mod visual_discovery;
 #[cfg(all(test, unix))]
@@ -366,6 +369,8 @@ fn run_turn_using(
         // These providers parse slash arguments themselves. App context before
         // the command would turn it into an ordinary message instead.
         let prompt = launch.prepared_prompt.take().unwrap_or(prompt);
+        // Shell runs since the last turn go with this prompt, not its history.
+        let shell_start = shell_run::pending_start(&transcript.rows[..turn_start]);
         let raw_native_command = provider::is_raw_command(kind, &prompt);
         let prompt = if raw_native_command {
             prompt
@@ -422,8 +427,8 @@ fn run_turn_using(
             format!("{intro}\n\n{brief}\n\n<local_time>{now}</local_time>\n{prompt}")
         } else if let Some(handoff) = &settings.handoff {
             monocode_core::response::wrap_handoff_prompt(&handoff.from, &handoff.brief, &prompt)
-        } else if provider_id.is_none() && turn_start > 0 {
-            let history = conversation_history(&transcript.rows[..turn_start]);
+        } else if provider_id.is_none() && shell_start > 0 {
+            let history = conversation_history(&transcript.rows[..shell_start]);
             format!(
                 "Continue this conversation, using the prior messages as context.\n\n{history}\nCurrent user message:\n{prompt}"
             )
@@ -451,6 +456,14 @@ fn run_turn_using(
             &launch.attachments,
             &launch.disabled_skill_paths,
         )?;
+        if !raw_native_command
+            && let Some(shell) = shell_run::context(
+                &shell_run::pending(&transcript.rows[..turn_start]),
+                !user_request.trim().is_empty(),
+            )
+        {
+            prompt = format!("{shell}\n\n{prompt}");
+        }
         if !raw_native_command && prompt.contains("@note:") {
             let notes = locked(&store)?.notes()?;
             for note in notes {
@@ -1066,10 +1079,23 @@ fn conversation_history(rows: &[Row]) -> String {
     let mut messages = Vec::new();
     let mut size = 0;
     for at in (0..rows.len()).rev() {
-        if !rows[at].first || !matches!(rows[at].role, RowRole::User | RowRole::Assistant) {
+        if !rows[at].first
+            || !matches!(
+                rows[at].role,
+                RowRole::User | RowRole::Assistant | RowRole::Shell
+            )
+        {
             continue;
         }
-        let message = format!("{}: {}\n\n", rows[at].role, message_text(rows, at));
+        let body = if rows[at].role == RowRole::Shell {
+            match shell_run::ShellRun::parse(&message_text(rows, at)) {
+                Some(run) => shell_run::history_line(&run),
+                None => continue,
+            }
+        } else {
+            message_text(rows, at).into_owned()
+        };
+        let message = format!("{}: {body}\n\n", rows[at].role);
         if size + message.len() > LIMIT {
             break;
         }

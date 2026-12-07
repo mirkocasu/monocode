@@ -463,6 +463,13 @@ impl Conversation {
             // The load completion pumps the durable queue after restoring rows.
             return;
         }
+        // Queued messages carry the output of commands queued before them.
+        if self.shell_busy() {
+            if !self.turn.busy() {
+                self.pump_shell(cx);
+            }
+            return;
+        }
         if self.blocked_by(
             &[
                 Blocker::UsageLimit,

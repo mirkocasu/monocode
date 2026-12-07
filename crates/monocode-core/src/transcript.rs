@@ -31,6 +31,8 @@ pub enum Role {
     RemotePlan,
     /// The attachment manifest of the prompt before it.
     Attachments,
+    /// A composer `!command` run, stored as JSON.
+    Shell,
     /// A role this build does not know, kept as saved.
     Other(String),
 }
@@ -52,6 +54,7 @@ impl Role {
             Self::MonoLaunch => "mono-launch",
             Self::RemotePlan => "remote-plan",
             Self::Attachments => "user-attachments",
+            Self::Shell => "shell",
             Self::Other(role) => role,
         }
     }
@@ -74,6 +77,7 @@ impl From<&str> for Role {
             "mono-launch" => Self::MonoLaunch,
             "remote-plan" => Self::RemotePlan,
             "user-attachments" => Self::Attachments,
+            "shell" => Self::Shell,
             other => Self::Other(other.into()),
         }
     }
@@ -134,8 +138,10 @@ pub struct Row {
 const YIELDED_ACTION: &str = "yielded";
 
 impl Row {
+    /// Opens a turn's prompt block. A composer `!command` belongs to the
+    /// message it precedes, not to the previous turn's response.
     pub fn is_prompt(&self) -> bool {
-        matches!(self.role, Role::User | Role::MonoSystem)
+        matches!(self.role, Role::User | Role::MonoSystem | Role::Shell)
     }
     /// Whether this assistant message was yielded while background work kept
     /// running, so later tool work never folds it away.
