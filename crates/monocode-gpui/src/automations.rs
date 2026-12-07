@@ -402,7 +402,11 @@ impl Automations {
     fn begin(&mut self, template: Option<Template>, cx: &mut Context<Self>) {
         let choice = cx
             .try_global::<crate::settings::Preferences>()
-            .map(|prefs| crate::shell::new_chat_choice::resolve(prefs, &self.cwd))
+            .map(|prefs| {
+                let mut choice = crate::shell::new_chat_choice::resolve(prefs, &self.cwd);
+                choice.model = prefs.stable_model(choice.kind.id(), &self.cwd);
+                choice
+            })
             .unwrap_or_else(|| {
                 crate::shell::new_chat_choice::resolve(
                     &crate::settings::Preferences::default(),

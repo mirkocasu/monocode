@@ -236,11 +236,13 @@ fn mobile_models_context(
     cx: &App,
 ) -> (
     Vec<String>,
+    Vec<crate::settings::ModelChoice>,
     Vec<Value>,
     serde_json::Map<String, Value>,
     Vec<(Kind, monocode_core::accounts::Profile)>,
 ) {
     let hidden = hidden_providers(&shell.workspace.preferences, cwd);
+    let hidden_models = shell.workspace.preferences.hidden_models_for(cwd);
     let center = crate::accounts::get(cx).map(|c| c.read(cx));
     let account_kinds: Vec<Kind> = Kind::ALL
         .into_iter()
@@ -277,7 +279,7 @@ fn mobile_models_context(
             (k, profile)
         })
         .collect();
-    (hidden, accounts, selected, profiles)
+    (hidden, hidden_models, accounts, selected, profiles)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -288,6 +290,7 @@ fn build_mobile_models_payload(
     access: AccessMode,
     account: Option<String>,
     hidden: Vec<String>,
+    hidden_models: Vec<crate::settings::ModelChoice>,
     accounts: Vec<Value>,
     selected: serde_json::Map<String, Value>,
     profiles: Vec<(Kind, monocode_core::accounts::Profile)>,
@@ -308,10 +311,14 @@ fn build_mobile_models_payload(
             let rows = outside
                 .and_then(|outside| outside.models(*k, profile).ok())
                 .unwrap_or_default();
-            if *k == kind {
-                current_model = mobile_catalog::current_model_id(kind, model.as_deref(), &rows);
+            let current = (*k == kind)
+                .then(|| mobile_catalog::current_model_id(kind, model.as_deref(), &rows));
+            if let Some(id) = &current {
+                current_model = id.clone();
             }
-            rows.into_iter().map(move |m| catalog_model(*k, m))
+            mobile_catalog::visible_models(*k, current.as_deref(), rows, &hidden_models)
+                .into_iter()
+                .map(move |m| catalog_model(*k, m))
         })
         .collect();
     let mut current = json!({
@@ -2478,7 +2485,8 @@ impl Shell {
                 access,
                 account,
             } => {
-                let (hidden, accounts, selected, profiles) = mobile_models_context(self, &cwd, cx);
+                let (hidden, hidden_models, accounts, selected, profiles) =
+                    mobile_models_context(self, &cwd, cx);
                 let outside = crate::outside::get(cx);
                 let work = cx.background_executor().spawn(async move {
                     Ok(build_mobile_models_payload(
@@ -2488,6 +2496,7 @@ impl Shell {
                         access,
                         account,
                         hidden,
+                        hidden_models,
                         accounts,
                         selected,
                         profiles,
@@ -2498,7 +2507,8 @@ impl Shell {
                     .detach();
             }
             ResolvedTarget::SavedSession { id, cwd, kind } => {
-                let (hidden, accounts, selected, profiles) = mobile_models_context(self, &cwd, cx);
+                let (hidden, hidden_models, accounts, selected, profiles) =
+                    mobile_models_context(self, &cwd, cx);
                 let outside = crate::outside::get(cx);
                 let work = cx.background_executor().spawn(async move {
                     let settings = store.read(|s| s.agent_settings(id))?.unwrap_or_default();
@@ -2509,6 +2519,7 @@ impl Shell {
                         settings.access,
                         Some(settings.account.id.clone()),
                         hidden,
+                        hidden_models,
                         accounts,
                         selected,
                         profiles,
@@ -2536,8 +2547,8 @@ impl Shell {
                         Ok(loaded) => loaded,
                         Err(error) => return request.reply(Err(error)),
                     };
-                    let Ok(((hidden, accounts, selected, profiles), outside)) =
-                        this.read_with(cx, |this, cx| {
+                    let Ok(((hidden, hidden_models, accounts, selected, profiles), outside)) = this
+                        .read_with(cx, |this, cx| {
                             (
                                 mobile_models_context(this, &cwd, cx),
                                 crate::outside::get(cx),
@@ -2556,6 +2567,7 @@ impl Shell {
                                 settings.access,
                                 Some(settings.account.id.clone()),
                                 hidden,
+                                hidden_models,
                                 accounts,
                                 selected,
                                 profiles,
@@ -3355,6 +3367,7 @@ mod tests {
             HashMap::new(),
             AccessMode::default(),
             None,
+            Vec::new(),
             Vec::new(),
             Vec::new(),
             serde_json::Map::new(),

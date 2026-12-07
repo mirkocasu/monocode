@@ -1777,6 +1777,25 @@ impl Conversation {
         };
         let kind = Kind::from_id(&self.summary.provider);
         self.attach_account(cx);
+        if self.is_remote()
+            && let Some((cached, false)) =
+                monocode_core::catalog::cached_full_remote_catalog(&self.summary.cwd)
+            && cached.providers.contains(&kind)
+            && !cached.errors.contains_key(&kind)
+            && let Some(models) = cached.models.get(&kind).filter(|m| !m.is_empty())
+        {
+            let epoch = self.accounts.bump_catalog_epoch();
+            if self.accounts.apply_catalog(epoch, models.clone()) {
+                if self.composer.model().is_none() {
+                    self.composer.set_model(self.accounts.default_model_id());
+                    self.settings.model = self.composer.model_cloned();
+                    self.save_settings(cx);
+                }
+                cx.emit(SessionChanged::Summary);
+                cx.notify();
+            }
+            return;
+        }
         let epoch = self.accounts.bump_catalog_epoch();
         let account = self.settings.account.clone();
         let work = cx.background_executor().spawn({
@@ -2770,11 +2789,13 @@ impl Conversation {
         }
     }
     /// Up to six remembered choices, with the current model added when it is
-    /// not among them.
+    /// not among them. Hidden providers and models drop out, except the current one.
     fn recent_model_items(&self, cx: &gpui::App) -> Vec<MenuItem> {
         let provider = Kind::from_id(&self.summary.provider);
         let current = (provider, self.composer.model_cloned());
         let hidden = crate::settings::Preferences::hidden_for_cwd_in(&self.summary.cwd, cx);
+        let hidden_models =
+            crate::settings::Preferences::hidden_models_for_cwd_in(&self.summary.cwd, cx);
         let same = |a: &(Kind, Option<String>), b: &(Kind, Option<String>)| -> bool {
             a.0 == b.0
                 && match (a.1.as_deref(), b.1.as_deref()) {
@@ -2789,13 +2810,15 @@ impl Conversation {
             let Some(kind) = Kind::parse(&choice.provider) else {
                 continue;
             };
-            if choice.model.is_none()
-                || (kind != provider && hidden.iter().any(|id| id == kind.id()))
-            {
+            let Some(model_id) = choice.model.as_deref() else {
                 continue;
-            }
+            };
             let entry = (kind, choice.model.clone());
-            if !choices.iter().any(|existing| same(existing, &entry)) {
+            let shown = (kind == provider || !hidden.iter().any(|id| id == kind.id()))
+                && !crate::settings::model_is_hidden(&hidden_models, kind, model_id);
+            if (shown || same(&entry, &current))
+                && !choices.iter().any(|existing| same(existing, &entry))
+            {
                 choices.push(entry);
             }
         }
@@ -5029,6 +5052,62 @@ mod menu_tests {
                 })
                 .unwrap();
         }
+    }
+
+    #[gpui::test]
+    fn switch_model_leaves_out_hidden_recents_but_keeps_the_current_one(cx: &mut TestAppContext) {
+        let window = conversation(cx);
+        let choice = |provider: &str, model: &str| crate::settings::ModelChoice {
+            provider: provider.into(),
+            model: Some(model.into()),
+        };
+        window
+            .update(cx, |c, _, cx| {
+                c.composer.set_model(Some("opus".into()));
+                let mut prefs =
+                    crate::settings::Preferences::from(monocode_core::prefs_schema::Preferences {
+                        recent_models: vec![
+                            choice("codex", "gpt-6.1-sol"),
+                            choice("claude", "opus"),
+                            choice("claude", "sonnet"),
+                            choice("codex", "gpt-6-luna"),
+                        ],
+                        ..Default::default()
+                    });
+                prefs.hidden_models =
+                    vec![choice("codex", "gpt-6.1-sol"), choice("claude", "opus")];
+                prefs
+                    .project_hidden_models
+                    .insert("/work/monocode".into(), vec![choice("claude", "sonnet")]);
+                cx.set_global(prefs);
+            })
+            .unwrap();
+        // App: Switch Model (Cmd+.) opens the recents.
+        window
+            .update(cx, |c, w, cx| c.toggle_recent_models(w, cx))
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |c, _, cx| {
+                assert!(c.menu_is(ComposerMenu::Recent));
+                let ids: Vec<_> = c
+                    .recent_model_items(cx)
+                    .iter()
+                    .filter_map(|item| match item {
+                        MenuItem::Action(a) => Some((a.id.to_string(), a.checked)),
+                        _ => None,
+                    })
+                    .collect();
+                // Hidden globally or for the project, except the chat's own.
+                assert_eq!(
+                    ids,
+                    [
+                        (r#"recent-model:["claude","opus"]"#.to_string(), true),
+                        (r#"recent-model:["codex","gpt-6-luna"]"#.to_string(), false),
+                    ]
+                );
+            })
+            .unwrap();
     }
 
     #[gpui::test]

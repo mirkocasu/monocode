@@ -21,6 +21,7 @@ pub(crate) use pages::{ACCENTS, swatch};
 pub(crate) use preferences::{
     DiffViewMode, EmptySession, FileTabMode, FileViewMode, FollowUpMode, ModelChoice,
     ModelControls, Preferences, TerminalPlacement, TranscriptLayout, UI_SCALE_PERCENTS,
+    model_is_hidden,
 };
 
 use crate::ui::AnchorSlot;
@@ -251,12 +252,21 @@ impl SettingsView {
             input.set_font_size(12.);
             input
         });
+        let model_filter = cx.new(|cx| {
+            let mut input = Input::field("Filter models", "Filter models", content(0.35), cx);
+            input.set_font_size(12.);
+            input
+        });
         let select_filter = cx.new(|cx| {
             let mut input = Input::field("Filter options", "Search", content(0.35), cx);
             input.set_font_size(12.);
             input
         });
         let mut subscriptions = vec![
+            cx.subscribe(&model_filter, |this, input, _: &input::Changed, cx| {
+                this.providers.model_query = input.read(cx).text().to_string();
+                cx.notify();
+            }),
             cx.subscribe(&select_filter, |this, input, _: &input::Changed, cx| {
                 this.select.query = input.read(cx).text().to_string();
                 this.select.active = 0;
@@ -341,7 +351,7 @@ impl SettingsView {
                 anchors: Default::default(),
             },
             sliders: SliderState::default(),
-            providers: pages::ProvidersState::new(),
+            providers: pages::ProvidersState::new(model_filter),
             keybindings: pages::KeybindingsState {
                 filter: keybinding_filter,
                 query: String::new(),

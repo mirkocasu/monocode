@@ -20,18 +20,140 @@ use std::{
 };
 
 const CATALOG_BYTES: usize = 2 * 1024 * 1024;
+const REMOTE_CATALOG_TTL: Duration = Duration::from_secs(300);
 
 /// Installed providers and their project-specific catalogs on a remote host.
 /// The host owns discovery, credentials, catalog caching, and model defaults.
+#[derive(Clone)]
 pub struct RemoteCatalog {
     pub providers: Vec<Kind>,
     pub models: std::collections::HashMap<Kind, Vec<Model>>,
     pub errors: std::collections::HashMap<Kind, String>,
 }
 
+type InflightCatalog = Arc<(Mutex<Option<Result<RemoteCatalog, String>>>, Condvar)>;
+fn remote_inflight() -> &'static Mutex<HashMap<String, InflightCatalog>> {
+    static INFLIGHT: OnceLock<Mutex<HashMap<String, InflightCatalog>>> = OnceLock::new();
+    INFLIGHT.get_or_init(Default::default)
+}
+
+fn remote_full_cache() -> &'static Mutex<HashMap<String, (RemoteCatalog, Instant)>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, (RemoteCatalog, Instant)>>> = OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+fn remote_env_cache() -> &'static Mutex<HashMap<String, (RemoteCatalog, Instant)>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, (RemoteCatalog, Instant)>>> = OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+/// Ends an in-flight remote catalog fetch however it exits so waiters never hang.
+struct RemoteInFlight {
+    cwd: String,
+    slot: InflightCatalog,
+}
+impl Drop for RemoteInFlight {
+    fn drop(&mut self) {
+        {
+            let (lock, cvar) = &*self.slot;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.is_none() {
+                *guard = Some(Err("Remote catalog fetch canceled".into()));
+                cvar.notify_all();
+            }
+        }
+        let mut inflight = remote_inflight().lock().unwrap_or_else(|e| e.into_inner());
+        if inflight
+            .get(&self.cwd)
+            .is_some_and(|existing| Arc::ptr_eq(existing, &self.slot))
+        {
+            inflight.remove(&self.cwd);
+        }
+    }
+}
+
+/// Stores the latest remote catalog in memory (never on disk) for `cwd` and
+/// its remote environment so subsequent picker opens render immediately.
+pub fn remember_remote_catalog(cwd: &str, catalog: &RemoteCatalog) {
+    let now = Instant::now();
+    remote_full_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(cwd.into(), (catalog.clone(), now));
+    if let Some(remote) = crate::util::paths::parse_remote_path(cwd) {
+        remote_env_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(remote.environment_id, (catalog.clone(), now));
+    }
+}
+
+/// Returns `(catalog, is_stale)` for `cwd` if cached in memory. Falls back to
+/// the latest catalog from the same remote environment (marked stale) so
+/// switching projects on the same host renders immediately while refreshing.
+pub fn cached_full_remote_catalog(cwd: &str) -> Option<(RemoteCatalog, bool)> {
+    if let Some((catalog, at)) = remote_full_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(cwd)
+        .cloned()
+    {
+        return Some((catalog, at.elapsed() >= REMOTE_CATALOG_TTL));
+    }
+    let remote = crate::util::paths::parse_remote_path(cwd)?;
+    remote_env_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&remote.environment_id)
+        .map(|(catalog, _)| (catalog.clone(), true))
+}
+
+fn remote_provider_cached_ok(catalog: &RemoteCatalog, kind: Kind) -> bool {
+    !catalog.errors.contains_key(&kind)
+        && (!catalog.providers.contains(&kind)
+            || catalog
+                .models
+                .get(&kind)
+                .is_some_and(|models| !models.is_empty()))
+}
+
 pub fn remote_catalog_blocking(cwd: &str) -> Result<RemoteCatalog, String> {
-    let connections = crate::remote::default_connections()?;
-    remote_catalog_with(&connections, cwd)
+    let (slot, leader) = {
+        let mut inflight = remote_inflight().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = inflight.get(cwd) {
+            (existing.clone(), false)
+        } else {
+            let created = Arc::new((Mutex::new(None), Condvar::new()));
+            inflight.insert(cwd.to_owned(), created.clone());
+            (created, true)
+        }
+    };
+    if !leader {
+        let (lock, cvar) = &*slot;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while guard.is_none() {
+            guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+        return guard
+            .clone()
+            .unwrap_or_else(|| Err("Remote catalog fetch canceled".into()));
+    }
+    let _guard = RemoteInFlight {
+        cwd: cwd.to_owned(),
+        slot: slot.clone(),
+    };
+    let result = crate::remote::default_connections()
+        .and_then(|connections| remote_catalog_with(&connections, cwd));
+    if let Ok(catalog) = &result {
+        remember_remote_catalog(cwd, catalog);
+    }
+    {
+        let (lock, cvar) = &*slot;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(result.clone());
+        cvar.notify_all();
+    }
+    result
 }
 
 /// [`remote_catalog_blocking`] through the caller's own connections.
@@ -57,19 +179,7 @@ pub fn remote_catalog_with(
     remote_catalog_response(&response, providers)
 }
 
-pub fn remote_models_blocking(cwd: &str, provider: &str) -> Result<Vec<Model>, String> {
-    let connections = crate::remote::default_connections()?;
-    remote_models_with(&connections, cwd, provider)
-}
-
-/// [`remote_models_blocking`] through the caller's own connections.
-pub fn remote_models_with(
-    connections: &crate::remote::Connections,
-    cwd: &str,
-    provider: &str,
-) -> Result<Vec<Model>, String> {
-    let kind = Kind::parse(provider).ok_or("Unknown remote provider")?;
-    let mut catalog = remote_catalog_with(connections, cwd)?;
+fn extract_remote_models(mut catalog: RemoteCatalog, kind: Kind) -> Result<Vec<Model>, String> {
     if !catalog.providers.contains(&kind) {
         return Err(format!(
             "{} CLI is not installed on this machine",
@@ -84,6 +194,26 @@ pub fn remote_models_with(
         .remove(&kind)
         .filter(|models| !models.is_empty())
         .ok_or_else(|| format!("{} returned an empty model catalog", kind.label()))
+}
+
+pub fn remote_models_blocking(cwd: &str, provider: &str) -> Result<Vec<Model>, String> {
+    let kind = Kind::parse(provider).ok_or("Unknown remote provider")?;
+    let catalog = match cached_full_remote_catalog(cwd) {
+        Some((cached, false)) if remote_provider_cached_ok(&cached, kind) => cached,
+        _ => remote_catalog_blocking(cwd)?,
+    };
+    extract_remote_models(catalog, kind)
+}
+
+/// [`remote_models_blocking`] through the caller's own connections.
+pub fn remote_models_with(
+    connections: &crate::remote::Connections,
+    cwd: &str,
+    provider: &str,
+) -> Result<Vec<Model>, String> {
+    let kind = Kind::parse(provider).ok_or("Unknown remote provider")?;
+    let catalog = remote_catalog_with(connections, cwd)?;
+    extract_remote_models(catalog, kind)
 }
 
 fn remote_catalog_response(value: &Value, providers: Vec<Kind>) -> Result<RemoteCatalog, String> {
@@ -1466,6 +1596,42 @@ mod tests {
         assert!(catalog.models[&Kind::Claude][0].thinking);
         assert_eq!(catalog.errors[&Kind::Devin], "Sign in on the host");
         assert!(!catalog.models.contains_key(&Kind::Cursor));
+    }
+    #[test]
+    fn remote_catalog_caches_per_cwd_and_falls_back_by_environment() {
+        let cwd = "remote://catalog-cache-test/repo-a";
+        let sibling = "remote://catalog-cache-test/repo-b";
+        assert!(cached_full_remote_catalog(cwd).is_none());
+        let catalog = RemoteCatalog {
+            providers: vec![Kind::Codex],
+            models: HashMap::from([(Kind::Codex, vec![model("codex:gpt-test", "Test")])]),
+            errors: Default::default(),
+        };
+        remember_remote_catalog(cwd, &catalog);
+        let (hit, stale) = cached_full_remote_catalog(cwd).unwrap();
+        assert!(!stale);
+        assert_eq!(hit.providers, [Kind::Codex]);
+        assert_eq!(hit.models[&Kind::Codex][0].id, "codex:gpt-test");
+        let (fallback, fallback_stale) = cached_full_remote_catalog(sibling).unwrap();
+        assert!(fallback_stale);
+        assert_eq!(fallback.providers, [Kind::Codex]);
+        assert!(cached_full_remote_catalog("remote://other-env/repo-a").is_none());
+    }
+    #[test]
+    fn remote_provider_cached_ok_requires_no_error_and_non_empty_models() {
+        let catalog = RemoteCatalog {
+            providers: vec![Kind::Codex, Kind::Claude, Kind::Devin],
+            models: HashMap::from([
+                (Kind::Codex, vec![model("codex:gpt-test", "Test")]),
+                (Kind::Claude, vec![model("claude:opus", "Opus")]),
+                (Kind::Devin, vec![]),
+            ]),
+            errors: HashMap::from([(Kind::Claude, "Sign in on the host".into())]),
+        };
+        assert!(remote_provider_cached_ok(&catalog, Kind::Codex));
+        assert!(!remote_provider_cached_ok(&catalog, Kind::Claude));
+        assert!(!remote_provider_cached_ok(&catalog, Kind::Devin));
+        assert!(remote_provider_cached_ok(&catalog, Kind::Cursor));
     }
     #[test]
     fn acp_catalogs_accept_grouped_options_and_legacy_models() {

@@ -127,7 +127,7 @@ impl Section {
                 "transcript composer prompt message diff review layout format save editor"
             }
             Section::Providers => {
-                "account sign in login model harness claude codex gemini cli default hooks"
+                "account sign in login model harness claude codex gemini cli default hooks hide hidden picker"
             }
             Section::Mcp => {
                 "tools servers connections oauth authenticate login claude codex cursor opencode"
@@ -429,6 +429,12 @@ pub(crate) const INDEX: &[IndexEntry] = &[
         Section::Providers,
         "Agent CLIs",
         "codex opencode cursor grok pi omp fx hermes antigravity devin binary path",
+    ),
+    (
+        "new-chat-model",
+        Section::Providers,
+        "New chats start with",
+        "default model last used remember previous pinned new conversation session",
     ),
     (
         "background-model",

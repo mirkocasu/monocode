@@ -1,9 +1,12 @@
 //! App-wide preferences the Settings pages edit. The fields and defaults
 //! live in `monocode_core::prefs_schema`, which the desktop import fills too.
 use crate::theme::{DiffPalette, ThemeInput, ThemeMode};
-use monocode_core::prefs_schema;
+use monocode_core::{catalog, prefs_schema, provider::Kind};
 use serde::{Deserialize, Serialize};
-use std::ops::{Deref, DerefMut};
+use std::{
+    collections::HashMap,
+    ops::{Deref, DerefMut},
+};
 
 pub(crate) use prefs_schema::{ModelChoice, UI_SCALE_PERCENTS};
 
@@ -71,6 +74,15 @@ pub(crate) struct Preferences {
     pub phone_alerts_when_away: bool,
     /// How long the Mac sits idle before it counts as away, in minutes.
     pub phone_away_minutes: u32,
+    /// Models left out of the model picker unless a search names them.
+    pub hidden_models: Vec<ModelChoice>,
+    /// Project-scoped hidden models, keyed by project cwd.
+    pub project_hidden_models: HashMap<String, Vec<ModelChoice>>,
+    /// How new chats pick a model when the project names none: "last",
+    /// "default" or "pinned". `None` predates the setting; see `new_chat_mode`.
+    pub new_chat_model: Option<String>,
+    /// The last model picked for each provider, `None` for its default.
+    pub last_models: HashMap<String, Option<String>>,
 }
 
 impl Default for Preferences {
@@ -79,6 +91,10 @@ impl Default for Preferences {
             schema: prefs_schema::Preferences::default(),
             phone_alerts_when_away: true,
             phone_away_minutes: 3,
+            hidden_models: Vec::new(),
+            project_hidden_models: HashMap::new(),
+            new_chat_model: None,
+            last_models: HashMap::new(),
         }
     }
 }
@@ -89,6 +105,10 @@ impl From<prefs_schema::Preferences> for Preferences {
             schema,
             phone_alerts_when_away: true,
             phone_away_minutes: 3,
+            hidden_models: Vec::new(),
+            project_hidden_models: HashMap::new(),
+            new_chat_model: None,
+            last_models: HashMap::new(),
         }
     }
 }
@@ -290,6 +310,95 @@ impl Preferences {
             .map(|p| p.hidden_for(cwd))
             .unwrap_or_default()
     }
+    /// The models hidden globally and for this project.
+    pub(crate) fn hidden_models_for(&self, project: &str) -> Vec<ModelChoice> {
+        let mut hidden = self.hidden_models.clone();
+        if let Some(choices) = self.project_hidden_models.get(project) {
+            for choice in choices {
+                if !hidden.contains(choice) {
+                    hidden.push(choice.clone());
+                }
+            }
+        }
+        hidden
+    }
+    pub(crate) fn hidden_models_for_cwd_in(cwd: &str, cx: &gpui::App) -> Vec<ModelChoice> {
+        cx.try_global::<Self>()
+            .map(|p| p.hidden_models_for(cwd))
+            .unwrap_or_default()
+    }
+    /// Before the setting existed a chosen default model was the only way to
+    /// steer new chats, so keep honoring it for anyone who set one.
+    pub(crate) fn new_chat_mode(&self) -> &str {
+        match self.new_chat_model.as_deref() {
+            Some(mode @ ("last" | "default" | "pinned")) => mode,
+            _ if !self.default_models.is_empty() => "pinned",
+            _ => "last",
+        }
+    }
+    /// The model a new chat starts on; `None` leaves it to the provider.
+    /// The project's model wins, then the mode's choice. Last used skips a
+    /// model hidden since, and with no history falls back to the first favorite.
+    pub(crate) fn model_for_new_chat(&self, provider: &str, project: &str) -> Option<String> {
+        if let Some(model) = self.project_model(provider, project) {
+            return Some(model);
+        }
+        match self.new_chat_mode() {
+            "pinned" => self.default_models.get(provider).cloned(),
+            "default" => None,
+            _ => {
+                let kind = Kind::from_id(provider);
+                let hidden = self.hidden_models_for(project);
+                let shown = |model: &Option<String>| {
+                    model
+                        .as_deref()
+                        .is_none_or(|id| !model_is_hidden(&hidden, kind, id))
+                };
+                // Recents seed the choice for picks made before `last_models`.
+                let last = self.last_models.get(provider).or_else(|| {
+                    self.recent_models
+                        .iter()
+                        .find(|c| c.provider == provider)
+                        .map(|c| &c.model)
+                });
+                match last.filter(|model| shown(model)) {
+                    Some(model) => model.clone(),
+                    None => self
+                        .favorite_models
+                        .iter()
+                        .find(|c| c.provider == provider && c.model.is_some() && shown(&c.model))
+                        .and_then(|c| c.model.clone()),
+                }
+            }
+        }
+    }
+    /// The model for unattended runs (automations, Monos), which should not
+    /// drift with whatever was last tried in a chat.
+    pub(crate) fn stable_model(&self, provider: &str, project: &str) -> Option<String> {
+        self.project_model(provider, project).or_else(|| {
+            (self.new_chat_mode() == "pinned")
+                .then(|| self.default_models.get(provider).cloned())
+                .flatten()
+        })
+    }
+    fn project_model(&self, provider: &str, project: &str) -> Option<String> {
+        self.project_providers
+            .get(project)
+            .and_then(|p| p.models.get(provider))
+            .cloned()
+    }
+}
+
+/// Whether `model` matches any hidden entry for `kind`, honoring normalized
+/// provider spellings and cached alias targets.
+pub(crate) fn model_is_hidden(hidden: &[ModelChoice], kind: Kind, model: &str) -> bool {
+    hidden.iter().any(|choice| {
+        choice.provider == kind.id()
+            && choice
+                .model
+                .as_deref()
+                .is_some_and(|hidden_id| catalog::same_cached_model(kind, hidden_id, model))
+    })
 }
 
 #[cfg(test)]
@@ -414,5 +523,121 @@ mod tests {
         let json = serde_json::to_string(&custom).unwrap();
         let restored: Preferences = serde_json::from_str(&json).unwrap();
         assert_eq!(restored, custom);
+    }
+
+    fn choice(provider: &str, model: &str) -> super::ModelChoice {
+        super::ModelChoice {
+            provider: provider.into(),
+            model: Some(model.into()),
+        }
+    }
+
+    #[test]
+    fn a_default_model_set_before_the_setting_keeps_new_chats_pinned() {
+        let mut prefs = Preferences::default();
+        assert_eq!(prefs.new_chat_mode(), "last");
+        prefs
+            .default_models
+            .insert("claude".into(), "sonnet".into());
+        assert_eq!(prefs.new_chat_mode(), "pinned");
+        assert_eq!(
+            prefs.model_for_new_chat("claude", "/work").as_deref(),
+            Some("sonnet")
+        );
+        prefs.new_chat_model = Some("last".into());
+        assert_eq!(prefs.new_chat_mode(), "last");
+    }
+
+    #[test]
+    fn last_used_is_per_provider_and_the_project_model_wins() {
+        let mut prefs = Preferences::from(monocode_core::prefs_schema::Preferences {
+            recent_models: vec![choice("codex", "gpt-mini"), choice("claude", "opus")],
+            ..Default::default()
+        });
+        // Recents answer until a pick records the provider's last model.
+        assert_eq!(
+            prefs.model_for_new_chat("claude", "/work").as_deref(),
+            Some("opus")
+        );
+        prefs
+            .last_models
+            .insert("claude".into(), Some("sonnet".into()));
+        prefs.last_models.insert("codex".into(), None);
+        assert_eq!(
+            prefs.model_for_new_chat("claude", "/work").as_deref(),
+            Some("sonnet")
+        );
+        assert_eq!(prefs.model_for_new_chat("codex", "/work"), None);
+        prefs
+            .project_providers
+            .entry("/work".into())
+            .or_default()
+            .models
+            .insert("claude".into(), "haiku".into());
+        assert_eq!(
+            prefs.model_for_new_chat("claude", "/work").as_deref(),
+            Some("haiku")
+        );
+        assert_eq!(
+            prefs.model_for_new_chat("claude", "/other").as_deref(),
+            Some("sonnet")
+        );
+    }
+
+    #[test]
+    fn a_hidden_or_missing_last_model_falls_back_to_a_favorite() {
+        let mut prefs = Preferences::from(monocode_core::prefs_schema::Preferences {
+            favorite_models: vec![choice("codex", "gpt-big"), choice("claude", "sonnet")],
+            ..Default::default()
+        });
+        assert_eq!(
+            prefs.model_for_new_chat("claude", "/work").as_deref(),
+            Some("sonnet")
+        );
+        assert_eq!(prefs.model_for_new_chat("grok", "/work"), None);
+        prefs
+            .last_models
+            .insert("claude".into(), Some("opus".into()));
+        prefs.hidden_models.push(choice("claude", "opus"));
+        assert_eq!(
+            prefs.model_for_new_chat("claude", "/work").as_deref(),
+            Some("sonnet")
+        );
+    }
+
+    #[test]
+    fn provider_default_and_unattended_runs_ignore_the_last_pick() {
+        let mut prefs = Preferences::from(monocode_core::prefs_schema::Preferences {
+            default_models: std::collections::HashMap::from([("claude".into(), "sonnet".into())]),
+            ..Default::default()
+        });
+        prefs.new_chat_model = Some("default".into());
+        prefs.last_models =
+            std::collections::HashMap::from([("claude".into(), Some("opus".into()))]);
+        assert_eq!(prefs.model_for_new_chat("claude", "/work"), None);
+        assert_eq!(prefs.stable_model("claude", "/work"), None);
+        prefs.new_chat_model = Some("last".into());
+        assert_eq!(prefs.stable_model("claude", "/work"), None);
+        prefs.new_chat_model = Some("pinned".into());
+        assert_eq!(
+            prefs.stable_model("claude", "/work").as_deref(),
+            Some("sonnet")
+        );
+    }
+
+    #[test]
+    fn hidden_models_match_normalized_provider_spellings() {
+        let mut prefs = Preferences::default();
+        prefs
+            .last_models
+            .insert("claude".into(), Some("claude-opus-4-6".into()));
+        prefs
+            .project_hidden_models
+            .insert("/work".into(), vec![choice("claude", "claude:opus-4.6")]);
+        assert_eq!(prefs.model_for_new_chat("claude", "/work"), None);
+        assert_eq!(
+            prefs.model_for_new_chat("claude", "/other").as_deref(),
+            Some("claude-opus-4-6")
+        );
     }
 }
