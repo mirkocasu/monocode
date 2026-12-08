@@ -352,6 +352,23 @@ mod tests {
     use crate::shell::tests::window;
     use gpui::TestAppContext;
 
+    /// Switching to a project with its own colors starts their blend from an
+    /// observer, outside any render. Asking for the next frame there used to
+    /// unwrap a missing current view and abort the app.
+    #[gpui::test]
+    fn the_theme_blend_starts_outside_a_render_without_panicking(cx: &mut TestAppContext) {
+        let (window, _, _) = window(cx);
+        window
+            .update(cx, |shell, window, cx| {
+                shell.theme_project = Some("/work/elsewhere".into());
+                shell.theme_stepping = false;
+                window.request_animation_frame();
+                shell.sync_theme(window, cx);
+            })
+            .unwrap();
+        frames(cx, 3);
+    }
+
     fn frames(cx: &mut TestAppContext, count: usize) {
         for _ in 0..count {
             cx.refresh().unwrap();
