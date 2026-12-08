@@ -267,9 +267,6 @@ pub(super) fn key(request: &Request) -> String {
 /// How long an idle provider process stays warm, and how long a stopped one
 /// may take to settle before it is retired.
 pub(super) const IDLE_EXPIRY: Duration = Duration::from_secs(180);
-/// Hard ceiling for keeping a Pi/omp process alive solely for background
-/// subagent runs, so a stuck runner cannot pin a process indefinitely.
-const BACKGROUND_CEILING: Duration = Duration::from_secs(30 * 60);
 /// Brief grace window after the last `subagent-notify` clears `background_runs`
 /// so a notification-triggered `agent_start` is observed before idling.
 const BACKGROUND_SETTLE_GRACE: Duration = Duration::from_millis(250);
@@ -474,7 +471,7 @@ pub fn keep(ids: Vec<i64>) {
 /// with the same launch `key`.
 pub(super) fn park(wire: Wire, protocol: Protocol) {
     if protocol.pi_has_background_work() && protocol.request.provider_id.is_some() {
-        watch_background(wire, protocol, BACKGROUND_CEILING, BACKGROUND_SETTLE_GRACE);
+        watch_background(wire, protocol, BACKGROUND_SETTLE_GRACE);
         return;
     }
     if let Some(entry) = parked(wire, protocol) {
@@ -506,7 +503,10 @@ fn parked(wire: Wire, mut protocol: Protocol) -> Option<Entry> {
         at: Instant::now(),
     })
 }
-fn watch_background(mut wire: Wire, mut protocol: Protocol, ceiling: Duration, grace: Duration) {
+/// Keeps a process alive for its running background subagents. No clock ends
+/// the watch: only the child exiting, the binding being forgotten, a new turn
+/// reclaiming the process, or the background work settling.
+fn watch_background(mut wire: Wire, mut protocol: Protocol, grace: Duration) {
     let key = key(&protocol.request);
     let binding = Binding::request(&protocol.request);
     scrub_for_park(&wire, &mut protocol);
@@ -525,7 +525,6 @@ fn watch_background(mut wire: Wire, mut protocol: Protocol, ceiling: Duration, g
     };
     let active = move || lock().background.iter().any(|watch| watch.token == token);
     thread::spawn(move || {
-        let started = Instant::now();
         let mut quiet_since: Option<Instant> = None;
         let settled = loop {
             if let Ok(reply) = reclaim_rx.try_recv() {
@@ -534,7 +533,7 @@ fn watch_background(mut wire: Wire, mut protocol: Protocol, ceiling: Duration, g
                 let _ = reply.send(Warm::Stdio(wire, Box::new(protocol)));
                 return;
             }
-            if started.elapsed() >= ceiling || !active() {
+            if !active() {
                 break false;
             }
             match wire.rx.recv_timeout(Duration::from_millis(50)) {
