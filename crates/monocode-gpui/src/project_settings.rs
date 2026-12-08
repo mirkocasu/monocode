@@ -102,27 +102,43 @@ const SPRITES: [(&str, [&str; 8]); 10] = [
         ],
     ),
 ];
-fn mascot(name: &str, side: f32, color: gpui::Hsla) -> AnyElement {
+fn mascot(name: &str, side: f32, color: gpui::Hsla, moving: bool) -> AnyElement {
     let sprite = SPRITES
         .iter()
         .find(|(id, _)| *id == name)
         .map_or(&SPRITES[0].1, |(_, sprite)| sprite);
+    let paint = move |bounds: gpui::Bounds<gpui::Pixels>,
+                      window: &mut gpui::Window,
+                      cx: &mut gpui::App| {
+        let unit = bounds.size.width / 8.;
+        // A project with work running in the background hops on the shared
+        // clock, the way a working Mono does, and stops with the work.
+        let hop = if moving && crate::pulse::request_live(crate::pulse::Rate::Half, window, cx) {
+            -(crate::pulse::elapsed(cx).as_secs_f32() * 9.).sin().abs() * 0.9
+        } else {
+            0.
+        };
+        for (y, row) in sprite.iter().enumerate() {
+            for (x, pixel) in row.bytes().enumerate() {
+                if pixel == b'#' {
+                    window.paint_quad(gpui::fill(
+                        gpui::Bounds::new(
+                            bounds.origin + gpui::point(unit * x as f32, unit * (y as f32 + hop)),
+                            gpui::size(unit, unit),
+                        ),
+                        color,
+                    ));
+                }
+            }
+        }
+    };
     canvas(
         |_, _, _| {},
-        move |bounds, _, window, _| {
-            let unit = bounds.size.width / 8.;
-            for (y, row) in sprite.iter().enumerate() {
-                for (x, pixel) in row.bytes().enumerate() {
-                    if pixel == b'#' {
-                        window.paint_quad(gpui::fill(
-                            gpui::Bounds::new(
-                                bounds.origin + gpui::point(unit * x as f32, unit * y as f32),
-                                gpui::size(unit, unit),
-                            ),
-                            color,
-                        ));
-                    }
-                }
+        move |bounds, _, window, cx| {
+            if moving {
+                window.paint_live(bounds, paint, cx);
+            } else {
+                paint(bounds, window, cx);
             }
         },
     )
@@ -131,6 +147,16 @@ fn mascot(name: &str, side: f32, color: gpui::Hsla) -> AnyElement {
     .into_any_element()
 }
 pub(crate) fn project_icon(appearance: &ProjectAppearance, project: &str, side: f32) -> AnyElement {
+    project_icon_moving(appearance, project, side, false)
+}
+/// [`project_icon`], whose mascot hops while `moving`: the project has work
+/// running in the background.
+pub(crate) fn project_icon_moving(
+    appearance: &ProjectAppearance,
+    project: &str,
+    side: f32,
+    moving: bool,
+) -> AnyElement {
     if is_remote_path(project) && appearance.logo.is_none() {
         return icon("internet", side)
             .text_color(content(0.7))
@@ -146,6 +172,7 @@ pub(crate) fn project_icon(appearance: &ProjectAppearance, project: &str, side: 
             MASCOTS[appearance.mascot(project)],
             side,
             rgb(appearance.color(project)).into(),
+            moving,
         ),
     }
 }
@@ -491,7 +518,7 @@ impl Render for AppearanceControls {
                                         d.bg(content(0.1)).border_1().border_color(content(0.3))
                                     })
                                     .hover(|s| s.bg(content(0.08)))
-                                    .child(mascot(name, 12., content(0.75)))
+                                    .child(mascot(name, 12., content(0.75), false))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.appearance.mascot = Some(name.into());
                                         this.save(cx);

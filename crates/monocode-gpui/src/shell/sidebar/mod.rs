@@ -43,6 +43,9 @@ pub(super) struct Sidebar {
     project_rail_list: project_rail::ProjectRailList,
     project_rail_drag: Option<project_rail::ProjectRailDrag>,
     project_rail_stats: project_rail::ProjectRailStats,
+    /// Sessions with work running in the background, by their project, so
+    /// the project's rail mascot can move.
+    background_work: std::collections::HashMap<i64, String>,
     classic_tabs: classic_sidebar::WorkspaceTabs,
     classic_session_search: gpui::Entity<crate::input::Input>,
     classic_worktree_picker: Option<classic_sidebar::WorktreePicker>,
@@ -75,6 +78,7 @@ impl Sidebar {
             project_rail_list: project_rail::ProjectRailList::new(cx),
             project_rail_drag: None,
             project_rail_stats: Default::default(),
+            background_work: Default::default(),
             classic_tabs: Default::default(),
             classic_session_search,
             classic_worktree_picker: None,

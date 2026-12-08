@@ -1151,7 +1151,12 @@ impl Shell {
         let mark = if appearance.logo.is_some() {
             self.project_mark(&path, 16., cx)
         } else {
-            crate::project_settings::project_icon(&appearance, &seed, 12.)
+            crate::project_settings::project_icon_moving(
+                &appearance,
+                &seed,
+                12.,
+                self.project_has_background_work(&path),
+            )
         };
         let row = div()
             .id(("rail-project", ix))
@@ -1562,6 +1567,30 @@ impl Shell {
         }
         self.projects_frame.update(cx, |_, cx| cx.notify());
     }
+    /// Notes whether session `id` has work running in the background, and
+    /// redraws the rail when that changes.
+    pub(in crate::shell) fn track_background_work(&mut self, id: i64, cx: &mut Context<Self>) {
+        let work = self.sessions.view(id).and_then(|view| {
+            let chat = view.read(cx);
+            chat.has_background_work()
+                .then(|| chat.summary().cwd.clone())
+        });
+        let changed = match work {
+            Some(project) => {
+                self.sidebar.background_work.insert(id, project.clone()) != Some(project)
+            }
+            None => self.sidebar.background_work.remove(&id).is_some(),
+        };
+        if changed {
+            self.projects_frame.update(cx, |_, cx| cx.notify());
+        }
+    }
+    fn project_has_background_work(&self, project: &str) -> bool {
+        self.sidebar
+            .background_work
+            .iter()
+            .any(|(id, path)| path == project && self.sessions.is_live(*id))
+    }
     pub(in crate::shell) fn finish_project_rail_drag(&mut self, cx: &mut Context<Self>) {
         let Some(drag) = self.sidebar.project_rail_drag.take() else {
             return;
@@ -1738,6 +1767,51 @@ mod tests {
     use gpui::{EntityInputHandler, TestAppContext, VisualTestContext, size};
     use gpui::{MouseButton, px};
     use monocode_core::transcript::Role as RowRole;
+
+    /// A project's rail mascot moves while one of its sessions has work
+    /// running in the background, and stops when that work ends.
+    #[gpui::test]
+    fn a_project_with_background_work_is_marked_until_it_ends(cx: &mut TestAppContext) {
+        use crate::runtime::Update;
+        use monocode_core::provider::BackgroundTask;
+
+        let (window, a, _) = crate::shell::tests::window(cx);
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        let apply = |visual: &mut VisualTestContext, tasks: Vec<BackgroundTask>| {
+            window
+                .update(visual, |shell, _, cx| {
+                    shell.sessions[&a].update(cx, |chat, cx| {
+                        let mut update = Update::status("Waiting for background tasks…");
+                        update.background = Some(tasks);
+                        chat.apply_background_update_for_test(update, cx)
+                    });
+                })
+                .unwrap();
+            visual.run_until_parked();
+        };
+        let marked = |visual: &mut VisualTestContext| {
+            window
+                .read_with(visual, |shell, cx| {
+                    let project = shell.sessions[&a].read(cx).summary().cwd.clone();
+                    shell.project_has_background_work(&project)
+                })
+                .unwrap()
+        };
+        assert!(!marked(visual));
+        apply(
+            visual,
+            vec![BackgroundTask {
+                id: "watcher".into(),
+                description: "Watch the build".into(),
+                agent: false,
+                command: Some("npm run dev".into()),
+                started_at: monocode_core::time::now_ms(),
+            }],
+        );
+        assert!(marked(visual));
+        apply(visual, Vec::new());
+        assert!(!marked(visual));
+    }
 
     fn git_command(root: &std::path::Path, args: &[&str]) -> std::process::Command {
         let mut command = std::process::Command::new("git");

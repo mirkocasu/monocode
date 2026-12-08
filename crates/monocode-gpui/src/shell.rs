@@ -1057,6 +1057,7 @@ impl Shell {
                 },
             ),
             cx.observe(&view, move |this, _, cx| {
+                this.track_background_work(id, cx);
                 if this
                     .session_preview
                     .as_ref()

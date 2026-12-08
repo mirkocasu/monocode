@@ -60,6 +60,11 @@ impl Conversation {
         true
     }
 
+    /// Commands or subagents the provider reports as still running.
+    pub(crate) fn has_background_work(&self) -> bool {
+        !self.background.is_empty()
+    }
+
     /// The answer is finished and the turn stays open only for background work
     /// or a possible self-wake.
     pub(crate) fn background_yielded(&self) -> bool {
