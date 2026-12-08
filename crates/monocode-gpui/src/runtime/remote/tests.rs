@@ -512,6 +512,65 @@ fn a_dropped_poll_does_not_end_the_observed_run() {
 }
 
 #[test]
+fn the_status_returns_after_a_dropped_poll_even_if_the_host_did_not_change() {
+    let dir = Directory::new();
+    let store = dir.store();
+    let mut binding = binding(&store);
+    binding.session_id = Some("host-session".into());
+    journal(&store, &binding).unwrap();
+    let mut polls = 0;
+    let host = Host::new(move |_| {
+        polls += 1;
+        if (2..=3).contains(&polls) {
+            return None;
+        }
+        // The run is quiet: the revision does not move until it ends.
+        Some(
+            json!({"kind":"snapshot","value":snapshot(if polls<7 {"running"}else{"idle"},if polls<7 {1}else{2})}),
+        )
+    });
+    let (tx, rx) = async_channel::unbounded();
+    let (_controls_tx, controls) = std::sync::mpsc::channel();
+    let turn = TurnRequest {
+        remote_action: Some(json!({"type":"attach"})),
+        ..Default::default()
+    };
+    let client = host.client.clone();
+    let summary = binding.summary.clone();
+    let worker = thread::spawn(move || {
+        run_with_client(
+            client,
+            summary,
+            String::new(),
+            Settings::default(),
+            turn,
+            controls,
+            store,
+            Arc::new(AtomicBool::new(false)),
+            tx,
+        )
+    });
+    let mut statuses = Vec::new();
+    loop {
+        let update = receive(&rx);
+        statuses.push(update.status.clone());
+        if update.finished() {
+            break;
+        }
+    }
+    worker.join().unwrap();
+    let dropped = statuses
+        .iter()
+        .rposition(|status| status.starts_with("Reconnecting"))
+        .expect("the dropped polls are shown");
+    assert_eq!(
+        statuses[dropped + 1],
+        "Working…",
+        "the first poll back restores the status: {statuses:?}"
+    );
+}
+
+#[test]
 fn only_a_host_that_refuses_the_session_ends_observation() {
     for refused in [
         "Host rejected request: Unknown session",

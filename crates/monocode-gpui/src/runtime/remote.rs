@@ -928,6 +928,8 @@ pub(crate) fn run_with_client(
         let mut last_revision = None;
         let mut last_running = false;
         let mut last_starting = false;
+        // The last poll failed and the view was told it is reconnecting.
+        let mut reconnecting = false;
         let mut current_question = None;
         let mut waits_left = RUN_START_POLLS;
         let mut control_commands = Vec::<Value>::new();
@@ -944,6 +946,7 @@ pub(crate) fn run_with_client(
                 if cancel.load(Ordering::Relaxed) || !is_transient(&error) {
                     return Err(error);
                 }
+                reconnecting = true;
                 let mut next = update("Reconnecting to the host…", None);
                 next.start = latest_rows.len();
                 if tx.send_blocking(next).is_err() || !pause(&tx, &cancel, false) {
@@ -963,8 +966,10 @@ pub(crate) fn run_with_client(
                 && run_starts_at.is_some_and(|at| revision.is_none_or(|seen| seen < at));
             // The host bumps the revision on every change, so a poll that finds
             // the same one has nothing to publish, store or project. A wait that
-            // ends without a run still owes the view its final update.
+            // ends without a run still owes the view its final update, and so
+            // does the first poll after a failure, which restores the status.
             if revision.is_none()
+                || reconnecting
                 || revision != last_revision
                 || running != last_running
                 || starting
@@ -1042,6 +1047,7 @@ pub(crate) fn run_with_client(
                 tx.send_blocking(next).map_err(|_| WINDOW_CLOSED)?;
                 last_revision = revision;
                 last_running = running;
+                reconnecting = false;
             }
             last_starting = starting;
             if starting {
