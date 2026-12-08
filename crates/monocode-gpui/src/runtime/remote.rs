@@ -1071,6 +1071,10 @@ pub(crate) fn run_with_client(
                 stopping_run = Some(run_id.into());
             }
             while let Ok(control) = controls.try_recv() {
+                // Remote hosts list no stoppable tasks.
+                if matches!(control.decision, Decision::StopTask) {
+                    continue;
+                }
                 let mut next = command("approve", Some(&id));
                 next["runId"] = snapshot["runId"].clone();
                 next["requestId"] = json!(
@@ -1098,7 +1102,7 @@ pub(crate) fn run_with_client(
                         next["type"] = json!("answer");
                         next["reply"] = reply(question, answers);
                     }
-                    Decision::KeepOpen => continue,
+                    Decision::KeepOpen | Decision::StopTask => continue,
                     Decision::Always => {
                         return Err("This remote host cannot remember permissions".into());
                     }

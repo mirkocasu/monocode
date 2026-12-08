@@ -130,7 +130,22 @@ pub(super) struct State {
     oauth_personal: bool,
     /// One sign-in per turn, so a rejected authenticate fails instead of looping.
     auth_attempted: bool,
+    /// Antigravity subagent rows whose child work is read from disk.
+    trails: HashMap<String, TrailWatch>,
+    trail_poll: Option<Instant>,
+    /// Antigravity's data directory, when not the user's own (tests).
+    agy_home: Option<std::path::PathBuf>,
 }
+/// What a subagent row last showed of its child's transcript.
+#[derive(Default)]
+struct TrailWatch {
+    child: Option<String>,
+    stamp: Option<(u64, Option<std::time::SystemTime>)>,
+    live: bool,
+    reported: bool,
+}
+/// How often a subagent's transcript is checked for new steps.
+const TRAIL_POLL: Duration = Duration::from_millis(500);
 #[cfg(test)]
 impl State {
     /// A session already past `session/new`, answering permission requests.
@@ -385,12 +400,45 @@ impl Protocol {
     /// Antigravity has yielded while its drain holds the turn open for
     /// background work, and it has spoken and is quiet. Any activity of its
     /// own, a question, an approval or a prompt sent back ends the yield.
+    /// agy keeps a prompt open until a command it handed to the background
+    /// exits, though its agent has answered and waits (captured on 1.5.26:
+    /// "launched." at 8s, `end_turn` only when the command ended at 48s). A
+    /// prompt sent then ends the open one at once and is answered while the
+    /// command runs on, so the turn is yielded like a drained one: the agent's
+    /// last word is text that has stood quiet, and all that still runs is
+    /// listed background work.
+    fn agy_prompt_idle(&self) -> bool {
+        self.acp.stage == Stage::Prompt
+            && self.acp.last_text
+            && !self.acp.cancelling
+            && !self.acp.published_background.is_empty()
+            && self
+                .acp
+                .last_agent_activity
+                .is_some_and(|at| at.elapsed() >= DRAIN_QUIET)
+            && self
+                .tools
+                .iter()
+                .filter(|(_, tool)| tool.state == ToolState::Running)
+                .all(|(id, _)| {
+                    self.acp.delisted.contains(id)
+                        || self
+                            .acp
+                            .published_background
+                            .iter()
+                            .any(|task| &task.id == id)
+                })
+    }
     pub(super) fn sync_agy_yielded(&mut self, events: &mut Vec<Event>) {
         if self.request.kind != Kind::Antigravity {
             return;
         }
-        let yielded = self.acp.stage == Stage::Drain
-            && self.acp.settled
+        let idle = match self.acp.stage {
+            Stage::Drain => self.acp.settled,
+            Stage::Prompt => self.agy_prompt_idle(),
+            _ => false,
+        };
+        let yielded = idle
             && !self.done
             && !self.acp.cancelling
             && self.acp.question_answer.is_none()
@@ -499,6 +547,11 @@ impl Protocol {
     }
 
     fn acp_tick_events(&mut self, stdin: &mut impl Write) -> Result<Vec<Event>, String> {
+        if !self.done {
+            let mut notices = std::mem::take(&mut self.acp.notices);
+            self.agy_trails(&mut notices, false);
+            self.acp.notices = notices;
+        }
         if self
             .acp
             .deadline
@@ -555,6 +608,7 @@ impl Protocol {
                 self.acp.drain_finish = None;
                 self.acp.last_text = false;
                 self.done = true;
+                self.agy_trails(&mut events, true);
                 self.clear_agy_background_state();
                 self.sync_agy_background(&mut events);
                 events.push(Event::Done);
@@ -1368,7 +1422,10 @@ impl Protocol {
         self.acp.deadline = None;
         if self.acp.cancelling {
             self.done = true;
-            return Ok(vec![Event::Done]);
+            let mut events = Vec::new();
+            self.agy_trails(&mut events, true);
+            events.push(Event::Done);
+            return Ok(events);
         }
         if let Some(error) = v.get("error").filter(|error| !error.is_null()) {
             self.acp_failure(error, false, stdin)?;
@@ -1625,6 +1682,7 @@ impl Protocol {
                 } else {
                     self.done = true;
                     if self.request.kind == Kind::Antigravity {
+                        self.agy_trails(&mut events, true);
                         self.clear_agy_background_state();
                         self.sync_agy_background(&mut events);
                     }
@@ -1704,9 +1762,11 @@ impl Protocol {
                     self.acp.saw_activity = true;
                     return;
                 };
-                passive = self.request.kind == Kind::Antigravity
-                    && self.acp.stage == Stage::Drain
-                    && self.acp.background_ids.contains(id);
+                // In any stage: a prompt sent while yielded reopens
+                // `Stage::Prompt`, and the task's output must not then undo
+                // the answer that the turn's end would yield on.
+                passive =
+                    self.request.kind == Kind::Antigravity && self.acp.background_ids.contains(id);
                 if !passive {
                     self.acp.last_text = false;
                     self.acp.saw_activity = true;
@@ -1922,6 +1982,100 @@ impl Protocol {
     /// tracked background task (daemon command, backgrounded command,
     /// subagent) is alive: the process, and the agent's own wake-up output,
     /// belong to this turn.
+    /// Show each Antigravity subagent's own work on its row: the child's
+    /// steps as they land and its report once sent. The row reads as running
+    /// while its task is listed; the call itself keeps the state agy gave it,
+    /// so this never holds the turn. `force` skips the poll interval.
+    fn agy_trails(&mut self, events: &mut Vec<Event>, force: bool) {
+        if self.request.kind != Kind::Antigravity
+            || self.acp.agent_tools.is_empty()
+            || self.acp.session.is_empty()
+            || (!force && self.acp.trail_poll.is_some_and(|at| Instant::now() < at))
+        {
+            return;
+        }
+        self.acp.trail_poll = Some(Instant::now() + TRAIL_POLL);
+        // Tests read only the home they set, never the user's own.
+        let home = if cfg!(test) { None } else { agy_trail::home() };
+        let Some(root) = self.acp.agy_home.clone().or(home) else {
+            return;
+        };
+        let parent = self.acp.session.clone();
+        let mut ids: Vec<String> = self.acp.agent_tools.iter().cloned().collect();
+        ids.sort();
+        let mut delisted = false;
+        for id in ids {
+            if !self.tools.contains_key(&id) {
+                continue;
+            }
+            let known = self
+                .acp
+                .trails
+                .get(&id)
+                .and_then(|watch| watch.child.clone());
+            let Some(child) = known.or_else(|| agy_trail::child_of(&root, &parent, &id)) else {
+                continue;
+            };
+            self.acp.subagent_conv_ids.insert(child.clone(), id.clone());
+            let path = agy_trail::transcript(&root, &child);
+            let stamp = std::fs::metadata(&path)
+                .ok()
+                .map(|meta| (meta.len(), meta.modified().ok()));
+            let listed = !self.done
+                && self.acp.active_tools.iter().any(|task| task.id == id)
+                && !self.acp.delisted.contains(&id);
+            let watch = self.acp.trails.entry(id.clone()).or_default();
+            watch.child = Some(child.clone());
+            let changed = stamp.is_some() && stamp != watch.stamp;
+            let live = listed && !watch.reported;
+            if !changed && live == watch.live {
+                continue;
+            }
+            watch.stamp = stamp;
+            let trail = changed
+                .then(|| std::fs::read_to_string(&path).ok())
+                .flatten()
+                .map(|text| {
+                    agy_trail::parse(&text, &child, &parent, &self.request.cwd.to_string_lossy())
+                });
+            let reported_now = trail
+                .as_ref()
+                .is_some_and(|trail| trail.report.is_some() && !watch.reported);
+            watch.reported |= reported_now;
+            let live = listed && !watch.reported;
+            watch.live = live;
+            let Some(call) = self.tools.get_mut(&id) else {
+                continue;
+            };
+            if let Some(trail) = trail {
+                if let Some(run) = call.agent_mut() {
+                    if !run.ids.contains(&child) {
+                        run.ids.push(child.clone());
+                    }
+                    for step in trail.steps {
+                        run.upsert(step);
+                    }
+                }
+                if let Some(report) = trail.report {
+                    call.output = report.into();
+                }
+            }
+            let mut shown = call.clone();
+            if live {
+                shown.state = ToolState::Running;
+            }
+            events.push(Event::Tool(shown));
+            // The child said it reported: that, not a guess from the
+            // parent's silence, delists its row.
+            if reported_now && listed {
+                self.acp.delisted.insert(id.clone());
+                delisted = true;
+            }
+        }
+        if delisted {
+            self.sync_agy_background(events);
+        }
+    }
     fn agy_holds_turn(&self) -> bool {
         !self.acp.cancelling
             && (!self.acp.active_tools.is_empty()
@@ -2059,19 +2213,12 @@ impl Protocol {
                     .get(target)
                     .cloned()
                     .unwrap_or_else(|| target.to_owned());
+                // An id agy never reported (a command it moved to the
+                // background tells only the model) is left alone: agy ends
+                // the killed call with its own `failed` frame, which removes
+                // exactly that task (captured on 1.5.26, daemon or not).
                 if !mapped.is_empty() && self.acp.active_tools.iter().any(|t| t.id == mapped) {
                     self.remove_agy_task(&mapped);
-                } else {
-                    let removed: Vec<String> = self
-                        .acp
-                        .active_tools
-                        .iter()
-                        .filter(|task| !task.agent)
-                        .map(|task| task.id.clone())
-                        .collect();
-                    for removed_id in removed {
-                        self.remove_agy_task(&removed_id);
-                    }
                 }
                 self.sync_agy_background(events);
                 return;
@@ -2803,6 +2950,7 @@ pub(super) fn respond(
         Decision::Deny
         | Decision::Always
         | Decision::KeepOpen
+        | Decision::StopTask
         | Decision::Answer(_)
         | Decision::Steer(_) => ["reject_once", "reject_always"],
     };
@@ -4159,6 +4307,85 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_subagent_rows_show_the_child_transcript_and_its_report() {
+        let update =
+            |u: Value| json!({"method":"session/update","params":{"sessionId":"s","update":u}});
+        let root = tempfile::tempdir().unwrap();
+        let brain = |conversation: &str| {
+            root.path()
+                .join("brain")
+                .join(conversation)
+                .join(".system_generated")
+        };
+        let write = |path: std::path::PathBuf, body: String| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        };
+        let (mut p, _) = prompting(protocol(Kind::Antigravity));
+        p.acp.agy_home = Some(root.path().to_owned());
+        for status in ["in_progress", "completed"] {
+            p.frame(
+                update(json!({
+                    "sessionUpdate": "tool_call", "toolCallId": "sub", "name": "invoke_subagent",
+                    "kind": "other", "title": "Run invoke_subagent", "status": status,
+                    "rawInput": {"TypeName": "self", "Role": "Inspector", "Prompt": "Count"}
+                })),
+                &mut Vec::new(),
+            )
+            .unwrap();
+        }
+        write(
+            brain("s").join("subagents/kid.json"),
+            json!({"conversationId":"kid"}).to_string(),
+        );
+        write(
+            brain("kid").join("messages/m.json"),
+            json!({"sender":"s","sourceMetadata":{"tool":{"toolCall":{"id":"sub"}}}}).to_string(),
+        );
+        let mut lines = vec![
+            json!({"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"run_command","args":{"CommandLine":"\"ls\""}}]}).to_string(),
+        ];
+        write(brain("kid").join("logs/transcript.jsonl"), lines.join("\n"));
+        let row = |events: &[Event]| {
+            events.iter().rev().find_map(|event| match event {
+                Event::Tool(call) if call.id == "sub" => Some(call.clone()),
+                _ => None,
+            })
+        };
+        let mut events = Vec::new();
+        p.agy_trails(&mut events, true);
+        let live = row(&events).expect("the row shows the child's work");
+        assert_eq!(live.state, ToolState::Running);
+        let Some(Panel::Agent(run)) = &live.panel else {
+            panic!("an agent row");
+        };
+        assert_eq!(run.ids, ["kid"]);
+        assert_eq!(run.steps.len(), 1);
+        assert_eq!(run.steps[0].state, Some(ToolState::Running));
+        // The call itself never holds the turn for the row's sake.
+        assert_eq!(p.tools["sub"].state, ToolState::Completed);
+        // An unchanged transcript sends nothing again.
+        let mut quiet = Vec::new();
+        p.agy_trails(&mut quiet, true);
+        assert!(row(&quiet).is_none());
+
+        lines.push(json!({"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","content":"calc.py"}).to_string());
+        lines.push(json!({"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"send_message","args":{"Message":"\"one file\"","Recipient":"\"s\""}}]}).to_string());
+        write(brain("kid").join("logs/transcript.jsonl"), lines.join("\n"));
+        let mut events = Vec::new();
+        p.agy_trails(&mut events, true);
+        let done = row(&events).unwrap();
+        assert_eq!(done.state, ToolState::Completed);
+        assert_eq!(done.agent_report(), Some("one file"));
+        let Some(Panel::Agent(run)) = &done.panel else {
+            panic!("an agent row");
+        };
+        assert_eq!(run.steps[0].state, Some(ToolState::Completed));
+        assert!(p.acp.delisted.contains("sub"));
+        assert!(p.acp.published_background.is_empty());
+    }
+
+    #[test]
     fn antigravity_failed_invoke_subagent_does_not_linger_in_background() {
         let bg = |events: &[Event]| {
             events.iter().rev().find_map(|event| match event {
@@ -4319,6 +4546,55 @@ mod tests {
             )
             .unwrap();
         assert_eq!(bg(&exited), Some(Vec::new()));
+    }
+
+    #[test]
+    fn antigravity_killing_one_unreported_task_keeps_the_others_listed() {
+        let (mut p, _) = prompting(protocol(Kind::Antigravity));
+        let mut out = Vec::new();
+        for (id, command) in [
+            ("alpha", "sleep 400; echo alpha"),
+            ("beta", "sleep 410; echo beta"),
+        ] {
+            p.frame(
+                session_update(json!({
+                    "sessionUpdate": "tool_call", "toolCallId": id, "name": "run_command",
+                    "kind": "execute", "title": command, "status": "in_progress",
+                    "rawInput": {"CommandLine": command, "IsDaemon": false, "WaitMsBeforeAsync": 500}
+                })),
+                &mut out,
+            )
+            .unwrap();
+        }
+        p.frame(text_frame("both launched."), &mut out).unwrap();
+        assert_eq!(listed(&p), ["alpha", "beta"]);
+        // agy names the task by an id it only ever told the model.
+        for status in ["in_progress", "completed"] {
+            p.frame(
+                session_update(json!({
+                    "sessionUpdate": "tool_call", "toolCallId": "kill", "name": "manage_task",
+                    "status": status,
+                    "rawInput": {"Action": "kill", "TaskId": "s/task-2"}
+                })),
+                &mut out,
+            )
+            .unwrap();
+        }
+        assert_eq!(listed(&p), ["alpha", "beta"]);
+        p.frame(
+            session_update(json!({
+                "sessionUpdate": "tool_call_update", "toolCallId": "alpha", "status": "failed",
+                "content": [{"type":"content","content":{"type":"text","text":"Command was terminated by signal or canceled."}}]
+            })),
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(listed(&p), ["beta"]);
+        // The agent confirms and goes quiet: beta alone runs, so it waits.
+        p.frame(text_frame("alpha cancelled, beta still runs."), &mut out)
+            .unwrap();
+        p.acp.last_agent_activity = Some(Instant::now() - DRAIN_QUIET);
+        assert_eq!(flags(&p.acp_tick(&mut out).unwrap()), vec![true]);
     }
 
     #[test]
@@ -4898,6 +5174,106 @@ mod tests {
                 Event::Text("\n\nall done".into())
             ]
         );
+    }
+
+    /// Output of a listed background task is not the agent's activity in any
+    /// stage. A prompt sent while yielded reopens `Stage::Prompt`; if the
+    /// task's output lands between the answer and `end_turn`, the turn must
+    /// still yield, or messages typed next wait in the queue until the agent
+    /// happens to speak again.
+    #[test]
+    fn antigravity_prompt_held_open_by_a_background_command_yields_once_quiet() {
+        let (mut p, _) = prompting(protocol(Kind::Antigravity));
+        p.acp.session = "s".into();
+        let mut out = Vec::new();
+        // As captured: a command handed to the background after 500ms stays
+        // `in_progress` and agy answers, but sends no `end_turn` until it exits.
+        p.frame(
+            session_update(json!({
+                "sessionUpdate": "tool_call", "toolCallId": "watch", "name": "run_command",
+                "kind": "execute", "title": "python3 watch.py", "status": "in_progress",
+                "rawInput": {"CommandLine": "python3 watch.py", "IsDaemon": false, "WaitMsBeforeAsync": 500}
+            })),
+            &mut out,
+        )
+        .unwrap();
+        p.frame(text_frame("launched."), &mut out).unwrap();
+        assert_eq!(listed(&p), ["watch"]);
+        let mut events = Vec::new();
+        p.sync_agy_yielded(&mut events);
+        assert!(flags(&events).is_empty(), "not while the answer is fresh");
+
+        p.acp.last_agent_activity = Some(Instant::now() - DRAIN_QUIET);
+        assert_eq!(flags(&p.acp_tick(&mut out).unwrap()), vec![true]);
+        // The command's own output does not take the yield back.
+        p.frame(
+            session_update(json!({
+                "sessionUpdate": "tool_call_update", "toolCallId": "watch",
+                "status": "in_progress", "content": [{"type":"content","content":{"type":"text","text":"tick"}}]
+            })),
+            &mut out,
+        )
+        .unwrap();
+        assert!(flags(&p.acp_tick(&mut out).unwrap()).is_empty());
+        assert!(p.acp.published_yielded);
+
+        // A prompt sent now reopens the turn; agy ends the held one, whose
+        // late `end_turn` belongs to the older request and is ignored.
+        let held = p.acp.sequence;
+        p.acp_replace_prompt(json!([{"type":"text","text":"2+2?"}]), &mut out)
+            .unwrap();
+        let mut events = Vec::new();
+        p.sync_agy_yielded(&mut events);
+        assert_eq!(flags(&events), vec![false]);
+        let stale = p
+            .frame(
+                json!({"id": held, "result": {"stopReason": "end_turn"}}),
+                &mut out,
+            )
+            .unwrap();
+        assert!(!stale.iter().any(|event| matches!(event, Event::Done)));
+        assert_eq!(p.acp.stage, Stage::Prompt);
+
+        // A tool of the agent's own is work, not waiting.
+        let (mut busy, _) = prompting(protocol(Kind::Antigravity));
+        busy.frame(text_frame("checking"), &mut out).unwrap();
+        busy.frame(
+            session_update(json!({
+                "sessionUpdate": "tool_call", "toolCallId": "read", "name": "view_file",
+                "kind": "read", "title": "File a.rs", "status": "in_progress"
+            })),
+            &mut out,
+        )
+        .unwrap();
+        busy.acp.last_agent_activity = Some(Instant::now() - DRAIN_QUIET);
+        assert!(flags(&busy.acp_tick(&mut out).unwrap()).is_empty());
+    }
+
+    #[test]
+    fn antigravity_background_output_before_end_turn_still_yields() {
+        let progress = |id: &str| {
+            session_update(json!({
+                "sessionUpdate": "tool_call_update", "toolCallId": id, "status": "in_progress",
+                "rawOutput": {"output": "polling...", "exit_code": null}
+            }))
+        };
+        let mut p = yielded_with(&[("d1", "python3 watch.py --interval 60")]);
+        let mut out = Vec::new();
+        let message = crate::follow_up::Message {
+            id: "queued".into(),
+            text: "write a handoff".into(),
+            ..Default::default()
+        };
+        p.steer(message, &mut out).unwrap();
+        assert_eq!(p.acp.stage, Stage::Prompt);
+        p.frame(text_frame("handoff ready"), &mut out).unwrap();
+        p.frame(progress("d1"), &mut out).unwrap();
+        let end_turn = json!({"id": p.acp.sequence, "result": {"stopReason": "end_turn"}});
+        let events = p.frame(end_turn, &mut out).unwrap();
+        assert_eq!(p.acp.stage, Stage::Drain);
+        assert_eq!(flags(&events), vec![true]);
+        assert!(!p.done);
+        assert_eq!(listed(&p), ["d1"]);
     }
 
     /// An answer that never yielded keeps streaming into one message.

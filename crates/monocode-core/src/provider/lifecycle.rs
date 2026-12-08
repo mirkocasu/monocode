@@ -137,6 +137,24 @@ impl Protocol {
         Ok(events)
     }
 
+    /// Stops one listed background task and leaves the turn running. Only
+    /// Claude can stop a single task (`stop_task`); the listing updates when
+    /// Claude reports the task's end.
+    pub(super) fn stop_background_task(
+        &mut self,
+        task: &str,
+        stdin: &mut impl Write,
+    ) -> Result<(), String> {
+        if self.request.kind.wire() != Wire::Claude
+            || !self.activities.claude_background.contains_key(task)
+        {
+            return Ok(());
+        }
+        write_json(
+            stdin,
+            json!({"type":"control_request","request_id":format!("native-stop-task-{}", CONTROL_SEQUENCE.fetch_add(1, Ordering::Relaxed)),"request":{"subtype":"stop_task","task_id":task}}),
+        )
+    }
     /// A user Stop uses the provider's cancellation API before transport
     /// teardown. A cancelled turn that still has to settle before its process
     /// can be reused leaves `done` unset.

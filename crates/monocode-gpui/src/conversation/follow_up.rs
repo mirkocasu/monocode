@@ -2287,6 +2287,55 @@ mod tests {
             .unwrap();
     }
 
+    /// The meter's values never shrink below their text: a squeezed box let
+    /// "34% · cache cold" paint past the composer's right edge.
+    #[gpui::test]
+    fn session_meter_box_holds_its_text(cx: &mut TestAppContext) {
+        use gpui::px;
+        let window = conversation(cx);
+        window
+            .update(cx, |view, _, cx| {
+                view.summary.has_messages = true;
+                view.composer
+                    .set_context(Some(monocode_core::context::Usage {
+                        used: 340_000,
+                        window: Some(1_000_000),
+                        ..Default::default()
+                    }));
+                cx.notify();
+            })
+            .unwrap();
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.refresh().unwrap();
+        let meter = visual.debug_bounds("session-meter").unwrap();
+        let text = visual.update(|window, _| {
+            let run = gpui::TextRun {
+                len: "34%".len(),
+                font: gpui::font(".SystemUIFont"),
+                color: gpui::black(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            window
+                .text_system()
+                .shape_line("34%".into(), px(12.), &[run], None)
+                .width
+        });
+        // Padding, ring and its gap, then the text.
+        assert!(text > px(10.), "the test platform measures text: {text:?}");
+        assert!(
+            meter.size.width >= px(6. + 14. + 6. + 6.) + text,
+            "meter {:?} narrower than its text {text:?}",
+            meter.size
+        );
+        let viewport = visual.update(|window, _| window.viewport_size());
+        assert!(
+            meter.right() <= viewport.width,
+            "meter {meter:?} past {viewport:?}"
+        );
+    }
+
     #[gpui::test]
     fn plain_steer_delivers_past_queued_message(cx: &mut TestAppContext) {
         let window = conversation(cx);

@@ -15,36 +15,6 @@ pub(crate) fn ring(ratio: f32) -> impl IntoElement {
     progress_ring(ratio, color)
 }
 
-/// The footer's meter: a 20px ring with the percentage inside it.
-pub(crate) fn labeled_ring(ratio: f32) -> impl IntoElement {
-    let color = if ratio >= 0.9 {
-        gpui::rgb(crate::ui::DANGER).into()
-    } else if ratio >= 0.75 {
-        gpui::rgb(crate::ui::WARNING).into()
-    } else {
-        content(0.6)
-    };
-    let percent = ((ratio as f64) * 100.).round() as u64;
-    div()
-        .relative()
-        .size(px(20.))
-        .flex_shrink_0()
-        .child(ring_of(20., ratio, color))
-        .child(
-            div()
-                .absolute()
-                .inset_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(8.))
-                .font_weight(gpui::FontWeight::MEDIUM)
-                .font_features(crate::ui::tabular())
-                .text_color(content(0.9))
-                .child(percent.to_string()),
-        )
-}
-
 pub(crate) fn progress_ring(ratio: f32, color: gpui::Hsla) -> impl IntoElement {
     div().size(px(14.)).child(ring_of(14., ratio, color))
 }

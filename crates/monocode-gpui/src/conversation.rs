@@ -159,9 +159,6 @@ pub(crate) struct Conversation {
     pr_busy: bool,
     work_item_write: Option<async_channel::Receiver<()>>,
     meter_open: bool,
-    /// Whether the last paint showed only the ring, and how many times the
-    /// capsule has grown out of that: each growth is one morph animation.
-    meter_morph: std::cell::Cell<(Option<bool>, u32)>,
     stats_anchor: AnchorSlot,
     stats_countdown: crate::context_meter::CacheCountdown,
     /// The auto-compact switch was turned off: messages keep the full history
@@ -792,7 +789,6 @@ impl Conversation {
             pr_busy: false,
             work_item_write: None,
             meter_open: false,
-            meter_morph: Default::default(),
             stats_anchor: AnchorSlot::default(),
             stats_countdown: Default::default(),
             keep_full_history: false,
@@ -3201,7 +3197,7 @@ impl Conversation {
     }
 
     /// The footer's session meter: context ring, spend and prompt-cache state
-    /// in one capsule, with the details and the auto-compact switch in a
+    /// as one bar trigger, with the details and the auto-compact switch in a
     /// popover. Each part is hidden when the provider cannot tell.
     fn session_meter(
         &self,
@@ -3210,10 +3206,6 @@ impl Conversation {
         cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
         use monocode_core::context::{self as stats_mod, CacheState};
-        /// How long the ring takes to grow into the full capsule.
-        const METER_MORPH: std::time::Duration = std::time::Duration::from_millis(320);
-        /// The widest the cost and cache values get; the unroll opens up to it.
-        const METER_VALUES_MAX: f32 = 140.;
 
         let stats = stats_mod::SessionStats::from_turns(self.turn.receipts().values());
         let has_stats = stats.started_at.is_some();
@@ -3224,7 +3216,6 @@ impl Conversation {
             .then(|| stats_mod::cache_state(&stats, ttl, now, self.turn.busy()))
             .flatten();
         let amber: gpui::Hsla = gpui::rgb(crate::ui::WARNING).into();
-        let green: gpui::Hsla = gpui::rgb(crate::ui::SUCCESS).into();
         let approx = if stats.cost_partial { "≥" } else { "" };
         let cost = has_stats
             .then(|| {
@@ -3233,30 +3224,23 @@ impl Conversation {
                     .map(|usd| format!("{approx}{}", stats_mod::format_cost(usd)))
             })
             .flatten();
-        // The capsule shows the state as a dot and a short value; the words
-        // live in the popover and the accessible label.
-        let (cache_label, cache_dot): (Option<String>, Option<(String, gpui::Hsla, bool)>) =
-            match cache {
-                Some(CacheState::Live) => (
-                    Some("cache live".into()),
-                    Some(("live".into(), green, false)),
-                ),
-                Some(CacheState::Cold) => (
-                    Some("cache cold".into()),
-                    Some(("cold".into(), content(0.35), true)),
-                ),
-                Some(CacheState::Warm {
-                    remaining_ms,
-                    warning,
-                }) => {
-                    let short = stats_mod::format_countdown(remaining_ms);
-                    (
-                        Some(format!("cache {short}")),
-                        Some((short, if warning { amber } else { content(0.35) }, false)),
-                    )
-                }
-                None => (None, None),
-            };
+        // The bar shows the cache state as a short word; amber when it is
+        // about to expire.
+        let (cache_label, cache_warning) = match cache {
+            Some(CacheState::Live) => (Some("cache live".to_string()), false),
+            Some(CacheState::Cold) => (Some("cache cold".to_string()), false),
+            Some(CacheState::Warm {
+                remaining_ms,
+                warning,
+            }) => (
+                Some(format!(
+                    "cache {}",
+                    stats_mod::format_countdown(remaining_ms)
+                )),
+                warning,
+            ),
+            None => (None, false),
+        };
         self.stats_countdown.sync(
             cache,
             cx,
@@ -3267,7 +3251,7 @@ impl Conversation {
         let auto_on = auto_available && !self.keep_full_history;
         let pending = auto_on && self.cache_compaction_pending();
         let ratio = context.and_then(|usage| usage.meter_ratio());
-        if !show_context && cost.is_none() && cache_dot.is_none() && !auto_available {
+        if !show_context && cost.is_none() && cache_label.is_none() && !auto_available {
             return None;
         }
         let open = self.meter_open;
@@ -3301,154 +3285,99 @@ impl Conversation {
         .flatten()
         .collect::<Vec<_>>()
         .join(", ");
-        let separator = || {
-            div()
-                .w(px(1.))
-                .h(px(10.))
-                .flex_shrink_0()
-                .bg(content(0.12))
-                .into_any_element()
-        };
-        let mut extras: Vec<gpui::AnyElement> = Vec::new();
-        if let Some(cost) = cost.clone() {
-            extras.push(
+        // Styled as the bar's other triggers: an icon (the ring) and plain
+        // text, with the values joined by middle dots.
+        let mut values: Vec<gpui::AnyElement> = Vec::new();
+        if show_context {
+            values.push(
                 div()
-                    .text_color(content(1.))
-                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .child(format!(
+                        "{}%",
+                        (f64::from(ratio.unwrap_or(0.)) * 100.).round() as u64
+                    ))
+                    .into_any_element(),
+            );
+        }
+        if let Some(cost) = cost.clone() {
+            values.push(
+                div()
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
                     .child(cost)
                     .into_any_element(),
             );
         }
-        if let Some((short, color, hollow)) = cache_dot.clone() {
-            extras.push(
+        if let Some(label) = cache_label.clone() {
+            values.push(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap(px(5.))
-                    .child(
-                        div()
-                            .size(px(6.))
-                            .flex_shrink_0()
-                            .rounded_full()
-                            .when(hollow, |d| d.border(px(1.25)).border_color(color))
-                            .when(!hollow, |d| d.bg(color)),
-                    )
-                    .child(
-                        div()
-                            .when(color == amber, |d| d.text_color(amber))
-                            .child(short),
-                    )
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .when(cache_warning, |d| d.text_color(amber))
+                    .child(label)
                     .into_any_element(),
             );
         }
-        // With only the ring (and maybe the bolt) there is nothing to frame:
-        // the outline and the lopsided padding made it a pill around one dot.
-        let bare = extras.is_empty();
-        // The first paint, and a paint that shrinks back to the ring, take no
-        // animation. Growing into the pill morphs: the outline fades in and the
-        // values unroll beside the ring.
-        let (was_bare, morphs) = self.meter_morph.get();
-        let morphs = if was_bare.is_some_and(|was| was != bare) {
-            morphs + 1
-        } else {
-            morphs
-        };
-        self.meter_morph.set((Some(bare), morphs));
-        let animate = morphs > 0 && !bare && !cx.reduce_motion();
-        let lead = show_context;
-        let mut capsule_children: Vec<gpui::AnyElement> = Vec::new();
+        let mut children: Vec<gpui::AnyElement> = Vec::new();
         if show_context {
-            capsule_children
-                .push(crate::context_meter::labeled_ring(ratio.unwrap_or(0.)).into_any_element());
-        }
-        if !extras.is_empty() {
-            let mut row = div()
-                .flex()
-                .items_center()
-                .flex_shrink_0()
-                .gap(px(7.))
-                .overflow_hidden()
-                .when(lead, |d| d.pl(px(7.)));
-            for (ix, part) in extras.into_iter().enumerate() {
-                if lead || ix > 0 {
-                    row = row.child(separator());
-                }
-                row = row.child(part);
-            }
-            // The values clip to a width that opens up to their own.
-            capsule_children.push(if animate {
-                gpui::AnimationExt::with_animation(
-                    row,
-                    ("session-meter-values", morphs),
-                    gpui::Animation::new(METER_MORPH).with_easing(gpui::ease_out_quint()),
-                    |el, t| {
-                        if t >= 1. {
-                            el
-                        } else {
-                            el.max_w(px(METER_VALUES_MAX * t)).opacity(t)
-                        }
-                    },
-                )
-                .into_any_element()
-            } else {
-                row.into_any_element()
-            });
-        }
-        // The bolt marks auto-compact as on, beside the last value.
-        if auto_on {
-            capsule_children.push(
+            children.push(
                 div()
-                    .when(!bare || lead, |d| d.ml(px(7.)))
-                    .child(icon("zap", 12.).text_color(content(0.7)))
+                    .flex_shrink_0()
+                    .mr(px(6.))
+                    .child(crate::context_meter::ring(ratio.unwrap_or(0.)))
+                    .into_any_element(),
+            );
+        }
+        for (ix, value) in values.into_iter().enumerate() {
+            if ix > 0 {
+                children.push(
+                    div()
+                        .flex_shrink_0()
+                        .px(px(5.))
+                        .text_color(content(0.3))
+                        .child("·")
+                        .into_any_element(),
+                );
+            }
+            children.push(value);
+        }
+        // The bolt marks auto-compact as on, after the last value.
+        if auto_on {
+            children.push(
+                div()
+                    .flex_shrink_0()
+                    .when(!children.is_empty(), |d| d.ml(px(6.)))
+                    .child(icon("zap", 12.).text_color(content(0.55)))
                     .into_any_element(),
             );
         }
         let capsule = div()
             .id("session-meter")
+            .debug_selector(|| "session-meter".into())
             .role(Role::Button)
             .aria_label(format!("Session meter: {aria}"))
             .aria_expanded(open)
             .child(self.stats_anchor.probe())
             .flex_shrink_0()
-            .h(px(26.))
-            .rounded_full()
-            .border_1()
-            .border_color(if bare {
-                gpui::transparent_black()
-            } else {
-                content(0.12)
-            })
-            .when(bare, |d| d.px(px(5.)))
-            .when(!bare, |d| d.pl(px(6.)).pr(px(10.)))
+            .h(px(24.))
+            .px(px(6.))
+            .rounded_md()
             .flex()
             .items_center()
-            .text_size(px(11.))
-            .text_color(content(0.7))
+            .text_size(px(12.))
+            .text_color(content(0.55))
             .font_features(crate::ui::tabular())
             .cursor_pointer()
             .when(open, |d| d.bg(content(0.08)).text_color(content(1.)))
             .hover(|s| s.bg(content(0.08)).text_color(content(1.)))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .children(capsule_children)
+            .children(children)
             .on_click(cx.listener(|this, _, _, cx| {
                 this.meter_open = !this.meter_open;
                 cx.notify();
-            }));
-        let capsule = if animate {
-            gpui::AnimationExt::with_animation(
-                capsule,
-                ("session-meter-shell", morphs),
-                gpui::Animation::new(METER_MORPH).with_easing(gpui::ease_out_quint()),
-                |el, t| {
-                    el.border_color(content(0.12 * t))
-                        .pl(px(5. + t))
-                        .pr(px(5. + 5. * t))
-                },
-            )
-            .into_any_element()
-        } else {
-            capsule.into_any_element()
-        };
+            }))
+            .into_any_element();
 
         let popover_body = open.then(|| {
             let percent = |hit: Option<f64>| hit.map_or("n/a".to_string(), |h| format!("{h:.0}%"));
@@ -3675,6 +3604,8 @@ impl Conversation {
                 .when(pending, |d| {
                     d.child(
                         div()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
                             .text_size(px(11.))
                             .text_color(content(0.45))
                             .child("Compacts next"),
@@ -3875,8 +3806,12 @@ impl Conversation {
 
     // A solid submit, dimmed while empty; Stop while busy.
     fn action(&self, has_value: bool, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        // Stop outlives the spinner: a reply waiting on background tasks is still a live turn.
-        let busy = (self.turn.responding() || self.shell_running()) && !has_value;
+        // Stop outlives the spinner while the agent works. Once it has answered
+        // and only background tasks remain, the button sends again: each task
+        // has its own stop in the background card.
+        let busy = ((self.turn.responding() && !self.background.is_waiting())
+            || self.shell_running())
+            && !has_value;
         let modifiers = window.modifiers();
         let alternate = if cfg!(target_os = "macos") {
             modifiers.platform
@@ -6143,8 +6078,11 @@ mod yielded_stop_tests {
         transcript::{Role as RowRole, Row},
     };
 
+    /// Once the reply is in and only background tasks remain, the composer's
+    /// button sends again and does not end the turn; each task stops on its
+    /// own from its row.
     #[gpui::test]
-    fn stop_stays_available_while_the_reply_waits_on_background_tasks(cx: &mut TestAppContext) {
+    fn a_yielded_turn_sends_and_stops_tasks_one_by_one(cx: &mut TestAppContext) {
         let store = Store::open(Path::new(":memory:")).unwrap();
         let summary = store.create("claude", "/tmp").unwrap();
         let window = cx.update(|cx| {
@@ -6199,6 +6137,10 @@ mod yielded_stop_tests {
                 assert!(view.is_busy() && !view.responding());
             })
             .unwrap();
+        let (controls, received) = std::sync::mpsc::channel();
+        window
+            .update(cx, |view, _, _| view.turn.set_controls(controls))
+            .unwrap();
         let visual = &mut VisualTestContext::from_window(window.into(), cx);
         visual.refresh().unwrap();
         let button = visual.debug_bounds("send-or-stop").unwrap();
@@ -6207,10 +6149,28 @@ mod yielded_stop_tests {
         window
             .read_with(visual, |view, _| {
                 assert!(
-                    view.turn.stopping() || !view.is_busy(),
-                    "the Stop button must end a turn that only waits on background tasks"
+                    view.is_busy() && !view.turn.stopping(),
+                    "an empty composer must not end a turn that only waits on background tasks"
                 );
-                assert!(view.background.is_empty());
+                assert!(!view.background.is_empty());
+            })
+            .unwrap();
+        assert!(received.try_recv().is_err());
+        let stop = visual.debug_bounds("stop-background-dev").unwrap();
+        visual.simulate_click(stop.center(), Default::default());
+        visual.run_until_parked();
+        let control = received
+            .try_recv()
+            .expect("the row's stop must reach Claude");
+        assert_eq!(control.id, "dev");
+        assert!(matches!(
+            control.decision,
+            monocode_core::agent::Decision::StopTask
+        ));
+        window
+            .read_with(visual, |view, _| {
+                assert!(view.is_busy() && !view.turn.stopping());
+                assert!(view.background.is_stopping("dev"));
             })
             .unwrap();
     }

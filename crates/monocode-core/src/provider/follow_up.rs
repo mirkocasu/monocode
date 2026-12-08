@@ -907,6 +907,32 @@ for line in sys.stdin:
         let tick = p.lifecycle_tick(Instant::now(), &mut out).unwrap();
         assert!(tick.contains(&Event::Done));
     }
+    /// The row's stop button stops that one Claude task and nothing else;
+    /// an id Claude never listed writes nothing.
+    #[test]
+    fn claude_stop_task_stops_only_the_listed_background_task() {
+        let mut p = protocol(Kind::Claude);
+        let mut out = Vec::new();
+        p.claude.prompt_sent = true;
+        p.frame(
+            json!({"type":"system","subtype":"task_started","task_id":"bg","description":"Build","task_type":"local_bash","is_backgrounded":true}),
+            &mut out,
+        )
+        .unwrap();
+        let mut written = Vec::new();
+        p.stop_background_task("other", &mut written).unwrap();
+        assert!(written.is_empty());
+        p.stop_background_task("bg", &mut written).unwrap();
+        let frame: Value = serde_json::from_slice(&written).unwrap();
+        assert_eq!(frame["type"], "control_request");
+        assert_eq!(frame["request"]["subtype"], "stop_task");
+        assert_eq!(frame["request"]["task_id"], "bg");
+        assert!(!p.done);
+        let mut agy = protocol(Kind::Antigravity);
+        let mut none = Vec::new();
+        agy.stop_background_task("bg", &mut none).unwrap();
+        assert!(none.is_empty());
+    }
     /// A steer written while yielded never raised `pending_steers`, yet the
     /// process must not settle or park before its echo.
     #[test]

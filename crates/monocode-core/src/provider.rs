@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 
 mod access;
 mod acp;
+mod agy_trail;
 mod antigravity;
 mod commands;
 pub use commands::{
@@ -1136,6 +1137,8 @@ fn run_operation_once(
                                 Ok(events) => pending.extend(events),
                                 Err(error) => pending.extend([Event::FollowUpFailed { id, error }]),
                             }
+                        } else if matches!(control.decision, Decision::StopTask) {
+                            protocol.stop_background_task(&control.id, &mut stdin)?;
                         } else if matches!(control.decision, Decision::Always) {
                             pending.extend(protocol.remember_approval(
                                 &control.id,

@@ -502,6 +502,8 @@ pub enum Decision {
     Deny,
     Answer(Vec<Vec<String>>),
     KeepOpen,
+    /// Stop the one background task whose id is the control's `id`.
+    StopTask,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct QuestionOption {

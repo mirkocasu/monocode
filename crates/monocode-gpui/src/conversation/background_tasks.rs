@@ -7,7 +7,9 @@ use crate::{
     theme::content,
     ui::{icon, live::ElapsedClock},
 };
-use gpui::{AnyElement, Context, Entity, Role, SharedString, Window, div, prelude::*, px};
+use gpui::{
+    AnyElement, Context, Entity, MouseButton, Role, SharedString, Window, div, prelude::*, px,
+};
 use monocode_core::provider::{BackgroundTask, Kind};
 use std::collections::HashMap;
 
@@ -28,6 +30,8 @@ pub(super) struct BackgroundTasks {
     motion: composer_shelf::Motion,
     /// Each task's clock, by task id.
     clocks: HashMap<String, Entity<ElapsedClock>>,
+    /// Tasks whose stop was requested and that are still listed.
+    stopping: std::collections::HashSet<String>,
 }
 impl BackgroundTasks {
     pub(super) fn is_empty(&self) -> bool {
@@ -39,6 +43,10 @@ impl BackgroundTasks {
     /// The provider has yielded; a message typed now goes straight to the live turn.
     pub(super) fn is_waiting(&self) -> bool {
         self.provider_yielded
+    }
+    #[cfg(test)]
+    pub(super) fn is_stopping(&self, id: &str) -> bool {
+        self.stopping.contains(id)
     }
 }
 
@@ -83,6 +91,9 @@ impl Conversation {
                     .insert(&task.id, self.background.tasks.is_empty(), animate);
             }
         }
+        self.background
+            .stopping
+            .retain(|id| tasks.iter().any(|task| &task.id == id));
         let clocks = &mut self.background.clocks;
         clocks.retain(|id, _| tasks.iter().any(|task| &task.id == id));
         for task in &tasks {
@@ -116,6 +127,110 @@ impl Conversation {
         self.background.provider_yielded = false;
         self.background.yielded = false;
         self.background.clocks.clear();
+        self.background.stopping.clear();
+    }
+
+    /// Whether a listed task can be stopped on its own: Claude stops it by id,
+    /// Antigravity is asked to stop it with its own task tool.
+    fn can_stop_task(&self) -> bool {
+        matches!(
+            Kind::from_id(&self.summary.provider),
+            Kind::Claude | Kind::Antigravity
+        ) && self.turn.busy()
+            && !self.is_remote()
+    }
+
+    /// Stops one background task and leaves the rest of the turn running.
+    pub(super) fn stop_background_task(&mut self, task: &BackgroundTask, cx: &mut Context<Self>) {
+        if self.background.stopping.contains(&task.id) || !self.can_stop_task() {
+            return;
+        }
+        match Kind::from_id(&self.summary.provider) {
+            Kind::Claude => {
+                let Some(controls) = self.turn.controls() else {
+                    return;
+                };
+                let sent = controls
+                    .send(monocode_core::agent::Control {
+                        approval_instance: None,
+                        id: task.id.clone(),
+                        decision: monocode_core::agent::Decision::StopTask,
+                    })
+                    .is_ok();
+                if !sent {
+                    return;
+                }
+            }
+            Kind::Antigravity => {
+                // ACP has no per-task stop: ask the agent, as one would in its
+                // CLI, and deliver the request at once like an alternate send.
+                let what = task
+                    .command
+                    .as_deref()
+                    .map(|command| format!("`{}`", first_line(command)))
+                    .unwrap_or_else(|| format!("\"{}\"", one_line(&task.description)));
+                self.enqueue_follow_up_message(
+                    format!(
+                        "Stop the background task {what} now with your task tool (kill it), leave any other task running, and confirm in one short sentence."
+                    ),
+                    Vec::new(),
+                    None,
+                    true,
+                    cx,
+                );
+            }
+            _ => return,
+        }
+        self.background.stopping.insert(task.id.clone());
+        cx.notify();
+    }
+
+    /// The square that stops one task, or a quiet "Stopping" once asked.
+    fn stop_task_button(
+        &self,
+        task: &BackgroundTask,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !self.can_stop_task() {
+            return None;
+        }
+        if self.background.stopping.contains(&task.id) {
+            return Some(
+                div()
+                    .flex_shrink_0()
+                    .text_size(px(11.))
+                    .text_color(content(0.45))
+                    .child("Stopping…")
+                    .into_any_element(),
+            );
+        }
+        let label = format!("Stop {}", one_line(&task.description));
+        let target = task.clone();
+        Some(
+            div()
+                .id(SharedString::from(format!("stop-background-{}", task.id)))
+                .debug_selector({
+                    let id = task.id.clone();
+                    move || format!("stop-background-{id}")
+                })
+                .role(Role::Button)
+                .aria_label(label)
+                .size(px(20.))
+                .flex_shrink_0()
+                .rounded_md()
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .hover(|s| s.bg(content(0.08)))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.stop_background_task(&target, cx);
+                }))
+                .child(div().size(px(8.)).rounded(px(1.5)).bg(content(0.55)))
+                .into_any_element(),
+        )
     }
 
     pub(super) fn background_shelf(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
@@ -198,6 +313,10 @@ impl Conversation {
                     }),
             )
             .when_some(single, |d, task| d.child(self.live_clock(task)))
+            .when_some(
+                single.and_then(|task| self.stop_task_button(task, cx)),
+                |d, stop| d.child(stop),
+            )
             .when(collapsible, |d| {
                 d.child(
                     div()
@@ -224,7 +343,8 @@ impl Conversation {
             .max_h(px(ROW_HEIGHT * VISIBLE_ROWS))
             .overflow_y_scroll()
             .children(tasks.iter().map(|task| {
-                let row = background_row(task, self.live_clock(task));
+                let row = background_row(task, self.live_clock(task))
+                    .children(self.stop_task_button(task, cx));
                 self.background.motion.row(&task.id, row, row_width, window)
             }));
         let card = composer_shelf::card("background-tasks-card", self.composer.classic_layout())
