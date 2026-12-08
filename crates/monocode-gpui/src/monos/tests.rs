@@ -672,6 +672,13 @@ fn a_running_habit_is_never_ended_by_the_clock(cx: &mut TestAppContext) {
 /// Rows and a yield for a run's view, as a provider reports an answer that
 /// leaves a background task running.
 fn yield_run(view: &Entity<crate::conversation::Conversation>, cx: &mut gpui::App) {
+    yield_run_with(view, "The dev server is up.", cx);
+}
+fn yield_run_with(
+    view: &Entity<crate::conversation::Conversation>,
+    reply: &str,
+    cx: &mut gpui::App,
+) {
     use monocode_core::transcript::{Role, Row};
     let row = |role, text: &str| Row {
         role,
@@ -689,7 +696,7 @@ fn yield_run(view: &Entity<crate::conversation::Conversation>, cx: &mut gpui::Ap
             0,
             &[
                 row(Role::User, "Watch the build"),
-                row(Role::Assistant, "The dev server is up."),
+                row(Role::Assistant, reply),
             ],
             "Streaming…",
         );
@@ -702,6 +709,255 @@ fn yield_run(view: &Entity<crate::conversation::Conversation>, cx: &mut gpui::Ap
         }]);
         update.yielded = Some(true);
         v.apply_background_update_for_test(update, cx);
+    });
+}
+
+/// What a self-woken run does next: `Some(text)` writes a new answer at
+/// `at`, and `yielded` is the provider's flag after it.
+fn wake_run(
+    view: &Entity<crate::conversation::Conversation>,
+    at: usize,
+    answer: Option<&str>,
+    yielded: bool,
+    cx: &mut gpui::App,
+) {
+    use monocode_core::transcript::{Role, Row};
+    view.update(cx, |v, cx| {
+        let mut update = match answer {
+            Some(text) => crate::runtime::Update::rows(
+                at,
+                &[Row {
+                    role: Role::Assistant,
+                    text: text.into(),
+                    first: true,
+                    sent_at: None,
+                    action: None,
+                }],
+                "Streaming…",
+            ),
+            None => crate::runtime::Update::status("Streaming…"),
+        };
+        update.yielded = Some(yielded);
+        v.apply_background_update_for_test(update, cx);
+    });
+}
+/// How many times a report holding `needle` was handed to the Mono's chat,
+/// whether still waiting or already written.
+fn reports_with(m: &Monos, mono: &str, needle: &str, cx: &gpui::App) -> usize {
+    let waiting = m
+        .roster
+        .data
+        .monos
+        .iter()
+        .find(|x| x.id == mono)
+        .map_or(0, |x| {
+            x.pending_reports
+                .iter()
+                .filter(|r| r.contains(needle))
+                .count()
+        });
+    let written = m.roster.chats.get(mono).map_or(0, |chat| {
+        chat.read(cx)
+            .mono_rows(cx)
+            .iter()
+            .filter(|row| row.text.contains(needle))
+            .count()
+    });
+    waiting + written
+}
+
+#[gpui::test]
+fn a_recorded_run_reports_the_answer_it_writes_after_its_wake(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    let now = monocode_core::time::now_ms();
+    s.manager.update(cx, |m, cx| {
+        hold_runs(m);
+        let mut habit = Habit::new(
+            "Tests".into(),
+            "Run the tests".into(),
+            habits::Schedule::default(),
+            now,
+        )
+        .unwrap();
+        habit.run_requested = true;
+        habits::update(&m.root, &s.id, |all| {
+            all.push(habit.clone());
+            Ok(())
+        })
+        .unwrap();
+        m.check_habits(now, cx);
+    });
+    cx.run_until_parked();
+    let (run, view) = s.manager.read_with(cx, |m, _| {
+        let session = m.scheduler.active_run.expect("the habit runs");
+        (session, m.scheduler.running[&session].view.clone())
+    });
+    cx.update(|cx| yield_run_with(&view, "Started the tests, waiting.", cx));
+    s.manager.update(cx, |m, cx| m.habit_changed(run, cx));
+    cx.run_until_parked();
+    let count = |cx: &mut TestAppContext, needle: &str| {
+        s.manager
+            .read_with(cx, |m, cx| reports_with(m, &s.id, needle, cx))
+    };
+    assert_eq!(count(cx, "Started the tests"), 1);
+
+    // The wake works: nothing is reported, and the run stays recorded.
+    cx.update(|cx| wake_run(&view, 0, None, false, cx));
+    s.manager.update(cx, |m, cx| m.habit_changed(run, cx));
+    cx.run_until_parked();
+    assert_eq!(count(cx, "Tests passed"), 0);
+
+    // It answers and yields again: that final answer is reported, once.
+    cx.update(|cx| wake_run(&view, 2, Some("Tests passed."), true, cx));
+    for _ in 0..2 {
+        s.manager.update(cx, |m, cx| m.habit_changed(run, cx));
+        cx.run_until_parked();
+    }
+    assert_eq!(count(cx, "Tests passed"), 1);
+    assert_eq!(count(cx, "Started the tests"), 1);
+    s.manager.read_with(cx, |m, _| {
+        assert!(m.scheduler.running[&run].recorded, "the turn stays open");
+    });
+
+    // The real end adds nothing, and the history keeps the final answer.
+    view.update(cx, |v, cx| {
+        let mut end = crate::runtime::Update::status("Ready");
+        end.background = Some(Vec::new());
+        end.end = Some(crate::runtime::End::Ready);
+        v.apply_background_update_for_test(end, cx);
+    });
+    s.manager.update(cx, |m, cx| m.habit_changed(run, cx));
+    cx.run_until_parked();
+    assert_eq!(count(cx, "Tests passed"), 1);
+    s.manager.read_with(cx, |m, _| {
+        assert!(!m.scheduler.running.contains_key(&run));
+    });
+    let habit = habits::load(&s.root, &s.id).unwrap().remove(0);
+    assert_eq!(habit.runs.len(), 1, "one run, recorded once");
+    assert_eq!(habit.runs[0].report.as_deref(), Some("Tests passed."));
+    assert_eq!(habit.last_outcome, Some(habits::Outcome::Posted));
+}
+
+#[gpui::test]
+fn a_recorded_run_reports_the_answer_written_by_the_turns_real_end(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    let now = monocode_core::time::now_ms();
+    s.manager.update(cx, |m, cx| {
+        hold_runs(m);
+        let mut habit = Habit::new(
+            "Tests".into(),
+            "Run the tests".into(),
+            habits::Schedule::default(),
+            now,
+        )
+        .unwrap();
+        habit.run_requested = true;
+        habits::update(&m.root, &s.id, |all| {
+            all.push(habit.clone());
+            Ok(())
+        })
+        .unwrap();
+        m.check_habits(now, cx);
+    });
+    cx.run_until_parked();
+    let (run, view) = s.manager.read_with(cx, |m, _| {
+        let session = m.scheduler.active_run.expect("the habit runs");
+        (session, m.scheduler.running[&session].view.clone())
+    });
+    cx.update(|cx| yield_run_with(&view, "Started the tests, waiting.", cx));
+    s.manager.update(cx, |m, cx| m.habit_changed(run, cx));
+    cx.run_until_parked();
+
+    // The wake answers and the turn ends in one step, without a second yield.
+    view.update(cx, |v, cx| {
+        let mut update = crate::runtime::Update::rows(
+            2,
+            &[monocode_core::transcript::Row {
+                role: monocode_core::transcript::Role::Assistant,
+                text: "Tests passed.".into(),
+                first: true,
+                sent_at: None,
+                action: None,
+            }],
+            "Ready",
+        );
+        update.background = Some(Vec::new());
+        update.end = Some(crate::runtime::End::Ready);
+        v.apply_background_update_for_test(update, cx);
+    });
+    s.manager.update(cx, |m, cx| m.habit_changed(run, cx));
+    cx.run_until_parked();
+    s.manager.read_with(cx, |m, cx| {
+        assert!(!m.scheduler.running.contains_key(&run));
+        assert_eq!(reports_with(m, &s.id, "Tests passed", cx), 1);
+    });
+}
+
+#[gpui::test]
+fn a_quiet_heartbeat_that_yielded_is_discarded_at_its_real_end(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    s.manager.update(cx, |m, cx| {
+        hold_runs(m);
+        m.start_heartbeat(&s.id, "Check for follow-ups".into(), cx);
+    });
+    cx.run_until_parked();
+    let (run, view) = s.manager.read_with(cx, |m, _| {
+        let session = m.scheduler.active_run.expect("the heartbeat runs");
+        (session, m.scheduler.running[&session].view.clone())
+    });
+    cx.update(|cx| yield_run_with(&view, "NOTHING_TO_REPORT", cx));
+    s.manager.update(cx, |m, cx| m.habit_changed(run, cx));
+    cx.run_until_parked();
+    s.manager.read_with(cx, |m, _| {
+        assert!(m.scheduler.running[&run].recorded);
+        assert!(m.roster.data.hidden_sessions.contains(&run), "still in use");
+    });
+    view.update(cx, |v, cx| {
+        let mut end = crate::runtime::Update::status("Ready");
+        end.background = Some(Vec::new());
+        end.end = Some(crate::runtime::End::Ready);
+        v.apply_background_update_for_test(end, cx);
+    });
+    s.manager.update(cx, |m, cx| m.habit_changed(run, cx));
+    cx.run_until_parked();
+    s.manager.read_with(cx, |m, _| {
+        assert!(!m.scheduler.running.contains_key(&run));
+        assert!(
+            !m.roster.data.hidden_sessions.contains(&run),
+            "the quiet heartbeat leaves no hidden session"
+        );
+    });
+}
+
+#[gpui::test]
+fn a_quiet_heartbeat_that_reports_after_its_wake_is_kept(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    s.manager.update(cx, |m, cx| {
+        hold_runs(m);
+        m.start_heartbeat(&s.id, "Check for follow-ups".into(), cx);
+    });
+    cx.run_until_parked();
+    let (run, view) = s.manager.read_with(cx, |m, _| {
+        let session = m.scheduler.active_run.expect("the heartbeat runs");
+        (session, m.scheduler.running[&session].view.clone())
+    });
+    cx.update(|cx| yield_run_with(&view, "NOTHING_TO_REPORT", cx));
+    s.manager.update(cx, |m, cx| m.habit_changed(run, cx));
+    cx.run_until_parked();
+    cx.update(|cx| wake_run(&view, 2, Some("The deploy failed."), true, cx));
+    s.manager.update(cx, |m, cx| m.habit_changed(run, cx));
+    cx.run_until_parked();
+    view.update(cx, |v, cx| {
+        let mut end = crate::runtime::Update::status("Ready");
+        end.background = Some(Vec::new());
+        end.end = Some(crate::runtime::End::Ready);
+        v.apply_background_update_for_test(end, cx);
+    });
+    s.manager.update(cx, |m, cx| m.habit_changed(run, cx));
+    cx.run_until_parked();
+    s.manager.read_with(cx, |m, cx| {
+        assert_eq!(reports_with(m, &s.id, "The deploy failed", cx), 1);
+        assert!(m.roster.data.hidden_sessions.contains(&run), "it reported");
     });
 }
 
