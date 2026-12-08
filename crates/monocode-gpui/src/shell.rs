@@ -1171,7 +1171,11 @@ impl Shell {
             // finished, so it falls through and counts as done.
             self.sessions.set_busy(id, false);
             self.sessions.set_unseen_finished(id, false);
-        } else if self.sessions.set_busy(id, false) && !focused && !session.summary().archived {
+        } else if self.sessions.set_busy(id, false)
+            && !focused
+            && !session.summary().archived
+            && !self.answer_announced(id, cx)
+        {
             self.sessions.set_unseen_finished(id, true);
         }
         if focused || session.summary().archived || session.settings().usage_limit.is_some() {
