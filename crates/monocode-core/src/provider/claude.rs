@@ -607,6 +607,19 @@ impl Protocol {
         if let Some(key) = &key {
             tracker().leaves.insert(key.clone(), prompt.to_owned());
         }
+        // A steer echoed before the running query's `result` was taken by that
+        // query at a tool boundary, which answers it in the same `result`
+        // (captures steer/claude_steer_tool, steer/claude_steer_text). Only an
+        // echo after the `result` starts a second query, and it must not be
+        // waited for here.
+        if self.operation == Operation::Turn
+            && self.claude.prompt_replay_seen
+            && !self.claude.result_seen
+            && v["parent_tool_use_id"].is_null()
+            && self.claude.pending_steers > 0
+        {
+            self.claude.pending_steers -= 1;
+        }
         // Steered messages join the running turn rather than start one.
         if self.operation != Operation::Turn
             || self.request.turn.text_only
