@@ -727,11 +727,12 @@ impl Protocol {
             .filter(|row| row["ambient"] != true && row["owned_by_subagent"] != true)
             .collect();
         let live_id = |id: &str| rows.iter().any(|row| row["task_id"] == id);
-        let ended = self
+        let dropped = self
             .activities
             .claude_background
             .keys()
-            .any(|id| !live_id(id));
+            .filter(|id| !live_id(id))
+            .count();
         self.activities.claude_tasks.retain(|task| {
             live_id(&task.id) || !self.activities.claude_background.contains_key(&task.id)
         });
@@ -742,8 +743,10 @@ impl Protocol {
         self.activities
             .claude_task_tools
             .retain(|id, _| live_id(id));
-        if ended {
-            // The list can report the end before the task's own frames do.
+        // The list can report the ends before the tasks' own frames do; each
+        // dropped task is a completion that wakes Claude, and its own end
+        // frame then finds nothing left to count.
+        for _ in 0..dropped {
             self.claude_expect_wake();
         }
         let tasks = &mut self.activities.claude_tasks;
@@ -1684,6 +1687,43 @@ mod tests {
             ],
         );
         assert_eq!(done_steps(&steps), vec![5]);
+    }
+
+    /// One list frame drops two tasks before their own end frames: each is a
+    /// completion with its own wake, and the end frames that follow count none
+    /// of them again.
+    #[test]
+    fn claude_list_dropping_two_tasks_counts_a_wake_per_task() {
+        let start = || {
+            vec![
+                init(),
+                started_background("a", "ta", "local_bash"),
+                started_background("b", "tb", "local_bash"),
+                result("started"),
+            ]
+        };
+        for late_end_frames in [false, true] {
+            let mut p = protocol(Kind::Claude);
+            let mut frames = start();
+            frames.push(list(json!([])));
+            if late_end_frames {
+                frames.extend([ended("a"), ended("b"), notified("a"), notified("b")]);
+            }
+            frames.extend([init(), say("a done"), result("a done")]);
+            let steps = replay(&mut p, &frames);
+            assert!(
+                done_steps(&steps).is_empty() && !p.done,
+                "late_end_frames={late_end_frames}: the first wake's result ended the turn"
+            );
+            frames = vec![init(), say("b done"), result("b done")];
+            let steps = replay(&mut p, &frames);
+            assert_eq!(
+                done_steps(&steps),
+                vec![2],
+                "late_end_frames={late_end_frames}"
+            );
+            assert!(p.done);
+        }
     }
 
     #[test]
