@@ -1,6 +1,7 @@
-//! "Running in background": once the agent has answered with commands or
-//! subagents still going, they sit on the composer's ledge above the message
-//! queue until they finish or the agent picks the thread back up.
+//! "Running in background": the commands and subagents the provider reports
+//! as running sit on the composer's ledge above the message queue until they
+//! finish. Whether the turn is settled is the provider's own yield, not this
+//! list.
 use super::{Conversation, composer_shelf};
 use crate::{
     theme::content,
@@ -18,7 +19,8 @@ const LIVE: u32 = 0x4ade80;
 #[derive(Default)]
 pub(super) struct BackgroundTasks {
     tasks: Vec<BackgroundTask>,
-    /// The provider has ended its answer and the turn only waits on `tasks`.
+    /// The provider has ended its answer and is idle; the turn stays open only
+    /// for background work or a possible self-wake. Independent of `tasks`.
     provider_yielded: bool,
     /// The turn's last reply is that answer, so the turn reads as settled.
     yielded: bool,
@@ -32,18 +34,17 @@ impl BackgroundTasks {
         self.tasks.is_empty()
     }
     pub(super) fn is_yielded(&self) -> bool {
-        self.yielded && !self.tasks.is_empty()
+        self.yielded
     }
-    /// The provider has yielded with tasks still running.
+    /// The provider has yielded; a message typed now goes straight to the live turn.
     pub(super) fn is_waiting(&self) -> bool {
-        self.provider_yielded && !self.tasks.is_empty()
+        self.provider_yielded
     }
 }
 
 impl Conversation {
     pub(super) fn sync_background_yielded(&mut self, cx: &gpui::App) -> bool {
-        let yielded =
-            !self.background.is_empty() && self.transcript.read(cx).yielded_to_background();
+        let yielded = self.transcript.read(cx).yielded_to_background();
         if self.background.yielded == yielded {
             return false;
         }
@@ -51,7 +52,8 @@ impl Conversation {
         true
     }
 
-    /// The answer is finished and the turn stays open only on its tasks.
+    /// The answer is finished and the turn stays open only for background work
+    /// or a possible self-wake.
     pub(crate) fn background_yielded(&self) -> bool {
         self.background.is_yielded()
     }
@@ -93,7 +95,7 @@ impl Conversation {
         self.sync_background_waiting(cx);
     }
 
-    /// Whether the provider has yielded the turn to its background tasks.
+    /// Whether the provider has finished its answer and is idle.
     pub(super) fn set_provider_yielded(&mut self, yielded: bool, cx: &mut Context<Self>) {
         self.background.provider_yielded = yielded;
         self.sync_background_waiting(cx);
@@ -513,6 +515,31 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_message_goes_straight_to_a_yielded_turn_whatever_its_task_list_holds(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, _) = live_conversation(cx, "claude");
+        window
+            .update(cx, |view, _, cx| {
+                cx.set_global(crate::settings::Preferences::from(
+                    monocode_core::prefs_schema::Preferences {
+                        follow_up: "queue".into(),
+                        ..Default::default()
+                    },
+                ));
+                assert!(!view.steers_follow_up(false, cx));
+                // Yielded with no task listed: only a wake window is left.
+                view.set_provider_yielded(true, cx);
+                assert!(view.background.is_empty());
+                assert!(view.background.is_waiting());
+                assert!(view.steers_follow_up(false, cx));
+                view.set_provider_yielded(false, cx);
+                assert!(!view.steers_follow_up(false, cx));
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
     fn a_lone_task_folds_into_the_header(cx: &mut TestAppContext) {
         let store = Store::open(Path::new(":memory:")).unwrap();
         let summary = store.create("claude", "/tmp").unwrap();
@@ -628,11 +655,17 @@ mod tests {
         );
         assert!(visual.debug_bounds("background-tasks-header").is_some());
 
-        // When background tasks clear while the turn continues, responding resumes.
+        // The list emptying while the provider is still yielded settles nothing
+        // new: only the provider's own wake resumes work.
         window
             .update(visual, |view, _, cx| {
+                let mut emptied = Update::status("Waiting for background tasks…");
+                emptied.background = Some(Vec::new());
+                view.apply_update(emptied, &mut run, cx);
+                assert!(!view.responding());
+                assert!(view.transcript.read(cx).yielded_to_background());
                 let mut resumed = Update::status("Streaming…");
-                resumed.background = Some(Vec::new());
+                resumed.yielded = Some(false);
                 view.apply_update(resumed, &mut run, cx);
                 assert!(view.responding());
                 assert!(!view.transcript.read(cx).yielded_to_background());
@@ -715,18 +748,33 @@ mod tests {
                 assert_eq!(settled(view, cx), (true, false));
                 assert!(!view.background.is_empty());
 
-                // A yield reported before the list arrives settles once it does.
+                // The provider's yield alone settles the turn: an empty list, or
+                // one that arrives or empties later, changes nothing.
                 let mut update = Update::status("Streaming…");
                 update.background = Some(Vec::new());
                 view.apply_update(update, &mut run, cx);
+                assert_eq!(settled(view, cx), (true, false));
                 let mut update = Update::status("Waiting for background tasks…");
                 update.yielded = Some(true);
                 view.apply_update(update, &mut run, cx);
-                assert_eq!(settled(view, cx), (true, false), "nothing is running");
+                assert_eq!(settled(view, cx), (false, true), "a wake window is a yield");
                 let mut update = Update::status("Waiting for background tasks…");
                 update.background = Some(vec![task("watcher", false)]);
                 view.apply_update(update, &mut run, cx);
                 assert_eq!(settled(view, cx), (false, true));
+                let mut update = Update::status("Waiting for background tasks…");
+                update.background = Some(Vec::new());
+                view.apply_update(update, &mut run, cx);
+                assert_eq!(
+                    settled(view, cx),
+                    (false, true),
+                    "the task ending is not a wake"
+                );
+                assert!(view.background.is_empty());
+                assert!(view.background.is_waiting());
+                let mut update = Update::status("Waiting for background tasks…");
+                update.background = Some(vec![task("watcher", false)]);
+                view.apply_update(update, &mut run, cx);
             })
             .unwrap();
         let visual = &mut VisualTestContext::from_window(window.into(), cx);

@@ -917,9 +917,9 @@ pub(crate) struct TranscriptView {
     messages: Vec<Message>,
     rows: Vec<UiRow>,
     streaming: bool,
-    /// The provider has ended its answer and the active turn only waits on
-    /// background tasks (e.g., dev server, watcher, or subagent) that are
-    /// still running.
+    /// The provider has ended its answer and is idle; the active turn stays
+    /// open only for background work (dev server, watcher, subagent) or a
+    /// possible self-wake.
     background_waiting: bool,
     /// Redraws the working time each second of a run.
     working_clock: Option<crate::schedule::JobId>,
@@ -2072,8 +2072,8 @@ impl TranscriptView {
             user_link: None,
         });
     }
-    /// Whether the active turn has already produced a visible reply and is now
-    /// only waiting on background tasks.
+    /// Whether the active turn has already produced a visible reply and the
+    /// provider has yielded after it.
     pub(crate) fn yielded_to_background(&self) -> bool {
         if !self.streaming || !self.background_waiting {
             return false;

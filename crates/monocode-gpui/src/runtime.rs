@@ -595,10 +595,10 @@ fn run_turn_using(
         };
         let mut tool_rows = std::collections::HashMap::new();
         let mut provider_done = false;
-        // The provider has yielded and tasks it still waits on are running.
+        // The provider has finished an answer and is idle.
         let mut provider_yielded = false;
-        let mut has_tasks = false;
-        let mut has_background = false;
+        // The running background tasks the provider last published.
+        let mut running_tasks: Vec<provider::BackgroundTask> = Vec::new();
         let result = provider::run_with_controls(
             request,
             cancel.clone(),
@@ -719,7 +719,7 @@ fn run_turn_using(
                                 start = start.min(transcript.begin(RowRole::Assistant));
                             }
                             let at = transcript.append(&text);
-                            if has_background && !text.trim().is_empty() {
+                            if provider_yielded && !text.trim().is_empty() {
                                 yielded_completed_at = Some(monocode_core::time::now_ms());
                             }
                             start = start.min(at);
@@ -890,35 +890,44 @@ fn run_turn_using(
                         Event::Status(text) => status = text,
                         Event::Yielded(yielded) => {
                             provider_yielded = yielded;
-                            has_background = provider_yielded && has_tasks;
                             if let Some(at) = settle_yield(
                                 &mut transcript,
-                                has_background,
+                                provider_yielded,
                                 &mut yielded_completed_at,
                             ) {
+                                start = start.min(at);
+                                pending.changed(at);
+                            }
+                            if let Some(at) = yielded_background_rows(
+                                &mut transcript,
+                                &mut tool_rows,
+                                &running_tasks,
+                                mono_session && provider_yielded,
+                            )? {
                                 start = start.min(at);
                                 pending.changed(at);
                             }
                             yielded_flag = Some(yielded);
                         }
                         Event::Background(tasks) => {
-                            has_tasks = !tasks.is_empty();
-                            has_background = provider_yielded && has_tasks;
                             if let Some(at) = settle_yield(
                                 &mut transcript,
-                                has_background,
+                                provider_yielded,
                                 &mut yielded_completed_at,
                             ) {
                                 start = start.min(at);
                                 pending.changed(at);
                             }
-                            if mono_session
-                                && let Some(at) =
-                                    background_rows(&mut transcript, &mut tool_rows, &tasks)?
-                            {
+                            if let Some(at) = yielded_background_rows(
+                                &mut transcript,
+                                &mut tool_rows,
+                                &tasks,
+                                mono_session && provider_yielded,
+                            )? {
                                 start = start.min(at);
                                 pending.changed(at);
                             }
+                            running_tasks.clone_from(&tasks);
                             background = Some(tasks);
                         }
                         Event::UsageLimited(limit) => usage_limit = Some(limit),
@@ -940,47 +949,57 @@ fn run_turn_using(
                     boundary = true;
                 }
                 let now = std::time::Instant::now();
-                let publication_result = (|| {
+                // A failed save does not end the turn, which would kill the
+                // provider and its background tasks: the rows stay buffered,
+                // the next flush retries them and the end of the turn reports
+                // what still could not be saved.
+                let saved =
                     if pending.due(boundary, now) && !(provider_done && publications.is_empty()) {
-                        pending.flush(&store, summary.id, &transcript, &context, now)?;
-                    }
-                    publish(
-                        &tx,
-                        &cancel,
-                        Update {
-                            commands,
-                            provider_turn_id,
-                            turn_ready,
-                            follow_up_delivered,
-                            follow_up_refused,
-                            follow_up_errors,
-                            provider_id: changed_id,
-                            model,
-                            config_model,
-                            config_settings,
-                            context: context_changed.then_some(context),
-                            metrics,
-                            background,
-                            yielded: yielded_flag,
-                            approvals: approvals.pending,
-                            approvals_resolved: approvals.resolved,
-                            approvals_save_failed,
-                            questions,
-                            questions_resolved,
-                            handoff,
-                            ..Update::rows(start, &transcript.rows[start..], status)
-                        },
-                    )
-                })();
+                        pending
+                            .flush(&store, summary.id, &transcript, &context, now)
+                            .inspect_err(|error| {
+                                pending.flush_failed(now);
+                                status = format!("Saving failed: {error} · Retrying");
+                            })
+                    } else {
+                        Ok(())
+                    };
+                let published = publish(
+                    &tx,
+                    &cancel,
+                    Update {
+                        commands,
+                        provider_turn_id,
+                        turn_ready,
+                        follow_up_delivered,
+                        follow_up_refused,
+                        follow_up_errors,
+                        provider_id: changed_id,
+                        model,
+                        config_model,
+                        config_settings,
+                        context: context_changed.then_some(context),
+                        metrics,
+                        background,
+                        yielded: yielded_flag,
+                        approvals: approvals.pending,
+                        approvals_resolved: approvals.resolved,
+                        approvals_save_failed,
+                        questions,
+                        questions_resolved,
+                        handoff,
+                        ..Update::rows(start, &transcript.rows[start..], status)
+                    },
+                );
                 // A tool succeeds only after both durable storage and the live
                 // transcript update have accepted the visual.
                 for publication in publications {
-                    let result = publication_result.as_ref().map(|_| {
+                    let result = saved.as_ref().and(published.as_ref()).map(|_| {
                         serde_json::json!({"id":publication.document.id,"title":publication.document.title,"saved":true})
                     }).map_err(Clone::clone);
                     let _ = publication.reply.send(result);
                 }
-                publication_result
+                published
             },
         );
         if result.is_ok()
@@ -1355,9 +1374,9 @@ fn transcript_ends_with_assistant(transcript: &Transcript) -> bool {
     false
 }
 
-/// Applies a change of whether the provider has yielded with tasks still
-/// running: the reply it left off with becomes its answer, and the answer's
-/// completion time follows it. Returns the first changed row.
+/// Applies a change of whether the provider has yielded: the reply it left
+/// off with becomes its answer, and the answer's completion time follows it.
+/// Returns the first changed row.
 fn settle_yield(
     transcript: &mut Transcript,
     waiting: bool,
@@ -1377,8 +1396,8 @@ fn settle_yield(
     None
 }
 
-/// The agent yielded while background work still runs, so the message it left
-/// off with is its answer. Rows for that work may already sit under it. Marked
+/// The agent yielded, so the message it left off with is its answer. Rows for
+/// background work may already sit under it. Marked
 /// here because a later yield on the same task gets no new row to show it, as
 /// when the user writes in while the turn waits.
 fn mark_yielded_answer(transcript: &mut Transcript) -> Option<usize> {
@@ -1414,6 +1433,20 @@ fn mark_yielded_answer(transcript: &mut Transcript) -> Option<usize> {
     None
 }
 
+/// `background_rows` for a Mono, and only once its answer has yielded: the
+/// list is published while the model works, when a row would land mid-turn.
+fn yielded_background_rows(
+    transcript: &mut Transcript,
+    tool_rows: &mut std::collections::HashMap<String, usize>,
+    tasks: &[provider::BackgroundTask],
+    yielded: bool,
+) -> Result<Option<usize>, String> {
+    if !yielded {
+        return Ok(None);
+    }
+    background_rows(transcript, tool_rows, tasks)
+}
+
 /// showBackgroundRows: a command a Mono left running when it yielded gets a
 /// row after that reply, as the desktop app saves it, so the transcript keeps
 /// the reply in view. Returns the first changed row.
@@ -1422,8 +1455,7 @@ fn background_rows(
     tool_rows: &mut std::collections::HashMap<String, usize>,
     tasks: &[provider::BackgroundTask],
 ) -> Result<Option<usize>, String> {
-    // The list also clears when Claude picks the thread back up, which says
-    // nothing about the commands themselves. Done settles what remains.
+    // An empty list settles nothing here; Done settles what remains.
     if tasks.is_empty() {
         return Ok(None);
     }
@@ -1499,6 +1531,27 @@ mod background_row_tests {
     }
 
     #[test]
+    fn a_mono_gets_background_rows_only_once_its_answer_has_yielded() {
+        let mut transcript = Transcript::default();
+        transcript.begin(RowRole::Assistant);
+        transcript.append("Starting the server.");
+        let mut rows = std::collections::HashMap::new();
+        let tasks = [task("dev", Some("npm run dev"), false)];
+        // The task is listed while the model still works: no row mid-turn.
+        assert_eq!(
+            yielded_background_rows(&mut transcript, &mut rows, &tasks, false).unwrap(),
+            None
+        );
+        assert_eq!(transcript.rows.len(), 1);
+        // The yield adds it, with the list the provider last published.
+        assert_eq!(
+            yielded_background_rows(&mut transcript, &mut rows, &tasks, true).unwrap(),
+            Some(1)
+        );
+        assert_eq!(call(&transcript, 1).id, "background:dev");
+    }
+
+    #[test]
     fn a_yield_leaves_rows_after_the_reply_that_settle_once_their_commands_finish() {
         let mut transcript = Transcript::default();
         transcript.begin(RowRole::Assistant);
@@ -1519,7 +1572,7 @@ mod background_row_tests {
         assert_eq!(wait.state, ToolState::Running);
         assert!(wait.input.contains("sleep 300"));
 
-        // Claude picking the thread back up clears the list; the command may still run.
+        // An empty list settles nothing; Done does.
         assert_eq!(
             background_rows(&mut transcript, &mut rows, &[]).unwrap(),
             None
@@ -1551,7 +1604,7 @@ mod background_row_tests {
     }
 
     #[test]
-    fn settle_yield_marks_the_answer_only_while_the_provider_waits_on_tasks() {
+    fn settle_yield_marks_the_answer_only_while_the_provider_has_yielded() {
         let mut transcript = Transcript::default();
         transcript.begin(RowRole::User);
         transcript.append("build it");
@@ -1559,7 +1612,7 @@ mod background_row_tests {
         transcript.append("Still compiling.");
         let mut completed = None;
 
-        // Tasks run while the model streams: nothing is an answer yet.
+        // The model streams: nothing is an answer yet.
         assert_eq!(settle_yield(&mut transcript, false, &mut completed), None);
         assert!(!transcript.rows[reply].is_yielded());
         assert_eq!(completed, None);

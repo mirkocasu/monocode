@@ -123,6 +123,12 @@ impl PendingSave {
         Ok(())
     }
 
+    /// A flush failed: its rows stay pending, and the next one waits out the
+    /// save interval unless a boundary asks for it sooner.
+    pub(super) fn flush_failed(&mut self, now: Instant) {
+        self.last_flush = now;
+    }
+
     pub(super) fn accept(
         &mut self,
         store: &Database,
@@ -398,6 +404,36 @@ mod tests {
         transcript.begin(RowRole::Assistant);
         store.write_rows(session.id, 0, &transcript.rows).unwrap();
         (Database::new(store), session.id, transcript)
+    }
+
+    #[test]
+    fn a_failed_flush_keeps_its_rows_for_the_next_one_without_duplicating_them() {
+        let (store, id, mut transcript) = conversation();
+        let now = Instant::now();
+        let mut pending = PendingSave::new(now);
+        transcript.append("first part ");
+        pending.changed(1);
+        // The store refuses (here: no such session); nothing is lost.
+        assert!(
+            pending
+                .flush(&store, id + 100, &transcript, &Default::default(), now)
+                .is_err()
+        );
+        pending.flush_failed(now);
+        assert!(pending.due(true, now), "a boundary retries at once");
+        assert!(
+            !pending.due(false, now),
+            "a quiet stretch waits its interval"
+        );
+        transcript.append("second part");
+        pending.changed(1);
+        pending
+            .flush(&store, id, &transcript, &Default::default(), now)
+            .unwrap();
+        let rows = locked(&store).unwrap().load(id).unwrap().rows;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].text, "first part second part");
+        assert!(!pending.due(true, now), "nothing is left pending");
     }
 
     #[test]

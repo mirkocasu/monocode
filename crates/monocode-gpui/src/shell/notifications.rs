@@ -2439,6 +2439,191 @@ mod tests {
         assert_eq!(finished(visual), (2, true));
     }
 
+    /// The provider's own yield settles the turn; the task list is only the
+    /// shelf. A list that empties while the provider is still yielded (Claude
+    /// keeps the turn open for a self-wake) neither works the session again nor
+    /// announces the answer a second time.
+    #[gpui::test]
+    fn a_yield_stays_settled_when_its_tasks_end_and_is_announced_once(cx: &mut TestAppContext) {
+        use crate::runtime::{End, Update};
+        use monocode_core::provider::BackgroundTask;
+        use monocode_core::transcript::{Role as RowRole, Row};
+
+        let (window, a, _) = crate::shell::tests::window(cx);
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        let row = |role: RowRole, text: &str| Row {
+            role,
+            text: text.into(),
+            first: true,
+            sent_at: None,
+            action: None,
+        };
+        let apply = |visual: &mut VisualTestContext, update: Update| {
+            window
+                .update(visual, |shell, _, cx| {
+                    shell.sessions[&a].update(cx, |chat, cx| {
+                        chat.apply_background_update_for_test(update, cx)
+                    });
+                })
+                .unwrap();
+            visual.run_until_parked();
+        };
+        // (agentFinished notices, responding)
+        let state = |visual: &mut VisualTestContext| {
+            window
+                .read_with(visual, |shell, cx| {
+                    (
+                        shell
+                            .notification_state
+                            .probe
+                            .delivered
+                            .iter()
+                            .filter(|(id, category, _)| *id == a && category == "agentFinished")
+                            .count(),
+                        shell.sessions[&a].read(cx).responding(),
+                    )
+                })
+                .unwrap()
+        };
+        let start = |visual: &mut VisualTestContext| {
+            window
+                .update(visual, |shell, _, cx| {
+                    shell.window_active = true;
+                    shell.notification_state.probe.delivered.clear();
+                    shell.sessions[&a].update(cx, |chat, cx| {
+                        chat.set_busy_for_test(true);
+                        chat.transcript()
+                            .clone()
+                            .update(cx, |transcript, cx| transcript.streaming(true, cx));
+                        cx.emit(crate::conversation::SessionChanged::Busy);
+                    });
+                })
+                .unwrap();
+        };
+        let watcher = || BackgroundTask {
+            id: "watcher".into(),
+            description: "Watch the build".into(),
+            agent: false,
+            command: Some("npm run dev".into()),
+            started_at: monocode_core::time::now_ms(),
+        };
+        start(visual);
+
+        // The answer yields with one task and is announced.
+        let mut update = Update::rows(
+            0,
+            &[
+                row(RowRole::User, "Start the watcher"),
+                row(RowRole::Assistant, "The watcher is up"),
+            ],
+            "Streaming…",
+        );
+        update.background = Some(vec![watcher()]);
+        update.yielded = Some(true);
+        apply(visual, update);
+        assert_eq!(state(visual), (1, false));
+
+        // The task ends while the provider waits for a wake: still settled,
+        // not working, nothing announced again.
+        let mut update = Update::status("Waiting for background tasks…");
+        update.background = Some(Vec::new());
+        apply(visual, update);
+        assert_eq!(state(visual), (1, false));
+
+        // The wake window closes: the real end is silent.
+        let mut update = Update::status("Ready");
+        update.end = Some(End::Ready);
+        apply(visual, update);
+        assert_eq!(state(visual), (1, false));
+    }
+
+    /// A yield with no task at all, only a self-wake window, is settled and
+    /// announced once at the yield; the window's real end is silent. A wake that
+    /// answers again is announced in its own right.
+    #[gpui::test]
+    fn a_yield_without_tasks_is_announced_once_and_a_wake_answers_anew(cx: &mut TestAppContext) {
+        use crate::runtime::{End, Update};
+        use monocode_core::transcript::{Role as RowRole, Row};
+
+        let (window, a, _) = crate::shell::tests::window(cx);
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        let row = |role: RowRole, text: &str| Row {
+            role,
+            text: text.into(),
+            first: true,
+            sent_at: None,
+            action: None,
+        };
+        let apply = |visual: &mut VisualTestContext, update: Update| {
+            window
+                .update(visual, |shell, _, cx| {
+                    shell.sessions[&a].update(cx, |chat, cx| {
+                        chat.apply_background_update_for_test(update, cx)
+                    });
+                })
+                .unwrap();
+            visual.run_until_parked();
+        };
+        let state = |visual: &mut VisualTestContext| {
+            window
+                .read_with(visual, |shell, cx| {
+                    (
+                        shell
+                            .notification_state
+                            .probe
+                            .delivered
+                            .iter()
+                            .filter(|(id, category, _)| *id == a && category == "agentFinished")
+                            .count(),
+                        shell.sessions[&a].read(cx).responding(),
+                    )
+                })
+                .unwrap()
+        };
+        window
+            .update(visual, |shell, _, cx| {
+                shell.window_active = true;
+                shell.notification_state.probe.delivered.clear();
+                shell.sessions[&a].update(cx, |chat, cx| {
+                    chat.set_busy_for_test(true);
+                    chat.transcript()
+                        .clone()
+                        .update(cx, |transcript, cx| transcript.streaming(true, cx));
+                    cx.emit(crate::conversation::SessionChanged::Busy);
+                });
+            })
+            .unwrap();
+        let mut update = Update::rows(
+            0,
+            &[
+                row(RowRole::User, "Check the build"),
+                row(RowRole::Assistant, "All quiet"),
+            ],
+            "Streaming…",
+        );
+        update.yielded = Some(true);
+        apply(visual, update);
+        assert_eq!(state(visual), (1, false));
+
+        let mut update = Update::status("Streaming…");
+        update.yielded = Some(false);
+        apply(visual, update);
+        assert_eq!(state(visual), (1, true), "the wake is work again");
+        let mut update = Update::rows(
+            2,
+            &[row(RowRole::Assistant, "One more thing")],
+            "Streaming…",
+        );
+        update.yielded = Some(true);
+        apply(visual, update);
+        assert_eq!(state(visual), (2, false));
+
+        let mut update = Update::status("Ready");
+        update.end = Some(End::Ready);
+        apply(visual, update);
+        assert_eq!(state(visual), (2, false), "the real end is silent");
+    }
+
     /// A wake that answers again and ends without yielding is announced by the
     /// end, as any turn is.
     #[gpui::test]
