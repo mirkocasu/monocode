@@ -475,9 +475,7 @@ fn a_dropped_poll_does_not_end_the_observed_run() {
         if (2..=5).contains(&polls) {
             return None;
         }
-        Some(
-            json!({"kind":"snapshot","value":snapshot(if polls<8 {"running"}else{"idle"},polls)}),
-        )
+        Some(json!({"kind":"snapshot","value":snapshot(if polls<8 {"running"}else{"idle"},polls)}))
     });
     let (tx, rx) = async_channel::unbounded();
     let (_controls_tx, controls) = std::sync::mpsc::channel();

@@ -758,7 +758,10 @@ mod tests {
                 };
                 view.apply_update(failed, &mut run, cx);
                 assert!(!view.is_busy());
-                assert!(view.background.is_empty(), "the turn is over, so is the list");
+                assert!(
+                    view.background.is_empty(),
+                    "the turn is over, so is the list"
+                );
                 assert_eq!(view.summary.provider_id.as_deref(), Some("session-1"));
                 let queued = view.follow_ups.messages_for_test();
                 assert_eq!(queued.len(), 1, "a queued message is kept");
