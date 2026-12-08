@@ -38,6 +38,10 @@ impl Conversation {
         self.composer.input().focus_handle(cx).is_focused(window)
     }
 
+    pub(crate) fn notification_answer_key(&self, cx: &gpui::App) -> Option<(usize, usize, usize)> {
+        self.transcript.read(cx).notification_answer_key()
+    }
+
     pub(crate) fn notification_reply_body(&self, cx: &gpui::App) -> String {
         self.transcript.read(cx).notification_reply_body()
     }

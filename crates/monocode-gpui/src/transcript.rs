@@ -3326,6 +3326,15 @@ impl TranscriptView {
             info.model = model.into();
         }
     }
+    /// Identifies the turn's latest visible answer: the same key means no new
+    /// answer was written since it was last seen.
+    pub(crate) fn notification_answer_key(&self) -> Option<(usize, usize, usize)> {
+        let end = self
+            .source
+            .iter()
+            .rposition(|row| row.role == RowRole::Assistant && !row.text.trim().is_empty())?;
+        Some((turn_key(&self.source), end, self.source[end].text.len()))
+    }
     /// Latest assistant message, including its virtualized continuation rows.
     pub(crate) fn notification_reply_body(&self) -> String {
         let Some(end) = self
