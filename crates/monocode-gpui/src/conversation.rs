@@ -1118,7 +1118,7 @@ impl Conversation {
         }
         // Once the agent has answered and only background tasks remain, a plain
         // message continues chatting normally rather than steering an active turn.
-        if !self.background.is_empty()
+        if self.background.is_waiting()
             && self.turn.busy()
             && self.turn_mode().is_none()
             && Kind::from_id(&self.summary.provider).can_steer()

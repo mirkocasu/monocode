@@ -18,6 +18,9 @@ const LIVE: u32 = 0x4ade80;
 #[derive(Default)]
 pub(super) struct BackgroundTasks {
     tasks: Vec<BackgroundTask>,
+    /// The provider has ended its answer and the turn only waits on `tasks`.
+    provider_yielded: bool,
+    /// The turn's last reply is that answer, so the turn reads as settled.
     yielded: bool,
     collapsed: bool,
     motion: composer_shelf::Motion,
@@ -30,6 +33,10 @@ impl BackgroundTasks {
     }
     pub(super) fn is_yielded(&self) -> bool {
         self.yielded && !self.tasks.is_empty()
+    }
+    /// The provider has yielded with tasks still running.
+    pub(super) fn is_waiting(&self) -> bool {
+        self.provider_yielded && !self.tasks.is_empty()
     }
 }
 
@@ -61,8 +68,18 @@ impl Conversation {
                 .entry(task.id.clone())
                 .or_insert_with(|| cx.new(|cx| ElapsedClock::new(started_at, cx)));
         }
-        let waiting = !tasks.is_empty();
         self.background.tasks = tasks;
+        self.sync_background_waiting(cx);
+    }
+
+    /// Whether the provider has yielded the turn to its background tasks.
+    pub(super) fn set_provider_yielded(&mut self, yielded: bool, cx: &mut Context<Self>) {
+        self.background.provider_yielded = yielded;
+        self.sync_background_waiting(cx);
+    }
+
+    fn sync_background_waiting(&mut self, cx: &mut Context<Self>) {
+        let waiting = self.background.is_waiting();
         self.transcript
             .update(cx, |v, cx| v.set_background_waiting(waiting, cx));
         if self.sync_background_yielded(cx) {
@@ -73,6 +90,7 @@ impl Conversation {
 
     pub(super) fn clear_background(&mut self) {
         self.background.tasks.clear();
+        self.background.provider_yielded = false;
         self.background.yielded = false;
         self.background.clocks.clear();
     }
@@ -341,6 +359,7 @@ mod tests {
                     view.summary.has_messages = true;
                     view.turn.set_busy(true);
                     view.set_background(vec![task("dev", false), task("review", true)], cx);
+                    view.set_provider_yielded(true, cx);
                     view
                 })
             })
@@ -423,6 +442,12 @@ mod tests {
         window
             .update(cx, |view, _, cx| {
                 view.set_background(vec![task("dev", false)], cx);
+                assert_eq!(
+                    view.follow_up_action(false, cx).map(|a| a.label()),
+                    Some("Queue"),
+                    "tasks running while the agent still works do not change how a message sends"
+                );
+                view.set_provider_yielded(true, cx);
                 assert_eq!(
                     view.follow_up_action(false, cx),
                     None,
@@ -543,6 +568,7 @@ mod tests {
                     "Streaming…",
                 );
                 update.background = Some(vec![task("watcher", false)]);
+                update.yielded = Some(true);
                 view.apply_update(update, &mut run, cx);
                 assert!(view.is_busy(), "turn stays alive for Stop and follow-ups");
                 assert!(
@@ -575,6 +601,100 @@ mod tests {
                 assert!(!view.transcript.read(cx).yielded_to_background());
             })
             .unwrap();
+    }
+
+    /// Tasks run while the agent works and streams text; only the provider's
+    /// own yield settles the turn, and picking the work back up undoes it.
+    #[gpui::test]
+    fn running_tasks_settle_the_turn_only_while_the_provider_has_yielded(cx: &mut TestAppContext) {
+        use crate::conversation::Run;
+        use crate::runtime::Update;
+        use monocode_core::transcript::{Role as RowRole, Row};
+
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let summary = store.create("claude", "/tmp").unwrap();
+        let window = cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|cx| {
+                    let mut view = Conversation::new(summary, Database::new(store), cx);
+                    view.turn.set_loaded(true);
+                    view.summary.has_messages = true;
+                    view.turn.set_busy(true);
+                    view.transcript.update(cx, |t, cx| t.streaming(true, cx));
+                    view
+                })
+            })
+            .unwrap()
+        });
+        let mut run = window
+            .read_with(cx, |view, _| Run {
+                generation: view.turn.submission_generation(),
+                source_provider: "claude".into(),
+                source_account: String::new(),
+                model_id: None,
+                worktree_message: String::new(),
+            })
+            .unwrap();
+        let make_row = |role: RowRole, text: &str| Row {
+            role,
+            text: text.into(),
+            first: true,
+            sent_at: None,
+            action: None,
+        };
+        let settled = |view: &Conversation, cx: &gpui::App| {
+            (
+                view.responding(),
+                view.transcript.read(cx).yielded_to_background(),
+            )
+        };
+        window
+            .update(cx, |view, _, cx| {
+                // a. The model streams its reply while a task runs.
+                let mut update = Update::rows(
+                    0,
+                    &[
+                        make_row(RowRole::User, "Start the watcher"),
+                        make_row(RowRole::Assistant, "The watcher is up, now checking"),
+                    ],
+                    "Streaming…",
+                );
+                update.background = Some(vec![task("watcher", false)]);
+                view.apply_update(update, &mut run, cx);
+                assert_eq!(settled(view, cx), (true, false));
+                assert!(!view.background.is_empty());
+
+                // b. The provider yields: the reply is the answer.
+                let mut update = Update::status("Waiting for background tasks…");
+                update.yielded = Some(true);
+                view.apply_update(update, &mut run, cx);
+                assert_eq!(settled(view, cx), (false, true));
+
+                // c. It picks the work back up with the task still running.
+                let mut update = Update::status("Streaming…");
+                update.yielded = Some(false);
+                view.apply_update(update, &mut run, cx);
+                assert_eq!(settled(view, cx), (true, false));
+                assert!(!view.background.is_empty());
+
+                // A yield reported before the list arrives settles once it does.
+                let mut update = Update::status("Streaming…");
+                update.background = Some(Vec::new());
+                view.apply_update(update, &mut run, cx);
+                let mut update = Update::status("Waiting for background tasks…");
+                update.yielded = Some(true);
+                view.apply_update(update, &mut run, cx);
+                assert_eq!(settled(view, cx), (true, false), "nothing is running");
+                let mut update = Update::status("Waiting for background tasks…");
+                update.background = Some(vec![task("watcher", false)]);
+                view.apply_update(update, &mut run, cx);
+                assert_eq!(settled(view, cx), (false, true));
+            })
+            .unwrap();
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        visual.refresh().unwrap();
+        assert!(visual.debug_bounds("background-tasks-header").is_some());
     }
 
     fn live_conversation(

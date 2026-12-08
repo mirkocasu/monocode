@@ -42,8 +42,10 @@ pub(crate) struct Update {
     pub(crate) context: Option<Usage>,
     pub(crate) metrics: Option<TurnMetrics>,
     pub(crate) usage_limit: Option<Limit>,
-    /// The tasks a yielded turn still waits on, when that changed.
+    /// The tasks running in the background, when that changed.
     pub(crate) background: Option<Vec<provider::BackgroundTask>>,
+    /// Whether the provider has yielded and only waits on them, when that changed.
+    pub(crate) yielded: Option<bool>,
     pub(crate) approvals: Vec<Approval>,
     pub(crate) approvals_resolved: Vec<String>,
     pub(crate) approvals_save_failed: Vec<(String, String)>,
@@ -123,6 +125,7 @@ impl Update {
             metrics,
             usage_limit,
             background,
+            yielded,
             approvals,
             approvals_resolved,
             approvals_save_failed,
@@ -169,6 +172,7 @@ impl Update {
         self.metrics = metrics.or(self.metrics.take());
         self.usage_limit = usage_limit.or(self.usage_limit.take());
         self.background = background.or(self.background.take());
+        self.yielded = yielded.or(self.yielded.take());
         let mut folded_approvals = crate::runtime::ApprovalUpdates {
             pending: std::mem::take(&mut self.approvals),
             resolved: std::mem::take(&mut self.approvals_resolved),

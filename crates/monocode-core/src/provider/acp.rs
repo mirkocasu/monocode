@@ -75,6 +75,7 @@ pub(super) struct State {
     async_background_ids: std::collections::HashSet<String>,
     background_ids: std::collections::HashSet<String>,
     published_background: Vec<BackgroundTask>,
+    published_yielded: bool,
     /// Maps reported subagent conversationIds / background taskIds back to
     /// their originating toolCallId for targeted kill cleanup.
     subagent_conv_ids: HashMap<String, String>,
@@ -342,8 +343,24 @@ impl Protocol {
         )
     }
 
+    /// Antigravity has yielded while its drain holds the turn open for
+    /// background work or an answer; any prompt sent back ends the yield.
+    fn sync_agy_yielded(&mut self, events: &mut Vec<Event>) {
+        if self.request.kind != Kind::Antigravity {
+            return;
+        }
+        let yielded = self.acp.stage == Stage::Drain && !self.done && !self.acp.cancelling;
+        tasks::publish_yielded(&mut self.acp.published_yielded, yielded, events);
+    }
+
     /// ACP deadlines apply to individual requests, never to a quiet stream.
     pub(super) fn acp_tick(&mut self, stdin: &mut impl Write) -> Result<Vec<Event>, String> {
+        let mut events = self.acp_tick_events(stdin)?;
+        self.sync_agy_yielded(&mut events);
+        Ok(events)
+    }
+
+    fn acp_tick_events(&mut self, stdin: &mut impl Write) -> Result<Vec<Event>, String> {
         if self
             .acp
             .deadline
@@ -1036,6 +1053,12 @@ impl Protocol {
         v: Value,
         stdin: &mut impl Write,
     ) -> Result<Vec<Event>, String> {
+        let mut events = self.acp_frame_events(v, stdin)?;
+        self.sync_agy_yielded(&mut events);
+        Ok(events)
+    }
+
+    fn acp_frame_events(&mut self, v: Value, stdin: &mut impl Write) -> Result<Vec<Event>, String> {
         if self.request.kind == Kind::Antigravity {
             acp_trace(&v);
         }
@@ -4176,7 +4199,8 @@ mod tests {
             |u: Value| json!({"method":"session/update","params":{"sessionId":"s","update":u}});
         let (mut p, _) = prompting(protocol(Kind::Antigravity));
         let mut out = Vec::new();
-        p.frame(
+        let mut seen: Vec<Event> = Vec::new();
+        seen.extend(p.frame(
             update(json!({
                 "sessionUpdate": "tool_call", "toolCallId": "d1", "name": "run_command",
                 "kind": "execute", "status": "in_progress", "title": "sleep 40; echo done",
@@ -4184,17 +4208,19 @@ mod tests {
             })),
             &mut out,
         )
-        .unwrap();
-        p.frame(
+        .unwrap());
+        seen.extend(p.frame(
             update(json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"waiting"}})),
             &mut out,
         )
-        .unwrap();
-        p.frame(
-            json!({"id": p.acp.sequence, "result": {"stopReason": "end_turn"}}),
-            &mut out,
-        )
-        .unwrap();
+        .unwrap());
+        seen.extend(
+            p.frame(
+                json!({"id": p.acp.sequence, "result": {"stopReason": "end_turn"}}),
+                &mut out,
+            )
+            .unwrap(),
+        );
         assert_eq!(p.acp.stage, Stage::Drain);
         assert!(
             p.acp.drain_finish.is_none(),
@@ -4204,17 +4230,19 @@ mod tests {
         // No clock, however far it has run, ends the wait.
         let events = p.acp_tick(&mut out).unwrap();
         assert!(!p.done && !events.iter().any(|e| matches!(e, Event::Done)));
+        seen.extend(events);
         p.acp.drain_finish = Some(Instant::now() - Duration::from_secs(3600));
         let events = p.acp_tick(&mut out).unwrap();
         assert!(!p.done && !events.iter().any(|e| matches!(e, Event::Done)));
+        seen.extend(events);
         assert_eq!(p.acp.published_background.len(), 1);
 
         // Text while the daemon lives cannot finish the turn either.
-        p.frame(
+        seen.extend(p.frame(
             update(json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"still waiting"}})),
             &mut out,
         )
-        .unwrap();
+        .unwrap());
         assert!(p.acp.drain_finish.is_none());
 
         // The daemon exits, then the agent wakes itself and speaks.
@@ -4228,21 +4256,110 @@ mod tests {
             )
             .unwrap();
         assert_eq!(bg(&exited), Some(Vec::new()));
-        assert!(p
-            .acp_tick(&mut out)
-            .unwrap()
-            .iter()
-            .all(|e| !matches!(e, Event::Done)));
-        p.frame(
+        seen.extend(exited);
+        let events = p.acp_tick(&mut out).unwrap();
+        assert!(events.iter().all(|e| !matches!(e, Event::Done)));
+        seen.extend(events);
+        seen.extend(p.frame(
             update(json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"\n\nfinished"}})),
             &mut out,
         )
-        .unwrap();
+        .unwrap());
         assert!(p.acp.drain_finish.is_some());
         p.acp.drain_finish = Some(Instant::now() - Duration::from_millis(1));
         let finished = p.acp_tick(&mut out).unwrap();
         assert!(p.done);
         assert!(finished.iter().any(|event| matches!(event, Event::Done)));
+        seen.extend(finished);
+        // Yielded when the prompt ends with the daemon running; the list
+        // clears when it exits, and the yield with the turn's end.
+        let signals: Vec<String> = seen
+            .iter()
+            .filter_map(|event| match event {
+                Event::Background(tasks) => Some(format!("background:{}", tasks.len())),
+                Event::Yielded(yielded) => Some(format!("yielded:{yielded}")),
+                Event::Done => Some("done".into()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            signals,
+            [
+                "background:1",
+                "yielded:true",
+                "background:0",
+                "yielded:false",
+                "done"
+            ]
+        );
+    }
+
+    /// The yield flag follows the drain: set when the prompt ends into it,
+    /// cleared by any prompt sent back, by Stop, and never sent for other kinds.
+    #[test]
+    fn antigravity_yield_flag_follows_the_drain_and_other_kinds_never_send_it() {
+        let flags = |events: &[Event]| -> Vec<bool> {
+            events
+                .iter()
+                .filter_map(|event| match event {
+                    Event::Yielded(yielded) => Some(*yielded),
+                    _ => None,
+                })
+                .collect()
+        };
+        let update =
+            |u: Value| json!({"method":"session/update","params":{"sessionId":"s","update":u}});
+        let daemon = update(json!({
+            "sessionUpdate": "tool_call", "toolCallId": "d1", "name": "run_command",
+            "kind": "execute", "status": "in_progress",
+            "rawInput": {"CommandLine": "node watch.js", "IsDaemon": true, "WaitMsBeforeAsync": 500, "toolSummary": "Watcher"}
+        }));
+        let (mut p, _) = prompting(protocol(Kind::Antigravity));
+        let mut out = Vec::new();
+        p.acp.session = "s".into();
+        p.frame(daemon.clone(), &mut out).unwrap();
+        let end_turn = json!({"id": p.acp.sequence, "result": {"stopReason": "end_turn"}});
+        assert_eq!(flags(&p.frame(end_turn, &mut out).unwrap()), vec![true]);
+        assert_eq!(p.acp.stage, Stage::Drain);
+        assert!(flags(&p.acp_tick(&mut out).unwrap()).is_empty());
+
+        // A follow-up replaces the prompt: the agent works again.
+        p.acp_replace_prompt(json!([{"type":"text","text":"also do this"}]), &mut out)
+            .unwrap();
+        assert_eq!(flags(&p.acp_tick(&mut out).unwrap()), vec![false]);
+
+        // Yielding again, then an answered question sends the prompt back.
+        let end_turn = json!({"id": p.acp.sequence, "result": {"stopReason": "end_turn"}});
+        assert_eq!(flags(&p.frame(end_turn, &mut out).unwrap()), vec![true]);
+        p.acp.question_answer = Some("A".into());
+        p.acp_send_answer(&mut out).unwrap();
+        assert_eq!(flags(&p.acp_tick(&mut out).unwrap()), vec![false]);
+
+        // Stop ends the yield even while the cancelled prompt settles.
+        let end_turn = json!({"id": p.acp.sequence, "result": {"stopReason": "end_turn"}});
+        assert_eq!(flags(&p.frame(end_turn, &mut out).unwrap()), vec![true]);
+        p.acp_cancel(&mut out).unwrap();
+        assert_eq!(flags(&p.acp_tick(&mut out).unwrap()), vec![false]);
+
+        // The planning retry sends a prompt from the drain's quiet finish.
+        let (mut p, _) = prompting(protocol(Kind::Antigravity));
+        p.acp.session = "s".into();
+        p.acp.planning_denied = true;
+        p.acp.last_text = false;
+        p.acp.saw_activity = true;
+        let end_turn = json!({"id": p.acp.sequence, "result": {"stopReason": "end_turn"}});
+        assert_eq!(flags(&p.frame(end_turn, &mut out).unwrap()), vec![true]);
+        p.acp.drain_finish = Some(Instant::now() - Duration::from_millis(1));
+        let retried = p.acp_tick(&mut out).unwrap();
+        assert_eq!(p.acp.stage, Stage::Prompt);
+        assert_eq!(flags(&retried), vec![false]);
+
+        // Other ACP kinds have no daemon yield.
+        let (mut other, _) = prompting(protocol(Kind::Cursor));
+        let mut events = Vec::new();
+        other.acp.stage = Stage::Drain;
+        other.sync_agy_yielded(&mut events);
+        assert!(events.is_empty());
     }
 
     #[test]

@@ -174,6 +174,9 @@ impl Conversation {
                 this.follow_up_delivered(&id, cx);
             }
         }
+        if let Some(yielded) = update.yielded.filter(|_| !stopping) {
+            this.set_provider_yielded(yielded, cx);
+        }
         if let Some(tasks) = update.background.filter(|_| !stopping) {
             this.set_background(tasks, cx);
         }
@@ -383,6 +386,7 @@ fn carries_only_transcript(update: &Update) -> bool {
         metrics: _,
         usage_limit,
         background,
+        yielded,
         approvals,
         approvals_resolved,
         approvals_save_failed,
@@ -410,6 +414,7 @@ fn carries_only_transcript(update: &Update) -> bool {
         && context.is_none()
         && usage_limit.is_none()
         && background.is_none()
+        && yielded.is_none()
         && approvals.is_empty()
         && approvals_resolved.is_empty()
         && approvals_save_failed.is_empty()

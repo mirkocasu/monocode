@@ -281,7 +281,7 @@ impl Conversation {
         // Once the agent has answered and only background work is left, which
         // may never end (a dev server), queuing would park the message behind
         // it, so hand it to the agent now.
-        (prefers_steer != invert || !self.background.is_empty())
+        (prefers_steer != invert || self.background.is_waiting())
             && Kind::from_id(&self.summary.provider).can_steer()
     }
     /// `invert` flips the follow-up preference for this message (Cmd+Enter).
@@ -726,7 +726,7 @@ impl Conversation {
         // Once the agent has answered and only background work is left, which
         // may never end (a dev server), messages queued while the agent was
         // still working would wait behind it forever, so send them in queue order.
-        let yielded = !self.background.is_empty();
+        let yielded = self.background.is_waiting();
         let steers = |m: &Message| m.steer || (yielded && m.can_steer() && !m.deferred);
         let message = self
             .follow_ups

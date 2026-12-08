@@ -35,8 +35,22 @@ pub(super) struct Activities {
     pub(super) claude_task_tools: HashMap<String, String>,
     /// Every running Claude task in start order.
     pub(super) claude_tasks: Vec<BackgroundTask>,
-    /// What the UI was last told the yielded turn is waiting on.
+    /// What the UI was last told is running in the background.
     pub(super) published: Vec<BackgroundTask>,
+    /// Whether the UI was last told the provider has yielded.
+    pub(super) published_yielded: bool,
+}
+/// Publishes a changed yield flag, ahead of the turn's `Done` when it ends too.
+pub(super) fn publish_yielded(published: &mut bool, yielded: bool, events: &mut Vec<Event>) {
+    if *published == yielded {
+        return;
+    }
+    *published = yielded;
+    let event = Event::Yielded(yielded);
+    match events.iter().position(|event| matches!(event, Event::Done)) {
+        Some(at) => events.insert(at, event),
+        None => events.push(event),
+    }
 }
 fn text(value: &Value) -> Option<&str> {
     value.as_str().filter(|s| !s.trim().is_empty())
@@ -753,8 +767,8 @@ impl Protocol {
         }
     }
     /// Tell the UI which tasks are running in the background right now, from
-    /// the moment they are backgrounded until they end, whether Claude is
-    /// working or has yielded.
+    /// the moment they are backgrounded until they end, and whether Claude has
+    /// yielded.
     pub(super) fn sync_background(&mut self, events: &mut Vec<Event>) {
         let running = if self.done {
             Vec::new()
@@ -770,6 +784,13 @@ impl Protocol {
             self.activities.published = running.clone();
             events.push(Event::Background(running));
         }
+        self.sync_yielded(events);
+    }
+    /// Claude has yielded once its `result` is in and the turn is still open;
+    /// a frame that opens a woken query clears it.
+    pub(super) fn sync_yielded(&mut self, events: &mut Vec<Event>) {
+        let yielded = self.claude.result_seen && !self.done;
+        publish_yielded(&mut self.activities.published_yielded, yielded, events);
     }
     fn claude_progress(&mut self, value: &Value, parent: &str, events: &mut Vec<Event>) {
         let (Some(id), Some(name)) = (text(&value["tool_use_id"]), text(&value["tool_name"]))
@@ -1368,6 +1389,19 @@ mod tests {
         lists.dedup();
         lists
     }
+    /// Each published yield flag with the step that carried it.
+    fn yields(steps: &[Vec<Event>]) -> Vec<(usize, bool)> {
+        steps
+            .iter()
+            .enumerate()
+            .flat_map(|(at, events)| {
+                events.iter().filter_map(move |event| match event {
+                    Event::Yielded(yielded) => Some((at, *yielded)),
+                    _ => None,
+                })
+            })
+            .collect()
+    }
     fn init() -> Value {
         json!({"type":"system","subtype":"init","parent_tool_use_id":null,"session_id":"s"})
     }
@@ -1467,6 +1501,12 @@ mod tests {
             .iter()
             .position(|s| s.iter().any(|e| matches!(e, Event::Background(_))));
         assert_eq!(first, Some(5));
+        // Yielded at each `result` that leaves tasks running, picked back up by
+        // each woken query; the closing `result` ends the turn without a flag.
+        assert_eq!(
+            yields(&steps),
+            vec![(14, true), (18, false), (22, true), (26, false)]
+        );
         assert!(p.done);
     }
 
@@ -1511,6 +1551,7 @@ mod tests {
         let steps = replay(&mut p, &frames);
         assert_eq!(done_steps(&steps), vec![22]);
         assert_eq!(lists(&steps), vec![vec!["agent"], Vec::<&str>::new()]);
+        assert_eq!(yields(&steps), vec![(10, true), (18, false)]);
         // Nothing of the subagent's own command armed a wake or held the turn.
         assert!(p.activities.claude_pending.is_empty());
     }
@@ -1557,10 +1598,24 @@ mod tests {
                         "{label}: Done before the wake"
                     );
                     assert!(!p.done, "{label}");
-                    steps.extend(replay(&mut p, std::slice::from_ref(wake)));
+                    let woken = replay(&mut p, std::slice::from_ref(wake));
                     assert!(!p.claude.result_seen, "{label}: wake not seen");
+                    // The wake reports it before any text of the woken query.
+                    let flag = woken[0]
+                        .iter()
+                        .position(|event| matches!(event, Event::Yielded(false)));
+                    let text = woken[0]
+                        .iter()
+                        .position(|event| matches!(event, Event::Text(_)));
+                    assert!(
+                        flag.is_some() && flag < text.or(Some(usize::MAX)),
+                        "{label}"
+                    );
+                    steps.extend(woken);
                     steps.extend(replay(&mut p, &[result("woken")]));
                     assert_eq!(done_steps(&steps), vec![steps.len() - 1], "{label}");
+                    let flags: Vec<bool> = yields(&steps).into_iter().map(|(_, y)| y).collect();
+                    assert_eq!(flags, vec![true, false], "{label}");
                 }
             }
         }
@@ -1587,6 +1642,17 @@ mod tests {
             idle.push(p.lifecycle_tick(Instant::now(), &mut Vec::new()).unwrap());
         }
         assert_eq!(done_steps(&idle), vec![0]);
+        // The turn's end clears the yield ahead of `Done`.
+        assert_eq!(yields(&steps), vec![(2, true)]);
+        assert_eq!(idle[0], vec![Event::Yielded(false), Event::Done]);
+    }
+
+    #[test]
+    fn claude_result_that_ends_the_turn_never_reports_a_yield() {
+        let mut p = protocol(Kind::Claude);
+        let steps = replay(&mut p, &[init(), requesting(), say("hi"), result("hi")]);
+        assert_eq!(done_steps(&steps), vec![3]);
+        assert!(yields(&steps).is_empty());
     }
 
     #[test]

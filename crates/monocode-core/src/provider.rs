@@ -164,8 +164,12 @@ pub enum Event {
     /// batch carries only the latest.
     Tool(ToolCall),
     Status(String),
-    /// What the turn still waits on after the provider yielded; empty clears it.
+    /// The background tasks running right now, whether or not the provider has
+    /// yielded; empty clears it.
     Background(Vec<BackgroundTask>),
+    /// Whether the provider has ended its answer and the turn only waits on
+    /// background work (true), or has picked the work back up (false).
+    Yielded(bool),
     UsageLimited(crate::usage::Limit),
     Interjection {
         text: String,
@@ -543,6 +547,10 @@ impl Protocol {
             return Ok(events);
         }
         let mut events = Vec::new();
+        if wire == Wire::Claude {
+            // A frame that wakes the turn reports it before that query's text.
+            self.sync_yielded(&mut events);
+        }
         if self.activity(&v, &mut events) {
             return Ok(events);
         }
@@ -564,7 +572,11 @@ impl Protocol {
         }
         match wire {
             Wire::Codex => self.codex_frame(v, events, stdin),
-            Wire::Claude => self.claude_frame(v, events, stdin),
+            Wire::Claude => {
+                let mut events = self.claude_frame(v, events, stdin)?;
+                self.sync_yielded(&mut events);
+                Ok(events)
+            }
             Wire::Pi => {
                 events.extend(self.pi_frame(v, stdin)?);
                 Ok(events)

@@ -129,6 +129,7 @@ impl Protocol {
                 && self.claude.resume_at.is_none_or(|at| Instant::now() >= at)
             {
                 self.done = true;
+                self.sync_background(&mut events);
                 events.push(Event::Done);
             }
         }

@@ -917,8 +917,9 @@ pub(crate) struct TranscriptView {
     messages: Vec<Message>,
     rows: Vec<UiRow>,
     streaming: bool,
-    /// The active turn has background tasks running (e.g., dev server, watcher,
-    /// or subagent) while the provider process stays alive.
+    /// The provider has ended its answer and the active turn only waits on
+    /// background tasks (e.g., dev server, watcher, or subagent) that are
+    /// still running.
     background_waiting: bool,
     /// Redraws the working time each second of a run.
     working_clock: Option<crate::schedule::JobId>,

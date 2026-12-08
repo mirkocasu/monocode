@@ -595,6 +595,9 @@ fn run_turn_using(
         };
         let mut tool_rows = std::collections::HashMap::new();
         let mut provider_done = false;
+        // The provider has yielded and tasks it still waits on are running.
+        let mut provider_yielded = false;
+        let mut has_tasks = false;
         let mut has_background = false;
         let result = provider::run_with_controls(
             request,
@@ -622,6 +625,7 @@ fn run_turn_using(
                 let mut context_changed = false;
                 let mut metrics = None;
                 let mut background = None;
+                let mut yielded_flag = None;
                 let mut approvals = ApprovalUpdates::default();
                 let mut approvals_save_failed = Vec::new();
                 let mut questions = Vec::new();
@@ -884,19 +888,29 @@ fn run_turn_using(
                             boundary = true;
                         }
                         Event::Status(text) => status = text,
+                        Event::Yielded(yielded) => {
+                            provider_yielded = yielded;
+                            has_background = provider_yielded && has_tasks;
+                            if let Some(at) = settle_yield(
+                                &mut transcript,
+                                has_background,
+                                &mut yielded_completed_at,
+                            ) {
+                                start = start.min(at);
+                                pending.changed(at);
+                            }
+                            yielded_flag = Some(yielded);
+                        }
                         Event::Background(tasks) => {
-                            has_background = !tasks.is_empty();
-                            if has_background {
-                                if let Some(at) = mark_yielded_answer(&mut transcript) {
-                                    start = start.min(at);
-                                    pending.changed(at);
-                                    yielded_completed_at = Some(monocode_core::time::now_ms());
-                                } else if transcript_ends_with_assistant(&transcript) {
-                                    yielded_completed_at
-                                        .get_or_insert_with(monocode_core::time::now_ms);
-                                }
-                            } else {
-                                yielded_completed_at = None;
+                            has_tasks = !tasks.is_empty();
+                            has_background = provider_yielded && has_tasks;
+                            if let Some(at) = settle_yield(
+                                &mut transcript,
+                                has_background,
+                                &mut yielded_completed_at,
+                            ) {
+                                start = start.min(at);
+                                pending.changed(at);
                             }
                             if mono_session
                                 && let Some(at) =
@@ -947,6 +961,7 @@ fn run_turn_using(
                             context: context_changed.then_some(context),
                             metrics,
                             background,
+                            yielded: yielded_flag,
                             approvals: approvals.pending,
                             approvals_resolved: approvals.resolved,
                             approvals_save_failed,
@@ -1340,6 +1355,28 @@ fn transcript_ends_with_assistant(transcript: &Transcript) -> bool {
     false
 }
 
+/// Applies a change of whether the provider has yielded with tasks still
+/// running: the reply it left off with becomes its answer, and the answer's
+/// completion time follows it. Returns the first changed row.
+fn settle_yield(
+    transcript: &mut Transcript,
+    waiting: bool,
+    completed_at: &mut Option<u64>,
+) -> Option<usize> {
+    if !waiting {
+        *completed_at = None;
+        return None;
+    }
+    if let Some(at) = mark_yielded_answer(transcript) {
+        *completed_at = Some(monocode_core::time::now_ms());
+        return Some(at);
+    }
+    if transcript_ends_with_assistant(transcript) {
+        completed_at.get_or_insert_with(monocode_core::time::now_ms);
+    }
+    None
+}
+
 /// The agent yielded while background work still runs, so the message it left
 /// off with is its answer. Rows for that work may already sit under it. Marked
 /// here because a later yield on the same task gets no new row to show it, as
@@ -1511,6 +1548,37 @@ mod background_row_tests {
             settle_background(&mut transcript, &rows, &[]).unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn settle_yield_marks_the_answer_only_while_the_provider_waits_on_tasks() {
+        let mut transcript = Transcript::default();
+        transcript.begin(RowRole::User);
+        transcript.append("build it");
+        let reply = transcript.begin(RowRole::Assistant);
+        transcript.append("Still compiling.");
+        let mut completed = None;
+
+        // Tasks run while the model streams: nothing is an answer yet.
+        assert_eq!(settle_yield(&mut transcript, false, &mut completed), None);
+        assert!(!transcript.rows[reply].is_yielded());
+        assert_eq!(completed, None);
+
+        // The provider yields: the reply is marked and its time stamped.
+        assert_eq!(
+            settle_yield(&mut transcript, true, &mut completed),
+            Some(reply)
+        );
+        assert!(transcript.rows[reply].is_yielded());
+        let stamped = completed.expect("the yield stamps the answer's completion");
+
+        // Another list while yielded keeps the first stamp.
+        assert_eq!(settle_yield(&mut transcript, true, &mut completed), None);
+        assert_eq!(completed, Some(stamped));
+
+        // Picking the work back up forgets the stamp.
+        assert_eq!(settle_yield(&mut transcript, false, &mut completed), None);
+        assert_eq!(completed, None);
     }
 
     #[test]
