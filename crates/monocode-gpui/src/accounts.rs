@@ -27,6 +27,8 @@ use std::{
 
 const USAGE_CLOCK_INTERVAL: Duration = Duration::from_secs(30);
 const UNWATCHED_TTL: Duration = Duration::from_secs(1800);
+/// The first retry after a failed usage fetch; later ones double.
+const FAILED_RETRY: Duration = Duration::from_secs(30);
 const IDENTITY_RETRY_BACKOFF: Duration = Duration::from_secs(30);
 const LOW_HEADROOM_PERCENT: f64 = 20.;
 
@@ -145,6 +147,8 @@ pub(crate) struct Cached {
     pub attempted: Option<Instant>,
     pub generation: u64,
     pub queued: bool,
+    /// Failed fetches in a row, for the retry backoff.
+    pub failures: u32,
 }
 impl Cached {
     pub(crate) fn complete(&mut self, result: Result<Snapshot, FetchError>) {
@@ -153,14 +157,29 @@ impl Cached {
             Ok(snapshot) => {
                 self.snapshot = Some(snapshot);
                 self.error = None;
+                self.failures = 0;
             }
             Err(error) => {
                 if error.unavailable {
                     self.snapshot = None;
                 }
                 self.error = Some(error);
+                self.failures = self.failures.saturating_add(1);
             }
         }
+    }
+    /// A fetch that failed for a passing reason (a timeout, a busy CLI), with
+    /// nothing earlier to show, is retried on a short backoff rather than
+    /// after the full refresh interval: one bad start must not leave the
+    /// footer saying "usage unavailable" for a quarter of an hour. Sign-in
+    /// and no-subscription answers keep the normal interval.
+    fn retry_after(&self) -> Option<Duration> {
+        (self.snapshot.is_none() && self.error.as_ref().is_some_and(|e| !e.unavailable)).then(
+            || {
+                (FAILED_RETRY * 2u32.saturating_pow(self.failures.saturating_sub(1).min(5)))
+                    .min(Snapshot::REFRESH_INTERVAL)
+            },
+        )
     }
 }
 
@@ -919,15 +938,14 @@ impl AccountData {
             state.queued |= force;
             return;
         }
-        if !force
-            && !Snapshot::refresh_due(
-                state.snapshot.as_ref(),
-                state
-                    .attempted
-                    .map(|at| now_inst.saturating_duration_since(at)),
-                now_ms,
-            )
-        {
+        let elapsed = state
+            .attempted
+            .map(|at| now_inst.saturating_duration_since(at));
+        let due = match state.retry_after() {
+            Some(retry) => elapsed.is_none_or(|elapsed| elapsed >= retry),
+            None => Snapshot::refresh_due(state.snapshot.as_ref(), elapsed, now_ms),
+        };
+        if !force && !due {
             return;
         }
         state.fetching = true;
@@ -955,6 +973,9 @@ impl AccountData {
                 }
                 let queued = std::mem::take(&mut state.queued);
                 let refreshed = result.is_ok();
+                if let Err(error) = &result {
+                    log::warn!("{:?} usage fetch failed: {}", key.kind, error.message);
+                }
                 state.complete(result);
                 if refreshed
                     && let Some(action) = this.reset_actions.get_mut(&key)
@@ -2554,6 +2575,69 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(fetches.load(Ordering::SeqCst), 2);
         drop(watch);
+    }
+
+    #[gpui::test]
+    fn a_failed_fetch_with_nothing_to_show_retries_soon_and_backs_off(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let store =
+            Database::new(monocode_core::store::Store::open(Path::new(":memory:")).unwrap());
+        cx.update(|cx| install(store, cx));
+        let data = cx.update(|cx| get(cx).unwrap());
+        let fetches = Arc::new(AtomicUsize::new(0));
+        let fetch_count = fetches.clone();
+        // Two passing failures, then the CLI answers.
+        let watch = data.update(cx, |data, cx| {
+            data.set_usage_fetcher(Arc::new(move |_, _, _| {
+                if fetch_count.fetch_add(1, Ordering::SeqCst) < 2 {
+                    Err(FetchError::failed("Antigravity usage request timed out."))
+                } else {
+                    Ok(Snapshot::default())
+                }
+            }));
+            let watch = data.watch_key(Key::new(Kind::Antigravity, Profile::default(), None), cx);
+            data.refresh_account(Kind::Antigravity, accounts::DEFAULT, None, true, cx);
+            watch
+        });
+        cx.run_until_parked();
+        assert_eq!(fetches.load(Ordering::SeqCst), 1);
+        let tick = |cx: &mut gpui::TestAppContext, secs| {
+            cx.executor().advance_clock(Duration::from_secs(secs));
+            data.update(cx, |data, cx| {
+                data.tick_visible(cx);
+            });
+            cx.run_until_parked();
+        };
+        tick(cx, 30);
+        assert_eq!(fetches.load(Ordering::SeqCst), 2, "first retry after 30s");
+        tick(cx, 30);
+        assert_eq!(fetches.load(Ordering::SeqCst), 2, "the second waits 60s");
+        tick(cx, 30);
+        assert_eq!(fetches.load(Ordering::SeqCst), 3);
+        data.read_with(cx, |data, _| {
+            let state = data
+                .usage_state(Kind::Antigravity, accounts::DEFAULT, None)
+                .unwrap();
+            assert!(state.snapshot.is_some() && state.error.is_none());
+            assert_eq!(state.failures, 0);
+        });
+        // A shown snapshot refreshes on the normal interval again.
+        tick(cx, 30);
+        assert_eq!(fetches.load(Ordering::SeqCst), 3);
+        drop(watch);
+
+        // No subscription is an answer, not a passing failure.
+        let mut cached = Cached::default();
+        cached.complete(Err(FetchError::unavailable("No usage.")));
+        assert_eq!(cached.retry_after(), None);
+        let mut cached = Cached::default();
+        cached.complete(Err(FetchError::failed("busy")));
+        assert_eq!(cached.retry_after(), Some(FAILED_RETRY));
+        for _ in 0..10 {
+            cached.complete(Err(FetchError::failed("busy")));
+        }
+        assert_eq!(cached.retry_after(), Some(Snapshot::REFRESH_INTERVAL));
     }
 
     #[gpui::test]
