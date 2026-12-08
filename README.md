@@ -18,6 +18,7 @@
 > - Images that keep their zoom and position when the file changes on disk.
 > - File links in chat that open even when the agent wrote them relative to another folder, or by file name alone.
 > - **Monocode Native untangle (`crates/monocode-gpui` and `crates/monocode-core`)**: architectural cleanup, shared wakeup scheduling and filesystem-driven Git refreshes, lower streaming draw cost and idle CPU, bounded caches and memory policy, bug fixes, and expanded test coverage.
+> - **Turns that only the agent or Stop can end**: no Monocode-side timer ends a live turn or its background work, a turn stays open while the agent's background tasks run and for the reply the agent wakes itself to write, and running background tasks are always listed.
 >
 > This fork publishes no binaries. To build Monocode Native from source, run `node scripts/build-native.mjs`. The `main` branch mirrors upstream.
 
