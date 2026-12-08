@@ -675,6 +675,10 @@ for line in sys.stdin:
         let follow = p.steer(message.clone(), &mut out).unwrap();
         assert!(follow.is_empty());
         assert_eq!(p.claude.pending_steers, 1);
+        let uuid = serde_json::from_slice::<Value>(&out).unwrap()["uuid"]
+            .as_str()
+            .unwrap()
+            .to_owned();
 
         // Original query finishes first; turn must stay open for the steered query.
         let first = p
@@ -693,6 +697,8 @@ for line in sys.stdin:
         assert!(!tick.contains(&Event::Yielded(true)));
 
         // Steered query starts and finishes.
+        p.frame(claude_echo(&message.text, &uuid), &mut out)
+            .unwrap();
         let reply = p
             .frame(
                 json!({"type":"assistant","message":{"content":[{"type":"text","text":"Steered reply"}]}}),
@@ -863,38 +869,70 @@ for line in sys.stdin:
             .unwrap();
         assert!(second.contains(&Event::Done));
     }
-    /// A steer Claude never echoes is reported as written without a receipt
-    /// when the turn ends, and a late echo cannot deliver it a second time.
+    /// No timer ends a turn whose steer Claude has not echoed: Claude may still
+    /// take it, so the turn stays open past the self-wake window, is not
+    /// reusable, and only the echo (here without its uuid), the process
+    /// exiting or Stop resolves it.
     #[test]
-    fn claude_steer_never_echoed_is_reported_once_and_a_late_echo_is_ignored() {
+    fn claude_steer_never_echoed_holds_the_turn_open_past_the_wake_window() {
         let mut p = protocol(Kind::Claude);
         let mut out = Vec::new();
         p.claude.prompt_sent = true;
         p.frame(claude_echo("run A", "u0"), &mut out).unwrap();
         let (message, uuid) = claude_steer(&mut p, "steer-1", "Also tell me what 2+2 is.");
-        // No timer expires the pending steer.
-        assert!(p.expire_steering().is_empty());
         p.frame(
             json!({"type":"result","subtype":"success","result":"A"}),
             &mut out,
         )
         .unwrap();
-        assert!(!p.done);
+        assert!(!p.done && p.claude.resume_at.is_some());
+        // Backdate every stored instant: nothing may expire the steer.
+        for (_, at) in p.steering.values_mut() {
+            *at = Instant::now() - Duration::from_secs(24 * 3600);
+        }
+        assert!(p.expire_steering().is_empty());
         p.claude.resume_at = Instant::now().checked_sub(Duration::from_millis(1));
         let tick = p.lifecycle_tick(Instant::now(), &mut out).unwrap();
+        assert!(!tick.contains(&Event::Done) && !p.done);
+        assert!(p.claude_steer_unechoed());
+        assert!(p.steering.contains_key(&uuid));
+        assert!(!p.activities.published_yielded);
+        // An echo that lost its uuid still belongs to the oldest written steer.
+        let echoed = delivered(
+            p.frame(claude_echo(&message.text, "someone-elses-uuid"), &mut out)
+                .unwrap(),
+        );
+        assert_eq!(echoed, vec![Event::FollowUp(message)]);
+        assert!(!p.claude_steer_unechoed());
+        let tick = p.lifecycle_tick(Instant::now(), &mut out).unwrap();
         assert!(tick.contains(&Event::Done));
-        // The runner reports what is still unacknowledged, exactly once.
-        let reported: Vec<_> = p
-            .steering
-            .drain()
-            .map(|(_, (message, _))| message.id)
-            .collect();
-        assert_eq!(reported, vec![message.id.clone()]);
-        assert!(p
-            .frame(claude_echo(&message.text, &uuid), &mut out)
-            .unwrap()
-            .iter()
-            .all(|event| !matches!(event, Event::FollowUp(_))));
+    }
+    /// A steer written while yielded never raised `pending_steers`, yet the
+    /// process must not settle or park before its echo.
+    #[test]
+    fn claude_steer_written_while_yielded_keeps_the_process_unsettled() {
+        let mut p = protocol(Kind::Claude);
+        let mut out = Vec::new();
+        p.claude.prompt_sent = true;
+        p.frame(claude_echo("run A", "u0"), &mut out).unwrap();
+        p.frame(
+            json!({"type":"system","subtype":"task_started","task_id":"bg","description":"Build","task_type":"local_bash","is_backgrounded":true}),
+            &mut out,
+        )
+        .unwrap();
+        p.frame(json!({"type":"result","result":"Running"}), &mut out)
+            .unwrap();
+        let (message, uuid) = claude_steer(&mut p, "steer-1", "status?");
+        assert_eq!(p.claude.pending_steers, 0);
+        assert!(p.claude_steer_unechoed());
+        assert_eq!(
+            delivered(
+                p.frame(claude_echo(&message.text, &uuid), &mut out)
+                    .unwrap()
+            ),
+            vec![Event::FollowUp(message)]
+        );
+        assert!(!p.claude_steer_unechoed());
     }
     #[test]
     fn claude_steer_while_yielded_on_background_clears_result_seen_and_waits_for_steered_result() {
@@ -918,8 +956,13 @@ for line in sys.stdin:
             text: "check status".into(),
             ..Default::default()
         };
-        let events = p.steer(message, &mut out).unwrap();
+        out.clear();
+        let events = p.steer(message.clone(), &mut out).unwrap();
         assert_eq!(events, vec![Event::Yielded(false)]);
+        let uuid = serde_json::from_slice::<Value>(&out).unwrap()["uuid"]
+            .as_str()
+            .unwrap()
+            .to_owned();
         assert!(!p.claude.result_seen);
         assert!(p.claude.resume_at.is_none());
 
@@ -934,6 +977,8 @@ for line in sys.stdin:
         assert!(!tick.contains(&Event::Done));
         assert!(!p.done);
 
+        p.frame(claude_echo(&message.text, &uuid), &mut out)
+            .unwrap();
         // The steered query's result leaves the turn open for the wake that
         // the finished task still owes, then the window closes it.
         let result = p

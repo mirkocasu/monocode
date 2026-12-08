@@ -1358,7 +1358,7 @@ fn run_operation_once(
     {
         parked::settle_cancelled(wire, protocol);
     } else if eligible
-        && !(protocol.request.kind == Kind::Claude && protocol.claude.pending_steers > 0)
+        && !protocol.claude_steer_unechoed()
         && ((result.is_ok() && !cancel.load(Ordering::Relaxed))
             || (stop_confirmed && protocol.request.kind.reusable_after_stop()))
     {
