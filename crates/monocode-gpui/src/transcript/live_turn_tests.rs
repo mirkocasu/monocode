@@ -376,6 +376,39 @@ fn live_status_row_updates_in_place_and_clears_on_output_or_finish(cx: &mut Test
 }
 
 #[gpui::test]
+fn row_updates_while_yielded_leave_the_recorded_elapsed_unchanged(cx: &mut TestAppContext) {
+    use std::time::Duration;
+    let window = open(cx, Layout::Chat);
+    window
+        .update(cx, |view, _, cx| {
+            view.identity("antigravity", "Gemini 4 Neon Medium");
+            view.patch(0, earlier(), cx);
+            view.streaming(true, cx);
+            view.patch(
+                2,
+                vec![row("user", "Avvia il watcher"), row("reasoning", "Lancio")],
+                cx,
+            );
+            view.set_background_waiting(true, cx);
+            view.patch(4, vec![row("assistant", "Attendo.")], cx);
+            assert!(view.yielded_to_background());
+            assert!(view.indexed.elapsed.contains_key(&3));
+
+            let frozen = Duration::from_secs(42);
+            view.indexed.elapsed.insert(3, frozen);
+            view.patch(4, vec![row("assistant", "Attendo tue istruzioni.")], cx);
+            view.patch(
+                4,
+                vec![row("assistant", "Attendo ancora tue istruzioni.")],
+                cx,
+            );
+            assert!(view.yielded_to_background());
+            assert_eq!(view.indexed.elapsed.get(&3).copied(), Some(frozen));
+        })
+        .unwrap();
+}
+
+#[gpui::test]
 fn background_yielded_reply_freezes_work_line_clock_and_clears_live_status(
     cx: &mut TestAppContext,
 ) {

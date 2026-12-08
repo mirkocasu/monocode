@@ -3581,7 +3581,11 @@ impl TranscriptView {
             self.started = Some(std::time::Instant::now());
         }
         let now_yielded = self.yielded_to_background();
-        if now_yielded && let Some(started) = self.started {
+        // Recorded once, as the turn yields: later row updates must not grow it.
+        if !was_yielded
+            && now_yielded
+            && let Some(started) = self.started
+        {
             let turn = turn_key(&self.source);
             self.indexed.elapsed.insert(turn, started.elapsed());
         }
