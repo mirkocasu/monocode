@@ -52,6 +52,9 @@ pub(super) struct RunningHabit {
     /// The report already handed to the Mono's chat, so a run that yields
     /// again reports only an answer it has not posted.
     pub(super) reported: Option<String>,
+    /// A card was handed to the Mono's chat after the run was recorded; it may
+    /// point at the run's session, which is then kept.
+    pub(super) carded: bool,
     pub(super) cards: Vec<serde_json::Value>,
     pub(super) mailbox: Vec<String>,
     _changed: Subscription,
@@ -2086,6 +2089,7 @@ impl Monos {
                                 waiting_since: None,
                                 recorded: false,
                                 reported: None,
+                                carded: false,
                                 cards: Vec::new(),
                                 mailbox: Vec::new(),
                                 _changed: changed,
@@ -2301,6 +2305,7 @@ impl Monos {
             })
             .flatten()
             .filter(|report| run.reported.as_ref() != Some(report));
+        let run_reported = run.reported.clone();
         let (mono, habit, at) = (run.mono.clone(), run.habit.clone(), run.launched);
         if let Some(report) = &report {
             let root = self.root.clone();
@@ -2340,14 +2345,26 @@ impl Monos {
                     );
                 }
             }
-            self.post_run_report(&mono, habit.is_none(), report, &[], cx);
+            // A wake can grow the answer's own row: only the new text is news.
+            let news = run_reported
+                .as_deref()
+                .and_then(|before| report.strip_prefix(before))
+                .map(str::trim)
+                .unwrap_or(report);
+            if !news.is_empty() {
+                self.post_run_report(&mono, habit.is_none(), news, &[], cx);
+            }
         }
         if let Some(run) = self.scheduler.running.get_mut(&session) {
             if let Some(report) = report {
                 run.reported = Some(report);
             }
             if !busy {
-                let quiet = habit.is_none() && ok && run.reported.is_none() && run.cards.is_empty();
+                let quiet = habit.is_none()
+                    && ok
+                    && run.reported.is_none()
+                    && run.cards.is_empty()
+                    && !run.carded;
                 self.scheduler.running.remove(&session);
                 if self.scheduler.active_run == Some(session) {
                     self.scheduler.active_run = None;

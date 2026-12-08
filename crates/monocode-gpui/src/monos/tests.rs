@@ -1002,6 +1002,101 @@ fn a_quiet_heartbeat_that_yielded_is_discarded_at_its_real_end(cx: &mut TestAppC
 }
 
 #[gpui::test]
+fn a_quiet_heartbeat_that_posts_a_card_after_its_wake_is_kept(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    s.manager.update(cx, |m, cx| {
+        hold_runs(m);
+        m.start_heartbeat(&s.id, "Check for follow-ups".into(), cx);
+    });
+    cx.run_until_parked();
+    let (run, view) = s.manager.read_with(cx, |m, _| {
+        let session = m.scheduler.active_run.expect("the heartbeat runs");
+        (session, m.scheduler.running[&session].view.clone())
+    });
+    cx.update(|cx| yield_run_with(&view, "NOTHING_TO_REPORT", cx));
+    s.manager.update(cx, |m, cx| m.habit_changed(run, cx));
+    cx.run_until_parked();
+    s.manager.update(cx, |m, _| {
+        m.hold_card(
+            run,
+            &s.id,
+            json!({"id":"c1","type":"document","title":"Notes"}),
+        );
+    });
+    view.update(cx, |v, cx| {
+        let mut end = crate::runtime::Update::status("Ready");
+        end.background = Some(Vec::new());
+        end.end = Some(crate::runtime::End::Ready);
+        v.apply_background_update_for_test(end, cx);
+    });
+    s.manager.update(cx, |m, cx| m.habit_changed(run, cx));
+    cx.run_until_parked();
+    s.manager.read_with(cx, |m, cx| {
+        assert!(!m.scheduler.running.contains_key(&run));
+        assert_eq!(reports_with(m, &s.id, "\"id\":\"c1\"", cx), 1);
+        assert!(
+            m.roster.data.hidden_sessions.contains(&run),
+            "the card may point at the session"
+        );
+    });
+}
+
+#[gpui::test]
+fn a_wake_that_grows_the_same_row_reports_only_the_new_text(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    let now = monocode_core::time::now_ms();
+    s.manager.update(cx, |m, cx| {
+        hold_runs(m);
+        let mut habit = Habit::new(
+            "Tests".into(),
+            "Run the tests".into(),
+            habits::Schedule::default(),
+            now,
+        )
+        .unwrap();
+        habit.run_requested = true;
+        habits::update(&m.root, &s.id, |all| {
+            all.push(habit.clone());
+            Ok(())
+        })
+        .unwrap();
+        m.check_habits(now, cx);
+    });
+    cx.run_until_parked();
+    let (run, view) = s.manager.read_with(cx, |m, _| {
+        let session = m.scheduler.active_run.expect("the habit runs");
+        (session, m.scheduler.running[&session].view.clone())
+    });
+    cx.update(|cx| yield_run_with(&view, "Started the tests, waiting.", cx));
+    s.manager.update(cx, |m, cx| m.habit_changed(run, cx));
+    cx.run_until_parked();
+
+    // The wake appends to the answer's own row.
+    cx.update(|cx| {
+        wake_run(
+            &view,
+            1,
+            Some("Started the tests, waiting. Tests passed."),
+            true,
+            cx,
+        )
+    });
+    for _ in 0..2 {
+        s.manager.update(cx, |m, cx| m.habit_changed(run, cx));
+        cx.run_until_parked();
+    }
+    s.manager.read_with(cx, |m, cx| {
+        assert_eq!(reports_with(m, &s.id, "Started the tests", cx), 1);
+        assert_eq!(reports_with(m, &s.id, "Tests passed", cx), 1);
+    });
+    let habit = habits::load(&s.root, &s.id).unwrap().remove(0);
+    assert_eq!(
+        habit.runs[0].report.as_deref(),
+        Some("Started the tests, waiting. Tests passed.")
+    );
+}
+
+#[gpui::test]
 fn a_quiet_heartbeat_that_reports_after_its_wake_is_kept(cx: &mut TestAppContext) {
     let s = setup(cx);
     s.manager.update(cx, |m, cx| {

@@ -568,15 +568,16 @@ impl Monos {
     }
 
     pub(super) fn hold_card(&mut self, session: i64, mono: &str, value: Value) {
-        if let Some(run) = self
-            .scheduler
-            .running
-            .get_mut(&session)
-            .filter(|r| !r.recorded)
-        {
-            run.cards.push(value);
-        } else if let Some(mono) = self.roster.get_mut(mono) {
-            mono.pending_reports.push(format!("mono-card:{value}"));
+        match self.scheduler.running.get_mut(&session) {
+            Some(run) if !run.recorded => run.cards.push(value),
+            run => {
+                if let Some(run) = run {
+                    run.carded = true;
+                }
+                if let Some(mono) = self.roster.get_mut(mono) {
+                    mono.pending_reports.push(format!("mono-card:{value}"));
+                }
+            }
         }
     }
 
