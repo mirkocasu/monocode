@@ -41,10 +41,8 @@ pub(super) struct RunningHabit {
     /// None for a heartbeat.
     pub(super) habit: Option<String>,
     pub(super) view: Entity<Conversation>,
-    pub(super) started: u64,
     pub(super) launched: u64,
     pub(super) failure: Option<String>,
-    pub(super) waiting_since: Option<u64>,
     pub(super) cards: Vec<serde_json::Value>,
     pub(super) mailbox: Vec<String>,
     _changed: Subscription,
@@ -1700,57 +1698,6 @@ impl Monos {
             self.refresh_work(&id, cx);
         }
         self.refresh_cards(cx);
-        let waiting_monos = self
-            .scheduler
-            .running
-            .values()
-            .filter(|r| !self.attention_views(&r.mono, cx).is_empty())
-            .map(|r| r.mono.clone())
-            .collect::<HashSet<_>>();
-        let timed_out: Vec<_> = self
-            .scheduler
-            .running
-            .iter_mut()
-            .filter_map(|(&id, run)| {
-                let waiting = waiting_monos.contains(&run.mono);
-                if waiting {
-                    let since = *run.waiting_since.get_or_insert(now);
-                    (now.saturating_sub(since) > habits::APPROVAL_WAIT_MS).then_some(id)
-                } else {
-                    if let Some(since) = run.waiting_since.take() {
-                        run.started += now.saturating_sub(since);
-                    }
-                    (now.saturating_sub(run.started) > habits::TIMEOUT_MS).then_some(id)
-                }
-            })
-            .collect();
-        for id in timed_out {
-            if let Some(run) = self.scheduler.running.get_mut(&id) {
-                run.failure = Some("Habit timed out while waiting for work or an answer".into());
-                run.mailbox.clear();
-                run.view.update(cx, |v, cx| v.stop_if_busy(cx));
-            }
-            let children = self
-                .roster
-                .data
-                .monos
-                .iter_mut()
-                .flat_map(|m| m.launches.iter_mut())
-                .filter(|l| l.awaits(id))
-                .map(|l| {
-                    l.dismissed = true;
-                    l.session_id
-                })
-                .collect::<Vec<_>>();
-            if let Some(owner) = self.owner.upgrade() {
-                for child in children {
-                    if let Some(view) = owner.read(cx).mono_session_entity(child) {
-                        view.update(cx, |v, cx| v.stop_if_busy(cx));
-                    }
-                }
-            }
-            self.habit_changed(id, cx);
-        }
         self.check_completions(cx);
         // A finished run's habits.json write may not have landed yet; a pass
         // now would record that run as interrupted.
@@ -2053,10 +2000,8 @@ impl Monos {
                                 mono: target.clone(),
                                 habit,
                                 view: view.clone(),
-                                started: now_ms(),
                                 launched: now_ms(),
                                 failure: None,
-                                waiting_since: None,
                                 cards: Vec::new(),
                                 mailbox: Vec::new(),
                                 _changed: changed,

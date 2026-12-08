@@ -639,6 +639,37 @@ fn starting_a_habit_from_a_card_adopts_legacy_agents_folder(cx: &mut TestAppCont
 }
 
 #[gpui::test]
+fn a_running_habit_is_never_ended_by_the_clock(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    let now = monocode_core::time::now_ms();
+    s.manager.update(cx, |m, cx| {
+        hold_runs(m);
+        let mut habit = Habit::new(
+            "Long".into(),
+            "Watch the build".into(),
+            habits::Schedule::default(),
+            now,
+        )
+        .unwrap();
+        habit.run_requested = true;
+        habits::update(&m.root, &s.id, |all| {
+            all.push(habit.clone());
+            Ok(())
+        })
+        .unwrap();
+        m.check_habits(now, cx);
+    });
+    cx.run_until_parked();
+    let day = 24 * 60 * 60 * 1000;
+    s.manager.update(cx, |m, cx| {
+        let run = m.scheduler.active_run.expect("the habit runs");
+        m.check_habits(now + day, cx);
+        let running = &m.scheduler.running[&run];
+        assert_eq!(running.failure, None, "only the user's Stop ends a run");
+    });
+}
+
+#[gpui::test]
 fn deleting_a_mono_waiting_on_a_child_releases_the_scheduler_for_other_monos(
     cx: &mut TestAppContext,
 ) {

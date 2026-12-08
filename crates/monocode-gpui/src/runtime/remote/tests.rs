@@ -460,6 +460,75 @@ fn explicit_stop_is_journaled_once_for_the_observed_run() {
     assert_eq!(stops.load(Ordering::Relaxed), 1);
 }
 
+#[test]
+fn a_dropped_poll_does_not_end_the_observed_run() {
+    let dir = Directory::new();
+    let store = dir.store();
+    let mut binding = binding(&store);
+    binding.session_id = Some("host-session".into());
+    journal(&store, &binding).unwrap();
+    let mut polls = 0;
+    let host = Host::new(move |_| {
+        polls += 1;
+        // The connection drops for a few polls, as a tunnel does while it
+        // comes back; the host's run is untouched by it.
+        if (2..=5).contains(&polls) {
+            return None;
+        }
+        Some(json!({"kind":"snapshot","value":snapshot(if polls<8 {"running"}else{"idle"},polls)}))
+    });
+    let (tx, rx) = async_channel::unbounded();
+    let (_controls_tx, controls) = std::sync::mpsc::channel();
+    let turn = TurnRequest {
+        remote_action: Some(json!({"type":"attach"})),
+        ..Default::default()
+    };
+    let client = host.client.clone();
+    let summary = binding.summary.clone();
+    let worker = thread::spawn(move || {
+        run_with_client(
+            client,
+            summary,
+            String::new(),
+            Settings::default(),
+            turn,
+            controls,
+            store,
+            Arc::new(AtomicBool::new(false)),
+            tx,
+        )
+    });
+    let mut reconnecting = false;
+    let last = loop {
+        let update = receive(&rx);
+        reconnecting |= update.status.starts_with("Reconnecting");
+        if update.finished() {
+            break update;
+        }
+    };
+    worker.join().unwrap();
+    assert!(reconnecting, "the dropped polls are shown, not hidden");
+    assert_eq!(last.end, Some(End::Ready), "{}", last.status);
+}
+
+#[test]
+fn only_a_host_that_refuses_the_session_ends_observation() {
+    for refused in [
+        "Host rejected request: Unknown session",
+        "Host returned HTTP 401",
+        "Host identity changed. Add this machine again before continuing.",
+        "Machine is no longer connected",
+    ] {
+        assert!(!is_transient(refused), "{refused}");
+    }
+    for dropped in [
+        "Machine is unreachable. Check the host and SSH tunnel, then reconnect.",
+        "Host returned HTTP 502",
+    ] {
+        assert!(is_transient(dropped), "{dropped}");
+    }
+}
+
 /// This crosses the production Rust client, Node HTTP server, SQLite engine,
 /// attachment parser and provider adapter. The fixture provider performs no
 /// model requests; only its local JSON-lines protocol is exercised.
