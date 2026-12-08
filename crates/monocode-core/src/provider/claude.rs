@@ -683,10 +683,15 @@ impl Protocol {
             }
             self.claude_prompt(stdin)?;
         }
+        // Any of these reopens a yielded turn: the CLI writes `init` and
+        // `requesting` as soon as a self-woken query begins, and the streamed
+        // `message_start` and `assistant` frames follow about a second later.
         let starts_message = v["parent_tool_use_id"].is_null()
             && (v["type"] == "assistant"
                 || (v["type"] == "stream_event" && v["event"]["type"] == "message_start")
-                || (v["type"] == "system" && v["subtype"] == "init"));
+                || (v["type"] == "system"
+                    && (v["subtype"] == "init"
+                        || (v["subtype"] == "status" && v["status"] == "requesting"))));
         if starts_message && self.claude.result_seen {
             self.claude.result_seen = false;
             self.claude.resume_at = None;
@@ -1077,10 +1082,11 @@ impl Protocol {
                     );
                 }
                 self.claude.result_seen = true;
+                let woken = std::mem::take(&mut self.claude.background_notified);
                 if self.claude.pending_steers > 0 {
                     self.claude.pending_steers -= 1;
                     self.claude.resume_at = Some(Instant::now() + deadlines::CLAUDE_SELF_WAKE);
-                } else if std::mem::take(&mut self.claude.background_notified) {
+                } else if woken {
                     self.claude.resume_at = Some(Instant::now() + deadlines::CLAUDE_SELF_WAKE);
                 }
                 if self.activities.claude_background.is_empty()

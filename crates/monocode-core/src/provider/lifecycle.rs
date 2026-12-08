@@ -123,6 +123,7 @@ impl Protocol {
             }
             self.sync_background(&mut events);
             if self.claude.result_seen
+                && !self.done
                 && self.activities.claude_background.is_empty()
                 && self.activities.claude_pending.is_empty()
                 && self.claude.resume_at.is_none_or(|at| Instant::now() >= at)

@@ -105,7 +105,10 @@ impl Protocol {
                     // The earlier query already ended (for example, yielded on
                     // background work); keep the turn open for this new query.
                     self.claude.result_seen = false;
-                    self.claude.resume_at = None;
+                    // A wake still pending then answers after this query.
+                    if self.claude.resume_at.take().is_some() {
+                        self.claude.background_notified = true;
+                    }
                 } else {
                     // The earlier query is still running and may emit its own
                     // `result` before Claude starts answering this follow-up.
@@ -658,14 +661,43 @@ for line in sys.stdin:
         assert!(!tick.contains(&Event::Done));
         assert!(!p.done);
 
-        // Only the steered query's result finishes the turn.
-        let done = p
+        // The steered query's result leaves the turn open for the wake that
+        // the finished task still owes, then the window closes it.
+        let result = p
             .frame(
                 json!({"type":"result","subtype":"success","num_turns":1,"result":"All green"}),
                 &mut out,
             )
             .unwrap();
-        assert!(done.contains(&Event::Done));
+        assert!(!result.contains(&Event::Done));
+        assert!(!p.done);
+        p.claude.resume_at = Instant::now().checked_sub(Duration::from_millis(1));
+        let tick = p.lifecycle_tick(Instant::now(), &mut out).unwrap();
+        assert!(tick.contains(&Event::Done));
         assert!(p.done);
+    }
+
+    #[test]
+    fn claude_steer_while_a_wake_is_pending_keeps_the_wake_for_after_the_steered_result() {
+        let mut p = protocol(Kind::Claude);
+        let mut out = Vec::new();
+        p.frame(json!({"type":"system","subtype":"task_started","task_id":"bg","description":"Build","task_type":"local_bash","is_backgrounded":true}), &mut out).unwrap();
+        p.frame(json!({"type":"result","result":"Running"}), &mut out)
+            .unwrap();
+        p.frame(json!({"type":"system","subtype":"task_updated","task_id":"bg","patch":{"status":"completed"}}), &mut out).unwrap();
+        assert!(p.claude.resume_at.is_some());
+
+        let message = Message {
+            id: "steer-wake".into(),
+            text: "status?".into(),
+            ..Default::default()
+        };
+        p.steer(message, &mut out).unwrap();
+        assert!(p.claude.resume_at.is_none());
+        let result = p
+            .frame(json!({"type":"result","result":"Done"}), &mut out)
+            .unwrap();
+        assert!(!result.contains(&Event::Done));
+        assert!(p.claude.resume_at.is_some());
     }
 }
