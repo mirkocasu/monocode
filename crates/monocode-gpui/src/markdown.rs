@@ -1030,10 +1030,25 @@ fn is_file_chip(text: &str) -> bool {
         let lower = text.to_ascii_lowercase();
         if [
             "cd ", "git ", "rm ", "ls ", "cat ", "open ", "python", "cargo ", "npm ", "uv ",
-            "bun ", "node ",
+            "bun ", "node ", "vim ", "vi ", "nano ", "code ", "tail ", "head ", "less ", "more ",
+            "touch ", "mkdir ", "cp ", "mv ", "chmod ", "grep ", "sed ", "awk ", "make ", "diff ",
+            "tar ", "unzip ", "curl ", "wget ", "sh ", "bash ",
         ]
         .iter()
         .any(|prefix| lower.starts_with(prefix))
+        {
+            return false;
+        }
+        // Flags and several file names in one span are a command or a list, not one file.
+        let mut words = text.split(' ').filter(|word| !word.is_empty());
+        let last = words.next_back();
+        if text.split(' ').any(|word| word.starts_with('-'))
+            || words.any(|word| {
+                word.contains('.')
+                    && crate::file_icons::file_icon_name(word.rsplit('/').next().unwrap_or(word))
+                        != "file"
+            })
+            || last.is_none()
         {
             return false;
         }
@@ -1707,6 +1722,12 @@ mod inline_tests {
             "cat Notes.pdf",
             "python3 script.py",
             "open Report.pdf",
+            "tail -f server.log",
+            "vim main.rs",
+            "touch notes.md",
+            "mv old.txt",
+            "src/a.rs and src/b.rs",
+            "main.rs and lib.rs",
             "a | b.rs",
             "a\tb.rs",
             "one two three four five six seven.pdf",

@@ -3875,7 +3875,8 @@ impl Conversation {
 
     // A solid submit, dimmed while empty; Stop while busy.
     fn action(&self, has_value: bool, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let busy = (self.responding() || self.shell_running()) && !has_value;
+        // Stop outlives the spinner: a reply waiting on background tasks is still a live turn.
+        let busy = (self.turn.responding() || self.shell_running()) && !has_value;
         let modifiers = window.modifiers();
         let alternate = if cfg!(target_os = "macos") {
             modifiers.platform
@@ -6127,6 +6128,88 @@ mod menu_tests {
                 assert_eq!(saved.orchestration_worker, c.settings.orchestration_worker);
                 c.menu_choice("inherit-worker-model", cx);
                 assert!(c.settings.orchestration_worker.is_none());
+            })
+            .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod yielded_stop_tests {
+    use super::*;
+    use gpui::{TestAppContext, VisualTestContext};
+    use monocode_core::{
+        provider::BackgroundTask,
+        store::Store,
+        transcript::{Role as RowRole, Row},
+    };
+
+    #[gpui::test]
+    fn stop_stays_available_while_the_reply_waits_on_background_tasks(cx: &mut TestAppContext) {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let summary = store.create("claude", "/tmp").unwrap();
+        let window = cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|cx| {
+                    let mut view = Conversation::new(summary, Database::new(store), cx);
+                    view.turn.set_loaded(true);
+                    view.summary.has_messages = true;
+                    view.turn.set_busy(true);
+                    view.transcript.update(cx, |t, cx| t.streaming(true, cx));
+                    view
+                })
+            })
+            .unwrap()
+        });
+        let mut run = window
+            .read_with(cx, |view, _| Run {
+                generation: view.turn.submission_generation(),
+                source_provider: "claude".into(),
+                source_account: String::new(),
+                model_id: None,
+                worktree_message: String::new(),
+            })
+            .unwrap();
+        let row = |role: RowRole, text: &str| Row {
+            role,
+            text: text.into(),
+            first: true,
+            sent_at: None,
+            action: None,
+        };
+        window
+            .update(cx, |view, _, cx| {
+                let mut update = crate::runtime::Update::rows(
+                    0,
+                    &[
+                        row(RowRole::User, "serve"),
+                        row(RowRole::Assistant, "Serving."),
+                    ],
+                    "Streaming…",
+                );
+                update.background = Some(vec![BackgroundTask {
+                    id: "dev".into(),
+                    description: "dev server".into(),
+                    agent: false,
+                    command: Some("npm run dev".into()),
+                    started_at: monocode_core::time::now_ms(),
+                }]);
+                view.apply_update(update, &mut run, cx);
+                assert!(view.is_busy() && !view.responding());
+            })
+            .unwrap();
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        visual.refresh().unwrap();
+        let button = visual.debug_bounds("send-or-stop").unwrap();
+        visual.simulate_click(button.center(), Default::default());
+        visual.run_until_parked();
+        window
+            .read_with(visual, |view, _| {
+                assert!(
+                    view.turn.stopping() || !view.is_busy(),
+                    "the Stop button must end a turn that only waits on background tasks"
+                );
+                assert!(view.background.is_empty());
             })
             .unwrap();
     }
