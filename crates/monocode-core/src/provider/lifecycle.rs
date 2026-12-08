@@ -127,6 +127,7 @@ impl Protocol {
                 && self.activities.claude_background.is_empty()
                 && self.activities.claude_pending.is_empty()
                 && self.claude.resume_at.is_none_or(|at| Instant::now() >= at)
+                && !self.claude_steer_unechoed()
             {
                 self.done = true;
                 self.sync_background(&mut events);

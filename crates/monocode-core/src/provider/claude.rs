@@ -593,6 +593,12 @@ impl Protocol {
     }
 
     /// Claude echoes each prompt written to it under the uuid it stored.
+    /// A written steer Claude has not echoed yet may still be taken by the
+    /// running process, so the turn stays open and the process is not reused.
+    pub(super) fn claude_steer_unechoed(&self) -> bool {
+        self.request.kind == Kind::Claude
+            && (self.claude.pending_steers > 0 || !self.steering.is_empty())
+    }
     fn handle_claude_replayed_prompt(&mut self, v: &Value, events: &mut Vec<Event>) {
         let Some(prompt) = v["uuid"].as_str().filter(|id| !id.is_empty()) else {
             return;
@@ -613,7 +619,21 @@ impl Protocol {
         // after the `result` starts a second query, which `pending_steers`
         // already waits for (captures steer/claude_steer_uuid2,
         // steer/claude_steer_tool).
-        if let Some((message, _)) = self.steering.remove(prompt) {
+        // An echo whose uuid matches nothing is still a steer's when one is
+        // waiting: the oldest written message is the one taken first.
+        let oldest = (self.claude.prompt_replay_seen && v["parent_tool_use_id"].is_null())
+            .then(|| {
+                self.steering
+                    .iter()
+                    .min_by_key(|(_, (_, at))| *at)
+                    .map(|(uuid, _)| uuid.clone())
+            })
+            .flatten();
+        let taken = self
+            .steering
+            .remove(prompt)
+            .or_else(|| oldest.and_then(|uuid| self.steering.remove(&uuid)));
+        if let Some((message, _)) = taken {
             if !self.claude.result_seen && self.claude.pending_steers > 0 {
                 self.claude.pending_steers -= 1;
             }
@@ -1118,6 +1138,7 @@ impl Protocol {
                 if self.activities.claude_background.is_empty()
                     && self.activities.claude_pending.is_empty()
                     && self.claude.resume_at.is_none()
+                    && !self.claude_steer_unechoed()
                 {
                     events.push(Event::Done);
                     self.done = true;

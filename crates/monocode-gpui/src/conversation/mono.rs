@@ -373,11 +373,11 @@ impl Conversation {
         if self.turn.busy() {
             if !self.follow_ups.ready()
                 || !Kind::from_id(&self.summary.provider).can_steer()
-                || self
-                    .turn
-                    .questions()
-                    .iter()
-                    .any(|(card, _)| card.read(cx).blocks_steering())
+                || self.delivery_blocked(cx)
+                // Antigravity holds a message typed while it works until it
+                // yields or the turn ends, as its own CLI does.
+                || (Kind::from_id(&self.summary.provider) == Kind::Antigravity
+                    && !self.steers_follow_up(false, cx))
             {
                 return false;
             }
@@ -1642,5 +1642,54 @@ mod tests {
             assert!(!chat.mono_dispatch(&message, cx));
             assert!(!chat.turn.busy());
         });
+    }
+
+    /// A Mono message follows the composer's rules: nothing is written over an
+    /// open approval, and an Antigravity session that is still working takes
+    /// it only once the agent yields.
+    #[gpui::test]
+    fn mono_dispatch_waits_for_approvals_and_for_a_working_antigravity_to_yield(
+        cx: &mut TestAppContext,
+    ) {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let session = store.create("antigravity", "/tmp").unwrap();
+        let db = Database::new(store);
+        let (controls, received) = std::sync::mpsc::channel();
+        let chat = cx.new(|cx| {
+            let mut view = Conversation::new(session, db, cx);
+            view.turn.set_loaded(true);
+            view.turn.set_busy(true);
+            view.turn.set_controls(controls);
+            view.follow_ups.set_ready(true);
+            view
+        });
+        let message = monocode_core::mono::Message {
+            id: "outbox-1".into(),
+            text: "Status?".into(),
+            sent_at: None,
+            attachments: Vec::new(),
+            internal: false,
+            error: None,
+        };
+        chat.update(cx, |chat, cx| {
+            assert!(!chat.mono_dispatch(&message, cx));
+            assert!(!chat.steers_follow_up(false, cx));
+            chat.set_provider_yielded(true, cx);
+            assert!(chat.steers_follow_up(false, cx) && !chat.delivery_blocked(cx));
+            chat.push_approval_for_test(
+                monocode_core::agent::Approval {
+                    instance: monocode_core::agent::next_approval_instance(),
+                    id: "approve-1".into(),
+                    title: "Run tests".into(),
+                    detail: "cargo test".into(),
+                    can_remember: false,
+                    remember_scope: None,
+                },
+                cx,
+            );
+            assert!(chat.delivery_blocked(cx));
+            assert!(!chat.mono_dispatch(&message, cx));
+        });
+        assert!(received.try_recv().is_err());
     }
 }

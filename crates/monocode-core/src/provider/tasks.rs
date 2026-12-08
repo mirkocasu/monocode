@@ -797,6 +797,7 @@ impl Protocol {
         let yielded = self.claude.result_seen
             && !self.done
             && !self.claude.steer_owed
+            && self.steering.is_empty()
             && self.approvals.is_empty()
             && self.questions.is_empty();
         publish_yielded(&mut self.activities.published_yielded, yielded, events);

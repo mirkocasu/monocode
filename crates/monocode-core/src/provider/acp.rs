@@ -396,6 +396,10 @@ impl Protocol {
             && self.acp.question_answer.is_none()
             && self.approvals.is_empty()
             && self.questions.is_empty();
+        if yielded && !self.acp.published_yielded {
+            // What the agent says after a yield is a new answer.
+            self.end_answer();
+        }
         tasks::publish_yielded(&mut self.acp.published_yielded, yielded, events);
     }
 
@@ -1196,8 +1200,16 @@ impl Protocol {
         v: Value,
         stdin: &mut impl Write,
     ) -> Result<Vec<Event>, String> {
+        let was_yielded = self.acp.published_yielded;
         let mut events = self.acp_frame_events(v, stdin)?;
         self.sync_agy_yielded(&mut events);
+        if was_yielded && !self.acp.published_yielded {
+            // The wake is reported before the answer it produced.
+            if let Some(at) = events.iter().position(|e| *e == Event::Yielded(false)) {
+                let event = events.remove(at);
+                events.insert(0, event);
+            }
+        }
         Ok(events)
     }
 
@@ -4868,6 +4880,41 @@ mod tests {
         assert_eq!(listed(&p), ["d1"]);
     }
 
+    /// Capture agy/cap_f.jsonl: after a yield and a daemon exit agy speaks with
+    /// a bare `agent_message_chunk`. That text starts a new answer, reported
+    /// after the yield ends and before the text.
+    #[test]
+    fn antigravity_text_after_a_yield_starts_a_new_answer() {
+        let mut p = yielded_with(&[("d1", "sleep 5")]);
+        let mut out = Vec::new();
+        assert!(p.acp.published_yielded);
+        p.frame(exit_frame("d1"), &mut out).unwrap();
+        let events = p.frame(text_frame("\n\nall done"), &mut out).unwrap();
+        assert_eq!(
+            events,
+            vec![
+                Event::Yielded(false),
+                Event::BeginAssistant,
+                Event::Text("\n\nall done".into())
+            ]
+        );
+    }
+
+    /// An answer that never yielded keeps streaming into one message.
+    #[test]
+    fn antigravity_a_continuing_answer_is_not_split() {
+        let (mut p, _) = prompting(protocol(Kind::Antigravity));
+        let mut out = Vec::new();
+        p.acp.session = "s".into();
+        let first = p.frame(text_frame("one"), &mut out).unwrap();
+        let second = p.frame(text_frame(" two"), &mut out).unwrap();
+        assert_eq!(
+            first,
+            vec![Event::BeginAssistant, Event::Text("one".into())]
+        );
+        assert_eq!(second, vec![Event::Text(" two".into())]);
+    }
+
     /// A subagent spawned inside the report burst is never delisted by it.
     #[test]
     fn antigravity_a_subagent_spawned_in_the_report_burst_stays_listed() {
@@ -4974,7 +5021,9 @@ mod tests {
         p.frame(text_frame("\n\nfirst one done"), &mut out).unwrap();
         quiet(&mut p);
         assert_eq!(listed(&p), ["s2"]);
-        p.acp.stage = Stage::Prompt;
+        p.acp_replace_prompt(json!([{"type":"text","text":"how is it going"}]), &mut out)
+            .unwrap();
+        assert_eq!(p.acp.stage, Stage::Prompt);
         p.frame(text_frame("ok"), &mut out).unwrap();
         let end_turn = json!({"id": p.acp.sequence, "result": {"stopReason": "end_turn"}});
         let events = p.frame(end_turn, &mut out).unwrap();

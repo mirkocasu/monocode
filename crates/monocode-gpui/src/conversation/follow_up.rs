@@ -291,6 +291,16 @@ impl Conversation {
             && crate::settings::Preferences::follow_up_in(cx)
                 == crate::settings::FollowUpMode::Steer
     }
+    /// An approval or a blocking question is open: nothing is written into
+    /// the running turn until it is answered.
+    pub(super) fn delivery_blocked(&self, cx: &gpui::App) -> bool {
+        self.turn.has_approvals()
+            || self
+                .turn
+                .questions()
+                .iter()
+                .any(|(card, _)| card.read(cx).blocks_steering())
+    }
     /// `invert` flips the follow-up preference for this message (Cmd+Enter).
     pub(super) fn enqueue_follow_up_inverted(
         &mut self,
@@ -771,13 +781,7 @@ impl Conversation {
                 || !Kind::from_id(&self.summary.provider).can_steer()
                 || !message.can_steer()
                 || !self.follow_ups.ready
-                || (!requested
-                    && (self.turn.has_approvals()
-                        || self
-                            .turn
-                            .questions()
-                            .iter()
-                            .any(|(card, _)| card.read(cx).blocks_steering())))
+                || (!requested && self.delivery_blocked(cx))
             {
                 return;
             }
