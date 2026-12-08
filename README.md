@@ -19,6 +19,7 @@
 > - File links in chat that open even when the agent wrote them relative to another folder, or by file name alone.
 > - **Monocode Native untangle (`crates/monocode-gpui` and `crates/monocode-core`)**: architectural cleanup, shared wakeup scheduling and filesystem-driven Git refreshes, lower streaming draw cost and idle CPU, bounded caches and memory policy, bug fixes, and expanded test coverage.
 > - **Turns that only the agent or Stop can end**: no Monocode-side timer ends a live turn or its background work, a turn stays open while the agent's background tasks run and for the reply the agent wakes itself to write, and running background tasks are always listed.
+> - **Follow-ups that behave as each CLI does**: a message sent while the agent works never interrupts it. Claude Code takes it at its next tool boundary and it is shown as pending until then; Antigravity queues it until the agent is idle, and the alternate send (Cmd+Enter) steers it at once.
 >
 > This fork publishes no binaries. To build Monocode Native from source, run `node scripts/build-native.mjs`. The `main` branch mirrors upstream.
 
