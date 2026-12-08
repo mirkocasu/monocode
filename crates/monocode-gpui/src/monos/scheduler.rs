@@ -466,27 +466,38 @@ fn habit_icon_button(
 }
 impl Monos {
     pub(super) fn attention_views(&self, id: &str, cx: &App) -> Vec<Entity<Conversation>> {
+        self.scheduler
+            .running
+            .iter()
+            .filter(|(_, r)| r.mono == id)
+            .flat_map(|(&session, _)| self.run_attention_views(session, cx))
+            .collect()
+    }
+    /// The views of one run, and of the child launches it awaits, that wait on
+    /// an approval or question.
+    fn run_attention_views(&self, session: i64, cx: &App) -> Vec<Entity<Conversation>> {
         let mut views = Vec::new();
-        for (&session, run) in self.scheduler.running.iter().filter(|(_, r)| r.mono == id) {
-            if run.view.read(cx).needs_approval() {
-                views.push(run.view.clone());
-            }
-            if let Some(owner) = self.owner.upgrade() {
-                for launch in self
-                    .roster
-                    .data
-                    .monos
-                    .iter()
-                    .flat_map(|m| m.launches.iter())
-                    .filter(|l| l.awaits(session))
+        let Some(run) = self.scheduler.running.get(&session) else {
+            return views;
+        };
+        if run.view.read(cx).needs_approval() {
+            views.push(run.view.clone());
+        }
+        if let Some(owner) = self.owner.upgrade() {
+            for launch in self
+                .roster
+                .data
+                .monos
+                .iter()
+                .flat_map(|m| m.launches.iter())
+                .filter(|l| l.awaits(session))
+            {
+                if let Some(view) = owner
+                    .read(cx)
+                    .mono_session_entity(launch.session_id)
+                    .filter(|v| v.read(cx).needs_approval())
                 {
-                    if let Some(view) = owner
-                        .read(cx)
-                        .mono_session_entity(launch.session_id)
-                        .filter(|v| v.read(cx).needs_approval())
-                    {
-                        views.push(view);
-                    }
+                    views.push(view);
                 }
             }
         }
@@ -1701,30 +1712,32 @@ impl Monos {
     }
     /// Whether a label that counts time could read differently than when the
     /// clock last redrew: a run's duration counts seconds, every other one
-    /// minutes. Nothing else on the Mono pages moves with the clock.
-    fn clock_labels_moved(&mut self, now: u64) -> bool {
+    /// minutes; a run whose answer is recorded counts nothing. Nothing else on
+    /// the Mono pages moves with the clock.
+    pub(super) fn clock_labels_moved(&mut self, now: u64) -> bool {
         let minute = now / 60_000;
         let rolled = std::mem::replace(&mut self.scheduler.clock_minute, minute) != minute;
         let shown = self.roster.active.is_some() || !self.floating.windows.is_empty();
-        shown && (rolled || !self.scheduler.running.is_empty())
+        let counting = self.scheduler.running.values().any(|run| !run.recorded);
+        shown && (rolled || counting)
     }
     /// Stops a run that has waited on an approval or question for longer than
     /// `APPROVAL_WAIT_MS`: it waits on a person, not on work. A run whose
     /// answer is already recorded blocks nothing and is left alone.
     fn stop_unanswered_runs(&mut self, now: u64, cx: &mut Context<Self>) {
-        let waiting_monos = self
+        let waiting = self
             .scheduler
             .running
-            .values()
-            .filter(|r| !r.recorded && !self.attention_views(&r.mono, cx).is_empty())
-            .map(|r| r.mono.clone())
+            .iter()
+            .filter(|(id, r)| !r.recorded && !self.run_attention_views(**id, cx).is_empty())
+            .map(|(&id, _)| id)
             .collect::<HashSet<_>>();
         let timed_out: Vec<_> = self
             .scheduler
             .running
             .iter_mut()
             .filter_map(|(&id, run)| {
-                if run.recorded || !waiting_monos.contains(&run.mono) {
+                if run.recorded || !waiting.contains(&id) {
                     run.waiting_since = None;
                     return None;
                 }

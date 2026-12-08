@@ -2713,7 +2713,7 @@ mod tests {
         let mut update = Update::status("Streaming…");
         update.yielded = Some(false);
         apply(visual, update);
-        assert_eq!(state(visual).1, true, "the flag going false is work again");
+        assert!(state(visual).1, "the flag going false is work again");
         let mut update = Update::status("Streaming…");
         update.yielded = Some(true);
         apply(visual, update);

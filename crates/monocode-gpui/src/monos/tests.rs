@@ -1136,6 +1136,81 @@ fn only_a_run_waiting_on_an_unanswered_approval_is_stopped_after_twelve_hours(
 }
 
 #[gpui::test]
+fn a_run_working_beside_a_recorded_run_waiting_on_an_approval_is_never_timed(
+    cx: &mut TestAppContext,
+) {
+    let s = setup(cx);
+    let now = monocode_core::time::now_ms();
+    let hour = 60 * 60 * 1000;
+    s.manager.update(cx, |m, cx| {
+        hold_runs(m);
+        for name in ["First", "Second"] {
+            let mut habit = Habit::new(
+                name.into(),
+                "Do the thing".into(),
+                habits::Schedule::default(),
+                now,
+            )
+            .unwrap();
+            habit.run_requested = name == "First";
+            habits::update(&m.root, &s.id, |all| {
+                all.push(habit.clone());
+                Ok(())
+            })
+            .unwrap();
+        }
+        m.check_habits(now, cx);
+    });
+    cx.run_until_parked();
+    let (first, view) = s.manager.read_with(cx, |m, _| {
+        let session = m.scheduler.active_run.expect("the habit runs");
+        (session, m.scheduler.running[&session].view.clone())
+    });
+    // Its answer yields, then a background subagent asks for an approval.
+    cx.update(|cx| yield_run(&view, cx));
+    s.manager.update(cx, |m, cx| m.habit_changed(first, cx));
+    cx.run_until_parked();
+    view.update(cx, |v, cx| {
+        v.push_approval_for_test(
+            monocode_core::agent::Approval {
+                instance: monocode_core::agent::next_approval_instance(),
+                id: "approve-1".into(),
+                title: "Run tests".into(),
+                detail: "cargo test".into(),
+                can_remember: false,
+                remember_scope: None,
+            },
+            cx,
+        );
+    });
+    s.manager.update(cx, |m, cx| {
+        let mut all = habits::load(&m.root, &s.id).unwrap();
+        all[1].run_requested = true;
+        habits::update(&m.root, &s.id, |stored| {
+            *stored = all.clone();
+            Ok(())
+        })
+        .unwrap();
+        m.check_habits(now, cx);
+    });
+    cx.run_until_parked();
+    let second = s.manager.read_with(cx, |m, _| {
+        m.scheduler.active_run.expect("the next habit runs")
+    });
+    assert_ne!(second, first);
+
+    // The second run works; only the first one waits on a person.
+    s.manager.update(cx, |m, cx| {
+        m.check_habits(now + hour, cx);
+        m.check_habits(now + 13 * hour, cx);
+        m.check_habits(now + 26 * hour, cx);
+        assert_eq!(m.scheduler.running[&second].failure, None);
+        assert_eq!(m.scheduler.active_run, Some(second));
+        assert_eq!(m.scheduler.running[&first].failure, None);
+    });
+}
+
+#[gpui::test]
 fn deleting_a_mono_waiting_on_a_child_releases_the_scheduler_for_other_monos(
     cx: &mut TestAppContext,
 ) {
@@ -2320,6 +2395,50 @@ fn an_idle_tick_writes_no_habits_and_draws_no_frame(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(std::fs::metadata(habits_file(&s)).unwrap().ino(), written);
     assert_eq!(*frames.lock().unwrap(), 0);
+}
+
+#[gpui::test]
+fn a_recorded_run_that_never_ends_costs_the_tick_nothing(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    let now = monocode_core::time::now_ms();
+    s.manager.update(cx, |m, cx| {
+        hold_runs(m);
+        let mut habit = Habit::new(
+            "Long".into(),
+            "Watch the build".into(),
+            habits::Schedule::default(),
+            now,
+        )
+        .unwrap();
+        habit.run_requested = true;
+        habits::update(&m.root, &s.id, |all| {
+            all.push(habit.clone());
+            Ok(())
+        })
+        .unwrap();
+        m.check_habits(now, cx);
+    });
+    cx.run_until_parked();
+    let (run, view) = s.manager.read_with(cx, |m, _| {
+        let session = m.scheduler.active_run.expect("the habit runs");
+        (session, m.scheduler.running[&session].view.clone())
+    });
+    s.manager.update(cx, |m, _| {
+        m.roster.active = Some(s.id.clone());
+        m.scheduler.clock_minute = now / 60_000;
+        assert!(m.clock_labels_moved(now), "a working run counts seconds");
+    });
+    cx.update(|cx| yield_run(&view, cx));
+    s.manager.update(cx, |m, cx| m.habit_changed(run, cx));
+    cx.run_until_parked();
+    s.manager.update(cx, |m, _| {
+        assert!(m.scheduler.running[&run].recorded);
+        assert!(m.needs_tick());
+        // Nothing on the pages counts a recorded run's time.
+        for later in [now + 1_000, now + 2_000, now + 3_000] {
+            assert!(!m.clock_labels_moved(later), "no redraw per tick");
+        }
+    });
 }
 
 #[gpui::test]
