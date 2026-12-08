@@ -894,6 +894,78 @@ fn a_recorded_run_reports_the_answer_written_by_the_turns_real_end(cx: &mut Test
 }
 
 #[gpui::test]
+fn a_card_a_recorded_run_makes_after_its_wake_reaches_the_chat_once(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    let now = monocode_core::time::now_ms();
+    s.manager.update(cx, |m, cx| {
+        hold_runs(m);
+        let mut habit = Habit::new(
+            "Tests".into(),
+            "Run the tests".into(),
+            habits::Schedule::default(),
+            now,
+        )
+        .unwrap();
+        habit.run_requested = true;
+        habits::update(&m.root, &s.id, |all| {
+            all.push(habit.clone());
+            Ok(())
+        })
+        .unwrap();
+        m.check_habits(now, cx);
+    });
+    cx.run_until_parked();
+    let (run, view) = s.manager.read_with(cx, |m, _| {
+        let session = m.scheduler.active_run.expect("the habit runs");
+        (session, m.scheduler.running[&session].view.clone())
+    });
+    cx.update(|cx| yield_run_with(&view, "Started the tests, waiting.", cx));
+    s.manager.update(cx, |m, cx| m.habit_changed(run, cx));
+    cx.run_until_parked();
+    let count = |cx: &mut TestAppContext, needle: &str| {
+        s.manager
+            .read_with(cx, |m, cx| reports_with(m, &s.id, needle, cx))
+    };
+
+    // A card made after the wake, with an answer that follows it.
+    cx.update(|cx| wake_run(&view, 0, None, false, cx));
+    s.manager.update(cx, |m, cx| {
+        m.hold_card(
+            run,
+            &s.id,
+            json!({"id":"c1","type":"document","title":"Results"}),
+        );
+        m.habit_changed(run, cx);
+    });
+    cx.update(|cx| wake_run(&view, 2, Some("Tests passed."), true, cx));
+    for _ in 0..2 {
+        s.manager.update(cx, |m, cx| m.habit_changed(run, cx));
+        cx.run_until_parked();
+    }
+    assert_eq!(count(cx, "\"id\":\"c1\""), 1);
+    assert_eq!(count(cx, "Tests passed"), 1);
+
+    // A card with no new prose is handed over at the real end.
+    s.manager.update(cx, |m, _| {
+        m.hold_card(
+            run,
+            &s.id,
+            json!({"id":"c2","type":"document","title":"More"}),
+        );
+    });
+    view.update(cx, |v, cx| {
+        let mut end = crate::runtime::Update::status("Ready");
+        end.background = Some(Vec::new());
+        end.end = Some(crate::runtime::End::Ready);
+        v.apply_background_update_for_test(end, cx);
+    });
+    s.manager.update(cx, |m, cx| m.habit_changed(run, cx));
+    cx.run_until_parked();
+    assert_eq!(count(cx, "\"id\":\"c2\""), 1);
+    assert_eq!(count(cx, "\"id\":\"c1\""), 1);
+}
+
+#[gpui::test]
 fn a_quiet_heartbeat_that_yielded_is_discarded_at_its_real_end(cx: &mut TestAppContext) {
     let s = setup(cx);
     s.manager.update(cx, |m, cx| {

@@ -2286,7 +2286,6 @@ impl Monos {
     ) {
         if busy && !yielded {
             // Working: its answer is not final yet.
-            self.changed(cx);
             return;
         }
         let Some(run) = self.scheduler.running.get(&session) else {

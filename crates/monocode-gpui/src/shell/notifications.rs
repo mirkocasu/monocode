@@ -77,6 +77,9 @@ pub(super) struct State {
     /// The answer each session last announced, so a yield that repeats with no
     /// new answer, and the real end after it, announce nothing.
     pub(super) announced: HashMap<i64, (usize, usize, usize)>,
+    /// Sessions whose announced answer was still unseen when work resumed: the
+    /// same answer settling again gets its Done mark back.
+    pub(super) resumed_unseen: HashSet<i64>,
     /// Sessions whose last turn finished and the user has not looked at yet.
     pub(super) finished: HashSet<i64>,
     sequence: u64,
@@ -123,6 +126,7 @@ impl State {
             focus_subscriptions: HashMap::new(),
             responding: HashSet::new(),
             announced: HashMap::new(),
+            resumed_unseen: HashSet::new(),
             finished: HashSet::new(),
             sequence: 0,
             badge: 0,
@@ -268,6 +272,7 @@ impl Shell {
     pub(super) fn forget_notification_session(&mut self, id: i64, cx: &mut Context<Self>) {
         self.notification_state.responding.remove(&id);
         self.notification_state.announced.remove(&id);
+        self.notification_state.resumed_unseen.remove(&id);
         self.notification_state.finished.remove(&id);
         self.notification_state.chats.remove(&id);
         self.notification_state.mono_chats.remove(&id);
@@ -2643,9 +2648,20 @@ mod tests {
 
     /// The provider's flag can go true, false, true with no new answer written
     /// between (a subagent's permission request answered): one answer is
-    /// announced and marked done once, and its real end adds nothing.
+    /// announced once, its Done mark survives while unseen, and its real end
+    /// adds nothing.
     #[gpui::test]
     fn a_yield_repeated_without_a_new_answer_is_not_announced_again(cx: &mut TestAppContext) {
+        repeated_yield(false, cx);
+    }
+
+    /// An answer the user looked at before work resumed is not marked again.
+    #[gpui::test]
+    fn a_seen_answer_that_yields_again_is_not_marked_done_again(cx: &mut TestAppContext) {
+        repeated_yield(true, cx);
+    }
+
+    fn repeated_yield(seen: bool, cx: &mut TestAppContext) {
         use crate::runtime::{End, Update};
         use monocode_core::transcript::{Role as RowRole, Row};
 
@@ -2709,6 +2725,14 @@ mod tests {
         update.yielded = Some(true);
         apply(visual, update);
         assert_eq!(state(visual), (1, false, true));
+        if seen {
+            window
+                .update(visual, |shell, _, _| {
+                    shell.sessions.set_unseen_finished(a, false)
+                })
+                .unwrap();
+        }
+        let marked = !seen;
 
         let mut update = Update::status("Streaming…");
         update.yielded = Some(false);
@@ -2719,8 +2743,8 @@ mod tests {
         apply(visual, update);
         assert_eq!(
             state(visual),
-            (1, false, false),
-            "the same answer is neither announced nor marked done twice"
+            (1, false, marked),
+            "the same answer is announced once and keeps its unseen mark"
         );
 
         // The wake ends the turn without writing anything new.
@@ -2730,7 +2754,7 @@ mod tests {
         let mut update = Update::status("Ready");
         update.end = Some(End::Ready);
         apply(visual, update);
-        assert_eq!(state(visual), (1, false, false));
+        assert_eq!(state(visual), (1, false, marked));
     }
 
     /// A wake that answers again and ends without yielding is announced by the
