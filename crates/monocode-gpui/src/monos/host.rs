@@ -1213,7 +1213,12 @@ if let Some(enabled)=input.get("enabled").and_then(Value::as_bool){h.enabled=ena
             }
         }
         if let Some((id, source, message)) = report {
-            if let Some(run) = self.scheduler.running.get_mut(&source) {
+            if let Some(run) = self
+                .scheduler
+                .running
+                .get_mut(&source)
+                .filter(|r| !r.recorded)
+            {
                 run.mailbox.push(message);
                 self.habit_changed(source, cx);
             } else {
@@ -1334,7 +1339,7 @@ if let Some(enabled)=input.get("enabled").and_then(Value::as_bool){h.enabled=ena
                     for launch in &mut mono.launches{if launch.origin==group{launch.completed=true;}}
                     let message=format!("[Delegated work completed]\nAll sessions in this group have stopped. Inspect their results and give an integrated update.\n\n{report}");
                     let source=group.session;
-                    if let Some(run)=this.scheduler.running.get_mut(&source){run.mailbox.push(message);this.save(cx);this.habit_changed(source,cx);}else{this.enqueue(&id,message,Vec::new(),true,cx);this.ensure_chat(&id,cx);}
+                    if let Some(run)=this.scheduler.running.get_mut(&source).filter(|r|!r.recorded){run.mailbox.push(message);this.save(cx);this.habit_changed(source,cx);}else{this.enqueue(&id,message,Vec::new(),true,cx);this.ensure_chat(&id,cx);}
                 });
             }).detach();
         }
