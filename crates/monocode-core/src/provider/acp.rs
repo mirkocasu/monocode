@@ -11,6 +11,10 @@ use std::io::Seek;
 /// A turn has no overall time limit: neither `Stage::Prompt` nor `Stage::Drain`
 /// fails on a timer, and a yielded turn with live background work never settles.
 const DRAIN_QUIET: Duration = Duration::from_secs(8);
+/// A drained turn that nothing holds and that has received no frame at all for
+/// this long ends gracefully. A wake delayed by API back-off must not be cut
+/// off, because ending parks the process and parking retires it.
+const DRAIN_SILENCE: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Stage {
@@ -76,6 +80,20 @@ pub(super) struct State {
     background_ids: std::collections::HashSet<String>,
     published_background: Vec<BackgroundTask>,
     published_yielded: bool,
+    /// When the last frame of any kind arrived, and whether the current one
+    /// came after at least `DRAIN_QUIET` of silence.
+    last_frame: Option<Instant>,
+    opens_burst: bool,
+    /// Drain only: the agent has spoken and gone quiet, so it is idle until
+    /// its next activity; `settle_at` is when its latest text counts as quiet.
+    settled: bool,
+    settle_at: Option<Instant>,
+    /// Drain only: a burst that opened after silence while a subagent runs,
+    /// and the text it carried. A subagent spawned with no prompt open has no
+    /// end frame; the agent speaking after silence is the only sign it
+    /// reported, so it is released once that speech goes quiet.
+    report_armed: bool,
+    report_text: bool,
     /// Maps reported subagent conversationIds / background taskIds back to
     /// their originating toolCallId for targeted kill cleanup.
     subagent_conv_ids: HashMap<String, String>,
@@ -344,20 +362,59 @@ impl Protocol {
     }
 
     /// Antigravity has yielded while its drain holds the turn open for
-    /// background work or an answer; any prompt sent back ends the yield.
+    /// background work, and it has spoken and is quiet. Any activity of its
+    /// own, a question, an approval or a prompt sent back ends the yield.
     fn sync_agy_yielded(&mut self, events: &mut Vec<Event>) {
         if self.request.kind != Kind::Antigravity {
             return;
         }
-        let yielded = self.acp.stage == Stage::Drain && !self.done && !self.acp.cancelling;
+        let yielded = self.acp.stage == Stage::Drain
+            && self.acp.settled
+            && !self.done
+            && !self.acp.cancelling
+            && self.acp.question_answer.is_none()
+            && self.approvals.is_empty()
+            && self.questions.is_empty();
         tasks::publish_yielded(&mut self.acp.published_yielded, yielded, events);
     }
 
     /// ACP deadlines apply to individual requests, never to a quiet stream.
     pub(super) fn acp_tick(&mut self, stdin: &mut impl Write) -> Result<Vec<Event>, String> {
-        let mut events = self.acp_tick_events(stdin)?;
+        let mut events = Vec::new();
+        self.agy_settle(&mut events);
+        events.extend(self.acp_tick_events(stdin)?);
         self.sync_agy_yielded(&mut events);
         Ok(events)
+    }
+
+    /// The agent's latest text has stood quiet for `DRAIN_QUIET`: it is idle
+    /// again, and a subagent it just reported on is released.
+    fn agy_settle(&mut self, events: &mut Vec<Event>) {
+        if self.request.kind != Kind::Antigravity
+            || self.acp.stage != Stage::Drain
+            || self.acp.cancelling
+            || self.acp.settle_at.is_none_or(|at| Instant::now() < at)
+        {
+            return;
+        }
+        self.acp.settle_at = None;
+        self.acp.settled = self.acp.last_text;
+        if std::mem::take(&mut self.acp.report_text) {
+            let reported: Vec<String> = self
+                .acp
+                .active_tools
+                .iter()
+                .filter(|task| task.agent)
+                .map(|task| task.id.clone())
+                .collect();
+            for id in reported {
+                self.remove_agy_task(&id);
+            }
+            self.sync_agy_background(events);
+            if !self.agy_holds_turn() && self.acp.drain_finish.is_none() {
+                self.acp.drain_finish = Some(Instant::now());
+            }
+        }
     }
 
     fn acp_tick_events(&mut self, stdin: &mut impl Write) -> Result<Vec<Event>, String> {
@@ -375,13 +432,20 @@ impl Protocol {
             )?;
         }
         if self.acp.stage == Stage::Drain && !self.acp_waiting_for_answer() {
-            let quiet = !self.agy_holds_turn()
+            let idle = !self.agy_holds_turn();
+            let quiet = idle
                 && self
                     .acp
                     .drain_finish
                     .is_some_and(|finish| Instant::now() >= finish);
-            if quiet {
-                if self.acp.planning_denied && !self.acp.last_text {
+            let silent = idle
+                && self.acp.question_answer.is_none()
+                && self
+                    .acp
+                    .last_frame
+                    .is_some_and(|at| at.elapsed() >= DRAIN_SILENCE);
+            if quiet || silent {
+                if quiet && self.acp.planning_denied && !self.acp.last_text {
                     if !self.acp.planning_retried
                         && !self.acp.cancelling
                         && self.operation != Operation::Models
@@ -1061,6 +1125,16 @@ impl Protocol {
     fn acp_frame_events(&mut self, v: Value, stdin: &mut impl Write) -> Result<Vec<Event>, String> {
         if self.request.kind == Kind::Antigravity {
             acp_trace(&v);
+            let now = Instant::now();
+            self.acp.opens_burst = self
+                .acp
+                .last_frame
+                .is_some_and(|at| now.duration_since(at) >= DRAIN_QUIET);
+            self.acp.last_frame = Some(now);
+            if self.acp.opens_burst {
+                self.acp.report_armed = self.acp.stage == Stage::Drain
+                    && self.acp.active_tools.iter().any(|task| task.agent);
+            }
         }
         let mut events = Vec::new();
         if let Some(method) = v["method"].as_str() {
@@ -1446,6 +1520,10 @@ impl Protocol {
                         self.acp.drain_finish = ((self.acp.last_text || self.acp.planning_denied)
                             && !holding)
                             .then_some(now + DRAIN_QUIET);
+                        self.acp.settled = self.acp.last_text;
+                        self.acp.settle_at = None;
+                        self.acp.report_armed = false;
+                        self.acp.report_text = false;
                         // Nothing waits for these tools any more.
                         self.promote_agy_background(&mut events);
                         events.append(&mut self.acp.notices);
@@ -1505,6 +1583,9 @@ impl Protocol {
                     return;
                 }
                 self.acp.last_text = true;
+                if self.acp.stage == Stage::Drain && std::mem::take(&mut self.acp.report_armed) {
+                    self.acp.report_text = true;
+                }
                 self.promote_agy_background(events);
                 self.text(
                     &format!("acp-{}", self.acp.message),
@@ -1716,6 +1797,8 @@ impl Protocol {
             "agent_message_chunk" | "agent_message" => {
                 self.acp.drain_finish =
                     (!self.agy_holds_turn()).then_some(Instant::now() + DRAIN_QUIET);
+                self.acp.settled = false;
+                self.acp.settle_at = Some(Instant::now() + DRAIN_QUIET);
             }
             "agent_thought_chunk"
             | "agent_thought"
@@ -1723,6 +1806,8 @@ impl Protocol {
             | "tool_call_update"
             | "tool_call_content_chunk" => {
                 self.acp.drain_finish = None;
+                self.acp.settled = false;
+                self.acp.settle_at = None;
                 if self.acp.planning_denied
                     && !self.acp.last_text
                     && matches!(kind, "tool_call_update" | "tool_call_content_chunk")
@@ -1936,6 +2021,11 @@ impl Protocol {
         // no end frame of its own; those stay until killed or reported.
         let running = *state == ToolState::Running;
         if !running && !(agent || output_bg) {
+            // Another task's exit woke the agent, so what it says next is not
+            // a subagent's report.
+            if self.acp.opens_burst {
+                self.acp.report_armed = false;
+            }
             self.remove_agy_task(id);
             self.sync_agy_background(events);
             return;
@@ -4271,8 +4361,9 @@ mod tests {
         assert!(p.done);
         assert!(finished.iter().any(|event| matches!(event, Event::Done)));
         seen.extend(finished);
-        // Yielded when the prompt ends with the daemon running; the list
-        // clears when it exits, and the yield with the turn's end.
+        // Yielded when the prompt ends with the daemon running; speaking while
+        // it still runs is activity, the list clears when it exits, and the
+        // turn ends without a further yield.
         let signals: Vec<String> = seen
             .iter()
             .filter_map(|event| match event {
@@ -4287,11 +4378,297 @@ mod tests {
             [
                 "background:1",
                 "yielded:true",
-                "background:0",
                 "yielded:false",
+                "background:0",
                 "done"
             ]
         );
+    }
+
+    fn daemon_frame(id: &str, command: &str) -> Value {
+        json!({"method":"session/update","params":{"sessionId":"s","update":{
+            "sessionUpdate": "tool_call", "toolCallId": id, "name": "run_command",
+            "kind": "execute", "status": "in_progress", "title": command,
+            "rawInput": {"CommandLine": command, "IsDaemon": true, "WaitMsBeforeAsync": 500, "toolSummary": "Background daemon"}
+        }}})
+    }
+    fn session_update(u: Value) -> Value {
+        json!({"method":"session/update","params":{"sessionId":"s","update":u}})
+    }
+    fn text_frame(text: &str) -> Value {
+        session_update(
+            json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}}),
+        )
+    }
+    fn exit_frame(id: &str) -> Value {
+        session_update(json!({
+            "sessionUpdate": "tool_call_update", "toolCallId": id, "status": "completed",
+            "rawOutput": {"output": "Command exited with code 0.", "exit_code": 0}
+        }))
+    }
+    fn flags(events: &[Event]) -> Vec<bool> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Yielded(yielded) => Some(*yielded),
+                _ => None,
+            })
+            .collect()
+    }
+    fn has_done(events: &[Event]) -> bool {
+        events.iter().any(|event| matches!(event, Event::Done))
+    }
+    /// A prompt that started the given daemons, said "waiting" and yielded.
+    fn yielded_with(daemons: &[(&str, &str)]) -> Protocol {
+        let (mut p, _) = prompting(protocol(Kind::Antigravity));
+        let mut out = Vec::new();
+        p.acp.session = "s".into();
+        for (id, command) in daemons {
+            p.frame(daemon_frame(id, command), &mut out).unwrap();
+        }
+        p.frame(text_frame("waiting"), &mut out).unwrap();
+        let end_turn = json!({"id": p.acp.sequence, "result": {"stopReason": "end_turn"}});
+        assert_eq!(flags(&p.frame(end_turn, &mut out).unwrap()), vec![true]);
+        p
+    }
+
+    /// One of two daemons exits and the agent wakes: its thoughts, tool calls
+    /// and text are activity, not a settled turn. Once it has spoken and
+    /// stayed quiet while the other daemon runs, it has yielded again.
+    #[test]
+    fn antigravity_wake_in_drain_is_active_and_reyields_after_quiet() {
+        let mut p = yielded_with(&[("d1", "sleep 5"), ("d2", "node watch.js")]);
+        let mut out = Vec::new();
+        let exited = p.frame(exit_frame("d1"), &mut out).unwrap();
+        assert_eq!(flags(&exited), vec![false]);
+        assert_eq!(p.acp.published_background.len(), 1);
+        for frame in [
+            session_update(
+                json!({"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"checking"}}),
+            ),
+            session_update(json!({
+                "sessionUpdate": "tool_call", "toolCallId": "t1", "name": "view_file",
+                "kind": "read", "status": "in_progress", "rawInput": {"AbsolutePath": "/tmp/x"}
+            })),
+            session_update(
+                json!({"sessionUpdate":"tool_call_update","toolCallId":"t1","status":"completed"}),
+            ),
+        ] {
+            assert!(flags(&p.frame(frame, &mut out).unwrap()).is_empty());
+        }
+        // Speaking is activity: not yielded, and no timer can finish the turn.
+        assert!(flags(&p.frame(text_frame("first daemon done"), &mut out).unwrap()).is_empty());
+        assert!(p.acp.drain_finish.is_none());
+        let events = p.acp_tick(&mut out).unwrap();
+        assert!(flags(&events).is_empty() && !has_done(&events));
+
+        // Quiet for DRAIN_QUIET with the watcher alive: yielded again, still open.
+        p.acp.settle_at = Some(Instant::now() - Duration::from_millis(1));
+        let events = p.acp_tick(&mut out).unwrap();
+        assert_eq!(flags(&events), vec![true]);
+        assert!(!p.done && !has_done(&events));
+        p.acp.last_frame = Some(Instant::now() - DRAIN_QUIET * 3);
+        let events = p.acp_tick(&mut out).unwrap();
+        assert!(flags(&events).is_empty() && !has_done(&events));
+        assert_eq!(p.acp.published_background.len(), 1);
+
+        // The second wake is active again; the watcher exiting then lets the
+        // ordinary quiet finish end the turn.
+        assert_eq!(
+            flags(&p.frame(text_frame("watcher stopped"), &mut out).unwrap()),
+            vec![false]
+        );
+        p.frame(exit_frame("d2"), &mut out).unwrap();
+        p.acp.drain_finish = Some(Instant::now() - Duration::from_millis(1));
+        let events = p.acp_tick(&mut out).unwrap();
+        assert!(has_done(&events) && p.done);
+    }
+
+    /// A question or an approval waiting for the user is never a yield.
+    #[test]
+    fn antigravity_open_question_or_approval_is_never_yielded() {
+        let mut p = yielded_with(&[("d1", "node watch.js")]);
+        let mut out = Vec::new();
+        p.questions.insert(
+            "q".into(),
+            (
+                json!("q"),
+                QuestionReply::Antigravity,
+                json!({}),
+                crate::agent::Question {
+                    id: "q".into(),
+                    title: "Pick".into(),
+                    items: Vec::new(),
+                    auto_resolve_at: None,
+                },
+            ),
+        );
+        assert_eq!(flags(&p.acp_tick(&mut out).unwrap()), vec![false]);
+        p.questions.clear();
+        assert_eq!(flags(&p.acp_tick(&mut out).unwrap()), vec![true]);
+    }
+
+    /// The daemon exits in Drain and the agent never speaks: nothing holds the
+    /// turn and no frame arrives, so it ends gracefully after the silence
+    /// window, never with an error, and never earlier while anything holds it.
+    #[test]
+    fn antigravity_drain_with_nothing_holding_ends_after_a_long_silence() {
+        let mut p = yielded_with(&[("d1", "sleep 5")]);
+        let mut out = Vec::new();
+        p.frame(exit_frame("d1"), &mut out).unwrap();
+        assert!(p.acp.drain_finish.is_none());
+        let events = p.acp_tick(&mut out).unwrap();
+        assert!(!has_done(&events));
+        p.acp.last_frame = Some(Instant::now() - DRAIN_SILENCE + Duration::from_secs(30));
+        assert!(!has_done(&p.acp_tick(&mut out).unwrap()));
+        // Any frame restarts the window.
+        p.frame(
+            json!({"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"usage_update"}}}),
+            &mut out,
+        )
+        .unwrap();
+        assert!(p
+            .acp
+            .last_frame
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(5)));
+        p.acp.last_frame = Some(Instant::now() - DRAIN_SILENCE - Duration::from_secs(1));
+        let events = p.acp_tick(&mut out).unwrap();
+        assert!(has_done(&events) && p.done);
+        assert_eq!(
+            events.iter().filter(|e| matches!(e, Event::Done)).count(),
+            1
+        );
+
+        // A running task or an open question keeps the turn however silent.
+        let mut p = yielded_with(&[("d1", "node watch.js")]);
+        p.acp.last_frame = Some(Instant::now() - DRAIN_SILENCE * 6);
+        assert!(!has_done(&p.acp_tick(&mut out).unwrap()) && !p.done);
+        p.frame(exit_frame("d1"), &mut out).unwrap();
+        p.questions.insert(
+            "q".into(),
+            (
+                json!("q"),
+                QuestionReply::Antigravity,
+                json!({}),
+                crate::agent::Question {
+                    id: "q".into(),
+                    title: "Pick".into(),
+                    items: Vec::new(),
+                    auto_resolve_at: None,
+                },
+            ),
+        );
+        p.acp.last_frame = Some(Instant::now() - DRAIN_SILENCE * 6);
+        assert!(!has_done(&p.acp_tick(&mut out).unwrap()) && !p.done);
+
+        // Entered with activity but no text and nothing running: same ending.
+        let (mut p, _) = prompting(protocol(Kind::Antigravity));
+        p.acp.session = "s".into();
+        p.acp.saw_activity = true;
+        let end_turn = json!({"id": p.acp.sequence, "result": {"stopReason": "end_turn"}});
+        p.frame(end_turn, &mut out).unwrap();
+        assert_eq!(p.acp.stage, Stage::Drain);
+        assert!(p.acp.drain_finish.is_none());
+        p.acp.last_frame = Some(Instant::now() - DRAIN_SILENCE - Duration::from_secs(1));
+        assert!(has_done(&p.acp_tick(&mut out).unwrap()) && p.done);
+    }
+
+    /// Frames as captured from `agy acp` (a daemon exits; the woken agent
+    /// invokes a subagent with no prompt open, says "spawned", and speaks again
+    /// 47 s later when the subagent has reported). The subagent has no end
+    /// frame of its own, so it is released once the agent speaks after silence
+    /// and falls quiet; the turn then finishes.
+    #[test]
+    fn antigravity_subagent_spawned_in_drain_is_released_when_the_agent_reports() {
+        let mut p = yielded_with(&[("d1", "sleep 15; echo done")]);
+        let mut out = Vec::new();
+        p.frame(exit_frame("d1"), &mut out).unwrap();
+        p.frame(
+            session_update(
+                json!({"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"spawn it"}}),
+            ),
+            &mut out,
+        )
+        .unwrap();
+        p.frame(
+            session_update(json!({
+                "sessionUpdate": "tool_call", "toolCallId": "sub", "name": "invoke_subagent",
+                "kind": "other", "title": "Run invoke_subagent", "status": "in_progress",
+                "rawInput": {"Prompt": "run sleep 30", "Role": "Shell Sleep Runner", "TypeName": "self"}
+            })),
+            &mut out,
+        )
+        .unwrap();
+        p.frame(
+            session_update(json!({
+                "sessionUpdate": "tool_call_update", "toolCallId": "sub", "name": "invoke_subagent",
+                "status": "completed", "rawInput": {"Role": "Shell Sleep Runner", "TypeName": "self"}
+            })),
+            &mut out,
+        )
+        .unwrap();
+        // "spawned" follows at once: not a report, and quiet does not release it.
+        p.frame(text_frame("\n\nspawned"), &mut out).unwrap();
+        p.acp.settle_at = Some(Instant::now() - Duration::from_millis(1));
+        let events = p.acp_tick(&mut out).unwrap();
+        assert_eq!(flags(&events), vec![true]);
+        assert!(!has_done(&events) && !p.done);
+        assert_eq!(p.acp.published_background.len(), 1);
+        p.acp.last_frame = Some(Instant::now() - Duration::from_secs(2));
+        assert!(!has_done(&p.acp_tick(&mut out).unwrap()));
+
+        // The subagent reports 44 s later: the agent speaks after silence.
+        p.acp.last_frame = Some(Instant::now() - Duration::from_secs(44));
+        let events = p.frame(text_frame("\n\nall done"), &mut out).unwrap();
+        assert_eq!(flags(&events), vec![false]);
+        assert!(p.acp.report_text);
+        assert!(!has_done(&p.acp_tick(&mut out).unwrap()));
+        assert_eq!(p.acp.published_background.len(), 1);
+        p.acp.settle_at = Some(Instant::now() - Duration::from_millis(1));
+        let events = p.acp_tick(&mut out).unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter_map(|e| match e {
+                    Event::Background(tasks) => Some(tasks.len()),
+                    _ => None,
+                })
+                .next_back(),
+            Some(0)
+        );
+        assert!(has_done(&events) && p.done);
+        assert_eq!(
+            events.iter().filter(|e| matches!(e, Event::Done)).count(),
+            1
+        );
+    }
+
+    /// Another task's exit that wakes the agent is not a subagent's report,
+    /// so the subagent keeps the turn open.
+    #[test]
+    fn antigravity_wake_by_another_task_does_not_release_a_running_subagent() {
+        let mut p = yielded_with(&[("d1", "sleep 5"), ("d2", "sleep 20")]);
+        let mut out = Vec::new();
+        p.frame(
+            session_update(json!({
+                "sessionUpdate": "tool_call", "toolCallId": "sub", "name": "invoke_subagent",
+                "kind": "other", "title": "Run invoke_subagent", "status": "in_progress",
+                "rawInput": {"Prompt": "run sleep 300", "Role": "Runner", "TypeName": "self"}
+            })),
+            &mut out,
+        )
+        .unwrap();
+        p.frame(exit_frame("d1"), &mut out).unwrap();
+        // d2 exits after a silence and the agent talks about it.
+        p.acp.last_frame = Some(Instant::now() - Duration::from_secs(20));
+        p.frame(exit_frame("d2"), &mut out).unwrap();
+        p.frame(text_frame("second daemon done"), &mut out).unwrap();
+        assert!(!p.acp.report_text);
+        p.acp.settle_at = Some(Instant::now() - Duration::from_millis(1));
+        let events = p.acp_tick(&mut out).unwrap();
+        assert_eq!(flags(&events), vec![true]);
+        assert!(!has_done(&events) && !p.done);
+        assert_eq!(p.acp.published_background.len(), 1);
     }
 
     /// The yield flag follows the drain: set when the prompt ends into it,
@@ -4318,9 +4695,19 @@ mod tests {
         let mut out = Vec::new();
         p.acp.session = "s".into();
         p.frame(daemon.clone(), &mut out).unwrap();
+        // An agent that left no text has not answered, so it is not yielded.
+        let end_turn = json!({"id": p.acp.sequence, "result": {"stopReason": "end_turn"}});
+        assert!(flags(&p.frame(end_turn, &mut out).unwrap()).is_empty());
+        assert_eq!(p.acp.stage, Stage::Drain);
+        p.acp_replace_prompt(json!([{"type":"text","text":"go"}]), &mut out)
+            .unwrap();
+        p.frame(
+            update(json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"watching"}})),
+            &mut out,
+        )
+        .unwrap();
         let end_turn = json!({"id": p.acp.sequence, "result": {"stopReason": "end_turn"}});
         assert_eq!(flags(&p.frame(end_turn, &mut out).unwrap()), vec![true]);
-        assert_eq!(p.acp.stage, Stage::Drain);
         assert!(flags(&p.acp_tick(&mut out).unwrap()).is_empty());
 
         // A follow-up replaces the prompt: the agent works again.
@@ -4329,6 +4716,7 @@ mod tests {
         assert_eq!(flags(&p.acp_tick(&mut out).unwrap()), vec![false]);
 
         // Yielding again, then an answered question sends the prompt back.
+        p.acp.last_text = true;
         let end_turn = json!({"id": p.acp.sequence, "result": {"stopReason": "end_turn"}});
         assert_eq!(flags(&p.frame(end_turn, &mut out).unwrap()), vec![true]);
         p.acp.question_answer = Some("A".into());
@@ -4336,6 +4724,7 @@ mod tests {
         assert_eq!(flags(&p.acp_tick(&mut out).unwrap()), vec![false]);
 
         // Stop ends the yield even while the cancelled prompt settles.
+        p.acp.last_text = true;
         let end_turn = json!({"id": p.acp.sequence, "result": {"stopReason": "end_turn"}});
         assert_eq!(flags(&p.frame(end_turn, &mut out).unwrap()), vec![true]);
         p.acp_cancel(&mut out).unwrap();
@@ -4348,11 +4737,11 @@ mod tests {
         p.acp.last_text = false;
         p.acp.saw_activity = true;
         let end_turn = json!({"id": p.acp.sequence, "result": {"stopReason": "end_turn"}});
-        assert_eq!(flags(&p.frame(end_turn, &mut out).unwrap()), vec![true]);
+        assert!(flags(&p.frame(end_turn, &mut out).unwrap()).is_empty());
         p.acp.drain_finish = Some(Instant::now() - Duration::from_millis(1));
         let retried = p.acp_tick(&mut out).unwrap();
         assert_eq!(p.acp.stage, Stage::Prompt);
-        assert_eq!(flags(&retried), vec![false]);
+        assert!(flags(&retried).is_empty());
 
         // Other ACP kinds have no daemon yield.
         let (mut other, _) = prompting(protocol(Kind::Cursor));
