@@ -8,9 +8,9 @@ use std::io::Seek;
 
 /// Allow a tool requested alongside visible text to reach the client before
 /// settling. Silence, reasoning and usage alone never complete a yielded turn.
+/// A turn has no overall time limit: neither `Stage::Prompt` nor `Stage::Drain`
+/// fails on a timer, and a yielded turn with live background work never settles.
 const DRAIN_QUIET: Duration = Duration::from_secs(8);
-/// Bound a stuck yielded turn, but report a timeout rather than false success.
-const DRAIN_LIMIT: Duration = Duration::from_secs(60 * 60);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Stage {
@@ -25,7 +25,8 @@ pub(super) enum Stage {
     Prompt,
     /// Antigravity yields `end_turn` as soon as a background task starts and
     /// keeps streaming once that task wakes the agent. Stay in the turn while
-    /// a tool is still running, then finish once the agent falls quiet.
+    /// a tool or tracked background task is alive, then finish once the agent
+    /// falls quiet. Only the provider or the user's Stop ends the wait.
     Drain,
     Background,
     ThoughtProbe,
@@ -61,7 +62,6 @@ pub(super) struct State {
     cancelling: bool,
     background: HashMap<String, BackgroundDispatch>,
     background_poll: Option<Instant>,
-    drain_deadline: Option<Instant>,
     drain_finish: Option<Instant>,
     last_text: bool,
     saw_activity: bool,
@@ -298,7 +298,6 @@ impl Protocol {
         self.acp.cancelling = true;
         self.acp.question_answer = None;
         self.acp.deadline = None;
-        self.acp.drain_deadline = None;
         self.acp.drain_finish = None;
         self.acp.last_text = false;
         self.acp.saw_activity = false;
@@ -359,15 +358,11 @@ impl Protocol {
             )?;
         }
         if self.acp.stage == Stage::Drain && !self.acp_waiting_for_answer() {
-            let now = Instant::now();
-            let expired = self
-                .acp
-                .drain_deadline
-                .is_some_and(|deadline| now >= deadline);
-            if expired {
-                return Err("Antigravity background work did not settle within one hour. Stop or retry the turn.".into());
-            }
-            let quiet = self.acp.drain_finish.is_some_and(|finish| now >= finish);
+            let quiet = !self.agy_holds_turn()
+                && self
+                    .acp
+                    .drain_finish
+                    .is_some_and(|finish| Instant::now() >= finish);
             if quiet {
                 if self.acp.planning_denied && !self.acp.last_text {
                     if !self.acp.planning_retried
@@ -377,7 +372,6 @@ impl Protocol {
                     {
                         self.acp.planning_retried = true;
                         self.acp.planning_denied = false;
-                        self.acp.drain_deadline = None;
                         self.acp.drain_finish = None;
                         self.acp.message += 1;
                         self.text_key = None;
@@ -394,7 +388,6 @@ impl Protocol {
                     return Err("Antigravity ended planning after a tool was denied, without returning a plan. Use read/search tools or simple file inspection commands, then retry.".into());
                 }
                 let mut events = std::mem::take(&mut self.acp.notices);
-                self.acp.drain_deadline = None;
                 self.acp.drain_finish = None;
                 self.acp.last_text = false;
                 self.done = true;
@@ -531,7 +524,6 @@ impl Protocol {
         let Some(text) = self.acp.question_answer.take() else {
             return Ok(());
         };
-        self.acp.drain_deadline = None;
         self.acp.drain_finish = None;
         self.acp.last_text = false;
         self.acp.saw_activity = false;
@@ -574,7 +566,6 @@ impl Protocol {
         self.acp.pending_method = "session/prompt";
         self.acp.pending_config_id = None;
         self.acp.pending_value = Value::Null;
-        self.acp.drain_deadline = None;
         self.acp.drain_finish = None;
         self.acp.last_text = false;
         self.acp.saw_activity = false;
@@ -614,13 +605,10 @@ impl Protocol {
     pub(super) fn acp_resume_warm(&mut self, stdin: &mut impl Write) -> Result<(), String> {
         self.acp.message = 0;
         self.acp.cancelling = false;
-        self.clear_agy_background_state();
-        self.acp.published_background.clear();
         self.acp.options.clear();
         self.acp.settings_applied = false;
         self.acp.spent_effort = false;
         self.acp.auth_attempted = false;
-        self.acp.drain_deadline = None;
         self.acp.drain_finish = None;
         self.acp.last_text = false;
         self.acp.saw_activity = false;
@@ -1405,13 +1393,23 @@ impl Protocol {
                     && !self.acp.cancelling
                     && result["stopReason"] == "end_turn"
                 {
-                    let running = self
-                        .tools
-                        .values()
-                        .any(|tool| tool.state == ToolState::Running);
+                    // agy keeps the prompt open until a subagent reports, so
+                    // its resolution is the only end signal a subagent has.
+                    let reported: Vec<String> = self
+                        .acp
+                        .active_tools
+                        .iter()
+                        .filter(|task| task.agent)
+                        .map(|task| task.id.clone())
+                        .collect();
+                    for id in reported {
+                        self.remove_agy_task(&id);
+                    }
+                    self.sync_agy_background(&mut events);
+                    let holding = self.agy_holds_turn();
                     let needs_drain = self.acp_waiting_for_answer()
                         || self.acp.question_answer.is_some()
-                        || running
+                        || holding
                         || (self.acp.planning_denied && !self.acp.last_text)
                         || (!self.acp.last_text && self.acp.saw_activity);
                     if needs_drain {
@@ -1422,10 +1420,11 @@ impl Protocol {
                             events.append(&mut self.acp.notices);
                             return Ok(events);
                         }
-                        self.acp.drain_deadline = Some(now + DRAIN_LIMIT);
                         self.acp.drain_finish = ((self.acp.last_text || self.acp.planning_denied)
-                            && !running)
+                            && !holding)
                             .then_some(now + DRAIN_QUIET);
+                        // Nothing waits for these tools any more.
+                        self.promote_agy_background(&mut events);
                         events.append(&mut self.acp.notices);
                         return Ok(events);
                     }
@@ -1692,11 +1691,8 @@ impl Protocol {
         }
         match kind {
             "agent_message_chunk" | "agent_message" => {
-                let running = self
-                    .tools
-                    .values()
-                    .any(|tool| tool.state == ToolState::Running);
-                self.acp.drain_finish = (!running).then_some(Instant::now() + DRAIN_QUIET);
+                self.acp.drain_finish =
+                    (!self.agy_holds_turn()).then_some(Instant::now() + DRAIN_QUIET);
             }
             "agent_thought_chunk"
             | "agent_thought"
@@ -1707,16 +1703,25 @@ impl Protocol {
                 if self.acp.planning_denied
                     && !self.acp.last_text
                     && matches!(kind, "tool_call_update" | "tool_call_content_chunk")
-                    && !self
-                        .tools
-                        .values()
-                        .any(|tool| tool.state == ToolState::Running)
+                    && !self.agy_holds_turn()
                 {
                     self.acp.drain_finish = Some(Instant::now() + DRAIN_QUIET);
                 }
             }
             _ => {}
         }
+    }
+    /// A yielded Antigravity turn stays open while any tool runs or any
+    /// tracked background task (daemon command, backgrounded command,
+    /// subagent) is alive: the process, and the agent's own wake-up output,
+    /// belong to this turn.
+    fn agy_holds_turn(&self) -> bool {
+        !self.acp.cancelling
+            && (!self.acp.active_tools.is_empty()
+                || self
+                    .tools
+                    .values()
+                    .any(|tool| tool.state == ToolState::Running))
     }
     fn clear_agy_background_state(&mut self) {
         self.acp.active_tools.clear();
@@ -1903,13 +1908,16 @@ impl Protocol {
             self.sync_agy_background(events);
             return;
         }
+        // A daemon command reports `completed` only when it exits. A command
+        // handed to the background says so in its output, and a subagent has
+        // no end frame of its own; those stay until killed or reported.
         let running = *state == ToolState::Running;
-        let async_bg = self.acp.async_background_ids.contains(id);
-        if !running && !async_bg {
+        if !running && !(agent || output_bg) {
             self.remove_agy_task(id);
             self.sync_agy_background(events);
             return;
         }
+        let async_bg = self.acp.async_background_ids.contains(id);
 
         let command = raw
             .and_then(|v| v["CommandLine"].as_str().or_else(|| v["command"].as_str()))
@@ -1944,7 +1952,6 @@ impl Protocol {
                 existing.command = command;
             }
             existing.agent |= agent;
-            self.sync_agy_background(events);
         } else {
             self.acp.active_tools.push(BackgroundTask {
                 id: id.into(),
@@ -1954,6 +1961,12 @@ impl Protocol {
                 started_at: crate::time::now_ms(),
             });
         }
+        // Known background work is listed at once; other running tools are
+        // listed once the model speaks again while they still run.
+        if async_bg {
+            self.acp.background_ids.insert(id.into());
+        }
+        self.sync_agy_background(events);
     }
     fn remove_agy_task(&mut self, id: &str) {
         self.acp.active_tools.retain(|task| task.id != id);
@@ -3554,7 +3567,6 @@ mod tests {
             .any(|e| matches!(e, Event::Question(_))));
         p.frame(json!({"id":7,"result":{"stopReason":"end_turn"}}), &mut out)
             .unwrap();
-        p.acp.drain_deadline = Some(Instant::now());
         assert!(
             p.acp_tick(&mut out).unwrap().is_empty(),
             "waiting for a person has no background timeout"
@@ -3812,19 +3824,23 @@ mod tests {
             if let Some(m) = model_arg {
                 raw_input["Model"] = json!(m);
             }
-            p.frame(
-                update(json!({
-                    "sessionUpdate": "tool_call",
-                    "toolCallId": "sub-bg",
-                    "name": "invoke_subagent",
-                    "kind": "other",
-                    "title": "Run invoke_subagent",
-                    "status": "in_progress",
-                    "rawInput": raw_input
-                })),
-                &mut Vec::new(),
-            )
-            .unwrap();
+            let spawned = p
+                .frame(
+                    update(json!({
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "sub-bg",
+                        "name": "invoke_subagent",
+                        "kind": "other",
+                        "title": "Run invoke_subagent",
+                        "status": "in_progress",
+                        "rawInput": raw_input
+                    })),
+                    &mut Vec::new(),
+                )
+                .unwrap();
+            // A subagent is listed from the moment it is spawned.
+            let tasks = bg(&spawned).expect("subagent should appear in background shelf");
+            assert_eq!(tasks.len(), 1);
             // agy acp marks invoke_subagent completed immediately upon spawning.
             let launch_done = p
                 .frame(
@@ -3837,9 +3853,9 @@ mod tests {
                     &mut Vec::new(),
                 )
                 .unwrap();
-            assert!(bg(&launch_done).is_none());
+            assert!(bg(&launch_done).is_none_or(|tasks| tasks.len() == 1));
 
-            // Model speaks while subagent runs asynchronously -> promotes to Running in background.
+            // The model speaking while the subagent runs does not change the shelf.
             let spoken = p
                 .frame(
                     update(json!({
@@ -3849,7 +3865,8 @@ mod tests {
                     &mut Vec::new(),
                 )
                 .unwrap();
-            let tasks = bg(&spoken).expect("subagent should appear in background shelf");
+            assert!(bg(&spoken).is_none());
+            let tasks = p.acp.published_background.clone();
             assert_eq!(tasks.len(), 1);
             assert_eq!(tasks[0].id, "sub-bg");
             assert!(tasks[0].agent);
@@ -3870,17 +3887,19 @@ mod tests {
 
         // (b2) manage_subagents(Action: "kill_all") clears background subagents.
         let (mut p, _) = prompting(protocol(Kind::Antigravity));
-        p.frame(
-            update(json!({
-                "sessionUpdate": "tool_call",
-                "toolCallId": "sub-kill",
-                "name": "invoke_subagent",
-                "status": "in_progress",
-                "rawInput": {"TypeName": "research", "Role": "Investigator", "Model": "flash"}
-            })),
-            &mut Vec::new(),
-        )
-        .unwrap();
+        let spawned = p
+            .frame(
+                update(json!({
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "sub-kill",
+                    "name": "invoke_subagent",
+                    "status": "in_progress",
+                    "rawInput": {"TypeName": "research", "Role": "Investigator", "Model": "flash"}
+                })),
+                &mut Vec::new(),
+            )
+            .unwrap();
+        assert_eq!(bg(&spawned).unwrap().len(), 1);
         p.frame(
             update(json!({
                 "sessionUpdate": "tool_call_update",
@@ -3890,16 +3909,15 @@ mod tests {
             &mut Vec::new(),
         )
         .unwrap();
-        let spoken = p
-            .frame(
-                update(json!({
-                    "sessionUpdate": "agent_message_chunk",
-                    "content": {"type": "text", "text": "Running."}
-                })),
-                &mut Vec::new(),
-            )
-            .unwrap();
-        assert_eq!(bg(&spoken).unwrap().len(), 1);
+        p.frame(
+            update(json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "Running."}
+            })),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(p.acp.published_background.len(), 1);
 
         let killed = p
             .frame(
@@ -3938,6 +3956,7 @@ mod tests {
             &mut Vec::new(),
         )
         .unwrap();
+        assert_eq!(p.acp.published_background.len(), 1);
         let failed = p
             .frame(
                 update(json!({
@@ -3948,7 +3967,7 @@ mod tests {
                 &mut Vec::new(),
             )
             .unwrap();
-        assert!(bg(&failed).is_none());
+        assert_eq!(bg(&failed), Some(Vec::new()));
         let spoken = p
             .frame(
                 update(json!({
@@ -3999,17 +4018,20 @@ mod tests {
             &mut Vec::new(),
         )
         .unwrap();
-        let spoken = p
-            .frame(
-                update(json!({
-                    "sessionUpdate": "agent_message_chunk",
-                    "content": {"type": "text", "text": "Tests running in background."}
-                })),
-                &mut Vec::new(),
-            )
-            .unwrap();
-        let tasks = bg(&spoken).expect("background run_command should stay published");
-        assert_eq!(tasks.len(), 1);
+        p.frame(
+            update(json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "Tests running in background."}
+            })),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        let tasks = p.acp.published_background.clone();
+        assert_eq!(
+            tasks.len(),
+            1,
+            "background run_command should stay published"
+        );
         assert_eq!(tasks[0].id, "cmd-bg");
         assert_eq!(tasks[0].description, "Background cargo test");
         assert!(!tasks[0].agent);
@@ -4028,46 +4050,51 @@ mod tests {
             .unwrap();
         assert_eq!(bg(&killed), Some(Vec::new()));
 
-        // Case 2: IsDaemon: true stays in background until end_turn.
+        // Case 2: a daemon is listed from its first frame and leaves the list
+        // only when agy reports it finished (real `agy acp` 1.5.26 frames).
         let (mut p, _) = prompting(protocol(Kind::Antigravity));
-        p.frame(
-            update(json!({
-                "sessionUpdate": "tool_call",
-                "toolCallId": "daemon-1",
-                "name": "run_command",
-                "kind": "execute",
-                "status": "in_progress",
-                "rawInput": {"CommandLine": "npm run dev", "IsDaemon": true, "toolSummary": "Dev server"}
-            })),
-            &mut Vec::new(),
-        )
-        .unwrap();
-        p.frame(
-            update(json!({
-                "sessionUpdate": "tool_call_update",
-                "toolCallId": "daemon-1",
-                "status": "completed"
-            })),
-            &mut Vec::new(),
-        )
-        .unwrap();
-        let spoken = p
+        let started = p
             .frame(
                 update(json!({
-                    "sessionUpdate": "agent_message_chunk",
-                    "content": {"type": "text", "text": "Dev server started."}
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "daemon-1",
+                    "name": "run_command",
+                    "kind": "execute",
+                    "status": "in_progress",
+                    "title": "sleep 40; echo done",
+                    "rawInput": {"CommandLine": "sleep 40; echo done", "IsDaemon": true, "WaitMsBeforeAsync": 500, "toolSummary": "Background sleep daemon"}
                 })),
                 &mut Vec::new(),
             )
             .unwrap();
-        assert_eq!(bg(&spoken).unwrap()[0].description, "Dev server");
+        assert_eq!(
+            bg(&started).unwrap()[0].description,
+            "Background sleep daemon"
+        );
         let ended = p
             .frame(
                 json!({"id": p.acp.sequence, "result": {"stopReason": "end_turn"}}),
                 &mut Vec::new(),
             )
             .unwrap();
-        assert_eq!(bg(&ended), Some(Vec::new()));
+        assert!(
+            !ended.iter().any(|event| matches!(event, Event::Done)),
+            "a live daemon holds the turn open"
+        );
+        assert_eq!(p.acp.stage, Stage::Drain);
+        assert!(bg(&ended).is_none(), "the list survives the yield");
+        let exited = p
+            .frame(
+                update(json!({
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "daemon-1",
+                    "status": "completed",
+                    "rawOutput": {"output": "Duration: 40s\nCommand exited with code 0.\n\nCommand output:\ndone\r\n", "exit_code": 0}
+                })),
+                &mut Vec::new(),
+            )
+            .unwrap();
+        assert_eq!(bg(&exited), Some(Vec::new()));
     }
 
     #[test]
@@ -4116,10 +4143,11 @@ mod tests {
                 &mut Vec::new(),
             )
             .unwrap();
-        assert_eq!(bg(&promoted).unwrap().len(), 1);
+        assert!(bg(&promoted).is_none());
         assert_eq!(p.acp.published_background.len(), 1);
 
-        // `Stage::Prompt` yields `end_turn` -> enters `Stage::Drain`.
+        // agy holds `session/prompt` open until a subagent reports, so the
+        // resolution releases it; the thought-only turn still drains.
         let drained = p
             .frame(
                 json!({"id": p.acp.sequence, "result": {"stopReason": "end_turn"}}),
@@ -4128,23 +4156,150 @@ mod tests {
             .unwrap();
         assert_eq!(p.acp.stage, Stage::Drain);
         assert!(!p.done);
-        assert!(
-            bg(&drained).is_none(),
-            "entering Stage::Drain must not emit an empty Event::Background wipe"
-        );
-        assert_eq!(
-            p.acp.published_background.len(),
-            1,
-            "active background subagent must survive transition into Stage::Drain"
-        );
-        assert_eq!(p.acp.published_background[0].id, "sub-1");
-
-        // Once the drain quiet window expires, `Stage::Drain` finishes and clears it.
-        p.acp.drain_finish = Some(Instant::now() - Duration::from_millis(1));
-        let finished = p.acp_tick(&mut Vec::new()).unwrap();
-        assert!(p.done);
-        assert_eq!(bg(&finished), Some(Vec::new()));
+        assert_eq!(bg(&drained), Some(Vec::new()));
         assert!(p.acp.published_background.is_empty());
+        assert!(!p.acp.async_background_ids.contains("sub-1"));
+    }
+
+    /// Frames shaped like a real `agy acp` 1.5.26 capture: a daemon command
+    /// starts, the prompt yields `end_turn` after "waiting", and the command's
+    /// exit and the agent's wake-up text arrive with no prompt open.
+    #[test]
+    fn antigravity_daemon_holds_the_yielded_turn_until_it_exits_and_the_agent_answers() {
+        let bg = |events: &[Event]| {
+            events.iter().rev().find_map(|event| match event {
+                Event::Background(tasks) => Some(tasks.clone()),
+                _ => None,
+            })
+        };
+        let update =
+            |u: Value| json!({"method":"session/update","params":{"sessionId":"s","update":u}});
+        let (mut p, _) = prompting(protocol(Kind::Antigravity));
+        let mut out = Vec::new();
+        p.frame(
+            update(json!({
+                "sessionUpdate": "tool_call", "toolCallId": "d1", "name": "run_command",
+                "kind": "execute", "status": "in_progress", "title": "sleep 40; echo done",
+                "rawInput": {"CommandLine": "sleep 40; echo done", "IsDaemon": true, "WaitMsBeforeAsync": 500, "toolSummary": "Background sleep daemon"}
+            })),
+            &mut out,
+        )
+        .unwrap();
+        p.frame(
+            update(json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"waiting"}})),
+            &mut out,
+        )
+        .unwrap();
+        p.frame(
+            json!({"id": p.acp.sequence, "result": {"stopReason": "end_turn"}}),
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(p.acp.stage, Stage::Drain);
+        assert!(
+            p.acp.drain_finish.is_none(),
+            "a live daemon never arms the quiet finish"
+        );
+
+        // No clock, however far it has run, ends the wait.
+        let events = p.acp_tick(&mut out).unwrap();
+        assert!(!p.done && !events.iter().any(|e| matches!(e, Event::Done)));
+        p.acp.drain_finish = Some(Instant::now() - Duration::from_secs(3600));
+        let events = p.acp_tick(&mut out).unwrap();
+        assert!(!p.done && !events.iter().any(|e| matches!(e, Event::Done)));
+        assert_eq!(p.acp.published_background.len(), 1);
+
+        // Text while the daemon lives cannot finish the turn either.
+        p.frame(
+            update(json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"still waiting"}})),
+            &mut out,
+        )
+        .unwrap();
+        assert!(p.acp.drain_finish.is_none());
+
+        // The daemon exits, then the agent wakes itself and speaks.
+        let exited = p
+            .frame(
+                update(json!({
+                    "sessionUpdate": "tool_call_update", "toolCallId": "d1", "status": "completed",
+                    "rawOutput": {"output": "Duration: 40s\nCommand exited with code 0.\n\nCommand output:\ndone\r\n", "exit_code": 0}
+                })),
+                &mut out,
+            )
+            .unwrap();
+        assert_eq!(bg(&exited), Some(Vec::new()));
+        assert!(p
+            .acp_tick(&mut out)
+            .unwrap()
+            .iter()
+            .all(|e| !matches!(e, Event::Done)));
+        p.frame(
+            update(json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"\n\nfinished"}})),
+            &mut out,
+        )
+        .unwrap();
+        assert!(p.acp.drain_finish.is_some());
+        p.acp.drain_finish = Some(Instant::now() - Duration::from_millis(1));
+        let finished = p.acp_tick(&mut out).unwrap();
+        assert!(p.done);
         assert!(finished.iter().any(|event| matches!(event, Event::Done)));
+    }
+
+    #[test]
+    fn antigravity_background_list_survives_follow_ups_questions_and_warm_resume() {
+        let update =
+            |u: Value| json!({"method":"session/update","params":{"sessionId":"s","update":u}});
+        let (mut p, _) = prompting(protocol(Kind::Antigravity));
+        let mut out = Vec::new();
+        p.acp.session = "s".into();
+        p.frame(
+            update(json!({
+                "sessionUpdate": "tool_call", "toolCallId": "d1", "name": "run_command",
+                "kind": "execute", "status": "in_progress",
+                "rawInput": {"CommandLine": "node watch.js", "IsDaemon": true, "WaitMsBeforeAsync": 500, "toolSummary": "Watcher"}
+            })),
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(p.acp.published_background.len(), 1);
+        p.acp_replace_prompt(json!([{"type":"text","text":"also do this"}]), &mut out)
+            .unwrap();
+        assert_eq!(p.acp.published_background.len(), 1);
+        assert!(p.acp.deadline.is_none(), "a prompt has no deadline");
+        p.acp.question_answer = Some("A".into());
+        p.acp_send_answer(&mut out).unwrap();
+        assert_eq!(p.acp.published_background.len(), 1);
+        assert!(p.acp.deadline.is_none());
+        p.acp.stage = Stage::Drain;
+        p.acp_resume_warm(&mut out).unwrap();
+        assert_eq!(p.acp.published_background.len(), 1);
+        assert!(p.agy_holds_turn());
+        // Stop is the one way out.
+        p.acp_cancel(&mut out).unwrap();
+        assert!(p.acp.published_background.is_empty());
+        assert!(!p.agy_holds_turn());
+    }
+
+    #[test]
+    fn prompts_have_no_deadline_but_handshakes_keep_theirs() {
+        for kind in [
+            Kind::Cursor,
+            Kind::Grok,
+            Kind::Fx,
+            Kind::Hermes,
+            Kind::Devin,
+            Kind::Antigravity,
+        ] {
+            assert_eq!(
+                deadlines::acp_request(kind, Stage::Prompt, false, false),
+                None
+            );
+        }
+        assert!(
+            deadlines::acp_request(Kind::Antigravity, Stage::Initialize, false, false).is_some()
+        );
+        assert!(deadlines::acp_request(Kind::Antigravity, Stage::New, false, false).is_some());
+        assert_eq!(deadlines::pi_request(Kind::Omp, "native-prompt"), None);
+        assert!(deadlines::pi_request(Kind::Pi, "native-prompt").is_some());
     }
 }

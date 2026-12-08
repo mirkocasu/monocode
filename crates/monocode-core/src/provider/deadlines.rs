@@ -1,5 +1,7 @@
 //! Every provider deadline, so they can be reviewed side by side. A deadline
-//! bounds one request or one stage; a quiet stream never fails a turn.
+//! bounds one handshake, configuration or probe request; a turn itself (a
+//! prompt request, or the drain that follows it) never has one, so only the
+//! provider or the user's Stop ends it.
 use super::acp::Stage;
 use super::*;
 
@@ -75,7 +77,6 @@ pub(super) fn acp_request(
             (_, Stage::New | Stage::Load | Stage::Resume) => 45,
             (Kind::Grok | Kind::Fx | Kind::Antigravity, Stage::Configure) => 15,
             (Kind::Hermes | Kind::Devin, Stage::Configure) => 20,
-            (_, Stage::Prompt) => 30 * 60,
             (Kind::Devin, Stage::ThoughtProbe) => 5,
             (Kind::Devin, Stage::DeleteProbe) => 30,
             _ => return None,
@@ -85,17 +86,18 @@ pub(super) fn acp_request(
 }
 
 /// One Pi or omp RPC, by its request id. omp runs a prompt to completion
-/// before it answers; Pi acknowledges it at once.
-pub(super) fn pi_request(kind: Kind, id: &str) -> Duration {
+/// before it answers, so that prompt has no deadline; Pi acknowledges it at
+/// once.
+pub(super) fn pi_request(kind: Kind, id: &str) -> Option<Duration> {
     let seconds = match id {
         "native-stats" => 4,
         "native-abort" => 5,
         "native-state" | "native-models" => 45,
         "native-compact" => 30 * 60,
-        "native-prompt" if kind == Kind::Omp => 30 * 60,
+        "native-prompt" if kind == Kind::Omp => return None,
         _ => 15,
     };
-    Duration::from_secs(seconds)
+    Some(Duration::from_secs(seconds))
 }
 
 /// One rewind RPC. A Codex thread can take a while to load from its store.

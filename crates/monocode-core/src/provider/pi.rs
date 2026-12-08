@@ -182,10 +182,10 @@ impl Protocol {
         if id == "native-prompt" {
             self.pi.prompt_id = wire;
         }
-        self.pi.deadlines.insert(
-            id,
-            Instant::now() + deadlines::pi_request(self.request.kind, id),
-        );
+        match deadlines::pi_request(self.request.kind, id) {
+            Some(after) => self.pi.deadlines.insert(id, Instant::now() + after),
+            None => self.pi.deadlines.remove(id),
+        };
         write_json(stdin, request)
     }
     pub(super) fn pi_cancel(&mut self, stdin: &mut impl Write) -> Result<(), String> {
