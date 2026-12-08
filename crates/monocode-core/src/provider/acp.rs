@@ -11,6 +11,17 @@ use std::io::Seek;
 /// A turn has no overall time limit: neither `Stage::Prompt` nor `Stage::Drain`
 /// fails on a timer, and a yielded turn with live background work never settles.
 const DRAIN_QUIET: Duration = Duration::from_secs(8);
+/// Silence that must precede the agent's speech for it to count as a
+/// subagent's report. A subagent started in Drain has no end frame, so a false
+/// release would end the turn and park the process with the subagent still
+/// running; a missed release only leaves it listed. Model latency after the
+/// spawn can exceed `DRAIN_QUIET`, so this is deliberately longer (a capture
+/// showed 44 s between "spawned" and the report).
+const REPORT_SILENCE: Duration = Duration::from_secs(30);
+/// With no frame for this long, an agent that spoke and whose only running
+/// tools are published background tasks counts as idle again. It affects the
+/// yield flag only, never the end of the turn.
+const DRAIN_RESETTLE: Duration = Duration::from_secs(60);
 /// A drained turn that nothing holds and that has received no frame at all for
 /// this long ends gracefully. A wake delayed by API back-off must not be cut
 /// off, because ending parks the process and parking retires it.
@@ -81,12 +92,14 @@ pub(super) struct State {
     published_background: Vec<BackgroundTask>,
     published_yielded: bool,
     /// When the last frame of any kind arrived, and whether the current one
-    /// came after at least `DRAIN_QUIET` of silence.
+    /// came after at least `REPORT_SILENCE` of silence.
     last_frame: Option<Instant>,
     opens_burst: bool,
     /// Drain only: the agent has spoken and gone quiet, so it is idle until
     /// its next activity; `settle_at` is when its latest text counts as quiet.
     settled: bool,
+    /// Drain only: the agent left text since the prompt yielded.
+    spoke: bool,
     settle_at: Option<Instant>,
     /// Drain only: a burst that opened after silence while a subagent runs,
     /// and the text it carried. A subagent spawned with no prompt open has no
@@ -393,8 +406,30 @@ impl Protocol {
         if self.request.kind != Kind::Antigravity
             || self.acp.stage != Stage::Drain
             || self.acp.cancelling
-            || self.acp.settle_at.is_none_or(|at| Instant::now() < at)
         {
+            return;
+        }
+        if !self.acp.settled
+            && self.acp.spoke
+            && self.acp.settle_at.is_none()
+            && self
+                .acp
+                .last_frame
+                .is_some_and(|at| at.elapsed() >= DRAIN_RESETTLE)
+            && self
+                .tools
+                .iter()
+                .filter(|(_, tool)| tool.state == ToolState::Running)
+                .all(|(id, _)| {
+                    self.acp
+                        .published_background
+                        .iter()
+                        .any(|task| &task.id == id)
+                })
+        {
+            self.acp.settled = true;
+        }
+        if self.acp.settle_at.is_none_or(|at| Instant::now() < at) {
             return;
         }
         self.acp.settle_at = None;
@@ -1129,7 +1164,7 @@ impl Protocol {
             self.acp.opens_burst = self
                 .acp
                 .last_frame
-                .is_some_and(|at| now.duration_since(at) >= DRAIN_QUIET);
+                .is_some_and(|at| now.duration_since(at) >= REPORT_SILENCE);
             self.acp.last_frame = Some(now);
             if self.acp.opens_burst {
                 self.acp.report_armed = self.acp.stage == Stage::Drain
@@ -1521,6 +1556,7 @@ impl Protocol {
                             && !holding)
                             .then_some(now + DRAIN_QUIET);
                         self.acp.settled = self.acp.last_text;
+                        self.acp.spoke = self.acp.last_text;
                         self.acp.settle_at = None;
                         self.acp.report_armed = false;
                         self.acp.report_text = false;
@@ -1798,6 +1834,7 @@ impl Protocol {
                 self.acp.drain_finish =
                     (!self.agy_holds_turn()).then_some(Instant::now() + DRAIN_QUIET);
                 self.acp.settled = false;
+                self.acp.spoke = true;
                 self.acp.settle_at = Some(Instant::now() + DRAIN_QUIET);
             }
             "agent_thought_chunk"
@@ -4643,6 +4680,65 @@ mod tests {
         );
     }
 
+    /// Model latency after the spawn can exceed `DRAIN_QUIET`; the agent's own
+    /// "spawned" text arriving 10 s later is not the subagent's report.
+    #[test]
+    fn antigravity_slow_text_after_a_spawn_does_not_release_the_subagent() {
+        let mut p = yielded_with(&[("d1", "sleep 5")]);
+        let mut out = Vec::new();
+        p.frame(exit_frame("d1"), &mut out).unwrap();
+        p.frame(
+            session_update(json!({
+                "sessionUpdate": "tool_call", "toolCallId": "sub", "name": "invoke_subagent",
+                "kind": "other", "title": "Run invoke_subagent", "status": "in_progress",
+                "rawInput": {"Prompt": "run sleep 30", "Role": "Runner", "TypeName": "self"}
+            })),
+            &mut out,
+        )
+        .unwrap();
+        p.acp.last_frame = Some(Instant::now() - Duration::from_secs(10));
+        p.frame(text_frame("spawned"), &mut out).unwrap();
+        assert!(!p.acp.report_text);
+        p.acp.settle_at = Some(Instant::now() - Duration::from_millis(1));
+        let events = p.acp_tick(&mut out).unwrap();
+        assert!(!has_done(&events) && !p.done);
+        assert_eq!(p.acp.published_background.len(), 1);
+    }
+
+    /// The yield flag recovers when the agent said nothing after a daemon's
+    /// exit while another background task still runs; a foreground tool in
+    /// flight keeps it working. The turn itself never ends by this.
+    #[test]
+    fn antigravity_flag_resettles_while_only_background_tasks_run() {
+        let mut p = yielded_with(&[("d1", "sleep 5"), ("d2", "node watch.js")]);
+        let mut out = Vec::new();
+        assert_eq!(
+            flags(&p.frame(exit_frame("d1"), &mut out).unwrap()),
+            vec![false]
+        );
+        p.acp.last_frame = Some(Instant::now() - DRAIN_RESETTLE + Duration::from_secs(5));
+        assert!(flags(&p.acp_tick(&mut out).unwrap()).is_empty());
+        p.acp.last_frame = Some(Instant::now() - DRAIN_RESETTLE - Duration::from_secs(1));
+        let events = p.acp_tick(&mut out).unwrap();
+        assert_eq!(flags(&events), vec![true]);
+        assert!(!has_done(&events) && !p.done);
+
+        // A foreground tool in flight is not idle.
+        let mut p = yielded_with(&[("d2", "node watch.js")]);
+        p.frame(
+            session_update(json!({
+                "sessionUpdate": "tool_call", "toolCallId": "fg", "name": "view_file",
+                "kind": "read", "status": "in_progress", "rawInput": {"AbsolutePath": "/tmp/x"}
+            })),
+            &mut out,
+        )
+        .unwrap();
+        p.acp.last_frame = Some(Instant::now() - DRAIN_RESETTLE - Duration::from_secs(1));
+        let events = p.acp_tick(&mut out).unwrap();
+        assert!(flags(&events).is_empty() && !has_done(&events));
+        assert!(!p.acp.published_yielded);
+    }
+
     /// Another task's exit that wakes the agent is not a subagent's report,
     /// so the subagent keeps the turn open.
     #[test]
@@ -4660,7 +4756,7 @@ mod tests {
         .unwrap();
         p.frame(exit_frame("d1"), &mut out).unwrap();
         // d2 exits after a silence and the agent talks about it.
-        p.acp.last_frame = Some(Instant::now() - Duration::from_secs(20));
+        p.acp.last_frame = Some(Instant::now() - Duration::from_secs(40));
         p.frame(exit_frame("d2"), &mut out).unwrap();
         p.frame(text_frame("second daemon done"), &mut out).unwrap();
         assert!(!p.acp.report_text);
