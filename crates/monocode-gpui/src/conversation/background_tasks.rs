@@ -494,8 +494,24 @@ mod tests {
         };
         assert_eq!(first.text, "First queued");
 
+        // The provider reports the reopened turn with the delivery, and yields
+        // again once it has answered the first message.
         window
-            .update(cx, |view, _, cx| view.follow_up_delivered(&first.id, cx))
+            .update(cx, |view, _, cx| {
+                view.set_provider_yielded(false, cx);
+                view.follow_up_delivered(&first.id, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(
+            received.try_recv().is_err(),
+            "the next message waits for the answer to the previous one"
+        );
+        window
+            .update(cx, |view, _, cx| {
+                view.set_provider_yielded(true, cx);
+                view.pump_follow_ups(cx);
+            })
             .unwrap();
         cx.run_until_parked();
         let control = received.try_recv().expect("second queued message follows");
@@ -512,6 +528,204 @@ mod tests {
             received.try_recv().is_err(),
             "a message with a mode change still waits for the turn to end"
         );
+    }
+
+    fn antigravity_conversation(
+        cx: &mut TestAppContext,
+        follow_up: &str,
+    ) -> (
+        gpui::WindowHandle<Conversation>,
+        std::sync::mpsc::Receiver<monocode_core::agent::Control>,
+    ) {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let summary = store.create("antigravity", "/tmp").unwrap();
+        let (controls, received) = std::sync::mpsc::channel();
+        let window = cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            cx.set_global(crate::settings::Preferences::from(
+                monocode_core::prefs_schema::Preferences {
+                    follow_up: follow_up.into(),
+                    ..Default::default()
+                },
+            ));
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|cx| {
+                    let mut view = Conversation::new(summary, Database::new(store), cx);
+                    view.turn.set_loaded(true);
+                    view.summary.has_messages = true;
+                    view.turn.set_busy(true);
+                    view.turn.set_controls(controls);
+                    view.follow_ups.set_ready_for_test(true);
+                    view
+                })
+            })
+            .unwrap()
+        });
+        (window, received)
+    }
+
+    /// Antigravity's own CLI holds a message typed while it works (its default
+    /// `Queued Messages: Queue`); only the alternate send (alt+m there) joins
+    /// the running turn at once. Monocode's Steer preference never changes it.
+    #[gpui::test]
+    fn antigravity_holds_a_follow_up_whatever_the_preference_until_sent_with_the_alternate(
+        cx: &mut TestAppContext,
+    ) {
+        for preference in ["steer", "queue"] {
+            let (window, received) = antigravity_conversation(cx, preference);
+            window
+                .update(cx, |view, _, cx| {
+                    assert_eq!(
+                        view.follow_up_action(false, cx).map(|a| a.label()),
+                        Some("Queue")
+                    );
+                    view.enqueue_follow_up("held".into(), None, cx);
+                    assert!(!view.follow_ups.messages_for_test()[0].steer);
+                    view.pump_follow_ups(cx);
+                })
+                .unwrap();
+            cx.run_until_parked();
+            assert!(received.try_recv().is_err(), "{preference}");
+            window
+                .update(cx, |view, _, cx| {
+                    assert!(view.steers_follow_up(true, cx));
+                    assert_eq!(
+                        view.follow_up_action(true, cx).map(|a| a.label()),
+                        Some("Steer")
+                    );
+                    view.enqueue_follow_up_inverted("now".into(), None, true, cx);
+                    view.pump_follow_ups(cx);
+                })
+                .unwrap();
+            cx.run_until_parked();
+            let control = received
+                .try_recv()
+                .expect("the alternate send is immediate");
+            let monocode_core::agent::Decision::Steer(sent) = control.decision else {
+                panic!("expected a steer")
+            };
+            assert_eq!(sent.text, "now", "{preference}");
+        }
+    }
+
+    /// Capture agy/cap_f.jsonl: a prompt sent while yielded on background work
+    /// is harmless to it. Queued messages go into the open turn when it yields,
+    /// one per answer and in order, while the background tasks stay listed.
+    #[gpui::test]
+    fn antigravity_queued_messages_go_into_the_yielded_turn_one_per_answer(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, received) = antigravity_conversation(cx, "steer");
+        window
+            .update(cx, |view, _, cx| {
+                view.enqueue_follow_up("first".into(), None, cx);
+                view.enqueue_follow_up("second".into(), None, cx);
+                view.set_background(vec![task("dev", false)], cx);
+                view.pump_follow_ups(cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(received.try_recv().is_err(), "held while the agent works");
+        window
+            .update(cx, |view, _, cx| {
+                view.set_provider_yielded(true, cx);
+                view.pump_follow_ups(cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let monocode_core::agent::Decision::Steer(first) = received
+            .try_recv()
+            .expect("delivered at the yield")
+            .decision
+        else {
+            panic!("expected a steer")
+        };
+        assert_eq!(first.text, "first");
+        window
+            .update(cx, |view, _, cx| {
+                view.set_provider_yielded(false, cx);
+                view.follow_up_delivered(&first.id, cx);
+                view.pump_follow_ups(cx);
+                assert!(!view.background.is_empty(), "the task stays listed");
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(
+            received.try_recv().is_err(),
+            "the second waits for the answer"
+        );
+        window
+            .update(cx, |view, _, cx| {
+                view.set_provider_yielded(true, cx);
+                view.pump_follow_ups(cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let monocode_core::agent::Decision::Steer(second) = received
+            .try_recv()
+            .expect("the next answer releases it")
+            .decision
+        else {
+            panic!("expected a steer")
+        };
+        assert_eq!(second.text, "second");
+    }
+
+    /// A refused delivery returns the message to the head of the queue, and an
+    /// open approval keeps it from being delivered at all.
+    #[gpui::test]
+    fn a_queued_message_waits_out_an_approval_and_returns_to_the_head_when_refused(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, received) = antigravity_conversation(cx, "steer");
+        window
+            .update(cx, |view, _, cx| {
+                view.enqueue_follow_up("first".into(), None, cx);
+                view.enqueue_follow_up("second".into(), None, cx);
+                view.set_provider_yielded(true, cx);
+                view.push_approval_for_test(
+                    monocode_core::agent::Approval {
+                        instance: monocode_core::agent::next_approval_instance(),
+                        id: "approve-1".into(),
+                        title: "Run tests".into(),
+                        detail: "cargo test".into(),
+                        can_remember: false,
+                        remember_scope: None,
+                    },
+                    cx,
+                );
+                view.pump_follow_ups(cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(
+            received.try_recv().is_err(),
+            "never delivered over an approval"
+        );
+        window
+            .update(cx, |view, _, cx| {
+                view.turn.clear_approvals();
+                view.pump_follow_ups(cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let monocode_core::agent::Decision::Steer(first) = received.try_recv().unwrap().decision
+        else {
+            panic!("expected a steer")
+        };
+        window
+            .update(cx, |view, _, cx| {
+                view.follow_up_refused(&first.id, cx);
+                let texts: Vec<_> = view
+                    .follow_ups
+                    .messages_for_test()
+                    .iter()
+                    .map(|m| m.text.as_str())
+                    .collect();
+                assert_eq!(texts, ["first", "second"]);
+                assert!(view.follow_ups.messages_for_test()[0].deferred);
+            })
+            .unwrap();
     }
 
     #[gpui::test]

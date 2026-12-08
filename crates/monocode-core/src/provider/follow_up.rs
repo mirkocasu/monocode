@@ -97,9 +97,12 @@ impl Protocol {
                 json!({"id":id,"method":"turn/steer","params":{"threadId":self.request.provider_id,"expectedTurnId":self.codex.active_turn,"input":request.codex_input()}}),
             )?,
             SteerWire::Claude => {
+                // Claude echoes the frame with this uuid (`isReplay`) when it
+                // takes the message, which is when it counts as delivered.
+                let uuid = uuid::Uuid::new_v4().to_string();
                 write_json(
                     stdin,
-                    json!({"type":"user","session_id":"","parent_tool_use_id":null,"message":{"role":"user","content":request.claude_content()?}}),
+                    json!({"type":"user","uuid":uuid,"session_id":"","parent_tool_use_id":null,"message":{"role":"user","content":request.claude_content()?}}),
                 )?;
                 if self.claude.result_seen {
                     // The earlier query already ended (for example, yielded on
@@ -114,7 +117,10 @@ impl Protocol {
                     // `result` before Claude starts answering this follow-up.
                     self.claude.pending_steers += 1;
                 }
-                return Ok(vec![self.between_answers(Event::FollowUp(message))]);
+                self.steering.insert(uuid, (message, Instant::now()));
+                let mut events = Vec::new();
+                self.sync_yielded(&mut events);
+                return Ok(events);
             }
             SteerWire::Pi => {
                 let mut command = json!({"id":id,"type":"steer","message":request.prompt.trim()});
@@ -146,7 +152,11 @@ impl Protocol {
             SteerWire::AcpReplacePrompt => {
                 let prompt = request.acp_content()?;
                 self.acp_replace_prompt(prompt, stdin)?;
-                return Ok(vec![self.between_answers(Event::FollowUp(message))]);
+                // A prompt sent while yielded reopens the turn before its text.
+                let mut events = Vec::new();
+                self.sync_agy_yielded(&mut events);
+                events.push(self.between_answers(Event::FollowUp(message)));
+                return Ok(events);
             }
             // OpenCode turns run in their own loop, never through a Protocol.
             SteerWire::OpenCode => return Ok(vec![not_ready(message)]),
@@ -524,7 +534,18 @@ mod tests {
             let wire: Value = serde_json::from_slice(&out).unwrap();
             if kind == Kind::Claude {
                 assert_eq!(wire["type"], "user");
-                assert_eq!(events, vec![Event::FollowUp(message)]);
+                // Delivered when Claude echoes the uuid it was written with.
+                assert!(events.is_empty());
+                assert_eq!(
+                    delivered(
+                        p.frame(
+                            claude_echo("follow up", wire["uuid"].as_str().unwrap()),
+                            &mut out
+                        )
+                        .unwrap()
+                    ),
+                    vec![Event::FollowUp(message)]
+                );
             } else {
                 assert_eq!(wire["type"], "steer");
                 assert!(events.is_empty());
@@ -652,7 +673,7 @@ for line in sys.stdin:
             ..Default::default()
         };
         let follow = p.steer(message.clone(), &mut out).unwrap();
-        assert_eq!(follow, vec![Event::FollowUp(message)]);
+        assert!(follow.is_empty());
         assert_eq!(p.claude.pending_steers, 1);
 
         // Original query finishes first; turn must stay open for the steered query.
@@ -695,29 +716,55 @@ for line in sys.stdin:
     fn claude_echo(text: &str, uuid: &str) -> Value {
         json!({"type":"user","message":{"role":"user","content":text},"session_id":"s","parent_tool_use_id":null,"uuid":uuid,"isReplay":true})
     }
+    fn delivered(events: Vec<Event>) -> Vec<Event> {
+        events
+            .into_iter()
+            .filter(|event| matches!(event, Event::FollowUp(_)))
+            .collect()
+    }
+    fn claude_steer(p: &mut Protocol, id: &str, text: &str) -> (Message, String) {
+        let mut out = Vec::new();
+        let message = Message {
+            id: id.into(),
+            text: text.into(),
+            ..Default::default()
+        };
+        assert!(p
+            .steer(message.clone(), &mut out)
+            .unwrap()
+            .iter()
+            .all(|event| !matches!(event, Event::FollowUp(_))));
+        let wire: Value = serde_json::from_slice(&out).unwrap();
+        (message, wire["uuid"].as_str().unwrap().into())
+    }
+    fn tool_result() -> Value {
+        json!({"type":"user","message":{"role":"user","content":[{"tool_use_id":"t","type":"tool_result","content":"B","is_error":false}]},"parent_tool_use_id":null})
+    }
     /// Capture steer/claude_steer_tool.jsonl: the steer sent while the first
     /// Bash ran was echoed right after the last tool result and answered in
-    /// the one `result` of the running query; no second query follows.
+    /// the one `result` of the running query; no second query follows. The
+    /// message is delivered at the echo, never when it is written.
     #[test]
-    fn claude_steer_taken_at_a_tool_boundary_does_not_wait_for_a_second_query() {
+    fn claude_steer_is_delivered_at_its_echo_and_the_turn_ends_with_the_answer() {
         let mut p = protocol(Kind::Claude);
         let mut out = Vec::new();
         p.claude.prompt_sent = true;
-        p.frame(claude_echo("run A then B", "u0"), &mut out)
-            .unwrap();
-        let message = Message {
-            id: "steer-1".into(),
-            text: "Also tell me what 2+2 is.".into(),
-            ..Default::default()
-        };
-        p.steer(message.clone(), &mut out).unwrap();
-        assert_eq!(p.claude.pending_steers, 1);
-        p.frame(
-            json!({"type":"user","message":{"role":"user","content":[{"tool_use_id":"t","type":"tool_result","content":"B","is_error":false}]},"parent_tool_use_id":null}),
-            &mut out,
+        // The first prompt's own echo is not a steer.
+        assert!(delivered(
+            p.frame(claude_echo("run A then B", "u0"), &mut out)
+                .unwrap()
         )
-        .unwrap();
-        p.frame(claude_echo(&message.text, "u1"), &mut out).unwrap();
+        .is_empty());
+        let (message, uuid) = claude_steer(&mut p, "steer-1", "Also tell me what 2+2 is.");
+        assert_eq!(p.claude.pending_steers, 1);
+        p.frame(tool_result(), &mut out).unwrap();
+        assert!(p.steering.contains_key(&uuid));
+        let echoed = delivered(
+            p.frame(claude_echo(&message.text, &uuid), &mut out)
+                .unwrap(),
+        );
+        assert_eq!(echoed, vec![Event::FollowUp(message)]);
+        assert!(p.steering.is_empty());
         assert_eq!(p.claude.pending_steers, 0);
         p.frame(
             json!({"type":"assistant","message":{"content":[{"type":"text","text":"A, B and 2 + 2 = 4"}]}}),
@@ -734,20 +781,52 @@ for line in sys.stdin:
         assert!(p.done);
         assert!(p.claude.resume_at.is_none());
     }
-    /// A steer echoed only after the running query's `result` is answered by a
-    /// second query, which still keeps the turn open for it.
+    /// Capture steer/claude_steer_uuid2.jsonl: two steers written during one
+    /// tool are echoed in write order, each with its own uuid, then one `result`.
     #[test]
-    fn claude_steer_echoed_after_the_result_still_waits_for_its_query() {
+    fn claude_steers_are_delivered_in_order_by_their_own_echoes() {
         let mut p = protocol(Kind::Claude);
         let mut out = Vec::new();
         p.claude.prompt_sent = true;
         p.frame(claude_echo("run A", "u0"), &mut out).unwrap();
-        let message = Message {
-            id: "steer-1".into(),
-            text: "Also tell me what 2+2 is.".into(),
-            ..Default::default()
-        };
-        p.steer(message.clone(), &mut out).unwrap();
+        let (first, first_uuid) = claude_steer(&mut p, "one", "what is 5+5?");
+        let (second, second_uuid) = claude_steer(&mut p, "two", "what is 2+2?");
+        assert_eq!(p.claude.pending_steers, 2);
+        assert_eq!(
+            delivered(
+                p.frame(claude_echo(&first.text, &first_uuid), &mut out)
+                    .unwrap()
+            ),
+            vec![Event::FollowUp(first)]
+        );
+        assert!(p.steering.contains_key(&second_uuid));
+        assert_eq!(
+            delivered(
+                p.frame(claude_echo(&second.text, &second_uuid), &mut out)
+                    .unwrap()
+            ),
+            vec![Event::FollowUp(second)]
+        );
+        assert_eq!(p.claude.pending_steers, 0);
+        assert!(p
+            .frame(
+                json!({"type":"result","subtype":"success","result":"10 and 4"}),
+                &mut out
+            )
+            .unwrap()
+            .contains(&Event::Done));
+    }
+    /// Capture steer/claude_steer_tool_blocked_sleep.jsonl: a steer written
+    /// during the final sample is echoed only after the query's `result`
+    /// (1.1 s later, after `init`); the turn stays open for that echo, which
+    /// delivers it once.
+    #[test]
+    fn claude_steer_echoed_after_the_result_is_delivered_once_by_the_second_query() {
+        let mut p = protocol(Kind::Claude);
+        let mut out = Vec::new();
+        p.claude.prompt_sent = true;
+        p.frame(claude_echo("run A", "u0"), &mut out).unwrap();
+        let (message, uuid) = claude_steer(&mut p, "steer-1", "Also tell me what 2+2 is.");
         let first = p
             .frame(
                 json!({"type":"result","subtype":"success","result":"A"}),
@@ -756,13 +835,26 @@ for line in sys.stdin:
             .unwrap();
         assert!(!first.contains(&Event::Done));
         assert!(p.claude.resume_at.is_some());
+        assert!(p.steering.contains_key(&uuid));
         p.frame(
             json!({"type":"system","subtype":"status","status":"requesting"}),
             &mut out,
         )
         .unwrap();
-        p.frame(claude_echo(&message.text, "u1"), &mut out).unwrap();
+        assert_eq!(
+            delivered(
+                p.frame(claude_echo(&message.text, &uuid), &mut out)
+                    .unwrap()
+            ),
+            vec![Event::FollowUp(message.clone())]
+        );
         assert_eq!(p.claude.pending_steers, 0);
+        // The same echo never delivers twice.
+        assert!(delivered(
+            p.frame(claude_echo(&message.text, &uuid), &mut out)
+                .unwrap()
+        )
+        .is_empty());
         let second = p
             .frame(
                 json!({"type":"result","subtype":"success","result":"4"}),
@@ -770,6 +862,39 @@ for line in sys.stdin:
             )
             .unwrap();
         assert!(second.contains(&Event::Done));
+    }
+    /// A steer Claude never echoes is reported as written without a receipt
+    /// when the turn ends, and a late echo cannot deliver it a second time.
+    #[test]
+    fn claude_steer_never_echoed_is_reported_once_and_a_late_echo_is_ignored() {
+        let mut p = protocol(Kind::Claude);
+        let mut out = Vec::new();
+        p.claude.prompt_sent = true;
+        p.frame(claude_echo("run A", "u0"), &mut out).unwrap();
+        let (message, uuid) = claude_steer(&mut p, "steer-1", "Also tell me what 2+2 is.");
+        // No timer expires the pending steer.
+        assert!(p.expire_steering().is_empty());
+        p.frame(
+            json!({"type":"result","subtype":"success","result":"A"}),
+            &mut out,
+        )
+        .unwrap();
+        assert!(!p.done);
+        p.claude.resume_at = Instant::now().checked_sub(Duration::from_millis(1));
+        let tick = p.lifecycle_tick(Instant::now(), &mut out).unwrap();
+        assert!(tick.contains(&Event::Done));
+        // The runner reports what is still unacknowledged, exactly once.
+        let reported: Vec<_> = p
+            .steering
+            .drain()
+            .map(|(_, (message, _))| message.id)
+            .collect();
+        assert_eq!(reported, vec![message.id.clone()]);
+        assert!(p
+            .frame(claude_echo(&message.text, &uuid), &mut out)
+            .unwrap()
+            .iter()
+            .all(|event| !matches!(event, Event::FollowUp(_))));
     }
     #[test]
     fn claude_steer_while_yielded_on_background_clears_result_seen_and_waits_for_steered_result() {
@@ -787,13 +912,14 @@ for line in sys.stdin:
         .unwrap();
         assert!(p.claude.result_seen && !p.done);
 
-        // Steer while yielded on background work.
+        // Steer while yielded on background work reopens the turn at once.
         let message = Message {
             id: "steer-bg".into(),
             text: "check status".into(),
             ..Default::default()
         };
-        p.steer(message, &mut out).unwrap();
+        let events = p.steer(message, &mut out).unwrap();
+        assert_eq!(events, vec![Event::Yielded(false)]);
         assert!(!p.claude.result_seen);
         assert!(p.claude.resume_at.is_none());
 

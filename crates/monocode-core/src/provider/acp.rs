@@ -385,7 +385,7 @@ impl Protocol {
     /// Antigravity has yielded while its drain holds the turn open for
     /// background work, and it has spoken and is quiet. Any activity of its
     /// own, a question, an approval or a prompt sent back ends the yield.
-    fn sync_agy_yielded(&mut self, events: &mut Vec<Event>) {
+    pub(super) fn sync_agy_yielded(&mut self, events: &mut Vec<Event>) {
         if self.request.kind != Kind::Antigravity {
             return;
         }
@@ -4843,6 +4843,29 @@ mod tests {
         assert!(listed(&p).is_empty());
         assert!(p.acp.published_yielded && !p.done);
         assert_holds_open(&mut p);
+    }
+
+    /// Capture agy/cap_f.jsonl: a prompt sent while yielded on background work
+    /// reopens the turn (the yield ends before the message is reported
+    /// delivered) and leaves the task running and listed.
+    #[test]
+    fn antigravity_a_prompt_sent_while_yielded_ends_the_yield_and_keeps_the_task() {
+        let mut p = yielded_with(&[("d1", "sleep 20")]);
+        assert!(p.acp.published_yielded && !p.done);
+        let mut out = Vec::new();
+        let message = crate::follow_up::Message {
+            id: "queued".into(),
+            text: "how is it going".into(),
+            ..Default::default()
+        };
+        let events = p.steer(message.clone(), &mut out).unwrap();
+        assert_eq!(
+            events,
+            vec![Event::Yielded(false), Event::FollowUp(message)]
+        );
+        assert!(!p.acp.published_yielded && !p.done);
+        assert!(!String::from_utf8_lossy(&out).contains("cancel"));
+        assert_eq!(listed(&p), ["d1"]);
     }
 
     /// A subagent spawned inside the report burst is never delisted by it.

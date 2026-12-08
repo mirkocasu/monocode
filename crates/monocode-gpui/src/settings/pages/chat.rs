@@ -85,7 +85,7 @@ impl SettingsView {
                 Some("follow-up"),
                 true,
                 "Follow-up behavior",
-                Some("Queue follow-ups until the active turn finishes, or steer the active turn immediately.".into()),
+                Some("Queue follow-ups until the agent finishes, or steer the active turn immediately. Antigravity always queues; the alternate send steers it.".into()),
                 vec![self.segmented(
                     "follow-up",
                     "Follow-up behavior",

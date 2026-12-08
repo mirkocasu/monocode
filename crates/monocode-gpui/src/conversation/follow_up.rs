@@ -276,13 +276,20 @@ impl Conversation {
     /// Whether a plain follow-up sent now steers the turn rather than queuing;
     /// `invert` flips the preference, as Cmd+Enter does.
     pub(super) fn steers_follow_up(&self, invert: bool, cx: &gpui::App) -> bool {
-        let prefers_steer =
-            crate::settings::Preferences::follow_up_in(cx) == crate::settings::FollowUpMode::Steer;
+        let prefers_steer = self.prefers_steer(cx);
         // Once the agent has answered and only background work is left, which
         // may never end (a dev server), queuing would park the message behind
         // it, so hand it to the agent now.
         (prefers_steer != invert || self.background.is_waiting())
             && Kind::from_id(&self.summary.provider).can_steer()
+    }
+    /// Whether the preference sends a plain follow-up into the running turn.
+    /// Antigravity's own CLI holds a message typed while it works and delivers
+    /// it when the agent finishes, so only an explicit alternate send steers it.
+    fn prefers_steer(&self, cx: &gpui::App) -> bool {
+        Kind::from_id(&self.summary.provider) != Kind::Antigravity
+            && crate::settings::Preferences::follow_up_in(cx)
+                == crate::settings::FollowUpMode::Steer
     }
     /// `invert` flips the follow-up preference for this message (Cmd+Enter).
     pub(super) fn enqueue_follow_up_inverted(
@@ -532,9 +539,8 @@ impl Conversation {
             return;
         };
         if send {
-            message.steer = crate::settings::Preferences::follow_up_in(cx)
-                == crate::settings::FollowUpMode::Steer
-                && Kind::from_id(&self.summary.provider).can_steer();
+            message.steer =
+                self.prefers_steer(cx) && Kind::from_id(&self.summary.provider).can_steer();
             if !self.turn.busy() {
                 self.follow_ups.requested = Some(message.id.clone());
             }
@@ -766,11 +772,12 @@ impl Conversation {
                 || !message.can_steer()
                 || !self.follow_ups.ready
                 || (!requested
-                    && self
-                        .turn
-                        .questions()
-                        .iter()
-                        .any(|(card, _)| card.read(cx).blocks_steering()))
+                    && (self.turn.has_approvals()
+                        || self
+                            .turn
+                            .questions()
+                            .iter()
+                            .any(|(card, _)| card.read(cx).blocks_steering())))
             {
                 return;
             }
