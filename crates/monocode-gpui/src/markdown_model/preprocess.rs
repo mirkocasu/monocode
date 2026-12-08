@@ -954,6 +954,10 @@ fn is_plausible_inline_math(inner: &str) -> bool {
     if contains_latex_command(inner) {
         return true;
     }
+    // `${NAME}` shell expansions: a leading brace group with no script marks is prose.
+    if inner.starts_with('{') && !inner.contains(['^', '_', '\\']) {
+        return false;
+    }
     // Reject obvious currency ranges / amounts without LaTeX commands:
     // e.g. `1,50 – 2,50`, `30/mese`, `100k`, `50 USD`, `10 o 20`.
     if inner.contains('–') || inner.contains('—') {

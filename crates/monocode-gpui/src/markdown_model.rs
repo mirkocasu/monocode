@@ -2642,6 +2642,27 @@ mod math_format_tests {
     }
 
     #[test]
+    fn shell_brace_expansions_in_prose_are_not_math() {
+        for text in [
+            "Set ${HOME}/bin:${PATH} and ${A}${B}.",
+            "echo \"${A}\" \"${B}\"",
+            "Use ${VAR:-x} then ${#VAR} or ${VAR%.txt}.",
+        ] {
+            assert!(
+                paragraph_runs(text).iter().all(|r| !r.style.math),
+                "shell expansions must stay literal: {text:?}"
+            );
+            assert_eq!(paragraph_text(text), text);
+        }
+        // Braced LaTeX groups remain math.
+        assert!(
+            paragraph_runs("Value ${x}^2$ ok")
+                .iter()
+                .any(|r| r.style.math)
+        );
+    }
+
+    #[test]
     fn incremental_parser_matches_full_parse_with_currency_and_latex_preprocessing() {
         let source = "Intro **$1,50 – $2,50** (`$30/mese`).\n\n\
             Contratto \\ge 12 mesi e \\(x^2 + 1\\).\n\n\
