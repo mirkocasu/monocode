@@ -6194,6 +6194,7 @@ mod yielded_stop_tests {
                     command: Some("npm run dev".into()),
                     started_at: monocode_core::time::now_ms(),
                 }]);
+                update.yielded = Some(true);
                 view.apply_update(update, &mut run, cx);
                 assert!(view.is_busy() && !view.responding());
             })

@@ -51,6 +51,27 @@ impl Conversation {
         true
     }
 
+    /// The answer is finished and the turn stays open only on its tasks.
+    pub(crate) fn background_yielded(&self) -> bool {
+        self.background.is_yielded()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn apply_background_update_for_test(
+        &mut self,
+        update: crate::runtime::Update,
+        cx: &mut Context<Self>,
+    ) {
+        let mut run = super::Run {
+            generation: self.turn.submission_generation(),
+            source_provider: self.summary.provider.clone(),
+            source_account: self.settings.account.id.clone(),
+            model_id: None,
+            worktree_message: String::new(),
+        };
+        self.apply_update(update, &mut run, cx);
+    }
+
     pub(super) fn set_background(&mut self, tasks: Vec<BackgroundTask>, cx: &mut Context<Self>) {
         let animate = !cx.reduce_motion();
         for task in &tasks {

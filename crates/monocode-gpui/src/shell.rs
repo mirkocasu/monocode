@@ -1162,9 +1162,13 @@ impl Shell {
         if busy {
             self.sessions.set_busy(id, true);
             self.sessions.set_unseen_finished(id, false);
-        } else if session.is_busy() {
+        } else if session.is_busy()
+            && (session.notification_was_cancelled() || !session.background_yielded())
+        {
             // Explicit cancellation is already idle in the UI. The worker is
             // only finishing its save, so it must not announce a completed turn.
+            // A turn yielded to background tasks is not this: its answer is
+            // finished, so it falls through and counts as done.
             self.sessions.set_busy(id, false);
             self.sessions.set_unseen_finished(id, false);
         } else if self.sessions.set_busy(id, false) && !focused && !session.summary().archived {

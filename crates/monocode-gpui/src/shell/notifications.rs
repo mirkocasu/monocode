@@ -217,7 +217,11 @@ impl Shell {
             self.sync_approval_notices(cx);
             return;
         }
-        let ended = self.notification_state.responding.remove(&id) && !chat.is_busy();
+        // A yield to background tasks finishes the answer just as the turn's
+        // end does. The id leaves `responding` there, so the later real end
+        // sends nothing more, and a wake that answers again announces anew.
+        let ended = self.notification_state.responding.remove(&id)
+            && (!chat.is_busy() || chat.background_yielded());
         if ended {
             if chat.notification_was_cancelled()
                 || chat.summary().archived
@@ -2313,6 +2317,279 @@ mod tests {
                 );
             })
             .unwrap();
+    }
+
+    /// A turn that yields to background tasks announces its answer at the yield
+    /// and, if the provider wakes and answers again, once more.
+    #[gpui::test]
+    fn a_yielded_answer_is_announced_once_per_answer_and_never_by_the_real_end(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::runtime::Update;
+        use monocode_core::provider::BackgroundTask;
+        use monocode_core::transcript::{Role as RowRole, Row};
+
+        let (window, a, b) = crate::shell::tests::window(cx);
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        let row = |role: RowRole, text: &str| Row {
+            role,
+            text: text.into(),
+            first: true,
+            sent_at: None,
+            action: None,
+        };
+        let watcher = || BackgroundTask {
+            id: "watcher".into(),
+            description: "Watch the build".into(),
+            agent: false,
+            command: Some("npm run dev".into()),
+            started_at: monocode_core::time::now_ms(),
+        };
+        let apply = |visual: &mut VisualTestContext, update: Update| {
+            window
+                .update(visual, |shell, _, cx| {
+                    shell.sessions[&a].update(cx, |chat, cx| {
+                        chat.apply_background_update_for_test(update, cx)
+                    });
+                })
+                .unwrap();
+            visual.run_until_parked();
+        };
+        let finished = |visual: &mut VisualTestContext| {
+            window
+                .read_with(visual, |shell, _| {
+                    (
+                        shell
+                            .notification_state
+                            .probe
+                            .delivered
+                            .iter()
+                            .filter(|(id, category, _)| *id == a && category == "agentFinished")
+                            .count(),
+                        shell.sessions.is_unseen_finished(a),
+                    )
+                })
+                .unwrap()
+        };
+        window
+            .update(visual, |shell, _, cx| {
+                // `a` is in the background while `b` is in front.
+                shell.window_active = true;
+                assert_eq!(shell.workspace.active, Some(b));
+                shell.notification_state.probe.delivered.clear();
+                shell.sessions[&a].update(cx, |chat, cx| {
+                    chat.set_busy_for_test(true);
+                    chat.transcript()
+                        .clone()
+                        .update(cx, |transcript, cx| transcript.streaming(true, cx));
+                    cx.emit(crate::conversation::SessionChanged::Busy);
+                });
+            })
+            .unwrap();
+
+        // The model answers while the task runs: working, nothing announced.
+        let mut update = Update::rows(
+            0,
+            &[
+                row(RowRole::User, "Start the watcher"),
+                row(RowRole::Assistant, "The watcher is up"),
+            ],
+            "Streaming…",
+        );
+        update.background = Some(vec![watcher()]);
+        apply(visual, update);
+        assert_eq!(finished(visual), (0, false));
+
+        // It yields: that answer is finished, so it is announced and marked done.
+        let mut update = Update::status("Waiting for background tasks…");
+        update.yielded = Some(true);
+        apply(visual, update);
+        assert_eq!(finished(visual), (1, true));
+
+        // Repeated updates of the yielded turn announce nothing more.
+        apply(visual, Update::status("Waiting for background tasks…"));
+        assert_eq!(finished(visual), (1, true));
+
+        // It wakes by itself: working again, the mark is cleared.
+        let mut update = Update::status("Streaming…");
+        update.yielded = Some(false);
+        apply(visual, update);
+        assert_eq!(finished(visual), (1, false));
+
+        // The new answer yields too and is announced in its own right.
+        let mut update = Update::rows(
+            2,
+            &[row(RowRole::Assistant, "Build is green")],
+            "Streaming…",
+        );
+        update.yielded = Some(true);
+        apply(visual, update);
+        assert_eq!(finished(visual), (2, true));
+
+        // The real end of a turn already announced at its yield sends nothing.
+        let mut update = Update::status("Ready");
+        update.background = Some(Vec::new());
+        update.end = Some(crate::runtime::End::Ready);
+        apply(visual, update);
+        window
+            .read_with(visual, |shell, cx| {
+                assert!(!shell.sessions[&a].read(cx).is_busy());
+            })
+            .unwrap();
+        assert_eq!(finished(visual), (2, true));
+    }
+
+    /// A wake that answers again and ends without yielding is announced by the
+    /// end, as any turn is.
+    #[gpui::test]
+    fn an_answer_after_a_wake_is_announced_when_the_turn_ends(cx: &mut TestAppContext) {
+        use crate::runtime::Update;
+        use monocode_core::provider::BackgroundTask;
+        use monocode_core::transcript::{Role as RowRole, Row};
+
+        let (window, a, _) = crate::shell::tests::window(cx);
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        let row = |role: RowRole, text: &str| Row {
+            role,
+            text: text.into(),
+            first: true,
+            sent_at: None,
+            action: None,
+        };
+        let apply = |visual: &mut VisualTestContext, update: Update| {
+            window
+                .update(visual, |shell, _, cx| {
+                    shell.sessions[&a].update(cx, |chat, cx| {
+                        chat.apply_background_update_for_test(update, cx)
+                    });
+                })
+                .unwrap();
+            visual.run_until_parked();
+        };
+        let delivered = |visual: &mut VisualTestContext| {
+            window
+                .read_with(visual, |shell, _| {
+                    shell
+                        .notification_state
+                        .probe
+                        .delivered
+                        .iter()
+                        .filter(|(id, category, _)| *id == a && category == "agentFinished")
+                        .count()
+                })
+                .unwrap()
+        };
+        window
+            .update(visual, |shell, _, cx| {
+                shell.window_active = true;
+                shell.notification_state.probe.delivered.clear();
+                shell.sessions[&a].update(cx, |chat, cx| {
+                    chat.set_busy_for_test(true);
+                    chat.transcript()
+                        .clone()
+                        .update(cx, |transcript, cx| transcript.streaming(true, cx));
+                    cx.emit(crate::conversation::SessionChanged::Busy);
+                });
+            })
+            .unwrap();
+        let mut update = Update::rows(
+            0,
+            &[
+                row(RowRole::User, "Start the watcher"),
+                row(RowRole::Assistant, "The watcher is up"),
+            ],
+            "Streaming…",
+        );
+        update.background = Some(vec![BackgroundTask {
+            id: "watcher".into(),
+            description: "Watch".into(),
+            agent: false,
+            command: None,
+            started_at: monocode_core::time::now_ms(),
+        }]);
+        update.yielded = Some(true);
+        apply(visual, update);
+        assert_eq!(delivered(visual), 1);
+
+        let mut update = Update::rows(2, &[row(RowRole::Assistant, "Done")], "Streaming…");
+        update.yielded = Some(false);
+        apply(visual, update);
+        let mut update = Update::status("Ready");
+        update.background = Some(Vec::new());
+        update.end = Some(crate::runtime::End::Ready);
+        apply(visual, update);
+        assert_eq!(delivered(visual), 2);
+    }
+
+    /// Stopping a yielded turn is not an answer finishing.
+    #[gpui::test]
+    fn stopping_a_yielded_turn_announces_nothing(cx: &mut TestAppContext) {
+        use crate::runtime::Update;
+        use monocode_core::provider::BackgroundTask;
+        use monocode_core::transcript::{Role as RowRole, Row};
+
+        let (window, a, _) = crate::shell::tests::window(cx);
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        let row = |role: RowRole, text: &str| Row {
+            role,
+            text: text.into(),
+            first: true,
+            sent_at: None,
+            action: None,
+        };
+        window
+            .update(visual, |shell, _, cx| {
+                shell.window_active = true;
+                shell.notification_state.probe.delivered.clear();
+                shell.sessions[&a].update(cx, |chat, cx| {
+                    chat.set_busy_for_test(true);
+                    chat.transcript()
+                        .clone()
+                        .update(cx, |transcript, cx| transcript.streaming(true, cx));
+                    cx.emit(crate::conversation::SessionChanged::Busy);
+                });
+            })
+            .unwrap();
+        visual.run_until_parked();
+        window
+            .update(visual, |shell, _, cx| {
+                shell.sessions[&a].update(cx, |chat, cx| {
+                    let mut update = Update::rows(
+                        0,
+                        &[
+                            row(RowRole::User, "Start the watcher"),
+                            row(RowRole::Assistant, "The watcher is up"),
+                        ],
+                        "Streaming…",
+                    );
+                    update.background = Some(vec![BackgroundTask {
+                        id: "watcher".into(),
+                        description: "Watch".into(),
+                        agent: false,
+                        command: None,
+                        started_at: monocode_core::time::now_ms(),
+                    }]);
+                    update.yielded = Some(true);
+                    chat.apply_background_update_for_test(update, cx);
+                });
+            })
+            .unwrap();
+        visual.run_until_parked();
+        let count = |visual: &mut VisualTestContext| {
+            window
+                .read_with(visual, |shell, _| {
+                    shell.notification_state.probe.delivered.len()
+                })
+                .unwrap()
+        };
+        assert_eq!(count(visual), 1);
+        window
+            .update(visual, |shell, _, cx| {
+                shell.sessions[&a].update(cx, |chat, cx| chat.stop_if_busy(cx));
+            })
+            .unwrap();
+        visual.run_until_parked();
+        assert_eq!(count(visual), 1, "Stop announces no second finish");
     }
 
     #[gpui::test]
