@@ -184,11 +184,11 @@ impl Conversation {
                     .truncate()
                     .text_color(content(0.35))
                     .child(if let Some(task) = single {
-                        task.description.clone()
+                        one_line(&task.description)
                     } else if collapsed {
                         tasks
                             .iter()
-                            .map(|task| task.description.as_str())
+                            .map(|task| one_line(&task.description))
                             .collect::<Vec<_>>()
                             .join(" · ")
                     } else {
@@ -245,7 +245,7 @@ fn background_row(task: &BackgroundTask, clock: AnyElement) -> gpui::Stateful<gp
             move || format!("background-task-{id}")
         })
         .role(Role::Group)
-        .aria_label(format!("Background task: {}", task.description))
+        .aria_label(format!("Background task: {}", one_line(&task.description)))
         .min_h(px(ROW_HEIGHT))
         .flex()
         .items_center()
@@ -274,7 +274,7 @@ fn background_row(task: &BackgroundTask, clock: AnyElement) -> gpui::Stateful<gp
                     div()
                         .truncate()
                         .text_color(content(0.8))
-                        .child(task.description.clone()),
+                        .child(one_line(&task.description)),
                 )
                 .when_some(task.command.clone(), |d, command| {
                     d.child(
@@ -332,6 +332,12 @@ impl Conversation {
     }
 }
 
+/// A provider's free text on one row: runs of whitespace, newlines included,
+/// become one space.
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 fn first_line(command: &str) -> &str {
     command
         .lines()
@@ -342,7 +348,7 @@ fn first_line(command: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
-    use super::{BackgroundTask, Conversation, first_line};
+    use super::{BackgroundTask, Conversation, first_line, one_line};
     use crate::{input, store::Database};
     use gpui::{TestAppContext, VisualTestContext, prelude::*};
     use monocode_core::store::Store;
@@ -532,6 +538,16 @@ mod tests {
     #[test]
     fn a_command_shows_its_first_line() {
         assert_eq!(first_line("\n  npm run dev\nsecond"), "npm run dev");
+    }
+
+    #[test]
+    fn a_description_collapses_to_one_line_without_changing_the_task() {
+        let mut task = task("dev", false);
+        task.description = "  Watch the\n\n build\t logs  \r\n".into();
+        assert_eq!(one_line(&task.description), "Watch the build logs");
+        assert_eq!(task.description, "  Watch the\n\n build\t logs  \r\n");
+        assert_eq!(one_line("Task dev"), "Task dev");
+        assert_eq!(one_line(" \n "), "");
     }
 
     #[gpui::test]
