@@ -537,6 +537,15 @@ fn offer_outbox(
 /// How many polls, 750 ms apart, the observer waits for a run the host has
 /// accepted to show itself before it reports the turn as over.
 const RUN_START_POLLS: u32 = if cfg!(test) { 3 } else { 40 };
+/// Whether a failed poll may succeed on the next one: a dropped connection or
+/// a tunnel coming back, as opposed to a host that refuses this session.
+fn is_transient(error: &str) -> bool {
+    !(error.starts_with("Host rejected request:")
+        || error.starts_with("Host returned HTTP 4")
+        || error.starts_with("Host identity changed")
+        || error == "Machine is no longer connected"
+        || error == "Unsupported remote operation")
+}
 /// Waits one poll interval, ending early for a Stop that is yet to be sent.
 /// False when the receiver is gone and observation should end.
 fn pause(tx: &async_channel::Sender<Update>, cancel: &AtomicBool, stopping: bool) -> bool {
@@ -929,7 +938,19 @@ pub(crate) fn run_with_client(
             if tx.is_closed() {
                 return Ok(());
             }
-            client.sync_session(&machine.id, &id, &mut known)?;
+            if let Err(error) = client.sync_session(&machine.id, &id, &mut known) {
+                // The host's run goes on without this poll; only Stop, or a
+                // host that refuses this session, ends the observation.
+                if cancel.load(Ordering::Relaxed) || !is_transient(&error) {
+                    return Err(error);
+                }
+                let mut next = update("Reconnecting to the host…", None);
+                next.start = latest_rows.len();
+                if tx.send_blocking(next).is_err() || !pause(&tx, &cancel, false) {
+                    return Ok(());
+                }
+                continue;
+            }
             let snapshot = known.as_ref().ok_or("Invalid session snapshot")?;
             let revision = snapshot["revision"].as_u64();
             let running = snapshot["status"] == "running";

@@ -576,4 +576,203 @@ mod tests {
             })
             .unwrap();
     }
+
+    fn live_conversation(
+        cx: &mut TestAppContext,
+        provider: &str,
+    ) -> (gpui::WindowHandle<Conversation>, crate::conversation::Run) {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let summary = store.create(provider, "/tmp").unwrap();
+        let window = cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|cx| {
+                    let mut view = Conversation::new(summary, Database::new(store), cx);
+                    view.turn.set_loaded(true);
+                    view.summary.has_messages = true;
+                    view.turn.set_busy(true);
+                    view.transcript.update(cx, |t, cx| t.streaming(true, cx));
+                    view
+                })
+            })
+            .unwrap()
+        });
+        let run = window
+            .read_with(cx, |view, _| crate::conversation::Run {
+                generation: view.turn.submission_generation(),
+                source_provider: provider.into(),
+                source_account: view.settings.account.id.clone(),
+                model_id: None,
+                worktree_message: String::new(),
+            })
+            .unwrap();
+        (window, run)
+    }
+
+    fn row(role: monocode_core::transcript::Role, text: &str) -> monocode_core::transcript::Row {
+        monocode_core::transcript::Row {
+            role,
+            text: text.into(),
+            first: true,
+            sent_at: None,
+            action: None,
+        }
+    }
+
+    #[gpui::test]
+    fn the_list_shown_is_the_latest_one_core_published_for_the_whole_live_turn(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::runtime::Update;
+        use monocode_core::transcript::Role;
+
+        let (window, mut run) = live_conversation(cx, "claude");
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        let shown = |visual: &mut VisualTestContext| {
+            visual.refresh().unwrap();
+            visual.debug_bounds("background-tasks-header").is_some()
+        };
+        let ids = |view: &Conversation| {
+            view.background
+                .tasks
+                .iter()
+                .map(|task| task.id.clone())
+                .collect::<Vec<_>>()
+        };
+        window
+            .update(visual, |view, _, cx| {
+                let mut yielded = Update::rows(
+                    0,
+                    &[
+                        row(Role::User, "start the server"),
+                        row(Role::Assistant, "Server is starting."),
+                    ],
+                    "Streaming…",
+                );
+                yielded.background = Some(vec![task("dev", false)]);
+                view.apply_update(yielded, &mut run, cx);
+                assert_eq!(ids(view), ["dev"]);
+            })
+            .unwrap();
+        assert!(shown(visual));
+
+        // A mid-turn follow-up puts the agent back to work, not the list away.
+        window
+            .update(visual, |view, _, cx| {
+                let mut follow_up = Update::rows(
+                    0,
+                    &[
+                        row(Role::User, "start the server"),
+                        row(Role::Assistant, "Server is starting."),
+                        row(Role::User, "and the watcher too"),
+                    ],
+                    "Streaming…",
+                );
+                follow_up.background = Some(vec![task("dev", false), task("watch", false)]);
+                view.apply_update(follow_up, &mut run, cx);
+                assert!(view.responding(), "the follow-up has the agent working");
+                assert_eq!(ids(view), ["dev", "watch"]);
+            })
+            .unwrap();
+        assert!(shown(visual));
+
+        // Updates that carry no list leave the shown one alone.
+        window
+            .update(visual, |view, _, cx| {
+                view.apply_update(Update::status("Streaming…"), &mut run, cx);
+                let mut working = Update::rows(
+                    0,
+                    &[
+                        row(Role::User, "start the server"),
+                        row(Role::Assistant, "Server is starting."),
+                        row(Role::User, "and the watcher too"),
+                        row(Role::Assistant, "Both are running."),
+                    ],
+                    "Streaming…",
+                );
+                working.model = Some("claude-opus-5-5".into());
+                view.apply_update(working, &mut run, cx);
+                assert_eq!(ids(view), ["dev", "watch"]);
+            })
+            .unwrap();
+        assert!(shown(visual));
+
+        // Within one burst the last publication wins, and an empty one empties it.
+        window
+            .update(visual, |view, _, cx| {
+                let mut one = Update::status("Streaming…");
+                one.background = Some(vec![task("dev", false), task("watch", false)]);
+                let mut two = Update::status("Streaming…");
+                two.background = Some(vec![task("watch", false)]);
+                let mut folded = one;
+                assert!(folded.absorb(two).is_none());
+                view.apply_update(folded, &mut run, cx);
+                assert_eq!(ids(view), ["watch"]);
+                let mut none = Update::status("Streaming…");
+                none.background = Some(Vec::new());
+                view.apply_update(none, &mut run, cx);
+                assert!(view.background.is_empty());
+            })
+            .unwrap();
+        assert!(!shown(visual));
+    }
+
+    #[gpui::test]
+    fn a_failed_turn_keeps_what_the_user_can_continue_from(cx: &mut TestAppContext) {
+        use crate::runtime::{End, Update};
+        use monocode_core::transcript::Role;
+
+        let (window, mut run) = live_conversation(cx, "claude");
+        window
+            .update(cx, |view, _, cx| {
+                view.composer
+                    .input()
+                    .update(cx, |input, cx| input.set_text("half-typed".into(), cx));
+                let mut update = Update::rows(
+                    0,
+                    &[
+                        row(Role::User, "run the build"),
+                        row(Role::Assistant, "Building."),
+                    ],
+                    "Streaming…",
+                );
+                update.provider_id = Some("session-1".into());
+                update.background = Some(vec![task("dev", false)]);
+                view.apply_update(update, &mut run, cx);
+                view.follow_ups.set_ready_for_test(true);
+                view.enqueue_follow_up("then run the tests".into(), None, cx);
+                assert_eq!(view.follow_ups.messages_for_test().len(), 1);
+
+                let failed = Update {
+                    provider_id: Some("session-1".into()),
+                    end: Some(End::Failed),
+                    ..Update::rows(
+                        0,
+                        &[
+                            row(Role::User, "run the build"),
+                            row(Role::Assistant, "Building."),
+                            row(Role::Error, "Provider exited"),
+                        ],
+                        "Provider exited",
+                    )
+                };
+                view.apply_update(failed, &mut run, cx);
+                assert!(!view.is_busy());
+                assert!(view.background.is_empty(), "the turn is over, so is the list");
+                assert_eq!(view.summary.provider_id.as_deref(), Some("session-1"));
+                let queued = view.follow_ups.messages_for_test();
+                assert_eq!(queued.len(), 1, "a queued message is kept");
+                assert_eq!(queued[0].text, "then run the tests");
+                assert!(view.follow_ups.paused_for_test(), "and waits for the user");
+                assert_eq!(
+                    view.composer.input().read(cx).text().as_ref(),
+                    "half-typed",
+                    "the draft survives"
+                );
+                let rows = view.transcript.read(cx).source_rows();
+                assert_eq!(rows.len(), 3);
+                assert_eq!(rows[1].text, "Building.");
+            })
+            .unwrap();
+    }
 }
