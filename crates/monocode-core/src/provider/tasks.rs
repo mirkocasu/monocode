@@ -618,6 +618,7 @@ impl Protocol {
     /// `result` arrives; afterwards it arms now. Either way the turn stays open
     /// until the wake's first frame, or until the window passes without one.
     pub(super) fn claude_expect_wake(&mut self) {
+        self.claude.wake_completions += 1;
         if self.claude.result_seen {
             let until = Instant::now() + deadlines::CLAUDE_SELF_WAKE;
             self.claude.resume_at = Some(self.claude.resume_at.map_or(until, |at| at.max(until)));
@@ -787,9 +788,14 @@ impl Protocol {
         self.sync_yielded(events);
     }
     /// Claude has yielded once its `result` is in and the turn is still open;
-    /// a frame that opens a woken query clears it.
+    /// a frame that opens a woken query clears it. A steered message still
+    /// waiting for its answer, a question and an approval all keep it false.
     pub(super) fn sync_yielded(&mut self, events: &mut Vec<Event>) {
-        let yielded = self.claude.result_seen && !self.done;
+        let yielded = self.claude.result_seen
+            && !self.done
+            && !self.claude.steer_owed
+            && self.approvals.is_empty()
+            && self.questions.is_empty();
         publish_yielded(&mut self.activities.published_yielded, yielded, events);
     }
     fn claude_progress(&mut self, value: &Value, parent: &str, events: &mut Vec<Event>) {
@@ -1619,6 +1625,65 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Two tasks end after the parent `result`, the second before the first's
+    /// wake begins. The CLI may serve the second in a separate query, so the
+    /// first wake's `result` keeps the turn open for one more window.
+    #[test]
+    fn claude_two_completions_before_the_wake_keep_the_turn_open_for_a_second_wake() {
+        let prefix = || {
+            vec![
+                init(),
+                started_background("a", "ta", "local_bash"),
+                started_background("b", "tb", "local_bash"),
+                result("started"),
+                ended("a"),
+                ended("b"),
+                init(),
+                say("a done"),
+            ]
+        };
+        // The second wake comes: no Done until its own result.
+        let mut p = protocol(Kind::Claude);
+        let mut frames = prefix();
+        frames.extend([result("a done"), init(), say("b done"), result("b done")]);
+        let steps = replay(&mut p, &frames);
+        assert_eq!(done_steps(&steps), vec![frames.len() - 1]);
+        assert!(p.done);
+        let flags: Vec<bool> = yields(&steps).into_iter().map(|(_, y)| y).collect();
+        assert_eq!(flags, vec![true, false, true, false]);
+
+        // It does not: the window closes the turn once, after the first wake.
+        let mut p = protocol(Kind::Claude);
+        let mut frames = prefix();
+        frames.push(result("a and b done"));
+        let steps = replay(&mut p, &frames);
+        assert!(done_steps(&steps).is_empty() && !p.done);
+        assert!(p.claude.result_seen && p.claude.resume_at.is_some());
+        p.claude.resume_at = Instant::now().checked_sub(Duration::from_millis(1));
+        let tick = replay(
+            &mut p,
+            &[json!({"type":"system","subtype":"status","status":"idle"})],
+        );
+        let dones = tick.iter().flatten().filter(|e| **e == Event::Done).count();
+        assert_eq!(dones, 1);
+        assert!(p.done);
+
+        // A single completion still ends at its wake's result.
+        let mut p = protocol(Kind::Claude);
+        let steps = replay(
+            &mut p,
+            &[
+                init(),
+                started_background("a", "ta", "local_bash"),
+                result("started"),
+                ended("a"),
+                init(),
+                result("a done"),
+            ],
+        );
+        assert_eq!(done_steps(&steps), vec![5]);
     }
 
     #[test]

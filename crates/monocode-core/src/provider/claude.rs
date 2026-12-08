@@ -285,6 +285,14 @@ pub(super) struct State {
     /// Mid-turn steered user messages sent before the current query emitted its
     /// `result`; each arms the follow-up window when the earlier result arrives.
     pub pending_steers: usize,
+    /// A steered message's answer is owed: the earlier query's `result` has
+    /// arrived but the query for the steer has not yet started.
+    pub steer_owed: bool,
+    /// Background tasks that ended since the last woken query began, and the
+    /// ended tasks beyond the one that query serves. Each one past the first
+    /// may get a separate query, so the wake's `result` keeps the turn open.
+    pub wake_completions: usize,
+    pub wakes_queued: usize,
     /// A backgrounded task sent its `task_notification` before the parent turn
     /// emitted `result`; arm the self-wake window when that `result` arrives.
     pub background_notified: bool,
@@ -696,6 +704,9 @@ impl Protocol {
             self.claude.result_seen = false;
             self.claude.resume_at = None;
             self.claude.background_notified = false;
+            self.claude.steer_owed = false;
+            self.claude.wakes_queued =
+                std::mem::take(&mut self.claude.wake_completions).saturating_sub(1);
             self.end_answer();
         }
         Ok(None)
@@ -1083,10 +1094,13 @@ impl Protocol {
                 }
                 self.claude.result_seen = true;
                 let woken = std::mem::take(&mut self.claude.background_notified);
+                let wake_again = self.claude.wakes_queued > 0;
+                self.claude.wakes_queued = self.claude.wakes_queued.saturating_sub(1);
+                self.claude.steer_owed = self.claude.pending_steers > 0;
                 if self.claude.pending_steers > 0 {
                     self.claude.pending_steers -= 1;
                     self.claude.resume_at = Some(Instant::now() + deadlines::CLAUDE_SELF_WAKE);
-                } else if woken {
+                } else if woken || wake_again {
                     self.claude.resume_at = Some(Instant::now() + deadlines::CLAUDE_SELF_WAKE);
                 }
                 if self.activities.claude_background.is_empty()

@@ -602,6 +602,11 @@ for line in sys.stdin:
         assert!(!first.contains(&Event::Done));
         assert!(!p.done);
         assert!(p.claude.resume_at.is_some());
+        // The steer is still unanswered, so the first result is no yield.
+        assert!(!first.contains(&Event::Yielded(true)));
+        assert!(!p.activities.published_yielded);
+        let tick = p.lifecycle_tick(Instant::now(), &mut out).unwrap();
+        assert!(!tick.contains(&Event::Yielded(true)));
 
         // Steered query starts and finishes.
         let reply = p
