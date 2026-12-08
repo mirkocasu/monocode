@@ -17,8 +17,6 @@ pub const CARD_INSTRUCTIONS_MAX: usize = 4_000;
 const _: () = assert!(CARD_NAME_MAX <= NAME_MAX && CARD_INSTRUCTIONS_MAX * 4 <= INSTRUCTIONS_MAX);
 const RUNS_MAX: usize = 20;
 pub const GRACE_MS: u64 = 2 * 60 * 60 * 1000;
-pub const TIMEOUT_MS: u64 = 60 * 60 * 1000;
-pub const APPROVAL_WAIT_MS: u64 = 12 * 60 * 60 * 1000;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Schedule {
