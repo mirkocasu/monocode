@@ -1027,7 +1027,7 @@ fn is_file_chip(text: &str) -> bool {
         {
             return false;
         }
-        let lower = text.to_ascii_lowercase();
+        // Lowercase command words only: `Code Review.md` is a file.
         if [
             "cd ", "git ", "rm ", "ls ", "cat ", "open ", "python", "cargo ", "npm ", "uv ",
             "bun ", "node ", "vim ", "vi ", "nano ", "code ", "tail ", "head ", "less ", "more ",
@@ -1035,14 +1035,17 @@ fn is_file_chip(text: &str) -> bool {
             "tar ", "unzip ", "curl ", "wget ", "sh ", "bash ",
         ]
         .iter()
-        .any(|prefix| lower.starts_with(prefix))
+        .any(|prefix| text.starts_with(prefix))
         {
             return false;
         }
-        // Flags and several file names in one span are a command or a list, not one file.
+        // Flags (`-x`, `--long`) and several file names in one span are a
+        // command or a list, not one file; a lone dash is part of a name.
         let mut words = text.split(' ').filter(|word| !word.is_empty());
         let last = words.next_back();
-        if text.split(' ').any(|word| word.starts_with('-'))
+        if text
+            .split(' ')
+            .any(|word| word.len() > 1 && word.starts_with('-'))
             || words.any(|word| {
                 word.contains('.')
                     && crate::file_icons::file_icon_name(word.rsplit('/').next().unwrap_or(word))
@@ -1707,6 +1710,12 @@ mod inline_tests {
             "Custodian Mirko Notes.pdf",
             "Application_guidelines_CYD PoC Fellowships.pdf",
             "My Docs/Meeting Notes.md",
+            "Code Review.md",
+            "Make Notes.pdf",
+            "More Info.pdf",
+            "Head Office Plan.docx",
+            "Report - Final.pdf",
+            "Invoice - March 2024.pdf",
         ] {
             assert!(is_file_chip(file), "{file}");
         }
