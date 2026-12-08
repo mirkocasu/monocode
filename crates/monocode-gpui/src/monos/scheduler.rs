@@ -43,10 +43,21 @@ pub(super) struct RunningHabit {
     pub(super) view: Entity<Conversation>,
     pub(super) launched: u64,
     pub(super) failure: Option<String>,
+    /// When the run began waiting on an approval or question, while it does.
+    pub(super) waiting_since: Option<u64>,
+    /// The run's answer has yielded and its result is recorded: the schedule
+    /// moved on, while the conversation and its background tasks go on until
+    /// its turn really ends.
+    pub(super) recorded: bool,
     pub(super) cards: Vec<serde_json::Value>,
     pub(super) mailbox: Vec<String>,
     _changed: Subscription,
 }
+
+/// How long a run may wait on an approval or question nobody answers before
+/// it is stopped, so one unattended run does not block every habit. Work is
+/// never timed.
+const APPROVAL_WAIT_MS: u64 = 12 * 60 * 60 * 1000;
 
 #[derive(Default)]
 pub(super) struct State {
@@ -484,7 +495,8 @@ impl Monos {
             .running
             .values()
             .find(|r| {
-                r.habit.as_ref() == Some(&habit.id)
+                !r.recorded
+                    && r.habit.as_ref() == Some(&habit.id)
                     && self.roster.active.as_deref() == Some(r.mono.as_str())
             })
             .map(|r| r.launched)
@@ -1693,11 +1705,64 @@ impl Monos {
         let shown = self.roster.active.is_some() || !self.floating.windows.is_empty();
         shown && (rolled || !self.scheduler.running.is_empty())
     }
+    /// Stops a run that has waited on an approval or question for longer than
+    /// `APPROVAL_WAIT_MS`: it waits on a person, not on work. A run whose
+    /// answer is already recorded blocks nothing and is left alone.
+    fn stop_unanswered_runs(&mut self, now: u64, cx: &mut Context<Self>) {
+        let waiting_monos = self
+            .scheduler
+            .running
+            .values()
+            .filter(|r| !r.recorded && !self.attention_views(&r.mono, cx).is_empty())
+            .map(|r| r.mono.clone())
+            .collect::<HashSet<_>>();
+        let timed_out: Vec<_> = self
+            .scheduler
+            .running
+            .iter_mut()
+            .filter_map(|(&id, run)| {
+                if run.recorded || !waiting_monos.contains(&run.mono) {
+                    run.waiting_since = None;
+                    return None;
+                }
+                let since = *run.waiting_since.get_or_insert(now);
+                (now.saturating_sub(since) > APPROVAL_WAIT_MS).then_some(id)
+            })
+            .collect();
+        for id in timed_out {
+            if let Some(run) = self.scheduler.running.get_mut(&id) {
+                run.failure = Some("Habit timed out while waiting for work or an answer".into());
+                run.mailbox.clear();
+                run.view.update(cx, |v, cx| v.stop_if_busy(cx));
+            }
+            let children = self
+                .roster
+                .data
+                .monos
+                .iter_mut()
+                .flat_map(|m| m.launches.iter_mut())
+                .filter(|l| l.awaits(id))
+                .map(|l| {
+                    l.dismissed = true;
+                    l.session_id
+                })
+                .collect::<Vec<_>>();
+            if let Some(owner) = self.owner.upgrade() {
+                for child in children {
+                    if let Some(view) = owner.read(cx).mono_session_entity(child) {
+                        view.update(cx, |v, cx| v.stop_if_busy(cx));
+                    }
+                }
+            }
+            self.habit_changed(id, cx);
+        }
+    }
     pub(super) fn check_habits(&mut self, now: u64, cx: &mut Context<Self>) {
         if let Some(id) = self.roster.active.clone() {
             self.refresh_work(&id, cx);
         }
         self.refresh_cards(cx);
+        self.stop_unanswered_runs(now, cx);
         self.check_completions(cx);
         // A finished run's habits.json write may not have landed yet; a pass
         // now would record that run as interrupted.
@@ -2002,6 +2067,8 @@ impl Monos {
                                 view: view.clone(),
                                 launched: now_ms(),
                                 failure: None,
+                                waiting_since: None,
+                                recorded: false,
                                 cards: Vec::new(),
                                 mailbox: Vec::new(),
                                 _changed: changed,
@@ -2034,17 +2101,37 @@ impl Monos {
         let Some(run) = self.scheduler.running.get(&session) else {
             return;
         };
-        if run.view.read(cx).is_busy() {
+        let (busy, yielded) = {
+            let view = run.view.read(cx);
+            (view.is_busy(), view.background_yielded())
+        };
+        if run.recorded {
+            // The turn's real end: its result was recorded when it yielded,
+            // and the slot may belong to a later run by now.
+            if !busy {
+                self.scheduler.running.remove(&session);
+                if self.scheduler.active_run == Some(session) {
+                    self.scheduler.active_run = None;
+                }
+                self.changed(cx);
+            }
+            return;
+        }
+        // A yielded answer completes the run for the schedule; its turn stays
+        // open for the background tasks and is not stopped.
+        if busy && !yielded {
             self.changed(cx);
             return;
         }
-        if let Some(text) = self.scheduler.running.get_mut(&session).and_then(|r| {
-            if r.mailbox.is_empty() {
-                None
-            } else {
-                Some(r.mailbox.remove(0))
-            }
-        }) {
+        if !busy
+            && let Some(text) = self.scheduler.running.get_mut(&session).and_then(|r| {
+                if r.mailbox.is_empty() {
+                    None
+                } else {
+                    Some(r.mailbox.remove(0))
+                }
+            })
+        {
             let view = self.scheduler.running[&session].view.clone();
             let dispatch = self.scheduler.run_hooks.dispatch;
             let message = Message {
@@ -2069,8 +2156,14 @@ impl Monos {
             self.changed(cx);
             return;
         }
-        let run = self.scheduler.running.remove(&session).unwrap();
+        let mut run = self.scheduler.running.remove(&session).unwrap();
         self.scheduler.active_run = None;
+        // Reports that arrive after this go to the Mono's chat. Those still
+        // waiting for the run's turn to end go there now.
+        for message in std::mem::take(&mut run.mailbox) {
+            self.enqueue(&run.mono, message, Vec::new(), true, cx);
+            self.ensure_chat(&run.mono, cx);
+        }
         let completion = {
             let view = run.view.read(cx);
             NotificationFinished {
@@ -2082,7 +2175,9 @@ impl Monos {
         };
         cx.emit(completion);
         let (mut ok, mut text) = run.view.read(cx).external_outcome(cx);
-        if let Some(error) = run.failure {
+        // A yielded answer is a finished one, whatever the open turn says.
+        ok |= busy;
+        if let Some(error) = run.failure.take() {
             ok = false;
             text = error;
         }
@@ -2132,7 +2227,7 @@ impl Monos {
                 },
                 cx,
             );
-            if ok && report.is_none() && run.cards.is_empty() {
+            if ok && report.is_none() && run.cards.is_empty() && !busy {
                 self.discard_quiet_heartbeat(&run.mono, session, cx);
             }
         }
@@ -2150,6 +2245,11 @@ impl Monos {
             self.ensure_chat(&run.mono, cx);
             self.save(cx);
             self.dispatch(&run.mono, cx);
+        }
+        if busy {
+            // Kept so the run's tools, approvals and Stop still reach it.
+            run.recorded = true;
+            self.scheduler.running.insert(session, run);
         }
         self.changed(cx);
     }

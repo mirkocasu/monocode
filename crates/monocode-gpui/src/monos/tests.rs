@@ -669,6 +669,216 @@ fn a_running_habit_is_never_ended_by_the_clock(cx: &mut TestAppContext) {
     });
 }
 
+/// Rows and a yield for a run's view, as a provider reports an answer that
+/// leaves a background task running.
+fn yield_run(view: &Entity<crate::conversation::Conversation>, cx: &mut gpui::App) {
+    use monocode_core::transcript::{Role, Row};
+    let row = |role, text: &str| Row {
+        role,
+        text: text.into(),
+        first: true,
+        sent_at: None,
+        action: None,
+    };
+    view.update(cx, |v, cx| {
+        v.set_busy_for_test(true);
+        v.transcript()
+            .clone()
+            .update(cx, |t, cx| t.streaming(true, cx));
+        let mut update = crate::runtime::Update::rows(
+            0,
+            &[
+                row(Role::User, "Watch the build"),
+                row(Role::Assistant, "The dev server is up."),
+            ],
+            "Streaming…",
+        );
+        update.background = Some(vec![monocode_core::provider::BackgroundTask {
+            id: "dev".into(),
+            description: "Dev server".into(),
+            agent: false,
+            command: Some("npm run dev".into()),
+            started_at: monocode_core::time::now_ms(),
+        }]);
+        update.yielded = Some(true);
+        v.apply_background_update_for_test(update, cx);
+    });
+}
+
+#[gpui::test]
+fn a_run_whose_answer_yielded_to_a_task_no_longer_blocks_the_schedule(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    let now = monocode_core::time::now_ms();
+    s.manager.update(cx, |m, cx| {
+        hold_runs(m);
+        for (name, run_requested) in [("Long", true), ("Next", false)] {
+            let mut habit = Habit::new(
+                name.into(),
+                "Watch the build".into(),
+                habits::Schedule::default(),
+                now,
+            )
+            .unwrap();
+            habit.run_requested = run_requested;
+            habits::update(&m.root, &s.id, |all| {
+                all.push(habit.clone());
+                Ok(())
+            })
+            .unwrap();
+        }
+        m.check_habits(now, cx);
+    });
+    cx.run_until_parked();
+    let (first, view) = s.manager.read_with(cx, |m, _| {
+        let session = m.scheduler.active_run.expect("the habit runs");
+        (session, m.scheduler.running[&session].view.clone())
+    });
+
+    // The answer yields; the dev server keeps the turn open.
+    cx.update(|cx| yield_run(&view, cx));
+    s.manager.update(cx, |m, cx| m.habit_changed(first, cx));
+    cx.run_until_parked();
+    s.manager.read_with(cx, |m, cx| {
+        assert_eq!(m.scheduler.active_run, None, "the schedule moves on");
+        let run = &m.scheduler.running[&first];
+        assert!(run.recorded);
+        assert!(run.view.read(cx).is_busy(), "its turn and task go on");
+        assert_eq!(run.failure, None);
+    });
+    let recorded = || {
+        habits::load(&s.root, &s.id)
+            .unwrap()
+            .iter()
+            .map(|h| (h.name.clone(), h.runs.len()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(recorded(), [("Long".into(), 1), ("Next".into(), 0)]);
+
+    // The next habit is claimed while the first one's task still runs.
+    s.manager.update(cx, |m, cx| {
+        let mut all = habits::load(&m.root, &s.id).unwrap();
+        all[1].run_requested = true;
+        habits::update(&m.root, &s.id, |stored| {
+            *stored = all.clone();
+            Ok(())
+        })
+        .unwrap();
+        m.check_habits(now, cx);
+    });
+    cx.run_until_parked();
+    let second = s.manager.read_with(cx, |m, _| {
+        m.scheduler.active_run.expect("the next habit runs")
+    });
+    assert_ne!(second, first);
+
+    // The first run's real end records nothing and leaves the second alone.
+    view.update(cx, |v, cx| {
+        let mut end = crate::runtime::Update::status("Ready");
+        end.background = Some(Vec::new());
+        end.end = Some(crate::runtime::End::Ready);
+        v.apply_background_update_for_test(end, cx);
+    });
+    s.manager.update(cx, |m, cx| m.habit_changed(first, cx));
+    cx.run_until_parked();
+    s.manager.read_with(cx, |m, _| {
+        assert!(!m.scheduler.running.contains_key(&first));
+        assert_eq!(m.scheduler.active_run, Some(second));
+    });
+    let runs = recorded();
+    assert_eq!(runs[0], ("Long".into(), 1), "the first run counts once");
+    assert_eq!(runs[1].1, 0, "the second is still running");
+}
+
+#[gpui::test]
+fn only_a_run_waiting_on_an_unanswered_approval_is_stopped_after_twelve_hours(
+    cx: &mut TestAppContext,
+) {
+    let s = setup(cx);
+    let now = monocode_core::time::now_ms();
+    s.manager.update(cx, |m, cx| {
+        hold_runs(m);
+        let mut habit = Habit::new(
+            "Ask".into(),
+            "Do the thing".into(),
+            habits::Schedule::default(),
+            now,
+        )
+        .unwrap();
+        habit.run_requested = true;
+        habits::update(&m.root, &s.id, |all| {
+            all.push(habit.clone());
+            Ok(())
+        })
+        .unwrap();
+        m.check_habits(now, cx);
+    });
+    cx.run_until_parked();
+    let hour = 60 * 60 * 1000;
+    let (run, view) = s.manager.read_with(cx, |m, _| {
+        let session = m.scheduler.active_run.expect("the habit runs");
+        (session, m.scheduler.running[&session].view.clone())
+    });
+    view.update(cx, |v, cx| {
+        v.set_busy_for_test(true);
+        v.push_approval_for_test(
+            monocode_core::agent::Approval {
+                instance: monocode_core::agent::next_approval_instance(),
+                id: "approve-1".into(),
+                title: "Run tests".into(),
+                detail: "cargo test".into(),
+                can_remember: false,
+                remember_scope: None,
+            },
+            cx,
+        );
+    });
+    s.manager.update(cx, |m, cx| {
+        m.check_habits(now, cx);
+        m.check_habits(now + 11 * hour, cx);
+        assert_eq!(m.scheduler.running[&run].failure, None);
+        m.check_habits(now + 13 * hour, cx);
+        assert!(!m.scheduler.running.contains_key(&run), "the run is over");
+        assert_eq!(m.scheduler.active_run, None);
+    });
+    cx.run_until_parked();
+    let habit = habits::load(&s.root, &s.id).unwrap().remove(0);
+    assert_eq!(habit.last_outcome, Some(habits::Outcome::Failed));
+    assert_eq!(
+        habit.last_error.as_deref(),
+        Some("Habit timed out while waiting for work or an answer"),
+    );
+
+    // Work that waits on no one is never timed.
+    let s = setup(cx);
+    s.manager.update(cx, |m, cx| {
+        hold_runs(m);
+        let mut habit = Habit::new(
+            "Ask".into(),
+            "Do the thing".into(),
+            habits::Schedule::default(),
+            now,
+        )
+        .unwrap();
+        habit.run_requested = true;
+        habits::update(&m.root, &s.id, |all| {
+            all.push(habit.clone());
+            Ok(())
+        })
+        .unwrap();
+        m.check_habits(now, cx);
+    });
+    cx.run_until_parked();
+    s.manager.update(cx, |m, cx| {
+        let run = m.scheduler.active_run.expect("the habit runs");
+        m.check_habits(now + 13 * hour, cx);
+        m.check_habits(now + 26 * hour, cx);
+        assert_eq!(
+            m.scheduler.running[&run].failure, None,
+            "work is never timed"
+        );
+    });
+}
+
 #[gpui::test]
 fn deleting_a_mono_waiting_on_a_child_releases_the_scheduler_for_other_monos(
     cx: &mut TestAppContext,
