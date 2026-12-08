@@ -1161,6 +1161,9 @@ impl Shell {
         let focused = !self.app_view_open() && self.active_session() == Some(id);
         if busy {
             self.sessions.set_busy(id, true);
+            if self.sessions.is_unseen_finished(id) {
+                self.notification_state.resumed_unseen.insert(id);
+            }
             self.sessions.set_unseen_finished(id, false);
         } else if session.is_busy()
             && (session.notification_was_cancelled() || !session.background_yielded())
@@ -1171,11 +1174,19 @@ impl Shell {
             // finished, so it falls through and counts as done.
             self.sessions.set_busy(id, false);
             self.sessions.set_unseen_finished(id, false);
-        } else if self.sessions.set_busy(id, false) && !focused && !session.summary().archived {
+            self.notification_state.resumed_unseen.remove(&id);
+        } else if self.sessions.set_busy(id, false)
+            && !focused
+            && !session.summary().archived
+            && (!self.answer_announced(id, cx)
+                || self.notification_state.resumed_unseen.contains(&id))
+        {
             self.sessions.set_unseen_finished(id, true);
+            self.notification_state.resumed_unseen.remove(&id);
         }
         if focused || session.summary().archived || session.settings().usage_limit.is_some() {
             self.sessions.set_unseen_finished(id, false);
+            self.notification_state.resumed_unseen.remove(&id);
         }
         let state = if busy {
             MarkState::Working

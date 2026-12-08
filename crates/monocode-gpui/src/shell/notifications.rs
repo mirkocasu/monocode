@@ -74,6 +74,12 @@ pub(super) struct State {
     pub(super) in_mono_call: bool,
     focus_subscriptions: HashMap<i64, [Subscription; 2]>,
     responding: HashSet<i64>,
+    /// The answer each session last announced, so a yield that repeats with no
+    /// new answer, and the real end after it, announce nothing.
+    pub(super) announced: HashMap<i64, (usize, usize, usize)>,
+    /// Sessions whose announced answer was still unseen when work resumed: the
+    /// same answer settling again gets its Done mark back.
+    pub(super) resumed_unseen: HashSet<i64>,
     /// Sessions whose last turn finished and the user has not looked at yet.
     pub(super) finished: HashSet<i64>,
     sequence: u64,
@@ -119,6 +125,8 @@ impl State {
             in_mono_call: false,
             focus_subscriptions: HashMap::new(),
             responding: HashSet::new(),
+            announced: HashMap::new(),
+            resumed_unseen: HashSet::new(),
             finished: HashSet::new(),
             sequence: 0,
             badge: 0,
@@ -233,9 +241,12 @@ impl Shell {
             {
                 // Ended with no finish to send, as when stopped.
                 self.mobile_turn_ended(id);
-            } else {
+            } else if !self.answer_announced(id, cx) {
                 let summary = chat.summary().clone();
                 let body = chat.notification_reply_body(cx);
+                if let Some(key) = chat.notification_answer_key(cx) {
+                    self.notification_state.announced.insert(id, key);
+                }
                 self.deliver_session_notice(
                     &summary,
                     "agentFinished",
@@ -249,8 +260,19 @@ impl Shell {
         self.sync_approval_notices(cx);
     }
 
+    /// Whether the session's latest answer was already announced.
+    pub(super) fn answer_announced(&self, id: i64, cx: &gpui::App) -> bool {
+        let Some(view) = self.sessions.view(id) else {
+            return false;
+        };
+        let key = view.read(cx).notification_answer_key(cx);
+        key.is_some() && self.notification_state.announced.get(&id) == key.as_ref()
+    }
+
     pub(super) fn forget_notification_session(&mut self, id: i64, cx: &mut Context<Self>) {
         self.notification_state.responding.remove(&id);
+        self.notification_state.announced.remove(&id);
+        self.notification_state.resumed_unseen.remove(&id);
         self.notification_state.finished.remove(&id);
         self.notification_state.chats.remove(&id);
         self.notification_state.mono_chats.remove(&id);
@@ -2622,6 +2644,117 @@ mod tests {
         update.end = Some(End::Ready);
         apply(visual, update);
         assert_eq!(state(visual), (2, false), "the real end is silent");
+    }
+
+    /// The provider's flag can go true, false, true with no new answer written
+    /// between (a subagent's permission request answered): one answer is
+    /// announced once, its Done mark survives while unseen, and its real end
+    /// adds nothing.
+    #[gpui::test]
+    fn a_yield_repeated_without_a_new_answer_is_not_announced_again(cx: &mut TestAppContext) {
+        repeated_yield(false, cx);
+    }
+
+    /// An answer the user looked at before work resumed is not marked again.
+    #[gpui::test]
+    fn a_seen_answer_that_yields_again_is_not_marked_done_again(cx: &mut TestAppContext) {
+        repeated_yield(true, cx);
+    }
+
+    fn repeated_yield(seen: bool, cx: &mut TestAppContext) {
+        use crate::runtime::{End, Update};
+        use monocode_core::transcript::{Role as RowRole, Row};
+
+        let (window, a, _) = crate::shell::tests::window(cx);
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        let row = |role: RowRole, text: &str| Row {
+            role,
+            text: text.into(),
+            first: true,
+            sent_at: None,
+            action: None,
+        };
+        let apply = |visual: &mut VisualTestContext, update: Update| {
+            window
+                .update(visual, |shell, _, cx| {
+                    shell.sessions[&a].update(cx, |chat, cx| {
+                        chat.apply_background_update_for_test(update, cx)
+                    });
+                })
+                .unwrap();
+            visual.run_until_parked();
+        };
+        let state = |visual: &mut VisualTestContext| {
+            window
+                .read_with(visual, |shell, cx| {
+                    (
+                        shell
+                            .notification_state
+                            .probe
+                            .delivered
+                            .iter()
+                            .filter(|(id, category, _)| *id == a && category == "agentFinished")
+                            .count(),
+                        shell.sessions[&a].read(cx).responding(),
+                        shell.sessions.is_unseen_finished(a),
+                    )
+                })
+                .unwrap()
+        };
+        window
+            .update(visual, |shell, _, cx| {
+                shell.window_active = true;
+                shell.notification_state.probe.delivered.clear();
+                shell.sessions[&a].update(cx, |chat, cx| {
+                    chat.set_busy_for_test(true);
+                    chat.transcript()
+                        .clone()
+                        .update(cx, |transcript, cx| transcript.streaming(true, cx));
+                    cx.emit(crate::conversation::SessionChanged::Busy);
+                });
+            })
+            .unwrap();
+        let mut update = Update::rows(
+            0,
+            &[
+                row(RowRole::User, "Check the build"),
+                row(RowRole::Assistant, "All quiet"),
+            ],
+            "Streaming…",
+        );
+        update.yielded = Some(true);
+        apply(visual, update);
+        assert_eq!(state(visual), (1, false, true));
+        if seen {
+            window
+                .update(visual, |shell, _, _| {
+                    shell.sessions.set_unseen_finished(a, false)
+                })
+                .unwrap();
+        }
+        let marked = !seen;
+
+        let mut update = Update::status("Streaming…");
+        update.yielded = Some(false);
+        apply(visual, update);
+        assert!(state(visual).1, "the flag going false is work again");
+        let mut update = Update::status("Streaming…");
+        update.yielded = Some(true);
+        apply(visual, update);
+        assert_eq!(
+            state(visual),
+            (1, false, marked),
+            "the same answer is announced once and keeps its unseen mark"
+        );
+
+        // The wake ends the turn without writing anything new.
+        let mut update = Update::status("Streaming…");
+        update.yielded = Some(false);
+        apply(visual, update);
+        let mut update = Update::status("Ready");
+        update.end = Some(End::Ready);
+        apply(visual, update);
+        assert_eq!(state(visual), (1, false, marked));
     }
 
     /// A wake that answers again and ends without yielding is announced by the
