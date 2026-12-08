@@ -9,8 +9,11 @@ pub(super) const COMMAND_DISCOVERY: Duration = Duration::from_secs(45);
 /// Older Claude CLIs never acknowledge `initialize`; the prompt is sent after
 /// this anyway.
 pub(super) const CLAUDE_INITIALIZE: Duration = Duration::from_secs(8);
-/// After a background task reports, Claude can wake itself to continue the
-/// yielded turn within this window.
+/// After a background task reports, Claude wakes itself to continue the
+/// yielded turn. Its first frame follows within tens of milliseconds, but a
+/// busy machine or a slow session load can delay it, and a turn closed early
+/// loses that query, so the window errs long: it only costs time when no
+/// wake comes.
 pub(super) const CLAUDE_SELF_WAKE: Duration = Duration::from_secs(15);
 pub(super) const ACP_BACKGROUND_POLL: Duration = Duration::from_millis(500);
 /// An OpenCode helper command, the server's startup and the event stream's

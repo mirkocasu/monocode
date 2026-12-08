@@ -483,14 +483,19 @@ impl Protocol {
             } else {
                 value
             };
-            if let Some(id) = text(&value["task_id"]) {
+            // A subagent's own command is not the session's to wait on: only
+            // the Agent task itself can wake the main thread.
+            let tracked = text(&value["task_id"]).filter(|_| value["owned_by_subagent"] != true);
+            if let Some(id) = tracked {
                 if patch["is_backgrounded"] == true {
-                    self.activities.claude_background.insert(
-                        id.into(),
-                        text(&patch["description"])
-                            .unwrap_or("Background task")
-                            .into(),
-                    );
+                    self.activities
+                        .claude_background
+                        .entry(id.into())
+                        .or_insert_with(|| {
+                            text(&patch["description"])
+                                .unwrap_or("Background task")
+                                .into()
+                        });
                 } else if patch["is_backgrounded"] == false {
                     self.activities.claude_background.remove(id);
                 }
@@ -509,30 +514,22 @@ impl Protocol {
                     }
                 }
                 self.track_claude_task(id, subtype, value, patch);
-                if subtype == "task_updated" && is_terminal_task_status(patch["status"].as_str()) {
-                    self.activities.claude_background.remove(id);
-                    self.activities.claude_pending.remove(id);
-                    if let Some(tool_id) = self.activities.claude_task_tools.remove(id) {
-                        self.activities.background_calls.remove(&tool_id);
-                    }
-                }
-                if subtype == "task_notification" {
+                let terminal =
+                    subtype == "task_updated" && is_terminal_task_status(patch["status"].as_str());
+                // Whichever of the terminal update and the notification comes
+                // first releases the task and arms the wake; the other finds
+                // nothing left to release.
+                if terminal || subtype == "task_notification" {
                     let background = self.activities.claude_background.remove(id).is_some();
                     let pending = self.activities.claude_pending.remove(id);
-                    self.activities.claude_task_tools.remove(id);
-                    if background || pending {
-                        if self.claude.result_seen {
-                            // Claude may wake itself after a background result;
-                            // wait out the self-wake window for that follow-up.
-                            self.claude.resume_at =
-                                Some(Instant::now() + deadlines::CLAUDE_SELF_WAKE);
-                        } else if background {
-                            // A fast background task completed before the
-                            // parent result; arm the self-wake window when that
-                            // result arrives so Claude's follow-up keeps turn
-                            // ownership.
-                            self.claude.background_notified = true;
+                    if let Some(tool_id) = self.activities.claude_task_tools.remove(id) {
+                        if terminal {
+                            self.activities.background_calls.remove(&tool_id);
                         }
+                    }
+                    // A foreground task only wakes Claude once it has yielded.
+                    if background || (pending && self.claude.result_seen) {
+                        self.claude_expect_wake();
                     }
                 }
             }
@@ -602,17 +599,34 @@ impl Protocol {
         }
         false
     }
+    /// A background task ended, so Claude is about to start a query on its own
+    /// to read the result. Before the parent `result` the window arms when that
+    /// `result` arrives; afterwards it arms now. Either way the turn stays open
+    /// until the wake's first frame, or until the window passes without one.
+    pub(super) fn claude_expect_wake(&mut self) {
+        if self.claude.result_seen {
+            let until = Instant::now() + deadlines::CLAUDE_SELF_WAKE;
+            self.claude.resume_at = Some(self.claude.resume_at.map_or(until, |at| at.max(until)));
+        } else {
+            self.claude.background_notified = true;
+        }
+    }
     /// A task runs from task_started until a terminal update, its
     /// notification, or a background_tasks_changed list that no longer has it.
     fn track_claude_task(&mut self, id: &str, subtype: &str, value: &Value, patch: &Value) {
         let tasks = &mut self.activities.claude_tasks;
         match subtype {
-            "task_started" if !tasks.iter().any(|task| task.id == id) => {
+            "task_started" => {
                 let source = text(&value["tool_use_id"]).and_then(|id| self.tools.get(id));
                 let command = source
                     .filter(|tool| tool.name == "Bash")
                     .and_then(|tool| serde_json::from_str::<Value>(&tool.input).ok())
                     .and_then(|input| text(&input["command"]).map(str::to_owned));
+                // The list can name a task before its own start frame does.
+                if let Some(task) = tasks.iter_mut().find(|task| task.id == id) {
+                    task.command = task.command.take().or(command);
+                    return;
+                }
                 tasks.push(BackgroundTask {
                     id: id.into(),
                     description: text(&value["description"])
@@ -632,6 +646,17 @@ impl Protocol {
                     if let Some(task) = tasks.iter_mut().find(|task| task.id == id) {
                         task.description = description.into();
                     }
+                }
+                if patch["is_backgrounded"] == true && !tasks.iter().any(|task| task.id == id) {
+                    tasks.push(BackgroundTask {
+                        id: id.into(),
+                        description: text(&patch["description"])
+                            .unwrap_or("Background task")
+                            .into(),
+                        agent: false,
+                        command: None,
+                        started_at: crate::time::now_ms(),
+                    });
                 }
                 if is_terminal_task_status(patch["status"].as_str()) {
                     tasks.retain(|task| task.id != id);
@@ -672,7 +697,10 @@ impl Protocol {
                 .retain(|task| task.id != task_id);
         }
     }
-    /// Claude's full list of running tasks replaces the tracked one.
+    /// Claude's full list of running background tasks replaces the tracked one.
+    /// It is authoritative: a task it no longer lists has ended, and a turn
+    /// never outlives an empty list because of a task that never got a release
+    /// frame.
     pub(super) fn claude_background_list(&mut self, value: &Value) {
         if value["type"] != "system" || value["subtype"] != "background_tasks_changed" {
             return;
@@ -681,12 +709,17 @@ impl Protocol {
             .as_array()
             .into_iter()
             .flatten()
-            .filter(|row| row["ambient"] != true)
+            .filter(|row| row["ambient"] != true && row["owned_by_subagent"] != true)
             .collect();
         let live_id = |id: &str| rows.iter().any(|row| row["task_id"] == id);
-        self.activities
-            .claude_tasks
-            .retain(|task| live_id(&task.id));
+        let ended = self
+            .activities
+            .claude_background
+            .keys()
+            .any(|id| !live_id(id));
+        self.activities.claude_tasks.retain(|task| {
+            live_id(&task.id) || !self.activities.claude_background.contains_key(&task.id)
+        });
         self.activities
             .claude_background
             .retain(|id, _| live_id(id));
@@ -694,6 +727,10 @@ impl Protocol {
         self.activities
             .claude_task_tools
             .retain(|id, _| live_id(id));
+        if ended {
+            // The list can report the end before the task's own frames do.
+            self.claude_expect_wake();
+        }
         let tasks = &mut self.activities.claude_tasks;
         for row in rows {
             let Some(id) = text(&row["task_id"]) else {
@@ -715,17 +752,23 @@ impl Protocol {
             }
         }
     }
-    /// Once Claude has yielded, tell the UI which tasks the turn still waits
-    /// on, and clear the list when Claude picks the thread back up.
+    /// Tell the UI which tasks are running in the background right now, from
+    /// the moment they are backgrounded until they end, whether Claude is
+    /// working or has yielded.
     pub(super) fn sync_background(&mut self, events: &mut Vec<Event>) {
-        let waiting = if self.claude.result_seen && !self.done {
-            self.activities.claude_tasks.clone()
-        } else {
+        let running = if self.done {
             Vec::new()
+        } else {
+            self.activities
+                .claude_tasks
+                .iter()
+                .filter(|task| self.activities.claude_background.contains_key(&task.id))
+                .cloned()
+                .collect()
         };
-        if waiting != self.activities.published {
-            self.activities.published = waiting.clone();
-            events.push(Event::Background(waiting));
+        if running != self.activities.published {
+            self.activities.published = running.clone();
+            events.push(Event::Background(running));
         }
     }
     fn claude_progress(&mut self, value: &Value, parent: &str, events: &mut Vec<Event>) {
@@ -777,6 +820,10 @@ fn text_content(value: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// The self-wake window passes without a wake.
+    fn expire_wake(p: &mut Protocol) {
+        p.claude.resume_at = Instant::now().checked_sub(Duration::from_millis(1));
+    }
     #[test]
     fn a_frame_is_measured_against_its_limit_without_being_serialized_whole() {
         let frame = json!({"text":"x".repeat(100)});
@@ -1072,20 +1119,25 @@ mod tests {
         p.frame(json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"dev-call","name":"Bash","input":{"command":"npm run dev","run_in_background":true}}]}}), &mut Vec::new()).unwrap();
         p.frame(json!({"type":"system","subtype":"task_started","task_id":"dev","tool_use_id":"dev-call","description":"Start dev server","task_type":"local_bash","is_backgrounded":true}), &mut Vec::new()).unwrap();
         p.frame(json!({"type":"system","subtype":"task_started","task_id":"review","description":"Review","task_type":"local_agent"}), &mut Vec::new()).unwrap();
-        // Work the agent is still doing in the foreground is not background.
-        assert_eq!(tick(&mut p), None);
+        // The dev server is backgrounded; the agent's work is still foreground.
+        let tasks = tick(&mut p).unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].description, "Start dev server");
+        assert_eq!(tasks[0].command.as_deref(), Some("npm run dev"));
+        assert_eq!(tick(&mut p), None, "an unchanged list is not sent again");
+
+        // Backgrounded later, the agent joins the list.
+        p.frame(json!({"type":"system","subtype":"task_updated","task_id":"review","patch":{"is_backgrounded":true}}), &mut Vec::new()).unwrap();
+        let tasks = tick(&mut p).unwrap();
+        assert_eq!(tasks.len(), 2);
+        assert!(!tasks[0].agent && tasks[1].agent);
 
         p.frame(
             json!({"type":"result","result":"Started it."}),
             &mut Vec::new(),
         )
         .unwrap();
-        let tasks = tick(&mut p).unwrap();
-        assert_eq!(tasks.len(), 2);
-        assert_eq!(tasks[0].description, "Start dev server");
-        assert_eq!(tasks[0].command.as_deref(), Some("npm run dev"));
-        assert!(!tasks[0].agent && tasks[1].agent);
-        assert_eq!(tick(&mut p), None, "an unchanged list is not sent again");
+        assert_eq!(tick(&mut p), None, "yielding does not change the list");
 
         p.frame(json!({"type":"system","subtype":"task_updated","task_id":"review","patch":{"status":"completed"}}), &mut Vec::new()).unwrap();
         let tasks = tick(&mut p).unwrap();
@@ -1100,6 +1152,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(tick(&mut p), Some(Vec::new()));
+        // Claude may wake itself for the last result before the turn closes.
+        assert!(!p.done);
+        expire_wake(&mut p);
+        tick(&mut p);
         assert!(p.done);
     }
 
@@ -1187,6 +1243,11 @@ mod tests {
             &mut Vec::new(),
         )
         .unwrap();
+        // The ended task wakes Claude: the turn waits out the window.
+        let tick_events = p.lifecycle_tick(Instant::now(), &mut Vec::new()).unwrap();
+        assert!(!tick_events.contains(&Event::Done));
+        assert!(!p.done);
+        expire_wake(&mut p);
         let tick_events = p.lifecycle_tick(Instant::now(), &mut Vec::new()).unwrap();
         assert!(tick_events.contains(&Event::Done));
         assert!(p.done);
@@ -1272,5 +1333,282 @@ mod tests {
             .unwrap();
         assert!(second.contains(&Event::Done));
         assert!(p.done);
+    }
+
+    /// Feeds every frame through the entry point the run loop uses, with a
+    /// lifecycle tick after each one, and returns the events of each step.
+    fn replay(p: &mut Protocol, frames: &[Value]) -> Vec<Vec<Event>> {
+        frames
+            .iter()
+            .map(|frame| {
+                let mut events = p.frame(frame.clone(), &mut Vec::new()).unwrap();
+                events.extend(p.lifecycle_tick(Instant::now(), &mut Vec::new()).unwrap());
+                events
+            })
+            .collect()
+    }
+    fn done_steps(steps: &[Vec<Event>]) -> Vec<usize> {
+        (0..steps.len())
+            .filter(|&at| steps[at].contains(&Event::Done))
+            .collect()
+    }
+    /// The ids of each published list; a row that only gains its command when
+    /// its start frame arrives repeats the same ids.
+    fn lists(steps: &[Vec<Event>]) -> Vec<Vec<String>> {
+        let mut lists: Vec<Vec<String>> = steps
+            .iter()
+            .flatten()
+            .filter_map(|event| match event {
+                Event::Background(tasks) => {
+                    Some(tasks.iter().map(|task| task.id.clone()).collect())
+                }
+                _ => None,
+            })
+            .collect();
+        lists.dedup();
+        lists
+    }
+    fn init() -> Value {
+        json!({"type":"system","subtype":"init","parent_tool_use_id":null,"session_id":"s"})
+    }
+    fn requesting() -> Value {
+        json!({"type":"system","subtype":"status","status":"requesting"})
+    }
+    fn message_start() -> Value {
+        json!({"type":"stream_event","parent_tool_use_id":null,
+            "event":{"type":"message_start","message":{"id":"m"}}})
+    }
+    fn say(text: &str) -> Value {
+        json!({"type":"assistant","parent_tool_use_id":null,
+            "message":{"id":"m","content":[{"type":"text","text":text}]}})
+    }
+    fn result(text: &str) -> Value {
+        json!({"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":text})
+    }
+    fn list(tasks: Value) -> Value {
+        json!({"type":"system","subtype":"background_tasks_changed","tasks":tasks})
+    }
+    fn row(id: &str, kind: &str) -> Value {
+        json!({"task_id":id,"task_type":kind,"description":id})
+    }
+    fn ended(id: &str) -> Value {
+        json!({"type":"system","subtype":"task_updated","task_id":id,"patch":{"status":"completed"}})
+    }
+    fn notified(id: &str) -> Value {
+        json!({"type":"system","subtype":"task_notification","task_id":id,"status":"completed"})
+    }
+    fn started_background(id: &str, tool: &str, kind: &str) -> Value {
+        json!({"type":"system","subtype":"task_started","task_id":id,"tool_use_id":tool,
+            "description":id,"is_backgrounded":true,"task_type":kind})
+    }
+    fn receipt(tool: &str) -> Value {
+        json!({"type":"user","parent_tool_use_id":null,"message":{"content":[
+            {"type":"tool_result","tool_use_id":tool,"content":"running in background"}]}})
+    }
+    fn call(id: &str, name: &str, input: Value) -> Value {
+        json!({"type":"assistant","parent_tool_use_id":null,"message":{"id":"m",
+            "content":[{"type":"tool_use","id":id,"name":name,"input":input}]}})
+    }
+
+    /// Two background Bash tasks, the shape claude 2.1.339 wrote: each end is
+    /// an update, a notification and the new list, then the woken query.
+    #[test]
+    fn claude_replayed_background_bash_tasks_wake_the_turn_after_every_completion() {
+        let mut p = protocol(Kind::Claude);
+        let frames = vec![
+            init(),
+            requesting(),
+            message_start(),
+            call(
+                "ta",
+                "Bash",
+                json!({"command":"sleep 10; echo A","run_in_background":true}),
+            ),
+            call(
+                "tb",
+                "Bash",
+                json!({"command":"sleep 35; echo B","run_in_background":true}),
+            ),
+            list(json!([row("a", "local_bash")])),
+            started_background("a", "ta", "local_bash"),
+            receipt("ta"),
+            list(json!([row("a", "local_bash"), row("b", "local_bash")])),
+            started_background("b", "tb", "local_bash"),
+            receipt("tb"),
+            requesting(),
+            message_start(),
+            say("waiting"),
+            result("waiting"), // 14
+            ended("a"),
+            notified("a"),
+            list(json!([row("b", "local_bash")])),
+            init(),
+            requesting(),
+            message_start(),
+            say("A finished"),
+            result("A finished"), // 22
+            ended("b"),
+            notified("b"),
+            list(json!([])),
+            init(),
+            requesting(),
+            message_start(),
+            say("B finished"),
+            result("B finished"), // 30
+        ];
+        let steps = replay(&mut p, &frames);
+        assert_eq!(done_steps(&steps), vec![30]);
+        assert_eq!(
+            lists(&steps),
+            vec![vec!["a"], vec!["a", "b"], vec!["b"], Vec::<&str>::new()]
+        );
+        // The first list shows A while Claude is still working, before `result`.
+        let first = steps
+            .iter()
+            .position(|s| s.iter().any(|e| matches!(e, Event::Background(_))));
+        assert_eq!(first, Some(5));
+        assert!(p.done);
+    }
+
+    /// A background Agent whose own foreground Bash is reported as a task.
+    #[test]
+    fn claude_replayed_background_agent_ignores_its_own_foreground_command() {
+        let mut p = protocol(Kind::Claude);
+        let frames = vec![
+            init(),
+            requesting(),
+            message_start(),
+            call(
+                "ag",
+                "Agent",
+                json!({"description":"sleeper","run_in_background":true}),
+            ),
+            list(json!([row("agent", "local_agent")])),
+            started_background("agent", "ag", "local_agent"),
+            receipt("ag"),
+            requesting(),
+            message_start(),
+            say("waiting"),
+            result("waiting"), // 10
+            json!({"type":"assistant","parent_tool_use_id":"ag","message":{"id":"c","content":[
+                {"type":"tool_use","id":"inner","name":"Bash","input":{"command":"sleep 20"}}]}}),
+            json!({"type":"system","subtype":"task_started","task_id":"inner_task",
+                "owned_by_subagent":true,"tool_use_id":"inner","description":"Sleep 20",
+                "is_backgrounded":false,"parent_task_id":"agent","task_type":"local_bash"}),
+            json!({"type":"system","subtype":"task_notification","task_id":"inner_task",
+                "owned_by_subagent":true,"tool_use_id":"inner","status":"completed"}),
+            json!({"type":"user","parent_tool_use_id":"ag","message":{"content":[
+                {"type":"tool_result","tool_use_id":"inner","content":"done"}]}}),
+            ended("agent"),
+            notified("agent"),
+            list(json!([])),
+            init(),
+            requesting(),
+            message_start(),
+            say("it said ok"),
+            result("it said ok"), // 22
+        ];
+        let steps = replay(&mut p, &frames);
+        assert_eq!(done_steps(&steps), vec![22]);
+        assert_eq!(lists(&steps), vec![vec!["agent"], Vec::<&str>::new()]);
+        // Nothing of the subagent's own command armed a wake or held the turn.
+        assert!(p.activities.claude_pending.is_empty());
+    }
+
+    /// Whichever completion frame comes first, and whichever frame shows the
+    /// woken query first, the turn stays open until that query's own result.
+    #[test]
+    fn claude_completion_in_any_frame_order_keeps_the_turn_open_for_the_wake() {
+        let completion = |order: [usize; 3]| -> Vec<Value> {
+            let all = [ended("t"), notified("t"), list(json!([]))];
+            order.iter().map(|&at| all[at].clone()).collect()
+        };
+        let wakes = [init(), requesting(), message_start(), say("woken")];
+        let orders = [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ];
+        for before_result in [false, true] {
+            for order in orders {
+                for wake in &wakes {
+                    let mut p = protocol(Kind::Claude);
+                    let mut frames = vec![
+                        init(),
+                        list(json!([row("t", "local_bash")])),
+                        started_background("t", "tool", "local_bash"),
+                    ];
+                    let mut steps = Vec::new();
+                    let label =
+                        format!("before_result={before_result} order={order:?} wake={wake}");
+                    if before_result {
+                        frames.extend(completion(order));
+                        frames.push(result("started"));
+                    } else {
+                        frames.push(result("started"));
+                        frames.extend(completion(order));
+                    }
+                    steps.extend(replay(&mut p, &frames));
+                    assert!(
+                        done_steps(&steps).is_empty(),
+                        "{label}: Done before the wake"
+                    );
+                    assert!(!p.done, "{label}");
+                    steps.extend(replay(&mut p, std::slice::from_ref(wake)));
+                    assert!(!p.claude.result_seen, "{label}: wake not seen");
+                    steps.extend(replay(&mut p, &[result("woken")]));
+                    assert_eq!(done_steps(&steps), vec![steps.len() - 1], "{label}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn claude_completion_without_a_wake_closes_the_turn_once_after_the_window() {
+        let mut p = protocol(Kind::Claude);
+        let steps = replay(
+            &mut p,
+            &[
+                init(),
+                started_background("t", "tool", "local_bash"),
+                result("started"),
+                ended("t"),
+                notified("t"),
+                list(json!([])),
+            ],
+        );
+        assert!(done_steps(&steps).is_empty());
+        let mut idle = Vec::new();
+        expire_wake(&mut p);
+        for _ in 0..3 {
+            idle.push(p.lifecycle_tick(Instant::now(), &mut Vec::new()).unwrap());
+        }
+        assert_eq!(done_steps(&idle), vec![0]);
+    }
+
+    #[test]
+    fn claude_background_list_shows_only_session_background_tasks() {
+        let mut p = protocol(Kind::Claude);
+        let steps = replay(
+            &mut p,
+            &[
+                // A main-thread foreground tool and a subagent's own command.
+                json!({"type":"system","subtype":"task_started","task_id":"fg","tool_use_id":"x",
+                    "description":"fg","is_backgrounded":false,"task_type":"local_bash"}),
+                json!({"type":"system","subtype":"task_started","task_id":"own","tool_use_id":"y",
+                    "owned_by_subagent":true,"description":"own","is_backgrounded":true,
+                    "task_type":"local_bash"}),
+                list(json!([])),
+                // Backgrounded later by a patch.
+                json!({"type":"system","subtype":"task_updated","task_id":"fg",
+                    "patch":{"is_backgrounded":true}}),
+                list(json!([row("fg", "local_bash")])),
+            ],
+        );
+        assert_eq!(lists(&steps), vec![vec!["fg"]]);
+        assert!(!p.activities.claude_background.contains_key("own"));
     }
 }
